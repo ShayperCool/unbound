@@ -921,6 +921,11 @@ namespace UnityEngine
             if (pool.Count < 4) pool.Push(scratch);
         }
 
+        internal static void ClearDomainState()
+        {
+            s_UiVertexScratchPool = null;
+        }
+
         [Obsolete("UI System now uses meshes.Generate a mesh and use 'SetMesh' instead", false)]
         public void SetVertices(List<UIVertex> vertices)
         {

@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Text;
 using Unbound.Runtime;
 using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine.LowLevel;
 using UnityEngine.Rendering;
 using Xunit;
@@ -222,6 +223,7 @@ namespace UnityEngine.Tests
             internal CommandBuffer RemovableBuffer;
             internal int PreRenderCount;
             internal int NestedPreRenderCount;
+            internal int RenderImageCount;
 
             void OnPreRender()
             {
@@ -237,6 +239,42 @@ namespace UnityEngine.Tests
                     OwnerCamera.AddCommandBuffer(CameraEvent.AfterForwardOpaque, RemovableBuffer);
                 }
             }
+
+            void OnRenderImage(RenderTexture src, RenderTexture dest)
+            {
+                RenderImageCount++;
+                if (NestedCamera != null)
+                    NestedCamera.Render();
+                if (OwnerCamera != null && RemovableBuffer != null)
+                {
+                    OwnerCamera.RemoveCommandBuffer(CameraEvent.AfterForwardOpaque, RemovableBuffer);
+                    OwnerCamera.AddCommandBuffer(CameraEvent.AfterForwardOpaque, RemovableBuffer);
+                }
+                Graphics.Blit(src, dest);
+            }
+        }
+
+        sealed class ChildToggleReuseProbe : MonoBehaviour
+        {
+            internal bool NextReuseValue;
+            internal Collision2D Received;
+            void OnCollisionStay2D(Collision2D collision)
+            {
+                Received = collision;
+                Physics2D.reuseCollisionCallbacks = NextReuseValue;
+            }
+        }
+
+        sealed class ParentCollisionCaptureProbe : MonoBehaviour
+        {
+            internal Collision2D Received;
+            void OnCollisionStay2D(Collision2D collision) => Received = collision;
+        }
+
+        struct ReadOnlyParticleJob : IJob
+        {
+            [ReadOnly] public NativeArray<ParticleSystem.Particle> Input;
+            public void Execute() { }
         }
 
         [Fact]
@@ -252,7 +290,15 @@ namespace UnityEngine.Tests
             double prevFixed = Time.s_FixedTime;
             bool prevFixedStarted = Time.s_FixedStarted;
             int prevFrameCount = Time.s_FrameCount;
+            float prevTimeScale = Time.timeScale;
+            float prevFixedDelta = Time.fixedDeltaTime;
+            float prevMaxDelta = Time.maximumDeltaTime;
             bool prevReuse2D = Physics2D.reuseCollisionCallbacks;
+            var prevSim2D = Physics2D.simulationMode;
+            var prevGravity2D = Physics2D.gravity;
+            var prevSim3D = Physics.simulationMode;
+            bool prevPaused = EditorHooks.Current.IsPaused;
+            int prevRenderInterval = OnDemandRendering.renderFrameInterval;
 
             var owned = new List<Object>(600);
             T Own<T>(T obj) where T : Object { owned.Add(obj); return obj; }
@@ -263,6 +309,14 @@ namespace UnityEngine.Tests
             try
             {
                 Physics2D.reuseCollisionCallbacks = true;
+                Physics2D.simulationMode = SimulationMode2D.FixedUpdate;
+                Physics2D.gravity = new Vector2(0f, -9.81f);
+                Physics.simulationMode = SimulationMode.FixedUpdate;
+                Time.timeScale = 1f;
+                Time.fixedDeltaTime = 1f / 60f;
+                Time.maximumDeltaTime = 0.3333333f;
+                EditorHooks.Current.IsPaused = false;
+                OnDemandRendering.renderFrameInterval = 1;
                 EditorSession.IsPlaying = true;
                 EditorSession.InteractiveEditMode = false;
                 FrameBuilder.EnsureRegistered();
@@ -437,6 +491,8 @@ namespace UnityEngine.Tests
 
                 var psGo = Own(new GameObject("Particles"));
                 var ps = psGo.AddComponent<ParticleSystem>();
+                var psMain = ps.main;
+                psMain.startLifetime = 0.5f;
                 ps.Play();
                 var psUpdater = psGo.AddComponent<ParticleUpdaterBehaviour>();
                 psUpdater.System = ps;
@@ -533,46 +589,51 @@ namespace UnityEngine.Tests
                         };
                         var inputField = typeof(PlayerLoopDriver).GetField("s_Input", StaticPrivate);
                         inputField.SetValue(null, Pointer.Box(&input, typeof(FrameInput*)));
-
-                        void MeasureStep(string key, Action act)
+                        try
                         {
-                            long b0 = GC.GetAllocatedBytesForCurrentThread();
-                            long ts0 = Stopwatch.GetTimestamp();
-                            act();
-                            long dt = Stopwatch.GetTimestamp() - ts0;
-                            long db = GC.GetAllocatedBytesForCurrentThread() - b0;
-                            phaseBytes[key] = phaseBytes.GetValueOrDefault(key) + db;
-                            phaseTicks[key] = phaseTicks.GetValueOrDefault(key) + dt;
-                        }
-
-                        MeasureStep("Wrapper.FrameTimings.BeginFrame", FrameTimings.BeginFrame);
-
-                        foreach (var phase in loop.subSystemList)
-                        {
-                            if (phase.subSystemList == null) continue;
-                            foreach (var sub in phase.subSystemList)
+                            void MeasureStep(string key, Action act)
                             {
-                                if (sub.type == null || !engineDict.TryGetValue(sub.type, out var actions)) continue;
-                                string key = phase.type.Name + "." + sub.type.Name;
-                                MeasureStep(key, () =>
-                                {
-                                    for (int a = 0; a < actions.Count; a++) actions[a]();
-                                });
+                                long b0 = GC.GetAllocatedBytesForCurrentThread();
+                                long ts0 = Stopwatch.GetTimestamp();
+                                act();
+                                long dt = Stopwatch.GetTimestamp() - ts0;
+                                long db = GC.GetAllocatedBytesForCurrentThread() - b0;
+                                phaseBytes[key] = phaseBytes.GetValueOrDefault(key) + db;
+                                phaseTicks[key] = phaseTicks.GetValueOrDefault(key) + dt;
                             }
+
+                            MeasureStep("Wrapper.FrameTimings.BeginFrame", FrameTimings.BeginFrame);
+
+                            foreach (var phase in loop.subSystemList)
+                            {
+                                if (phase.subSystemList == null) continue;
+                                foreach (var sub in phase.subSystemList)
+                                {
+                                    if (sub.type == null || !engineDict.TryGetValue(sub.type, out var actions)) continue;
+                                    string key = phase.type.Name + "." + sub.type.Name;
+                                    MeasureStep(key, () =>
+                                    {
+                                        for (int a = 0; a < actions.Count; a++) actions[a]();
+                                    });
+                                }
+                            }
+                            var renderField = typeof(PlayerLoopDriver).GetField("s_FrameRendering", StaticPrivate);
+                            var renderAct = (Action)renderField.GetValue(null);
+                            MeasureStep("AfterLoop.FrameRendering", () => renderAct?.Invoke());
+                            MeasureStep("Wrapper.EndOfFrameAndSafety", () =>
+                            {
+                                Coroutines.Run(Coroutines.Phase.EndOfFrame);
+                                Safety.EndFrame();
+                                Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
+                                Unbound.Runtime.Profiling.ProfilerCore.EndFrame();
+                                FrameTimings.Present();
+                                PlayerLoopDriver.SyncPacingToNative();
+                            });
                         }
-                        var renderField = typeof(PlayerLoopDriver).GetField("s_FrameRendering", StaticPrivate);
-                        var renderAct = (Action)renderField.GetValue(null);
-                        MeasureStep("AfterLoop.FrameRendering", () => renderAct?.Invoke());
-                        MeasureStep("Wrapper.EndOfFrameAndSafety", () =>
+                        finally
                         {
-                            Coroutines.Run(Coroutines.Phase.EndOfFrame);
-                            Safety.EndFrame();
-                            Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
-                            Unbound.Runtime.Profiling.ProfilerCore.EndFrame();
-                            FrameTimings.Present();
-                            PlayerLoopDriver.SyncPacingToNative();
-                        });
-                        inputField.SetValue(null, Pointer.Box(null, typeof(FrameInput*)));
+                            inputField.SetValue(null, Pointer.Box(null, typeof(FrameInput*)));
+                        }
                     }
 
                     var sb = new StringBuilder();
@@ -630,6 +691,14 @@ namespace UnityEngine.Tests
                     if (owned[i] != null) Object.DestroyImmediate(owned[i]);
                 }
                 Physics2D.reuseCollisionCallbacks = prevReuse2D;
+                Physics2D.simulationMode = prevSim2D;
+                Physics2D.gravity = prevGravity2D;
+                Physics.simulationMode = prevSim3D;
+                Time.timeScale = prevTimeScale;
+                Time.fixedDeltaTime = prevFixedDelta;
+                Time.maximumDeltaTime = prevMaxDelta;
+                EditorHooks.Current.IsPaused = prevPaused;
+                OnDemandRendering.renderFrameInterval = prevRenderInterval;
                 EditorSession.IsPlaying = prevPlaying;
                 EditorSession.InteractiveEditMode = prevInteractive;
                 bootedField.SetValue(null, prevBooted);
@@ -772,6 +841,21 @@ namespace UnityEngine.Tests
                 AssertZeroAlloc("Raycast(First)", () => Physics2D.Raycast(new Vector2(0f, 5f), Vector2.down, 20f).collider != null ? 1 : 0);
                 AssertZeroAlloc("OverlapCircle(First)", () => Physics2D.OverlapCircle(new Vector2(0f, 0f), 3f) != null ? 1 : 0);
 
+                // Control: 2-collider GetContacts must return 0 when collider2 is null or destroyed
+                // (never silently fall back to unfiltered contacts of collider1).
+                Assert.True(Physics2D.GetContacts(boxCol, floorCol, filter, contacts) > 0);
+                Assert.True(Physics2D.GetContacts(boxCol, floorCol, filter, contactList) > 0);
+                Assert.Equal(0, Physics2D.GetContacts(boxCol, null, filter, contacts));
+                Assert.Equal(0, Physics2D.GetContacts(boxCol, null, filter, contactList));
+                Assert.Empty(contactList);
+                var doomedGo = new GameObject("DestroyedCollider2D");
+                var doomedCol = doomedGo.AddComponent<BoxCollider2D>();
+                Object.DestroyImmediate(doomedGo);
+                Assert.Equal(0, Physics2D.GetContacts(boxCol, doomedCol, filter, contacts));
+                contactList.Add(default);
+                Assert.Equal(0, Physics2D.GetContacts(boxCol, doomedCol, filter, contactList));
+                Assert.Empty(contactList);
+
                 // Control: changing Physics2D.defaultContactOffset updates pooled BoxCast skin radius.
                 Physics2D.defaultContactOffset = 0.01f;
                 var hitSmall = Physics2D.BoxCast(new Vector2(0f, 5f), new Vector2(1f, 1f), 0f, Vector2.down, 20f);
@@ -835,6 +919,30 @@ namespace UnityEngine.Tests
                 Assert.NotNull(probe.Second);
                 Assert.NotSame(probe.First, probe.Second);
                 Assert.True(probe.LastContactCount > 0);
+
+                // Control 3: toggling reuseCollisionCallbacks mid-delivery (child collider -> parent Rigidbody2D)
+                // clones the reused Collision2D instead of aliasing it across the toggle.
+                var parentGo = Own(new GameObject("ParentRb2D_Toggle"));
+                parentGo.transform.position = new Vector3(3f, 0.2f, 0f);
+                var parentRb = parentGo.AddComponent<Rigidbody2D>();
+                parentRb.sleepMode = RigidbodySleepMode2D.NeverSleep;
+                var parentProbe = parentGo.AddComponent<ParentCollisionCaptureProbe>();
+                var childGo = Own(new GameObject("ChildCol2D_Toggle"));
+                childGo.transform.SetParent(parentGo.transform, false);
+                childGo.AddComponent<BoxCollider2D>().size = Vector2.one;
+                var childProbe = childGo.AddComponent<ChildToggleReuseProbe>();
+                childProbe.NextReuseValue = false;
+                Physics2D.SyncTransforms();
+
+                Physics2D.reuseCollisionCallbacks = true;
+                for (int i = 0; i < 30 && parentProbe.Received == null; i++)
+                {
+                    Physics2D.reuseCollisionCallbacks = true;
+                    Physics2D.Simulate(1f / 60f);
+                }
+                Assert.NotNull(childProbe.Received);
+                Assert.NotNull(parentProbe.Received);
+                Assert.NotSame(childProbe.Received, parentProbe.Received);
             }
             finally
             {
@@ -895,6 +1003,20 @@ namespace UnityEngine.Tests
 
                 Assert.Throws<ArgumentNullException>(() => ps.SetParticles((ParticleSystem.Particle[])null, 0, 0));
                 Assert.Throws<ArgumentOutOfRangeException>(() => ps.SetParticles(buffer, 1, -1));
+
+                // Control: SetParticles(NativeArray) only requires read safety access (succeeds while a
+                // [ReadOnly] job holds a read lock on the buffer, where writes throw).
+                var readJob = new ReadOnlyParticleJob { Input = buffer }.Schedule();
+                try
+                {
+                    Assert.Throws<InvalidOperationException>(() => buffer[0] = p0);
+                    ps.SetParticles(buffer, 2);
+                    Assert.Equal(2, ps.particleCount);
+                }
+                finally
+                {
+                    readJob.Complete();
+                }
             }
             finally
             {
@@ -1002,6 +1124,8 @@ namespace UnityEngine.Tests
                 cb.SetGlobalFloat("_ReentrancyCheck", 1f);
                 outerCam.AddCommandBuffer(CameraEvent.AfterForwardOpaque, cb);
 
+                var nestedProbe = nestedGo.AddComponent<ReentrantCameraProbe>();
+
                 var probe = outerGo.AddComponent<ReentrantCameraProbe>();
                 probe.NestedCamera = nestedCam;
                 probe.OwnerCamera = outerCam;
@@ -1012,6 +1136,9 @@ namespace UnityEngine.Tests
 
                 Assert.Equal(2, probe.PreRenderCount);
                 Assert.Equal(2, probe.NestedPreRenderCount);
+                Assert.Equal(2, probe.RenderImageCount);
+                Assert.Equal(4, nestedProbe.PreRenderCount);
+                Assert.Equal(4, nestedProbe.RenderImageCount);
                 Assert.Equal(1, outerCam.GetCommandBuffers(CameraEvent.AfterForwardOpaque).Length);
             }
             finally

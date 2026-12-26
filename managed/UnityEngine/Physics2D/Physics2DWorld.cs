@@ -1912,7 +1912,19 @@ namespace Unbound.Runtime
                 if (!ownReceiver && !bodyReceiver) return;
                 var collision = MakeCollision(pair, self, other, phase, flip);
                 if (ownReceiver) Deliver(go, name, typeof(Collision2D), collision);
-                if (rbGo != null && rbGo != go && rbGo.activeInHierarchy) Deliver(rbGo, name, typeof(Collision2D), collision);
+                if (rbGo != null && rbGo != go && rbGo.activeInHierarchy)
+                {
+                    if (Physics2D.s_ReuseCollisionCallbacks && !ReferenceEquals(collision, s_ReusedCollision))
+                    {
+                        s_ReusedCollision.CopyFrom(collision);
+                        collision = s_ReusedCollision;
+                    }
+                    else if (!Physics2D.s_ReuseCollisionCallbacks && ReferenceEquals(collision, s_ReusedCollision))
+                    {
+                        collision = collision.Clone();
+                    }
+                    Deliver(rbGo, name, typeof(Collision2D), collision);
+                }
             }
         }
 
@@ -2070,6 +2082,8 @@ namespace Unbound.Runtime
             s_DeliverPool.Clear();
             s_ScratchContacts.Clear();
             s_ReusedCollision.ClearReferences();
+            Physics2D.ClearCaches();
+            Physics2DQueries.ClearCaches();
         }
 
         static Func<MonoBehaviour, object, object> LookupCall(Type type, string name, Type argumentType)

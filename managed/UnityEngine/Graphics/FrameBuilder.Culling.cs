@@ -175,24 +175,8 @@ namespace Unbound.Runtime
                 int camCount = s_SkipRenderCameras.Count;
                 if (camCount == 0) return;
 
-                // Match Render() camera ordering (offscreen cameras first, each group sorted by depth)
-                // without allocating a comparator closure.
-                if (camCount > 1)
-                {
-                    int insertAt = 0;
-                    for (int i = 0; i < camCount; i++)
-                    {
-                        var c = s_SkipRenderCameras[i];
-                        if (!c.RendersOffscreen) continue;
-                        if (i != insertAt)
-                        {
-                            for (int j = i; j > insertAt; j--)
-                                s_SkipRenderCameras[j] = s_SkipRenderCameras[j - 1];
-                            s_SkipRenderCameras[insertAt] = c;
-                        }
-                        insertAt++;
-                    }
-                }
+                // Match Render() camera ordering (offscreen cameras first, each group stably sorted by depth).
+                PartitionOffscreenCamerasFirst(s_SkipRenderCameras);
 
                 bool isSrp = GraphicsSettings.currentRenderPipeline != null;
                 var previousCamera = Camera.current;

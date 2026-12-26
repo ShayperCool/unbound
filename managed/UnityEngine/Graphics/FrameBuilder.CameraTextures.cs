@@ -540,6 +540,9 @@ namespace Unbound.Runtime
             s_ContextPool.Clear();
             s_DrawItemListPool.Clear();
             s_ListScratchPool.Clear();
+            s_CameraListPool.Clear();
+            s_ImageEffectListPool.Clear();
+            s_CameraTemporariesPool.Clear();
             s_ActiveListScratch = null;
             s_SinglePassTagArrays.Clear();
             s_MultiPassTagScratch = Array.Empty<string>();

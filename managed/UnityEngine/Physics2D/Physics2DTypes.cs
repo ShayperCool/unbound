@@ -234,6 +234,52 @@ namespace UnityEngine
             m_CollisionContactCount = 0;
         }
 
+        internal void CopyFrom(Collision2D source)
+        {
+            m_CollisionEnabled = source.m_CollisionEnabled;
+            m_CollisionCollider = source.m_CollisionCollider;
+            m_CollisionOtherCollider = source.m_CollisionOtherCollider;
+            m_CollisionRigidbody = source.m_CollisionRigidbody;
+            m_CollisionOtherRigidbody = source.m_CollisionOtherRigidbody;
+            m_CollisionRelativeVelocity = source.m_CollisionRelativeVelocity;
+            m_CollisionContactCache = null;
+            int count = source.m_CollisionContactCount;
+            if (count == 0)
+            {
+                if (m_CollisionContacts != null && m_CollisionContactCount > 0)
+                    Array.Clear(m_CollisionContacts, 0, m_CollisionContactCount);
+                m_CollisionContacts ??= Array.Empty<ContactPoint2D>();
+                m_CollisionContactCount = 0;
+            }
+            else
+            {
+                if (m_CollisionContacts == null || m_CollisionContacts.Length < count)
+                    m_CollisionContacts = new ContactPoint2D[Math.Max(4, count)];
+                else if (m_CollisionContactCount > count)
+                    Array.Clear(m_CollisionContacts, count, m_CollisionContactCount - count);
+                Array.Copy(source.m_CollisionContacts, 0, m_CollisionContacts, 0, count);
+                m_CollisionContactCount = count;
+            }
+        }
+
+        internal Collision2D Clone()
+        {
+            int count = m_CollisionContactCount;
+            var contacts = count > 0 ? new ContactPoint2D[count] : Array.Empty<ContactPoint2D>();
+            if (count > 0) Array.Copy(m_CollisionContacts, 0, contacts, 0, count);
+            return new Collision2D
+            {
+                m_CollisionEnabled = m_CollisionEnabled,
+                m_CollisionCollider = m_CollisionCollider,
+                m_CollisionOtherCollider = m_CollisionOtherCollider,
+                m_CollisionRigidbody = m_CollisionRigidbody,
+                m_CollisionOtherRigidbody = m_CollisionOtherRigidbody,
+                m_CollisionRelativeVelocity = m_CollisionRelativeVelocity,
+                m_CollisionContacts = contacts,
+                m_CollisionContactCount = count,
+            };
+        }
+
         public Collider2D collider => m_CollisionCollider;
         public Collider2D otherCollider => m_CollisionOtherCollider;
         public Rigidbody2D rigidbody => m_CollisionRigidbody;

@@ -567,11 +567,28 @@ namespace Unbound.Runtime
         }
 
         static readonly Stack<List<Camera>> s_CameraListPool = new Stack<List<Camera>>(4);
-        static readonly Comparison<Camera> s_CompareRenderCameras = static (a, b) =>
+
+        /// <summary>Stably partitions offscreen cameras (<see cref="Camera.RendersOffscreen"/>)
+        /// ahead of screen cameras while preserving the depth-and-enabling order returned by
+        /// <see cref="Camera.CollectActiveInto"/>, with zero managed allocations.</summary>
+        static void PartitionOffscreenCamerasFirst(List<Camera> cameras)
         {
-            int rt = b.RendersOffscreen.CompareTo(a.RendersOffscreen);
-            return rt != 0 ? rt : a.depth.CompareTo(b.depth);
-        };
+            int count = cameras.Count;
+            if (count <= 1) return;
+            int insertAt = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var c = cameras[i];
+                if (!c.RendersOffscreen) continue;
+                if (i != insertAt)
+                {
+                    for (int j = i; j > insertAt; j--)
+                        cameras[j] = cameras[j - 1];
+                    cameras[insertAt] = c;
+                }
+                insertAt++;
+            }
+        }
 
         static List<Camera> RentCameraList() =>
             s_CameraListPool.Count > 0 ? s_CameraListPool.Pop() : new List<Camera>(8);
@@ -628,8 +645,7 @@ namespace Unbound.Runtime
                 }
                 if (!screen && GraphicsSettings.currentRenderPipeline != null)
                     WarnOnDemandPipelineOnce();
-                if (cameras.Count > 1)
-                    cameras.Sort(s_CompareRenderCameras);
+                PartitionOffscreenCamerasFirst(cameras);
                 anyCameras = cameras.Count > 0;
                 // A scriptable pipeline renders the cameras itself; else the built-in one does.
                 long tPipe = StageProfile.BeginTimestamp();

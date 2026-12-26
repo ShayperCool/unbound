@@ -1081,6 +1081,12 @@ namespace UnityEngine
         /// script changed). SetParticles' removal order is measured for a contiguous range
         /// only; here the dead slots go highest first, so no pending slot moves (Unbound's
         /// choice, unmeasured).</summary>
+        internal static void ClearWriteScratch()
+        {
+            s_WriteSeenSlots = null;
+            s_WriteDeadSlots = null;
+        }
+
         [ThreadStatic] static HashSet<int> s_WriteSeenSlots;
         [ThreadStatic] static List<int> s_WriteDeadSlots;
 
@@ -1134,7 +1140,7 @@ namespace UnityEngine
         public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size, int offset)
         {
             SyncForWrite();
-            SetParticlesCore(particles.AsSpan(), size, offset);
+            SetParticlesCore(particles.AsReadOnlySpan(), size, offset);
         }
 
         public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size)
@@ -2627,6 +2633,7 @@ namespace Unbound.Runtime
             s_Flushing.Clear();
             s_BirthRequests.Clear();
             s_BirthBatch.Clear();
+            ParticleSystem.ClearWriteScratch();
         }
 
         /// <summary>Whether a stop action waits for the end of the frame's particle update.</summary>

@@ -151,6 +151,12 @@ namespace Unbound.Runtime
             if (pool.Count < 8) pool.Push(scratch);
         }
 
+        internal static void ClearCaches()
+        {
+            s_ScratchPool = null;
+            s_SinglePoint = null;
+        }
+
         static CircleShape PrepareCircle(QueryScratch scratch, float radius)
         {
             var circle = scratch.Circle;

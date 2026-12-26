@@ -403,6 +403,12 @@ namespace UnityEngine
             if (pool.Count < 8) pool.Push(set);
         }
 
+        internal static void ClearCaches()
+        {
+            s_ContactScratchPool = null;
+            s_ColliderSeenPool = null;
+        }
+
         static bool PairPasses(W.Pair pair, Collider2D self, ContactFilter2D filter, bool requireEnabled = false)
         {
             var other = ReferenceEquals(pair.A, self) ? pair.B : pair.A;
@@ -732,7 +738,12 @@ namespace UnityEngine
             return rigidbody.AttachedColliders(true);
         }
 
-        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetColliderContacts(collider1, collider2, contactFilter, contacts);
+        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, ContactPoint2D[] contacts)
+        {
+            if (contacts == null) throw new ArgumentNullException(nameof(contacts));
+            if (collider1 == null || collider2 == null) return 0;
+            return GetColliderContacts(collider1, collider2, contactFilter, contacts);
+        }
         public static int GetContacts(Collider2D collider, ContactPoint2D[] contacts) => GetContacts(collider, new ContactFilter2D().NoFilter(), contacts);
         public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetColliderContacts(collider, null, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, Collider2D[] colliders) => GetContacts(collider, new ContactFilter2D().NoFilter(), colliders);
@@ -741,7 +752,13 @@ namespace UnityEngine
         public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetBodyContacts(rigidbody, contactFilter, contacts);
         public static int GetContacts(Rigidbody2D rigidbody, Collider2D[] colliders) => GetContacts(rigidbody, new ContactFilter2D().NoFilter(), colliders);
         public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, Collider2D[] colliders) => GetBodyContactColliders(rigidbody, contactFilter, colliders);
-        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => GetColliderContacts(collider1, collider2, contactFilter, contacts);
+        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, List<ContactPoint2D> contacts)
+        {
+            if (contacts == null) throw new ArgumentNullException(nameof(contacts));
+            contacts.Clear();
+            if (collider1 == null || collider2 == null) return 0;
+            return GetColliderContacts(collider1, collider2, contactFilter, contacts);
+        }
         public static int GetContacts(Collider2D collider, List<ContactPoint2D> contacts) => GetContacts(collider, new ContactFilter2D().NoFilter(), contacts);
         public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => GetColliderContacts(collider, null, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, List<Collider2D> colliders) => GetContacts(collider, new ContactFilter2D().NoFilter(), colliders);
