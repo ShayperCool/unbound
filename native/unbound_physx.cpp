@@ -36,10 +36,7 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <shared_mutex>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <algorithm>
@@ -1280,6 +1277,8 @@ struct World
 	std::vector<PxContactPairPoint> extractScratch;
 	std::vector<std::pair<uint64_t, float>> broken; // joints broken in the last step, with the force
 	std::vector<struct Vehicle*> vehicles;
+	std::vector<PxVehicleWheels*> vehicleScratch;
+	std::vector<PxVehicleWheelQueryResult> vehicleQueryScratch;
 	std::vector<PxArticulationReducedCoordinate*> articulations;
 	PxBatchQuery* wheelQuery = nullptr;
 	std::vector<PxRaycastQueryResult> wheelResults;
@@ -1791,8 +1790,14 @@ PxVehicleDrivableSurfaceToTireFrictionPairs* friction_pairs()
 
 void update_vehicles( World* world, float dt )
 {
-	std::vector<PxVehicleWheels*> vehicles;
-	std::vector<PxVehicleWheelQueryResult> queries;
+	if ( world->vehicles.empty() )
+	{
+		return;
+	}
+	auto& vehicles = world->vehicleScratch;
+	auto& queries = world->vehicleQueryScratch;
+	vehicles.clear();
+	queries.clear();
 	PxU32 rays = 0;
 	for ( Vehicle* v : world->vehicles )
 	{
@@ -2160,6 +2165,7 @@ UA3_API void ua3_world_destroy( uint32_t id )
 		PxU32 count = world->scene->getNbActors( PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC );
 		std::vector<PxActor*> actors( count );
 		world->scene->getActors( PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC, actors.data(), count );
+		std::vector<PxShape*> shapes;
 		for ( PxActor* actor : actors )
 		{
 			PxRigidActor* rigid = actor->is<PxRigidActor>();
@@ -2167,11 +2173,15 @@ UA3_API void ua3_world_destroy( uint32_t id )
 			{
 				continue;
 			}
-			std::vector<PxShape*> shapes( rigid->getNbShapes() );
-			rigid->getShapes( shapes.data(), static_cast<PxU32>( shapes.size() ) );
-			for ( PxShape* shape : shapes )
+			const PxU32 nbShapes = rigid->getNbShapes();
+			if ( nbShapes > 0 )
 			{
-				forget_shape( nullptr, shape );
+				shapes.resize( nbShapes );
+				rigid->getShapes( shapes.data(), nbShapes );
+				for ( PxU32 i = 0; i < nbShapes; ++i )
+				{
+					forget_shape( nullptr, shapes[i] );
+				}
 			}
 			s_bodies.erase( rigid );
 			rigid->release();
@@ -2283,10 +2293,11 @@ UA3_API int ua3_world_events( uint32_t id, int kind, ua3_pair* out, int capacity
 	}
 	SceneReadGuard sceneLock( world->scene );
 	const std::vector<ua3_pair>& list = world->lists[kind];
-	int count = static_cast<int>( list.size() );
-	for ( int i = 0; i < count && i < capacity; ++i )
+	const int count = static_cast<int>( list.size() );
+	const int toCopy = count < capacity ? count : capacity;
+	if ( out != nullptr && toCopy > 0 )
 	{
-		out[i] = list[i];
+		std::memcpy( out, list.data(), static_cast<size_t>( toCopy ) * sizeof( ua3_pair ) );
 	}
 	return count;
 }
@@ -3515,22 +3526,34 @@ UA3_API void ua3_body_destroy( uint64_t id )
 	}
 	SceneWriteGuard sceneLock( actor->getScene() );
 	World* world = world_of_actor( actor );
-	if ( world != nullptr )
+	if ( world != nullptr && !world->vehicles.empty() )
 	{
-		std::vector<Vehicle*> on( world->vehicles );
-		for ( Vehicle* v : on )
+		size_t i = world->vehicles.size();
+		while ( i > 0 )
 		{
-			if ( v->actor == actor )
+			--i;
+			if ( i < world->vehicles.size() && world->vehicles[i]->actor == actor )
 			{
-				release_vehicle( v );
+				release_vehicle( world->vehicles[i] );
 			}
 		}
 	}
-	std::vector<PxShape*> shapes( actor->getNbShapes() );
-	actor->getShapes( shapes.data(), static_cast<PxU32>( shapes.size() ) );
-	for ( PxShape* shape : shapes )
+	const PxU32 nbShapes = actor->getNbShapes();
+	if ( nbShapes > 0 )
 	{
-		forget_shape( world, shape );
+		PxShape* stackShapes[16];
+		std::vector<PxShape*> heapShapes;
+		PxShape** shapesPtr = stackShapes;
+		if ( nbShapes > 16 )
+		{
+			heapShapes.resize( nbShapes );
+			shapesPtr = heapShapes.data();
+		}
+		actor->getShapes( shapesPtr, nbShapes );
+		for ( PxU32 i = 0; i < nbShapes; ++i )
+		{
+			forget_shape( world, shapesPtr[i] );
+		}
 	}
 	s_bodies.erase( actor );
 	actor->release();
@@ -3852,32 +3875,50 @@ UA3_API void ua3_body_shape_mass( uint64_t id, float* mass, PxVec3* center, PxMa
 		return;
 	}
 	SceneReadGuard sceneLock( body->getScene() );
-	std::vector<PxShape*> shapes( body->getNbShapes() );
-	body->getShapes( shapes.data(), static_cast<PxU32>( shapes.size() ) );
-	std::vector<PxShape*> simulated;
-	std::vector<PxReal> densities;
-	for ( PxShape* shape : shapes )
-	{
-		if ( shape->getFlags() & PxShapeFlag::eSIMULATION_SHAPE )
-		{
-			simulated.push_back( shape );
-			densities.push_back( info( shape ) != nullptr ? info( shape )->density : 1.0f );
-		}
-	}
-	if ( simulated.empty() )
+	const PxU32 nbShapes = body->getNbShapes();
+	if ( nbShapes == 0 )
 	{
 		return;
 	}
+	PxShape* stackShapes[16];
+	PxMassProperties stackParts[16];
+	PxTransform stackPoses[16];
+	std::vector<PxShape*> heapShapes;
+	std::vector<PxMassProperties> heapParts;
+	std::vector<PxTransform> heapPoses;
+	PxShape** shapesPtr = stackShapes;
+	PxMassProperties* partsPtr = stackParts;
+	PxTransform* posesPtr = stackPoses;
+	if ( nbShapes > 16 )
+	{
+		heapShapes.resize( nbShapes );
+		heapParts.resize( nbShapes );
+		heapPoses.resize( nbShapes );
+		shapesPtr = heapShapes.data();
+		partsPtr = heapParts.data();
+		posesPtr = heapPoses.data();
+	}
+	body->getShapes( shapesPtr, nbShapes );
 	// Each shape's mass properties at its own density, summed (the inertia about the common
 	// center of mass).
-	std::vector<PxMassProperties> parts;
-	std::vector<PxTransform> poses;
-	for ( size_t i = 0; i < simulated.size(); ++i )
+	PxU32 partCount = 0;
+	for ( PxU32 i = 0; i < nbShapes; ++i )
 	{
-		parts.push_back( PxRigidBodyExt::computeMassPropertiesFromShapes( &simulated[i], 1 ) * densities[i] );
-		poses.push_back( PxTransform( PxIdentity ) );
+		PxShape* shape = shapesPtr[i];
+		if ( shape->getFlags() & PxShapeFlag::eSIMULATION_SHAPE )
+		{
+			const ShapeInfo* si = info( shape );
+			const PxReal density = si != nullptr ? si->density : 1.0f;
+			partsPtr[partCount] = PxRigidBodyExt::computeMassPropertiesFromShapes( &shape, 1 ) * density;
+			posesPtr[partCount] = PxTransform( PxIdentity );
+			++partCount;
+		}
 	}
-	PxMassProperties properties = PxMassProperties::sum( parts.data(), poses.data(), static_cast<PxU32>( parts.size() ) );
+	if ( partCount == 0 )
+	{
+		return;
+	}
+	PxMassProperties properties = PxMassProperties::sum( partsPtr, posesPtr, partCount );
 	*mass = properties.mass;
 	*center = properties.centerOfMass;
 	*inertia = properties.inertiaTensor;
@@ -3929,8 +3970,8 @@ UA3_API int ua3_body_is_awake( uint64_t id )
 	PxScene* scene = actor->getScene();
 	if ( scene == nullptr ) return 0;
 	SceneReadGuard sceneLock( scene );
-	if ( auto* link = actor->is<PxArticulationLink>() ) return !link->getArticulation().isSleeping();
 	if ( auto* body = actor->is<PxRigidDynamic>() ) return !body->isSleeping();
+	if ( auto* link = actor->is<PxArticulationLink>() ) return !link->getArticulation().isSleeping();
 	return 0;
 }
 
@@ -4923,7 +4964,8 @@ UA3_API int ua3_raycast( uint32_t id, ua3_vec3 originIn, ua3_vec3 translationIn,
 	PxHitFlags flags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eFACE_INDEX | PxHitFlag::eUV;
 	if ( hitTriggers & QueryMultipleFaces ) flags |= PxHitFlag::eMESH_MULTIPLE;
 	const PxVec3 unitDir = translation / length;
-	if ( closest != 0 )
+	const bool multiple = ( hitTriggers & QueryMultipleFaces ) != 0;
+	if ( closest != 0 && !multiple )
 	{
 		PxRaycastBuffer buffer;
 		ClosestQueryFilter filter;
@@ -4936,9 +4978,8 @@ UA3_API int ua3_raycast( uint32_t id, ua3_vec3 originIn, ua3_vec3 translationIn,
 		if ( hits != nullptr && capacity > 0 ) hits[0] = query_hit( buffer.block, length );
 		return 1;
 	}
-	const bool multiple = (hitTriggers & QueryMultipleFaces) != 0;
     if (multiple) ua3_query_reserve(capacity);
-    CastCollector<PxRaycastHit> buffer(hits, capacity, length, false,
+    CastCollector<PxRaycastHit> buffer(hits, capacity, length, closest != 0,
         multiple ? rayFaceScratch.data() : nullptr, multiple ? static_cast<PxU32>(PxMax(capacity, static_cast<int>(QueryChunkSize))) : QueryChunkSize);
 	QueryFilter filter;
 	filter.hitTriggers = hitTriggerShapes;
@@ -5612,12 +5653,12 @@ UA3_API void ua3_sprung_masses( int count, const ua3_vec3* positions, ua3_vec3 c
 	{
 		return;
 	}
-	std::vector<PxVec3> p( static_cast<size_t>( count ) );
+	PxVec3 p[PX_MAX_NB_WHEELS];
 	for ( int i = 0; i < count; ++i )
 	{
 		p[i] = positions[i];
 	}
-	PxVehicleComputeSprungMasses( static_cast<PxU32>( count ), p.data(), centreIn, mass, 1, masses );
+	PxVehicleComputeSprungMasses( static_cast<PxU32>( count ), p, centreIn, mass, 1, masses );
 }
 
 // Frozen rotations (Unity's FreezeRotationX/Y/Z: lock bits 8, 16, 32) also make the inertia about
@@ -5869,10 +5910,11 @@ UA3_API int ua3_cct_hits( uint64_t id, ua3_cct_hit* out, int capacity )
 		return 0;
 	}
 	SceneReadGuard sceneLock( c->world != nullptr ? c->world->scene : nullptr );
-	int count = static_cast<int>( c->hits.size() );
-	for ( int i = 0; i < count && i < capacity; ++i )
+	const int count = static_cast<int>( c->hits.size() );
+	const int toCopy = count < capacity ? count : capacity;
+	if ( out != nullptr && toCopy > 0 )
 	{
-		out[i] = c->hits[i];
+		std::memcpy( out, c->hits.data(), static_cast<size_t>( toCopy ) * sizeof( ua3_cct_hit ) );
 	}
 	return count;
 }
