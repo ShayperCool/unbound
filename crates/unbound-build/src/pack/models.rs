@@ -16,7 +16,7 @@ pub(crate) struct EncodedUmesh {
 }
 
 /// Encodes an already-imported 3D model into a binary `.umesh` container (synthesized Unity
-/// documents + per-mesh binary geometry payloads).
+/// documents + per-mesh binary geometry payloads) for standalone disk/bundle storage.
 ///
 /// When `skip_if_empty_docs` is true (used by iOS), returns `Ok(None)` if
 /// `unbound_runtime::models::documents` yields an empty document list.
@@ -26,6 +26,31 @@ pub(crate) fn encode_imported_model_umesh(
     imported: &unbound_assets::model::ImportedModel,
     db: &unbound_project::AssetDb,
     skip_if_empty_docs: bool,
+) -> Result<Option<EncodedUmesh>> {
+    encode_imported_model_umesh_with_mode(guid, unity_path, imported, db, skip_if_empty_docs, false)
+}
+
+/// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v5 container
+/// (`CHUNK_CODEC_RAW` + lossless `UMB3`) so enclosing APK ZIP DEFLATE compresses once without
+/// `DEFLATE(LZ4HC)` double-compression or extra runtime decompression passes.
+#[allow(dead_code)] // Called by Android APK packaging (`build_android.rs`).
+pub(crate) fn encode_imported_model_umesh_for_zip_archive(
+    guid: Guid,
+    unity_path: &str,
+    imported: &unbound_assets::model::ImportedModel,
+    db: &unbound_project::AssetDb,
+    skip_if_empty_docs: bool,
+) -> Result<Option<EncodedUmesh>> {
+    encode_imported_model_umesh_with_mode(guid, unity_path, imported, db, skip_if_empty_docs, true)
+}
+
+fn encode_imported_model_umesh_with_mode(
+    guid: Guid,
+    unity_path: &str,
+    imported: &unbound_assets::model::ImportedModel,
+    db: &unbound_project::AssetDb,
+    skip_if_empty_docs: bool,
+    for_zip_archive: bool,
 ) -> Result<Option<EncodedUmesh>> {
     let docs = unbound_runtime::models::documents(guid, unity_path, imported, db);
     if skip_if_empty_docs && docs.is_empty() {
@@ -56,7 +81,11 @@ pub(crate) fn encode_imported_model_umesh(
             })?;
         mesh_payloads.push(payload);
     }
-    let bytes = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
+    let bytes = if for_zip_archive {
+        unbound_bundle::umesh::encode_for_zip_archive(main_file_id, &docs_blob, &mesh_payloads)?
+    } else {
+        unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?
+    };
     Ok(Some(EncodedUmesh {
         main_file_id,
         bytes,
@@ -146,6 +175,28 @@ mod tests {
                 !unbound_bundle::umesh::read_mesh_payload(&encoded.bytes, i)
                     .expect("mesh payload")
                     .is_empty()
+            );
+        }
+
+        let encoded_zip = encode_imported_model_umesh_for_zip_archive(
+            guid,
+            "Assets/Tri.obj",
+            &imported,
+            &db,
+            true,
+        )
+        .expect("encode zip umesh")
+        .expect("non-empty docs");
+        assert_eq!(encoded_zip.main_file_id, encoded.main_file_id);
+        assert_eq!(
+            unbound_bundle::umesh::read_docs_blob(&encoded_zip.bytes).expect("zip docs blob"),
+            unbound_bundle::umesh::read_docs_blob(&encoded.bytes).expect("docs blob")
+        );
+        for i in 0..imported.meshes.len() {
+            assert_eq!(
+                unbound_bundle::umesh::read_mesh_payload(&encoded_zip.bytes, i)
+                    .expect("zip mesh payload"),
+                unbound_bundle::umesh::read_mesh_payload(&encoded.bytes, i).expect("mesh payload")
             );
         }
     }
