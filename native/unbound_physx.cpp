@@ -715,10 +715,11 @@ enum : PxU32
 
 inline size_t mix_ptr_hash( uintptr_t v )
 {
-	v ^= v >> 33;
-	v *= 0xff51afd7ed558ccdULL;
-	v ^= v >> 33;
-	return static_cast<size_t>( v );
+	uint64_t h = static_cast<uint64_t>( v );
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return static_cast<size_t>( h );
 }
 
 // Open-addressed power-of-2 pointer set avoiding per-node heap allocations and prime modulo
@@ -843,6 +844,7 @@ public:
 	template <typename Fn>
 	void for_each( Fn&& fn ) const
 	{
+		if ( m_size == 0 ) return;
 		for ( uintptr_t key : m_slots )
 		{
 			if ( key > 1 ) fn( reinterpret_cast<T*>( key ) );
@@ -969,6 +971,7 @@ public:
 	template <typename Fn>
 	void erase_if( Fn&& pred )
 	{
+		if ( m_size == 0 ) return;
 		for ( Entry& e : m_slots )
 		{
 			if ( e.key > 1 && pred( reinterpret_cast<K*>( e.key ), e.value ) )
@@ -4813,7 +4816,7 @@ public:
 	PxQueryHitType::Enum postFilter( const PxFilterData&, const PxQueryHit& hit ) override
 	{
 		const float d = static_cast<const PxLocationHit&>( hit ).distance;
-		if ( d <= 0.0f || d >= bestDistance )
+		if ( !( d > 0.0f && d < bestDistance ) )
 		{
 			return PxQueryHitType::eNONE;
 		}
