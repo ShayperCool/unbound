@@ -76,6 +76,9 @@ const MAX_HEAVY_MODELS: usize = 2;
 
 /// Maximum in-memory model LRU budget held temporarily during Phase 4 YAML flattening (dropped as
 /// soon as Phase 4 ends).
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const PHASE4_MODEL_LRU_BYTES: usize = 16 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PHASE4_MODEL_LRU_BYTES: usize = 32 << 20;
 
 /// Maximum number of per-asset error samples retained in [`PrewarmReport::sample_errors`].
@@ -645,11 +648,12 @@ impl<'a> PrewarmEngine<'a> {
             ));
         }
 
-        // Partition assets into worklists in a single pass over `AssetDb`.
+        // Partition assets into worklists in a single pass over `AssetDb`. Meta paths are computed
+        // lazily per worker rather than stored alongside every asset path to halve worklist RAM.
         let mut script_assets: Vec<(String, PathBuf)> = Vec::new();
-        let mut texture_assets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-        let mut model_assets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-        let mut audio_assets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+        let mut texture_assets: Vec<(String, PathBuf)> = Vec::new();
+        let mut model_assets: Vec<(String, PathBuf)> = Vec::new();
+        let mut audio_assets: Vec<(String, PathBuf)> = Vec::new();
         let mut scene_assets: Vec<(String, PathBuf)> = Vec::new();
         let mut prefab_assets: Vec<(String, PathBuf)> = Vec::new();
         let mut large_asset_files: Vec<(String, PathBuf)> = Vec::new();
@@ -672,8 +676,7 @@ impl<'a> PrewarmEngine<'a> {
                     script_assets.push((asset.path.clone(), asset.file.clone()));
                 }
                 "texture" => {
-                    let meta = meta_path_for(&asset.file);
-                    texture_assets.push((asset.path.clone(), asset.file.clone(), meta));
+                    texture_assets.push((asset.path.clone(), asset.file.clone()));
                 }
                 "model" => {
                     let is_supported =
@@ -683,16 +686,15 @@ impl<'a> PrewarmEngine<'a> {
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| {
                                 unbound_assets::model::EXTENSIONS
-                                    .contains(&e.to_ascii_lowercase().as_str())
+                                    .iter()
+                                    .any(|ext| e.eq_ignore_ascii_case(ext))
                             });
                     if is_supported {
-                        let meta = meta_path_for(&asset.file);
-                        model_assets.push((asset.path.clone(), asset.file.clone(), meta));
+                        model_assets.push((asset.path.clone(), asset.file.clone()));
                     }
                 }
                 "audio" => {
-                    let meta = meta_path_for(&asset.file);
-                    audio_assets.push((asset.path.clone(), asset.file.clone(), meta));
+                    audio_assets.push((asset.path.clone(), asset.file.clone()));
                 }
                 "scene" => {
                     scene_assets.push((asset.path.clone(), asset.file.clone()));
@@ -729,16 +731,12 @@ impl<'a> PrewarmEngine<'a> {
                 .entry(scene.path.to_ascii_lowercase())
                 .or_insert(len);
         }
-        scene_assets.sort_by(|a, b| {
-            let pa = priority_order
+        scene_assets.sort_by_cached_key(|a| {
+            let p = priority_order
                 .get(&a.0.to_ascii_lowercase())
                 .copied()
                 .unwrap_or(usize::MAX);
-            let pb = priority_order
-                .get(&b.0.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(usize::MAX);
-            pa.cmp(&pb).then_with(|| a.0.cmp(&b.0))
+            (p, a.0.clone())
         });
 
         // Discover Play-mode sprite atlases (ordering masters before variants).
@@ -772,6 +770,7 @@ impl<'a> PrewarmEngine<'a> {
                 }
             }
         }
+        drop(priority_order);
         for item in prefab_assets
             .into_iter()
             .chain(large_asset_files.into_iter())
@@ -840,6 +839,7 @@ impl<'a> PrewarmEngine<'a> {
             tracing::warn!("cannot save script class cache after prewarm: {err:#}");
         }
         let indexing_stats = indexing_counters.finish(script_assets.len(), phase1_start);
+        drop(class_cache);
         drop(script_assets);
 
         if !self.progress.wait_if_paused() {
@@ -888,11 +888,12 @@ impl<'a> PrewarmEngine<'a> {
             ..TextureImporter::default()
         };
 
-        let process_texture = |(asset_path, file, meta, _): &(String, PathBuf, PathBuf, u64)| {
+        let process_texture = |(asset_path, file, _): &(String, PathBuf, u64)| {
             if !self.progress.wait_if_paused() {
                 return;
             }
-            match imports.prewarm_traced(&tex_importer, file, meta, false) {
+            let meta = meta_path_for(file);
+            match imports.prewarm_traced(&tex_importer, file, &meta, false) {
                 Ok((tex, _, Outcome::Hit)) => {
                     drop(tex);
                     self.record_hit(&tex_counters, asset_path);
@@ -914,10 +915,10 @@ impl<'a> PrewarmEngine<'a> {
         };
 
         let tex_total = texture_assets.len();
-        let mut normal_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
-        let mut medium_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
-        let mut ultra_heavy_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
-        for (asset_path, file, meta) in texture_assets {
+        let mut normal_textures: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut medium_textures: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut ultra_heavy_textures: Vec<(String, PathBuf, u64)> = Vec::new();
+        for (asset_path, file) in texture_assets {
             let size = std::fs::metadata(&file).map_or(0, |m| m.len());
             let is_hdr = file
                 .extension()
@@ -926,17 +927,17 @@ impl<'a> PrewarmEngine<'a> {
             if size >= ULTRA_HEAVY_TEXTURE_BYTES
                 || (is_hdr && size >= ULTRA_HEAVY_HDR_TEXTURE_BYTES)
             {
-                ultra_heavy_textures.push((asset_path, file, meta, size));
+                ultra_heavy_textures.push((asset_path, file, size));
             } else if size >= MEDIUM_TEXTURE_BYTES || is_hdr {
-                medium_textures.push((asset_path, file, meta, size));
+                medium_textures.push((asset_path, file, size));
             } else {
-                normal_textures.push((asset_path, file, meta, size));
+                normal_textures.push((asset_path, file, size));
             }
         }
         // Longest-Processing-Time (LPT) order inside every lane avoids late single-asset stragglers.
-        normal_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
-        medium_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
-        ultra_heavy_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        normal_textures.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        medium_textures.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        ultra_heavy_textures.sort_unstable_by(|a, b| b.2.cmp(&a.2));
 
         pool.install(|| {
             normal_textures.par_iter().for_each(&process_texture);
@@ -1032,6 +1033,7 @@ impl<'a> PrewarmEngine<'a> {
             }
         }
         let sprite_atlases_stats = atlas_counters.finish(atlas_total, atlas_start);
+        drop(tex_importer);
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
@@ -1055,11 +1057,12 @@ impl<'a> PrewarmEngine<'a> {
         let model_counters = PhaseCounters::default();
         let model_importer = ModelImporter::for_release(&self.project.version)
             .with_installation(&self.project.install.data);
-        let process_model = |(asset_path, file, meta): &(String, PathBuf, PathBuf)| {
+        let process_model = |(asset_path, file): &(String, PathBuf)| {
             if !self.progress.wait_if_paused() {
                 return;
             }
-            match imports.prewarm_traced(&model_importer, file, meta, true) {
+            let meta = meta_path_for(file);
+            match imports.prewarm_traced(&model_importer, file, &meta, true) {
                 Ok((model, _, Outcome::Hit)) => {
                     drop(model);
                     self.record_hit(&model_counters, asset_path);
@@ -1077,7 +1080,7 @@ impl<'a> PrewarmEngine<'a> {
 
         let model_total = model_assets.len();
         let (heavy_models, normal_models): (Vec<_>, Vec<_>) =
-            model_assets.into_iter().partition(|(_, file, _)| {
+            model_assets.into_iter().partition(|(_, file)| {
                 std::fs::metadata(file).is_ok_and(|m| m.len() >= HEAVY_MODEL_BYTES)
             });
         pool.install(|| {
@@ -1121,57 +1124,58 @@ impl<'a> PrewarmEngine<'a> {
         };
         let audio_meta = Mutex::new(AudioMetaCache::load(&imports_dir));
         pool.install(|| {
-            audio_assets
-                .par_iter()
-                .for_each(|(asset_path, file, meta)| {
-                    if !self.progress.wait_if_paused() {
+            audio_assets.par_iter().for_each(|(asset_path, file)| {
+                if !self.progress.wait_if_paused() {
+                    return;
+                }
+                let meta = meta_path_for(file);
+                let key = match imports.entry_key(&audio_importer, file, &meta) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        self.record_failed(&audio_counters, &sample_errors, asset_path, &err);
                         return;
                     }
-                    let key = match imports.entry_key(&audio_importer, file, meta) {
-                        Ok(k) => k,
-                        Err(err) => {
-                            self.record_failed(&audio_counters, &sample_errors, asset_path, &err);
-                            return;
-                        }
-                    };
-                    let blob_exists = imports.has_blob(AudioImporter::KIND, &key);
-                    let meta_exists = audio_meta
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .contains(&key);
-                    if blob_exists && meta_exists {
-                        self.record_hit(&audio_counters, asset_path);
-                        return;
-                    }
-                    match imports.get_or_import_traced(&audio_importer, file, meta) {
-                        Ok((imported, outcome)) => {
-                            let info = audio_clip_info_from_imported(&imported);
-                            drop(imported);
-                            audio_meta
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(key.clone(), info);
-                            match outcome {
-                                Outcome::Hit if blob_exists => {
-                                    self.record_hit(&audio_counters, asset_path);
-                                }
-                                Outcome::Hit | Outcome::Imported => {
-                                    let bytes =
-                                        imports.blob_size(AudioImporter::KIND, &key).unwrap_or(0);
-                                    self.record_imported(&audio_counters, asset_path, bytes);
-                                }
+                };
+                let blob_exists = imports.has_blob(AudioImporter::KIND, &key);
+                let meta_exists = audio_meta
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&key);
+                if blob_exists && meta_exists {
+                    self.record_hit(&audio_counters, asset_path);
+                    return;
+                }
+                match imports.get_or_import_traced(&audio_importer, file, &meta) {
+                    Ok((imported, outcome)) => {
+                        let info = audio_clip_info_from_imported(&imported);
+                        drop(imported);
+                        audio_meta
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(key.clone(), info);
+                        match outcome {
+                            Outcome::Hit if blob_exists => {
+                                self.record_hit(&audio_counters, asset_path);
+                            }
+                            Outcome::Hit | Outcome::Imported => {
+                                let bytes =
+                                    imports.blob_size(AudioImporter::KIND, &key).unwrap_or(0);
+                                self.record_imported(&audio_counters, asset_path, bytes);
                             }
                         }
-                        Err(err) => {
-                            self.record_failed(&audio_counters, &sample_errors, asset_path, &err);
-                        }
                     }
-                });
+                    Err(err) => {
+                        self.record_failed(&audio_counters, &sample_errors, asset_path, &err);
+                    }
+                }
+            });
         });
         if let Err(err) = audio_meta.lock().unwrap_or_else(|p| p.into_inner()).save() {
             tracing::warn!("cannot save audio metadata cache after prewarm: {err:#}");
         }
         let audio_stats = audio_counters.finish(audio_assets.len(), audio_start);
+        drop(audio_meta);
+        drop(audio_importer);
         drop(audio_assets);
         if let Err(err) = imports.save() {
             tracing::warn!("cannot save import cache index after models & audio: {err:#}");
@@ -1428,6 +1432,8 @@ impl<'a> PrewarmEngine<'a> {
 
         drop(phase4_models);
         drop(loader);
+        drop(priority_yaml);
+        drop(other_yaml);
         if let Err(err) = imports_arc.save() {
             tracing::warn!("cannot save import cache index after yaml docs: {err:#}");
         }

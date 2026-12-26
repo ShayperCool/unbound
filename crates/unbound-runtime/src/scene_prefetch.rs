@@ -23,13 +23,28 @@ use unbound_assets::texture::ImportedTexture;
 use unbound_yaml::Guid;
 
 /// Maximum RAM retained in the transient texture handoff map.
-const MAX_PREFETCH_TEXTURE_BYTES: usize = 96 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_PREFETCH_TEXTURE_BYTES: usize = 32 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_PREFETCH_TEXTURE_BYTES: usize = 64 << 20;
+
 /// Maximum RAM retained in the transient sprite-atlas-page handoff map.
-const MAX_PREFETCH_ATLAS_PAGE_BYTES: usize = 64 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_PREFETCH_ATLAS_PAGE_BYTES: usize = 24 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_PREFETCH_ATLAS_PAGE_BYTES: usize = 32 << 20;
+
 /// Maximum RAM retained in the transient compacted audio PCM handoff map.
-const MAX_PREFETCH_AUDIO_PCM_BYTES: usize = 96 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_PREFETCH_AUDIO_PCM_BYTES: usize = 24 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_PREFETCH_AUDIO_PCM_BYTES: usize = 48 << 20;
+
 /// Maximum RAM retained in the transient pre-flattened document handoff map.
-const MAX_PREFETCH_DOCUMENT_BYTES: usize = 32 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_PREFETCH_DOCUMENT_BYTES: usize = 16 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_PREFETCH_DOCUMENT_BYTES: usize = 24 << 20;
 
 /// Maximum number of YAML files traversed during transitive GUID discovery.
 pub(crate) const MAX_SCAN_FILES: usize = 512;
@@ -97,15 +112,16 @@ impl CancelToken {
 pub(crate) struct ScenePrefetchCache {
     next_generation: AtomicU64,
     cleared_through: Arc<AtomicU64>,
+    insert_seq: u64,
     in_flight: HashMap<u64, Arc<AtomicBool>>,
     cancelled: HashSet<u64>,
-    documents: HashMap<(PathBuf, [u8; 32]), (u64, PrefetchedDocs)>,
+    documents: HashMap<(PathBuf, [u8; 32]), (u64, u64, PrefetchedDocs)>,
     document_bytes: usize,
-    textures: HashMap<String, (u64, ImportedTexture)>,
+    textures: HashMap<String, (u64, u64, ImportedTexture)>,
     texture_bytes: usize,
-    atlas_pages: HashMap<String, (u64, ImportedTexture)>,
+    atlas_pages: HashMap<String, (u64, u64, ImportedTexture)>,
     atlas_page_bytes: usize,
-    audio_pcm: HashMap<String, (u64, PreparedClipPcm)>,
+    audio_pcm: HashMap<String, (u64, u64, PreparedClipPcm)>,
     audio_pcm_bytes: usize,
 }
 
@@ -114,6 +130,7 @@ impl Default for ScenePrefetchCache {
         Self {
             next_generation: AtomicU64::new(0),
             cleared_through: Arc::new(AtomicU64::new(0)),
+            insert_seq: 0,
             in_flight: HashMap::new(),
             cancelled: HashSet::new(),
             documents: HashMap::new(),
@@ -124,6 +141,29 @@ impl Default for ScenePrefetchCache {
             atlas_page_bytes: 0,
             audio_pcm: HashMap::new(),
             audio_pcm_bytes: 0,
+        }
+    }
+}
+
+fn evict_oldest_until<K, V>(
+    map: &mut HashMap<K, (u64, u64, V)>,
+    used_bytes: &mut usize,
+    budget: usize,
+    needed: usize,
+    size_of: impl Fn(&V) -> usize,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    while *used_bytes + needed > budget && !map.is_empty() {
+        let Some(victim) = map
+            .iter()
+            .min_by_key(|(_, (gen_id, seq, _))| (*gen_id, *seq))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some((_, _, removed)) = map.remove(&victim) {
+            *used_bytes = used_bytes.saturating_sub(size_of(&removed));
         }
     }
 }
@@ -162,8 +202,25 @@ impl ScenePrefetchCache {
             || self.cancelled.contains(&generation)
     }
 
+    /// Approximate resident RAM bytes currently held across all transient prefetch maps.
+    #[allow(dead_code)]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.document_bytes + self.texture_bytes + self.atlas_page_bytes + self.audio_pcm_bytes
+    }
+
+    /// Releases all prefetched handoff buffers and shrinks map backing storage.
+    #[allow(dead_code)]
+    pub(crate) fn trim(&mut self) {
+        self.clear(0);
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.insert_seq = self.insert_seq.wrapping_add(1);
+        self.insert_seq
+    }
+
     /// Inserts pre-encoded `YBinary` documents for `(file, root_hash)` if still active and within
-    /// budget.
+    /// budget, evicting oldest entries when needed.
     pub(crate) fn insert_documents(
         &mut self,
         generation: u64,
@@ -174,18 +231,24 @@ impl ScenePrefetchCache {
         if self.is_cancelled(generation) {
             return;
         }
-        let size = docs.bytes.len();
+        let size = estimate_doc_bytes(&docs);
         if size > MAX_PREFETCH_DOCUMENT_BYTES {
             return;
         }
-        if let Some((_, old)) = self.documents.remove(&(file.clone(), root_hash)) {
-            self.document_bytes = self.document_bytes.saturating_sub(old.bytes.len());
+        let key = (file, root_hash);
+        if let Some((_, _, old)) = self.documents.remove(&key) {
+            self.document_bytes = self.document_bytes.saturating_sub(estimate_doc_bytes(&old));
         }
-        if self.document_bytes + size > MAX_PREFETCH_DOCUMENT_BYTES {
-            return;
-        }
+        evict_oldest_until(
+            &mut self.documents,
+            &mut self.document_bytes,
+            MAX_PREFETCH_DOCUMENT_BYTES,
+            size,
+            estimate_doc_bytes,
+        );
+        let seq = self.next_seq();
         self.document_bytes += size;
-        self.documents.insert((file, root_hash), (generation, docs));
+        self.documents.insert(key, (generation, seq, docs));
     }
 
     pub(crate) fn take_documents(
@@ -193,8 +256,16 @@ impl ScenePrefetchCache {
         file: &Path,
         root_hash: &[u8; 32],
     ) -> Option<PrefetchedDocs> {
-        let (_, docs) = self.documents.remove(&(file.to_path_buf(), *root_hash))?;
-        self.document_bytes = self.document_bytes.saturating_sub(docs.bytes.len());
+        if self.documents.is_empty() {
+            return None;
+        }
+        let (_, _, docs) = self.documents.remove(&(file.to_path_buf(), *root_hash))?;
+        self.document_bytes = self
+            .document_bytes
+            .saturating_sub(estimate_doc_bytes(&docs));
+        if self.documents.is_empty() && self.documents.capacity() > 64 {
+            self.documents.shrink_to_fit();
+        }
         Some(docs)
     }
 
@@ -215,23 +286,34 @@ impl ScenePrefetchCache {
         if size > MAX_PREFETCH_TEXTURE_BYTES {
             return;
         }
-        if let Some((_, old)) = self.textures.remove(&entry_key) {
+        if let Some((_, _, old)) = self.textures.remove(&entry_key) {
             self.texture_bytes = self
                 .texture_bytes
                 .saturating_sub(estimate_texture_bytes(&old));
         }
-        if self.texture_bytes + size > MAX_PREFETCH_TEXTURE_BYTES {
-            return;
-        }
+        evict_oldest_until(
+            &mut self.textures,
+            &mut self.texture_bytes,
+            MAX_PREFETCH_TEXTURE_BYTES,
+            size,
+            estimate_texture_bytes,
+        );
+        let seq = self.next_seq();
         self.texture_bytes += size;
-        self.textures.insert(entry_key, (generation, texture));
+        self.textures.insert(entry_key, (generation, seq, texture));
     }
 
     pub(crate) fn take_texture(&mut self, entry_key: &str) -> Option<ImportedTexture> {
-        let (_, texture) = self.textures.remove(entry_key)?;
+        if self.textures.is_empty() {
+            return None;
+        }
+        let (_, _, texture) = self.textures.remove(entry_key)?;
         self.texture_bytes = self
             .texture_bytes
             .saturating_sub(estimate_texture_bytes(&texture));
+        if self.textures.is_empty() && self.textures.capacity() > 64 {
+            self.textures.shrink_to_fit();
+        }
         Some(texture)
     }
 
@@ -252,23 +334,34 @@ impl ScenePrefetchCache {
         if size > MAX_PREFETCH_ATLAS_PAGE_BYTES {
             return;
         }
-        if let Some((_, old)) = self.atlas_pages.remove(&blob) {
+        if let Some((_, _, old)) = self.atlas_pages.remove(&blob) {
             self.atlas_page_bytes = self
                 .atlas_page_bytes
                 .saturating_sub(estimate_texture_bytes(&old));
         }
-        if self.atlas_page_bytes + size > MAX_PREFETCH_ATLAS_PAGE_BYTES {
-            return;
-        }
+        evict_oldest_until(
+            &mut self.atlas_pages,
+            &mut self.atlas_page_bytes,
+            MAX_PREFETCH_ATLAS_PAGE_BYTES,
+            size,
+            estimate_texture_bytes,
+        );
+        let seq = self.next_seq();
         self.atlas_page_bytes += size;
-        self.atlas_pages.insert(blob, (generation, texture));
+        self.atlas_pages.insert(blob, (generation, seq, texture));
     }
 
     pub(crate) fn take_atlas_page(&mut self, blob: &str) -> Option<ImportedTexture> {
-        let (_, texture) = self.atlas_pages.remove(blob)?;
+        if self.atlas_pages.is_empty() {
+            return None;
+        }
+        let (_, _, texture) = self.atlas_pages.remove(blob)?;
         self.atlas_page_bytes = self
             .atlas_page_bytes
             .saturating_sub(estimate_texture_bytes(&texture));
+        if self.atlas_pages.is_empty() && self.atlas_pages.capacity() > 64 {
+            self.atlas_pages.shrink_to_fit();
+        }
         Some(texture)
     }
 
@@ -289,23 +382,34 @@ impl ScenePrefetchCache {
         if size > MAX_PREFETCH_AUDIO_PCM_BYTES {
             return;
         }
-        if let Some((_, old)) = self.audio_pcm.remove(&entry_key) {
+        if let Some((_, _, old)) = self.audio_pcm.remove(&entry_key) {
             self.audio_pcm_bytes = self
                 .audio_pcm_bytes
                 .saturating_sub(estimate_pcm_bytes(&old));
         }
-        if self.audio_pcm_bytes + size > MAX_PREFETCH_AUDIO_PCM_BYTES {
-            return;
-        }
+        evict_oldest_until(
+            &mut self.audio_pcm,
+            &mut self.audio_pcm_bytes,
+            MAX_PREFETCH_AUDIO_PCM_BYTES,
+            size,
+            estimate_pcm_bytes,
+        );
+        let seq = self.next_seq();
         self.audio_pcm_bytes += size;
-        self.audio_pcm.insert(entry_key, (generation, pcm));
+        self.audio_pcm.insert(entry_key, (generation, seq, pcm));
     }
 
     pub(crate) fn take_audio_pcm(&mut self, entry_key: &str) -> Option<PreparedClipPcm> {
-        let (_, pcm) = self.audio_pcm.remove(entry_key)?;
+        if self.audio_pcm.is_empty() {
+            return None;
+        }
+        let (_, _, pcm) = self.audio_pcm.remove(entry_key)?;
         self.audio_pcm_bytes = self
             .audio_pcm_bytes
             .saturating_sub(estimate_pcm_bytes(&pcm));
+        if self.audio_pcm.is_empty() && self.audio_pcm.capacity() > 64 {
+            self.audio_pcm.shrink_to_fit();
+        }
         Some(pcm)
     }
 
@@ -317,12 +421,16 @@ impl ScenePrefetchCache {
             self.cleared_through.store(current, Ordering::SeqCst);
             self.cancelled.clear();
             self.documents.clear();
+            self.documents.shrink_to_fit();
             self.document_bytes = 0;
             self.textures.clear();
+            self.textures.shrink_to_fit();
             self.texture_bytes = 0;
             self.atlas_pages.clear();
+            self.atlas_pages.shrink_to_fit();
             self.atlas_page_bytes = 0;
             self.audio_pcm.clear();
+            self.audio_pcm.shrink_to_fit();
             self.audio_pcm_bytes = 0;
             return;
         }
@@ -330,40 +438,59 @@ impl ScenePrefetchCache {
             flag.store(true, Ordering::Release);
             self.cancelled.insert(generation);
         }
-        self.documents.retain(|_, (g, _)| *g != generation);
-        self.document_bytes = self.documents.values().map(|(_, d)| d.bytes.len()).sum();
-        self.textures.retain(|_, (g, _)| *g != generation);
+        self.documents.retain(|_, (g, _, _)| *g != generation);
+        self.document_bytes = self
+            .documents
+            .values()
+            .map(|(_, _, d)| estimate_doc_bytes(d))
+            .sum();
+        self.textures.retain(|_, (g, _, _)| *g != generation);
         self.texture_bytes = self
             .textures
             .values()
-            .map(|(_, t)| estimate_texture_bytes(t))
+            .map(|(_, _, t)| estimate_texture_bytes(t))
             .sum();
-        self.atlas_pages.retain(|_, (g, _)| *g != generation);
+        self.atlas_pages.retain(|_, (g, _, _)| *g != generation);
         self.atlas_page_bytes = self
             .atlas_pages
             .values()
-            .map(|(_, t)| estimate_texture_bytes(t))
+            .map(|(_, _, t)| estimate_texture_bytes(t))
             .sum();
-        self.audio_pcm.retain(|_, (g, _)| *g != generation);
+        self.audio_pcm.retain(|_, (g, _, _)| *g != generation);
         self.audio_pcm_bytes = self
             .audio_pcm
             .values()
-            .map(|(_, p)| estimate_pcm_bytes(p))
+            .map(|(_, _, p)| estimate_pcm_bytes(p))
             .sum();
     }
 }
 
+fn estimate_doc_bytes(docs: &PrefetchedDocs) -> usize {
+    let deps_bytes: usize = docs
+        .deps
+        .iter()
+        .map(|dep| {
+            std::mem::size_of::<PrefetchedDocDep>()
+                + match dep {
+                    PrefetchedDocDep::Missing { .. } => 0,
+                    PrefetchedDocDep::File { path, .. } => path.as_os_str().len(),
+                }
+        })
+        .sum();
+    docs.bytes.len() + deps_bytes
+}
+
 fn estimate_texture_bytes(texture: &ImportedTexture) -> usize {
-    let mips: usize = texture.mips.iter().map(|m| m.data.len()).sum();
+    let mips: usize = texture.mips.iter().map(|m| m.data.capacity()).sum();
     let bc7: usize = texture
         .bc7
         .as_ref()
-        .map_or(0, |levels| levels.iter().map(|b| b.len()).sum());
+        .map_or(0, |levels| levels.iter().map(|b| b.capacity()).sum());
     let blocks: usize = texture
         .blocks
         .as_ref()
-        .map_or(0, |b| b.mips.iter().map(|m| m.len()).sum());
-    let crunched: usize = texture.crunched.as_ref().map_or(0, |c| c.data.len());
+        .map_or(0, |b| b.mips.iter().map(|m| m.capacity()).sum());
+    let crunched: usize = texture.crunched.as_ref().map_or(0, |c| c.data.capacity());
     mips + bc7 + blocks + crunched + 1024
 }
 
@@ -422,6 +549,11 @@ const REF_PREFAB_META: u8 = 1 << 2;
 
 /// Maximum number of per-file YAML GUID scan entries kept in [`YamlGuidCache`].
 const MAX_YAML_GUID_CACHE_ENTRIES: usize = 8192;
+/// Maximum resident RAM bytes kept in [`YamlGuidCache`].
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_YAML_GUID_CACHE_BYTES: usize = 4 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_YAML_GUID_CACHE_BYTES: usize = 8 << 20;
 
 #[derive(Clone)]
 struct CachedYamlGuids {
@@ -432,25 +564,70 @@ struct CachedYamlGuids {
     refs: Arc<[(Guid, u8)]>,
 }
 
+struct StoredYamlGuids {
+    entry: CachedYamlGuids,
+    approx_bytes: usize,
+    last_use: AtomicU64,
+}
+
+#[derive(Default)]
+struct YamlGuidCacheInner {
+    entries: FxHashMap<PathBuf, StoredYamlGuids>,
+    total_bytes: usize,
+}
+
 /// Stamped per-file cache of external `guid:` references discovered in Unity YAML files.
 ///
 /// Keyed by file path and validated against `(mtime_ns, size, ino)` so repeated `assets-prefetch`
 /// and `scene-prefetch` calls reuse scanned dependency edges without re-reading or re-scanning
 /// unchanged YAML files from disk, while immediately refreshing any modified file.
-#[derive(Default)]
 pub(crate) struct YamlGuidCache {
-    entries: RwLock<FxHashMap<PathBuf, CachedYamlGuids>>,
+    inner: RwLock<YamlGuidCacheInner>,
+    tick: AtomicU64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for YamlGuidCache {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(YamlGuidCacheInner::default()),
+            tick: AtomicU64::new(0),
+            max_entries: MAX_YAML_GUID_CACHE_ENTRIES,
+            max_bytes: MAX_YAML_GUID_CACHE_BYTES,
+        }
+    }
 }
 
 impl YamlGuidCache {
+    #[cfg(test)]
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: RwLock::new(YamlGuidCacheInner::default()),
+            tick: AtomicU64::new(0),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn entry_bytes(file: &Path, entry: &CachedYamlGuids) -> usize {
+        std::mem::size_of::<PathBuf>()
+            + file.as_os_str().len()
+            + std::mem::size_of::<StoredYamlGuids>()
+            + entry.refs.len() * std::mem::size_of::<(Guid, u8)>()
+    }
+
     fn get(&self, file: &Path, mtime_ns: u128, size: u64, ino: u64) -> Option<CachedYamlGuids> {
         if mtime_ns == 0 {
             return None;
         }
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(file)?;
-        if entry.mtime_ns == mtime_ns && entry.size == size && entry.ino == ino {
-            Some(entry.clone())
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let stored = guard.entries.get(file)?;
+        if stored.entry.mtime_ns == mtime_ns && stored.entry.size == size && stored.entry.ino == ino
+        {
+            let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+            stored.last_use.store(now, Ordering::Relaxed);
+            Some(stored.entry.clone())
         } else {
             None
         }
@@ -460,16 +637,72 @@ impl YamlGuidCache {
         if entry.mtime_ns == 0 {
             return;
         }
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_YAML_GUID_CACHE_ENTRIES && !guard.contains_key(&file) {
-            guard.clear();
+        let approx_bytes = Self::entry_bytes(&file, &entry);
+        if approx_bytes > self.max_bytes {
+            return;
         }
-        guard.insert(file, entry);
+        let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.entries.remove(&file) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        if guard.entries.len() >= self.max_entries
+            || guard.total_bytes + approx_bytes > self.max_bytes
+        {
+            let target_entries = (self.max_entries * 3 / 4).min(self.max_entries.saturating_sub(1));
+            let target_bytes =
+                (self.max_bytes * 3 / 4).min(self.max_bytes.saturating_sub(approx_bytes));
+            let mut order: Vec<(u64, PathBuf)> = guard
+                .entries
+                .iter()
+                .map(|(k, v)| (v.last_use.load(Ordering::Relaxed), k.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(ts, _)| *ts);
+            for (_, victim) in order {
+                if guard.entries.len() <= target_entries && guard.total_bytes <= target_bytes {
+                    break;
+                }
+                if let Some(removed) = guard.entries.remove(&victim) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+                }
+            }
+        }
+        guard.total_bytes += approx_bytes;
+        guard.entries.insert(
+            file,
+            StoredYamlGuids {
+                entry,
+                approx_bytes,
+                last_use: AtomicU64::new(now),
+            },
+        );
+    }
+
+    /// Drops all cached YAML GUID scan entries and releases map backing memory.
+    #[allow(dead_code)]
+    pub(crate) fn trim(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.entries.clear();
+        guard.entries.shrink_to_fit();
+        guard.total_bytes = 0;
+    }
+
+    /// Approximate resident RAM bytes currently held by cached YAML GUID scans.
+    #[allow(dead_code)]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -632,6 +865,40 @@ pub(crate) fn discover_referenced_guids_from_roots(
     discover_referenced_guids_from_roots_cached(roots, None, true, locate)
 }
 
+/// Opens `file`, sniffs its first 16 bytes for a Unity YAML prefix (`%YAML`, with optional UTF-8
+/// BOM), and reads the remainder only when the prefix matches. Binary `.asset` files (NavMeshData,
+/// TerrainData, LightingData, ...) return `(false, Vec::new(), size_unchanged)` without reading
+/// multi-megabyte binary payloads into RAM.
+fn read_yaml_if_prefix_matches(file: &Path, expected_size: u64) -> Option<(bool, Vec<u8>, bool)> {
+    use std::io::Read;
+    let mut handle = std::fs::File::open(file).ok()?;
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        match handle.read(&mut head[head_len..]) {
+            Ok(0) => break,
+            Ok(n) => head_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if !looks_like_yaml_prefix(&head[..head_len]) {
+        let size_ok = handle
+            .metadata()
+            .ok()
+            .is_some_and(|m| m.len() == expected_size);
+        return Some((false, Vec::new(), size_ok));
+    }
+    let cap = (expected_size as usize)
+        .min(MAX_SCAN_FILE_BYTES as usize)
+        .max(head_len);
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(&head[..head_len]);
+    handle.read_to_end(&mut bytes).ok()?;
+    let size_ok = bytes.len() as u64 == expected_size;
+    Some((true, bytes, size_ok))
+}
+
 /// Discovers transitive external asset GUIDs reachable from one or more root YAML files, reusing
 /// `cache` (when provided) to avoid re-reading and re-scanning unchanged YAML files across calls.
 /// When `classify` is `false`, skips populating `direct` and `source_prefabs`.
@@ -679,10 +946,9 @@ pub(crate) fn discover_referenced_guids_from_roots_cached(
         let entry = if let Some(cached) = cache.and_then(|c| c.get(&file, mtime_ns, size, ino)) {
             cached
         } else {
-            let Ok(bytes) = std::fs::read(&file) else {
+            let Some((is_yaml, bytes, size_ok)) = read_yaml_if_prefix_matches(&file, size) else {
                 continue;
             };
-            let is_yaml = looks_like_yaml_prefix(&bytes);
             let refs = if is_yaml {
                 scan_yaml_file_refs(&bytes)
             } else {
@@ -695,9 +961,7 @@ pub(crate) fn discover_referenced_guids_from_roots_cached(
                 is_yaml,
                 refs,
             };
-            if bytes.len() as u64 == size
-                && let Some(c) = cache
-            {
+            if size_ok && let Some(c) = cache {
                 c.insert(file.clone(), fresh.clone());
             }
             fresh
@@ -1119,5 +1383,216 @@ mod tests {
         cache.finish_generation(g1);
         cache.finish_generation(g2);
         assert!(cache.in_flight.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runtime_opt_scene_prefetch_binary_scan() {
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-bench-sp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut map = HashMap::new();
+        let mut root_yaml = String::from("%YAML 1.1\n--- !u!1 &1\nScene:\n");
+        let bin_payload = vec![0xABu8; 4 << 20];
+        for i in 0..16u128 {
+            let g = Guid(0x1000_0000_0000_0000_0000_0000_0000_0001 + i);
+            let p = dir.join(format!("bin_{i}.asset"));
+            std::fs::write(&p, &bin_payload).unwrap();
+            map.insert(g, p);
+            root_yaml.push_str(&format!(
+                "  m_Bin{i}: {{fileID: 11400000, guid: {g}, type: 2}}\n"
+            ));
+        }
+        let root = dir.join("Level.unity");
+        std::fs::write(&root, root_yaml).unwrap();
+
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let cache = YamlGuidCache::default();
+            let t0 = Instant::now();
+            let res = discover_referenced_guids_from_roots_cached(
+                std::slice::from_ref(&root),
+                Some(&cache),
+                true,
+                |g| map.get(&g).cloned(),
+            );
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(res.all.len(), 16);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let budget_total = MAX_PREFETCH_TEXTURE_BYTES
+            + MAX_PREFETCH_ATLAS_PAGE_BYTES
+            + MAX_PREFETCH_AUDIO_PCM_BYTES
+            + MAX_PREFETCH_DOCUMENT_BYTES;
+        eprintln!(
+            "BENCH_OPT scene_prefetch_binary: 16x4MiB_scan_med={:.2}ms total_budget={}B",
+            samples[2], budget_total
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_prefetch_evicts_oldest_generation_and_trims_cleanly() {
+        let total_budget = MAX_PREFETCH_TEXTURE_BYTES
+            + MAX_PREFETCH_ATLAS_PAGE_BYTES
+            + MAX_PREFETCH_AUDIO_PCM_BYTES
+            + MAX_PREFETCH_DOCUMENT_BYTES;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        assert!(
+            total_budget <= 96 << 20,
+            "mobile prefetch ceiling must stay <= 96 MiB, got {total_budget}"
+        );
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        assert!(
+            total_budget <= 168 << 20,
+            "desktop prefetch ceiling must stay <= 168 MiB, got {total_budget}"
+        );
+
+        let mut cache = ScenePrefetchCache::default();
+        // Empty fast-path must return None without mutating state.
+        assert!(
+            cache
+                .take_documents(Path::new("empty.unity"), &[0; 32])
+                .is_none()
+        );
+
+        let g1 = cache.begin_generation();
+        let g2 = cache.begin_generation();
+        let chunk = MAX_PREFETCH_DOCUMENT_BYTES / 2 + 1024;
+        cache.insert_documents(
+            g1,
+            PathBuf::from("old_scene.unity"),
+            [1u8; 32],
+            PrefetchedDocs {
+                bytes: vec![1u8; chunk],
+                deps: Vec::new(),
+            },
+        );
+        assert_eq!(cache.resident_bytes(), chunk);
+
+        // Inserting a newer-generation document that would exceed the ceiling evicts the older
+        // generation entry instead of silently dropping the active scene's prefetch.
+        cache.insert_documents(
+            g2,
+            PathBuf::from("new_scene.unity"),
+            [2u8; 32],
+            PrefetchedDocs {
+                bytes: vec![2u8; chunk],
+                deps: Vec::new(),
+            },
+        );
+        assert!(cache.resident_bytes() <= MAX_PREFETCH_DOCUMENT_BYTES);
+        assert!(
+            cache
+                .take_documents(Path::new("old_scene.unity"), &[1u8; 32])
+                .is_none(),
+            "older generation entry should be evicted under budget pressure"
+        );
+        let taken = cache
+            .take_documents(Path::new("new_scene.unity"), &[2u8; 32])
+            .expect("newer generation entry should be retained");
+        assert_eq!(taken.bytes.len(), chunk);
+        assert_eq!(cache.resident_bytes(), 0);
+
+        // trim() drops all cached buffers and cancels in-flight generations.
+        cache.insert_audio_pcm(g2, "clip".into(), PreparedClipPcm::I16(vec![5; 4096]));
+        assert!(cache.resident_bytes() > 0);
+        cache.trim();
+        assert_eq!(cache.resident_bytes(), 0);
+        assert!(cache.is_cancelled(g2));
+        assert!(cache.take_audio_pcm("clip").is_none());
+    }
+
+    #[test]
+    fn yaml_guid_cache_respects_byte_budget_evicts_lru_and_trims() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-yaml-lru-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Prefix-only sniffer must accept UTF-8 BOM + %YAML and reject binary without reading body.
+        let bom_yaml = dir.join("bom.prefab");
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(
+            b"%YAML 1.1\nm_Tex: {fileID: 2800000, guid: 11223344556677889900aabbccddeeff, type: 3}\n",
+        );
+        std::fs::write(&bom_yaml, &bom_bytes).unwrap();
+        let (is_yaml, read_bytes, size_ok) =
+            read_yaml_if_prefix_matches(&bom_yaml, bom_bytes.len() as u64).unwrap();
+        assert!(is_yaml && size_ok);
+        assert_eq!(read_bytes, bom_bytes);
+
+        let bin_file = dir.join("nav.asset");
+        std::fs::write(&bin_file, vec![0x00u8; 256 * 1024]).unwrap();
+        let (is_yaml_bin, bin_bytes, bin_size_ok) =
+            read_yaml_if_prefix_matches(&bin_file, 256 * 1024).unwrap();
+        assert!(!is_yaml_bin && bin_size_ok);
+        assert!(
+            bin_bytes.is_empty(),
+            "binary .asset must not read multi-KB payload into RAM"
+        );
+
+        // Partial LRU eviction respects both entry and byte caps and preserves hot entries.
+        let cache = YamlGuidCache::with_limits(8, 2048);
+        let mk_entry = |i: u64| CachedYamlGuids {
+            mtime_ns: 100 + i as u128,
+            size: 64,
+            ino: i,
+            is_yaml: true,
+            refs: Arc::from(vec![(Guid(i as u128 + 1), REF_DIRECT); 4]),
+        };
+        for i in 0..6u64 {
+            cache.insert(PathBuf::from(format!("Assets/F{i}.prefab")), mk_entry(i));
+        }
+        // Touch F0 so it becomes hottest before triggering the first eviction wave.
+        assert!(
+            cache
+                .get(Path::new("Assets/F0.prefab"), 100, 64, 0)
+                .is_some()
+        );
+        for i in 6..9u64 {
+            cache.insert(PathBuf::from(format!("Assets/F{i}.prefab")), mk_entry(i));
+            assert!(cache.len() <= 8);
+            assert!(cache.resident_bytes() <= 2048);
+        }
+        assert!(
+            cache
+                .get(Path::new("Assets/F0.prefab"), 100, 64, 0)
+                .is_some(),
+            "recently accessed hot entry must survive first LRU eviction wave"
+        );
+        assert!(
+            cache
+                .get(Path::new("Assets/F1.prefab"), 101, 64, 1)
+                .is_none(),
+            "coldest untouched entry must be evicted first"
+        );
+        // Sustained pressure continues respecting both entry and byte caps without cliff-clearing.
+        for i in 9..16u64 {
+            cache.insert(PathBuf::from(format!("Assets/F{i}.prefab")), mk_entry(i));
+            assert!(cache.len() <= 8);
+            assert!(cache.resident_bytes() <= 2048);
+        }
+        assert!(
+            cache.len() > 1,
+            "partial LRU eviction must retain warm entries instead of cliff-clearing"
+        );
+
+        cache.trim();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.resident_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
