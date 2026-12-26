@@ -20,5 +20,6 @@ pub mod managed_trim;
 pub mod modules;
 pub(crate) mod pack;
 pub mod package_gate;
+pub mod png_strip;
 pub mod shader_precompile;
 pub mod targets;

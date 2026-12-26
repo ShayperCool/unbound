@@ -6320,8 +6320,8 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 22;
-    const SKIP_MARKER: &[u8] = b"v22-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 23;
+    const SKIP_MARKER: &[u8] = b"v23-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 1024 * 1024;
@@ -6386,23 +6386,28 @@ fn compress_android_textures_incremental(
             ext_requires_host_decode,
         });
     }
-    if candidates.is_empty() {
-        return Ok(());
-    }
+    let checked_pack_paths: BTreeSet<String> =
+        candidates.iter().map(|c| c.old_pack_path.clone()).collect();
 
     let cache_dir = project.unbound_dir().join("android-tex-cache");
-    fs::create_dir_all(&cache_dir)?;
+    if !candidates.is_empty() {
+        fs::create_dir_all(&cache_dir)?;
+    }
     let cached_hits = AtomicUsize::new(0);
     let total_rgba_bytes = AtomicUsize::new(0);
     let total_compressed_bytes = AtomicUsize::new(0);
     let downscaled_non_block_count = AtomicUsize::new(0);
     let downscaled_src_bytes = AtomicUsize::new(0);
     let downscaled_out_bytes = AtomicUsize::new(0);
+    let stripped_png_count = AtomicUsize::new(0);
+    let stripped_src_bytes = AtomicUsize::new(0);
+    let stripped_out_bytes = AtomicUsize::new(0);
 
     enum EncodedTex {
         Utex(Vec<u8>),
         ResizedPng(Vec<u8>),
         ResizedJpg(Vec<u8>),
+        StrippedPng(Vec<u8>),
     }
 
     struct TexJob {
@@ -6612,6 +6617,7 @@ fn compress_android_textures_incremental(
                 .unwrap_or(-1)
                 .clamp(-1, 254) as i16;
             let explicit_fmt_bytes = explicit_fmt_tag.to_le_bytes();
+            let png_strip_ver_bytes = crate::png_strip::PNG_STRIP_CACHE_VERSION.to_le_bytes();
             let hash_hex = android_tex_cache_key(
                 ANDROID_UTEX_CACHE_VERSION,
                 u32::from(UTEX_FORMAT_VERSION),
@@ -6637,6 +6643,10 @@ fn compress_android_textures_incremental(
                     job.meta.settings.compression_quality.clamp(0, 100) as u8,
                     explicit_fmt_bytes[0],
                     explicit_fmt_bytes[1],
+                    png_strip_ver_bytes[0],
+                    png_strip_ver_bytes[1],
+                    png_strip_ver_bytes[2],
+                    png_strip_ver_bytes[3],
                 ],
                 job.meta.effective_max_size().unwrap_or(0),
                 &source_hash,
@@ -6645,6 +6655,7 @@ fn compress_android_textures_incremental(
             let cache_file = cache_dir.join(format!("{hash_hex}.utex"));
             let resized_png_file = cache_dir.join(format!("{hash_hex}.resized.png"));
             let resized_jpg_file = cache_dir.join(format!("{hash_hex}.resized.jpg"));
+            let stripped_png_file = cache_dir.join(format!("{hash_hex}.stripped.png"));
             let stats_file = cache_dir.join(format!("{hash_hex}.stats"));
             let skip_file = cache_dir.join(format!("{hash_hex}.skip"));
 
@@ -6721,6 +6732,24 @@ fn compress_android_textures_incremental(
                 ));
             }
 
+            if let Some(stripped_len) =
+                crate::png_strip::is_valid_png_cache_file(&stripped_png_file)
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                stripped_png_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(src_meta) = fs::metadata(&job.source_path) {
+                    stripped_src_bytes.fetch_add(src_meta.len() as usize, Ordering::Relaxed);
+                }
+                stripped_out_bytes.fetch_add(stripped_len as usize, Ordering::Relaxed);
+                return Some((
+                    job.index,
+                    job.old_pack_path.clone(),
+                    job.old_pack_path,
+                    stripped_png_file,
+                    false,
+                ));
+            }
+
             let source_bytes = fs::read(&job.source_path).ok()?;
             let mut encoded_stats: Option<(u64, u64)> = None;
             let maybe_encoded: Option<EncodedTex> = (|| {
@@ -6730,7 +6759,13 @@ fn compress_android_textures_incremental(
                         &source_bytes,
                         &meta_bytes,
                         &mut encoded_stats,
-                    );
+                    )
+                    .or_else(|| {
+                        (cand.ext_lower == "png")
+                            .then(|| crate::png_strip::strip_png_metadata(&source_bytes))
+                            .flatten()
+                            .map(EncodedTex::StrippedPng)
+                    });
                 }
 
                 let Ok(mut decoded) =
@@ -6743,7 +6778,13 @@ fn compress_android_textures_incremental(
                         &source_bytes,
                         &meta_bytes,
                         &mut encoded_stats,
-                    );
+                    )
+                    .or_else(|| {
+                        (cand.ext_lower == "png")
+                            .then(|| crate::png_strip::strip_png_metadata(&source_bytes))
+                            .flatten()
+                            .map(EncodedTex::StrippedPng)
+                    });
                 };
                 let (mut w, mut h) = (decoded.width, decoded.height);
                 // Apply Unity's `imported_2d_dimensions` (`nPOTScale` + `maxTextureSize`) for all
@@ -6784,7 +6825,14 @@ fn compress_android_textures_incremental(
                     } else {
                         None
                     };
-                let is_oversized_raw = source_bytes.len() >= LARGE_RAW_TEXTURE_BYTES
+                let stripped_png = if target_block_fmt.is_none() && cand.ext_lower == "png" {
+                    crate::png_strip::strip_png_metadata(&source_bytes)
+                } else {
+                    None
+                };
+                let effective_source_len =
+                    stripped_png.as_ref().map_or(source_bytes.len(), Vec::len);
+                let is_oversized_raw = effective_source_len >= LARGE_RAW_TEXTURE_BYTES
                     || final_w.max(final_h) >= LARGE_RAW_TEXTURE_DIM;
                 let consider_uncompressed_utex = target_block_fmt.is_none()
                     && !decoded.jpeg
@@ -6795,7 +6843,7 @@ fn compress_android_textures_incremental(
                     && !consider_uncompressed_utex
                     && resize_target.is_none()
                 {
-                    return None;
+                    return stripped_png.map(EncodedTex::StrippedPng);
                 }
                 if !opaque && job.meta.dilate {
                     // Dilate transparent texel RGB into alpha == 0 pixels before downscaling and
@@ -6889,7 +6937,20 @@ fn compress_android_textures_incremental(
                     } else {
                         None
                     };
-                    let reference_len = fallback_png.as_ref().map_or(source_bytes.len(), Vec::len);
+                    let stripped_fallback =
+                        if fallback_png.is_none() && !force_baked && resize_target.is_none() {
+                            stripped_png.or_else(|| {
+                                (cand.ext_lower == "png")
+                                    .then(|| crate::png_strip::strip_png_metadata(&source_bytes))
+                                    .flatten()
+                            })
+                        } else {
+                            None
+                        };
+                    let reference_len = fallback_png
+                        .as_ref()
+                        .or(stripped_fallback.as_ref())
+                        .map_or(source_bytes.len(), Vec::len);
                     let rgba_len = (w as usize) * (h as usize) * 4;
                     match unbound_bundle::utex::encode_layered(
                         UtexFormat::Rgba8,
@@ -6921,7 +6982,9 @@ fn compress_android_textures_incremental(
                                 total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
                                 Some(EncodedTex::Utex(packed))
                             } else {
-                                fallback_png.map(EncodedTex::ResizedPng)
+                                fallback_png
+                                    .map(EncodedTex::ResizedPng)
+                                    .or_else(|| stripped_fallback.map(EncodedTex::StrippedPng))
                             }
                         }
                         Err(err) => {
@@ -6929,7 +6992,9 @@ fn compress_android_textures_incremental(
                                 "Android lossless .utex encode failed for {}: {err:#}",
                                 job.source_path.display()
                             );
-                            fallback_png.map(EncodedTex::ResizedPng)
+                            fallback_png
+                                .map(EncodedTex::ResizedPng)
+                                .or_else(|| stripped_fallback.map(EncodedTex::StrippedPng))
                         }
                     }
                 } else if decoded.jpeg && opaque {
@@ -6943,7 +7008,7 @@ fn compress_android_textures_incremental(
                     let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
                     Some(EncodedTex::ResizedPng(bytes))
                 } else {
-                    None
+                    stripped_png.map(EncodedTex::StrippedPng)
                 }
             })();
 
@@ -6993,6 +7058,19 @@ fn compress_android_textures_incremental(
                         false,
                     ))
                 }
+                Some(EncodedTex::StrippedPng(encoded)) => {
+                    stripped_png_count.fetch_add(1, Ordering::Relaxed);
+                    stripped_src_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                    stripped_out_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+                    android_incremental::atomic_write_bytes(&stripped_png_file, &encoded).ok()?;
+                    Some((
+                        job.index,
+                        job.old_pack_path.clone(),
+                        job.old_pack_path,
+                        stripped_png_file,
+                        false,
+                    ))
+                }
                 None => {
                     let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
                     None
@@ -7018,6 +7096,46 @@ fn compress_android_textures_incremental(
     if !replaced.is_empty() {
         replace_packed_paths(packed_assets, &replaced);
     }
+
+    // Also strip non-rendering metadata from any remaining non-StreamingAssets `.png` files
+    // staged outside `asset_index` (e.g., meta-less or non-texture PNG assets).
+    let extra_png_jobs: Vec<(String, PathBuf)> = staged_asset_sources
+        .iter()
+        .filter(|(pack_rel, src_path)| {
+            if checked_pack_paths.contains(pack_rel.as_str()) {
+                return false;
+            }
+            let unity_rel = pack_rel
+                .strip_prefix("assets/")
+                .unwrap_or(pack_rel.as_str());
+            if crate::asset_discovery::is_streaming_assets_unity_path(unity_rel) {
+                return false;
+            }
+            Path::new(unity_rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                && src_path.is_file()
+        })
+        .map(|(pack_rel, src_path)| (pack_rel.clone(), src_path.clone()))
+        .collect();
+    if !extra_png_jobs.is_empty() {
+        fs::create_dir_all(&cache_dir)?;
+        let stripped_extras: Vec<(String, crate::png_strip::StrippedPngFile)> = extra_png_jobs
+            .into_par_iter()
+            .filter_map(|(pack_rel, src_path)| {
+                crate::png_strip::strip_png_file_cached(&src_path, &cache_dir)
+                    .map(|res| (pack_rel, res))
+            })
+            .collect();
+        for (pack_rel, res) in stripped_extras {
+            stripped_png_count.fetch_add(1, Ordering::Relaxed);
+            stripped_src_bytes.fetch_add(res.source_bytes as usize, Ordering::Relaxed);
+            stripped_out_bytes.fetch_add(res.stripped_bytes as usize, Ordering::Relaxed);
+            staged_asset_sources.insert(pack_rel, res.path);
+        }
+    }
+
     if compressed_count > 0 {
         let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         let gpu_mb = total_compressed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -7035,6 +7153,14 @@ fn compress_android_textures_incremental(
         let out_mb = downscaled_out_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         println!(
             "Downscaled {resized_count} non-block Android texture(s) to maxTextureSize ({src_mb:.1} MB -> {out_mb:.1} MB)",
+        );
+    }
+    let stripped_count = stripped_png_count.load(Ordering::Relaxed);
+    if stripped_count > 0 {
+        let src_mb = stripped_src_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let out_mb = stripped_out_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Stripped metadata from {stripped_count} PNG(s) ({src_mb:.2} MB -> {out_mb:.2} MB)",
         );
     }
     Ok(())
@@ -13504,6 +13630,292 @@ mod tests {
         assert!(
             new_umesh_zip_len < legacy_umesh_zip_len,
             "Android CHUNK_CODEC_RAW UMB3 .umesh must shrink ZIP_DEFLATE vs legacy double-compressed .umesh: {new_umesh_zip_len} vs {legacy_umesh_zip_len}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_textures_strips_bloated_png_metadata_and_preserves_streaming_assets() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_png_strip_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let make_bloated_png = |w: u32, h: u32, xmp_len: usize| -> Vec<u8> {
+            use image::codecs::png::PngEncoder;
+            use image::{ColorType, ImageEncoder};
+
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    rgba.extend_from_slice(&[
+                        ((x * 7 + y * 5) & 0xff) as u8,
+                        ((255u32.saturating_sub(y * 3)) & 0xff) as u8,
+                        ((40 + x * 3 + y * 2) & 0xff) as u8,
+                        200,
+                    ]);
+                }
+            }
+            let mut clean = Vec::new();
+            PngEncoder::new(&mut clean)
+                .write_image(&rgba, w, h, ColorType::Rgba8.into())
+                .unwrap();
+
+            // Inject an `iTXt` XMP chunk immediately after `IHDR`.
+            let ihdr_len = u32::from_be_bytes(clean[8..12].try_into().unwrap()) as usize;
+            let ihdr_end = 8 + 8 + ihdr_len + 4;
+            let mut xmp = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+            xmp.resize(xmp_len, b'A');
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in b"iTXt".iter().chain(xmp.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc = !crc;
+
+            let mut out = Vec::with_capacity(clean.len() + 12 + xmp.len());
+            out.extend_from_slice(&clean[..ihdr_end]);
+            out.extend_from_slice(&(xmp.len() as u32).to_be_bytes());
+            out.extend_from_slice(b"iTXt");
+            out.extend_from_slice(&xmp);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&clean[ihdr_end..]);
+            out
+        };
+
+        // 1) Non-block-compressible 1x37 UI gradient strip with 1.1 MB XMP metadata.
+        let strip_bytes = make_bloated_png(1, 37, 1_135_000);
+        assert!(strip_bytes.len() > 1_100_000);
+        let strip_path = root.join("Assets/GradientStrip.png");
+        fs::write(&strip_path, &strip_bytes).unwrap();
+        fs::write(
+            root.join("Assets/GradientStrip.png.meta"),
+            "fileFormatVersion: 2\nguid: 41414141414141414141414141414101\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        // 2) 64x64 isReadable PNG with 1.1 MB XMP metadata: stripping brings it well below
+        //    the 256 KiB large-raw threshold so it stays a tiny clean PNG instead of inflating.
+        let readable_bytes = make_bloated_png(64, 64, 1_135_000);
+        let readable_path = root.join("Assets/ReadableIcon.png");
+        fs::write(&readable_path, &readable_bytes).unwrap();
+        fs::write(
+            root.join("Assets/ReadableIcon.png.meta"),
+            "fileFormatVersion: 2\nguid: 41414141414141414141414141414102\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        // 3) Control: StreamingAssets PNG with 1.1 MB XMP metadata MUST NOT be stripped.
+        let sa_path = root.join("Assets/StreamingAssets/RawStrip.png");
+        fs::write(&sa_path, &strip_bytes).unwrap();
+
+        // 4) Unindexed (meta-less) PNG outside StreamingAssets MUST also be stripped.
+        let unindexed_path = root.join("Assets/UnindexedStrip.png");
+        fs::write(&unindexed_path, &strip_bytes).unwrap();
+
+        // 5) Malformed/truncated PNG MUST stay untouched without error or panic.
+        let malformed_path = root.join("Assets/Truncated.png");
+        fs::write(&malformed_path, &strip_bytes[..strip_bytes.len() - 20]).unwrap();
+        fs::write(
+            root.join("Assets/Truncated.png.meta"),
+            "fileFormatVersion: 2\nguid: 41414141414141414141414141414105\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let make_tex_entry = |guid: &str, unity_path: &str, readable: bool| PackedAssetEntry {
+            guid: guid.into(),
+            unity_path: unity_path.into(),
+            pack_path: format!("assets/{unity_path}"),
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: Some(PackedTextureMeta {
+                srgb: true,
+                filter_mode: 1,
+                wrap_u: 0,
+                wrap_v: 0,
+                wrap_w: 0,
+                aniso_level: 1,
+                readable,
+                alpha_is_transparency: false,
+                is_cubemap: false,
+                usage_mode: 0,
+                ignore_mipmap_limit: false,
+                sprites: Vec::new(),
+                secondary_textures: Vec::new(),
+            }),
+        };
+
+        let run_once = || -> (Vec<PackedAssetEntry>, BTreeMap<String, PathBuf>) {
+            let mut packed_assets = vec![
+                "assets/Assets/GradientStrip.png".to_string(),
+                "assets/Assets/ReadableIcon.png".to_string(),
+                "assets/Assets/StreamingAssets/RawStrip.png".to_string(),
+                "assets/Assets/UnindexedStrip.png".to_string(),
+                "assets/Assets/Truncated.png".to_string(),
+            ];
+            let mut asset_index = vec![
+                make_tex_entry(
+                    "41414141414141414141414141414101",
+                    "Assets/GradientStrip.png",
+                    false,
+                ),
+                make_tex_entry(
+                    "41414141414141414141414141414102",
+                    "Assets/ReadableIcon.png",
+                    true,
+                ),
+                make_tex_entry(
+                    "41414141414141414141414141414103",
+                    "Assets/StreamingAssets/RawStrip.png",
+                    false,
+                ),
+                make_tex_entry(
+                    "41414141414141414141414141414105",
+                    "Assets/Truncated.png",
+                    false,
+                ),
+            ];
+            let mut sources = BTreeMap::new();
+            sources.insert("assets/Assets/GradientStrip.png".into(), strip_path.clone());
+            sources.insert(
+                "assets/Assets/ReadableIcon.png".into(),
+                readable_path.clone(),
+            );
+            sources.insert(
+                "assets/Assets/StreamingAssets/RawStrip.png".into(),
+                sa_path.clone(),
+            );
+            sources.insert(
+                "assets/Assets/UnindexedStrip.png".into(),
+                unindexed_path.clone(),
+            );
+            sources.insert("assets/Assets/Truncated.png".into(), malformed_path.clone());
+
+            compress_android_textures_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+                AndroidTextureCompression::Etc2,
+            )
+            .unwrap();
+            (asset_index, sources)
+        };
+
+        let (index_1, sources_1) = run_once();
+
+        // 1) 1x37 GradientStrip.png stays .png, shrinks from >1.1 MB to < 1 KB, and decodes bit-exact.
+        assert_eq!(index_1[0].pack_path, "assets/Assets/GradientStrip.png");
+        let stripped_1_path = &sources_1["assets/Assets/GradientStrip.png"];
+        assert_ne!(stripped_1_path, &strip_path);
+        let stripped_1_bytes = fs::read(stripped_1_path).unwrap();
+        assert!(
+            stripped_1_bytes.len() < 1024,
+            "stripped 1x37 gradient must be < 1 KB, got {} bytes",
+            stripped_1_bytes.len()
+        );
+        assert_eq!(
+            strip_bytes.len() - stripped_1_bytes.len(),
+            12 + 1_135_000,
+            "must strip exactly the 1,135,000-byte iTXt chunk + 12-byte framing"
+        );
+        assert_eq!(
+            image::load_from_memory(&strip_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            image::load_from_memory(&stripped_1_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw()
+        );
+
+        // 2) 64x64 isReadable PNG stays .png and strips the full 1.1 MB XMP chunk (bit-exact).
+        assert_eq!(index_1[1].pack_path, "assets/Assets/ReadableIcon.png");
+        let stripped_2_bytes = fs::read(&sources_1["assets/Assets/ReadableIcon.png"]).unwrap();
+        assert!(
+            stripped_2_bytes.len() < 16 * 1024,
+            "stripped 64x64 isReadable PNG must be < 16 KB, got {} bytes",
+            stripped_2_bytes.len()
+        );
+        assert_eq!(
+            readable_bytes.len() - stripped_2_bytes.len(),
+            12 + 1_135_000,
+            "must strip exactly the 1,135,000-byte iTXt chunk + 12-byte framing"
+        );
+        assert_eq!(
+            image::load_from_memory(&readable_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            image::load_from_memory(&stripped_2_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw()
+        );
+
+        // 3) Control: StreamingAssets PNG stays completely untouched.
+        assert_eq!(
+            sources_1["assets/Assets/StreamingAssets/RawStrip.png"],
+            sa_path
+        );
+        assert_eq!(fs::read(&sa_path).unwrap().len(), strip_bytes.len());
+
+        // 4) Unindexed PNG outside StreamingAssets was stripped too.
+        let stripped_unindexed = fs::read(&sources_1["assets/Assets/UnindexedStrip.png"]).unwrap();
+        assert!(stripped_unindexed.len() < 1024);
+        assert_eq!(stripped_unindexed, stripped_1_bytes);
+
+        // 5) Malformed/truncated PNG stayed untouched.
+        assert_eq!(sources_1["assets/Assets/Truncated.png"], malformed_path);
+
+        // Repeat run hits cached stripped PNG without rewriting it.
+        let mtime_1 = android_incremental::mtime_nanos(&fs::metadata(stripped_1_path).unwrap());
+        let (_index_2, sources_2) = run_once();
+        assert_eq!(
+            &sources_2["assets/Assets/GradientStrip.png"],
+            stripped_1_path
+        );
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(stripped_1_path).unwrap()),
+            mtime_1
         );
 
         let _ = fs::remove_dir_all(&root);

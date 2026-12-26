@@ -1126,7 +1126,7 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     // Sync all remaining non-baked runtime assets (fonts, UXML/USS/TSS, TextAssets, LightingData,
     // LightProbes, etc.) directly from their project/cached sources into `<Data>/`.
-    sync_remaining_raw_desktop_assets(&pack_result, &paths.data_dir, &mut sync)?;
+    sync_remaining_raw_desktop_assets(&pack_result, &paths.data_dir, &cache.utex_dir, &mut sync)?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
     //      package assets and shaders resolve by their original Unity GUIDs at runtime.
@@ -4074,6 +4074,9 @@ fn bake_desktop_textures_inner(
     }
     // Any texture that could not be pre-baked into `.utex` gets its raw source staged to its
     // `pack_path` so `pack_index.json` never points to a missing file and runtime decode works.
+    let mut stripped_png_count = 0usize;
+    let mut stripped_src_bytes = 0u64;
+    let mut stripped_out_bytes = 0u64;
     for (idx, entry) in assets.iter().enumerate() {
         if entry.kind != "texture" || baked_indices.contains(&idx) || entry.pack_path.is_empty() {
             continue;
@@ -4090,16 +4093,31 @@ fn bake_desktop_textures_inner(
                 src.display()
             );
         }
+        let effective_src =
+            if !crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path)
+                && src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                && let Some(stripped) = crate::png_strip::strip_png_file_cached(&src, cache_dir)
+            {
+                stripped_png_count += 1;
+                stripped_src_bytes += stripped.source_bytes;
+                stripped_out_bytes += stripped.stripped_bytes;
+                stripped.path
+            } else {
+                src
+            };
         if let Some(ref mut s) = sync {
-            s.sync_file_from_source(&dest, &src, None, false)?;
+            s.sync_file_from_source(&dest, &effective_src, None, false)?;
         } else if !dest.is_file() {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&src, &dest).with_context(|| {
+            fs::copy(&effective_src, &dest).with_context(|| {
                 format!(
                     "staging raw fallback texture '{}' after .utex bake skip",
-                    src.display()
+                    effective_src.display()
                 )
             })?;
         }
@@ -4109,6 +4127,13 @@ fn bake_desktop_textures_inner(
         println!(
             "Baked {baked} desktop texture(s) into .utex v3 ({packed_mb:.1} MB packed, {} cached)",
             cached_hits.load(Ordering::Relaxed)
+        );
+    }
+    if stripped_png_count > 0 {
+        let src_mb = stripped_src_bytes as f64 / (1024.0 * 1024.0);
+        let out_mb = stripped_out_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "Stripped metadata from {stripped_png_count} PNG(s) ({src_mb:.2} MB -> {out_mb:.2} MB)"
         );
     }
     Ok(())
@@ -4496,10 +4521,14 @@ fn bake_desktop_audio_inner(
 fn sync_remaining_raw_desktop_assets(
     pack_result: &DesktopPackResult,
     data_dir: &Path,
+    png_strip_cache_dir: &Path,
     sync: &mut BundleSyncSession,
 ) -> Result<()> {
     let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen_dest: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut stripped_png_count = 0usize;
+    let mut stripped_src_bytes = 0u64;
+    let mut stripped_out_bytes = 0u64;
 
     for scene in &pack_result.scenes {
         if scene.pack_path.is_empty() {
@@ -4524,8 +4553,32 @@ fn sync_remaining_raw_desktop_assets(
         }
         let src = pack_result.source_path_for(&asset.pack_path, data_dir);
         if src.is_file() {
-            pending.push((dest, src));
+            let effective_src =
+                if !crate::asset_discovery::is_streaming_assets_unity_path(&asset.unity_path)
+                    && src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                    && let Some(stripped) =
+                        crate::png_strip::strip_png_file_cached(&src, png_strip_cache_dir)
+                {
+                    stripped_png_count += 1;
+                    stripped_src_bytes += stripped.source_bytes;
+                    stripped_out_bytes += stripped.stripped_bytes;
+                    stripped.path
+                } else {
+                    src
+                };
+            pending.push((dest, effective_src));
         }
+    }
+
+    if stripped_png_count > 0 {
+        let src_mb = stripped_src_bytes as f64 / (1024.0 * 1024.0);
+        let out_mb = stripped_out_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "Stripped metadata from {stripped_png_count} PNG(s) ({src_mb:.2} MB -> {out_mb:.2} MB)"
+        );
     }
 
     if pending.is_empty() {
@@ -9446,6 +9499,124 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             BTreeMap::new(),
         );
         assert!(matches!(empty_outcome, CachedScriptedItemOutcome::Skipped));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_remaining_raw_desktop_assets_strips_non_streaming_png_metadata() {
+        use image::codecs::png::PngEncoder;
+        use image::{ColorType, ImageEncoder};
+
+        let base = std::env::temp_dir().join(format!(
+            "unbound_desktop_png_strip_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let bundle_root = base.join("bundle");
+        let data_dir = bundle_root.join("data");
+        let cache = DesktopCacheLayout::new(&base.join("unbound_cache"), DesktopTarget::Linux);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&cache.utex_dir).unwrap();
+
+        let rgba = [10u8, 20, 30, 255].repeat(37);
+        let mut clean = Vec::new();
+        PngEncoder::new(&mut clean)
+            .write_image(&rgba, 1, 37, ColorType::Rgba8.into())
+            .unwrap();
+        let ihdr_len = u32::from_be_bytes(clean[8..12].try_into().unwrap()) as usize;
+        let ihdr_end = 8 + 8 + ihdr_len + 4;
+        let mut xmp = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+        xmp.resize(150_000, b'Z');
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in b"iTXt".iter().chain(xmp.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc = !crc;
+        let mut bloated = Vec::with_capacity(clean.len() + 12 + xmp.len());
+        bloated.extend_from_slice(&clean[..ihdr_end]);
+        bloated.extend_from_slice(&(xmp.len() as u32).to_be_bytes());
+        bloated.extend_from_slice(b"iTXt");
+        bloated.extend_from_slice(&xmp);
+        bloated.extend_from_slice(&crc.to_be_bytes());
+        bloated.extend_from_slice(&clean[ihdr_end..]);
+
+        let raw_png = src_dir.join("Strip.png");
+        let sa_png = src_dir.join("StreamingStrip.png");
+        fs::write(&raw_png, &bloated).unwrap();
+        fs::write(&sa_png, &bloated).unwrap();
+
+        let mut staged_sources = HashMap::new();
+        staged_sources.insert("assets/Assets/Strip.png".to_string(), raw_png);
+        staged_sources.insert(
+            "assets/Assets/StreamingAssets/StreamingStrip.png".to_string(),
+            sa_png,
+        );
+        let pack_result = DesktopPackResult {
+            scenes: Vec::new(),
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: "1".into(),
+                    unity_path: "Assets/Strip.png".into(),
+                    pack_path: "assets/Assets/Strip.png".into(),
+                    kind: "unknown".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+                DesktopPackedAsset {
+                    guid: "2".into(),
+                    unity_path: "Assets/StreamingAssets/StreamingStrip.png".into(),
+                    pack_path: "assets/Assets/StreamingAssets/StreamingStrip.png".into(),
+                    kind: "unknown".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            shader_guids: BTreeMap::new(),
+            shader_headers: BTreeMap::new(),
+            staged_sources,
+        };
+
+        let mut sync = BundleSyncSession::open(
+            &cache,
+            &bundle_root,
+            &bundle_root,
+            DesktopTarget::Linux,
+            "Test",
+            "Test",
+            false,
+            "6000.0.71f1",
+            true,
+        )
+        .unwrap();
+        sync_remaining_raw_desktop_assets(&pack_result, &data_dir, &cache.utex_dir, &mut sync)
+            .unwrap();
+
+        let staged_regular = fs::read(data_dir.join("assets/Assets/Strip.png")).unwrap();
+        let staged_streaming =
+            fs::read(data_dir.join("assets/Assets/StreamingAssets/StreamingStrip.png")).unwrap();
+        assert_eq!(
+            staged_regular, clean,
+            "non-StreamingAssets raw PNG must be stripped"
+        );
+        assert_eq!(
+            staged_streaming, bloated,
+            "StreamingAssets PNG must stay byte-identical"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
