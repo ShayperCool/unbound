@@ -2785,7 +2785,6 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
-        noCompress += ['ushader']
     }}
 }}
 
@@ -3150,7 +3149,6 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
-        noCompress += ['ushader']
     }}
 
     packaging {{
@@ -5194,6 +5192,16 @@ PluginImporter:
             .unwrap();
         assert!(compat_pos > sub_pos);
         assert!(compat_pos > edm_pos);
+        assert!(
+            !app_gradle.contains("noCompress += ['ushader']"),
+            "app/build.gradle must allow APK DEFLATE compression of shaders.ushader"
+        );
+        let androidlib_gradle =
+            fs::read_to_string(gradle_out.join("androidlib_0_Custom/build.gradle")).unwrap();
+        assert!(
+            !androidlib_gradle.contains("noCompress += ['ushader']"),
+            ".androidlib/build.gradle must not add ushader to noCompress"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

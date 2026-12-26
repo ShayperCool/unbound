@@ -50,9 +50,9 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 2;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever Gradle no-op output cache layout changes.
-pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 2;
+pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
 pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.
@@ -742,7 +742,9 @@ pub fn package_apk_incremental(
             file_entries.push((zp, p, false, h));
         }
 
-        // 4. assets/** (`.ushader` stored uncompressed for direct AAssetManager mmap).
+        // 4. assets/** (DEFLATE-compressed; Android reads `shaders.ushader` sequentially via
+        // `AAssetManager::open` + `asset.buffer()` rather than mmap, so APK DEFLATE trims ~35%
+        // off the v4 LZ4 shader bundle while keeping prebuilt PlaybackEngine compatibility).
         let mut asset_files: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
         for entry in WalkDir::new(assets_stage)
             .into_iter()
@@ -752,7 +754,7 @@ pub fn package_apk_incremental(
                 let rel = entry.path().strip_prefix(assets_stage)?;
                 let rel_slash = rel.to_string_lossy().replace('\\', "/");
                 let zip_path = format!("assets/{rel_slash}");
-                let is_stored = zip_path.ends_with(".ushader");
+                let is_stored = false;
                 let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
                 asset_files.push((zip_path, entry.path().to_path_buf(), is_stored, known));
             }
@@ -1092,7 +1094,12 @@ mod tests {
         fs::write(lib_stage.join("arm64-v8a/libunbound.so"), b"ELF-PAYLOAD").unwrap();
         fs::write(assets_stage.join("unbound/a.txt"), b"asset-a").unwrap();
         fs::write(assets_stage.join("unbound/b.txt"), b"asset-b").unwrap();
-        fs::write(assets_stage.join("unbound/shaders.ushader"), b"USHADER-LZ4").unwrap();
+        let ushader_payload = b"USHADER-LZ4-COMPRESSIBLE-PAYLOAD".repeat(512);
+        fs::write(
+            assets_stage.join("unbound/shaders.ushader"),
+            &ushader_payload,
+        )
+        .unwrap();
 
         let prev_apk = root.join("cache/last-unaligned.apk");
         let prev_manifest = root.join("cache/last-entries.json");
@@ -1171,8 +1178,22 @@ mod tests {
         );
         assert_eq!(
             inc_entries["assets/unbound/shaders.ushader"].0,
-            CompressionMethod::Stored
+            CompressionMethod::Deflated
         );
+        assert_eq!(
+            inc_entries["assets/unbound/shaders.ushader"].1,
+            ushader_payload
+        );
+        {
+            let mut z = ZipArchive::new(File::open(&out2).unwrap()).unwrap();
+            let entry = z.by_name("assets/unbound/shaders.ushader").unwrap();
+            assert!(
+                entry.compressed_size() < entry.size(),
+                "expected shaders.ushader to shrink under APK DEFLATE (compressed={}, raw={})",
+                entry.compressed_size(),
+                entry.size()
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
