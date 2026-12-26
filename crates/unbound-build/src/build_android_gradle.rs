@@ -2324,9 +2324,11 @@ impl AndroidMinifyMode {
     }
 
     /// Resolves `(minify_release, minify_debug)` from the CLI mode and Unity `ProjectSettings`.
-    pub fn resolve(self, settings_release: bool, settings_debug: bool) -> (bool, bool) {
+    /// Under `Auto`, release builds always enable R8 dead-code shrinking (with `-dontobfuscate`
+    /// and Unbound/Unity/CoreCLR keep rules), while debug builds follow `AndroidMinifyDebug`.
+    pub fn resolve(self, _settings_release: bool, settings_debug: bool) -> (bool, bool) {
         match self {
-            Self::Auto => (true || settings_release, settings_debug),
+            Self::Auto => (true, settings_debug),
             Self::R8 => (true, true),
             Self::Off => (false, false),
         }
@@ -3064,7 +3066,8 @@ pub(crate) fn generate_unbound_proguard_rules(plugins: &AndroidSdkPlugins) -> St
 "#,
     );
 
-    // Preserve project-authored Java/Kotlin bridge classes that C# may call solely via AndroidJNI.
+    // Preserve project-authored Java/Kotlin bridge classes (including Kotlin `*Kt` file-facade
+    // classes for top-level functions) that C# may call solely via AndroidJNI.
     let mut project_classes = BTreeSet::new();
     for src in plugins
         .direct_java_sources
@@ -3078,16 +3081,20 @@ pub(crate) fn generate_unbound_proguard_rules(plugins: &AndroidSdkPlugins) -> St
         )
     {
         if let Ok(rel) = jvm_source_package_rel_path(src) {
-            let trimmed = rel
-                .strip_suffix(".java")
-                .or_else(|| rel.strip_suffix(".kt"))
-                .unwrap_or(&rel);
+            let (trimmed, is_kotlin) = if let Some(s) = rel.strip_suffix(".kt") {
+                (s, true)
+            } else {
+                (rel.strip_suffix(".java").unwrap_or(&rel), false)
+            };
             let fqcn = trimmed.replace('/', ".");
             if !fqcn.is_empty()
                 && !fqcn.starts_with("com.unity3d.player.")
                 && !fqcn.starts_with("com.unbound.android.")
                 && !fqcn.starts_with("net.dot.android.")
             {
+                if is_kotlin {
+                    project_classes.insert(format!("{fqcn}Kt"));
+                }
                 project_classes.insert(fqcn);
             }
         }
@@ -3178,7 +3185,7 @@ fn generate_app_build_gradle(
     let release_minify_line = if cfg.minify_release {
         format!("minifyEnabled true\n            {proguard_files_line}")
     } else {
-        format!("minifyEnabled false\n            {proguard_files_line}")
+        "minifyEnabled false".to_string()
     };
 
     // Match Unity's `mainTemplate.gradle` ordering: standalone `.jar` plugins first, then
@@ -6884,6 +6891,7 @@ android {
         let stage_libs = dir.join("stage/libs");
         let stage_assets = dir.join("stage/assets");
         let proj_java = dir.join("proj/MyBridge.java");
+        let proj_kt = dir.join("proj/KotlinBridge.kt");
         let proj_pg = dir.join("proj/proguard-user.txt");
         fs::create_dir_all(&stage_res).unwrap();
         fs::create_dir_all(&stage_java).unwrap();
@@ -6893,6 +6901,11 @@ android {
         fs::write(
             &proj_java,
             "package com.example.game;\npublic class MyBridge { public static void ping() {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            &proj_kt,
+            "package com.example.game\nfun topLevelPing() {}\n",
         )
         .unwrap();
         fs::write(&proj_pg, "-keep class com.example.custom.** { *; }\n").unwrap();
@@ -6918,7 +6931,8 @@ android {
 
         let mut plugins = AndroidSdkPlugins::default();
         plugins.direct_java_sources.push(proj_java);
-        plugins.proguard_user = Some(proj_pg);
+        plugins.kotlin_sources.push(proj_kt);
+        plugins.proguard_user = Some(proj_pg.clone());
 
         // 1. Enabled release R8 + custom proguard-user.txt
         let out_r8 = dir.join("gradle-r8");
@@ -6963,6 +6977,8 @@ android {
             "-keep class com.unbound.android.** { *; }",
             "-keep class net.dot.android.** { *; }",
             "-keep class com.example.game.MyBridge { *; }",
+            "-keep class com.example.game.KotlinBridge { *; }",
+            "-keep class com.example.game.KotlinBridgeKt { *; }",
             "native <methods>;",
             "-dontobfuscate",
             "-ignorewarnings",
@@ -7006,6 +7022,68 @@ android {
         assert!(off_gradle.contains("release {\n            minifyEnabled false"));
         assert!(!off_gradle.contains("'proguard-user.txt'"));
         assert!(!out_off.join("app/proguard-user.txt").exists());
+
+        // 3. Incremental sync invalidation: toggling minify flags or editing proguard-user.txt
+        // must change `tree_hash`, and disabling `use_custom_proguard_file` must prune stale
+        // `app/proguard-user.txt`.
+        let out_inc = dir.join("gradle-inc");
+        let make_cfg =
+            |minify_release: bool, minify_debug: bool, use_custom_pg: bool| GradleProjectConfig {
+                out_dir: &out_inc,
+                package_name: "com.example.game",
+                product_name: "Game",
+                version_name: "1.0",
+                version_code: 1,
+                unity_version: "6000.0.71f1",
+                min_sdk: 24,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
+                has_app_icon: false,
+                abis: &[AndroidAbi::Arm64V8a],
+                toolchain: &toolchain,
+                res_stage: &stage_res,
+                java_stage: &stage_java,
+                lib_stage: &stage_libs,
+                assets_stage: &stage_assets,
+                plugins: &plugins,
+                minify_release,
+                minify_debug,
+                use_custom_proguard_file: use_custom_pg,
+                signing: None,
+            };
+        let s1 = generate_gradle_project_incremental(&make_cfg(true, false, true), false).unwrap();
+        assert!(out_inc.join("app/proguard-user.txt").is_file());
+
+        let s2 = generate_gradle_project_incremental(&make_cfg(false, false, true), false).unwrap();
+        assert_ne!(
+            s1.tree_hash, s2.tree_hash,
+            "toggling minify_release must invalidate Gradle tree_hash"
+        );
+
+        let s3 = generate_gradle_project_incremental(&make_cfg(true, true, true), false).unwrap();
+        assert_ne!(
+            s1.tree_hash, s3.tree_hash,
+            "toggling minify_debug must invalidate Gradle tree_hash"
+        );
+
+        fs::write(&proj_pg, "-keep class com.example.updated.** { *; }\n").unwrap();
+        let s4 = generate_gradle_project_incremental(&make_cfg(true, false, true), false).unwrap();
+        assert_ne!(
+            s1.tree_hash, s4.tree_hash,
+            "editing proguard-user.txt must invalidate Gradle tree_hash"
+        );
+
+        let s5 = generate_gradle_project_incremental(&make_cfg(true, false, false), false).unwrap();
+        assert_ne!(
+            s4.tree_hash, s5.tree_hash,
+            "disabling use_custom_proguard_file must invalidate Gradle tree_hash"
+        );
+        assert!(
+            !out_inc.join("app/proguard-user.txt").exists(),
+            "disabling use_custom_proguard_file must prune stale app/proguard-user.txt"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

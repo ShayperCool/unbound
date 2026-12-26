@@ -167,12 +167,12 @@ pub(super) fn decompress(data: &[u8], compression: u32, size: usize) -> Result<V
 pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
     use liblzma::stream::{Action, LzmaOptions, Status, Stream};
 
-    // 4 MiB dictionary preserves high LZMA ratio across AssetBundle serialized files while keeping
-    // mobile decompression memory bounded.
+    // Cap dictionary at 4 MiB (and at data length for small bundles) so LZMA ratio stays high
+    // across large serialized files without allocating 4 MiB on small bundles during mobile decode.
     const DICT_BYTES: u32 = 4 * 1024 * 1024;
     let mut opts = LzmaOptions::new_preset(5)
         .map_err(|e| anyhow::anyhow!("LZMA preset initialization failed: {e}"))?;
-    opts.dict_size(DICT_BYTES);
+    opts.dict_size(data.len().clamp(4096, DICT_BYTES as usize) as u32);
     let mut stream = Stream::new_lzma_encoder(&opts)
         .map_err(|e| anyhow::anyhow!("LZMA encoder initialization failed: {e}"))?;
 

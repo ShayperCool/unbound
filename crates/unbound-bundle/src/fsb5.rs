@@ -987,4 +987,36 @@ mod tests {
         assert!(encode_vorbis(0, 44_100, 0.5, &dirty).is_err());
         assert!(encode_vorbis(1, 44_100, 0.5, &[]).is_err());
     }
+
+    #[test]
+    fn encode_vorbis_handles_multichannel_boundary_rates_and_short_clips() {
+        for (channels, rate, frames) in [
+            (4usize, 44_100u32, 8_192usize),
+            (6, 48_000, 8_192),
+            (2, 32_000, 6_400),
+            (1, 96_000, 9_600),
+            (2, 44_100, 16),
+        ] {
+            let mut pcm = Vec::with_capacity(frames * channels);
+            for i in 0..frames {
+                let t = i as f32 / rate as f32;
+                for c in 0..channels {
+                    let freq = 220.0 + 110.0 * c as f32;
+                    pcm.push(0.25 * (2.0 * std::f32::consts::PI * freq * t).sin());
+                }
+            }
+            let bank = encode_vorbis(channels, rate, 0.4, &pcm).unwrap();
+            let sound = parse(&bank, 0).unwrap();
+            assert_eq!(sound.codec, Codec::Vorbis);
+            assert_eq!(sound.channels, channels);
+            assert_eq!(sound.rate, rate);
+            assert_eq!(sound.frames, frames);
+
+            let dec = decode(&bank, 0).unwrap();
+            assert_eq!(dec.channels, channels);
+            assert_eq!(dec.rate, rate);
+            assert_eq!(dec.samples.len(), pcm.len());
+            assert!(dec.samples.iter().all(|s| s.is_finite()));
+        }
+    }
 }

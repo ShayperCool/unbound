@@ -198,7 +198,7 @@ int uav_encode_ogg(int channels, long rate, float quality, const float *interlea
     *out_buf = NULL;
     *out_len = 0;
 
-    if (quality < -0.1f) quality = -0.1f;
+    if (!(quality >= -0.1f)) quality = -0.1f;
     if (quality > 1.0f) quality = 1.0f;
 
     vorbis_info_init(&vi);
@@ -296,7 +296,7 @@ int uav_encode_fsb5_vorbis(int channels, long rate, float quality, const float *
     *out_packets = NULL;
     *out_packets_len = 0;
 
-    if (quality < -0.1f) quality = -0.1f;
+    if (!(quality >= -0.1f)) quality = -0.1f;
     if (quality > 1.0f) quality = 1.0f;
 
     vorbis_info_init(&vi);

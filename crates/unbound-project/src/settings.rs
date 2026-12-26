@@ -632,11 +632,12 @@ impl Settings {
                 |key: &str, default: i64| body.get(key).and_then(Value::as_i64).unwrap_or(default);
             // .NET Standard 2.1 is the default of projects Unity 2021.2+ creates.
             settings.default_api_compatibility = int("apiCompatibilityLevel", 6);
-            let flag = |key: &str| {
+            let flag_default = |key: &str, default: bool| {
                 body.get(key)
                     .and_then(|v| v.as_i64().map(|n| n != 0).or_else(|| v.as_bool()))
-                    .unwrap_or(true)
+                    .unwrap_or(default)
             };
+            let flag = |key: &str| flag_default(key, true);
             let float = |key: &str, default: f32| {
                 body.get(key)
                     .and_then(Value::as_f64)
@@ -713,9 +714,10 @@ impl Settings {
             settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
             settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
             settings.android_is_game = flag("AndroidIsGame");
-            settings.android_minify_release = flag("AndroidMinifyRelease");
-            settings.android_minify_debug = flag("AndroidMinifyDebug");
-            settings.android_use_custom_proguard_file = flag("useCustomProguardFile");
+            settings.android_minify_release = flag_default("AndroidMinifyRelease", false);
+            settings.android_minify_debug = flag_default("AndroidMinifyDebug", false);
+            settings.android_use_custom_proguard_file =
+                flag_default("useCustomProguardFile", false);
             settings.android_resizeable_activity = flag("androidResizeableActivity");
             settings.android_supported_aspect_ratio = int("androidSupportedAspectRatio", 1) as i32;
             settings.android_max_aspect_ratio = float("androidMaxAspectRatio", 2.4);
@@ -1646,6 +1648,31 @@ mod tests {
         assert!(!defaults.android_minify_release);
         assert!(!defaults.android_minify_debug);
         assert!(!defaults.android_use_custom_proguard_file);
+
+        // Existing ProjectSettings.asset omitting all three keys must still default to false.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n",
+        )
+        .unwrap();
+        let omitted = Settings::read(&dir).unwrap();
+        assert!(!omitted.android_minify_release);
+        assert!(!omitted.android_minify_debug);
+        assert!(!omitted.android_use_custom_proguard_file);
+
+        // Explicit 0 values must evaluate to false.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n  AndroidMinifyRelease: 0\n  AndroidMinifyDebug: 0\n  \
+             useCustomProguardFile: 0\n",
+        )
+        .unwrap();
+        let explicit_off = Settings::read(&dir).unwrap();
+        assert!(!explicit_off.android_minify_release);
+        assert!(!explicit_off.android_minify_debug);
+        assert!(!explicit_off.android_use_custom_proguard_file);
 
         std::fs::write(
             dir.join("ProjectSettings/ProjectSettings.asset"),
