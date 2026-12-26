@@ -73,9 +73,12 @@ extern "C" fn ffi_sort_particles(
     let written = SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
         let MeshScratch {
-            order, sort_keys, ..
+            order,
+            sort_keys,
+            sort_scratch,
+            ..
         } = &mut *s;
-        let n = compute_sort_order(p_slice, sort_mode, &m, &v, order, sort_keys);
+        let n = compute_sort_order(p_slice, sort_mode, &m, &v, order, sort_keys, sort_scratch);
         unsafe {
             std::ptr::copy_nonoverlapping(order.as_ptr(), out_order, n);
         }
@@ -241,6 +244,7 @@ pub(super) fn build_quads_raw(
         let MeshScratch {
             order,
             sort_keys,
+            sort_scratch,
             chunk_bounds,
             ..
         } = &mut *s;
@@ -251,6 +255,7 @@ pub(super) fn build_quads_raw(
             &cfg.view,
             order,
             sort_keys,
+            sort_scratch,
         );
         if drawn == 0 {
             return true;
@@ -537,6 +542,7 @@ pub(super) fn build_meshes_raw(
         let MeshScratch {
             order,
             sort_keys,
+            sort_scratch,
             chunk_bounds,
             mesh_vert_offsets,
             mesh_idx_offsets,
@@ -550,6 +556,7 @@ pub(super) fn build_meshes_raw(
             &cfg.view,
             order,
             sort_keys,
+            sort_scratch,
         );
         if drawn == 0 {
             return true;

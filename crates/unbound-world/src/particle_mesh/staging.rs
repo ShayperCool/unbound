@@ -561,5 +561,34 @@ pub(super) extern "C" fn ffi_reset_buffers() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         store.buffers.clear();
+        store.buffers.shrink_to_fit();
+        super::scratch::shrink_thread_scratch();
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn staging_and_scratch_allocated_bytes() -> usize {
+    let store = particle_mesh_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map_bytes =
+        store.buffers.capacity() * std::mem::size_of::<(u64, NativeParticleMeshBuffer)>();
+    let buf_bytes: usize = store
+        .buffers
+        .values()
+        .map(|b| {
+            b.positions.capacity() * std::mem::size_of::<[f32; 3]>()
+                + b.normals.capacity() * std::mem::size_of::<[f32; 3]>()
+                + b.tangents.capacity() * std::mem::size_of::<[f32; 4]>()
+                + b.colors.capacity() * std::mem::size_of::<[u8; 4]>()
+                + b.indices.capacity() * std::mem::size_of::<i32>()
+                + b.uvs
+                    .iter()
+                    .map(|u| u.capacity() * std::mem::size_of::<[f32; 4]>())
+                    .sum::<usize>()
+        })
+        .sum();
+    drop(store);
+    map_bytes + buf_bytes + super::scratch::scratch_allocated_bytes()
 }

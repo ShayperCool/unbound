@@ -277,6 +277,7 @@ fn parallel_quads_match_sequential_bit_for_bit() {
     // Compute sequential reference via direct emit_quad_particle over the same sorted order.
     let mut order = Vec::new();
     let mut keys = Vec::new();
+    let mut sort_scratch = Vec::new();
     let drawn = compute_sort_order(
         &particles,
         cfg.sort_mode,
@@ -284,6 +285,7 @@ fn parallel_quads_match_sequential_bit_for_bit() {
         &cfg.view,
         &mut order,
         &mut keys,
+        &mut sort_scratch,
     );
     assert_eq!(drawn, n);
     let mut seq_pos = vec![[0.0_f32; 3]; n * 4];
