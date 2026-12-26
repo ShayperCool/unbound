@@ -658,15 +658,26 @@ fn read_idx(b: &[u8], off: usize, size: usize) -> Option<u32> {
     }
 }
 
-/// Returns `true` for compile-time, debugger, analyzer, WinForms designer, or .NET 10 optional
-/// late-bound bridge attributes whose string arguments are NOT hard runtime assembly roots.
-fn is_non_runtime_custom_attribute(ns: &str, name: &str) -> bool {
+/// Returns `true` for compile-time, debugger, analyzer, or WinForms designer attributes whose
+/// string arguments are NOT hard runtime assembly roots.
+///
+/// For .NET BCL assemblies (`is_bcl_assembly == true`), .NET 10's `UnsafeAccessorTypeAttribute`
+/// is also skipped because the BCL uses it for optional late-bound internal hooks (e.g. CoreLib
+/// -> `System.Reflection.Metadata` / `System.ComponentModel.TypeConverter`, Cryptography ->
+/// `System.Private.Xml.Linq`). On game and third-party assemblies, `UnsafeAccessorTypeAttribute`
+/// is a real JIT dependency and is preserved.
+fn is_non_runtime_custom_attribute(ns: &str, name: &str, is_bcl_assembly: bool) -> bool {
+    if is_bcl_assembly
+        && ns == "System.Runtime.CompilerServices"
+        && name == "UnsafeAccessorTypeAttribute"
+    {
+        return true;
+    }
     matches!(
         (ns, name),
         (
             "System.Runtime.CompilerServices",
-            "UnsafeAccessorTypeAttribute"
-                | "InternalsVisibleToAttribute"
+            "InternalsVisibleToAttribute"
                 | "TypeForwardedFromAttribute"
                 | "IteratorStateMachineAttribute"
                 | "AsyncStateMachineAttribute"
@@ -746,7 +757,7 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
 /// ReadyToRun native code and IL method bodies (typically 75-85% of BCL DLL bytes).
 fn parse_assembly_metadata_from_file(
     path: &std::path::Path,
-    defer_bcl_type_converter: bool,
+    is_bcl_assembly: bool,
 ) -> Option<ParsedAssemblyEntry> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_METADATA_READ: usize = 256 * 1024 * 1024;
@@ -764,11 +775,11 @@ fn parse_assembly_metadata_from_file(
     if let Some(meta_end) = meta_off.checked_add(meta_sz)
         && meta_end <= hdr.len()
     {
-        return parse_metadata_root(
-            &hdr[meta_off..meta_end],
-            r2r_sz > 0,
-            defer_bcl_type_converter,
-        );
+        return parse_metadata_root(&hdr[meta_off..meta_end], r2r_sz > 0, is_bcl_assembly);
+    }
+    let file_len = f.metadata().ok()?.len();
+    if (meta_off as u64).checked_add(meta_sz as u64)? > file_len {
+        return None;
     }
     f.seek(SeekFrom::Start(meta_off as u64)).ok()?;
     let mut meta_buf = vec![0u8; meta_sz];
@@ -781,14 +792,14 @@ fn parse_assembly_metadata_from_file(
             Err(_) => return None,
         }
     }
-    parse_metadata_root(&meta_buf, r2r_sz > 0, defer_bcl_type_converter)
+    parse_metadata_root(&meta_buf, r2r_sz > 0, is_bcl_assembly)
 }
 
 /// Parses an ECMA-335 metadata root slice (`BSJB` .. `meta_sz`) into dependency metadata.
 fn parse_metadata_root(
     meta: &[u8],
     has_r2r: bool,
-    defer_bcl_type_converter: bool,
+    is_bcl_assembly: bool,
 ) -> Option<ParsedAssemblyEntry> {
     use std::borrow::Cow;
 
@@ -1036,8 +1047,9 @@ fn parse_metadata_root(
                     let cat_tag = cat_val & 7;
                     let cat_rid = cat_val >> 3;
                     let attr_ns_name: Option<(u32, u32)> = match cat_tag {
-                        // CustomAttributeType::MethodDef (1-based)
-                        2 if cat_rid >= 1 && !td_meta.is_empty() => {
+                        // CustomAttributeType::MethodDef (1-based). Only valid for direct
+                        // `TypeDef.MethodList` binary search when `MethodPtr` (`0x05`) is absent.
+                        2 if cat_rid >= 1 && !td_meta.is_empty() && counts[0x05] == 0 => {
                             let idx = td_meta.partition_point(|&(_, _, ml)| ml <= cat_rid);
                             (idx > 0).then(|| {
                                 let (ns, nm, _) = td_meta[idx - 1];
@@ -1066,10 +1078,10 @@ fn parse_metadata_root(
                     if let Some((attr_ns_idx, attr_nm_idx)) = attr_ns_name {
                         let attr_ns = get_str_cow(attr_ns_idx);
                         let attr_nm = get_str_cow(attr_nm_idx);
-                        if is_non_runtime_custom_attribute(&attr_ns, &attr_nm) {
+                        if is_non_runtime_custom_attribute(&attr_ns, &attr_nm, is_bcl_assembly) {
                             continue;
                         }
-                        if defer_bcl_type_converter
+                        if is_bcl_assembly
                             && attr_ns == "System.ComponentModel"
                             && attr_nm == "TypeConverterAttribute"
                         {
@@ -1752,11 +1764,14 @@ pub fn compute_reachable_managed_assemblies_with_roots(
                     .into_par_iter()
                     .filter_map(|stem| {
                         let (paths, is_game) = stem_candidates.get(&stem)?;
-                        let defer_bcl_tc = !is_game && is_bcl_stem(&stem);
+                        let is_bcl = !is_game && is_bcl_stem(&stem);
+                        let required = *is_game
+                            || is_unbound_host_assembly(&stem)
+                            || is_core_facade_assembly(&stem);
                         let mut best: Option<ParsedAssemblyEntry> = None;
                         let mut first_failed: Option<PathBuf> = None;
                         for p in paths {
-                            match parse_assembly_metadata_from_file(p, defer_bcl_tc) {
+                            match parse_assembly_metadata_from_file(p, is_bcl) {
                                 Some(entry) => {
                                     // Prefer non-facade implementation metadata if a stem appears
                                     // twice (e.g. a facade copy of netstandard alongside the BCL copy).
@@ -1772,6 +1787,9 @@ pub fn compute_reachable_managed_assemblies_with_roots(
                                     }
                                 }
                             }
+                        }
+                        if required && first_failed.is_some() {
+                            best = None;
                         }
                         let err_path = first_failed.unwrap_or_else(|| paths[0].clone());
                         Some((stem, err_path, *is_game, best))
@@ -4195,11 +4213,13 @@ mod tests {
             mk("System.Bogus.dll"),
             mk("System.Private.Xml.Linq.dll"),
             mk("System.UserConverterTarget.dll"),
+            mk("System.GameUnsafeTarget.dll"),
         ];
         let terrain = mk("UnityEngine.TerrainModule.dll");
         let wind = mk("UnityEngine.WindModule.dll");
 
-        // Game carries runtime `[RequireComponent(typeof(Terrain))]` and user `[TypeConverter]`.
+        // Game carries runtime `[RequireComponent(typeof(Terrain))]`, user `[TypeConverter]`,
+        // and user `[UnsafeAccessorTypeAttribute]` (must be preserved on non-BCL assemblies).
         let game_no_tc = dir.join("GameNoTc.dll");
         fs::write(
             &game_no_tc,
@@ -4216,6 +4236,11 @@ mod tests {
                         "System.ComponentModel",
                         "TypeConverterAttribute",
                         "Game.MyConv, System.UserConverterTarget",
+                    ),
+                    (
+                        "System.Runtime.CompilerServices",
+                        "UnsafeAccessorTypeAttribute",
+                        "Game.InternalType, System.GameUnsafeTarget",
                     ),
                 ],
                 0,
@@ -4240,6 +4265,10 @@ mod tests {
         assert!(
             kept_m.contains("System.UserConverterTarget.dll"),
             "user TypeConverterAttribute on game assembly must always be preserved"
+        );
+        assert!(
+            kept_m.contains("System.GameUnsafeTarget.dll"),
+            "UnsafeAccessorTypeAttribute on game/non-BCL assembly must be preserved as a JIT dependency"
         );
         // Non-runtime attributes & generic angle-bracket display names MUST NOT keep targets.
         for pruned in [
@@ -4348,6 +4377,45 @@ mod tests {
         assert!(fac_file.is_pure_facade);
         assert_eq!(fac_buf.exported_types, fac_file.exported_types);
         assert_eq!(fac_buf.asm_refs, fac_file.asm_refs);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_required_assembly_triggers_fallback_even_with_duplicate_stem() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_dup_stem_corrupt_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let game_dir = dir.join("game");
+        let bcl_dir = dir.join("bcl");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&bcl_dir).unwrap();
+
+        // Corrupt game DLL shares the same stem as a valid DLL in `managed_dlls`: must still fail
+        // safely into `keep_all` fallback rather than silently ignoring the corrupt game copy.
+        let corrupt_game = game_dir.join("SharedName.dll");
+        fs::write(&corrupt_game, b"corrupt-game-dll").unwrap();
+        let valid_copy = bcl_dir.join("SharedName.dll");
+        fs::write(&valid_copy, build_synthetic_dll(4, &[], &[], &[], false)).unwrap();
+        let unused = bcl_dir.join("System.Unused.dll");
+        fs::write(&unused, build_synthetic_dll(4, &[], &[], &[], false)).unwrap();
+
+        let sel = compute_reachable_managed_assemblies(
+            &[corrupt_game],
+            &[
+                ("SharedName.dll".into(), valid_copy),
+                ("System.Unused.dll".into(), unused),
+            ],
+            &[],
+            &UnityLinkRules::default(),
+        );
+        assert!(
+            sel.fallback_reason.is_some(),
+            "corrupt required game DLL must trigger keep_all even when another valid path shares its stem"
+        );
+        assert_eq!(sel.kept_managed.len(), 2);
+        assert!(sel.pruned_managed.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

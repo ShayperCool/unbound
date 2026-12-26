@@ -504,7 +504,14 @@ pub fn discover_mobile_assets_with_scenes(
         }
 
         let ext = lower_ascii_ext(&asset.file, &mut ext_buf);
-        let is_editor = has_editor_segment(&unity_path);
+        let excluded_builtin = is_excluded_builtin_pkg(&unity_path);
+        let in_root_streaming_assets = !excluded_builtin
+            && unity_path.starts_with("Assets/")
+            && unity_path["Assets/".len()..]
+                .split(['/', '\\'])
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("StreamingAssets"));
+        let is_editor = !in_root_streaming_assets && has_editor_segment(&unity_path);
 
         if is_editor {
             // Editor-only shaders/compute/raytracing assets (e.g. baking shaders referenced by
@@ -525,7 +532,7 @@ pub fn discover_mobile_assets_with_scenes(
                 )
             ) || is_os_junk_file(&asset.file)
                 || is_excluded_runtime_ext(ext)
-                || is_excluded_builtin_pkg(&unity_path)
+                || excluded_builtin
             {
                 continue;
             }
@@ -541,8 +548,8 @@ pub fn discover_mobile_assets_with_scenes(
         }
 
         let is_shader = matches!(ext, Some("shader" | "shadergraph"));
-        let excluded_builtin = is_excluded_builtin_pkg(&unity_path);
-        let in_streaming_assets = !excluded_builtin && is_streaming_assets_unity_path(&unity_path);
+        let in_streaming_assets = in_root_streaming_assets
+            || (!excluded_builtin && is_streaming_assets_unity_path(&unity_path));
         let excluded_asset = excluded_builtin
             || if in_streaming_assets {
                 ext == Some("meta") || is_os_junk_file(&asset.file)
@@ -1864,8 +1871,15 @@ mod tests {
             b"png",
             &format!("fileFormatVersion: 2\nguid: {g_doc_tex}\nTextureImporter:\n"),
         );
-        // .meta-less StreamingAssets payload must still be discovered cleanly.
+        // .meta-less StreamingAssets payload AND .meta-bearing StreamingAssets/Editor/ payload
+        // must both be discovered and seeded verbatim.
         fs::write(assets.join("StreamingAssets/manifest.bin"), b"raw").unwrap();
+        fs::create_dir_all(assets.join("StreamingAssets/Editor")).unwrap();
+        write_with_meta(
+            "StreamingAssets/Editor/data.json",
+            b"{\"ok\":true}",
+            "fileFormatVersion: 2\nguid: 1100000000000000000000000000000c\nDefaultImporter:\n",
+        );
         fs::write(
             settings.join("ProjectVersion.txt"),
             "m_EditorVersion: 6000.0.71f1\n",
@@ -1908,6 +1922,7 @@ mod tests {
             "Textures/SpriteNormal.png",
             "Audio/Click.wav",
             "StreamingAssets/manifest.bin",
+            "StreamingAssets/Editor/data.json",
         ] {
             assert!(
                 first
