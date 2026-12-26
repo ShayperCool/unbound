@@ -152,6 +152,49 @@ pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i
     (dimension, layers, mip_count, buf)
 }
 
+/// Owned counterpart to [`pack_utex_for_gpu`] that avoids duplicating decoded texture pixel
+/// buffers in RAM during GPU upload:
+///
+/// - Single-mip non-HDR `.utex` images move their backing `Vec<u8>` directly with zero copy.
+/// - Multi-mip and HDR `.utex` images drop each source mip buffer as it is packed/expanded into
+///   the contiguous GPU upload payload.
+pub fn pack_utex_into_gpu(mut utex: unbound_bundle::utex::UtexImage) -> (i32, i32, i32, Vec<u8>) {
+    use unbound_bundle::utex::UtexFormat as U;
+    let dimension = utex.dimension.unity_dimension();
+    let layers = utex.layer_count.max(1) as i32;
+    let mip_count = i32::from(utex.mip_count.max(1));
+
+    if utex.mips.len() == 1 && !matches!(utex.format, U::Rgba16F | U::R11G11B10F) {
+        let data = utex.mips.pop().map_or_else(Vec::new, |m| m.data);
+        return (dimension, layers, mip_count, data);
+    }
+
+    let total_bytes: usize = match utex.format {
+        U::Rgba16F => utex
+            .mips
+            .iter()
+            .map(|m| m.data.len().saturating_mul(2))
+            .sum(),
+        U::R11G11B10F => utex
+            .mips
+            .iter()
+            .map(|m| m.data.len().saturating_mul(4))
+            .sum(),
+        _ => utex.mips.iter().map(|m| m.data.len()).sum(),
+    };
+    let mut buf = Vec::with_capacity(total_bytes);
+    for mip in utex.mips {
+        match utex.format {
+            U::Rgba16F => unbound_bundle::utex::extend_rgba16f_as_rgba32f(&mip.data, &mut buf),
+            U::R11G11B10F => {
+                unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(&mip.data, &mut buf)
+            }
+            _ => buf.extend_from_slice(&mip.data),
+        }
+    }
+    (dimension, layers, mip_count, buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +261,87 @@ mod tests {
                 "face {face} r={r} != {expected}"
             );
         }
+    }
+
+    #[test]
+    fn pack_utex_into_gpu_moves_single_mip_without_copy_and_matches_multi_mip_and_hdr() {
+        use unbound_bundle::utex::{UtexDimension, UtexFormat, encode_layered, f32_to_f16};
+
+        // Single-mip non-HDR RGBA8 `.utex` transfers the decoded Vec allocation directly (0 copy).
+        let single_pixels = vec![0xABu8; 64 * 64 * 4];
+        let encoded_single = encode_layered(
+            UtexFormat::Rgba8,
+            true,
+            UtexDimension::Tex2D,
+            64,
+            64,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(64, 64, single_pixels.clone())],
+        )
+        .unwrap();
+        let decoded_single = unbound_bundle::utex::decode(&encoded_single).unwrap();
+        let orig_ptr = decoded_single.mips[0].data.as_ptr();
+        let orig_cap = decoded_single.mips[0].data.capacity();
+        let (dim, layers, mips, moved) = pack_utex_into_gpu(decoded_single);
+        assert_eq!((dim, layers, mips), (2, 1, 1));
+        assert_eq!(
+            moved.as_ptr(),
+            orig_ptr,
+            "single-mip non-HDR must move without copying"
+        );
+        assert_eq!(moved.capacity(), orig_cap);
+        assert_eq!(moved, single_pixels);
+
+        // Multi-mip and HDR cubemap controls match `pack_utex_for_gpu` byte-for-byte.
+        let encoded_mips = encode_layered(
+            UtexFormat::Rgba8,
+            false,
+            UtexDimension::Tex2D,
+            4,
+            4,
+            1,
+            2,
+            1,
+            1,
+            1,
+            1,
+            &[(4, 4, vec![1u8; 64]), (2, 2, vec![2u8; 16])],
+        )
+        .unwrap();
+        let decoded_a = unbound_bundle::utex::decode(&encoded_mips).unwrap();
+        let expected_mips = pack_utex_for_gpu(&decoded_a);
+        let owned_mips = pack_utex_into_gpu(decoded_a);
+        assert_eq!(owned_mips, expected_mips);
+
+        let mut hdr_mip = Vec::with_capacity(4 * 4 * 8);
+        for _ in 0..16 {
+            for c in [2.5f32, 0.5, 4.0, 1.0] {
+                hdr_mip.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+            }
+        }
+        let encoded_hdr = encode_layered(
+            UtexFormat::Rgba16F,
+            false,
+            UtexDimension::Tex2D,
+            4,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(4, 4, hdr_mip)],
+        )
+        .unwrap();
+        let decoded_hdr = unbound_bundle::utex::decode(&encoded_hdr).unwrap();
+        let expected_hdr = pack_utex_for_gpu(&decoded_hdr);
+        let owned_hdr = pack_utex_into_gpu(decoded_hdr);
+        assert_eq!(owned_hdr, expected_hdr);
     }
 }

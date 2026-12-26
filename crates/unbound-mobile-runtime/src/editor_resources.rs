@@ -56,6 +56,25 @@ struct CachedBakedEditorResources {
 static BAKED_EDITOR_RESOURCES_CACHE: OnceLock<Mutex<Option<CachedBakedEditorResources>>> =
     OnceLock::new();
 
+/// Evicts the cached parsed `Resources/ui_default_theme.bin` tree from native RAM (for example on
+/// mobile `LowMemory` trim). Subsequent `editor-resource` calls reload it lazily from disk/APK.
+/// Returns `true` if a cached entry was released.
+pub fn clear_cache() -> bool {
+    BAKED_EDITOR_RESOURCES_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|mut guard| guard.take())
+        .is_some()
+}
+
+/// Returns whether a parsed baked editor-resources tree is currently retained in RAM.
+pub fn is_cached() -> bool {
+    BAKED_EDITOR_RESOURCES_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|guard| guard.is_some())
+}
+
 fn baked_editor_resources_disk_path(data_dir: &Path) -> Option<PathBuf> {
     if data_dir.as_os_str().is_empty() {
         return None;
@@ -328,6 +347,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("not a built-in resource file"));
+
+        // Low-memory cache eviction drops the resident parsed tree and lazily reloads on demand.
+        assert!(is_cached());
+        assert!(clear_cache());
+        assert!(!is_cached());
+        assert!(!clear_cache());
+        let reloaded: Value = serde_json::from_str(
+            &handle_editor_resource(
+                &dir,
+                &json!({ "guid": DEFAULT_GUID, "fileId": 11000 }).to_string(),
+                "Test",
+                |_, _| None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded["fields"]["m_Name"], "GameSkin");
+        assert!(is_cached());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
