@@ -90,7 +90,11 @@ namespace UnityEngine
             m_CachedOverlayMeshes = null;
         }
 
-        internal override void OnAttached() => m_AddedActive = m_GameObject.ActiveInHierarchyNoThrow;
+        internal override void OnAttached()
+        {
+            m_AddedActive = m_GameObject.ActiveInHierarchyNoThrow;
+            CanvasSystem.MarkStructureDirty();
+        }
 
         public Canvas() { }
 
@@ -149,13 +153,40 @@ namespace UnityEngine
 
         public bool isRootCanvas { get { MainThreadCheck.Check("get_isRootCanvas"); return ParentCanvas() == null; } }
 
+        Canvas m_CachedParentCanvas;
+        long m_CachedParentHierarchyRev = -1;
+        int m_CachedParentStructureVer = -1;
+        bool m_CachedParentEnabled;
+        bool m_CachedParentMeasured;
+        Canvas m_CachedRootCanvas;
+        long m_CachedRootHierarchyRev = -1;
+        int m_CachedRootStructureVer = -1;
+        bool m_CachedRootEnabled;
+        bool m_CachedRootMeasured;
+
         /// <summary>The canvas this one belongs to (itself for a root canvas).</summary>
         public Canvas rootCanvas
         {
             get
             {
+                long hRev = SceneRegistry.HierarchyRevision;
+                int sVer = CanvasSystem.s_StructureVersion;
+                bool measured = Compat.CanvasRenderOrderMeasured;
+                if (m_CachedRootCanvas != null
+                    && !m_CachedRootCanvas.m_Destroyed
+                    && m_CachedRootHierarchyRev == hRev
+                    && m_CachedRootStructureVer == sVer
+                    && m_CachedRootEnabled == m_Enabled
+                    && m_CachedRootMeasured == measured)
+                    return m_CachedRootCanvas;
+
                 var c = this;
                 for (var p = ParentCanvas(); p != null; p = p.ParentCanvas()) c = p;
+                m_CachedRootCanvas = c;
+                m_CachedRootHierarchyRev = hRev;
+                m_CachedRootStructureVer = sVer;
+                m_CachedRootEnabled = m_Enabled;
+                m_CachedRootMeasured = measured;
                 return c;
             }
         }
@@ -165,15 +196,35 @@ namespace UnityEngine
             // A disabled Canvas disconnects from its ancestor canvases in Unity 6000.0.71f1
             // (tests/projects/canvasrenderorder underDis.meta.*): isRootCanvas becomes true and
             // children inherit from this disabled canvas rather than climbing past it.
-            if (Compat.CanvasRenderOrderMeasured && !m_Enabled) return null;
+            bool measured = Compat.CanvasRenderOrderMeasured;
+            if (measured && !m_Enabled) return null;
+            long hRev = SceneRegistry.HierarchyRevision;
+            int sVer = CanvasSystem.s_StructureVersion;
+            if (m_CachedParentHierarchyRev == hRev
+                && m_CachedParentStructureVer == sVer
+                && m_CachedParentEnabled == m_Enabled
+                && m_CachedParentMeasured == measured
+                && (m_CachedParentCanvas == null || !m_CachedParentCanvas.m_Destroyed))
+                return m_CachedParentCanvas;
+
+            Canvas found = null;
             for (var t = transform.m_Parent; t != null; t = t.m_Parent)
             {
                 var go = t.m_GameObject;
                 if (!go.activeInHierarchy) continue;
-                foreach (var c in go.m_Components)
-                    if (c is Canvas canvas && !canvas.m_Destroyed) return canvas;
+                var comps = go.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is Canvas canvas && !canvas.m_Destroyed) { found = canvas; break; }
+                }
+                if (found != null) break;
             }
-            return null;
+            m_CachedParentCanvas = found;
+            m_CachedParentHierarchyRev = hRev;
+            m_CachedParentStructureVer = sVer;
+            m_CachedParentEnabled = m_Enabled;
+            m_CachedParentMeasured = measured;
+            return found;
         }
 
         public Rect pixelRect
@@ -645,6 +696,7 @@ namespace UnityEngine
             {
                 if (FloatBits.Same(m_ClippingSoftness, value)) return;
                 m_ClippingSoftness = value;
+                m_CanvasClipDirty = true;
                 CanvasSystem.MarkVisualDirty();
             }
         }
@@ -661,8 +713,12 @@ namespace UnityEngine
         public Color GetColor() => m_Color;
         public void EnableRectClipping(Rect rect)
         {
+            if (m_HasRectClipping && FloatBits.Same(m_ClipRect.x, rect.x) && FloatBits.Same(m_ClipRect.y, rect.y)
+                && FloatBits.Same(m_ClipRect.width, rect.width) && FloatBits.Same(m_ClipRect.height, rect.height))
+                return;
             m_HasRectClipping = true;
             m_ClipRect = rect;
+            m_CanvasClipDirty = true;
             CanvasSystem.MarkVisualDirty();
         }
 
@@ -670,6 +726,7 @@ namespace UnityEngine
         {
             if (!m_HasRectClipping) return;
             m_HasRectClipping = false;
+            m_CanvasClipDirty = true;
             CanvasSystem.MarkVisualDirty();
         }
 

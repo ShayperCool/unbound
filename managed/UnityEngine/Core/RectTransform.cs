@@ -71,7 +71,7 @@ namespace UnityEngine
                 if (m_AnchoredPosition != value)
                 {
                     m_AnchoredPosition = value;
-                    MarkChanged(layoutChanged: true, deferDirty: true);
+                    MarkChanged(layoutChanged: false, deferDirty: true, rectLayoutAffected: false, forcePoseChanged: true);
                     // Unity 6000.0.71f1 records one immediate dirty and one coalesced deferred
                     // Transform dirty on anchoredPosition changes (measured:
                     // tests/projects/prefabdirtyapi rect.anchoredPosition=+2,
@@ -213,7 +213,7 @@ namespace UnityEngine
             }
             GetLocalCorners(fourCornersArray);
             var m = localToWorldMatrix;
-            for (int i = 0; i < 4; i++) fourCornersArray[i] = m.MultiplyPoint(fourCornersArray[i]);
+            for (int i = 0; i < 4; i++) fourCornersArray[i] = m.MultiplyPoint3x4(fourCornersArray[i]);
         }
 
         public void SetInsetAndSizeFromParentEdge(Edge edge, float inset, float size)

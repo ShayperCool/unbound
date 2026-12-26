@@ -24,7 +24,7 @@ namespace Unbound.Runtime
         static readonly List<Canvas> s_OverlayBuffer = new List<Canvas>();
         static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
         static bool s_RenderOrderDirty = true;
-        static int s_StructureVersion = 1;
+        internal static int s_StructureVersion = 1;
         static int s_VisualVersion = 1;
         static long s_RenderOrderHierarchyRev = -1;
         static bool s_HasScreenSpaceCameraCanvas;
@@ -47,6 +47,8 @@ namespace Unbound.Runtime
             s_RenderOrderDirty = true;
             s_StructureVersion++;
         }
+
+        internal static void MarkStructureDirty() => s_StructureVersion++;
 
         internal static void MarkVisualDirty() => s_VisualVersion++;
 
@@ -641,6 +643,7 @@ namespace Unbound.Runtime
 
         void CollectCanvasDraws(Canvas canvas, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
+            Transform.SyncJobs();
             var root = canvas.rootCanvas;
             int layer = canvas.cachedSortingLayerValue;
             int order = canvas.sortingOrder;
@@ -856,12 +859,20 @@ namespace Unbound.Runtime
         /// <summary>The root canvas's placement: the world matrix its draws carry and its inverse.</summary>
         readonly struct RootPlacement
         {
+            internal readonly Transform Root;
             internal readonly Matrix4x4 ToWorld, FromWorld;
+            internal readonly int RootTransformVer;
+            internal readonly long HierarchyRev;
+            internal readonly bool IsIdentity;
 
             internal RootPlacement(Transform root)
             {
+                Root = root;
                 ToWorld = root.localToWorldMatrix;
                 FromWorld = root.worldToLocalMatrix;
+                RootTransformVer = root.m_Version;
+                HierarchyRev = SceneRegistry.HierarchyRevision;
+                IsIdentity = FromWorld.Equals(Matrix4x4.identity);
             }
         }
 
@@ -977,20 +988,33 @@ namespace Unbound.Runtime
             var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
             bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
             var model = root.ToWorld;
-            var localToWorld = t.localToWorldMatrix;
-            var canvasFromRenderer = root.FromWorld * localToWorld;
+            Mesh preparedMesh;
             long tPrep = StageProfile.BeginTimestamp();
-            var preparedMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
-            if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
-            ulong mesh = preparedMesh.Sync();
-            ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
-            int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
-            if (camera != null)
+            if (camera == null)
             {
+                preparedMesh = cr.PrepareCanvasMesh(
+                    color,
+                    linearColorSpace && !alwaysGamma,
+                    t,
+                    root.Root,
+                    in root.FromWorld,
+                    root.RootTransformVer,
+                    root.HierarchyRev,
+                    root.IsIdentity);
+            }
+            else
+            {
+                var localToWorld = t.localToWorldMatrix;
+                var canvasFromRenderer = root.IsIdentity ? localToWorld : root.FromWorld * localToWorld;
+                preparedMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
                 AddDrawnBounds(cr.m_Mesh.bounds, localToWorld);
                 if (preparedMesh.m_Vertices != null && preparedMesh.m_Vertices.Length > 0)
                     AddCullBounds(preparedMesh.bounds, model);
             }
+            if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
+            ulong mesh = preparedMesh.SyncFast();
+            ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
+            int submeshes = Math.Max(1, cr.m_Mesh.m_SubMeshes.Count);
             // Each material slot of each renderer is a draw of its own. A renderer with the same
             // single material and texture as an earlier one of the canvas takes that one's alpha
             // texture (see AlphaBatches).
@@ -1009,7 +1033,7 @@ namespace Unbound.Runtime
                 var alphaTexture = useAlphaBatches ? m_Batches.AlphaFor(canvas, material, cr, matCount) : null;
                 int submesh = Math.Min(i, submeshes - 1);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
-                int queue = material.renderQueue;
+                int queue = material.RenderQueueInternal();
                 if (queue < s_WalkMinQueue) s_WalkMinQueue = queue;
                 if (queue > s_WalkMaxQueue) s_WalkMaxQueue = queue;
                 into.Add(new FrameBuilder.DrawItem
@@ -1039,9 +1063,16 @@ namespace Unbound.Runtime
             bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
             var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * groupAlpha);
             var model = root.ToWorld;
-            var canvasFromRenderer = root.FromWorld * t.localToWorldMatrix;
-            var popMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
-            ulong mesh = popMesh.Sync();
+            var popMesh = cr.PrepareCanvasMesh(
+                color,
+                linearColorSpace && !alwaysGamma,
+                t,
+                root.Root,
+                in root.FromWorld,
+                root.RootTransformVer,
+                root.HierarchyRev,
+                root.IsIdentity);
+            ulong mesh = popMesh.SyncFast();
             Unbound.Runtime.Profiling.RenderStats.MeasureMesh(popMesh, 0, 1, out long popTris, out long popVerts);
             ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
             for (int i = 0; i < cr.m_PopMaterialCount && i < cr.m_PopMaterials.Length; i++)
@@ -1049,7 +1080,7 @@ namespace Unbound.Runtime
                 var material = cr.m_PopMaterials[i];
                 if (material == null) continue;
                 var drawMaterial = cr.CanvasMaterial(material);
-                int popQueue = material.renderQueue;
+                int popQueue = material.RenderQueueInternal();
                 if (popQueue < s_WalkMinQueue) s_WalkMinQueue = popQueue;
                 if (popQueue > s_WalkMaxQueue) s_WalkMaxQueue = popQueue;
                 into.Add(new FrameBuilder.DrawItem

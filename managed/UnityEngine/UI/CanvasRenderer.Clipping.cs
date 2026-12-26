@@ -18,7 +18,7 @@ namespace UnityEngine
         // overrides never clobber an earlier draw's properties in the same frame's draw list.
         internal Dictionary<int, object> CanvasProperties(bool alwaysGamma, int drawSlot = 0)
         {
-            if (drawSlot <= 0 && m_CanvasPropertiesSet && !m_HasRectClipping && !m_CanvasHasClip && m_CanvasGamma == alwaysGamma)
+            if (drawSlot <= 0 && m_CanvasPropertiesSet && !m_CanvasClipDirty && m_CanvasGamma == alwaysGamma)
                 return m_CanvasProperties;
             var rect = m_ClipRect;
             var clip = m_HasRectClipping
@@ -43,6 +43,7 @@ namespace UnityEngine
                         WriteBaseCanvasProperties(m_ExtraCanvasProperties[i]);
                 }
             }
+            m_CanvasClipDirty = false;
             if (drawSlot <= 0) return m_CanvasProperties;
             if (m_ExtraCanvasProperties == null) m_ExtraCanvasProperties = new List<Dictionary<int, object>>();
             int extra = drawSlot - 1;
@@ -64,11 +65,15 @@ namespace UnityEngine
         }
 
         // The values m_CanvasProperties hold (cached boxed values reused across extra draw slots).
-        bool m_CanvasPropertiesSet, m_CanvasGamma, m_CanvasHasClip;
+        bool m_CanvasPropertiesSet, m_CanvasGamma, m_CanvasHasClip, m_CanvasClipDirty;
         internal bool m_Slot0HasAlphaTex, m_Slot0HasSampleAdd;
         Vector4 m_CanvasClip;
         Vector2 m_CanvasSoftness;
         object m_BoxedGamma, m_BoxedClip, m_BoxedSoftnessX, m_BoxedSoftnessY;
+
+        Material m_CachedCanvasMatSource, m_CachedCanvasMatResult;
+        int m_CachedCanvasMatVersion, m_CachedCanvasMatAnyVersion;
+        bool m_CachedCanvasMatClip;
 
         // A shared per-source draw material overrides the local clip keyword without changing
         // the assigned material, its users outside Canvas, or Material.Get*/shaderKeywords readback.
@@ -77,10 +82,24 @@ namespace UnityEngine
         // When the assigned material already has the required clip-keyword state, draw it directly.
         internal Material CanvasMaterial(Material source)
         {
+            if (ReferenceEquals(m_CachedCanvasMatSource, source)
+                && m_CachedCanvasMatClip == m_HasRectClipping
+                && m_CachedCanvasMatVersion == source.m_Version
+                && (!source.HasParent || m_CachedCanvasMatAnyVersion == Material.s_AnyVersion)
+                && m_CachedCanvasMatResult != null
+                && !m_CachedCanvasMatResult.m_Destroyed)
+                return m_CachedCanvasMatResult;
             source.Inherit();
             bool sourceHasClip = source.m_Keywords.Count > 0 && source.m_Keywords.Contains(ClipKeyword);
-            if (sourceHasClip == m_HasRectClipping) return source;
-            return source.GetOrUpdateCanvasClipVariant(ClipKeyword, m_HasRectClipping);
+            var result = sourceHasClip == m_HasRectClipping
+                ? source
+                : source.GetOrUpdateCanvasClipVariant(ClipKeyword, m_HasRectClipping);
+            m_CachedCanvasMatSource = source;
+            m_CachedCanvasMatResult = result;
+            m_CachedCanvasMatVersion = source.m_Version;
+            m_CachedCanvasMatAnyVersion = Material.s_AnyVersion;
+            m_CachedCanvasMatClip = m_HasRectClipping;
+            return result;
         }
     }
 }

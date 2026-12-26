@@ -275,8 +275,14 @@ namespace UnityEngine
             KeepRenderColorsSource(raw, count, streaming);
             if (raw == null)
             {
+                var lut = CanvasRenderer.s_ByteToFloat;
+                var cols = m_Colors;
+                var dst = m_RenderColors;
                 for (int vertex = 0; vertex < count; vertex++)
-                    m_RenderColors[vertex] = (Color)m_Colors[vertex];
+                {
+                    var c = cols[vertex];
+                    dst[vertex] = new Vector4(lut[c.r], lut[c.g], lut[c.b], lut[c.a]);
+                }
             }
             else if (raw.Descriptor.format == VertexAttributeFormat.Float32 && raw.Descriptor.dimension == 4 && raw.Count >= count)
             {

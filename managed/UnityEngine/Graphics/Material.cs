@@ -655,6 +655,14 @@ namespace UnityEngine
             }
         }
 
+        internal bool HasParent => m_Parent != null;
+
+        internal int RenderQueueInternal()
+        {
+            if (m_Parent != null) Inherit();
+            return m_CustomRenderQueue >= 0 ? m_CustomRenderQueue : (m_Shader != null ? m_Shader.m_RenderQueue : 2000);
+        }
+
         public int rawRenderQueue => Inherited().m_CustomRenderQueue;
 
         // A changed flag is a change of the material: its variants and the copies made from it

@@ -829,7 +829,7 @@ namespace UnityEngine
             }
         }
 
-        internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true, bool rectLayoutAffected = true)
+        internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true, bool rectLayoutAffected = true, bool forcePoseChanged = false)
         {
             if (s_AnimatedPhysicsStamp != 0) m_AnimatedPhysicsStamp = s_AnimatedPhysicsStamp;
             if (Unbound.Runtime.PrefabRecordTiming.Quiet == 0)
@@ -846,7 +846,7 @@ namespace UnityEngine
             }
             var pose = CurrentPose();
             bool sameParent = ReferenceEquals(m_PoseParent, m_Parent);
-            bool poseChanged = layoutChanged || !sameParent
+            bool poseChanged = layoutChanged || forcePoseChanged || !sameParent
                 || !pose.Position.Equals(m_PoseAfterChange.Position)
                 || !pose.Rotation.Equals(m_PoseAfterChange.Rotation)
                 || !pose.Scale.Equals(m_PoseAfterChange.Scale);
@@ -888,7 +888,7 @@ namespace UnityEngine
                     if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
                     if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
                     for (int i = 0; i < m_Children.Count; i++)
-                        m_Children[i].MarkParentChangedRectSubtree(poseChanged);
+                        m_Children[i].MarkParentChangedRectSubtreeCore(poseChanged, h);
                 }
                 else
                 {
@@ -1134,13 +1134,29 @@ namespace UnityEngine
             var h = m_Header;
             if (h != null)
             {
+                h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                    & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                RenderWorldNative.BumpTransformEpoch();
+            }
+            MarkParentChangedRectSubtreeCore(poseChanged, h);
+        }
+
+        void MarkParentChangedRectSubtreeCore(bool poseChanged, TransformHierarchyHeader* dirtyHeader)
+        {
+            var h = m_Header;
+            if (h != null)
+            {
                 if (this is RectTransform) SyncRectLocalPositionToHeader();
                 h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
                 h->Versions[m_Slot]++;
                 if (poseChanged) h->PoseVersions[m_Slot]++;
-                h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
-                    & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
-                RenderWorldNative.BumpTransformEpoch();
+                if (h != dirtyHeader)
+                {
+                    h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                        & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    RenderWorldNative.BumpTransformEpoch();
+                    dirtyHeader = h;
+                }
             }
             else
             {
@@ -1151,7 +1167,7 @@ namespace UnityEngine
             if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
             if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
             for (int i = 0; i < m_Children.Count; i++)
-                m_Children[i].MarkParentChangedRectSubtree(poseChanged);
+                m_Children[i].MarkParentChangedRectSubtreeCore(poseChanged, dirtyHeader);
             // Dimension listeners can read world matrices on this branch's descendants.
             OnParentChanged();
         }

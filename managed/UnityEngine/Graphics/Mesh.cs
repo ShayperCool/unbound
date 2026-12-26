@@ -1849,6 +1849,34 @@ namespace UnityEngine
         /// frame), without RecalculateBounds' check, sub-meshes and blend shapes.</summary>
         internal void UpdateBounds() => UpdateBounds(m_Vertices.Length);
 
+        internal void SetCanvasTransformedBounds(Bounds bounds)
+        {
+            m_Bounds = bounds;
+            MarkBoundsChanged();
+        }
+
+        internal void MarkCanvasPositionsUpdated(Bounds bounds)
+        {
+            m_Bounds = bounds;
+            MarkBoundsChanged();
+            int count = m_Vertices != null ? m_Vertices.Length : 0;
+            m_PositionsVersion++;
+            m_ContentVersion++;
+            m_DeformedOnlyDirty = !m_Dirty && m_FullUploadedVertexCount == count && count > 0;
+            m_Dirty = true;
+            m_GraphicsBuffersDirty = true;
+            m_GraphicsVerticesDirty = true;
+        }
+
+        internal void MarkCanvasColorsUpdated()
+        {
+            m_ContentVersion++;
+            m_Dirty = true;
+            m_DeformedOnlyDirty = false;
+            m_GraphicsBuffersDirty = true;
+            m_GraphicsVerticesDirty = true;
+        }
+
         internal void UpdateBounds(int count)
         {
             if (count <= 0)
