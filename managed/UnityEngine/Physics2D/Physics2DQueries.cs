@@ -423,6 +423,10 @@ namespace Unbound.Runtime
 
         struct RayHitCallback : ITreeRayCallback
         {
+            public AABB SegmentAABB;
+            public B2 P1;
+            public B2 AxisV;
+            public B2 AbsAxisV;
             public Vector2 Origin;
             public Vector2 Dir;
             public float Length;
@@ -453,6 +457,14 @@ namespace Unbound.Runtime
                     }
                 }
                 if (!Passes(c, Filter)) return 1f;
+
+                // Tight proxy AABB pruning (tree node holds fattened AABB).
+                if (!CollisionUtils.TestOverlap(in proxy.AABB, in SegmentAABB)) return 1f;
+                var center = proxy.AABB.GetCenter();
+                var extents = proxy.AABB.GetExtents();
+                float sep = MathF.Abs(B2.Dot(AxisV, P1 - center)) - B2.Dot(AbsAxisV, extents);
+                if (sep > 1e-4f) return 1f;
+
                 if (!f.RayCast(out var output, in subInput, proxy.ChildIndex)) return 1f;
 
                 var normal = W.ToUnity(output.Normal);
@@ -500,8 +512,15 @@ namespace Unbound.Runtime
 
             if (dir != Vector2.zero && length > 0f)
             {
+                var p2 = W.ToB2(origin + dir * length);
+                var segAABB = new AABB(B2.Min(originB2, p2), B2.Max(originB2, p2));
+                var axisV = new B2(-dir.y, dir.x);
                 var rayCb = new RayHitCallback
                 {
+                    SegmentAABB = segAABB,
+                    P1 = originB2,
+                    AxisV = axisV,
+                    AbsAxisV = B2.Abs(axisV),
                     Origin = origin,
                     Dir = dir,
                     Length = length,
@@ -514,7 +533,7 @@ namespace Unbound.Runtime
                     Hits = hits,
                     BestIndex = scratch.Cast.BestIndex
                 };
-                world.RayCast(ref rayCb, originB2, W.ToB2(origin + dir * length));
+                world.RayCast(ref rayCb, originB2, p2);
             }
         }
 

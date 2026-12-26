@@ -272,20 +272,31 @@ namespace Unbound.Box2D.Dynamics
                 return;
             }
 
+            bool sameTransform = transform1.Position == transform2.Position
+                && transform1.Rotation.Sin == transform2.Rotation.Sin
+                && transform1.Rotation.Cos == transform2.Rotation.Cos;
+
             for (var i = 0; i < ProxyCount; ++i)
             {
                 var proxy = Proxies[i];
 
                 // Compute an AABB that covers the swept shape (may miss some rotation effect).
+                if (sameTransform)
+                {
+                    Shape.ComputeAABB(out proxy.AABB, transform1, proxy.ChildIndex);
+                    broadPhase.MoveProxy(proxy.ProxyId, proxy.AABB, Vector2.Zero);
+                }
+                else
+                {
+                    Shape.ComputeAABB(out var aabb1, transform1, proxy.ChildIndex);
+                    Shape.ComputeAABB(out var aabb2, transform2, proxy.ChildIndex);
 
-                Shape.ComputeAABB(out var aabb1, transform1, proxy.ChildIndex);
-                Shape.ComputeAABB(out var aabb2, transform2, proxy.ChildIndex);
+                    proxy.AABB.Combine(aabb1, aabb2);
 
-                proxy.AABB.Combine(aabb1, aabb2);
+                    var displacement = aabb2.GetCenter() - aabb1.GetCenter();
 
-                var displacement = aabb2.GetCenter() - aabb1.GetCenter();
-
-                broadPhase.MoveProxy(proxy.ProxyId, proxy.AABB, displacement);
+                    broadPhase.MoveProxy(proxy.ProxyId, proxy.AABB, displacement);
+                }
             }
         }
 

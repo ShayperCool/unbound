@@ -6,6 +6,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
     {
         public readonly TimeStep Step;
 
+        public readonly int BodyCount;
+
         public readonly int ContactCount;
 
         public readonly Contact[] Contacts;
@@ -14,9 +16,10 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
         public readonly Velocity[] Velocities;
 
-        public ContactSolverDef(in TimeStep step, int contactCount, Contact[] contacts, Position[] positions, Velocity[] velocities)
+        public ContactSolverDef(in TimeStep step, int bodyCount, int contactCount, Contact[] contacts, Position[] positions, Velocity[] velocities)
         {
             Step = step;
+            BodyCount = bodyCount;
             Contacts = contacts;
             ContactCount = contactCount;
             Positions = positions;

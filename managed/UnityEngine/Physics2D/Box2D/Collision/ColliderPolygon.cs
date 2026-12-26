@@ -18,14 +18,15 @@ namespace Unbound.Box2D.Collision
             PolygonShape poly1,
             in Transform xf1,
             PolygonShape poly2,
-            in Transform xf2)
+            in Transform xf2,
+            float maxAllowed = Settings.MaxFloat)
         {
             var count1 = poly1.Count;
             var count2 = poly2.Count;
 
-            Span<Vector2> n1s = poly1.Normals;
-            Span<Vector2> v1s = poly1.Vertices;
-            Span<Vector2> v2s = poly2.Vertices;
+            var n1s = poly1.Normals;
+            var v1s = poly1.Vertices;
+            var v2s = poly2.Vertices;
 
             // var xf = MathUtils.MulT(xf2, xf1); // inline
             var subX = xf1.Position.X - xf2.Position.X;
@@ -42,12 +43,10 @@ namespace Unbound.Box2D.Collision
             for (var i = 0; i < count1; ++i)
             {
                 // Get poly1 normal in frame2.
-                // var n = MathUtils.Mul(xf.Rotation, n1s[i]); // inline
                 ref readonly var n1si = ref n1s[i];
                 nX = cos * n1si.X - sin * n1si.Y;
                 nY = sin * n1si.X + cos * n1si.Y;
 
-                // var v1 = MathUtils.Mul(xf, v1s[i]); // inline
                 ref readonly var v1si = ref v1s[i];
                 v1X = cos * v1si.X - sin * v1si.Y + x;
                 v1Y = sin * v1si.X + cos * v1si.Y + y;
@@ -56,7 +55,6 @@ namespace Unbound.Box2D.Collision
                 si = Settings.MaxFloat;
                 for (var j = 0; j < count2; ++j)
                 {
-                    //var sij = Vector2.Dot(n, v2s[j] - v1); // inline
                     ref readonly var v2sj = ref v2s[j];
                     var sij = nX * (v2sj.X - v1X) + nY * (v2sj.Y - v1Y);
                     if (sij < si)
@@ -69,11 +67,115 @@ namespace Unbound.Box2D.Collision
                 {
                     maxSeparation = si;
                     bestIndex = i;
+                    if (si > maxAllowed)
+                    {
+                        edgeIndex = bestIndex;
+                        return maxSeparation;
+                    }
                 }
             }
 
             edgeIndex = bestIndex;
             return maxSeparation;
+        }
+
+        static void FindIncidentEdge2(
+            out ClipVertex c0,
+            out ClipVertex c1,
+            PolygonShape poly1,
+            in Transform xf1,
+            int edge1,
+            PolygonShape poly2,
+            in Transform xf2)
+        {
+            var normals1 = poly1.Normals;
+            var count2 = poly2.Count;
+            var vertices2 = poly2.Vertices;
+            var normals2 = poly2.Normals;
+
+            Debug.Assert(0 <= edge1 && edge1 < poly1.Count);
+
+            ref readonly var n1 = ref normals1[edge1];
+            var yX = xf1.Rotation.Cos * n1.X - xf1.Rotation.Sin * n1.Y;
+            var yY = xf1.Rotation.Sin * n1.X + xf1.Rotation.Cos * n1.Y;
+            var normal1X = xf2.Rotation.Cos * yX + xf2.Rotation.Sin * yY;
+            var normal1Y = -xf2.Rotation.Sin * yX + xf2.Rotation.Cos * yY;
+
+            int index = 0;
+            float minDot = Settings.MaxFloat;
+            for (int i = 0; i < count2; ++i)
+            {
+                ref readonly var n2 = ref normals2[i];
+                float dot = normal1X * n2.X + normal1Y * n2.Y;
+                if (dot < minDot)
+                {
+                    minDot = dot;
+                    index = i;
+                }
+            }
+
+            var i1 = index;
+            var i2 = i1 + 1 < count2 ? i1 + 1 : 0;
+            c0 = default;
+            c0.Vector = MathUtils.Mul(xf2, vertices2[i1]);
+            c0.Id.ContactFeature.IndexA = (byte)edge1;
+            c0.Id.ContactFeature.IndexB = (byte)i1;
+            c0.Id.ContactFeature.TypeA = (byte)ContactFeature.FeatureType.Face;
+            c0.Id.ContactFeature.TypeB = (byte)ContactFeature.FeatureType.Vertex;
+
+            c1 = default;
+            c1.Vector = MathUtils.Mul(xf2, vertices2[i2]);
+            c1.Id.ContactFeature.IndexA = (byte)edge1;
+            c1.Id.ContactFeature.IndexB = (byte)i2;
+            c1.Id.ContactFeature.TypeA = (byte)ContactFeature.FeatureType.Face;
+            c1.Id.ContactFeature.TypeB = (byte)ContactFeature.FeatureType.Vertex;
+        }
+
+        static int ClipSegmentToLine2(
+            out ClipVertex out0,
+            out ClipVertex out1,
+            in ClipVertex in0,
+            in ClipVertex in1,
+            in Vector2 normal,
+            float offset,
+            int vertexIndexA)
+        {
+            out0 = default;
+            out1 = default;
+            var count = 0;
+
+            var distance0 = Vector2.Dot(normal, in0.Vector) - offset;
+            var distance1 = Vector2.Dot(normal, in1.Vector) - offset;
+
+            if (distance0 <= 0.0f)
+            {
+                out0 = in0;
+                count = 1;
+            }
+
+            if (distance1 <= 0.0f)
+            {
+                if (count == 0) out0 = in1;
+                else out1 = in1;
+                ++count;
+            }
+
+            if (distance0 * distance1 < 0.0f)
+            {
+                var interp = distance0 / (distance0 - distance1);
+                ClipVertex clipped = default;
+                clipped.Vector = in0.Vector + interp * (in1.Vector - in0.Vector);
+                clipped.Id.ContactFeature.IndexA = (byte)vertexIndexA;
+                clipped.Id.ContactFeature.IndexB = in0.Id.ContactFeature.IndexB;
+                clipped.Id.ContactFeature.TypeA = (byte)ContactFeature.FeatureType.Vertex;
+                clipped.Id.ContactFeature.TypeB = (byte)ContactFeature.FeatureType.Face;
+                if (count == 0) out0 = clipped;
+                else out1 = clipped;
+                ++count;
+                Debug.Assert(count == 2);
+            }
+
+            return count;
         }
 
         public static void FindIncidentEdge(
@@ -184,7 +286,8 @@ namespace Unbound.Box2D.Collision
                 polyA,
                 xfA,
                 polyB,
-                xfB);
+                xfB,
+                totalRadius);
             if (separationA > totalRadius)
             {
                 return;
@@ -195,7 +298,8 @@ namespace Unbound.Box2D.Collision
                 polyB,
                 xfB,
                 polyA,
-                xfA);
+                xfA,
+                totalRadius);
             if (separationB > totalRadius)
             {
                 return;
@@ -228,8 +332,7 @@ namespace Unbound.Box2D.Collision
                 flip = 0;
             }
 
-            Span<ClipVertex> incidentEdge = stackalloc ClipVertex[2];
-            FindIncidentEdge(in incidentEdge, poly1, xf1, edge1, poly2, xf2);
+            FindIncidentEdge2(out var inc0, out var inc1, poly1, xf1, edge1, poly2, xf2);
 
             var count1 = poly1.Count;
             var vertices1 = poly1.Vertices;
@@ -262,21 +365,19 @@ namespace Unbound.Box2D.Collision
 
             // Measure the core overlap before skin extends the clipping sides.
             // Callers can use this spread to choose a representative contact.
-            float s0 = Vector2.Dot(incidentEdge[0].Vector, tangent);
-            float s1 = Vector2.Dot(incidentEdge[1].Vector, tangent);
+            float s0 = Vector2.Dot(inc0.Vector, tangent);
+            float s1 = Vector2.Dot(inc1.Vector, tangent);
             float width = Math.Min(Math.Max(s0, s1), Vector2.Dot(v12, tangent))
                 - Math.Max(Math.Min(s0, s1), Vector2.Dot(v11, tangent));
             if (width >= 0f && s0 != s1)
-                coreSeparationSpread = Math.Abs(Vector2.Dot(normal, incidentEdge[1].Vector - incidentEdge[0].Vector) / (s1 - s0)) * width;
-
-            // Clip incident edge against extruded edge1 side edges.
-            Span<ClipVertex> clipPoints1 = stackalloc ClipVertex[2];
-            Span<ClipVertex> clipPoints2 = stackalloc ClipVertex[2];
+                coreSeparationSpread = Math.Abs(Vector2.Dot(normal, inc1.Vector - inc0.Vector) / (s1 - s0)) * width;
 
             // Clip to box side 1
-            var np = ClipSegmentToLine(
-                clipPoints1,
-                incidentEdge,
+            var np = ClipSegmentToLine2(
+                out var clip1_0,
+                out var clip1_1,
+                in inc0,
+                in inc1,
                 -tangent,
                 sideOffset1,
                 iv1);
@@ -284,16 +385,18 @@ namespace Unbound.Box2D.Collision
             if (np < 2)
             {
                 if (rounded)
-                    CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+                    CollideRadialEndpoints(ref manifold, v11, v12, inc0.Vector, inc1.Vector, xf1, xf2, totalRadius, flip != 0);
                 else
                     CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
                 return;
             }
 
             // Clip to negative box side 1
-            np = ClipSegmentToLine(
-                clipPoints2,
-                clipPoints1,
+            np = ClipSegmentToLine2(
+                out var clip2_0,
+                out var clip2_1,
+                in clip1_0,
+                in clip1_1,
                 tangent,
                 sideOffset2,
                 iv2);
@@ -301,26 +404,27 @@ namespace Unbound.Box2D.Collision
             if (np < 2)
             {
                 if (rounded)
-                    CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+                    CollideRadialEndpoints(ref manifold, v11, v12, inc0.Vector, inc1.Vector, xf1, xf2, totalRadius, flip != 0);
                 else
                     CollideRoundedEndpoints(ref manifold, polyA, xfA, polyB, xfB);
                 return;
             }
 
-            // Now clipPoints2 contains the clipped points.
+            // Now clip2_0 / clip2_1 contain the clipped points.
             manifold.LocalNormal = localNormal;
             manifold.LocalPoint = planePoint;
 
             var pointCount = 0;
             for (var i = 0; i < Settings.MaxManifoldPoints; ++i)
             {
-                var separation = Vector2.Dot(normal, clipPoints2[i].Vector) - frontOffset;
+                ref readonly var clipPt = ref i == 0 ? ref clip2_0 : ref clip2_1;
+                var separation = Vector2.Dot(normal, clipPt.Vector) - frontOffset;
 
                 if (separation <= totalRadius)
                 {
                     ref var cp = ref manifold.Points[pointCount];
-                    cp.LocalPoint = MathUtils.MulT(xf2, clipPoints2[i].Vector);
-                    cp.Id = clipPoints2[i].Id;
+                    cp.LocalPoint = MathUtils.MulT(xf2, clipPt.Vector);
+                    cp.Id = clipPt.Id;
                     if (flip != default)
                     {
                         // Swap features
@@ -338,7 +442,7 @@ namespace Unbound.Box2D.Collision
             manifold.PointCount = pointCount;
             if (rounded && pointCount == 0)
             {
-                CollideRadialEndpoints(ref manifold, v11, v12, incidentEdge[0].Vector, incidentEdge[1].Vector, xf1, xf2, totalRadius, flip != 0);
+                CollideRadialEndpoints(ref manifold, v11, v12, inc0.Vector, inc1.Vector, xf1, xf2, totalRadius, flip != 0);
             }
         }
 

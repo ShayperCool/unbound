@@ -509,7 +509,7 @@ namespace Unbound.Box2D.Collision
                             return;
                         }
 
-                        if (value > 0.0f)
+                        if (value > 0.0f && value < maxFraction)
                         {
                             // Update segment bounding box.
                             maxFraction = value;

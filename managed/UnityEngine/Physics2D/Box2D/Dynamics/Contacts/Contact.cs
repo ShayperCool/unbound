@@ -278,8 +278,6 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
         internal void Update(IContactListener listener)
         {
-            var oldManifold = Manifold;
-
             // Re-enable this contact.
             Flags |= ContactFlag.EnabledFlag;
 
@@ -294,6 +292,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
             var bodyB = FixtureB.Body;
             var xfA = bodyA.GetTransform();
             var xfB = bodyB.GetTransform();
+
+            Manifold oldManifold = default;
 
             // Is this contact a sensor?
             if (sensor)
@@ -314,6 +314,11 @@ namespace Unbound.Box2D.Dynamics.Contacts
             }
             else
             {
+                if (wasTouching)
+                {
+                    oldManifold = Manifold;
+                }
+
                 Evaluate(ref Manifold, xfA, xfB);
                 touching = Manifold.PointCount > 0;
 
@@ -325,6 +330,7 @@ namespace Unbound.Box2D.Dynamics.Contacts
                     ref var mp2 = ref Manifold.Points[i];
                     mp2.NormalImpulse = 0.0f;
                     mp2.TangentImpulse = 0.0f;
+                    if (oldManifold.PointCount == 0) continue;
                     var id2 = mp2.Id;
 
                     for (var j = 0; j < oldManifold.PointCount; ++j)

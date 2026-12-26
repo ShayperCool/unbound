@@ -155,7 +155,7 @@ namespace Unbound.Box2D.Dynamics
             var solverData = new SolverData(in step, Positions, Velocities);
 
             // Initialize velocity constraints.
-            var contactSolverDef = new ContactSolverDef(in step, ContactCount, Contacts, Positions, Velocities);
+            var contactSolverDef = new ContactSolverDef(in step, BodyCount, ContactCount, Contacts, Positions, Velocities);
 
             var contactSolver = _solveContactSolver;
             contactSolver.Setup(in contactSolverDef);
@@ -337,7 +337,7 @@ namespace Unbound.Box2D.Dynamics
                 Velocities[i].W = b.AngularVelocity;
             }
 
-            var contactSolverDef = new ContactSolverDef(in subStep, ContactCount, Contacts, Positions, Velocities);
+            var contactSolverDef = new ContactSolverDef(in subStep, BodyCount, ContactCount, Contacts, Positions, Velocities);
             var contactSolver = _solveToiContactSolver;
             contactSolver.Setup(in contactSolverDef);
 
@@ -479,17 +479,22 @@ namespace Unbound.Box2D.Dynamics
             for (var i = 0; i < ContactCount; ++i)
             {
                 var c = Contacts[i];
+                ref readonly var vc = ref constraints[i];
+                int pointCount = vc.PointCount;
 
-                var vc = constraints[i];
-
-                var impulse = new ContactImpulse {Count = vc.PointCount};
-                for (var j = 0; j < vc.PointCount; ++j)
+                var impulse = new ContactImpulse { Count = pointCount };
+                if (pointCount > 0)
                 {
-                    impulse.NormalImpulses[j] = vc.Points[j].NormalImpulse;
-                    impulse.TangentImpulses[j] = vc.Points[j].TangentImpulse;
+                    impulse.NormalImpulses.Value0 = vc.Points.Value0.NormalImpulse;
+                    impulse.TangentImpulses.Value0 = vc.Points.Value0.TangentImpulse;
+                    if (pointCount > 1)
+                    {
+                        impulse.NormalImpulses.Value1 = vc.Points.Value1.NormalImpulse;
+                        impulse.TangentImpulses.Value1 = vc.Points.Value1.TangentImpulse;
+                    }
                 }
 
-                ContactListener.PostSolve(c, impulse);
+                ContactListener.PostSolve(c, in impulse);
             }
         }
     }

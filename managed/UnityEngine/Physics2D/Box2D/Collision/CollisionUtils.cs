@@ -196,6 +196,18 @@ namespace Unbound.Box2D.Collision
             in Transform xfB,
             GJkProfile gJkProfile)
         {
+            if (gJkProfile == null && shapeA is CircleShape circleA && shapeB is CircleShape circleB)
+            {
+                var pA = MathUtils.Mul(xfA, circleA.Position);
+                var pB = MathUtils.Mul(xfB, circleB.Position);
+                var d = pB - pA;
+                float distSq = d.LengthSquared();
+                float eps = Settings.Epsilon;
+                if (distSq < eps * eps) return true;
+                float thresh = circleA.Radius + circleB.Radius + 10.0f * eps;
+                return distSq < thresh * thresh;
+            }
+
             var input = new DistanceInput();
             input.ProxyA.Set(shapeA, indexA);
             input.ProxyB.Set(shapeB, indexB);

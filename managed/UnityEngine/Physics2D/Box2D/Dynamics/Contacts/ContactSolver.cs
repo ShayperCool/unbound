@@ -13,6 +13,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
         internal ContactVelocityConstraint[] VelocityConstraints;
 
+        private int _bodyCount;
+
         private int _contactCount;
 
         private Contact[] _contacts;
@@ -21,9 +23,14 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
         private Velocity[] _velocities;
 
+        private Rotation[] _bodyRotations;
+
+        private float[] _bodyAngles;
+
         public void Setup(in ContactSolverDef def)
         {
             var step = def.Step;
+            _bodyCount = def.BodyCount;
             _contactCount = def.ContactCount;
             if (PositionConstraints == null || PositionConstraints.Length < _contactCount)
             {
@@ -32,9 +39,25 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 VelocityConstraints = new ContactVelocityConstraint[cap];
             }
 
+            if (_bodyRotations == null || _bodyRotations.Length < _bodyCount)
+            {
+                int cap = Math.Max(_bodyCount, _bodyRotations == null ? 16 : _bodyRotations.Length * 2);
+                _bodyRotations = new Rotation[cap];
+                _bodyAngles = new float[cap];
+            }
+
             _positions = def.Positions;
             _velocities = def.Velocities;
             _contacts = def.Contacts;
+            Span<Position> ps = _positions;
+            Span<Rotation> bodyRotations = _bodyRotations;
+            Span<float> bodyAngles = _bodyAngles;
+            for (int b = 0; b < _bodyCount; ++b)
+            {
+                float angle = ps[b].Angle;
+                bodyAngles[b] = angle;
+                bodyRotations[b].Set(angle);
+            }
             Span<Contact> contacts = _contacts;
             Span<ContactVelocityConstraint> velocityConstraints = VelocityConstraints;
             Span<ContactPositionConstraint> positionConstraints = PositionConstraints;
@@ -141,6 +164,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
         {
             Span<Position> ps = _positions;
             Span<Velocity> vs = _velocities;
+            Span<Rotation> bodyRotations = _bodyRotations;
+            Span<float> bodyAngles = _bodyAngles;
             for (var i = 0; i < _contactCount; ++i)
             {
                 ref var vc = ref VelocityConstraints[i];
@@ -172,12 +197,22 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
                 Debug.Assert(manifold.PointCount > 0);
 
-                var xfA = new Transform();
-                var xfB = new Transform();
-                xfA.Rotation.Set(aA);
-                xfB.Rotation.Set(aB);
-                xfA.Position = cA - MathUtils.Mul(xfA.Rotation, localCenterA);
-                xfB.Position = cB - MathUtils.Mul(xfB.Rotation, localCenterB);
+                if (bodyAngles[indexA] != aA)
+                {
+                    bodyAngles[indexA] = aA;
+                    bodyRotations[indexA].Set(aA);
+                }
+
+                if (bodyAngles[indexB] != aB)
+                {
+                    bodyAngles[indexB] = aB;
+                    bodyRotations[indexB].Set(aB);
+                }
+
+                var rotA = bodyRotations[indexA];
+                var rotB = bodyRotations[indexB];
+                var xfA = new Transform(cA - MathUtils.Mul(rotA, localCenterA), rotA);
+                var xfB = new Transform(cB - MathUtils.Mul(rotB, localCenterB), rotB);
 
                 var worldManifold = new WorldManifold();
                 worldManifold.Initialize(
@@ -283,10 +318,12 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 var iB = vc.InvIb;
                 var pointCount = vc.PointCount;
 
-                var vA = velocities[indexA].V;
-                var wA = velocities[indexA].W;
-                var vB = velocities[indexB].V;
-                var wB = velocities[indexB].W;
+                ref var vsA = ref velocities[indexA];
+                ref var vsB = ref velocities[indexB];
+                var vA = vsA.V;
+                var wA = vsA.W;
+                var vB = vsB.V;
+                var wB = vsB.W;
 
                 var normal = vc.Normal;
                 var tangent = MathUtils.Cross(normal, 1.0f);
@@ -301,10 +338,10 @@ namespace Unbound.Box2D.Dynamics.Contacts
                     vB += mB * P;
                 }
 
-                velocities[indexA].V = vA * vc.MotionMaskA;
-                velocities[indexA].W = wA;
-                velocities[indexB].V = vB * vc.MotionMaskB;
-                velocities[indexB].W = wB;
+                vsA.V = vA * vc.MotionMaskA;
+                vsA.W = wA;
+                vsB.V = vB * vc.MotionMaskB;
+                vsB.W = wB;
             }
         }
 
@@ -324,8 +361,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 var mB = vc.InvMassB;
                 var iB = vc.InvIb;
                 var pointCount = vc.PointCount;
-                ref readonly var vsA = ref velocities[indexA];
-                ref readonly var vsB = ref velocities[indexB];
+                ref var vsA = ref velocities[indexA];
+                ref var vsB = ref velocities[indexB];
                 var vAX = vsA.V.X;
                 var vAY = vsA.V.Y;
                 var wA = vsA.W;
@@ -689,12 +726,12 @@ namespace Unbound.Box2D.Dynamics.Contacts
 
                 // Solve both points together before clearing locked velocity axes.
                 // See the dynamic-ground controls in tests/projects/physics2ddynamics.
-                velocities[indexA].V.X = vAX * vc.MotionMaskA.X;
-                velocities[indexA].V.Y = vAY * vc.MotionMaskA.Y;
-                velocities[indexA].W = wA;
-                velocities[indexB].V.X = vBX * vc.MotionMaskB.X;
-                velocities[indexB].V.Y = vBY * vc.MotionMaskB.Y;
-                velocities[indexB].W = wB;
+                vsA.V.X = vAX * vc.MotionMaskA.X;
+                vsA.V.Y = vAY * vc.MotionMaskA.Y;
+                vsA.W = wA;
+                vsB.V.X = vBX * vc.MotionMaskB.X;
+                vsB.V.Y = vBY * vc.MotionMaskB.Y;
+                vsB.W = wB;
             }
         }
 
@@ -728,6 +765,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
             var minSeparation = 0.0f;
             Span<ContactPositionConstraint> positionConstraints = PositionConstraints;
             Span<Position> positions = _positions;
+            Span<Rotation> bodyRotations = _bodyRotations;
+            Span<float> bodyAngles = _bodyAngles;
             for (var i = 0; i < _contactCount; ++i)
             {
                 ref var pc = ref positionConstraints[i];
@@ -742,21 +781,33 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 var iB = pc.InvIb;
                 var pointCount = pc.PointCount;
 
-                var cA = positions[indexA].Center;
-                var aA = positions[indexA].Angle;
+                ref var posA = ref positions[indexA];
+                ref var posB = ref positions[indexB];
+                var cA = posA.Center;
+                var aA = posA.Angle;
 
-                var cB = positions[indexB].Center;
-                var aB = positions[indexB].Angle;
+                var cB = posB.Center;
+                var aB = posB.Angle;
 
                 // Solve normal constraints
                 for (var j = 0; j < pointCount; ++j)
                 {
-                    var xfA = new Transform();
-                    var xfB = xfA;
-                    xfA.Rotation.Set(aA);
-                    xfB.Rotation.Set(aB);
-                    xfA.Position = cA - MathUtils.Mul(xfA.Rotation, localCenterA);
-                    xfB.Position = cB - MathUtils.Mul(xfB.Rotation, localCenterB);
+                    if (bodyAngles[indexA] != aA)
+                    {
+                        bodyAngles[indexA] = aA;
+                        bodyRotations[indexA].Set(aA);
+                    }
+
+                    if (bodyAngles[indexB] != aB)
+                    {
+                        bodyAngles[indexB] = aB;
+                        bodyRotations[indexB].Set(aB);
+                    }
+
+                    var rotA = bodyRotations[indexA];
+                    var rotB = bodyRotations[indexB];
+                    var xfA = new Transform(cA - MathUtils.Mul(rotA, localCenterA), rotA);
+                    var xfB = new Transform(cB - MathUtils.Mul(rotB, localCenterB), rotB);
 
                     var psm = new PositionSolverManifold();
                     psm.Initialize(pc, xfA, xfB, j);
@@ -800,11 +851,11 @@ namespace Unbound.Box2D.Dynamics.Contacts
                     }
                 }
 
-                positions[indexA].Center = cA;
-                positions[indexA].Angle = aA;
+                posA.Center = cA;
+                posA.Angle = aA;
 
-                positions[indexB].Center = cB;
-                positions[indexB].Angle = aB;
+                posB.Center = cB;
+                posB.Angle = aB;
             }
 
             // We can't expect minSpeparation >= -b2_linearSlop because we don't
@@ -817,6 +868,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
             var minSeparation = 0.0f;
             Span<ContactPositionConstraint> positionConstraints = PositionConstraints;
             Span<Position> positions = _positions;
+            Span<Rotation> bodyRotations = _bodyRotations;
+            Span<float> bodyAngles = _bodyAngles;
             for (var i = 0; i < _contactCount; ++i)
             {
                 ref var pc = ref positionConstraints[i];
@@ -856,12 +909,22 @@ namespace Unbound.Box2D.Dynamics.Contacts
                 // Solve normal constraints
                 for (var j = 0; j < pointCount; ++j)
                 {
-                    var xfA = new Transform();
-                    var xfB = new Transform();
-                    xfA.Rotation.Set(aA);
-                    xfB.Rotation.Set(aB);
-                    xfA.Position = cA - MathUtils.Mul(xfA.Rotation, localCenterA);
-                    xfB.Position = cB - MathUtils.Mul(xfB.Rotation, localCenterB);
+                    if (bodyAngles[indexA] != aA)
+                    {
+                        bodyAngles[indexA] = aA;
+                        bodyRotations[indexA].Set(aA);
+                    }
+
+                    if (bodyAngles[indexB] != aB)
+                    {
+                        bodyAngles[indexB] = aB;
+                        bodyRotations[indexB].Set(aB);
+                    }
+
+                    var rotA = bodyRotations[indexA];
+                    var rotB = bodyRotations[indexB];
+                    var xfA = new Transform(cA - MathUtils.Mul(rotA, localCenterA), rotA);
+                    var xfB = new Transform(cB - MathUtils.Mul(rotB, localCenterB), rotB);
 
                     var psm = new PositionSolverManifold();
                     psm.Initialize(pc, xfA, xfB, j);

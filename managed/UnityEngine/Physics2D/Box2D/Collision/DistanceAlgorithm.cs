@@ -32,6 +32,53 @@ namespace Unbound.Box2D.Collision
             var transformA = input.TransformA;
             var transformB = input.TransformB;
 
+            // Fast path for two single-vertex shapes (Circle vs Circle): GJK always terminates
+            // with simplex vertex (0, 0) after at most one support check.
+            if (proxyA.Count == 1 && proxyB.Count == 1)
+            {
+                var pA = MathUtils.Mul(transformA, proxyA.GetVertex(0));
+                var pB = MathUtils.Mul(transformB, proxyB.GetVertex(0));
+                var diff = pB - pA;
+                float distSq = diff.LengthSquared();
+                int iters = distSq < Settings.Epsilon * Settings.Epsilon ? 0 : 1;
+                if (gJkProfile != null && iters > 0)
+                {
+                    ++gJkProfile.GjkIters;
+                    gJkProfile.GjkMaxIters = Math.Max(gJkProfile.GjkMaxIters, iters);
+                }
+
+                output.PointA = pA;
+                output.PointB = pB;
+                output.Distance = MathF.Sqrt(distSq);
+                output.Iterations = iters;
+
+                cache.Metric = 0.0f;
+                cache.Count = 1;
+                cache.IndexA.Value0 = 0;
+                cache.IndexB.Value0 = 0;
+
+                if (input.UseRadii)
+                {
+                    if (output.Distance < Settings.Epsilon)
+                    {
+                        var p = 0.5f * (output.PointA + output.PointB);
+                        output.PointA = p;
+                        output.PointB = p;
+                        output.Distance = 0.0f;
+                    }
+                    else
+                    {
+                        var rA = proxyA.Radius;
+                        var rB = proxyB.Radius;
+                        var normal = diff * (1.0f / output.Distance);
+                        output.Distance = Math.Max(0.0f, output.Distance - rA - rB);
+                        output.PointA += rA * normal;
+                        output.PointB -= rB * normal;
+                    }
+                }
+                return;
+            }
+
             // Initialize the simplex.
             var simplex = new Simplex();
             simplex.ReadCache(
@@ -45,10 +92,9 @@ namespace Unbound.Box2D.Collision
             ref var vertices = ref simplex.Vertices;
             const int maxIters = 20;
 
-            // These store the vertices of the last simplex so that we
-            // can check for duplicates and prevent cycling.
-            Span<int> saveA = stackalloc int[3];
-            Span<int> saveB = stackalloc int[3];
+            // Scalar locals avoid stackalloc /GS stack-cookie overhead on every GJK call.
+            int saveA0 = 0, saveA1 = 0, saveA2 = 0;
+            int saveB0 = 0, saveB1 = 0, saveB2 = 0;
 
             // Main iteration loop.
             var iter = 0;
@@ -56,10 +102,17 @@ namespace Unbound.Box2D.Collision
             {
                 // Copy simplex so we can identify duplicates.
                 var saveCount = simplex.Count;
-                for (var i = 0; i < simplex.Count; ++i)
+                saveA0 = vertices.Value0.IndexA;
+                saveB0 = vertices.Value0.IndexB;
+                if (saveCount > 1)
                 {
-                    saveA[i] = vertices[i].IndexA;
-                    saveB[i] = vertices[i].IndexB;
+                    saveA1 = vertices.Value1.IndexA;
+                    saveB1 = vertices.Value1.IndexB;
+                    if (saveCount > 2)
+                    {
+                        saveA2 = vertices.Value2.IndexA;
+                        saveB2 = vertices.Value2.IndexB;
+                    }
                 }
 
                 switch (simplex.Count)
@@ -117,15 +170,11 @@ namespace Unbound.Box2D.Collision
                 }
 
                 // Check for duplicate support points. This is the main termination criteria.
-                var duplicate = false;
-                for (var i = 0; i < saveCount; ++i)
-                {
-                    if (vertex.IndexA == saveA[i] && vertex.IndexB == saveB[i])
-                    {
-                        duplicate = true;
-                        break;
-                    }
-                }
+                int idxA = vertex.IndexA;
+                int idxB = vertex.IndexB;
+                bool duplicate = (idxA == saveA0 && idxB == saveB0)
+                    || (saveCount > 1 && idxA == saveA1 && idxB == saveB1)
+                    || (saveCount > 2 && idxA == saveA2 && idxB == saveB2);
 
                 // If we found a duplicate support point we must exit to avoid cycling.
                 if (duplicate)

@@ -19,9 +19,9 @@ namespace Unbound.Box2D.Common
         }
 
         /// Initialize from an angle in radians
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Rotation(float angle)
         {
-            // TODO_ERIN optimize
             Sin = MathF.Sin(angle);
             Cos = MathF.Cos(angle);
         }
@@ -30,7 +30,6 @@ namespace Unbound.Box2D.Common
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(float angle)
         {
-            // TODO_ERIN optimize
             Sin = MathF.Sin(angle);
             Cos = MathF.Cos(angle);
         }

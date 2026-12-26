@@ -87,6 +87,7 @@ namespace Unbound.Runtime
             // Native getters filter the scene's dense touching-pair list. Removal
             // fills a slot from the end. Solver edges keep their linked order.
             internal readonly List<Pair> ContactPairs = new List<Pair>();
+            internal int TriggerPairCount;
             internal uint ContactPairRemovalVersion;
             internal int SubStepCount;
             internal float SubStepLostTime;
@@ -1346,10 +1347,35 @@ namespace Unbound.Runtime
         internal static void SetTransformPose(Rigidbody2D rb, Vector2 position, float angle)
         {
             var t = rb.m_GameObject.m_Transform;
-            var p = t.position;
-            if (!position.Equals(rb.m_SyncPosition)) t.position = new Vector3(position.x, position.y, p.z);
+            bool posChanged = !position.Equals(rb.m_SyncPosition);
             float delta = angle - rb.m_SyncAngle;
-            if (delta != 0f) t.rotation = QuaternionMath.AngleAxis(delta * Mathf.Rad2Deg, Vector3.forward) * t.rotation;
+            bool rotChanged = delta != 0f;
+            if (t.m_Parent == null && float.IsFinite(position.x) && float.IsFinite(position.y))
+            {
+                t.GetLocalPositionAndRotation(out var p, out var q);
+                if (posChanged && rotChanged)
+                {
+                    var newRot = QuaternionMath.AngleAxis(delta * Mathf.Rad2Deg, Vector3.forward) * q;
+                    t.SetLocalPositionAndRotation(new Vector3(position.x, position.y, p.z), newRot);
+                }
+                else if (posChanged)
+                {
+                    t.localPosition = new Vector3(position.x, position.y, p.z);
+                }
+                else if (rotChanged)
+                {
+                    t.localRotation = QuaternionMath.AngleAxis(delta * Mathf.Rad2Deg, Vector3.forward) * q;
+                }
+            }
+            else
+            {
+                // Read world rotation before mutating position so writing position does not
+                // dirty the world matrix right before reading rotation.
+                var p = t.position;
+                var q = rotChanged ? t.rotation : default;
+                if (posChanged) t.position = new Vector3(position.x, position.y, p.z);
+                if (rotChanged) t.rotation = QuaternionMath.AngleAxis(delta * Mathf.Rad2Deg, Vector3.forward) * q;
+            }
             rb.m_SyncPosition = position;
             rb.m_SyncAngle = angle;
             rb.m_TransformVersion = t.m_Version;
@@ -1489,6 +1515,8 @@ namespace Unbound.Runtime
                 int excA = a.m_ExcludeLayers | (rbA != null ? rbA.m_ExcludeLayers : 0);
                 int incB = b.m_IncludeLayers | (rbB != null ? rbB.m_IncludeLayers : 0);
                 int excB = b.m_ExcludeLayers | (rbB != null ? rbB.m_ExcludeLayers : 0);
+                if ((incA | excA | incB | excB) == 0)
+                    return (Physics2D.GetLayerCollisionMask(layerA) & (1 << layerB)) != 0;
                 bool allowA = (((Physics2D.GetLayerCollisionMask(layerA) | incA) & ~excA) & (1 << layerB)) != 0;
                 bool allowB = (((Physics2D.GetLayerCollisionMask(layerB) | incB) & ~excB) & (1 << layerA)) != 0;
                 if (allowA == allowB) return allowA;
@@ -1601,6 +1629,7 @@ namespace Unbound.Runtime
             s_ContactPairs.RemoveAt(lastIndex);
             pair.PublicListed = false;
             pair.PublicListIndex = -1;
+            if (pair.IsTrigger) s_Space.TriggerPairCount--;
             unchecked { s_ContactPairRemovalVersion++; }
         }
 
@@ -1629,14 +1658,16 @@ namespace Unbound.Runtime
                 using var scope = Enter(m_Owner);
                 s_Pairs.Clear();
                 s_ContactPairs.Clear();
+                s_Space.TriggerPairCount = 0;
             }
 
             static bool CapturesContact(Collider2D a, Collider2D b)
             {
+                if (a.m_ContactCaptureLayers == Physics2D.AllLayers && b.m_ContactCaptureLayers == Physics2D.AllLayers)
+                    return true;
                 if (!s_MeasuredSimulation)
                 {
-                    if (a.m_ContactCaptureLayers != Physics2D.AllLayers || b.m_ContactCaptureLayers != Physics2D.AllLayers)
-                        Stubs.Ignored("Collider2D.contactCaptureLayers", "this release is unmeasured; contact capture layer filtering is not applied");
+                    Stubs.Ignored("Collider2D.contactCaptureLayers", "this release is unmeasured; contact capture layer filtering is not applied");
                     return true;
                 }
                 int layerA = a.m_GameObject != null ? a.m_GameObject.m_Layer : 0;
@@ -1663,7 +1694,11 @@ namespace Unbound.Runtime
                     pair = RentPair(a, b);
                     s_Pairs[key] = pair;
                 }
-                pair.IsTrigger = contact.FixtureA.IsSensor || contact.FixtureB.IsSensor;
+                bool wasTrigger = pair.IsTrigger;
+                bool isTrigger = contact.FixtureA.IsSensor || contact.FixtureB.IsSensor;
+                pair.IsTrigger = isTrigger;
+                if (pair.PublicListed && wasTrigger != isTrigger)
+                    s_Space.TriggerPairCount += isTrigger ? 1 : -1;
                 pair.Touching++;
                 if (pair.Touching == 1)
                 {
@@ -1672,6 +1707,7 @@ namespace Unbound.Runtime
                         pair.PublicListIndex = s_ContactPairs.Count;
                         s_ContactPairs.Add(pair);
                         pair.PublicListed = true;
+                        if (isTrigger) s_Space.TriggerPairCount++;
                     }
                     if (pair.ExitPending) pair.ExitPending = false; // left and came back before the callbacks: it stays
                     else
@@ -1724,13 +1760,21 @@ namespace Unbound.Runtime
                 observation.PointCount = pointCount;
                 var bodyA = contact.FixtureA.Body;
                 var bodyB = contact.FixtureB.Body;
-                for (int i = 0; i < pointCount; i++)
+                if (pointCount > 0)
                 {
-                    var point = observedWorld.Points[i];
-                    observation.Points[i] = point;
-                    observation.Separations[i] = observedWorld.Separations[i];
-                    observation.Velocities[i] = bodyB.GetLinearVelocityFromWorldPoint(point)
-                        - bodyA.GetLinearVelocityFromWorldPoint(point);
+                    var p0 = observedWorld.Points.Value0;
+                    observation.Points.Value0 = p0;
+                    observation.Separations.Value0 = observedWorld.Separations.Value0;
+                    observation.Velocities.Value0 = bodyB.GetLinearVelocityFromWorldPoint(p0)
+                        - bodyA.GetLinearVelocityFromWorldPoint(p0);
+                    if (pointCount > 1)
+                    {
+                        var p1 = observedWorld.Points.Value1;
+                        observation.Points.Value1 = p1;
+                        observation.Separations.Value1 = observedWorld.Separations.Value1;
+                        observation.Velocities.Value1 = bodyB.GetLinearVelocityFromWorldPoint(p1)
+                            - bodyA.GetLinearVelocityFromWorldPoint(p1);
+                    }
                 }
                 if (!s_MeasuredSimulation && pointCount > 0 &&
                     s_Pairs.TryGetValue(new PairKey(a, b), out var pair) && pair.EnterPending && !pair.VelocityCaptured)
@@ -1758,10 +1802,16 @@ namespace Unbound.Runtime
                 if (s_MeasuredSimulation && contact.Observation.HasObservation)
                 {
                     ref var observation = ref contact.Observation;
-                    for (int i = 0; i < impulse.Count; i++)
+                    int count = impulse.Count;
+                    if (count > 0)
                     {
-                        observation.NormalImpulses[i] += impulse.NormalImpulses[i];
-                        observation.TangentImpulses[i] += impulse.TangentImpulses[i];
+                        observation.NormalImpulses.Value0 += impulse.NormalImpulses.Value0;
+                        observation.TangentImpulses.Value0 += impulse.TangentImpulses.Value0;
+                        if (count > 1)
+                        {
+                            observation.NormalImpulses.Value1 += impulse.NormalImpulses.Value1;
+                            observation.TangentImpulses.Value1 += impulse.TangentImpulses.Value1;
+                        }
                     }
                 }
                 Physics2DEffectors.PostSolve(contact);
@@ -1836,6 +1886,8 @@ namespace Unbound.Runtime
                     // phase; creation order across the two kinds must not interleave callbacks.
                     for (int kind = 0; kind < 2; kind++)
                     {
+                        if (kind == 0 && s_Space.TriggerPairCount == 0) continue;
+                        if (kind == 1 && s_Space.TriggerPairCount == s_ContactPairs.Count) continue;
                         ulong stamp = ++s_DispatchStamp;
                         for (int i = 0; i < s_ContactPairs.Count;)
                         {
@@ -1843,7 +1895,6 @@ namespace Unbound.Runtime
                             if (pair.IsTrigger != (kind == 0) ||
                                 pair.DispatchStamp == stamp) { i++; continue; }
                             pair.DispatchStamp = stamp;
-                            uint removalVersion = s_ContactPairRemovalVersion;
                             bool enter = pair.EnterPending, exit = pair.ExitPending;
                             pair.EnterPending = false;
                             pair.ExitPending = false;
@@ -1852,6 +1903,9 @@ namespace Unbound.Runtime
                             // notification, after new touching pairs have appended.
                             // Its tail replacement is the next pair visited here.
                             if (exit && pair.Touching == 0) RemovePublicContactPair(pair);
+                            // Snapshot after our own slot removal so ordinary exits advance to
+                            // the swapped tail at i instead of restarting from 0 (O(N^2)).
+                            uint removalVersion = s_ContactPairRemovalVersion;
                             if (enter)
                             {
                                 Send(pair, Phase.Enter);
@@ -2140,16 +2194,59 @@ namespace Unbound.Runtime
             return enabled;
         }
 
+        static B2 GetWorldNormal(Contact contact)
+        {
+            ref readonly var manifold = ref contact.Manifold;
+            switch (manifold.Type)
+            {
+                case ManifoldType.FaceA:
+                    return Unbound.Box2D.Common.MathUtils.Mul(contact.FixtureA.Body.GetTransform().Rotation, manifold.LocalNormal);
+                case ManifoldType.FaceB:
+                    return -Unbound.Box2D.Common.MathUtils.Mul(contact.FixtureB.Body.GetTransform().Rotation, manifold.LocalNormal);
+                default:
+                {
+                    var pA = Unbound.Box2D.Common.MathUtils.Mul(contact.FixtureA.Body.GetTransform(), manifold.LocalPoint);
+                    var pB = Unbound.Box2D.Common.MathUtils.Mul(contact.FixtureB.Body.GetTransform(), manifold.Points.Value0.LocalPoint);
+                    var d = pB - pA;
+                    float lenSq = d.LengthSquared();
+                    if (lenSq > B2Settings.Epsilon * B2Settings.Epsilon)
+                        return d * (1.0f / MathF.Sqrt(lenSq));
+                    return new B2(1.0f, 0.0f);
+                }
+            }
+        }
+
         static void AppendContactPoints(Contact contact, Collider2D self, Collider2D otherCollider, bool selfIsA, List<ContactPoint2D> into)
         {
             int count = contact.Manifold.PointCount;
             if (count == 0) return;
+            ref readonly var observation = ref contact.Observation;
+            bool obsCoversAll = observation.HasObservation && observation.PointCount >= count;
+            if (obsCoversAll)
+            {
+                var normal = ToUnity(GetWorldNormal(contact));
+                if (selfIsA) normal = -normal;
+                float friction = contact.Friction;
+                float restitution = contact.Restitution;
+                bool isEnabled = contact.IsEnabled;
+                bool measured = s_MeasuredSimulation;
+                for (int i = 0; i < count; i++)
+                {
+                    var mp = contact.Manifold.Points[i];
+                    var rel = ToUnity(selfIsA ? observation.Velocities[i] : -observation.Velocities[i]);
+                    into.Add(new ContactPoint2D(ToUnity(observation.Points[i]), normal, rel, friction, restitution,
+                        observation.Separations[i],
+                        measured ? observation.NormalImpulses[i] : mp.NormalImpulse,
+                        measured ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, isEnabled));
+                }
+                return;
+            }
+
             contact.GetWorldManifold(out var world);
-            var normal = ToUnity(world.Normal);
-            if (selfIsA) normal = -normal;
+            var worldNormal = ToUnity(world.Normal);
+            if (selfIsA) worldNormal = -worldNormal;
             var selfBody = selfIsA ? contact.FixtureA.Body : contact.FixtureB.Body;
             var otherBody = selfIsA ? contact.FixtureB.Body : contact.FixtureA.Body;
-            ref readonly var observation = ref contact.Observation;
             bool obsValid = observation.HasObservation;
             for (int i = 0; i < count; i++)
             {
@@ -2158,7 +2255,7 @@ namespace Unbound.Runtime
                 bool hasObs = obsValid && i < observation.PointCount;
                 var rel = hasObs ? ToUnity(selfIsA ? observation.Velocities[i] : -observation.Velocities[i])
                     : ToUnity(otherBody.GetLinearVelocityFromWorldPoint(p) - selfBody.GetLinearVelocityFromWorldPoint(p));
-                into.Add(new ContactPoint2D(hasObs ? ToUnity(observation.Points[i]) : ToUnity(p), normal, rel, contact.Friction, contact.Restitution,
+                into.Add(new ContactPoint2D(hasObs ? ToUnity(observation.Points[i]) : ToUnity(p), worldNormal, rel, contact.Friction, contact.Restitution,
                     hasObs ? observation.Separations[i] : world.Separations[i],
                     s_MeasuredSimulation && hasObs ? observation.NormalImpulses[i] : mp.NormalImpulse,
                     s_MeasuredSimulation && hasObs ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, contact.IsEnabled));
