@@ -2,8 +2,67 @@
 //! FreeType library, as the Unity 6000.0.71f1 Editor loads and rasterizes them
 //! (tests/projects/textcore): faces sized in whole pixels, glyph metrics read from FreeType with
 //! the caller's load flags, and atlas tiles per `GlyphRenderMode`, with its distance fields.
-use crate::font_freetype::{FreeTypeFace, color_rgba, coverage};
+use crate::font_freetype::{ActiveSizeState, FreeTypeFace, color_rgba, coverage, coverage_into};
 use freetype_sys as ft;
+
+/// Maximum retained byte capacity for reusable glyph rasterization scratch buffers per face before
+/// oversized temporary buffers (e.g. high-ppem SDF32 glyphs) are released back to the allocator.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
+
+/// Reusable scratch buffers for TextCore SDF rasterization on a single [`FreeTypeFace`].
+/// Normal-sized glyphs reuse these buffers with zero heap allocations; oversized glyphs release
+/// their temporary allocations immediately after rasterization so peak RSS stays bounded.
+#[derive(Default)]
+pub(crate) struct SdfScratch {
+    coverage: Vec<u8>,
+    edt_outside: Vec<EdtPixel>,
+    edt_inside: Vec<EdtPixel>,
+    set_rows: Vec<f32>,
+    clear_rows: Vec<f32>,
+    set_before: Vec<i32>,
+    set_after: Vec<i32>,
+    clear_before: Vec<i32>,
+    clear_after: Vec<i32>,
+}
+
+impl SdfScratch {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.coverage.capacity() * std::mem::size_of::<u8>()
+            + (self.edt_outside.capacity() + self.edt_inside.capacity())
+                * std::mem::size_of::<EdtPixel>()
+            + (self.set_rows.capacity() + self.clear_rows.capacity()) * std::mem::size_of::<f32>()
+            + (self.set_before.capacity()
+                + self.set_after.capacity()
+                + self.clear_before.capacity()
+                + self.clear_after.capacity())
+                * std::mem::size_of::<i32>()
+    }
+
+    /// Drops oversized scratch allocations so a single huge glyph does not pin megabytes of RAM.
+    fn trim_if_oversized(&mut self) {
+        if self.allocated_bytes() <= MAX_RETAINED_SCRATCH_BYTES {
+            return;
+        }
+        fn release_if_large<T>(buf: &mut Vec<T>, limit_bytes: usize) {
+            if buf.capacity() * std::mem::size_of::<T>() > limit_bytes {
+                *buf = Vec::new();
+            }
+        }
+        const PER_BUF_LIMIT: usize = MAX_RETAINED_SCRATCH_BYTES / 4;
+        release_if_large(&mut self.coverage, PER_BUF_LIMIT);
+        release_if_large(&mut self.edt_outside, PER_BUF_LIMIT);
+        release_if_large(&mut self.edt_inside, PER_BUF_LIMIT);
+        release_if_large(&mut self.set_rows, PER_BUF_LIMIT);
+        release_if_large(&mut self.clear_rows, PER_BUF_LIMIT);
+        release_if_large(&mut self.set_before, PER_BUF_LIMIT);
+        release_if_large(&mut self.set_after, PER_BUF_LIMIT);
+        release_if_large(&mut self.clear_before, PER_BUF_LIMIT);
+        release_if_large(&mut self.clear_after, PER_BUF_LIMIT);
+        if self.allocated_bytes() > MAX_RETAINED_SCRATCH_BYTES {
+            *self = Self::default();
+        }
+    }
+}
 
 /// `GlyphRenderMode` values of the TextCore API.
 pub mod render_mode {
@@ -135,29 +194,39 @@ impl FreeTypeFace {
         if pixels <= 0 {
             return false;
         }
-        unsafe {
+        let target_state = ActiveSizeState::TextCore { pixels };
+        if self.active_size == target_state {
+            return true;
+        }
+        let ok = unsafe {
             ft::FT_Set_Transform(self.face, std::ptr::null_mut(), std::ptr::null_mut());
             let face = &*self.face;
             if face.face_flags & ft::FT_FACE_FLAG_SCALABLE as ft::FT_Long != 0 {
-                return ft::FT_Set_Pixel_Sizes(self.face, 0, pixels as ft::FT_UInt) == 0;
-            }
-            if face.num_fixed_sizes <= 0 || face.available_sizes.is_null() {
-                return false;
-            }
-            let strikes =
-                std::slice::from_raw_parts(face.available_sizes, face.num_fixed_sizes as usize);
-            let mut best = 0;
-            let mut nearest = i64::MAX;
-            for (i, strike) in strikes.iter().enumerate() {
-                let distance = ((strike.size >> 6) as i64 - pixels as i64).abs();
-                if distance > nearest {
-                    break;
+                ft::FT_Set_Pixel_Sizes(self.face, 0, pixels as ft::FT_UInt) == 0
+            } else if face.num_fixed_sizes <= 0 || face.available_sizes.is_null() {
+                false
+            } else {
+                let strikes =
+                    std::slice::from_raw_parts(face.available_sizes, face.num_fixed_sizes as usize);
+                let mut best = 0;
+                let mut nearest = i64::MAX;
+                for (i, strike) in strikes.iter().enumerate() {
+                    let distance = ((strike.size >> 6) as i64 - pixels as i64).abs();
+                    if distance > nearest {
+                        break;
+                    }
+                    nearest = distance;
+                    best = i;
                 }
-                nearest = distance;
-                best = i;
+                ft::FT_Select_Size(self.face, best as ft::FT_Int) == 0
             }
-            ft::FT_Select_Size(self.face, best as ft::FT_Int) == 0
-        }
+        };
+        self.active_size = if ok {
+            target_state
+        } else {
+            ActiveSizeState::None
+        };
+        ok
     }
 
     /// Loads glyph `glyph` at `pixels` per em with FreeType `flags`; the metrics are divided by
@@ -289,25 +358,44 @@ impl FreeTypeFace {
                 pixels: rgba,
             });
         }
-        let bitmap = unsafe { coverage(self.library, slot_bitmap)? };
         let (width, height) = (loaded.rect_width, loaded.rect_height);
         let padding = padding.max(0);
         let (padding, pixels) = match raster {
-            Raster::Coverage => (0, bitmap),
-            Raster::AntiAliasedField => (
-                padding,
-                anti_aliased_distance_field(&bitmap, width, height, padding),
-            ),
+            Raster::Coverage => {
+                let bitmap = unsafe { coverage(self.library, slot_bitmap)? };
+                (0, bitmap)
+            }
+            Raster::AntiAliasedField => {
+                unsafe {
+                    coverage_into(self.library, slot_bitmap, &mut self.sdf_scratch.coverage)?
+                };
+                let field = anti_aliased_distance_field_with_scratch(
+                    width,
+                    height,
+                    padding,
+                    &mut self.sdf_scratch,
+                );
+                self.sdf_scratch.trim_if_oversized();
+                (padding, field)
+            }
             Raster::SampledField(up) => {
+                unsafe {
+                    coverage_into(self.library, slot_bitmap, &mut self.sdf_scratch.coverage)?
+                };
                 let (out_width, out_height) = ((width + up - 1) / up, (height + up - 1) / up);
                 loaded.rect_width = out_width;
                 loaded.rect_height = out_height;
-                (
+                let field = sampled_distance_field_with_scratch(
+                    width,
+                    height,
+                    out_width,
+                    out_height,
+                    up,
                     padding,
-                    sampled_distance_field(
-                        &bitmap, width, height, out_width, out_height, up, padding,
-                    ),
-                )
+                    &mut self.sdf_scratch,
+                );
+                self.sdf_scratch.trim_if_oversized();
+                (padding, field)
             }
         };
         Some(TextCoreTile {
@@ -394,16 +482,19 @@ fn coverage_gradient(coverage: &[u8], k: i32, width: i32) -> (f32, f32) {
 /// each pixel inside it to the outside. Edge pixels start from their own edge distance; two
 /// raster passes then carry the nearest edge pixel's offset over the 3 x 3 neighbourhood, each
 /// candidate scored by its squared offset plus the edge distance at the pixel it points to.
-fn distance_transform(
+fn distance_transform_into(
     coverage: &[u8],
     width: i32,
     height: i32,
     padding: i32,
     invert: bool,
-) -> Vec<EdtPixel> {
+    pixels: &mut Vec<EdtPixel>,
+) {
     let (w, h) = (width + 2 * padding, height + 2 * padding);
     let far = (h * h + w * w + 1) as f32;
-    let mut pixels = vec![EdtPixel::default(); (w * h) as usize];
+    let total = (w * h) as usize;
+    pixels.clear();
+    pixels.resize(total, EdtPixel::default());
     let candidate = |pixels: &[EdtPixel], from: usize, step: (i32, i32), here: i32| {
         let neighbour = pixels[from];
         if neighbour.metric == far {
@@ -521,21 +612,47 @@ fn distance_transform(
             pixels[p] = best;
         }
     }
-    pixels
 }
 
 /// SDFAA: the anti-aliased distance transform of 8-bit coverage (`width` x `height`, top row
 /// first), outside and inside, as distance field bytes over the bitmap grown by `padding`.
+#[cfg(test)]
 fn anti_aliased_distance_field(coverage: &[u8], width: i32, height: i32, padding: i32) -> Vec<u8> {
-    if width <= 0 || height <= 0 || coverage.len() < (width * height) as usize {
+    let mut scratch = SdfScratch::default();
+    scratch.coverage.extend_from_slice(coverage);
+    anti_aliased_distance_field_with_scratch(width, height, padding, &mut scratch)
+}
+
+fn anti_aliased_distance_field_with_scratch(
+    width: i32,
+    height: i32,
+    padding: i32,
+    scratch: &mut SdfScratch,
+) -> Vec<u8> {
+    if width <= 0 || height <= 0 || scratch.coverage.len() < (width * height) as usize {
         return Vec::new();
     }
-    let outside = distance_transform(coverage, width, height, padding, false);
-    let inside = distance_transform(coverage, width, height, padding, true);
+    distance_transform_into(
+        &scratch.coverage,
+        width,
+        height,
+        padding,
+        false,
+        &mut scratch.edt_outside,
+    );
+    distance_transform_into(
+        &scratch.coverage,
+        width,
+        height,
+        padding,
+        true,
+        &mut scratch.edt_inside,
+    );
     let per_pixel = 255.0 / (padding * 2 + 2) as f32;
-    outside
+    scratch
+        .edt_outside
         .iter()
-        .zip(&inside)
+        .zip(&scratch.edt_inside)
         .map(|(out, inn)| {
             // The direction with the smaller score holds the pixel: an inside pixel's outward
             // distance is 0, an outside pixel's inward one.
@@ -556,6 +673,7 @@ fn anti_aliased_distance_field(coverage: &[u8], width: i32, height: i32, padding
 /// to the nearest set and clear sample of the window (`nearest_rows`), then per pixel the minimum
 /// over the window's columns of the squared column distance plus that. The squares are exact in
 /// `f32` and rounding a sum is monotonic, so the minimum is the one of the full search.
+#[cfg(test)]
 fn sampled_distance_field(
     mono: &[u8],
     width: i32,
@@ -565,6 +683,28 @@ fn sampled_distance_field(
     up: i32,
     padding: i32,
 ) -> Vec<u8> {
+    let mut scratch = SdfScratch::default();
+    scratch.coverage.extend_from_slice(mono);
+    sampled_distance_field_with_scratch(
+        width,
+        height,
+        out_width,
+        out_height,
+        up,
+        padding,
+        &mut scratch,
+    )
+}
+
+fn sampled_distance_field_with_scratch(
+    width: i32,
+    height: i32,
+    out_width: i32,
+    out_height: i32,
+    up: i32,
+    padding: i32,
+    scratch: &mut SdfScratch,
+) -> Vec<u8> {
     /// No sample of the kind within reach.
     const FAR: f32 = 1e22;
     let per_pixel = 255.0 / ((padding * 2 + 2) * up) as f32;
@@ -572,8 +712,7 @@ fn sampled_distance_field(
     let (columns, rows) = (out_width + 2 * padding, out_height + 2 * padding);
     let first_sample = (-padding - reach) * up;
     let samples = ((columns + 2 * reach) * up - up + 1) as usize;
-    let (set_rows, clear_rows) = nearest_rows(
-        mono,
+    nearest_rows_into(
         width,
         height,
         first_sample,
@@ -581,7 +720,10 @@ fn sampled_distance_field(
         rows,
         up,
         padding,
+        scratch,
     );
+    let set_rows = &scratch.set_rows;
+    let clear_rows = &scratch.clear_rows;
     let mut field = Vec::with_capacity((columns * rows) as usize);
     for row in 0..rows as usize {
         for x in -padding..out_width + padding {
@@ -602,13 +744,12 @@ fn sampled_distance_field(
     field
 }
 
-/// For [`sampled_distance_field`]: per output row (rows first) and sample column from
+/// For [`sampled_distance_field_with_scratch`]: per output row (rows first) and sample column from
 /// `first_sample`, the squared distance from the row's center to the nearest set and the nearest
 /// clear sample row of the column within the row's window (infinite without one). Rows and
 /// columns outside the bitmap are clear.
 #[allow(clippy::too_many_arguments)]
-fn nearest_rows(
-    mono: &[u8],
+fn nearest_rows_into(
     width: i32,
     height: i32,
     first_sample: i32,
@@ -616,15 +757,32 @@ fn nearest_rows(
     rows: i32,
     up: i32,
     padding: i32,
-) -> (Vec<f32>, Vec<f32>) {
+    scratch: &mut SdfScratch,
+) {
+    let mono = &scratch.coverage;
     let reach = padding + 1;
-    let mut set_rows = vec![f32::INFINITY; rows as usize * samples];
-    let mut clear_rows = vec![f32::INFINITY; rows as usize * samples];
+    let total = rows as usize * samples;
+    scratch.set_rows.clear();
+    scratch.set_rows.resize(total, f32::INFINITY);
+    scratch.clear_rows.clear();
+    scratch.clear_rows.resize(total, f32::INFINITY);
     // Per column of the bitmap: the last set/clear row at or before each row and the first at or
     // after it (-1 / height when there is none).
     let h = height.max(0) as usize;
-    let (mut set_before, mut set_after) = (vec![-1i32; h], vec![height; h]);
-    let (mut clear_before, mut clear_after) = (vec![-1i32; h], vec![height; h]);
+    scratch.set_before.clear();
+    scratch.set_before.resize(h, -1);
+    scratch.set_after.clear();
+    scratch.set_after.resize(h, height);
+    scratch.clear_before.clear();
+    scratch.clear_before.resize(h, -1);
+    scratch.clear_after.clear();
+    scratch.clear_after.resize(h, height);
+    let set_rows = &mut scratch.set_rows;
+    let clear_rows = &mut scratch.clear_rows;
+    let set_before = &mut scratch.set_before;
+    let set_after = &mut scratch.set_after;
+    let clear_before = &mut scratch.clear_before;
+    let clear_after = &mut scratch.clear_after;
     for column in 0..samples {
         let sx = first_sample + column as i32;
         let inside = (0..width).contains(&sx);
@@ -696,14 +854,13 @@ fn nearest_rows(
             };
             let at = row as usize * samples + column;
             if inside && h > 0 {
-                set_rows[at] = pick(&set_before, &set_after, false);
-                clear_rows[at] = pick(&clear_before, &clear_after, true);
+                set_rows[at] = pick(set_before, set_after, false);
+                clear_rows[at] = pick(clear_before, clear_after, true);
             } else {
                 clear_rows[at] = squared(below).min(squared(above));
             }
         }
     }
-    (set_rows, clear_rows)
 }
 
 #[cfg(test)]
@@ -1021,5 +1178,92 @@ mod tests {
             .textcore_render(index(&face, ' '), 37, render_mode::SDFAA, 4)
             .unwrap();
         assert!(tile.pixels.is_empty());
+    }
+
+    #[test]
+    fn sdf_scratch_reuses_normal_buffers_and_evicts_oversized_buffers() {
+        let shared = face();
+        // Repeated small/normal SDFAA glyphs keep scratch reused and within the cap, producing
+        // bit-identical tiles to fresh single-glyph faces.
+        let mut stable_bytes = 0usize;
+        for c in ['A', 'B', 'C', 'H', '0', '9', 'A', 'H'] {
+            let gid = index(&shared, c);
+            let actual = shared
+                .textcore_render(gid, 32, render_mode::SDFAA, 5)
+                .unwrap();
+            let fresh = face();
+            let expected = fresh
+                .textcore_render(gid, 32, render_mode::SDFAA, 5)
+                .unwrap();
+            assert_eq!(actual, expected, "SDFAA mismatch for {c}");
+            let bytes = shared.sdf_scratch_bytes();
+            assert!(bytes > 0 && bytes <= MAX_RETAINED_SCRATCH_BYTES);
+            stable_bytes = bytes;
+        }
+        let after_repeat = shared.sdf_scratch_bytes();
+        assert_eq!(after_repeat, stable_bytes);
+
+        // An oversized SDF32 glyph transiently requires >1 MB of sampled-row scratch; after it
+        // finishes, oversized scratch buffers must be trimmed back within MAX_RETAINED_SCRATCH_BYTES.
+        let gid_h = index(&shared, 'H');
+        let giant = shared
+            .textcore_render(gid_h, 64, render_mode::SDF32, 6)
+            .unwrap();
+        let fresh_giant = face()
+            .textcore_render(gid_h, 64, render_mode::SDF32, 6)
+            .unwrap();
+        assert_eq!(giant, fresh_giant);
+        assert!(
+            shared.sdf_scratch_bytes() <= MAX_RETAINED_SCRATCH_BYTES,
+            "retained scratch {} exceeded cap {}",
+            shared.sdf_scratch_bytes(),
+            MAX_RETAINED_SCRATCH_BYTES
+        );
+    }
+
+    #[test]
+    fn cached_freetype_size_resets_cleanly_across_legacy_styles_and_textcore() {
+        let shared = face();
+        let gid_h = index(&shared, 'H');
+        let gid_a = index(&shared, 'A');
+
+        // Interleave legacy italic, legacy regular, TextCore SDFAA, legacy bold at another size,
+        // and TextCore SDF8 — cached size/transform must never leak stale shear or pixel size.
+        let leg_italic = shared.render_legacy('H', 36.0, false, true, 0).unwrap();
+        let tc_sdfaa = shared
+            .textcore_render(gid_h, 36, render_mode::SDFAA, 5)
+            .unwrap();
+        let leg_regular = shared.render_legacy('H', 36.0, false, false, 0).unwrap();
+        let leg_regular_repeat = shared.render_legacy('A', 36.0, false, false, 0).unwrap();
+        let tc_sdf8 = shared
+            .textcore_render(gid_a, 24, render_mode::SDF8, 2)
+            .unwrap();
+        let leg_italic_again = shared.render_legacy('H', 36.0, false, true, 0).unwrap();
+
+        assert_eq!(
+            leg_italic,
+            face().render_legacy('H', 36.0, false, true, 0).unwrap()
+        );
+        assert_eq!(
+            tc_sdfaa,
+            face()
+                .textcore_render(gid_h, 36, render_mode::SDFAA, 5)
+                .unwrap()
+        );
+        assert_eq!(
+            leg_regular,
+            face().render_legacy('H', 36.0, false, false, 0).unwrap()
+        );
+        assert_eq!(
+            leg_regular_repeat,
+            face().render_legacy('A', 36.0, false, false, 0).unwrap()
+        );
+        assert_eq!(
+            tc_sdf8,
+            face()
+                .textcore_render(gid_a, 24, render_mode::SDF8, 2)
+                .unwrap()
+        );
+        assert_eq!(leg_italic_again, leg_italic);
     }
 }

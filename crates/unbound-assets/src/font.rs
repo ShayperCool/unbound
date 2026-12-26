@@ -81,14 +81,25 @@ pub struct FontFace {
     pub(crate) features: OnceLock<crate::font_features::FontFeatures>,
     legacy_kern_pairs: OnceLock<Vec<(u16, u16)>>,
     freetype: OnceLock<Mutex<Option<crate::font_freetype::FreeTypeFace>>>,
+    legacy_style: OnceLock<i32>,
+    has_color: OnceLock<bool>,
     native_colr_hinting: bool,
     index: u32,
+    face_count: u32,
+    glyph_count: u16,
+    cmap_range: Option<(usize, usize)>,
     metrics: FaceMetrics,
+    details: FaceDetails,
 }
 
 impl FontFace {
     pub fn from_bytes(data: Vec<u8>, index: u32) -> Result<Self> {
-        Self::from_bytes_with_native_colr_hinting(data, index, false)
+        Self::from_arc_with_native_colr_hinting(data.into(), index, false)
+    }
+
+    /// Opens a face from shared font bytes without copying the file buffer.
+    pub fn from_arc(data: Arc<[u8]>, index: u32) -> Result<Self> {
+        Self::from_arc_with_native_colr_hinting(data, index, false)
     }
 
     /// Opens a face with the release's hinting policy for TextCore's layered colour glyphs.
@@ -97,18 +108,47 @@ impl FontFace {
         index: u32,
         native_colr_hinting: bool,
     ) -> Result<Self> {
-        let metrics = {
+        Self::from_arc_with_native_colr_hinting(data.into(), index, native_colr_hinting)
+    }
+
+    /// Opens a face from shared font bytes with the release's hinting policy for layered colour
+    /// glyphs, avoiding full-font buffer clones across faces of a collection or clones.
+    pub fn from_arc_with_native_colr_hinting(
+        data: Arc<[u8]>,
+        index: u32,
+        native_colr_hinting: bool,
+    ) -> Result<Self> {
+        let (metrics, details, glyph_count, cmap_range) = {
             let face = Face::parse(&data, index).map_err(|e| anyhow::anyhow!("not a font: {e}"))?;
-            read_metrics(&face)
+            let metrics = read_metrics(&face);
+            let details = read_details(&face);
+            let glyph_count = face.number_of_glyphs();
+            let base = data.as_ptr() as usize;
+            let cmap_range = face
+                .raw_face()
+                .table(ttf_parser::Tag::from_bytes(b"cmap"))
+                .and_then(|slice| {
+                    let start = (slice.as_ptr() as usize).checked_sub(base)?;
+                    let end = start.checked_add(slice.len())?;
+                    (end <= data.len()).then_some((start, end))
+                });
+            (metrics, details, glyph_count, cmap_range)
         };
+        let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
         Ok(Self {
-            data: data.into(),
+            data,
             freetype: OnceLock::new(),
             features: OnceLock::new(),
             legacy_kern_pairs: OnceLock::new(),
+            legacy_style: OnceLock::new(),
+            has_color: OnceLock::new(),
             native_colr_hinting,
             index,
+            face_count,
+            glyph_count,
+            cmap_range,
             metrics,
+            details,
         })
     }
 
@@ -120,12 +160,17 @@ impl FontFace {
         &self.data
     }
 
+    /// Returns a shared handle to the font file's bytes without copying the underlying buffer.
+    pub fn data_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.data)
+    }
+
     pub(crate) fn face(&self) -> Face<'_> {
         Face::parse(&self.data, self.index).expect("the face parsed when it was loaded")
     }
 
     pub fn has_char(&self, c: char) -> bool {
-        self.face().glyph_index(c).is_some_and(|g| g.0 != 0)
+        self.glyph_index(c) != 0
     }
 
     /// The glyph of `c` at `size` pixels per em; `None` when the font lacks it.
@@ -149,7 +194,9 @@ impl FontFace {
     /// The face's own style as a Unity `FontStyle` (1 bold, 2 italic), from FreeType's style
     /// flags: what a request for that style finds without synthesis.
     pub fn legacy_style(&self) -> i32 {
-        self.with_freetype(|face| face.style()).unwrap_or(0)
+        *self
+            .legacy_style
+            .get_or_init(|| self.with_freetype(|face| face.style()).unwrap_or(0))
     }
 
     /// TextCore: the metrics of glyph `glyph` at `pixels` per em, loaded with FreeType load
@@ -172,7 +219,9 @@ impl FontFace {
 
     /// Whether the face has colour glyphs (TextCore draws it in a colour atlas by default).
     pub fn has_color(&self) -> bool {
-        self.with_freetype(|face| face.has_color()).unwrap_or(false)
+        *self
+            .has_color
+            .get_or_init(|| self.with_freetype(|face| face.has_color()).unwrap_or(false))
     }
 
     /// TextCore: the strike a bitmap-only face uses for `pixels` per em; `None` for a scalable face.
@@ -205,6 +254,7 @@ impl FontFace {
             }
             pairs.sort_unstable();
             pairs.dedup();
+            pairs.shrink_to_fit();
             pairs
         });
         self.with_freetype(|face| face.legacy_kerning(pixels, pairs, unscaled))
@@ -230,31 +280,41 @@ impl FontFace {
 
     /// The glyph index of `c`; 0 (the missing glyph) when the font lacks it.
     pub fn glyph_index(&self, c: char) -> u16 {
-        self.face().glyph_index(c).map_or(0, |g| g.0)
+        let Some((start, end)) = self.cmap_range else {
+            return 0;
+        };
+        let Some(cmap) = ttf_parser::cmap::Table::parse(&self.data[start..end]) else {
+            return 0;
+        };
+        for subtable in cmap.subtables {
+            if !subtable.is_unicode() {
+                continue;
+            }
+            if let Some(id) = subtable.glyph_index(u32::from(c)) {
+                return id.0;
+            }
+        }
+        0
     }
 
     /// The number of faces in the font file (a collection has several).
     pub fn face_count(&self) -> u32 {
-        ttf_parser::fonts_in_collection(&self.data).unwrap_or(1)
+        self.face_count
     }
 
     pub fn glyph_count(&self) -> u16 {
-        self.face().number_of_glyphs()
+        self.glyph_count
     }
 
     /// The metrics TextCore's FaceInfo reports beyond [`FaceMetrics`], in font units.
     pub fn details(&self) -> FaceDetails {
-        let face = self.face();
-        let line =
-            |m: Option<ttf_parser::LineMetrics>| m.map_or((0, 0), |m| (m.position, m.thickness));
-        let script =
-            |m: Option<ttf_parser::ScriptMetrics>| m.map_or((0, 0), |m| (m.y_offset, m.y_size));
-        FaceDetails {
-            underline: line(face.underline_metrics()),
-            strikeout: line(face.strikeout_metrics()),
-            superscript: script(face.superscript_metrics()),
-            subscript: script(face.subscript_metrics()),
-        }
+        self.details
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sdf_scratch_bytes(&self) -> usize {
+        self.with_freetype(|face| face.sdf_scratch.allocated_bytes())
+            .unwrap_or(0)
     }
 
     /// Horizontal kerning, in font units, of the pairs whose first glyph is in `firsts` and whose
@@ -262,6 +322,18 @@ impl FontFace {
     /// adjustments, else the `kern` table. Only non-zero pairs are listed, each once.
     pub fn kerning(&self, firsts: Option<&[u16]>, seconds: Option<&[u16]>) -> Vec<(u16, u16, i16)> {
         unbound_bundle::font_features::kerning(&self.face(), firsts, seconds)
+    }
+}
+
+fn read_details(face: &Face) -> FaceDetails {
+    let line = |m: Option<ttf_parser::LineMetrics>| m.map_or((0, 0), |m| (m.position, m.thickness));
+    let script =
+        |m: Option<ttf_parser::ScriptMetrics>| m.map_or((0, 0), |m| (m.y_offset, m.y_size));
+    FaceDetails {
+        underline: line(face.underline_metrics()),
+        strikeout: line(face.strikeout_metrics()),
+        superscript: script(face.superscript_metrics()),
+        subscript: script(face.subscript_metrics()),
     }
 }
 
@@ -905,5 +977,30 @@ mod tests {
         assert_eq!(s.fallback_fonts.len(), 1);
         assert_eq!(s.ascent_calculation_mode, 2);
         assert_eq!(FontSettings::read(&Value::Null), FontSettings::default());
+    }
+
+    #[test]
+    fn from_arc_shares_font_bytes_and_cached_metadata_matches_full_parse() {
+        const SANS: &[u8] =
+            include_bytes!("../../../tests/projects/glyphraster/Assets/Resources/Synthetic.ttf");
+        let shared: Arc<[u8]> = Arc::from(SANS);
+        let a = FontFace::from_arc(Arc::clone(&shared), 0).unwrap();
+        let b = FontFace::from_arc(a.data_arc(), 0).unwrap();
+        assert!(Arc::ptr_eq(&shared, &a.data_arc()));
+        assert!(Arc::ptr_eq(&a.data_arc(), &b.data_arc()));
+
+        let parsed = a.face();
+        assert_eq!(a.glyph_count(), parsed.number_of_glyphs());
+        assert_eq!(
+            a.face_count(),
+            ttf_parser::fonts_in_collection(a.data()).unwrap_or(1)
+        );
+        assert_eq!(a.details(), read_details(&parsed));
+
+        for c in [' ', '0', '9', 'A', 'H', 'z', '\u{10FFFD}'] {
+            let expected = parsed.glyph_index(c).map_or(0, |g| g.0);
+            assert_eq!(a.glyph_index(c), expected, "glyph_index mismatch for {c:?}");
+            assert_eq!(a.has_char(c), expected != 0, "has_char mismatch for {c:?}");
+        }
     }
 }

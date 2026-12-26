@@ -2,7 +2,7 @@
 //! library, configured as the Unity 6000.0.71f1 Editor renders dynamic fonts
 //! (tests/projects/glyphraster). TextCore's glyphs use the same faces (`font_textcore`).
 use super::font::GlyphBitmap;
-use crate::font_freetype::{FT_Bitmap_Embolden, FreeTypeFace, coverage};
+use crate::font_freetype::{ActiveSizeState, FT_Bitmap_Embolden, FreeTypeFace, coverage};
 use freetype_sys as ft;
 
 /// Synthetic italic: a horizontal shear of 0.25 (16.16 fixed point), applied only when the face
@@ -67,15 +67,26 @@ impl FreeTypeFace {
             } else {
                 0
             };
-            let mut matrix = ft::FT_Matrix {
-                xx: 0x10000,
-                xy: shear,
-                yx: 0,
-                yy: 0x10000,
+            let size_26_6 = (size * 64.0) as ft::FT_F26Dot6;
+            let target_state = ActiveSizeState::Legacy { size_26_6, shear };
+            let sized = if self.active_size == target_state {
+                true
+            } else {
+                let mut matrix = ft::FT_Matrix {
+                    xx: 0x10000,
+                    xy: shear,
+                    yx: 0,
+                    yy: 0x10000,
+                };
+                ft::FT_Set_Transform(self.face, &mut matrix, std::ptr::null_mut());
+                let ok = ft::FT_Set_Char_Size(self.face, 0, size_26_6, 0, 72) == 0;
+                self.active_size = if ok {
+                    target_state
+                } else {
+                    ActiveSizeState::None
+                };
+                ok
             };
-            ft::FT_Set_Transform(self.face, &mut matrix, std::ptr::null_mut());
-            let sized =
-                ft::FT_Set_Char_Size(self.face, 0, (size * 64.0) as ft::FT_F26Dot6, 0, 72) == 0;
             let index = ft::FT_Get_Char_Index(self.face, character as ft::FT_ULong);
             if index == 0 {
                 return None;

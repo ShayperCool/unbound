@@ -25,10 +25,27 @@ unsafe extern "C" {
 /// Rows of converted bitmaps are aligned to 4 bytes, as FreeType's conversion is asked to.
 const CONVERT_ALIGNMENT: ft::FT_Int = 4;
 
+/// The last size and transform configured on a [`FreeTypeFace`], so repeated glyph loads at the
+/// same size and shear skip redundant `FT_Set_Transform` and `FT_Set_Pixel_Sizes`/`FT_Set_Char_Size`
+/// calls while switching between legacy and TextCore paths always resets both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveSizeState {
+    None,
+    Legacy {
+        size_26_6: ft::FT_F26Dot6,
+        shear: ft::FT_Fixed,
+    },
+    TextCore {
+        pixels: i32,
+    },
+}
+
 pub(crate) struct FreeTypeFace {
     pub(crate) face: ft::FT_Face,
     pub(crate) library: ft::FT_Library,
     pub(crate) native_colr_hinting: bool,
+    pub(crate) active_size: ActiveSizeState,
+    pub(crate) sdf_scratch: crate::font_textcore::SdfScratch,
     _data: Arc<[u8]>,
 }
 
@@ -74,6 +91,8 @@ impl FreeTypeFace {
                 face,
                 library,
                 native_colr_hinting,
+                active_size: ActiveSizeState::None,
+                sdf_scratch: crate::font_textcore::SdfScratch::default(),
                 _data: data,
             })
         }
@@ -99,8 +118,19 @@ impl FreeTypeFace {
 /// Unmeasured: synthetic bold on an embedded 2/4-bit strike leaves an 8-bit bitmap with its few
 /// levels, which is taken unstretched (no probe font has such strikes).
 pub(crate) unsafe fn coverage(library: ft::FT_Library, bitmap: &ft::FT_Bitmap) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    unsafe { coverage_into(library, bitmap, &mut out)? };
+    Some(out)
+}
+
+/// Writes an 8-bit coverage bitmap into `out` (reusing its allocation when possible).
+pub(crate) unsafe fn coverage_into(
+    library: ft::FT_Library,
+    bitmap: &ft::FT_Bitmap,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     if bitmap.pixel_mode as u32 == ft::FT_PIXEL_MODE_GRAY {
-        return unsafe { copy_rows(bitmap, 1.0) };
+        return unsafe { copy_rows_into(bitmap, 1.0, out) };
     }
     unsafe {
         let mut converted = std::mem::zeroed::<ft::FT_Bitmap>();
@@ -112,7 +142,7 @@ pub(crate) unsafe fn coverage(library: ft::FT_Library, bitmap: &ft::FT_Bitmap) -
             } else {
                 (1.0 / (levels - 1.0)) * 255.0
             };
-            copy_rows(&converted, scale)
+            copy_rows_into(&converted, scale, out)
         } else {
             None
         };
@@ -153,15 +183,17 @@ pub(crate) unsafe fn color_rgba(bitmap: &ft::FT_Bitmap) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
-/// The rows of an 8-bit bitmap, each value multiplied by `scale` (1 keeps it).
-unsafe fn copy_rows(bitmap: &ft::FT_Bitmap, scale: f32) -> Option<Vec<u8>> {
+/// The rows of an 8-bit bitmap, each value multiplied by `scale` (1 keeps it), written into `out`.
+unsafe fn copy_rows_into(bitmap: &ft::FT_Bitmap, scale: f32, out: &mut Vec<u8>) -> Option<()> {
     let width = usize::try_from(bitmap.width).ok()?;
     let height = usize::try_from(bitmap.rows).ok()?;
     let length = width.checked_mul(height)?;
-    let mut coverage = Vec::new();
-    coverage.try_reserve_exact(length).ok()?;
+    out.clear();
+    if out.capacity() < length {
+        out.try_reserve_exact(length).ok()?;
+    }
     if length == 0 {
-        return Some(coverage);
+        return Some(());
     }
     if bitmap.buffer.is_null() {
         return None;
@@ -174,10 +206,10 @@ unsafe fn copy_rows(bitmap: &ft::FT_Bitmap, scale: f32) -> Option<Vec<u8>> {
         let row = if bitmap.pitch >= 0 { y } else { height - 1 - y };
         let source = unsafe { std::slice::from_raw_parts(bitmap.buffer.add(row * stride), width) };
         if scale == 1.0 {
-            coverage.extend_from_slice(source);
+            out.extend_from_slice(source);
         } else {
-            coverage.extend(source.iter().map(|&v| (v as f32 * scale) as i32 as u8));
+            out.extend(source.iter().map(|&v| (v as f32 * scale) as i32 as u8));
         }
     }
-    Some(coverage)
+    Some(())
 }
