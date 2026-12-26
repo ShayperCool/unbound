@@ -699,8 +699,6 @@ namespace Unbound.Runtime
             new Vector3(0, -1, 0), new Vector3(0, 0, -1), new Vector3(-1, 0, 0),
         };
         internal static readonly List<string> s_PassTagScratch = new List<string>();
-        static readonly Dictionary<string, string[]> s_SinglePassTagArrays = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        static string[] s_MultiPassTagScratch = Array.Empty<string>();
 
         /// <summary>The queue range of the renderer list collecting draws (with the LightModes in
         /// the active scratch's <see cref="CameraContext.RendererListScratch.PassTags"/>); null outside one.</summary>

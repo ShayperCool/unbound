@@ -305,9 +305,9 @@ namespace Unbound.Runtime
 
         internal static bool HasSamePassTags(List<string> tags)
         {
+            if (tags == null || s_PassTagsCount != tags.Count) return false;
             var cur = s_PassTags;
-            if (cur == null || tags == null || cur.Length != tags.Count) return false;
-            for (int i = 0; i < cur.Length; i++)
+            for (int i = 0; i < s_PassTagsCount; i++)
                 if (!string.Equals(cur[i], tags[i], StringComparison.Ordinal)) return false;
             return true;
         }
@@ -689,19 +689,26 @@ namespace Unbound.Runtime
         internal static void BeginFrame(int screenWidth, int screenHeight, ColorSpace colorSpace, bool isSceneView = false)
         {
             SpriteMasking.NewFrame();
-            U8(BeginFrameOp);
-            I32(screenWidth);
-            I32(screenHeight);
-            I32(colorSpace == ColorSpace.Linear ? 1 : 0);
-            I32(Screen.FixedGameView ? 1 : 0);
+            Reserve(17);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = BeginFrameOp;
+                Unsafe.WriteUnaligned(p + 1, screenWidth);
+                Unsafe.WriteUnaligned(p + 5, screenHeight);
+                Unsafe.WriteUnaligned(p + 9, colorSpace == ColorSpace.Linear ? 1 : 0);
+                Unsafe.WriteUnaligned(p + 13, Screen.FixedGameView ? 1 : 0);
+            }
+            s_Length = pos + 17;
             SrpBatching(UnityEngine.Rendering.GraphicsSettings.useScriptableRenderPipelineBatching);
             ViewportTag(isSceneView);
         }
 
         internal static void ViewportTag(bool isSceneView)
         {
-            U8(ViewportTagOp);
-            U8(isSceneView ? (byte)1 : (byte)0);
+            Reserve(2);
+            s_Buffer[s_Length++] = ViewportTagOp;
+            s_Buffer[s_Length++] = isSceneView ? (byte)1 : (byte)0;
         }
 
         /// <summary>A frame that does not draw on the screen (OnDemandRendering): the frame's sprite
@@ -810,16 +817,47 @@ namespace Unbound.Runtime
             }
             : 1;
 
+        const int MaxCachedColorTargetSets = 32;
+        static readonly ulong[][] s_RecentColorTargetSets = new ulong[MaxCachedColorTargetSets][];
+        static int s_RecentColorTargetNext;
+
+        static bool SameColorHandles(ulong[] a, ReadOnlySpan<ulong> b)
+        {
+            if (a == null || a.Length != b.Length) return false;
+            for (int i = 0; i < b.Length; i++)
+                if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        static ulong[] InternColorTargets(ReadOnlySpan<ulong> colors)
+        {
+            if (SameColorHandles(s_State.Colors, colors)) return s_State.Colors;
+            for (int i = 0; i < MaxCachedColorTargetSets; i++)
+            {
+                var cached = s_RecentColorTargetSets[i];
+                if (cached != null && SameColorHandles(cached, colors)) return cached;
+            }
+            var copy = colors.ToArray();
+            s_RecentColorTargetSets[s_RecentColorTargetNext] = copy;
+            s_RecentColorTargetNext = (s_RecentColorTargetNext + 1) & (MaxCachedColorTargetSets - 1);
+            return copy;
+        }
+
         /// <summary>Draws go into several colors at once (multiple render targets: the fragment
         /// program's outputs in order) and one depth buffer.</summary>
-        internal static void SetTargets(ulong[] colors, ulong depth = 0, int mip = 0, int slice = 0, int layers = 1)
+        internal static void SetTargets(ulong[] colors, ulong depth = 0, int mip = 0, int slice = 0, int layers = 1) =>
+            SetTargets(colors.AsSpan(), depth, mip, slice, layers);
+
+        /// <summary>Draws go into several colors at once from a caller-owned span (reuses a
+        /// cached immutable handle array in steady state so MRT binds allocate nothing).</summary>
+        internal static void SetTargets(ReadOnlySpan<ulong> colors, ulong depth = 0, int mip = 0, int slice = 0, int layers = 1)
         {
             if (colors.Length <= 1)
             {
                 SetTarget(colors.Length == 0 ? 0 : colors[0], depth, mip, slice, layers);
                 return;
             }
-            BindColorTargets((ulong[])colors.Clone(), depth, mip, slice, layers);
+            BindColorTargets(InternColorTargets(colors), depth, mip, slice, layers);
         }
 
         internal const int MaxColorTargets = 8;
@@ -835,14 +873,27 @@ namespace Unbound.Runtime
             s_State.Slice = slice;
             s_State.Layers = layers;
             s_State.Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue);
-            for (int i = 0; i < colors.Length && i < MaxColorTargets; i++) TrackTexture(colors[i]);
+            int count = Math.Min(colors.Length, MaxColorTargets);
+            for (int i = 0; i < count; i++) TrackTexture(colors[i]);
             TrackTexture(depth);
-            U8(SetTargetsOp);
-            U32((uint)Math.Min(colors.Length, MaxColorTargets));
-            for (int i = 0; i < colors.Length && i < MaxColorTargets; i++) U64(colors[i]);
-            U64(depth);
-            I32(mip);
-            I32(Math.Max(slice, 0));
+            int totalBytes = 21 + count * 8;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = SetTargetsOp;
+                Unsafe.WriteUnaligned(p + 1, (uint)count);
+                byte* dst = p + 5;
+                for (int i = 0; i < count; i++)
+                {
+                    Unsafe.WriteUnaligned(dst, colors[i]);
+                    dst += 8;
+                }
+                Unsafe.WriteUnaligned(dst, depth);
+                Unsafe.WriteUnaligned(dst + 8, mip);
+                Unsafe.WriteUnaligned(dst + 12, Math.Max(slice, 0));
+            }
+            s_Length = pos + totalBytes;
         }
 
         /// <summary>The render texture standing for the screen (0: none): the renderer stores
@@ -850,14 +901,26 @@ namespace Unbound.Runtime
         internal static void ScreenStandIn(ulong texture)
         {
             TrackTexture(texture);
-            U8(ScreenStandInOp);
-            U64(texture);
+            Reserve(9);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = ScreenStandInOp;
+                Unsafe.WriteUnaligned(p + 1, texture);
+            }
+            s_Length = pos + 9;
         }
 
         internal static void InstanceMultiplier(uint multiplier)
         {
-            U8(InstanceMultiplierOp);
-            U32(multiplier);
+            Reserve(5);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = InstanceMultiplierOp;
+                Unsafe.WriteUnaligned(p + 1, multiplier);
+            }
+            s_Length = pos + 5;
         }
 
         /// <summary>The next draw is instance <paramref name="index"/> of a mesh-instancing call
@@ -868,9 +931,15 @@ namespace Unbound.Runtime
         internal static void MeshInstance(uint index, uint count, uint call)
         {
             Unbound.Runtime.Profiling.RenderStats.MeshInstance(index, call);
-            U8(MeshInstanceOp);
-            U32(index);
-            U32(count);
+            Reserve(9);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = MeshInstanceOp;
+                Unsafe.WriteUnaligned(p + 1, index);
+                Unsafe.WriteUnaligned(p + 5, count);
+            }
+            s_Length = pos + 9;
         }
 
         /// <summary>The next draw is a BatchRendererGroup draw command's: its material's DOTS
@@ -1015,8 +1084,9 @@ namespace Unbound.Runtime
         internal static void SrpBatching(bool enabled)
         {
             if (!enabled) Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
-            U8(SrpBatchingOp);
-            U8(enabled ? (byte)1 : (byte)0);
+            Reserve(2);
+            s_Buffer[s_Length++] = SrpBatchingOp;
+            s_Buffer[s_Length++] = enabled ? (byte)1 : (byte)0;
         }
 
         /// <summary>The next draw's <c>unity_BaseCommandID</c> (<see cref="Unbound.Runtime.DrawSetup.Command"/>).</summary>
@@ -1108,7 +1178,7 @@ namespace Unbound.Runtime
                 var whole = s_State;
                 for (int layer = 0; layer < whole.Layers; layer++)
                 {
-                    if (whole.Colors != null) SetTargets(whole.Colors, whole.Depth, whole.Mip, layer);
+                    if (whole.Colors != null) BindColorTargets(whole.Colors, whole.Depth, whole.Mip, layer, 1);
                     else SetTarget(whole.Color, whole.Depth, whole.Mip, layer);
                     Viewport(whole.Viewport);
                     s_State.Scissor = whole.Scissor;
@@ -1385,22 +1455,44 @@ namespace Unbound.Runtime
         }
 
         static string[] s_PassTags = Array.Empty<string>();
+        static int s_PassTagsCount;
 
         /// <summary>The LightMode tags <see cref="TaggedPasses"/> draws pick passes by, in order
         /// (an untagged pass is <c>SRPDefaultUnlit</c>).</summary>
-        internal static void PassTags(string[] tags)
+        internal static void PassTags(string[] tags) => PassTags(tags != null ? tags.AsSpan() : ReadOnlySpan<string>.Empty);
+
+        internal static void PassTags(List<string> tags) =>
+            PassTags(tags != null ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tags) : ReadOnlySpan<string>.Empty);
+
+        internal static void PassTags(ReadOnlySpan<string> tags)
         {
             s_LastDrawProps = null;
-            if (SameTags(tags, s_PassTags)) return;
+            if (SameTags(tags, s_PassTags, s_PassTagsCount)) return;
             Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
-            s_PassTags = (string[])tags.Clone();
+            if (s_PassTags.Length < tags.Length)
+                s_PassTags = new string[tags.Length];
+            for (int i = 0; i < tags.Length; i++) s_PassTags[i] = tags[i];
+            for (int i = tags.Length; i < s_PassTagsCount; i++) s_PassTags[i] = null;
+            s_PassTagsCount = tags.Length;
             if (s_PassTagIds.Length < tags.Length)
                 s_PassTagIds = new uint[tags.Length];
             for (int i = 0; i < tags.Length; i++)
                 s_PassTagIds[i] = InternString(tags[i]);
-            U8(PassTagsOp);
-            U32((uint)tags.Length);
-            for (int i = 0; i < tags.Length; i++) U32(s_PassTagIds[i]);
+            int totalBytes = 5 + tags.Length * 4;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = PassTagsOp;
+                Unsafe.WriteUnaligned(p + 1, (uint)tags.Length);
+                byte* dst = p + 5;
+                for (int i = 0; i < tags.Length; i++)
+                {
+                    Unsafe.WriteUnaligned(dst, s_PassTagIds[i]);
+                    dst += 4;
+                }
+            }
+            s_Length = pos + totalBytes;
         }
 
         /// <summary>The global depth bias (units, slope factor) added to every draw's Offset.</summary>
@@ -1451,49 +1543,57 @@ namespace Unbound.Runtime
         {
             Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             CurrentOverride = block;
-            U8(StateOverrideOp);
             if (!block.HasValue || block.Value.mask == UnityEngine.Rendering.RenderStateMask.Nothing)
             {
-                U8(0);
+                Reserve(2);
+                s_Buffer[s_Length++] = StateOverrideOp;
+                s_Buffer[s_Length++] = 0;
                 return;
             }
             var b = block.Value;
-            U8(1);
-            U32((uint)b.mask);
             var t = b.blendState.blendState0;
-            U8((byte)t.writeMask);
-            U8((byte)t.sourceColorBlendMode);
-            U8((byte)t.destinationColorBlendMode);
-            U8((byte)t.sourceAlphaBlendMode);
-            U8((byte)t.destinationAlphaBlendMode);
-            U8((byte)t.colorBlendOperation);
-            U8((byte)t.alphaBlendOperation);
             var r = b.rasterState;
-            U8((byte)r.cullingMode);
-            I32(r.offsetUnits);
-            F32(r.offsetFactor);
-            U8(r.conservative ? (byte)1 : (byte)0);
             var d = b.depthState;
-            U8(d.writeEnabled ? (byte)1 : (byte)0);
-            U8((byte)d.compareFunction);
             var s = b.stencilState;
-            U8(s.enabled ? (byte)1 : (byte)0);
-            U8((byte)b.stencilReference);
-            U8(s.readMask);
-            U8(s.writeMask);
-            U8((byte)s.compareFunctionFront);
-            U8((byte)s.passOperationFront);
-            U8((byte)s.failOperationFront);
-            U8((byte)s.zFailOperationFront);
-            U8((byte)s.compareFunctionBack);
-            U8((byte)s.passOperationBack);
-            U8((byte)s.failOperationBack);
-            U8((byte)s.zFailOperationBack);
+            Reserve(37);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = StateOverrideOp;
+                p[1] = 1;
+                Unsafe.WriteUnaligned(p + 2, (uint)b.mask);
+                p[6] = (byte)t.writeMask;
+                p[7] = (byte)t.sourceColorBlendMode;
+                p[8] = (byte)t.destinationColorBlendMode;
+                p[9] = (byte)t.sourceAlphaBlendMode;
+                p[10] = (byte)t.destinationAlphaBlendMode;
+                p[11] = (byte)t.colorBlendOperation;
+                p[12] = (byte)t.alphaBlendOperation;
+                p[13] = (byte)r.cullingMode;
+                Unsafe.WriteUnaligned(p + 14, r.offsetUnits);
+                Unsafe.WriteUnaligned(p + 18, r.offsetFactor);
+                p[22] = r.conservative ? (byte)1 : (byte)0;
+                p[23] = d.writeEnabled ? (byte)1 : (byte)0;
+                p[24] = (byte)d.compareFunction;
+                p[25] = s.enabled ? (byte)1 : (byte)0;
+                p[26] = (byte)b.stencilReference;
+                p[27] = s.readMask;
+                p[28] = s.writeMask;
+                p[29] = (byte)s.compareFunctionFront;
+                p[30] = (byte)s.passOperationFront;
+                p[31] = (byte)s.failOperationFront;
+                p[32] = (byte)s.zFailOperationFront;
+                p[33] = (byte)s.compareFunctionBack;
+                p[34] = (byte)s.passOperationBack;
+                p[35] = (byte)s.failOperationBack;
+                p[36] = (byte)s.zFailOperationBack;
+            }
+            s_Length = pos + 37;
         }
 
-        static bool SameTags(string[] a, string[] b)
+        static bool SameTags(ReadOnlySpan<string> a, string[] b, int bCount)
         {
-            if (a.Length != b.Length) return false;
+            if (a.Length != bCount) return false;
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
             return true;
         }
@@ -1562,8 +1662,20 @@ namespace Unbound.Runtime
                     case VectorKind: value.Vector = e.Vector; break;
                     case MatrixKind: value.Matrix = e.Matrix; break;
                     case TextureKind: value.Texture = TextureHandles.Of(e.Texture); break;
+                    case DrawPropertyBuffer.TextureElementKind:
+                        value.Kind = TextureKind;
+                        value.Texture = TextureElements.MaterialHandle((RenderTexture)e.Texture, (UnityEngine.Rendering.RenderTextureSubElement)e.Int);
+                        break;
+                    case BufferKind:
+                        value.Texture = Material.BufferHandle(e.Buffer);
+                        break;
                     case ArrayKind:
-                        if (e.VectorArray != null)
+                        if (e.FloatArray != null)
+                        {
+                            value.Components = 1;
+                            value.Array = e.FloatArray;
+                        }
+                        else if (e.VectorArray != null)
                         {
                             value.Components = 4;
                             value.VectorArray = e.VectorArray;
@@ -1950,14 +2062,14 @@ namespace Unbound.Runtime
         static void Vector4s(Vector4[] data)
         {
             int count = data.Length * 4;
-            U32(4);
-            U32((uint)count);
-            if (count == 0) return;
             int bytes = count * 4;
-            Reserve(bytes);
-            fixed (byte* dst = &s_Buffer[s_Length])
+            Reserve(8 + bytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
             {
-                float* f = (float*)dst;
+                Unsafe.WriteUnaligned(dst, 4u);
+                Unsafe.WriteUnaligned(dst + 4, (uint)count);
+                float* f = (float*)(dst + 8);
                 for (int i = 0; i < data.Length; i++)
                 {
                     f[0] = data[i].x;
@@ -1967,7 +2079,7 @@ namespace Unbound.Runtime
                     f += 4;
                 }
             }
-            s_Length += bytes;
+            s_Length = pos + 8 + bytes;
         }
 
         /// <summary>A <see cref="Matrix4x4"/> array written directly into the command stream without
@@ -1975,17 +2087,18 @@ namespace Unbound.Runtime
         static void Matrix4x4s(Matrix4x4[] data)
         {
             int count = data.Length * 16;
-            U32(16);
-            U32((uint)count);
-            if (count == 0) return;
             int bytes = count * 4;
-            Reserve(bytes);
-            fixed (byte* dst = &s_Buffer[s_Length])
+            Reserve(8 + bytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
             {
+                Unsafe.WriteUnaligned(dst, 16u);
+                Unsafe.WriteUnaligned(dst + 4, (uint)count);
+                byte* mp = dst + 8;
                 for (int i = 0; i < data.Length; i++)
-                    Unsafe.WriteUnaligned(dst + i * 64, data[i]);
+                    Unsafe.WriteUnaligned(mp + i * 64, data[i]);
             }
-            s_Length += bytes;
+            s_Length = pos + 8 + bytes;
         }
 
         /// <summary>Fast single-reserve draw encoder for the common case of a white, unclipped,
@@ -2111,30 +2224,54 @@ namespace Unbound.Runtime
         /// <summary>An array's components per element, its length and its floats.</summary>
         static void Floats(uint components, ReadOnlySpan<float> data)
         {
-            U32(components);
-            U32((uint)data.Length);
-            Reserve(data.Length * 4);
-            System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).CopyTo(new Span<byte>(s_Buffer, s_Length, data.Length * 4));
-            s_Length += data.Length * 4;
+            int bytes = data.Length * 4;
+            Reserve(8 + bytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                Unsafe.WriteUnaligned(dst, components);
+                Unsafe.WriteUnaligned(dst + 4, (uint)data.Length);
+            }
+            if (bytes > 0)
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).CopyTo(new Span<byte>(s_Buffer, pos + 8, bytes));
+            s_Length = pos + 8 + bytes;
         }
 
         /// <summary>A global array: <paramref name="components"/> floats per element.</summary>
-        internal static void GlobalArray(string name, uint components, ReadOnlySpan<float> data)
+        internal static void GlobalArray(string name, uint components, ReadOnlySpan<float> data) =>
+            WriteGlobalArray(InternString(name), components, data);
+
+        internal static void GlobalArray(int propertyId, uint components, ReadOnlySpan<float> data) =>
+            WriteGlobalArray(InternPropertyId(propertyId), components, data);
+
+        static void WriteGlobalArray(uint nameId, uint components, ReadOnlySpan<float> data)
         {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(ArrayKind);
-            Floats(components, data);
+            int bytes = data.Length * 4;
+            Reserve(14 + bytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                dst[0] = GlobalOp;
+                Unsafe.WriteUnaligned(dst + 1, nameId);
+                dst[5] = ArrayKind;
+                Unsafe.WriteUnaligned(dst + 6, components);
+                Unsafe.WriteUnaligned(dst + 10, (uint)data.Length);
+            }
+            if (bytes > 0)
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).CopyTo(new Span<byte>(s_Buffer, pos + 14, bytes));
+            s_Length = pos + 14 + bytes;
         }
 
-        internal static void GlobalArray(int propertyId, uint components, ReadOnlySpan<float> data)
+        internal static void ClearDomainState()
         {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(ArrayKind);
-            Floats(components, data);
+            Array.Clear(s_RecentColorTargetSets, 0, s_RecentColorTargetSets.Length);
+            s_RecentColorTargetNext = 0;
+            Array.Clear(s_PassTags, 0, s_PassTags.Length);
+            s_PassTagsCount = 0;
+            s_LastDrawProps = null;
+            s_EmittedPropSets.Clear();
+            s_Properties.Clear();
+            s_SharedArrays.Clear();
         }
 
         /// <summary>An array value as floats: its components per element and its data.</summary>

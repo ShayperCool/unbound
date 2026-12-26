@@ -11,21 +11,6 @@ namespace Unbound.Runtime
 {
     internal static partial class FrameBuilder
     {
-        static string[] PassTagArrayFor(List<string> tags)
-        {
-            if (tags.Count == 1)
-            {
-                string key = tags[0] ?? "";
-                if (!s_SinglePassTagArrays.TryGetValue(key, out var single))
-                    s_SinglePassTagArrays[key] = single = new[] { key };
-                return single;
-            }
-            if (s_MultiPassTagScratch.Length != tags.Count)
-                s_MultiPassTagScratch = new string[tags.Count];
-            for (int i = 0; i < tags.Count; i++) s_MultiPassTagScratch[i] = tags[i];
-            return s_MultiPassTagScratch;
-        }
-
         static (bool HasAny, int FirstPass, int Count) MatchListPasses(ShaderPassInfo info, CameraContext.RendererListScratch scratch)
         {
             if (scratch.PassMatch.TryGetValue(info, out var cached)) return cached;
@@ -505,7 +490,7 @@ namespace Unbound.Runtime
                 SortRendererListNative(listItems, order, sorting.criteria, scratch,
                     isShadows: shadows.HasValue, explicitPass: overrideMaterial != null ? pass : -1, overrideMaterial: overrideMaterial);
                 if (overrideMaterial == null && overrideShader == null)
-                    GfxStream.PassTags(PassTagArrayFor(passTags));
+                    GfxStream.PassTags(passTags);
                 // Per-object lights: the additional lights reaching each renderer, as the pipeline's
                 // light index map numbers them.
                 if ((drawing.perObjectData & (PerObjectData.LightData | PerObjectData.LightIndices)) != 0)

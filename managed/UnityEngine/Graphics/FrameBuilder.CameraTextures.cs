@@ -545,9 +545,8 @@ namespace Unbound.Runtime
             s_ImageEffectListPool.Clear();
             s_CameraTemporariesPool.Clear();
             s_ActiveListScratch = null;
-            s_SinglePassTagArrays.Clear();
-            s_MultiPassTagScratch = Array.Empty<string>();
             DrawPropertyPool.ClearDomainState();
+            GfxStream.ClearDomainState();
             CommandBuffer.Context.ClearDomainState();
             Material.ClearSyncPool();
             Shader.ClearGlobalArrayPool();

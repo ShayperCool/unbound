@@ -31,7 +31,7 @@ namespace Unbound.Runtime
             else
             {
                 if (setPassTags && passTags != null && passTags.Count > 0)
-                    GfxStream.PassTags(PassTagArrayFor(passTags));
+                    GfxStream.PassTags(passTags);
                 if (ShouldDirectSubmitSegment(GfxStream.CanDirectSubmitNative, GfxStream.Pending, seg.ByteLen))
                 {
                     GfxStream.Flush();
@@ -243,7 +243,7 @@ namespace Unbound.Runtime
                 s_FallbackGroupLevelsScratch.AsSpan(0, fbLevelCount));
             if (mixRes.NeedsRlmStringId != 0)
             {
-                GfxStream.PassTags(PassTagArrayFor(passTags));
+                GfxStream.PassTags(passTags);
                 mixRlmStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
                 mixStreamEpoch = GfxStream.CurrentStreamEpoch;
                 mixEp.RenderingLayerStrId = mixRlmStrId;
@@ -251,7 +251,7 @@ namespace Unbound.Runtime
             }
             if (mixRes.SegmentCount == 0) return;
 
-            GfxStream.PassTags(PassTagArrayFor(passTags));
+            GfxStream.PassTags(passTags);
             var mixedDispatch = ComputeSrpDispatchContext(isShadows, isMotion: false, passTags, range);
             bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
             bool measureDotsCrossFade = Compat.RenderingMeasured;
@@ -618,7 +618,7 @@ namespace Unbound.Runtime
 
                 if (res.NeedsRlmStringId != 0)
                 {
-                    GfxStream.PassTags(PassTagArrayFor(passTags));
+                    GfxStream.PassTags(passTags);
                     var retryEp = new NativeShadowEmitParams
                     {
                         SequenceStart = s_Sequence,
@@ -872,7 +872,7 @@ namespace Unbound.Runtime
 
                 if (res.NeedsRlmStringId != 0)
                 {
-                    GfxStream.PassTags(PassTagArrayFor(passTags));
+                    GfxStream.PassTags(passTags);
                     ep.RenderingLayerStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
                     ep.SequenceStart = s_Sequence;
                     ep.DirectSubmit = 0;

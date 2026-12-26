@@ -152,10 +152,12 @@ namespace Unbound.Runtime
     }
 
     /// <summary>A flat, reusable typed shader property buffer holding unboxed float, int, Vector4,
-    /// Matrix4x4, Texture, and Vector4[] values for per-draw overrides without Dictionary or
-    /// value-type boxing allocations.</summary>
+    /// Matrix4x4, Texture, TextureElement, ComputeBuffer/GraphicsBuffer, and float[]/Vector4[]/Matrix4x4[]
+    /// values for per-draw overrides without Dictionary or value-type boxing allocations.</summary>
     internal sealed class DrawPropertyBuffer
     {
+        internal const byte TextureElementKind = 250;
+
         internal struct Entry
         {
             internal int PropertyId;
@@ -165,6 +167,8 @@ namespace Unbound.Runtime
             internal UnityEngine.Vector4 Vector;
             internal UnityEngine.Matrix4x4 Matrix;
             internal UnityEngine.Texture Texture;
+            internal object Buffer;
+            internal float[] FloatArray;
             internal UnityEngine.Vector4[] VectorArray;
             internal UnityEngine.Matrix4x4[] MatrixArray;
         }
@@ -185,6 +189,8 @@ namespace Unbound.Runtime
             for (int i = 0; i < m_Count; i++)
             {
                 m_Entries[i].Texture = null;
+                m_Entries[i].Buffer = null;
+                m_Entries[i].FloatArray = null;
                 m_Entries[i].VectorArray = null;
                 m_Entries[i].MatrixArray = null;
             }
@@ -209,6 +215,8 @@ namespace Unbound.Runtime
             e.Kind = GfxStream.FloatKind;
             e.Float = value;
             e.Texture = null;
+            e.Buffer = null;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.MatrixArray = null;
         }
@@ -220,6 +228,8 @@ namespace Unbound.Runtime
             e.Kind = GfxStream.IntKind;
             e.Int = value;
             e.Texture = null;
+            e.Buffer = null;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.MatrixArray = null;
         }
@@ -231,6 +241,8 @@ namespace Unbound.Runtime
             e.Kind = GfxStream.VectorKind;
             e.Vector = value;
             e.Texture = null;
+            e.Buffer = null;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.MatrixArray = null;
         }
@@ -242,6 +254,8 @@ namespace Unbound.Runtime
             e.Kind = GfxStream.MatrixKind;
             e.Matrix = value;
             e.Texture = null;
+            e.Buffer = null;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.MatrixArray = null;
         }
@@ -252,8 +266,47 @@ namespace Unbound.Runtime
             ref var e = ref m_Entries[idx];
             e.Kind = GfxStream.TextureKind;
             e.Texture = value;
+            e.Buffer = null;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.MatrixArray = null;
+        }
+
+        internal void SetTextureElement(int propertyId, UnityEngine.RenderTexture value, UnityEngine.Rendering.RenderTextureSubElement element)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = TextureElementKind;
+            e.Texture = value;
+            e.Int = (int)element;
+            e.Buffer = null;
+            e.FloatArray = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetBuffer(int propertyId, object buffer)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.BufferKind;
+            e.Buffer = buffer;
+            e.Texture = null;
+            e.FloatArray = null;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+        }
+
+        internal void SetFloatArray(int propertyId, float[] value)
+        {
+            int idx = FindOrAdd(propertyId);
+            ref var e = ref m_Entries[idx];
+            e.Kind = GfxStream.ArrayKind;
+            e.FloatArray = value;
+            e.VectorArray = null;
+            e.MatrixArray = null;
+            e.Texture = null;
+            e.Buffer = null;
         }
 
         internal void SetVectorArray(int propertyId, UnityEngine.Vector4[] value)
@@ -262,8 +315,10 @@ namespace Unbound.Runtime
             ref var e = ref m_Entries[idx];
             e.Kind = GfxStream.ArrayKind;
             e.VectorArray = value;
+            e.FloatArray = null;
             e.MatrixArray = null;
             e.Texture = null;
+            e.Buffer = null;
         }
 
         internal void SetMatrixArray(int propertyId, UnityEngine.Matrix4x4[] value)
@@ -272,8 +327,10 @@ namespace Unbound.Runtime
             ref var e = ref m_Entries[idx];
             e.Kind = GfxStream.ArrayKind;
             e.MatrixArray = value;
+            e.FloatArray = null;
             e.VectorArray = null;
             e.Texture = null;
+            e.Buffer = null;
         }
 
         internal UnityEngine.Vector4 this[int propertyId]
@@ -341,7 +398,9 @@ namespace Unbound.Runtime
                     case GfxStream.VectorKind: into[e.PropertyId] = e.Vector; break;
                     case GfxStream.MatrixKind: into[e.PropertyId] = e.Matrix; break;
                     case GfxStream.TextureKind: into[e.PropertyId] = e.Texture; break;
-                    case GfxStream.ArrayKind: into[e.PropertyId] = e.VectorArray != null ? (object)e.VectorArray : e.MatrixArray; break;
+                    case TextureElementKind: into[e.PropertyId] = new TextureElement((UnityEngine.RenderTexture)e.Texture, (UnityEngine.Rendering.RenderTextureSubElement)e.Int); break;
+                    case GfxStream.BufferKind: into[e.PropertyId] = e.Buffer; break;
+                    case GfxStream.ArrayKind: into[e.PropertyId] = e.FloatArray != null ? (object)e.FloatArray : (e.VectorArray != null ? (object)e.VectorArray : e.MatrixArray); break;
                 }
             }
         }
