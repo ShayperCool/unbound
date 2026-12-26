@@ -303,6 +303,27 @@ impl AndroidPackManifest {
         let bytes = std::fs::read(path)?;
         Self::from_json_bytes(&bytes)
     }
+
+    /// Releases boot-only manifest tables (`asset_index`, `assets`, `scenes`, `game_assemblies`,
+    /// `shader_headers`, `runtime_initializers`, etc.) after `AndroidManagedHost::start` has
+    /// transferred them into the runtime tables and boot config, while keeping lightweight fields
+    /// needed across Activity resumes (`build_id`, `product_name`, `package_name`, `unity_version`,
+    /// `graphics_apis`, `use_32_bit_display_buffer`, `native_plugins`, `preloaded_plugins`).
+    pub fn trim_after_boot(&mut self) {
+        self.scenes = Vec::new();
+        self.managed_assemblies = Vec::new();
+        self.managed_facades = Vec::new();
+        self.game_assemblies = Vec::new();
+        self.assets = Vec::new();
+        self.asset_index = Vec::new();
+        self.preloaded_assets = Vec::new();
+        self.tags = Vec::new();
+        self.layers = Vec::new();
+        self.sorting_layers = Vec::new();
+        self.shader_defines = Vec::new();
+        self.shader_headers = BTreeMap::new();
+        self.runtime_initializers = Vec::new();
+    }
 }
 
 /// Reads a file from APK `assets/` using Android's `AAssetManager`.
@@ -515,5 +536,62 @@ mod tests {
         let bytes = serde_json::to_vec(&disabled).unwrap();
         let parsed = AndroidPackManifest::from_json_bytes(&bytes).unwrap();
         assert!(!parsed.use_32_bit_display_buffer);
+    }
+
+    #[test]
+    fn manifest_trim_after_boot_drops_heavy_tables_and_keeps_resume_fields() {
+        let mut manifest = AndroidPackManifest {
+            build_id: "build-42".into(),
+            product_name: "MobileApp".into(),
+            package_name: "com.example.mobileapp".into(),
+            unity_version: "6000.0.71f1".into(),
+            graphics_apis: vec!["Vulkan".into()],
+            use_32_bit_display_buffer: false,
+            native_plugins: vec!["libplugin.so".into()],
+            preloaded_plugins: vec!["libpreload.so".into()],
+            scenes: vec![PackedSceneEntry {
+                build_index: 0,
+                unity_path: "Assets/Main.unity".into(),
+                pack_path: "scenes/0.unity".into(),
+            }],
+            managed_assemblies: vec!["managed/System.Private.CoreLib.dll".into()],
+            managed_facades: vec!["facades/UnityEngine.dll".into()],
+            assets: (0..256).map(|i| format!("assets/tex_{i}.utex")).collect(),
+            asset_index: (0..256)
+                .map(|i| PackedAssetEntry {
+                    guid: format!("{i:032x}"),
+                    unity_path: format!("Assets/Tex_{i}.png"),
+                    pack_path: format!("assets/tex_{i}.utex"),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                })
+                .collect(),
+            shader_headers: BTreeMap::from([(
+                "Custom/Lit".into(),
+                "Shader \"Custom/Lit\" {}".into(),
+            )]),
+            ..AndroidPackManifest::default()
+        };
+
+        manifest.trim_after_boot();
+        assert!(manifest.scenes.is_empty() && manifest.scenes.capacity() == 0);
+        assert!(
+            manifest.managed_assemblies.is_empty() && manifest.managed_assemblies.capacity() == 0
+        );
+        assert!(manifest.assets.is_empty() && manifest.assets.capacity() == 0);
+        assert!(manifest.asset_index.is_empty() && manifest.asset_index.capacity() == 0);
+        assert!(manifest.shader_headers.is_empty());
+        // Resume-time metadata preserved intact.
+        assert_eq!(manifest.build_id, "build-42");
+        assert_eq!(manifest.product_name, "MobileApp");
+        assert_eq!(manifest.package_name, "com.example.mobileapp");
+        assert_eq!(manifest.unity_version, "6000.0.71f1");
+        assert_eq!(manifest.graphics_apis, vec!["Vulkan"]);
+        assert!(!manifest.use_32_bit_display_buffer);
+        assert_eq!(manifest.native_plugins, vec!["libplugin.so"]);
+        assert_eq!(manifest.preloaded_plugins, vec!["libpreload.so"]);
     }
 }

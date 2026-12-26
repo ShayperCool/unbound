@@ -436,7 +436,6 @@ struct ExtractedAssetTable {
     /// without retaining raw RGBA8 CPU buffers in native heap after GPU upload.
     texture_dimensions: HashMap<String, (u32, u32)>,
     shaders_by_name: Option<HashMap<String, String>>,
-    shader_headers: HashMap<String, String>,
 }
 
 static EXTRACTED_ASSETS: OnceLock<Mutex<ExtractedAssetTable>> = OnceLock::new();
@@ -476,11 +475,62 @@ const UMESH_MRU_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 static LAST_UMESH_BYTES: OnceLock<Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>> =
     OnceLock::new();
 
+/// Maximum total byte budget for parsed UYB2 sub-document indexes retained in native RAM.
+const SUBDOC_INDEX_CACHE_MAX_ENTRIES: usize = 4;
+const SUBDOC_INDEX_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 static SUBDOC_INDEX_CACHE: OnceLock<Mutex<unbound_scene::Uyb2DocIndexCache>> = OnceLock::new();
 
 fn subdoc_index_cache() -> &'static Mutex<unbound_scene::Uyb2DocIndexCache> {
-    SUBDOC_INDEX_CACHE
-        .get_or_init(|| Mutex::new(unbound_scene::Uyb2DocIndexCache::new(8, 8 * 1024 * 1024)))
+    SUBDOC_INDEX_CACHE.get_or_init(|| {
+        Mutex::new(unbound_scene::Uyb2DocIndexCache::new(
+            SUBDOC_INDEX_CACHE_MAX_ENTRIES,
+            SUBDOC_INDEX_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+/// Summary of native RAM caches released by [`trim_native_caches`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCacheTrimStats {
+    pub freed_bytes: usize,
+    pub cleared_umesh_bytes: usize,
+    pub cleared_sprite_texel_bytes: usize,
+    pub cleared_subdoc_cache: bool,
+    pub cleared_editor_resources: bool,
+}
+
+/// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2 sub-document
+/// index cache, traced sprite texel cache, `DocumentLoader` prefab cache, and baked editor
+/// resources cache) so Android `LowMemory` and scene transitions return RAM to the OS promptly.
+pub fn trim_native_caches() -> NativeCacheTrimStats {
+    let mut stats = NativeCacheTrimStats::default();
+    if let Some(cache) = LAST_UMESH_BYTES.get()
+        && let Ok(mut guard) = cache.lock()
+        && let Some((_, bytes)) = guard.take()
+    {
+        stats.cleared_umesh_bytes = bytes.len();
+        stats.freed_bytes = stats.freed_bytes.saturating_add(bytes.len());
+    }
+    if let Some(cache) = TRACED_SPRITE_TEXELS.get()
+        && let Ok(mut guard) = cache.lock()
+        && let Some((_, texels)) = guard.take()
+    {
+        let len = texels.rgba.as_ref().map_or(0, |b| b.len());
+        stats.cleared_sprite_texel_bytes = len;
+        stats.freed_bytes = stats.freed_bytes.saturating_add(len);
+    }
+    if let Some(cache) = SUBDOC_INDEX_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+        stats.cleared_subdoc_cache = true;
+    }
+    if let Some(loader) = DOCUMENT_LOADER.get() {
+        loader.invalidate(None);
+    }
+    stats.cleared_editor_resources = unbound_mobile_runtime::editor_resources::clear_cache();
+    stats
 }
 
 fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<Vec<u8>> {
@@ -710,11 +760,6 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         table.resources_by_key.clear();
         table.texture_dimensions.clear();
         table.shaders_by_name = None;
-        table.shader_headers = manifest
-            .shader_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         for scene in &manifest.scenes {
             let local = data_dir.join(&scene.pack_path);
             table
@@ -1063,6 +1108,7 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
     let file_bytes = read_asset_bytes(&indexed.pack_path, &indexed.local_file)?;
     let (w, h, rgba_bottom_up) = if unbound_bundle::utex::is_utex(&file_bytes) {
         let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
+        drop(file_bytes);
         let rgba = unbound_bundle::utex::decode_to_rgba8(
             utex.format,
             utex.width,
@@ -1073,6 +1119,7 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         (utex.width, utex.height, rgba)
     } else {
         let (w, h, _, rgba) = decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)?;
+        drop(file_bytes);
         (w, h, rgba)
     };
     if let Ok(mut table) = extracted_assets().lock() {
@@ -1180,6 +1227,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         let Ok(utex) = unbound_bundle::utex::decode(&file_bytes) else {
             return 1;
         };
+        drop(file_bytes);
         let srgb = if utex.format.is_hdr() {
             false
         } else {
@@ -1190,13 +1238,13 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         let fmt = utex.format;
         let unity_fmt = fmt.unity_texture_format();
         let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(fmt, srgb);
-        let (dim, layers, mips, bytes) = unbound_mobile_runtime::assets::pack_utex_for_gpu(&utex);
         let wu = meta.map(|m| m.wrap_u).unwrap_or(utex.wrap_mode as i32);
         let wv = meta.map(|m| m.wrap_v).unwrap_or(utex.wrap_v as i32);
         let ww = meta.map(|m| m.wrap_w).unwrap_or(utex.wrap_w as i32);
         let flt = meta
             .map(|m| m.filter_mode)
             .unwrap_or(utex.filter_mode as i32);
+        let (dim, layers, mips, bytes) = unbound_mobile_runtime::assets::pack_utex_into_gpu(utex);
         (
             w, h, mips, layers, dim, srgb, proto_fmt, unity_fmt, wu, wv, ww, flt, bytes,
         )
@@ -1206,6 +1254,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         else {
             return 1;
         };
+        drop(file_bytes);
         if !is_jpeg && meta.map(|m| m.alpha_is_transparency).unwrap_or(false) {
             dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
         }
@@ -1849,6 +1898,7 @@ pub unsafe extern "C" fn unbound_android_call(
                         .ok_or_else(|| anyhow::anyhow!("upload-model-mesh: no asset {guid}"))?;
                     let payload = read_umesh_payload_fast(&pack, &local, r.index)?;
                     let owned = parse_umesh_payload_to_owned_mesh(&payload)?;
+                    drop(payload);
                     crate::unified_render::upload_imported_mesh(r.handle, owned);
                     Ok(())
                 }) {
@@ -2107,6 +2157,11 @@ pub unsafe extern "C" fn unbound_android_call(
     }
 }
 
+/// Maximum decoded RGBA8 sprite-sheet size retained in the 1-entry `TRACED_SPRITE_TEXELS` MRU
+/// cache (4 MiB = 1024×1024 RGBA8). Larger atlases (e.g. 4096×4096 = 64 MiB) are still traced on
+/// demand without pinning tens of megabytes permanently in native RAM.
+const TRACED_SPRITE_TEXELS_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 static TRACED_SPRITE_TEXELS: OnceLock<
     Mutex<
         Option<(
@@ -2139,12 +2194,15 @@ fn resolve_android_sprite_texels(
         .with_context(|| format!("sprite-geometry: failed to read `{}`", indexed.pack_path))?;
 
     let decoded = if unbound_bundle::utex::is_utex(&file_bytes) {
-        unbound_mobile_runtime::sprite_geometry::decode_utex_sprite_texels(&file_bytes)?
+        let res = unbound_mobile_runtime::sprite_geometry::decode_utex_sprite_texels(&file_bytes)?;
+        drop(file_bytes);
+        res
     } else {
         let (w, h, _, rgba) = decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)
             .with_context(|| {
                 format!("sprite-geometry: failed to decode `{}`", indexed.pack_path)
             })?;
+        drop(file_bytes);
         unbound_mobile_runtime::sprite_geometry::DecodedSpriteTexels {
             width: w,
             height: h,
@@ -2157,8 +2215,13 @@ fn resolve_android_sprite_texels(
             .texture_dimensions
             .insert(guid_lower.to_string(), (decoded.width, decoded.height));
     }
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((guid_lower.to_string(), decoded.clone()));
+    let texel_bytes = decoded.rgba.as_ref().map_or(0, |b| b.len());
+    if texel_bytes <= TRACED_SPRITE_TEXELS_MAX_BYTES {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((guid_lower.to_string(), decoded.clone()));
+    } else {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     Ok(decoded)
 }
 
@@ -3404,6 +3467,25 @@ pub(crate) fn encode_start_player_config_binary(
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT: u8 = 25;
 
+/// Aggressive default `System.GC.ConserveMemory` (`0..=9`) for Android CoreCLR hosts:
+/// level `9` keeps managed heap fragmentation and committed GC pages minimal on mobile so
+/// Android `dumpsys meminfo` PSS drops promptly after startup and scene-load spikes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const DEFAULT_MOBILE_GC_CONSERVE_MEMORY: u8 = 9;
+
+/// Parses `UNBOUND_GC_CONSERVE_MEMORY` (`0..=9` decimal). Returns `(resolved_level, invalid_override)`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn resolve_gc_conserve_memory(override_val: Option<&str>) -> (u8, bool) {
+    let Some(raw) = override_val else {
+        return (DEFAULT_MOBILE_GC_CONSERVE_MEMORY, false);
+    };
+    let trimmed = raw.trim();
+    match trimmed.parse::<u8>() {
+        Ok(level) if level <= 9 => (level, false),
+        _ => (DEFAULT_MOBILE_GC_CONSERVE_MEMORY, true),
+    }
+}
+
 /// Parses `UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT` (`1..=99` decimal; `"0"`/`"off"`/`"none"`/`"false"`
 /// disables the property). Returns `(resolved_percent, invalid_override)`.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -3429,17 +3511,21 @@ fn resolve_gc_heap_hard_limit_percent(override_val: Option<&str>) -> (Option<u8>
 }
 
 /// Builds the `(key, value)` runtime host configuration properties passed to `coreclr_initialize`
-/// on Android (`System.GC.HeapHardLimitPercent` uses decimal notation per CoreCLR `configProperties`
-/// rules, while `DOTNET_GCHeapHardLimitPercent` still takes precedence natively if set).
+/// on Android (`System.GC.HeapHardLimitPercent` and `System.GC.ConserveMemory` use decimal
+/// notation per CoreCLR `configProperties` rules, while `DOTNET_GCHeapHardLimitPercent` and
+/// `DOTNET_GCConserveMemory` still take precedence natively if set).
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn build_coreclr_host_properties(
     tpa_str: String,
     managed_dir_str: &str,
     native_search: String,
     heap_hard_limit_percent_override: Option<&str>,
-) -> (Vec<(&'static str, String)>, bool) {
-    let (heap_limit_percent, invalid_override) =
+    conserve_memory_override: Option<&str>,
+) -> (Vec<(&'static str, String)>, bool, bool) {
+    let (heap_limit_percent, invalid_heap_override) =
         resolve_gc_heap_hard_limit_percent(heap_hard_limit_percent_override);
+    let (conserve_memory, invalid_conserve_override) =
+        resolve_gc_conserve_memory(conserve_memory_override);
     let mut props = vec![
         ("TRUSTED_PLATFORM_ASSEMBLIES", tpa_str),
         ("APP_PATHS", managed_dir_str.to_string()),
@@ -3452,17 +3538,17 @@ fn build_coreclr_host_properties(
         ),
         // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
         // release unused GC segments back to Android OS (`RetainVM=false`), and use
-        // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
-        // triggering Gen2 compaction storms during allocation-heavy scene loads.
+        // aggressive memory conservation (`ConserveMemory=9` by default, overridable via
+        // `UNBOUND_GC_CONSERVE_MEMORY` or `DOTNET_GCConserveMemory`) to keep Peak PSS low.
         ("System.GC.Server", "false".to_string()),
         ("System.GC.RetainVM", "false".to_string()),
-        ("System.GC.ConserveMemory", "5".to_string()),
+        ("System.GC.ConserveMemory", conserve_memory.to_string()),
         ("System.GC.HeapCount", "1".to_string()),
     ];
     if let Some(pct) = heap_limit_percent {
         props.push(("System.GC.HeapHardLimitPercent", pct.to_string()));
     }
-    (props, invalid_override)
+    (props, invalid_heap_override, invalid_conserve_override)
 }
 
 #[cfg(target_os = "android")]
@@ -3933,6 +4019,9 @@ mod android_coreclr {
             // Compile hot methods containing loops directly to Tier-1 optimized code on first
             // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
             libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
+            // Disable dynamic Tiered PGO instrumentation/profile tables on mobile unless the
+            // user overrides `DOTNET_TieredPGO` explicitly, cutting JIT code-page and profile RAM.
+            libc::setenv(c"DOTNET_TieredPGO".as_ptr(), c"0".as_ptr(), 0);
         }
         let native_dir = detect_native_lib_dir()
             .map(|p| {
@@ -4076,17 +4165,26 @@ mod android_coreclr {
         let managed_dir_str = managed_dir.to_string_lossy().into_owned();
 
         let heap_limit_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT").ok();
-        let (host_props, invalid_heap_limit) = build_coreclr_host_properties(
+        let conserve_mem_env = std::env::var("UNBOUND_GC_CONSERVE_MEMORY").ok();
+        let (host_props, invalid_heap_limit, invalid_conserve_mem) = build_coreclr_host_properties(
             tpa_str,
             managed_dir_str.as_str(),
             native_search,
             heap_limit_env.as_deref(),
+            conserve_mem_env.as_deref(),
         );
         if invalid_heap_limit {
             crate::android_log_warn(&format!(
                 "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT={:?}; using default {}%",
                 heap_limit_env.as_deref().unwrap_or(""),
                 DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT
+            ));
+        }
+        if invalid_conserve_mem {
+            crate::android_log_warn(&format!(
+                "Unbound: ignoring invalid UNBOUND_GC_CONSERVE_MEMORY={:?}; using default {}",
+                conserve_mem_env.as_deref().unwrap_or(""),
+                DEFAULT_MOBILE_GC_CONSERVE_MEMORY
             ));
         }
         let mut keys_c = Vec::with_capacity(host_props.len());
@@ -6363,14 +6461,16 @@ InputManager:
                 .map(|(_, v)| v.clone())
         };
 
-        // Default config: Workstation GC, RetainVM=false, ConserveMemory=5, HeapHardLimitPercent=25.
-        let (defaults, invalid) = build_coreclr_host_properties(
+        // Default config: Workstation GC, RetainVM=false, ConserveMemory=9, HeapHardLimitPercent=25.
+        let (defaults, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
             "/app/System.Private.CoreLib.dll".into(),
             "/app/managed",
             "/app/lib".into(),
             None,
+            None,
         );
-        assert!(!invalid);
+        assert!(!invalid_heap);
+        assert!(!invalid_conserve);
         assert_eq!(
             find_prop(&defaults, "System.GC.Server").as_deref(),
             Some("false")
@@ -6381,7 +6481,7 @@ InputManager:
         );
         assert_eq!(
             find_prop(&defaults, "System.GC.ConserveMemory").as_deref(),
-            Some("5")
+            Some("9")
         );
         assert_eq!(
             find_prop(&defaults, "System.GC.HeapCount").as_deref(),
@@ -6392,24 +6492,70 @@ InputManager:
             Some("25")
         );
 
-        // Explicit valid decimal override (`UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT=40`).
-        let (custom, invalid) =
-            build_coreclr_host_properties("tpa".into(), "/managed", "/native".into(), Some(" 40 "));
-        assert!(!invalid);
+        // Explicit valid decimal overrides (`UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT=40`, `UNBOUND_GC_CONSERVE_MEMORY=5`).
+        let (custom, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
+            "tpa".into(),
+            "/managed",
+            "/native".into(),
+            Some(" 40 "),
+            Some(" 5 "),
+        );
+        assert!(!invalid_heap);
+        assert!(!invalid_conserve);
         assert_eq!(
             find_prop(&custom, "System.GC.HeapHardLimitPercent").as_deref(),
             Some("40")
         );
+        assert_eq!(
+            find_prop(&custom, "System.GC.ConserveMemory").as_deref(),
+            Some("5")
+        );
+
+        // ConserveMemory allows full 0..=9 range and falls back to 9 on invalid values.
+        for valid in ["0", "1", "5", "9"] {
+            let (props, _, invalid_c) = build_coreclr_host_properties(
+                "tpa".into(),
+                "/managed",
+                "/native".into(),
+                None,
+                Some(valid),
+            );
+            assert!(!invalid_c);
+            assert_eq!(
+                find_prop(&props, "System.GC.ConserveMemory").as_deref(),
+                Some(valid)
+            );
+        }
+        for bad in ["", "10", "255", "-1", "abc"] {
+            let (props, _, invalid_c) = build_coreclr_host_properties(
+                "tpa".into(),
+                "/managed",
+                "/native".into(),
+                None,
+                Some(bad),
+            );
+            assert!(
+                invalid_c,
+                "invalid ConserveMemory `{bad}` must flag warning"
+            );
+            assert_eq!(
+                find_prop(&props, "System.GC.ConserveMemory").as_deref(),
+                Some("9"),
+                "invalid ConserveMemory `{bad}` must fall back to default 9"
+            );
+        }
 
         // Explicit opt-out (`0`, `off`, `none`, `false`) omits `System.GC.HeapHardLimitPercent`.
         for disable in ["0", "off", "NONE", "false"] {
-            let (disabled, invalid) = build_coreclr_host_properties(
+            let (disabled, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
                 Some(disable),
+                None,
             );
-            assert!(!invalid, "disable value `{disable}` must be valid");
+            assert!(!invalid_heap, "disable value `{disable}` must be valid");
+            assert!(!invalid_conserve);
             assert_eq!(
                 find_prop(&disabled, "System.GC.HeapHardLimitPercent"),
                 None,
@@ -6419,18 +6565,435 @@ InputManager:
 
         // Invalid or out-of-range overrides safely fall back to the conservative 25% default.
         for bad in ["", "100", "255", "-5", "0x1E", "abc"] {
-            let (fallback, invalid) = build_coreclr_host_properties(
+            let (fallback, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
                 "tpa".into(),
                 "/managed",
                 "/native".into(),
                 Some(bad),
+                None,
             );
-            assert!(invalid, "invalid value `{bad}` must flag warning");
+            assert!(invalid_heap, "invalid value `{bad}` must flag warning");
+            assert!(!invalid_conserve);
             assert_eq!(
                 find_prop(&fallback, "System.GC.HeapHardLimitPercent").as_deref(),
                 Some("25"),
                 "invalid value `{bad}` must fall back to default 25%"
             );
         }
+    }
+
+    #[test]
+    fn lazy_precompiled_shader_bundle_file_retains_zero_resident_variants_and_reloads_on_miss() {
+        let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Construct a multi-megabyte shader bundle (~4.8 MB of uncompressed WGSL across 48
+        // variants + 1 compute kernel) mirroring a commercial mobile game's `shaders.ushader`.
+        let program_src = "CGPROGRAM\n#pragma vertex vert\n#pragma fragment frag\nENDCG";
+        let program_key = unbound_shaders::bundle::qualify_program_key(
+            &unbound_shaders::bundle::program_key(true, program_src),
+            Some("ForwardBase"),
+        );
+        let stripped_shaderlab = format!(
+            "Shader \"UnboundTest/LazyBundle\" {{ SubShader {{ Pass {{ Tags {{ \"LightMode\" = \"ForwardBase\" }} CGPROGRAM\n// UNBOUND_PRECOMPILED:{}\nENDCG }} }} }}",
+            unbound_shaders::bundle::program_key(true, program_src)
+        );
+        let pad_v = "v".repeat(48 * 1024);
+        let pad_f = "f".repeat(52 * 1024);
+        let mut variants = Vec::with_capacity(48);
+        let mut total_uncompressed_wgsl_bytes = 0usize;
+        for i in 0..48usize {
+            let vertex = format!(
+                "@vertex fn vs() -> @builtin(position) vec4<f32> {{ return vec4<f32>(0.0); }}\n// var_{i} {pad_v}\n"
+            );
+            let fragment = format!(
+                "@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0); }}\n// var_{i} {pad_f}\n"
+            );
+            total_uncompressed_wgsl_bytes += vertex.len() + fragment.len();
+            variants.push(unbound_shaders::bundle::PrecompiledVariant {
+                shader_name: "UnboundTest/LazyBundle".to_string(),
+                program_key: program_key.clone(),
+                keywords: vec![format!("KW_{i:02}")],
+                linear: false,
+                uav_formats: Vec::new(),
+                compiled: unbound_shaders::Compiled {
+                    vertex,
+                    fragment,
+                    vertex_entry: "vs".to_string(),
+                    fragment_entry: "fs".to_string(),
+                    uniforms: Vec::new(),
+                    instanced_properties: Vec::new(),
+                    mesh_instance_stride: None,
+                    mesh_instance_uniform_scaling: false,
+                    mesh_instance_max_count: None,
+                    uniform_size: 0,
+                    uniform_bindings: Vec::new(),
+                    textures: Vec::new(),
+                    texture_dims: Vec::new(),
+                    main_texture: false,
+                    keywords: vec![format!("KW_{i:02}")],
+                    texture_slots: Vec::new(),
+                    texture_aliases: Vec::new(),
+                    blocks: Vec::new(),
+                    buffers: Vec::new(),
+                    storage_textures: Vec::new(),
+                    extra_vertex_inputs: false,
+                    vertex_inputs: false,
+                    framebuffer_fetch: 0,
+                    native_stages: None,
+                    native_fragment_outputs: 0,
+                    native_fragment_output_kinds: Vec::new(),
+                    fragment_without_depth: None,
+                },
+            });
+        }
+        assert!(
+            total_uncompressed_wgsl_bytes > 4 * 1024 * 1024,
+            "test bundle must exceed 4 MiB uncompressed WGSL"
+        );
+
+        let compute_wgsl = format!(
+            "@compute @workgroup_size(8, 8, 1) fn CSMain() {{}}\n// {}\n",
+            "c".repeat(64 * 1024)
+        );
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![unbound_shaders::bundle::PackedShaderEntry {
+                name: "UnboundTest/LazyBundle".to_string(),
+                guid: Some("fedcba9876543210fedcba9876543210".to_string()),
+                virtual_path: "precompiled/LazyBundle.shader".to_string(),
+                stripped_shaderlab,
+            }],
+            variants,
+            compute_kernels: vec![unbound_shaders::bundle::PrecompiledComputeKernel {
+                file: "Assets/Shaders/Test.compute".to_string(),
+                kernel: "CSMain".to_string(),
+                keywords: vec!["COMPUTE_FAST".to_string()],
+                compiled: unbound_shaders::compute::CompiledKernel {
+                    wgsl: compute_wgsl.clone(),
+                    entry: "CSMain".to_string(),
+                    workgroup_size: [8, 8, 1],
+                    blocks: Vec::new(),
+                    resources: Vec::new(),
+                    keywords: vec!["COMPUTE_FAST".to_string()],
+                },
+            }],
+        };
+
+        let encoded = bundle.encode().expect("encode multi-MB bundle");
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_lazy_ushader_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bundle_path = tmp.join("shaders.ushader");
+        std::fs::write(&bundle_path, &encoded).unwrap();
+
+        // Control: eager in-memory `from_bundle` retains all 48 decoded variants in RAM.
+        let eager_index = unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle);
+        assert_eq!(eager_index.resident_variant_count(), 48);
+        drop(eager_index);
+
+        // Lazy file-backed path retains ZERO decoded variants in RAM (>90% reduction).
+        let (shaders, variant_count) =
+            crate::unified_render::install_precompiled_bundle_file(&bundle_path, "6000.0.71f1")
+                .expect("open lazy bundle file");
+        assert_eq!(shaders, 1);
+        assert_eq!(variant_count, 48);
+        assert_eq!(
+            crate::unified_render::precompiled_resident_variant_count(),
+            0,
+            "lazy file-backed shaders.ushader must retain 0 decoded variants in RAM"
+        );
+
+        let call_native = |method: &str, req: &str| -> (i32, String) {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            let slice = if !buf.data.is_null() && buf.length > 0 {
+                unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) }
+            } else {
+                &[]
+            };
+            let s = String::from_utf8_lossy(slice).into_owned();
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, s)
+        };
+
+        let (rc_list, list_json) = call_native("shader-list", "{}");
+        assert_eq!(rc_list, 0);
+        let names: Vec<String> = serde_json::from_str(&list_json).unwrap();
+        assert!(names.contains(&"UnboundTest/LazyBundle".to_string()));
+
+        let (rc_find, find_json) =
+            call_native("shader-find", r#"{"name":"UnboundTest/LazyBundle"}"#);
+        assert_eq!(rc_find, 0);
+        assert_eq!(find_json, "\"fedcba9876543210fedcba9876543210\"");
+
+        let (rc_decl, decl_json) = call_native(
+            "shader-declarations",
+            r#"{"name":"UnboundTest/LazyBundle"}"#,
+        );
+        assert_eq!(rc_decl, 0);
+        let decl: serde_json::Value = serde_json::from_str(&decl_json).unwrap();
+        assert_eq!(decl["found"], true);
+
+        let (rc_ct, ct_json) = call_native(
+            "compute-kernel-threads",
+            r#"{"file":"Assets/Shaders/Test.compute","kernel":"CSMain","keywords":["COMPUTE_FAST"]}"#,
+        );
+        assert_eq!(rc_ct, 0);
+        let ct: serde_json::Value = serde_json::from_str(&ct_json).unwrap();
+        assert_eq!(ct["x"], 8);
+        assert_eq!(ct["y"], 8);
+        assert_eq!(ct["z"], 1);
+
+        // On-demand lookup decodes one variant, dropping it releases its weak slot, and a
+        // subsequent lookup reloads identically from disk without pinning any other variant.
+        let idx = crate::unified_render::precompiled_index().expect("precompiled index installed");
+        let prog = unbound_shaders::Program {
+            file: PathBuf::from("precompiled/LazyBundle.shader"),
+            source: program_src.to_string(),
+            cg: true,
+            light_mode: Some("ForwardBase".to_string()),
+        };
+        let first = idx
+            .lookup_graphics(
+                "UnboundTest/LazyBundle",
+                &prog,
+                &["KW_17".to_string()],
+                false,
+                &[],
+            )
+            .expect("first lazy lookup");
+        assert!(first.vertex.contains("var_17"));
+        let weak_first = std::sync::Arc::downgrade(&first);
+        drop(first);
+        assert!(
+            weak_first.upgrade().is_none(),
+            "dropping caller Arc must release decompressed WGSL immediately"
+        );
+        let reloaded = idx
+            .lookup_graphics(
+                "UnboundTest/LazyBundle",
+                &prog,
+                &["KW_17".to_string()],
+                false,
+                &[],
+            )
+            .expect("reload on miss");
+        assert!(reloaded.vertex.contains("var_17"));
+        assert_eq!(idx.resident_variant_count(), 0);
+
+        let comp = idx
+            .lookup_compute(
+                "Assets/Shaders/Test.compute",
+                "CSMain",
+                &["COMPUTE_FAST".to_string()],
+            )
+            .expect("lazy compute lookup");
+        assert_eq!(comp.wgsl, compute_wgsl);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn texture_and_mesh_cache_caps_and_trim_release_cpu_buffers_while_preserving_readable_reads() {
+        let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_ram_trim_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_dir = tmp.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        // 1) Small 16x16 readable RGBA8 `.utex` (1 KiB — cached in TRACED_SPRITE_TEXELS).
+        let small_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let small_pixels: Vec<u8> = (0..(16 * 16 * 4))
+            .map(|i| if i % 4 == 3 { 255 } else { (i % 251) as u8 })
+            .collect();
+        let small_utex = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            unbound_bundle::utex::UtexDimension::Tex2D,
+            16,
+            16,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(16, 16, small_pixels.clone())],
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("small.utex"), &small_utex).unwrap();
+
+        // 2) Oversized 1536x1536 non-readable RGBA8 `.utex` (9 MiB > 4 MiB cap — must NOT pin in TRACED_SPRITE_TEXELS).
+        let large_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let large_pixels = vec![0xFFu8; 1536 * 1536 * 4];
+        let large_utex = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            unbound_bundle::utex::UtexDimension::Tex2D,
+            1536,
+            1536,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(1536, 1536, large_pixels)],
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("large.utex"), &large_utex).unwrap();
+
+        // 3) Synthetic 512 KiB `.umesh` file cached in LAST_UMESH_BYTES.
+        let umesh_path = assets_dir.join("mesh.umesh");
+        let umesh_bytes = vec![0x55u8; 512 * 1024];
+        std::fs::write(&umesh_path, &umesh_bytes).unwrap();
+
+        let manifest = crate::asset_pack::AndroidPackManifest {
+            asset_index: vec![
+                crate::asset_pack::PackedAssetEntry {
+                    guid: small_guid.into(),
+                    unity_path: "Assets/Small.png".into(),
+                    pack_path: "assets/small.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(crate::asset_pack::PackedTextureMeta {
+                        srgb: true,
+                        filter_mode: 1,
+                        wrap_u: 1,
+                        wrap_v: 1,
+                        wrap_w: 1,
+                        aniso_level: 1,
+                        readable: true,
+                        alpha_is_transparency: false,
+                        is_cubemap: false,
+                        usage_mode: 0,
+                        ignore_mipmap_limit: false,
+                        sprites: Vec::new(),
+                        secondary_textures: Vec::new(),
+                    }),
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: large_guid.into(),
+                    unity_path: "Assets/Large.png".into(),
+                    pack_path: "assets/large.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(crate::asset_pack::PackedTextureMeta {
+                        srgb: true,
+                        filter_mode: 1,
+                        wrap_u: 1,
+                        wrap_v: 1,
+                        wrap_w: 1,
+                        aniso_level: 1,
+                        readable: false,
+                        alpha_is_transparency: false,
+                        is_cubemap: false,
+                        usage_mode: 0,
+                        ignore_mipmap_limit: false,
+                        sprites: Vec::new(),
+                        secondary_textures: Vec::new(),
+                    }),
+                },
+            ],
+            ..crate::asset_pack::AndroidPackManifest::default()
+        };
+        register_extracted_assets(tmp.clone(), &manifest);
+        let _ = trim_native_caches();
+
+        // Non-readable 9 MiB texture upload succeeds and leaves zero retained CPU pixel cache.
+        let mut large_info = ImportedTextureInfo::default();
+        let rc = unsafe {
+            unbound_android_import_texture(
+                101,
+                large_guid.as_ptr(),
+                large_guid.len() as i32,
+                &mut large_info,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            (large_info.width, large_info.height, large_info.readable),
+            (1536, 1536, 0)
+        );
+        assert!(
+            TRACED_SPRITE_TEXELS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .is_none_or(|g| g.is_none()),
+            "GPU texture import must not populate CPU texel cache"
+        );
+
+        // Oversized 9 MiB sprite-geometry trace returns full dimensions without pinning 9 MiB in cache.
+        let traced_large = resolve_android_sprite_texels(large_guid).expect("trace large");
+        assert_eq!((traced_large.width, traced_large.height), (1536, 1536));
+        drop(traced_large);
+        assert!(
+            TRACED_SPRITE_TEXELS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .is_none_or(|g| g.is_none()),
+            "sprite-geometry texels > 4 MiB cap must not remain pinned in TRACED_SPRITE_TEXELS"
+        );
+
+        // Populate small sprite cache + `.umesh` MRU cache, then verify `trim_native_caches()` drops 100% of both.
+        let _traced_small = resolve_android_sprite_texels(small_guid).expect("trace small");
+        let _umesh_arc =
+            read_umesh_bytes_cached("assets/mesh.umesh", &umesh_path).expect("read umesh");
+        drop(_traced_small);
+        drop(_umesh_arc);
+
+        let stats = trim_native_caches();
+        assert_eq!(stats.cleared_umesh_bytes, 512 * 1024);
+        assert_eq!(stats.cleared_sprite_texel_bytes, 16 * 16 * 4);
+        assert!(stats.freed_bytes >= 512 * 1024 + 16 * 16 * 4);
+        let second = trim_native_caches();
+        assert_eq!(
+            second.freed_bytes, 0,
+            "second trim must see 0 retained cache bytes"
+        );
+
+        // Control: `isReadable` texture pixel reads (`decode_indexed_texture`) continue working after trim!
+        let (_, readable_decoded) =
+            decode_indexed_texture(small_guid).expect("readable decode after trim");
+        assert_eq!((readable_decoded.width, readable_decoded.height), (16, 16));
+        assert_eq!(readable_decoded.rgba_bottom_up, small_pixels);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

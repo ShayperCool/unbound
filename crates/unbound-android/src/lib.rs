@@ -214,6 +214,13 @@ mod app_loop {
                         crate::managed_host::dispatch_lifecycle(2, i32::from(has_focus), None);
                     }
                     jni_bridge::AndroidLifecycleEvent::LowMemory => {
+                        let stats = crate::managed_host::trim_native_caches();
+                        crate::android_log_info(&format!(
+                            "Unbound: LowMemory trimmed native caches (freed_bytes={}, subdocs={}, editor_resources={})",
+                            stats.freed_bytes,
+                            stats.cleared_subdoc_cache,
+                            stats.cleared_editor_resources,
+                        ));
                         crate::managed_host::dispatch_lifecycle(3, 0, None);
                     }
                     jni_bridge::AndroidLifecycleEvent::NewIntent { ref data_uri, .. }
@@ -308,6 +315,7 @@ mod app_loop {
                             Ok(host) => {
                                 crate::android_log_info("Unbound: managed runtime booted");
                                 self.managed = Some(host);
+                                self.manifest.trim_after_boot();
                             }
                             Err(err) => {
                                 crate::android_log_error(&format!(
@@ -585,8 +593,14 @@ mod app_loop {
             .then(|| crate::managed_host::spawn_managed_preboot(app.clone(), manifest.clone()));
         let prefetched_audio = (!manifest.managed_assemblies.is_empty())
             .then(|| std::thread::spawn(crate::audio::init_device));
-        let prefetched_shaders = (!crate::unified_render::precompiled_shaders_loaded())
-            .then(|| crate::unified_render::spawn_precompiled_shader_load(app.clone()));
+        let prefetched_shaders =
+            (!crate::unified_render::precompiled_shaders_loaded()).then(|| {
+                crate::unified_render::spawn_precompiled_shader_load(
+                    app.clone(),
+                    manifest.build_id.clone(),
+                    manifest.unity_version.clone(),
+                )
+            });
         let app_clone = app.clone();
         let event_loop = match EventLoop::builder().with_android_app(app).build() {
             Ok(el) => el,

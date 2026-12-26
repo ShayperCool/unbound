@@ -120,6 +120,55 @@ fn selection_rules_for_unity_version(
     }
 }
 
+/// Opens a `shaders.ushader` v4 file lazily on disk so only the compact metadata TOC stays
+/// resident in RAM (`resident_variant_count() == 0`) while individual ~256 KiB compressed variant
+/// chunks are read and decompressed on demand.
+pub fn install_precompiled_bundle_file(
+    path: &std::path::Path,
+    unity_version: &str,
+) -> Result<(usize, usize)> {
+    let rules = selection_rules_for_unity_version(unity_version);
+    let (index, shader_index) = PrecompiledShaderIndex::open_file(path, rules)?;
+    let shader_names = shader_index.names();
+    let shader_count = shader_names.len();
+    let variant_count = index.variant_count();
+    let index = Arc::new(index);
+    {
+        let mut holder = precompiled_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        holder.shader_names = shader_names;
+        holder.precompiled = Some(index);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let resolver = unbound_shaders::materials::Resolver::new(shader_index);
+        let backend = backend_arc();
+        backend.set_resolver(resolver);
+    }
+    Ok((shader_count, variant_count))
+}
+
+/// Returns the number of decoded `Compiled` shader variants permanently retained in RAM by the
+/// active precompiled shader index (`0` when opened lazily via [`install_precompiled_bundle_file`]).
+pub fn precompiled_resident_variant_count() -> usize {
+    precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .as_ref()
+        .map_or(0, |idx| idx.resident_variant_count())
+}
+
+#[cfg(test)]
+pub(crate) fn precompiled_index() -> Option<Arc<PrecompiledShaderIndex>> {
+    precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .clone()
+}
+
 /// Decodes `shaders.ushader` bytes into the precompiled shader index and seeds `GpuBackend`'s
 /// `Resolver` so `Shader.Find` / `shader-passes` work immediately.
 pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> {
@@ -159,14 +208,20 @@ pub(crate) fn precompiled_shaders_loaded() -> bool {
 #[cfg(target_os = "android")]
 pub(crate) fn spawn_precompiled_shader_load(
     android_app: AndroidApp,
+    build_id: String,
+    unity_version: String,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        load_precompiled_shaders_from_apk(&android_app);
+        load_precompiled_shaders_from_apk(&android_app, &build_id, &unity_version);
     })
 }
 
 #[cfg(target_os = "android")]
-fn load_precompiled_shaders_from_apk(android_app: &AndroidApp) {
+fn load_precompiled_shaders_from_apk(
+    android_app: &AndroidApp,
+    build_id: &str,
+    unity_version: &str,
+) {
     use std::ffi::CString;
     let Ok(cname) = CString::new("unbound/shaders.ushader") else {
         return;
@@ -175,7 +230,101 @@ fn load_precompiled_shaders_from_apk(android_app: &AndroidApp) {
         crate::android_log_warn("Unbound: assets/unbound/shaders.ushader not found in APK");
         return;
     };
+    let asset_len = asset.length() as u64;
     let t0 = std::time::Instant::now();
+
+    // Prefer streaming `shaders.ushader` to `<internal_data_path>/unbound/shaders.ushader` once
+    // per build and opening it lazily via `PrecompiledShaderIndex::open_file`. This avoids both
+    // the 10-38 MB APK whole-file buffer (`asset.buffer()`) and 30-120+ MB of eagerly decompressed
+    // shader variants permanently pinned in RAM.
+    if let Some(base_dir) = android_app.internal_data_path() {
+        // Drop the probe handle before reuse/extraction so we never hold an extra AAsset open.
+        drop(asset);
+        let data_dir = base_dir.join("unbound");
+        let dst = data_dir.join("shaders.ushader");
+        let stamp_path = data_dir.join(".shaders_stamp");
+        let expected_stamp = format!("v1:{build_id}:{asset_len}");
+        let reused = !build_id.is_empty()
+            && std::fs::read_to_string(&stamp_path)
+                .ok()
+                .is_some_and(|s| s == expected_stamp)
+            && std::fs::metadata(&dst)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == asset_len);
+        let ready = if reused {
+            true
+        } else {
+            match crate::asset_pack::extract_android_asset_to_file(
+                android_app,
+                "unbound/shaders.ushader",
+                &dst,
+            ) {
+                Ok(true) => {
+                    if !build_id.is_empty() {
+                        let _ = std::fs::write(&stamp_path, &expected_stamp);
+                    }
+                    true
+                }
+                Ok(false) => {
+                    crate::android_log_warn(
+                        "Unbound: assets/unbound/shaders.ushader vanished during extraction",
+                    );
+                    return;
+                }
+                Err(err) => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: streaming extraction of shaders.ushader failed ({err:#}); falling back to in-memory decode"
+                    ));
+                    false
+                }
+            }
+        };
+        if ready {
+            match install_precompiled_bundle_file(&dst, unity_version) {
+                Ok((shaders, variants)) => {
+                    crate::android_log_info(&format!(
+                        "Unbound: opened lazy precompiled shader bundle (shaders={shaders}, variants={variants}, resident_variants={}, bytes={asset_len}, reused={reused}) in {}ms",
+                        precompiled_resident_variant_count(),
+                        t0.elapsed().as_millis(),
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: lazy open of {} failed ({err:#}); falling back to in-memory decode",
+                        dst.display()
+                    ));
+                }
+            }
+        }
+        // Re-open AAsset for in-memory fallback when extraction or lazy open failed.
+        let Some(mut fallback_asset) = android_app.asset_manager().open(&cname) else {
+            return;
+        };
+        match fallback_asset.buffer() {
+            Ok(bytes) => match install_precompiled_bundle_bytes(bytes) {
+                Ok((shaders, variants)) => {
+                    crate::android_log_info(&format!(
+                        "Unbound: loaded in-memory precompiled shader bundle fallback (shaders={shaders}, variants={variants}, bytes={}) in {}ms",
+                        bytes.len(),
+                        t0.elapsed().as_millis(),
+                    ));
+                }
+                Err(err) => {
+                    crate::android_log_error(&format!(
+                        "Unbound: failed decoding shaders.ushader: {err:#}"
+                    ));
+                }
+            },
+            Err(err) => {
+                crate::android_log_error(&format!(
+                    "Unbound: failed reading shaders.ushader from APK: {err}"
+                ));
+            }
+        }
+        return;
+    }
+
     match asset.buffer() {
         Ok(bytes) => match install_precompiled_bundle_bytes(bytes) {
             Ok((shaders, variants)) => {
@@ -329,12 +478,17 @@ impl AndroidUnifiedRenderer {
         manifest: &AndroidPackManifest,
         prefetched_shaders: Option<std::thread::JoinHandle<()>>,
     ) -> Result<Self> {
-        // Start decoding `shaders.ushader` on a background thread if not already prefetched in
-        // `android_main` so LZ4 decompression and ShaderIndex construction overlap with Vulkan/GLES3
+        // Start opening `shaders.ushader` on a background thread if not already prefetched in
+        // `android_main` so streaming extraction and TOC indexing overlap with Vulkan/GLES3
         // device and surface initialization.
         let shader_load = prefetched_shaders.or_else(|| {
-            (!precompiled_shaders_loaded())
-                .then(|| spawn_precompiled_shader_load(android_app.clone()))
+            (!precompiled_shaders_loaded()).then(|| {
+                spawn_precompiled_shader_load(
+                    android_app.clone(),
+                    manifest.build_id.clone(),
+                    manifest.unity_version.clone(),
+                )
+            })
         });
 
         let size = window.inner_size();
@@ -397,7 +551,11 @@ impl AndroidUnifiedRenderer {
             crate::android_log_warn(
                 "Unbound: background shader bundle loader panicked; retrying on main thread",
             );
-            load_precompiled_shaders_from_apk(android_app);
+            load_precompiled_shaders_from_apk(
+                android_app,
+                &manifest.build_id,
+                &manifest.unity_version,
+            );
         }
 
         let latest = {
@@ -412,6 +570,11 @@ impl AndroidUnifiedRenderer {
                 .precompiled
                 .clone();
             global.backend.enable_direct_mode();
+            global.backend.set_gpu_upload_flusher(
+                resources.device.clone(),
+                resources.queue.clone(),
+                resources.adapter_info.backend,
+            );
             let mut caps = unbound_render::install_unity_renderer(
                 &resources,
                 &global.backend,
