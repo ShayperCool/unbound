@@ -81,9 +81,11 @@ namespace Unbound.Runtime
         internal Shape ElementShape;
         internal Delegate FastSetter;
         internal bool FastSetterInitialized;
-        internal bool FastSetterIsInt32Enum;
+        internal TypeCode FastSetterEnumCode;
         internal Func<object, object> FastObjectGetter;
         internal bool FastObjectGetterInitialized;
+        internal Action<object, YNode, YamlReader, int, YNode> FastInlineStructReader;
+        internal bool FastInlineStructReaderInitialized;
     }
 
     /// <summary>
@@ -409,17 +411,38 @@ namespace Unbound.Runtime
         internal void ReadScriptObject(object target, YNode body)
         {
             m_ReferenceTable = body.Get("references");
-            m_RefIdIndex = null;
-            m_ManagedReferences = null;
+            m_RefIdIndex?.Clear();
+            m_ManagedReferences?.Clear();
             m_Callbacks.Clear();
             m_Script = target.GetType().Name;
-            try { ReadFields(target, target.GetType(), body, 0, modLayers: ModificationLayerFields(body)); }
-            finally { m_Script = null; }
-            if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
-            foreach (var callback in m_Callbacks)
+            try
             {
-                try { callback.OnAfterDeserialize(); }
-                catch (Exception e) { Debug.LogException(e); }
+                ReadFields(target, target.GetType(), body, 0, modLayers: ModificationLayerFields(body));
+                if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
+                for (int i = 0; i < m_Callbacks.Count; i++)
+                {
+                    try { m_Callbacks[i].OnAfterDeserialize(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+            }
+            finally
+            {
+                m_Script = null;
+                m_Field = null;
+                m_ReferenceTable = null;
+                if (m_RefIdIndex != null)
+                {
+                    if (m_RefIdIndex.Count > 64) m_RefIdIndex = null;
+                    else m_RefIdIndex.Clear();
+                }
+                if (m_ManagedReferences != null)
+                {
+                    if (m_ManagedReferences.Count > 64) m_ManagedReferences = null;
+                    else m_ManagedReferences.Clear();
+                }
+                if (m_Callbacks.Capacity > 64) { m_Callbacks.Clear(); m_Callbacks.TrimExcess(); }
+                else m_Callbacks.Clear();
+                if (m_MissingPath != null) m_MissingPath.Clear();
             }
         }
 
@@ -825,7 +848,7 @@ namespace Unbound.Runtime
             }
             var field = member.Field;
             var declaring = field.DeclaringType;
-            if (declaring == null || declaring.IsValueType || field.FieldType.IsValueType)
+            if (declaring == null || field.FieldType.IsValueType)
             {
                 System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
                 return null;
@@ -839,7 +862,7 @@ namespace Unbound.Runtime
                     restrictedSkipVisibility: true);
                 var il = dm.GetILGenerator();
                 il.Emit(OpCodes.Ldarg_0);
-                il.Emit(OpCodes.Castclass, declaring);
+                il.Emit(declaring.IsValueType ? OpCodes.Unbox : OpCodes.Castclass, declaring);
                 il.Emit(OpCodes.Ldfld, field);
                 il.Emit(OpCodes.Ret);
                 var del = (Func<object, object>)dm.CreateDelegate(typeof(Func<object, object>));
@@ -865,6 +888,21 @@ namespace Unbound.Runtime
                 member.Field.SetValue(target, value);
         }
 
+        static void EmitEnumConvert(ILGenerator il, TypeCode enumCode)
+        {
+            switch (enumCode)
+            {
+                case TypeCode.SByte: il.Emit(OpCodes.Conv_I1); break;
+                case TypeCode.Byte: il.Emit(OpCodes.Conv_U1); break;
+                case TypeCode.Int16: il.Emit(OpCodes.Conv_I2); break;
+                case TypeCode.UInt16: il.Emit(OpCodes.Conv_U2); break;
+                case TypeCode.Int32: il.Emit(OpCodes.Conv_I4); break;
+                case TypeCode.UInt32: il.Emit(OpCodes.Conv_U4); break;
+                case TypeCode.Int64:
+                case TypeCode.UInt64: break;
+            }
+        }
+
         static Delegate GetFastSetter(SerializedMember member)
         {
             if (System.Threading.Volatile.Read(ref member.FastSetterInitialized)) return member.FastSetter;
@@ -875,32 +913,62 @@ namespace Unbound.Runtime
             }
             var field = member.Field;
             var declaring = field.DeclaringType;
-            if (declaring == null || declaring.IsValueType || field.IsInitOnly || field.IsLiteral)
+            if (declaring == null || field.IsInitOnly || field.IsLiteral)
             {
                 System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
                 return null;
             }
             var fieldType = field.FieldType;
-            Type valueParam = member.Shape switch
+            TypeCode enumCode = TypeCode.Empty;
+            Type valueParam;
+            if (member.Shape == Shape.Enum)
             {
-                Shape.Bool => typeof(bool),
-                Shape.Int => typeof(int),
-                Shape.Long => typeof(long),
-                Shape.Float => typeof(float),
-                Shape.Double => typeof(double),
-                Shape.String => typeof(string),
-                Shape.Vector2 => typeof(Vector2),
-                Shape.Vector3 => typeof(Vector3),
-                Shape.Vector4 => typeof(Vector4),
-                Shape.Quaternion => typeof(Quaternion),
-                Shape.Color => typeof(Color),
-                Shape.Color32 => typeof(Color32),
-                Shape.Rect => typeof(Rect),
-                Shape.Enum when Enum.GetUnderlyingType(fieldType) == typeof(int) => typeof(int),
-                Shape.UnityObject or Shape.Array or Shape.List or Shape.AnimationCurve or Shape.Gradient or Shape.RectOffset or Shape.ManagedReference => typeof(object),
-                Shape.Composite or Shape.GuiStyleState when !fieldType.IsValueType => typeof(object),
-                _ => null,
-            };
+                enumCode = Type.GetTypeCode(Enum.GetUnderlyingType(fieldType));
+                valueParam = enumCode switch
+                {
+                    TypeCode.SByte or TypeCode.Byte or TypeCode.Int16 or TypeCode.UInt16 or TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Int64 => typeof(long),
+                    TypeCode.UInt64 => typeof(ulong),
+                    _ => null,
+                };
+            }
+            else
+            {
+                valueParam = member.Shape switch
+                {
+                    Shape.Bool => typeof(bool),
+                    Shape.SByte => typeof(sbyte),
+                    Shape.Byte => typeof(byte),
+                    Shape.Short => typeof(short),
+                    Shape.UShort => typeof(ushort),
+                    Shape.Int => typeof(int),
+                    Shape.UInt => typeof(uint),
+                    Shape.Long => typeof(long),
+                    Shape.ULong => typeof(ulong),
+                    Shape.Float => typeof(float),
+                    Shape.Double => typeof(double),
+                    Shape.Char => typeof(char),
+                    Shape.String => typeof(string),
+                    Shape.Vector2 => typeof(Vector2),
+                    Shape.Vector3 => typeof(Vector3),
+                    Shape.Vector4 => typeof(Vector4),
+                    Shape.Vector2Int => typeof(Vector2Int),
+                    Shape.Vector3Int => typeof(Vector3Int),
+                    Shape.Quaternion => typeof(Quaternion),
+                    Shape.Color => typeof(Color),
+                    Shape.Color32 => typeof(Color32),
+                    Shape.Rect => typeof(Rect),
+                    Shape.RectInt => typeof(RectInt),
+                    Shape.Bounds => typeof(Bounds),
+                    Shape.BoundsInt => typeof(BoundsInt),
+                    Shape.Matrix4x4 => typeof(Matrix4x4),
+                    Shape.LayerMask => typeof(LayerMask),
+                    Shape.Hash128 => typeof(Hash128),
+                    Shape.PropertyName => typeof(PropertyName),
+                    Shape.UnityObject or Shape.Array or Shape.List or Shape.AnimationCurve or Shape.Gradient or Shape.RectOffset or Shape.ManagedReference => typeof(object),
+                    Shape.Composite or Shape.GuiStyleState when !fieldType.IsValueType => typeof(object),
+                    _ => null,
+                };
+            }
             if (valueParam == null)
             {
                 System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
@@ -915,14 +983,16 @@ namespace Unbound.Runtime
                     restrictedSkipVisibility: true);
                 var il = dm.GetILGenerator();
                 il.Emit(OpCodes.Ldarg_0);
-                il.Emit(OpCodes.Castclass, declaring);
+                il.Emit(declaring.IsValueType ? OpCodes.Unbox : OpCodes.Castclass, declaring);
                 il.Emit(OpCodes.Ldarg_1);
-                if (valueParam == typeof(object) && fieldType != typeof(object))
+                if (enumCode != TypeCode.Empty)
+                    EmitEnumConvert(il, enumCode);
+                else if (valueParam == typeof(object) && fieldType != typeof(object))
                     il.Emit(OpCodes.Castclass, fieldType);
                 il.Emit(OpCodes.Stfld, field);
                 il.Emit(OpCodes.Ret);
                 var del = dm.CreateDelegate(typeof(Action<,>).MakeGenericType(typeof(object), valueParam));
-                if (member.Shape == Shape.Enum) member.FastSetterIsInt32Enum = true;
+                member.FastSetterEnumCode = enumCode;
                 member.FastSetter = del;
                 System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
                 return del;
@@ -934,6 +1004,99 @@ namespace Unbound.Runtime
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static string ReadStringNode(YNode node) => node.Kind == YKind.Scalar ? node.Scalar : "";
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector3 ReadVector3Node(YNode node) => node.AsVector3();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector2Int ReadVector2Int(YNode node) => new Vector2Int(node.Int("x"), node.Int("y"));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector3Int ReadVector3Int(YNode node) => new Vector3Int(node.Int("x"), node.Int("y"), node.Int("z"));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Color ReadColorZeroAlpha(YNode node) => node.AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Color32 ReadColor32(YNode node)
+        {
+            uint rgba = (uint)node.Long("rgba");
+            return new Color32((byte)(rgba & 0xff), (byte)((rgba >> 8) & 0xff), (byte)((rgba >> 16) & 0xff), (byte)(rgba >> 24));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Rect ReadRect(YNode node) => new Rect(node.Float("x"), node.Float("y"), node.Float("width"), node.Float("height"));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static RectInt ReadRectInt(YNode node) => new RectInt(node.Int("x"), node.Int("y"), node.Int("width"), node.Int("height"));
+
+        Bounds ReadBounds(YNode node)
+        {
+            var center = GetField(node, "m_Center");
+            var extent = GetField(node, "m_Extent");
+            return new Bounds(
+                center == null ? Vector3.zero : center.AsVector3(),
+                (extent == null ? Vector3.zero : extent.AsVector3()) * 2f);
+        }
+
+        BoundsInt ReadBoundsInt(YNode node)
+        {
+            var p = GetField(node, "m_Position");
+            var s = GetField(node, "m_Size");
+            return new BoundsInt(p?.Int("x") ?? 0, p?.Int("y") ?? 0, p?.Int("z") ?? 0, s?.Int("x") ?? 0, s?.Int("y") ?? 0, s?.Int("z") ?? 0);
+        }
+
+        static Matrix4x4 ReadMatrix4x4(YNode node) => new Matrix4x4
+        {
+            m00 = node.Float("e00"), m01 = node.Float("e01"), m02 = node.Float("e02"), m03 = node.Float("e03"),
+            m10 = node.Float("e10"), m11 = node.Float("e11"), m12 = node.Float("e12"), m13 = node.Float("e13"),
+            m20 = node.Float("e20"), m21 = node.Float("e21"), m22 = node.Float("e22"), m23 = node.Float("e23"),
+            m30 = node.Float("e30"), m31 = node.Float("e31"), m32 = node.Float("e32"), m33 = node.Float("e33"),
+        };
+
+        LayerMask ReadLayerMask(YNode node) => (LayerMask)(int)(GetField(node, "m_Bits")?.AsLong() ?? 0);
+
+        static Hash128 ReadHash128(YNode node) => Hash128.Parse(node.Str("Hash", node.Kind == YKind.Scalar ? node.Scalar : ""));
+
+        static PropertyName ReadPropertyName(YNode node) => new PropertyName(node.Kind == YKind.Scalar ? node.Scalar : "");
+
+        AnimationCurve ReadAnimationCurveNode(YNode node) => m_MetaNames ? BuiltinReaders.AnimationCurveMeta(node) : BuiltinReaders.AnimationCurve(node);
+
+        Gradient ReadGradientNode(YNode node) => m_MetaNames ? BuiltinReaders.GradientMeta(node) : BuiltinReaders.Gradient(node);
+
+        RectOffset ReadRectOffsetNode(YNode node) => new RectOffset(
+            GetField(node, "m_Left")?.AsInt() ?? 0,
+            GetField(node, "m_Right")?.AsInt() ?? 0,
+            GetField(node, "m_Top")?.AsInt() ?? 0,
+            GetField(node, "m_Bottom")?.AsInt() ?? 0);
+
+        Object ReadUnityObjectField(YNode node, Type fieldType, string memberName)
+        {
+            var reference = node.AsRef();
+            Object resolved;
+            if (reference.IsNull)
+            {
+                resolved = Unassigned(fieldType);
+                if (m_MissingOwner != null && MissingReferences.HasAny(m_MissingOwner))
+                    MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, memberName));
+            }
+            else
+            {
+                var obj = m_Resolver.Resolve(reference, fieldType);
+                resolved = (object)obj != null && fieldType.IsInstanceOfType(obj) ? obj : null;
+                if (m_MissingOwner != null)
+                {
+                    if ((object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
+                        MissingReferences.Record(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, memberName), reference);
+                    else if (MissingReferences.HasAny(m_MissingOwner))
+                        MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, memberName));
+                }
+            }
+            return resolved;
+        }
+
         bool TryReadAndSetFast(object target, SerializedMember member, YNode node)
         {
             var del = GetFastSetter(member);
@@ -943,11 +1106,29 @@ namespace Unbound.Runtime
                 case Shape.Bool:
                     ((Action<object, bool>)del)(target, node.AsBool());
                     return true;
+                case Shape.SByte:
+                    ((Action<object, sbyte>)del)(target, (sbyte)node.AsLong());
+                    return true;
+                case Shape.Byte:
+                    ((Action<object, byte>)del)(target, (byte)node.AsLong());
+                    return true;
+                case Shape.Short:
+                    ((Action<object, short>)del)(target, (short)node.AsLong());
+                    return true;
+                case Shape.UShort:
+                    ((Action<object, ushort>)del)(target, (ushort)node.AsLong());
+                    return true;
                 case Shape.Int:
                     ((Action<object, int>)del)(target, (int)node.AsLong());
                     return true;
+                case Shape.UInt:
+                    ((Action<object, uint>)del)(target, (uint)node.AsLong());
+                    return true;
                 case Shape.Long:
                     ((Action<object, long>)del)(target, node.AsLong());
+                    return true;
+                case Shape.ULong:
+                    ((Action<object, ulong>)del)(target, node.AsULong());
                     return true;
                 case Shape.Float:
                     ((Action<object, float>)del)(target, node.AsFloat());
@@ -955,38 +1136,21 @@ namespace Unbound.Runtime
                 case Shape.Double:
                     ((Action<object, double>)del)(target, node.AsDouble());
                     return true;
-                case Shape.String:
-                    ((Action<object, string>)del)(target, node.Kind == YKind.Scalar ? node.Scalar : "");
+                case Shape.Char:
+                    ((Action<object, char>)del)(target, (char)node.AsLong());
                     return true;
-                case Shape.Enum when member.FastSetterIsInt32Enum:
-                    ((Action<object, int>)del)(target, (int)node.AsLong());
+                case Shape.String:
+                    ((Action<object, string>)del)(target, ReadStringNode(node));
+                    return true;
+                case Shape.Enum when member.FastSetterEnumCode != TypeCode.Empty:
+                    if (member.FastSetterEnumCode == TypeCode.UInt64)
+                        ((Action<object, ulong>)del)(target, node.AsULong());
+                    else
+                        ((Action<object, long>)del)(target, node.AsLong());
                     return true;
                 case Shape.UnityObject:
-                {
-                    var fieldType = member.Field.FieldType;
-                    var reference = node.AsRef();
-                    Object resolved;
-                    if (reference.IsNull)
-                    {
-                        resolved = Unassigned(fieldType);
-                        if (m_MissingOwner != null && MissingReferences.HasAny(m_MissingOwner))
-                            MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name));
-                    }
-                    else
-                    {
-                        var obj = m_Resolver.Resolve(reference, fieldType);
-                        resolved = (object)obj != null && fieldType.IsInstanceOfType(obj) ? obj : null;
-                        if (m_MissingOwner != null)
-                        {
-                            if ((object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
-                                MissingReferences.Record(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name), reference);
-                            else if (MissingReferences.HasAny(m_MissingOwner))
-                                MissingReferences.Clear(m_MissingOwner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, member.Name));
-                        }
-                    }
-                    ((Action<object, object>)del)(target, resolved);
+                    ((Action<object, object>)del)(target, ReadUnityObjectField(node, member.Field.FieldType, member.Name));
                     return true;
-                }
                 case Shape.Vector2:
                     ((Action<object, Vector2>)del)(target, node.AsVector2());
                     return true;
@@ -996,23 +1160,105 @@ namespace Unbound.Runtime
                 case Shape.Vector4:
                     ((Action<object, Vector4>)del)(target, node.AsVector4());
                     return true;
+                case Shape.Vector2Int:
+                    ((Action<object, Vector2Int>)del)(target, ReadVector2Int(node));
+                    return true;
+                case Shape.Vector3Int:
+                    ((Action<object, Vector3Int>)del)(target, ReadVector3Int(node));
+                    return true;
                 case Shape.Quaternion:
                     ((Action<object, Quaternion>)del)(target, node.AsQuaternion());
                     return true;
                 case Shape.Color:
-                    ((Action<object, Color>)del)(target, node.AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f));
+                    ((Action<object, Color>)del)(target, ReadColorZeroAlpha(node));
                     return true;
                 case Shape.Color32:
-                {
-                    uint rgba = (uint)node.Long("rgba");
-                    ((Action<object, Color32>)del)(target, new Color32((byte)(rgba & 0xff), (byte)((rgba >> 8) & 0xff), (byte)((rgba >> 16) & 0xff), (byte)(rgba >> 24)));
+                    ((Action<object, Color32>)del)(target, ReadColor32(node));
                     return true;
-                }
                 case Shape.Rect:
-                    ((Action<object, Rect>)del)(target, new Rect(node.Float("x"), node.Float("y"), node.Float("width"), node.Float("height")));
+                    ((Action<object, Rect>)del)(target, ReadRect(node));
+                    return true;
+                case Shape.RectInt:
+                    ((Action<object, RectInt>)del)(target, ReadRectInt(node));
+                    return true;
+                case Shape.Bounds:
+                    ((Action<object, Bounds>)del)(target, ReadBounds(node));
+                    return true;
+                case Shape.BoundsInt:
+                    ((Action<object, BoundsInt>)del)(target, ReadBoundsInt(node));
+                    return true;
+                case Shape.Matrix4x4:
+                    ((Action<object, Matrix4x4>)del)(target, ReadMatrix4x4(node));
+                    return true;
+                case Shape.LayerMask:
+                    ((Action<object, LayerMask>)del)(target, ReadLayerMask(node));
+                    return true;
+                case Shape.Hash128:
+                    ((Action<object, Hash128>)del)(target, ReadHash128(node));
+                    return true;
+                case Shape.PropertyName:
+                    ((Action<object, PropertyName>)del)(target, ReadPropertyName(node));
+                    return true;
+                case Shape.AnimationCurve:
+                    ((Action<object, object>)del)(target, ReadAnimationCurveNode(node));
+                    return true;
+                case Shape.Gradient:
+                    ((Action<object, object>)del)(target, ReadGradientNode(node));
+                    return true;
+                case Shape.RectOffset:
+                    ((Action<object, object>)del)(target, ReadRectOffsetNode(node));
                     return true;
                 default:
                     return false;
+            }
+        }
+
+        static Action<object, YNode, YamlReader, int, YNode> GetFastInlineStructReader(SerializedMember member)
+        {
+            if (System.Threading.Volatile.Read(ref member.FastInlineStructReaderInitialized))
+                return member.FastInlineStructReader;
+            var field = member.Field;
+            var declaring = field.DeclaringType;
+            var fieldType = field.FieldType;
+            if (!RuntimeFeature.IsDynamicCodeSupported
+                || declaring == null || declaring.IsValueType
+                || field.IsInitOnly || field.IsLiteral
+                || member.Shape != Shape.Composite || !CanFastReadStructInline(fieldType))
+            {
+                System.Threading.Volatile.Write(ref member.FastInlineStructReaderInitialized, true);
+                return null;
+            }
+            try
+            {
+                var helper = s_ReadStructInPlaceGenericDef.MakeGenericMethod(fieldType);
+                var dm = new DynamicMethod(
+                    "UnboundReadStructField_" + declaring.Name + "_" + field.Name,
+                    typeof(void),
+                    new[] { typeof(object), typeof(YNode), typeof(YamlReader), typeof(int), typeof(YNode) },
+                    restrictedSkipVisibility: true);
+                var il = dm.GetILGenerator();
+                // reader.ReadStructInPlace<TField>(ref ((Declaring)target).field, node, depth + 1, modLayers)
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, declaring);
+                il.Emit(OpCodes.Ldflda, field);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldarg_3);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Ldarg_S, (byte)4);
+                il.Emit(OpCodes.Call, helper);
+                il.Emit(OpCodes.Ret);
+                var del = (Action<object, YNode, YamlReader, int, YNode>)dm.CreateDelegate(
+                    typeof(Action<object, YNode, YamlReader, int, YNode>));
+                member.FastInlineStructReader = del;
+                System.Threading.Volatile.Write(ref member.FastInlineStructReaderInitialized, true);
+                return del;
+            }
+            catch
+            {
+                System.Threading.Volatile.Write(ref member.FastInlineStructReaderInitialized, true);
+                return null;
             }
         }
 
@@ -1059,6 +1305,15 @@ namespace Unbound.Runtime
                 {
                     if (TryReadAndSetFast(target, member, node))
                         continue;
+                    if (member.Shape == Shape.Composite && member.Field.FieldType.IsValueType
+                        && GetFastInlineStructReader(member) is { } inlineStructReader)
+                    {
+                        bool pushStructPath = m_MissingOwner != null;
+                        if (pushStructPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = member.Name, Index = -1 });
+                        try { inlineStructReader(target, node, this, depth, memberLayers); }
+                        finally { if (pushStructPath) m_MissingPath.RemoveAt(m_MissingPath.Count - 1); }
+                        continue;
+                    }
                     object existing = null;
                     if (NeedsExistingValue(member.Shape))
                     {
@@ -1207,14 +1462,7 @@ namespace Unbound.Runtime
                     var s = GetField(node, "m_Size");
                     return new BoundsInt(p?.Int("x") ?? 0, p?.Int("y") ?? 0, p?.Int("z") ?? 0, s?.Int("x") ?? 0, s?.Int("y") ?? 0, s?.Int("z") ?? 0);
                 }
-                case Shape.Matrix4x4:
-                {
-                    var m = new Matrix4x4();
-                    for (int r = 0; r < 4; r++)
-                        for (int c = 0; c < 4; c++)
-                            m[r, c] = node.Float($"e{r}{c}");
-                    return m;
-                }
+                case Shape.Matrix4x4: return ReadMatrix4x4(node);
                 case Shape.LayerMask: return (LayerMask)(int)(GetField(node, "m_Bits")?.AsLong() ?? 0);
                 case Shape.Hash128: return Hash128.Parse(node.Str("Hash", node.Kind == YKind.Scalar ? node.Scalar : ""));
                 // Members the data does not name keep their value (as text read over an object).
@@ -1271,11 +1519,870 @@ namespace Unbound.Runtime
 
         static readonly ConditionalWeakTable<Type, Func<int, IList>> s_ListFactories = new ConditionalWeakTable<Type, Func<int, IList>>();
         static readonly ConditionalWeakTable<Type, Func<Array>> s_EmptyArrayFactories = new ConditionalWeakTable<Type, Func<Array>>();
+        static readonly ConditionalWeakTable<Type, Delegate> s_StructReaders = new ConditionalWeakTable<Type, Delegate>();
+        static readonly ConditionalWeakTable<Type, Func<YamlReader, YNode[], int, YNode, object>> s_StructArrayReaders = new ConditionalWeakTable<Type, Func<YamlReader, YNode[], int, YNode, object>>();
+        static readonly ConditionalWeakTable<Type, Func<YamlReader, YNode[], int, YNode, object>> s_StructListReaders = new ConditionalWeakTable<Type, Func<YamlReader, YNode[], int, YNode, object>>();
+        static readonly ConditionalWeakTable<Type, Func<YNode[], object>> s_EnumArrayReaders = new ConditionalWeakTable<Type, Func<YNode[], object>>();
+        static readonly ConditionalWeakTable<Type, Func<YNode[], object>> s_EnumListReaders = new ConditionalWeakTable<Type, Func<YNode[], object>>();
+        static readonly ConditionalWeakTable<Type, Func<byte[], string, object>> s_HexArrayReaders = new ConditionalWeakTable<Type, Func<byte[], string, object>>();
+        static readonly ConditionalWeakTable<Type, Func<byte[], string, object>> s_HexListReaders = new ConditionalWeakTable<Type, Func<byte[], string, object>>();
+
+        delegate void StructReaderDelegate<T>(ref T target, YNode map, YamlReader reader, SerializedMember[] members, int depth, YNode modLayers);
+
+        static readonly MethodInfo s_YNodeGetMethod = typeof(YNode).GetMethod(nameof(YNode.Get), BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(string) }, null);
+        static readonly MethodInfo s_YNodeAsBoolMethod = typeof(YNode).GetMethod(nameof(YNode.AsBool), BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(bool) }, null);
+        static readonly MethodInfo s_YNodeAsLongMethod = typeof(YNode).GetMethod(nameof(YNode.AsLong), BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(long) }, null);
+        static readonly MethodInfo s_YNodeAsULongMethod = typeof(YNode).GetMethod(nameof(YNode.AsULong), BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        static readonly MethodInfo s_YNodeAsFloatMethod = typeof(YNode).GetMethod(nameof(YNode.AsFloat), BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(float) }, null);
+        static readonly MethodInfo s_YNodeAsDoubleMethod = typeof(YNode).GetMethod(nameof(YNode.AsDouble), BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(double) }, null);
+        static readonly MethodInfo s_YNodeAsVector2Method = typeof(YNode).GetMethod(nameof(YNode.AsVector2), BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        static readonly MethodInfo s_ReadVector3NodeMethod = typeof(YamlReader).GetMethod(nameof(ReadVector3Node), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_YNodeAsVector4Method = typeof(YNode).GetMethod(nameof(YNode.AsVector4), BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        static readonly MethodInfo s_YNodeAsQuaternionMethod = typeof(YNode).GetMethod(nameof(YNode.AsQuaternion), BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+        static readonly FieldInfo s_YNodeNullField = typeof(YNode).GetField(nameof(YNode.Null), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly FieldInfo s_MetaNamesField = typeof(YamlReader).GetField(nameof(m_MetaNames), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ResolveMemberNodeMethod = typeof(YamlReader).GetMethod(nameof(ResolveMemberNode), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_UnassignedMethod = typeof(YamlReader).GetMethod(nameof(Unassigned), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CreateEmptyArrayMethod = typeof(YamlReader).GetMethod(nameof(CreateEmptyArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CreateListInstanceMethod = typeof(YamlReader).GetMethod(nameof(CreateListInstance), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_EmptyBuiltinMethod = typeof(SerializationRules).GetMethod(nameof(SerializationRules.EmptyBuiltin), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_FillMissingValueMethod = typeof(YamlReader).GetMethod(nameof(FillMissingValue), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadStringNodeMethod = typeof(YamlReader).GetMethod(nameof(ReadStringNode), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadVector2IntMethod = typeof(YamlReader).GetMethod(nameof(ReadVector2Int), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadVector3IntMethod = typeof(YamlReader).GetMethod(nameof(ReadVector3Int), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadColorZeroAlphaMethod = typeof(YamlReader).GetMethod(nameof(ReadColorZeroAlpha), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadColor32Method = typeof(YamlReader).GetMethod(nameof(ReadColor32), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadRectMethod = typeof(YamlReader).GetMethod(nameof(ReadRect), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadRectIntMethod = typeof(YamlReader).GetMethod(nameof(ReadRectInt), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadBoundsMethod = typeof(YamlReader).GetMethod(nameof(ReadBounds), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadBoundsIntMethod = typeof(YamlReader).GetMethod(nameof(ReadBoundsInt), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadMatrix4x4Method = typeof(YamlReader).GetMethod(nameof(ReadMatrix4x4), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadLayerMaskMethod = typeof(YamlReader).GetMethod(nameof(ReadLayerMask), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadHash128Method = typeof(YamlReader).GetMethod(nameof(ReadHash128), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadPropertyNameMethod = typeof(YamlReader).GetMethod(nameof(ReadPropertyName), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadAnimationCurveMethod = typeof(YamlReader).GetMethod(nameof(ReadAnimationCurveNode), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadGradientMethod = typeof(YamlReader).GetMethod(nameof(ReadGradientNode), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadRectOffsetMethod = typeof(YamlReader).GetMethod(nameof(ReadRectOffsetNode), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadUnityObjectFieldMethod = typeof(YamlReader).GetMethod(nameof(ReadUnityObjectField), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadMemberValueFallbackMethod = typeof(YamlReader).GetMethod(nameof(ReadMemberValueFallback), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_LogFieldReadWarningMethod = typeof(YamlReader).GetMethod(nameof(LogFieldReadWarning), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_GetTypeFromHandleMethod = typeof(Type).GetMethod(nameof(Type.GetTypeFromHandle), BindingFlags.Static | BindingFlags.Public);
+        static readonly MethodInfo s_ReadStructInPlaceGenericDef = typeof(YamlReader).GetMethod(nameof(ReadStructInPlace), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadNestedStructFieldGenericDef = typeof(YamlReader).GetMethod(nameof(ReadNestedStructField), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadStructArrayGenericDef = typeof(YamlReader).GetMethod(nameof(ReadStructArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadStructListGenericDef = typeof(YamlReader).GetMethod(nameof(ReadStructList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadEnumArrayGenericDef = typeof(YamlReader).GetMethod(nameof(ReadEnumSeqArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadEnumListGenericDef = typeof(YamlReader).GetMethod(nameof(ReadEnumSeqList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadHexArrayGenericDef = typeof(YamlReader).GetMethod(nameof(ReadHexArrayTyped), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_ReadHexListGenericDef = typeof(YamlReader).GetMethod(nameof(ReadHexListTyped), BindingFlags.Static | BindingFlags.NonPublic);
 
         internal static void ClearCache()
         {
             s_ListFactories.Clear();
             s_EmptyArrayFactories.Clear();
+            s_StructReaders.Clear();
+            s_StructArrayReaders.Clear();
+            s_StructListReaders.Clear();
+            s_EnumArrayReaders.Clear();
+            s_EnumListReaders.Clear();
+            s_HexArrayReaders.Clear();
+            s_HexListReaders.Clear();
+        }
+
+        static bool CanFastReadStructInline(Type type) =>
+            RuntimeFeature.IsDynamicCodeSupported
+            && type.IsValueType
+            && !type.IsByRefLike
+            && !type.ContainsGenericParameters
+            && !typeof(ISerializationCallbackReceiver).IsAssignableFrom(type);
+
+        static bool CanFastReadStructCollection(Type type) =>
+            CanFastReadStructInline(type)
+            && type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) == null;
+
+        YNode ResolveMemberNode(YNode map, SerializedMember member, YNode modLayers, out YNode memberLayers) =>
+            MemberNode(map, member, modLayers, out memberLayers);
+
+        static object FillMissingValue(object current, SerializedMember member, int depth) =>
+            Filled(current, member.Field.FieldType, member.Shape, member.ElementType, depth);
+
+        static void LogFieldReadWarning(Type ownerType, string memberName, Exception e) =>
+            Debug.LogWarning($"Unbound: could not read field {ownerType.Name}.{memberName}: {e.Message}");
+
+        object ReadMemberValueFallback(object existing, YNode node, SerializedMember member, int depth, YNode memberLayers)
+        {
+            bool pushPath = m_MissingOwner != null && (SerializationRules.IsComposite(member.Shape)
+                || ((member.Shape == Shape.Array || member.Shape == Shape.List)
+                    && (member.ElementShape == Shape.UnityObject || SerializationRules.IsComposite(member.ElementShape))));
+            if (pushPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = member.Name, Index = -1 });
+            object value;
+            try
+            {
+                value = member.Shape == Shape.ManagedReference
+                    ? ReadManagedReference(node)
+                    : (member.Shape == Shape.Array || member.Shape == Shape.List) && member.ElementShape == Shape.ManagedReference
+                        ? ReadCollection(node, member.Field.FieldType, member.ElementType, Shape.ManagedReference, depth, memberLayers)
+                        : ReadValue(node, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, existing, depth, memberLayers);
+            }
+            finally
+            {
+                if (pushPath) m_MissingPath.RemoveAt(m_MissingPath.Count - 1);
+            }
+            if (member.Shape == Shape.UnityObject)
+                TrackMissingReference(member.Name, node, value as Object);
+            return value;
+        }
+
+        void ReadStructInPlace<T>(ref T target, YNode map, int depth, YNode modLayers) where T : struct
+        {
+            if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
+            var type = typeof(T);
+            bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
+            m_Nested = depth > 0;
+            m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
+            try
+            {
+                var members = SerializationRules.Members(type);
+                var fn = GetOrBuildStructReader<T>();
+                fn(ref target, map, this, members, depth, modLayers);
+            }
+            finally
+            {
+                m_Nested = wasNested;
+                m_EngineOwned = wasEngineOwned;
+            }
+        }
+
+        void ReadNestedStructField<T>(ref T target, YNode map, int depth, YNode modLayers, string memberName) where T : struct
+        {
+            bool pushPath = m_MissingOwner != null;
+            if (pushPath) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = memberName, Index = -1 });
+            try { ReadStructInPlace(ref target, map, depth, modLayers); }
+            finally { if (pushPath) m_MissingPath.RemoveAt(m_MissingPath.Count - 1); }
+        }
+
+        static StructReaderDelegate<T> GetOrBuildStructReader<T>() where T : struct
+        {
+            var type = typeof(T);
+            if (s_StructReaders.TryGetValue(type, out var cached))
+                return (StructReaderDelegate<T>)cached;
+            var built = BuildStructReader<T>();
+            s_StructReaders.AddOrUpdate(type, built);
+            return built;
+        }
+
+        static StructReaderDelegate<T> BuildStructReader<T>() where T : struct
+        {
+            var type = typeof(T);
+            var members = SerializationRules.Members(type);
+            var dm = new DynamicMethod(
+                "UnboundReadStruct_" + type.Name,
+                typeof(void),
+                new[] { type.MakeByRefType(), typeof(YNode), typeof(YamlReader), typeof(SerializedMember[]), typeof(int), typeof(YNode) },
+                restrictedSkipVisibility: true);
+            var il = dm.GetILGenerator();
+            if (members.Length == 0)
+            {
+                il.Emit(OpCodes.Ret);
+                return (StructReaderDelegate<T>)dm.CreateDelegate(typeof(StructReaderDelegate<T>));
+            }
+
+            var fastLookupLoc = il.DeclareLocal(typeof(bool));
+            var nodeLoc = il.DeclareLocal(typeof(YNode));
+            var layersLoc = il.DeclareLocal(typeof(YNode));
+            var objTmpLoc = il.DeclareLocal(typeof(object));
+            var exLoc = il.DeclareLocal(typeof(Exception));
+
+            // bool fastLookup = (modLayers == null && !reader.m_MetaNames);
+            var notFastLabel = il.DefineLabel();
+            var fastDoneLabel = il.DefineLabel();
+            il.Emit(OpCodes.Ldarg_S, (byte)5);
+            il.Emit(OpCodes.Brtrue_S, notFastLabel);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldfld, s_MetaNamesField);
+            il.Emit(OpCodes.Brtrue_S, notFastLabel);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Stloc, fastLookupLoc);
+            il.Emit(OpCodes.Br_S, fastDoneLabel);
+            il.MarkLabel(notFastLabel);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, fastLookupLoc);
+            il.MarkLabel(fastDoneLabel);
+
+            for (int i = 0; i < members.Length; i++)
+            {
+                var m = members[i];
+                var field = m.Field;
+                var fieldType = field.FieldType;
+                var nextMember = il.DefineLabel();
+                var hasNode = il.DefineLabel();
+
+                bool canFastName = m.FormerNames.Length == 0 && m.OverridingFormerNames.Length == 0;
+                if (canFastName)
+                {
+                    var slowLookup = il.DefineLabel();
+                    var lookupDone = il.DefineLabel();
+                    il.Emit(OpCodes.Ldloc, fastLookupLoc);
+                    il.Emit(OpCodes.Brfalse_S, slowLookup);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldstr, m.Name);
+                    il.Emit(OpCodes.Call, s_YNodeGetMethod);
+                    il.Emit(OpCodes.Stloc, nodeLoc);
+                    il.Emit(OpCodes.Ldnull);
+                    il.Emit(OpCodes.Stloc, layersLoc);
+                    il.Emit(OpCodes.Br_S, lookupDone);
+
+                    il.MarkLabel(slowLookup);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Ldc_I4, i);
+                    il.Emit(OpCodes.Ldelem_Ref);
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldloca, layersLoc);
+                    il.Emit(OpCodes.Call, s_ResolveMemberNodeMethod);
+                    il.Emit(OpCodes.Stloc, nodeLoc);
+                    il.MarkLabel(lookupDone);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Ldc_I4, i);
+                    il.Emit(OpCodes.Ldelem_Ref);
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldloca, layersLoc);
+                    il.Emit(OpCodes.Call, s_ResolveMemberNodeMethod);
+                    il.Emit(OpCodes.Stloc, nodeLoc);
+                }
+
+                il.Emit(OpCodes.Ldloc, nodeLoc);
+                il.Emit(OpCodes.Brtrue, hasNode);
+
+                // node == null branch (Unassigned / FillMissing)
+                if (m.Shape == Shape.UnityObject)
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, field);
+                    il.Emit(OpCodes.Brtrue, nextMember);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldtoken, fieldType);
+                    il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                    il.Emit(OpCodes.Call, s_UnassignedMethod);
+                    il.Emit(OpCodes.Stloc, objTmpLoc);
+                    il.Emit(OpCodes.Ldloc, objTmpLoc);
+                    il.Emit(OpCodes.Brfalse, nextMember);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, objTmpLoc);
+                    if (fieldType != typeof(Object)) il.Emit(OpCodes.Castclass, fieldType);
+                    il.Emit(OpCodes.Stfld, field);
+                }
+                else if (NeedsFillMissing(m.Shape))
+                {
+                    switch (m.Shape)
+                    {
+                        case Shape.String:
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldfld, field);
+                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldstr, "");
+                            il.Emit(OpCodes.Stfld, field);
+                            break;
+                        case Shape.Array:
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldfld, field);
+                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldtoken, m.ElementType);
+                            il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                            il.Emit(OpCodes.Call, s_CreateEmptyArrayMethod);
+                            il.Emit(OpCodes.Castclass, fieldType);
+                            il.Emit(OpCodes.Stfld, field);
+                            break;
+                        case Shape.List:
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldfld, field);
+                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldtoken, fieldType);
+                            il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                            il.Emit(OpCodes.Ldc_I4_0);
+                            il.Emit(OpCodes.Call, s_CreateListInstanceMethod);
+                            il.Emit(OpCodes.Castclass, fieldType);
+                            il.Emit(OpCodes.Stfld, field);
+                            break;
+                        case Shape.AnimationCurve:
+                        case Shape.Gradient:
+                        case Shape.RectOffset:
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldfld, field);
+                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldc_I4, (int)m.Shape);
+                            il.Emit(OpCodes.Call, s_EmptyBuiltinMethod);
+                            il.Emit(OpCodes.Castclass, fieldType);
+                            il.Emit(OpCodes.Stfld, field);
+                            break;
+                        case Shape.Composite when CanFastReadStructInline(fieldType):
+                            il.Emit(OpCodes.Ldarg_S, (byte)4);
+                            il.Emit(OpCodes.Ldc_I4, 10);
+                            il.Emit(OpCodes.Bge, nextMember);
+                            il.Emit(OpCodes.Ldarg_2);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldflda, field);
+                            il.Emit(OpCodes.Ldsfld, s_YNodeNullField);
+                            il.Emit(OpCodes.Ldarg_S, (byte)4);
+                            il.Emit(OpCodes.Ldc_I4_1);
+                            il.Emit(OpCodes.Add);
+                            il.Emit(OpCodes.Ldnull);
+                            il.Emit(OpCodes.Call, s_ReadStructInPlaceGenericDef.MakeGenericMethod(fieldType));
+                            break;
+                        default:
+                            il.Emit(OpCodes.Ldarg_S, (byte)4);
+                            il.Emit(OpCodes.Ldc_I4, 10);
+                            il.Emit(OpCodes.Bge, nextMember);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Ldfld, field);
+                            if (fieldType.IsValueType) il.Emit(OpCodes.Box, fieldType);
+                            il.Emit(OpCodes.Ldarg_3);
+                            il.Emit(OpCodes.Ldc_I4, i);
+                            il.Emit(OpCodes.Ldelem_Ref);
+                            il.Emit(OpCodes.Ldarg_S, (byte)4);
+                            il.Emit(OpCodes.Call, s_FillMissingValueMethod);
+                            if (fieldType.IsValueType) il.Emit(OpCodes.Unbox_Any, fieldType);
+                            else if (fieldType != typeof(object)) il.Emit(OpCodes.Castclass, fieldType);
+                            il.Emit(OpCodes.Stfld, field);
+                            break;
+                    }
+                }
+                il.Emit(OpCodes.Br, nextMember);
+
+                // node != null branch (with per-member try/catch matching ReadMembers)
+                il.MarkLabel(hasNode);
+                il.BeginExceptionBlock();
+                EmitReadStructMemberValue(il, m, i, field, fieldType, nodeLoc, layersLoc);
+                il.BeginCatchBlock(typeof(Exception));
+                il.Emit(OpCodes.Stloc, exLoc);
+                il.Emit(OpCodes.Ldtoken, type);
+                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                il.Emit(OpCodes.Ldstr, m.Name);
+                il.Emit(OpCodes.Ldloc, exLoc);
+                il.Emit(OpCodes.Call, s_LogFieldReadWarningMethod);
+                il.EndExceptionBlock();
+
+                il.MarkLabel(nextMember);
+            }
+
+            il.Emit(OpCodes.Ret);
+            return (StructReaderDelegate<T>)dm.CreateDelegate(typeof(StructReaderDelegate<T>));
+        }
+
+        static void EmitReadStructMemberValue(
+            ILGenerator il,
+            SerializedMember m,
+            int memberIndex,
+            FieldInfo field,
+            Type fieldType,
+            LocalBuilder nodeLoc,
+            LocalBuilder layersLoc)
+        {
+            switch (m.Shape)
+            {
+                case Shape.Bool:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Call, s_YNodeAsBoolMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.SByte:
+                case Shape.Byte:
+                case Shape.Short:
+                case Shape.UShort:
+                case Shape.Int:
+                case Shape.UInt:
+                case Shape.Long:
+                case Shape.Char:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldc_I8, 0L);
+                    il.Emit(OpCodes.Call, s_YNodeAsLongMethod);
+                    switch (m.Shape)
+                    {
+                        case Shape.SByte: il.Emit(OpCodes.Conv_I1); break;
+                        case Shape.Byte: il.Emit(OpCodes.Conv_U1); break;
+                        case Shape.Short: il.Emit(OpCodes.Conv_I2); break;
+                        case Shape.UShort:
+                        case Shape.Char: il.Emit(OpCodes.Conv_U2); break;
+                        case Shape.Int: il.Emit(OpCodes.Conv_I4); break;
+                        case Shape.UInt: il.Emit(OpCodes.Conv_U4); break;
+                    }
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.ULong:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_YNodeAsULongMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Float:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldc_R4, 0f);
+                    il.Emit(OpCodes.Call, s_YNodeAsFloatMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Double:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldc_R8, 0.0);
+                    il.Emit(OpCodes.Call, s_YNodeAsDoubleMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.String:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadStringNodeMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Enum:
+                {
+                    var code = Type.GetTypeCode(Enum.GetUnderlyingType(fieldType));
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    if (code == TypeCode.UInt64)
+                    {
+                        il.Emit(OpCodes.Call, s_YNodeAsULongMethod);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldc_I8, 0L);
+                        il.Emit(OpCodes.Call, s_YNodeAsLongMethod);
+                    }
+                    EmitEnumConvert(il, code);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                }
+                case Shape.UnityObject:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldtoken, fieldType);
+                    il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                    il.Emit(OpCodes.Ldstr, m.Name);
+                    il.Emit(OpCodes.Call, s_ReadUnityObjectFieldMethod);
+                    if (fieldType != typeof(Object)) il.Emit(OpCodes.Castclass, fieldType);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Vector2:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_YNodeAsVector2Method);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Vector3:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadVector3NodeMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Vector4:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_YNodeAsVector4Method);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Vector2Int:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadVector2IntMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Vector3Int:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadVector3IntMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Quaternion:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_YNodeAsQuaternionMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Color:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadColorZeroAlphaMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Color32:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadColor32Method);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Rect:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadRectMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.RectInt:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadRectIntMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Bounds:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadBoundsMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.BoundsInt:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadBoundsIntMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Matrix4x4:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadMatrix4x4Method);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.LayerMask:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadLayerMaskMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Hash128:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadHash128Method);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.PropertyName:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadPropertyNameMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.AnimationCurve:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadAnimationCurveMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Gradient:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadGradientMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.RectOffset:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Call, s_ReadRectOffsetMethod);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+                case Shape.Composite when CanFastReadStructInline(fieldType):
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldflda, field);
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                    il.Emit(OpCodes.Ldc_I4_1);
+                    il.Emit(OpCodes.Add);
+                    il.Emit(OpCodes.Ldloc, layersLoc);
+                    il.Emit(OpCodes.Ldstr, m.Name);
+                    il.Emit(OpCodes.Call, s_ReadNestedStructFieldGenericDef.MakeGenericMethod(fieldType));
+                    return;
+                default:
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_2);
+                    if (NeedsExistingValue(m.Shape))
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldfld, field);
+                        if (fieldType.IsValueType) il.Emit(OpCodes.Box, fieldType);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Ldnull);
+                    }
+                    il.Emit(OpCodes.Ldloc, nodeLoc);
+                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Ldc_I4, memberIndex);
+                    il.Emit(OpCodes.Ldelem_Ref);
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                    il.Emit(OpCodes.Ldloc, layersLoc);
+                    il.Emit(OpCodes.Call, s_ReadMemberValueFallbackMethod);
+                    if (fieldType.IsValueType) il.Emit(OpCodes.Unbox_Any, fieldType);
+                    else if (fieldType != typeof(object)) il.Emit(OpCodes.Castclass, fieldType);
+                    il.Emit(OpCodes.Stfld, field);
+                    return;
+            }
+        }
+
+        static object ReadStructArray<T>(YamlReader reader, YNode[] seqItems, int depth, YNode modLayers) where T : struct
+        {
+            int count = seqItems.Length;
+            if (count == 0) return Array.Empty<T>();
+            var arr = new T[count];
+            var type = typeof(T);
+            var members = SerializationRules.Members(type);
+            var fn = GetOrBuildStructReader<T>();
+            bool wasNested = reader.m_Nested, wasEngineOwned = reader.m_EngineOwned;
+            reader.m_Nested = true;
+            reader.m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
+            bool trackElementPath = reader.m_MissingOwner != null;
+            int nextDepth = depth + 1;
+            var layerItems = modLayers?.Kind == YKind.Seq ? modLayers.Items : null;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var item = seqItems[i];
+                    if (item == null || (item.Kind != YKind.Map && item.Kind != YKind.Null)) continue;
+                    var itemLayers = layerItems != null && i < layerItems.Length ? layerItems[i] : null;
+                    if (trackElementPath) (reader.m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = null, Index = i });
+                    try { fn(ref arr[i], item, reader, members, nextDepth, itemLayers); }
+                    finally { if (trackElementPath) reader.m_MissingPath.RemoveAt(reader.m_MissingPath.Count - 1); }
+                }
+            }
+            finally
+            {
+                reader.m_Nested = wasNested;
+                reader.m_EngineOwned = wasEngineOwned;
+            }
+            return arr;
+        }
+
+        static object ReadStructList<T>(YamlReader reader, YNode[] seqItems, int depth, YNode modLayers) where T : struct
+        {
+            int count = seqItems.Length;
+            var list = new List<T>(count);
+            if (count == 0) return list;
+            CollectionsMarshal.SetCount(list, count);
+            var type = typeof(T);
+            var members = SerializationRules.Members(type);
+            var fn = GetOrBuildStructReader<T>();
+            bool wasNested = reader.m_Nested, wasEngineOwned = reader.m_EngineOwned;
+            reader.m_Nested = true;
+            reader.m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
+            bool trackElementPath = reader.m_MissingOwner != null;
+            int nextDepth = depth + 1;
+            var layerItems = modLayers?.Kind == YKind.Seq ? modLayers.Items : null;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var item = seqItems[i];
+                    if (item == null || (item.Kind != YKind.Map && item.Kind != YKind.Null)) continue;
+                    var itemLayers = layerItems != null && i < layerItems.Length ? layerItems[i] : null;
+                    if (trackElementPath) (reader.m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = null, Index = i });
+                    try { fn(ref CollectionsMarshal.AsSpan(list)[i], item, reader, members, nextDepth, itemLayers); }
+                    finally { if (trackElementPath) reader.m_MissingPath.RemoveAt(reader.m_MissingPath.Count - 1); }
+                }
+            }
+            finally
+            {
+                reader.m_Nested = wasNested;
+                reader.m_EngineOwned = wasEngineOwned;
+            }
+            return list;
+        }
+
+        static object ReadEnumSeqArray<T>(YNode[] seqItems) where T : unmanaged
+        {
+            int count = seqItems.Length;
+            if (count == 0) return Array.Empty<T>();
+            var arr = new T[count];
+            int size = Unsafe.SizeOf<T>();
+            if (size == 4)
+            {
+                for (int i = 0; i < count; i++) { int v = (int)seqItems[i].AsLong(); arr[i] = Unsafe.As<int, T>(ref v); }
+            }
+            else if (size == 1)
+            {
+                for (int i = 0; i < count; i++) { byte v = (byte)seqItems[i].AsLong(); arr[i] = Unsafe.As<byte, T>(ref v); }
+            }
+            else if (size == 2)
+            {
+                for (int i = 0; i < count; i++) { short v = (short)seqItems[i].AsLong(); arr[i] = Unsafe.As<short, T>(ref v); }
+            }
+            else if (Enum.GetUnderlyingType(typeof(T)) == typeof(ulong))
+            {
+                for (int i = 0; i < count; i++) { ulong v = seqItems[i].AsULong(); arr[i] = Unsafe.As<ulong, T>(ref v); }
+            }
+            else
+            {
+                for (int i = 0; i < count; i++) { long v = seqItems[i].AsLong(); arr[i] = Unsafe.As<long, T>(ref v); }
+            }
+            return arr;
+        }
+
+        static object ReadEnumSeqList<T>(YNode[] seqItems) where T : unmanaged
+        {
+            int count = seqItems.Length;
+            var list = new List<T>(count);
+            if (count == 0) return list;
+            CollectionsMarshal.SetCount(list, count);
+            var span = CollectionsMarshal.AsSpan(list);
+            int size = Unsafe.SizeOf<T>();
+            if (size == 4)
+            {
+                for (int i = 0; i < count; i++) { int v = (int)seqItems[i].AsLong(); span[i] = Unsafe.As<int, T>(ref v); }
+            }
+            else if (size == 1)
+            {
+                for (int i = 0; i < count; i++) { byte v = (byte)seqItems[i].AsLong(); span[i] = Unsafe.As<byte, T>(ref v); }
+            }
+            else if (size == 2)
+            {
+                for (int i = 0; i < count; i++) { short v = (short)seqItems[i].AsLong(); span[i] = Unsafe.As<short, T>(ref v); }
+            }
+            else if (Enum.GetUnderlyingType(typeof(T)) == typeof(ulong))
+            {
+                for (int i = 0; i < count; i++) { ulong v = seqItems[i].AsULong(); span[i] = Unsafe.As<ulong, T>(ref v); }
+            }
+            else
+            {
+                for (int i = 0; i < count; i++) { long v = seqItems[i].AsLong(); span[i] = Unsafe.As<long, T>(ref v); }
+            }
+            return list;
+        }
+
+        static object ReadHexArrayTyped<T>(byte[] rawBytes, string hex) where T : unmanaged
+        {
+            if (typeof(T) == typeof(bool))
+            {
+                if (rawBytes != null)
+                {
+                    int n = rawBytes.Length;
+                    if (n == 0) return Array.Empty<bool>();
+                    var arr = new bool[n];
+                    for (int i = 0; i < n; i++) arr[i] = rawBytes[i] != 0;
+                    return arr;
+                }
+                else
+                {
+                    int n = (hex?.Length ?? 0) / 2;
+                    if (n == 0) return Array.Empty<bool>();
+                    var arr = new bool[n];
+                    var span = hex.AsSpan();
+                    for (int i = 0; i < n; i++)
+                        arr[i] = ((BuiltinReaders.HexNibble(span[i * 2]) << 4) | BuiltinReaders.HexNibble(span[i * 2 + 1])) != 0;
+                    return arr;
+                }
+            }
+            int size = Unsafe.SizeOf<T>();
+            if (rawBytes != null)
+            {
+                int count = rawBytes.Length / size;
+                if (count == 0) return Array.Empty<T>();
+                var arr = new T[count];
+                rawBytes.AsSpan(0, count * size).CopyTo(MemoryMarshal.AsBytes(arr.AsSpan()));
+                return arr;
+            }
+            else
+            {
+                int count = ((hex?.Length ?? 0) / 2) / size;
+                if (count == 0) return Array.Empty<T>();
+                var arr = new T[count];
+                BuiltinReaders.DecodeHexInto(hex.AsSpan(), MemoryMarshal.AsBytes(arr.AsSpan()));
+                return arr;
+            }
+        }
+
+        static object ReadHexListTyped<T>(byte[] rawBytes, string hex) where T : unmanaged
+        {
+            if (typeof(T) == typeof(bool))
+            {
+                if (rawBytes != null)
+                {
+                    int n = rawBytes.Length;
+                    var list = new List<bool>(n);
+                    if (n == 0) return list;
+                    CollectionsMarshal.SetCount(list, n);
+                    var dst = CollectionsMarshal.AsSpan(list);
+                    for (int i = 0; i < n; i++) dst[i] = rawBytes[i] != 0;
+                    return list;
+                }
+                else
+                {
+                    int n = (hex?.Length ?? 0) / 2;
+                    var list = new List<bool>(n);
+                    if (n == 0) return list;
+                    CollectionsMarshal.SetCount(list, n);
+                    var dst = CollectionsMarshal.AsSpan(list);
+                    var span = hex.AsSpan();
+                    for (int i = 0; i < n; i++)
+                        dst[i] = ((BuiltinReaders.HexNibble(span[i * 2]) << 4) | BuiltinReaders.HexNibble(span[i * 2 + 1])) != 0;
+                    return list;
+                }
+            }
+            int size = Unsafe.SizeOf<T>();
+            if (rawBytes != null)
+            {
+                int count = rawBytes.Length / size;
+                var list = new List<T>(count);
+                if (count == 0) return list;
+                CollectionsMarshal.SetCount(list, count);
+                rawBytes.AsSpan(0, count * size).CopyTo(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(list)));
+                return list;
+            }
+            else
+            {
+                int count = ((hex?.Length ?? 0) / 2) / size;
+                var list = new List<T>(count);
+                if (count == 0) return list;
+                CollectionsMarshal.SetCount(list, count);
+                BuiltinReaders.DecodeHexInto(hex.AsSpan(), MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(list)));
+                return list;
+            }
+        }
+
+        static object TryReadHexCollectionFast(YNode node, Type collectionType, Type elementType)
+        {
+            if (!BitConverter.IsLittleEndian || !RuntimeFeature.IsDynamicCodeSupported) return null;
+            if (!elementType.IsPrimitive && !elementType.IsEnum) return null;
+            var rawBytes = node.RawBytes;
+            var hex = rawBytes == null ? node.AsString() : null;
+            if (collectionType.IsArray)
+            {
+                if (!s_HexArrayReaders.TryGetValue(elementType, out var fn))
+                {
+                    fn = (Func<byte[], string, object>)s_ReadHexArrayGenericDef
+                        .MakeGenericMethod(elementType)
+                        .CreateDelegate(typeof(Func<byte[], string, object>));
+                    s_HexArrayReaders.AddOrUpdate(elementType, fn);
+                }
+                return fn(rawBytes, hex);
+            }
+            else
+            {
+                if (!s_HexListReaders.TryGetValue(elementType, out var fn))
+                {
+                    fn = (Func<byte[], string, object>)s_ReadHexListGenericDef
+                        .MakeGenericMethod(elementType)
+                        .CreateDelegate(typeof(Func<byte[], string, object>));
+                    s_HexListReaders.AddOrUpdate(elementType, fn);
+                }
+                return fn(rawBytes, hex);
+            }
         }
 
         static Array CreateEmptyArray(Type elementType)
@@ -1350,7 +2457,7 @@ namespace Unbound.Runtime
             return _ => (IList)Activator.CreateInstance(listType);
         }
 
-        static object TryReadTypedSeqCollection(YNode[] seqItems, Type collectionType)
+        object TryReadTypedSeqCollection(YNode[] seqItems, Type collectionType, Type elementType, Shape elementShape, int depth, YNode modLayers)
         {
             int count = seqItems.Length;
             if (collectionType.IsArray)
@@ -1419,6 +2526,18 @@ namespace Unbound.Runtime
                     for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsVector4();
                     return arr;
                 }
+                if (collectionType == typeof(Vector2Int[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Vector2Int>() : new Vector2Int[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadVector2Int(seqItems[i]);
+                    return arr;
+                }
+                if (collectionType == typeof(Vector3Int[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Vector3Int>() : new Vector3Int[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadVector3Int(seqItems[i]);
+                    return arr;
+                }
                 if (collectionType == typeof(Quaternion[]))
                 {
                     var arr = count == 0 ? Array.Empty<Quaternion>() : new Quaternion[count];
@@ -1428,8 +2547,54 @@ namespace Unbound.Runtime
                 if (collectionType == typeof(Color[]))
                 {
                     var arr = count == 0 ? Array.Empty<Color>() : new Color[count];
-                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f);
+                    for (int i = 0; i < count; i++) arr[i] = ReadColorZeroAlpha(seqItems[i]);
                     return arr;
+                }
+                if (collectionType == typeof(Color32[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Color32>() : new Color32[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadColor32(seqItems[i]);
+                    return arr;
+                }
+                if (collectionType == typeof(Rect[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Rect>() : new Rect[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadRect(seqItems[i]);
+                    return arr;
+                }
+                if (collectionType == typeof(Bounds[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Bounds>() : new Bounds[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadBounds(seqItems[i]);
+                    return arr;
+                }
+                if (collectionType == typeof(Matrix4x4[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[count];
+                    for (int i = 0; i < count; i++) arr[i] = ReadMatrix4x4(seqItems[i]);
+                    return arr;
+                }
+                if (elementShape == Shape.Enum && RuntimeFeature.IsDynamicCodeSupported)
+                {
+                    if (!s_EnumArrayReaders.TryGetValue(elementType, out var fn))
+                    {
+                        fn = (Func<YNode[], object>)s_ReadEnumArrayGenericDef
+                            .MakeGenericMethod(elementType)
+                            .CreateDelegate(typeof(Func<YNode[], object>));
+                        s_EnumArrayReaders.AddOrUpdate(elementType, fn);
+                    }
+                    return fn(seqItems);
+                }
+                if (elementShape == Shape.Composite && CanFastReadStructCollection(elementType))
+                {
+                    if (!s_StructArrayReaders.TryGetValue(elementType, out var fn))
+                    {
+                        fn = (Func<YamlReader, YNode[], int, YNode, object>)s_ReadStructArrayGenericDef
+                            .MakeGenericMethod(elementType)
+                            .CreateDelegate(typeof(Func<YamlReader, YNode[], int, YNode, object>));
+                        s_StructArrayReaders.AddOrUpdate(elementType, fn);
+                    }
+                    return fn(this, seqItems, depth, modLayers);
                 }
                 return null;
             }
@@ -1473,11 +2638,63 @@ namespace Unbound.Runtime
                 for (int i = 0; i < count; i++) list.Add(seqItems[i].AsVector3());
                 return list;
             }
+            if (collectionType == typeof(List<Vector4>))
+            {
+                var list = new List<Vector4>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsVector4());
+                return list;
+            }
+            if (collectionType == typeof(List<Quaternion>))
+            {
+                var list = new List<Quaternion>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsQuaternion());
+                return list;
+            }
             if (collectionType == typeof(List<Color>))
             {
                 var list = new List<Color>(count);
-                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f));
+                for (int i = 0; i < count; i++) list.Add(ReadColorZeroAlpha(seqItems[i]));
                 return list;
+            }
+            if (collectionType == typeof(List<Color32>))
+            {
+                var list = new List<Color32>(count);
+                for (int i = 0; i < count; i++) list.Add(ReadColor32(seqItems[i]));
+                return list;
+            }
+            if (collectionType == typeof(List<Rect>))
+            {
+                var list = new List<Rect>(count);
+                for (int i = 0; i < count; i++) list.Add(ReadRect(seqItems[i]));
+                return list;
+            }
+            if (collectionType == typeof(List<Matrix4x4>))
+            {
+                var list = new List<Matrix4x4>(count);
+                for (int i = 0; i < count; i++) list.Add(ReadMatrix4x4(seqItems[i]));
+                return list;
+            }
+            if (elementShape == Shape.Enum && RuntimeFeature.IsDynamicCodeSupported)
+            {
+                if (!s_EnumListReaders.TryGetValue(elementType, out var fn))
+                {
+                    fn = (Func<YNode[], object>)s_ReadEnumListGenericDef
+                        .MakeGenericMethod(elementType)
+                        .CreateDelegate(typeof(Func<YNode[], object>));
+                    s_EnumListReaders.AddOrUpdate(elementType, fn);
+                }
+                return fn(seqItems);
+            }
+            if (elementShape == Shape.Composite && CanFastReadStructCollection(elementType))
+            {
+                if (!s_StructListReaders.TryGetValue(elementType, out var fn))
+                {
+                    fn = (Func<YamlReader, YNode[], int, YNode, object>)s_ReadStructListGenericDef
+                        .MakeGenericMethod(elementType)
+                        .CreateDelegate(typeof(Func<YamlReader, YNode[], int, YNode, object>));
+                    s_StructListReaders.AddOrUpdate(elementType, fn);
+                }
+                return fn(this, seqItems, depth, modLayers);
             }
             return null;
         }
@@ -1489,10 +2706,9 @@ namespace Unbound.Runtime
             bool hexElement = (elementShape <= Shape.Double && elementShape >= Shape.Bool) || elementShape == Shape.Char || elementShape == Shape.Enum;
             if (node.Kind == YKind.Scalar && hexElement)
             {
-                // Arrays of primitives and enums may be written as one hex string of their
-                // little-endian bytes (or pre-decoded directly into RawBytes by YBinary). Avoid
-                // allocating `T[]` via `Array.CreateInstance` when deserializing `List<T>` so
-                // NativeAOT builds without `TEnum[]` metadata succeed.
+                if (TryReadHexCollectionFast(node, collectionType, elementType) is { } fastHex)
+                    return fastHex;
+                // Fallback for NativeAOT / big-endian.
                 var values = node.RawBytes != null
                     ? BuiltinReaders.HexArray(node.RawBytes, elementType, typedArray: collectionType.IsArray)
                     : BuiltinReaders.HexArray(node.AsString(), elementType, typedArray: collectionType.IsArray);
@@ -1511,7 +2727,7 @@ namespace Unbound.Runtime
             else
             {
                 var seqItems = node.Kind == YKind.Seq ? node.Items : Array.Empty<YNode>();
-                if (TryReadTypedSeqCollection(seqItems, collectionType) is { } fast)
+                if (TryReadTypedSeqCollection(seqItems, collectionType, elementType, elementShape, depth, modLayers) is { } fast)
                     return fast;
                 count = seqItems.Length;
                 items = null;
@@ -2543,25 +3759,55 @@ namespace Unbound.Runtime
 
     internal static class BuiltinReaders
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Keyframe KeyframeFromNode(YNode k)
+        {
+            var key = new Keyframe(
+                k.Float("time", 0f),
+                k.Float("value", 0f),
+                k.Float("inSlope", 0f),
+                k.Float("outSlope", 0f),
+                k.Float("inWeight", 1f / 3f),
+                k.Float("outWeight", 1f / 3f));
+            key.weightedMode = (WeightedMode)(int)k.Float("weightedMode", 0f);
+#pragma warning disable CS0618
+            key.tangentMode = (int)k.Float("tangentMode", 0f);
+#pragma warning restore CS0618
+            return key;
+        }
+
         internal static AnimationCurve AnimationCurve(YNode node)
         {
-            var keys = new List<Keyframe>();
-            foreach (var k in node.Get("m_Curve")?.Seq() ?? Array.Empty<YNode>())
-                keys.Add(Keyframe(k.Float));
-            var curve = AnimationCurve(keys, node.Int("m_PreInfinity", 2), node.Int("m_PostInfinity", 2));
-            curve.m_RotationOrder = node.Int("m_RotationOrder", 4);
+            var seq = node.Get("m_Curve");
+            var items = seq != null && seq.Kind == YKind.Seq ? seq.Items : Array.Empty<YNode>();
+            var keys = items.Length == 0 ? Array.Empty<Keyframe>() : new Keyframe[items.Length];
+            for (int i = 0; i < items.Length; i++)
+                keys[i] = KeyframeFromNode(items[i]);
+            var curve = new AnimationCurve(keys)
+            {
+                preWrapMode = WrapModeOf(node.Int("m_PreInfinity", 2)),
+                postWrapMode = WrapModeOf(node.Int("m_PostInfinity", 2)),
+                m_RotationOrder = node.Int("m_RotationOrder", 4),
+            };
             return curve;
         }
 
         internal static AnimationCurve AnimationCurveMeta(YNode node)
         {
-            YNode Field(string key) => node.Get(SerializationRules.MetaName(key)) ?? node.Get(key);
-            int IntField(string key, int fallback) => Field(key) is YNode f ? f.AsInt(fallback) : fallback;
-            var keys = new List<Keyframe>();
-            foreach (var k in Field("m_Curve")?.Seq() ?? Array.Empty<YNode>())
-                keys.Add(Keyframe(k.Float));
-            var curve = AnimationCurve(keys, IntField("m_PreInfinity", 2), IntField("m_PostInfinity", 2));
-            curve.m_RotationOrder = IntField("m_RotationOrder", 4);
+            var seq = node.Get("curve") ?? node.Get("m_Curve");
+            var items = seq != null && seq.Kind == YKind.Seq ? seq.Items : Array.Empty<YNode>();
+            var keys = items.Length == 0 ? Array.Empty<Keyframe>() : new Keyframe[items.Length];
+            for (int i = 0; i < items.Length; i++)
+                keys[i] = KeyframeFromNode(items[i]);
+            int pre = (node.Get("preInfinity") ?? node.Get("m_PreInfinity")) is YNode pf ? pf.AsInt(2) : 2;
+            int post = (node.Get("postInfinity") ?? node.Get("m_PostInfinity")) is YNode qf ? qf.AsInt(2) : 2;
+            int rot = (node.Get("rotationOrder") ?? node.Get("m_RotationOrder")) is YNode rf ? rf.AsInt(4) : 4;
+            var curve = new AnimationCurve(keys)
+            {
+                preWrapMode = WrapModeOf(pre),
+                postWrapMode = WrapModeOf(post),
+                m_RotationOrder = rot,
+            };
             return curve;
         }
 
@@ -2592,10 +3838,51 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static Gradient Gradient(YNode node) => Gradient(node.Int, node.Color);
+        internal static Gradient Gradient(YNode node)
+        {
+            int colorCount = Math.Clamp(node.Int("m_NumColorKeys", 2), 0, BuiltinLayout.GradientSlots);
+            int alphaCount = Math.Clamp(node.Int("m_NumAlphaKeys", 2), 0, BuiltinLayout.GradientSlots);
+            var g = new Gradient();
+            for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
+            {
+                Color defaultColor = i < 2 ? UnityEngine.Color.white : default;
+                int defaultTime = i == 1 ? 65535 : 0;
+                Color stored = node.Color(BuiltinLayout.GradientKeyNames[i], defaultColor);
+                ushort ctime = (ushort)Math.Clamp(node.Int(BuiltinLayout.GradientCTimeNames[i], defaultTime), 0, 65535);
+                ushort atime = (ushort)Math.Clamp(node.Int(BuiltinLayout.GradientATimeNames[i], defaultTime), 0, 65535);
+                g.SetRawSlot(i, stored, ctime, atime);
+            }
+            g.SetRawCountsAndMetadata(
+                colorCount,
+                alphaCount,
+                (GradientMode)node.Int("m_Mode", 0),
+                (ColorSpace)node.Int("m_ColorSpace", (int)ColorSpace.Uninitialized));
+            return g;
+        }
 
-        internal static Gradient GradientMeta(YNode node) =>
-            Gradient((key, fallback) => (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) is YNode f ? f.AsInt(fallback) : fallback, node.Color);
+        internal static Gradient GradientMeta(YNode node)
+        {
+            static int MetaInt(YNode n, string metaKey, string key, int fallback) =>
+                (n.Get(metaKey) ?? n.Get(key)) is YNode f ? f.AsInt(fallback) : fallback;
+            int colorCount = Math.Clamp(MetaInt(node, "numColorKeys", "m_NumColorKeys", 2), 0, BuiltinLayout.GradientSlots);
+            int alphaCount = Math.Clamp(MetaInt(node, "numAlphaKeys", "m_NumAlphaKeys", 2), 0, BuiltinLayout.GradientSlots);
+            var g = new Gradient();
+            for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
+            {
+                Color defaultColor = i < 2 ? UnityEngine.Color.white : default;
+                int defaultTime = i == 1 ? 65535 : 0;
+                Color stored = node.Color(BuiltinLayout.GradientKeyNames[i], defaultColor);
+                ushort ctime = (ushort)Math.Clamp(node.Int(BuiltinLayout.GradientCTimeNames[i], defaultTime), 0, 65535);
+                ushort atime = (ushort)Math.Clamp(node.Int(BuiltinLayout.GradientATimeNames[i], defaultTime), 0, 65535);
+                g.SetRawSlot(i, stored, ctime, atime);
+            }
+            g.SetRawCountsAndMetadata(
+                colorCount,
+                alphaCount,
+                (GradientMode)MetaInt(node, "mode", "m_Mode", 0),
+                (ColorSpace)MetaInt(node, "colorSpace", "m_ColorSpace", (int)ColorSpace.Uninitialized));
+            return g;
+        }
 
         /// <summary>A gradient from its stored members (the same in YAML and JSON text):
         /// `key0`..`key7`, whose colours are the colour keys' and whose alphas the alpha keys',
@@ -2625,6 +3912,22 @@ namespace Unbound.Runtime
             return g;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int HexNibble(char c)
+        {
+            int d = c - '0';
+            if ((uint)d <= 9) return d;
+            int u = (c | 0x20) - 'a';
+            if ((uint)u <= 5) return u + 10;
+            throw new FormatException($"Invalid hex character '{c}'.");
+        }
+
+        internal static void DecodeHexInto(ReadOnlySpan<char> hex, Span<byte> dest)
+        {
+            for (int i = 0; i < dest.Length; i++)
+                dest[i] = (byte)((HexNibble(hex[i * 2]) << 4) | HexNibble(hex[i * 2 + 1]));
+        }
+
         internal static IList HexArray(string hex, Type elementType, bool typedArray = true)
         {
             var stored = elementType.IsEnum ? Enum.GetUnderlyingType(elementType) : elementType;
@@ -2638,10 +3941,18 @@ namespace Unbound.Runtime
                 _ => System.Runtime.InteropServices.Marshal.SizeOf(stored),
             };
             int count = hex.Length / 2 / size;
-            var bytes = new byte[count * size];
-            for (int i = 0; i < bytes.Length; i++)
-                bytes[i] = byte.Parse(hex.AsSpan(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-            return HexArrayFromBytes(bytes, elementType, stored, code, size, typedArray);
+            int byteLen = count * size;
+            var pooled = byteLen > 0 ? System.Buffers.ArrayPool<byte>.Shared.Rent(byteLen) : null;
+            try
+            {
+                var span = byteLen > 0 ? pooled.AsSpan(0, byteLen) : Span<byte>.Empty;
+                DecodeHexInto(hex.AsSpan(), span);
+                return HexArrayFromSpan(span, elementType, stored, code, size, typedArray);
+            }
+            finally
+            {
+                if (pooled != null) System.Buffers.ArrayPool<byte>.Shared.Return(pooled);
+            }
         }
 
         internal static Array HexArray(byte[] rawBytes, Type elementType, bool typedArray = true)
@@ -2656,19 +3967,20 @@ namespace Unbound.Runtime
                 TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double => 8,
                 _ => System.Runtime.InteropServices.Marshal.SizeOf(stored),
             };
-            return HexArrayFromBytes(rawBytes ?? Array.Empty<byte>(), elementType, stored, code, size, typedArray);
+            var span = rawBytes != null ? rawBytes.AsSpan() : ReadOnlySpan<byte>.Empty;
+            return HexArrayFromSpan(span, elementType, stored, code, size, typedArray);
         }
 
-        static Array HexArrayFromBytes(byte[] bytes, Type elementType, Type stored, TypeCode code, int size, bool typedArray)
+        static Array HexArrayFromSpan(ReadOnlySpan<byte> bytes, Type elementType, Type stored, TypeCode code, int size, bool typedArray)
         {
             int count = size > 0 ? bytes.Length / size : 0;
             int byteCount = count * size;
             if (!typedArray)
             {
-                var boxed = new object[count];
+                var boxed = count == 0 ? Array.Empty<object>() : new object[count];
                 for (int i = 0; i < count; i++)
                 {
-                    var span = bytes.AsSpan(i * size, size);
+                    var span = bytes.Slice(i * size, size);
                     object raw = code switch
                     {
                         TypeCode.Boolean => span[0] != 0,
@@ -2692,17 +4004,23 @@ namespace Unbound.Runtime
             var array = Array.CreateInstance(elementType, count);
             if (stored == typeof(bool))
             {
-                for (int i = 0; i < count; i++) array.SetValue(bytes[i] != 0, i);
+                var bools = (bool[])array;
+                for (int i = 0; i < count; i++) bools[i] = bytes[i] != 0;
             }
             else if (elementType.IsEnum)
             {
-                var raw = Array.CreateInstance(stored, count);
-                Buffer.BlockCopy(bytes, 0, raw, 0, byteCount);
-                for (int i = 0; i < count; i++) array.SetValue(Enum.ToObject(elementType, raw.GetValue(i)), i);
+                if (count > 0)
+                {
+                    var raw = Array.CreateInstance(stored, count);
+                    var tmp = bytes.Slice(0, byteCount).ToArray();
+                    Buffer.BlockCopy(tmp, 0, raw, 0, byteCount);
+                    for (int i = 0; i < count; i++) array.SetValue(Enum.ToObject(elementType, raw.GetValue(i)), i);
+                }
             }
-            else
+            else if (count > 0)
             {
-                Buffer.BlockCopy(bytes, 0, array, 0, byteCount);
+                var dstBytes = MemoryMarshal.CreateSpan(ref MemoryMarshal.GetArrayDataReference(array), byteCount);
+                bytes.Slice(0, byteCount).CopyTo(dstBytes);
             }
             return array;
         }
