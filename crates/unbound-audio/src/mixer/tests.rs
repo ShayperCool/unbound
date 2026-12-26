@@ -6339,3 +6339,220 @@ fn lossless_pcm16_compaction_halves_ram_is_bit_exact_and_promotes_on_non_i16_wri
     assert!(m.unload_clip_samples(1).0);
     assert_eq!(m.clip_memory(), (1, 0));
 }
+
+#[test]
+fn hotpath_bench_64_spatial_sources_with_play_one_shot_bursts() {
+    use std::time::Instant;
+
+    let mut mixer = Mixer::new(MixerConfig::default());
+    // 1s looping mono clip (48kHz) + 0.25s mono SFX clip (PCM16 compact & f32).
+    let loop_samples: Vec<f32> = (0..48_000)
+        .map(|i| ((i as f32) * 0.01).sin() * 0.1)
+        .collect();
+    let sfx_samples: Vec<f32> = (0..12_000)
+        .map(|i| ((i as f32) * 0.04).sin() * 0.15)
+        .collect();
+    mixer.add_clip(1, Clip::new(1, 48_000, loop_samples));
+    mixer.add_clip(2, Clip::new(1, 48_000, sfx_samples));
+
+    const SOURCE_COUNT: u64 = 64;
+    for s in 1..=SOURCE_COUNT {
+        source_with(&mut mixer, s, 1, |p| {
+            p.flags |= source_flags::LOOP;
+            p.spatial_blend = 1.0;
+            p.volume = 0.7;
+            p.pitch = 1.0;
+            p.position = Vector3 {
+                x: (s as f32 - 32.0) * 0.5,
+                y: 0.0,
+                z: 3.0 + (s % 8) as f32,
+            };
+        });
+        play(&mut mixer, s, command::PLAY, 0.0);
+    }
+
+    let mut output = vec![0.0f32; 256 * 2];
+
+    let mut run_frame = |frame: usize| {
+        let phase = (frame & 63) as f32 * 0.015;
+        for s in 1..=SOURCE_COUNT {
+            let mut params = SourceParams {
+                clip: 1,
+                flags: source_flags::LOOP,
+                spatial_blend: 1.0,
+                volume: 0.6 + 0.1 * (((frame + s as usize) & 3) as f32),
+                pitch: 1.0,
+                position: Vector3 {
+                    x: (s as f32 - 32.0) * 0.5 + phase,
+                    y: 0.0,
+                    z: 3.0 + (s % 8) as f32,
+                },
+                ..Default::default()
+            };
+            // Every 4th source has non-unity pitch to exercise both unity and resampled paths.
+            if (s & 3) == 0 {
+                params.pitch = 1.05;
+            }
+            assert_eq!(mixer.update_source(s, params), 0);
+        }
+        let start = (frame * 8) % (SOURCE_COUNT as usize);
+        for k in 0..8 {
+            let handle = ((start + k) % (SOURCE_COUNT as usize) + 1) as u64;
+            assert!(mixer.command(
+                handle,
+                &AudioSourceCommand {
+                    kind: command::PLAY_ONE_SHOT,
+                    clip: 2,
+                    volume_scale: 0.75,
+                    ..Default::default()
+                },
+            ));
+        }
+        // ~16.6ms frame at 48kHz ≈ 3 blocks of 256 frames (768 frames).
+        for _ in 0..3 {
+            mixer.render(&mut output, 2);
+        }
+    };
+
+    for i in 0..20 {
+        run_frame(i);
+    }
+
+    const SAMPLES: usize = 15;
+    const FRAMES_PER_SAMPLE: usize = 16;
+    let mut us_samples = [0.0f64; SAMPLES];
+    for sample in &mut us_samples {
+        let t0 = Instant::now();
+        for f in 0..FRAMES_PER_SAMPLE {
+            run_frame(100 + f);
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        *sample = elapsed_us / (FRAMES_PER_SAMPLE as f64);
+    }
+    us_samples.sort_by(|a, b| a.total_cmp(b));
+    let median_us = us_samples[SAMPLES / 2];
+    eprintln!(
+        "[RUST BENCH - Audio Mixer 64 3D Sources + 8 OneShots/f + 3x256 Render] median: {median_us:.2} us/f"
+    );
+    assert!(output.iter().any(|&v| v.abs() > 1e-4));
+    assert_eq!(mixer.playing_sources(), SOURCE_COUNT as usize);
+}
+
+#[test]
+fn hotpath_bench_64_measured_spatial_sources_zero_rt_allocs() {
+    use std::time::Instant;
+
+    let mut mixer = Mixer::new(MixerConfig {
+        sample_rate: 48_000,
+        buffer_size: 1024,
+        real_voices: 64,
+        ..Default::default()
+    });
+
+    // Exercise mono f32, stereo f32, and mono exact-PCM16 clips on the measured 6000.0 path.
+    let loop_mono: Vec<f32> = (0..48_000)
+        .map(|i| ((i as f32) * 0.01).sin() * 0.1)
+        .collect();
+    let loop_stereo: Vec<f32> = (0..48_000 * 2)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.1)
+        .collect();
+    let sfx_pcm16: Vec<f32> = (0..12_000)
+        .map(|i| (((i % 256) as i16 - 128) as f32 * 128.0) / 32768.0)
+        .collect();
+    mixer.add_clip(1, Clip::new(1, 48_000, loop_mono));
+    mixer.add_clip(2, Clip::new(2, 48_000, loop_stereo));
+    mixer.add_clip_pcm(
+        3,
+        Clip::unloaded(1, 48_000, 12_000),
+        prepare_clip_pcm(sfx_pcm16),
+    );
+
+    const SOURCE_COUNT: u64 = 64;
+    let base_flags =
+        source_flags::LOOP | source_flags::SPATIAL_STEREO | source_flags::DECODED_RESAMPLING;
+    for s in 1..=SOURCE_COUNT {
+        let clip_id = if (s & 1) == 0 { 2 } else { 1 };
+        source_with(&mut mixer, s, clip_id, |p| {
+            p.flags = base_flags;
+            p.spatial_blend = 1.0;
+            p.volume = 0.7;
+            p.pitch = if (s & 3) == 0 { 1.05 } else { 1.0 };
+            p.position = Vector3 {
+                x: (s as f32 - 32.0) * 0.5,
+                y: 0.0,
+                z: 3.0 + (s % 8) as f32,
+            };
+        });
+        play(&mut mixer, s, command::PLAY, 0.0);
+    }
+
+    let mut output = vec![0.0f32; 256 * 2];
+    let mut run_frame = |frame: usize| {
+        let phase = (frame & 63) as f32 * 0.015;
+        for s in 1..=SOURCE_COUNT {
+            let clip_id = if (s & 1) == 0 { 2 } else { 1 };
+            let params = SourceParams {
+                clip: clip_id,
+                flags: base_flags,
+                spatial_blend: 1.0,
+                volume: 0.6 + 0.1 * (((frame + s as usize) & 3) as f32),
+                pitch: if (s & 3) == 0 { 1.05 } else { 1.0 },
+                position: Vector3 {
+                    x: (s as f32 - 32.0) * 0.5 + phase,
+                    y: 0.0,
+                    z: 3.0 + (s % 8) as f32,
+                },
+                ..Default::default()
+            };
+            assert_eq!(mixer.update_source(s, params), 0);
+        }
+        let start = (frame * 8) % (SOURCE_COUNT as usize);
+        for k in 0..8 {
+            let handle = ((start + k) % (SOURCE_COUNT as usize) + 1) as u64;
+            assert!(mixer.command(
+                handle,
+                &AudioSourceCommand {
+                    kind: command::PLAY_ONE_SHOT,
+                    clip: 3,
+                    volume_scale: 0.75,
+                    ..Default::default()
+                },
+            ));
+        }
+        for _ in 0..3 {
+            mixer.render(&mut output, 2);
+        }
+    };
+
+    for i in 0..24 {
+        run_frame(i);
+    }
+
+    const SAMPLES: usize = 15;
+    const FRAMES_PER_SAMPLE: usize = 16;
+    let mut us_samples = [0.0f64; SAMPLES];
+    for sample in &mut us_samples {
+        let t0 = Instant::now();
+        for f in 0..FRAMES_PER_SAMPLE {
+            run_frame(100 + f);
+        }
+        *sample = t0.elapsed().as_secs_f64() * 1_000_000.0 / (FRAMES_PER_SAMPLE as f64);
+    }
+    us_samples.sort_by(|a, b| a.total_cmp(b));
+    let median_us = us_samples[SAMPLES / 2];
+    eprintln!(
+        "[RUST BENCH - Audio Mixer 64 Measured 3D Sources + 8 PCM16 OneShots/f + 3x256 Render] median: {median_us:.2} us/f"
+    );
+
+    // Verify steady-state render blocks perform zero heap allocations.
+    crate::tests::allocations::start();
+    for _ in 0..3 {
+        mixer.render(&mut output, 2);
+    }
+    let render_allocs = crate::tests::allocations::finish();
+    assert_eq!(render_allocs, 0);
+
+    assert!(output.iter().all(|v| v.is_finite()));
+    assert!(output.iter().any(|&v| v.abs() > 1e-4));
+    assert_eq!(mixer.playing_sources(), SOURCE_COUNT as usize);
+}
