@@ -62,7 +62,7 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall : BaseInvokableCall
     {
-        UnityAction Delegate;
+        event UnityAction Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
             Delegate = (UnityAction)System.Delegate.CreateDelegate(typeof(UnityAction), target, theFunction);
@@ -89,7 +89,7 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1> : BaseInvokableCall
     {
-        protected UnityAction<T1> Delegate;
+        protected event UnityAction<T1> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
             Delegate = (UnityAction<T1>)System.Delegate.CreateDelegate(typeof(UnityAction<T1>), target, theFunction);
@@ -118,7 +118,7 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2> : BaseInvokableCall
     {
-        protected UnityAction<T1, T2> Delegate;
+        protected event UnityAction<T1, T2> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
             Delegate = (UnityAction<T1, T2>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2>), target, theFunction);
@@ -148,7 +148,7 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2, T3> : BaseInvokableCall
     {
-        protected UnityAction<T1, T2, T3> Delegate;
+        protected event UnityAction<T1, T2, T3> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
             Delegate = (UnityAction<T1, T2, T3>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3>), target, theFunction);
@@ -179,7 +179,7 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2, T3, T4> : BaseInvokableCall
     {
-        protected UnityAction<T1, T2, T3, T4> Delegate;
+        protected event UnityAction<T1, T2, T3, T4> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
             Delegate = (UnityAction<T1, T2, T3, T4>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3, T4>), target, theFunction);
