@@ -436,64 +436,48 @@ impl SurgicalSync {
             fs::create_dir_all(&parent)?;
         }
 
-        // 2c. Write changed files in parallel when no two planned paths share a file/dir prefix
-        //     (keys came from a BTreeMap, so sorted adjacent check catches any prefix collision).
-        let has_prefix_collision = to_write.windows(2).any(|w| {
-            let a = &w[0].0;
-            let b = &w[1].0;
-            b.len() > a.len() && b.starts_with(a.as_str()) && b.as_bytes()[a.len()] == b'/'
-        });
+        // 2c. Write changed files in parallel when no planned file path is also an ancestor
+        //     directory of another planned file (checking all ancestor prefixes handles
+        //     non-adjacent ASCII ordering such as `["a", "a.txt", "a/b"]` where `'.' < '/'`).
+        let mut ancestor_dirs: BTreeSet<&str> = BTreeSet::new();
+        for (rel, _, _, _) in &to_write {
+            let mut cur = rel.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if !ancestor_dirs.insert(parent) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        let has_prefix_collision = to_write
+            .iter()
+            .any(|(rel, _, _, _)| ancestor_dirs.contains(rel.as_str()));
+        let write_one = |(rel, src, hash, len): (String, PlannedSource, String, u64)| {
+            let dest = root_ref.join(&rel);
+            match src {
+                PlannedSource::Bytes { data, .. } => {
+                    atomic_write_bytes(&dest, &data)?;
+                }
+                PlannedSource::File { path, .. } => {
+                    atomic_copy_file(&path, &dest)?;
+                }
+            }
+            let written_meta = fs::metadata(&dest)
+                .with_context(|| format!("stat synced file {}", dest.display()))?;
+            Ok((
+                rel,
+                FileRecord {
+                    hash,
+                    len,
+                    mtime_nanos: mtime_nanos(&written_meta),
+                },
+            ))
+        };
         let written_records: Vec<Result<(String, FileRecord)>> =
             if !has_prefix_collision && to_write.len() >= 2 {
-                to_write
-                    .into_par_iter()
-                    .map(|(rel, src, hash, len)| {
-                        let dest = root_ref.join(&rel);
-                        match src {
-                            PlannedSource::Bytes { data, .. } => {
-                                atomic_write_bytes(&dest, &data)?;
-                            }
-                            PlannedSource::File { path, .. } => {
-                                atomic_copy_file(&path, &dest)?;
-                            }
-                        }
-                        let written_meta = fs::metadata(&dest)
-                            .with_context(|| format!("stat synced file {}", dest.display()))?;
-                        Ok((
-                            rel,
-                            FileRecord {
-                                hash,
-                                len,
-                                mtime_nanos: mtime_nanos(&written_meta),
-                            },
-                        ))
-                    })
-                    .collect()
+                to_write.into_par_iter().map(write_one).collect()
             } else {
-                to_write
-                    .into_iter()
-                    .map(|(rel, src, hash, len)| {
-                        let dest = root_ref.join(&rel);
-                        match src {
-                            PlannedSource::Bytes { data, .. } => {
-                                atomic_write_bytes(&dest, &data)?;
-                            }
-                            PlannedSource::File { path, .. } => {
-                                atomic_copy_file(&path, &dest)?;
-                            }
-                        }
-                        let written_meta = fs::metadata(&dest)
-                            .with_context(|| format!("stat synced file {}", dest.display()))?;
-                        Ok((
-                            rel,
-                            FileRecord {
-                                hash,
-                                len,
-                                mtime_nanos: mtime_nanos(&written_meta),
-                            },
-                        ))
-                    })
-                    .collect()
+                to_write.into_iter().map(write_one).collect()
             };
         for item in written_records {
             let (rel, rec) = item?;
@@ -731,17 +715,21 @@ fn atomic_copy_file_and_hash(src: &Path, dst: &Path) -> Result<String> {
         dst.file_name().and_then(|n| n.to_str()).unwrap_or("copy"),
         unique_tmp_suffix()
     ));
-    let mut reader =
-        File::open(src).with_context(|| format!("opening {} for copy+hash", src.display()))?;
-    let mut writer = BufWriter::with_capacity(
-        256 * 1024,
-        File::create(&tmp).with_context(|| format!("creating temp copy {}", tmp.display()))?,
-    );
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
     let copy_res: Result<()> = (|| {
+        let mut reader =
+            File::open(src).with_context(|| format!("opening {} for copy+hash", src.display()))?;
+        let mut writer = BufWriter::with_capacity(
+            256 * 1024,
+            File::create(&tmp).with_context(|| format!("creating temp copy {}", tmp.display()))?,
+        );
+        let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = reader.read(&mut buf)?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 break;
             }
@@ -755,7 +743,6 @@ fn atomic_copy_file_and_hash(src: &Path, dst: &Path) -> Result<String> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    drop(writer);
     fs::rename(&tmp, dst).with_context(|| {
         let _ = fs::remove_file(&tmp);
         format!("renaming {} -> {}", tmp.display(), dst.display())
@@ -951,7 +938,7 @@ pub fn package_apk_incremental(
             }
 
             // Compress multi-file batches in parallel using ZipFileBuilder (LPT: largest first).
-            // Single files stream directly into ZipWriter without buffering the compressed blob.
+            // Single files write directly into ZipWriter without buffering the compressed blob.
             let mut prepared_map: HashMap<usize, PreparedZipFile> = HashMap::new();
             if batch_compress_indices.len() >= 2 {
                 batch_compress_indices.sort_by(|&a, &b| {

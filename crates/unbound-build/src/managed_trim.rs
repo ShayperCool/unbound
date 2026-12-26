@@ -467,75 +467,167 @@ pub fn scan_yaml_class_ids(bytes: &[u8], out: &mut BTreeSet<i32>) {
 /// Fast O(1) PE/CLI header check returning `true` when `data` is a managed PE image with a
 /// non-empty ReadyToRun `ManagedNativeHeader` directory (CLI header offset +68).
 pub fn pe_has_ready_to_run(data: &[u8]) -> bool {
-    if data.len() < 64 || &data[..2] != b"MZ" {
+    let Some((cli_off, cli_sz, _sections)) = parse_pe_cli_header_location(data) else {
+        return false;
+    };
+    if cli_sz < 72 {
         return false;
     }
-    let Some(pe) = le_u32(data, 60).map(|v| v as usize) else {
-        return false;
-    };
-    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return false;
-    }
-    let (Some(n_sec), Some(opt_sz), Some(opt)) = (
-        le_u16(data, pe + 6).map(usize::from),
-        le_u16(data, pe + 20).map(usize::from),
-        pe.checked_add(24),
-    ) else {
-        return false;
-    };
-    let Some(magic) = le_u16(data, opt) else {
-        return false;
-    };
-    let Some(dirs_off) = opt.checked_add(match magic {
-        0x10b => 96,
-        0x20b => 112,
-        _ => return false,
-    }) else {
-        return false;
-    };
-    let Some(cli_rva) = le_u32(data, dirs_off + 14 * 8) else {
-        return false;
-    };
-    if cli_rva == 0 {
-        return false;
-    }
-    let Some(sec_off) = opt.checked_add(opt_sz) else {
-        return false;
-    };
-    for i in 0..n_sec {
-        let Some(base) = sec_off.checked_add(i * 40) else {
-            return false;
-        };
-        let (Some(vsz), Some(va), Some(rsz), Some(ra)) = (
-            le_u32(data, base + 8),
-            le_u32(data, base + 12),
-            le_u32(data, base + 16),
-            le_u32(data, base + 20),
-        ) else {
-            return false;
-        };
-        let span = vsz.max(rsz);
-        if cli_rva >= va && cli_rva < va.saturating_add(span) {
-            let cli_off = (ra as usize).saturating_add((cli_rva - va) as usize);
-            return le_u32(data, cli_off + 68).unwrap_or(0) > 0;
+    cli_off
+        .checked_add(68)
+        .and_then(|off| le_u32(data, off))
+        .unwrap_or(0)
+        > 0
+}
+
+/// Fast PE/CLI header check directly from an open file without reading the entire assembly body
+/// into memory. Reads only the DOS/PE/section headers and the 72-byte CLI header.
+pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path)?;
+    let mut hdr = vec![0u8; 4096];
+    let mut n = 0usize;
+    while n < hdr.len() {
+        match f.read(&mut hdr[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
-    false
+    hdr.truncate(n);
+    // If headers extend beyond 4 KiB (unusual large stub/section table), fall back to reading up
+    // to the end of the section table.
+    let pe_end_needed = le_u32(&hdr, 60)
+        .map(|v| v as usize)
+        .and_then(|pe| {
+            let n_sec = le_u16(&hdr, pe.checked_add(6)?)? as usize;
+            let opt_sz = le_u16(&hdr, pe.checked_add(20)?)? as usize;
+            pe.checked_add(24)?
+                .checked_add(opt_sz)?
+                .checked_add(n_sec.checked_mul(40)?)
+        })
+        .unwrap_or(0);
+    if pe_end_needed > hdr.len() && pe_end_needed <= 256 * 1024 {
+        hdr.resize(pe_end_needed, 0);
+        f.seek(SeekFrom::Start(n as u64))?;
+        while n < hdr.len() {
+            match f.read(&mut hdr[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        hdr.truncate(n);
+    }
+    let Some((cli_off, cli_sz, _)) = parse_pe_cli_header_location_from_headers(&hdr) else {
+        return Ok(false);
+    };
+    if cli_sz < 72 {
+        return Ok(false);
+    }
+    if let Some(end) = cli_off.checked_add(72)
+        && end <= hdr.len()
+    {
+        return Ok(le_u32(&hdr, cli_off + 68).unwrap_or(0) > 0);
+    }
+    f.seek(SeekFrom::Start(cli_off as u64))?;
+    let mut cli = [0u8; 72];
+    let mut read_cli = 0usize;
+    while read_cli < cli.len() {
+        match f.read(&mut cli[read_cli..]) {
+            Ok(0) => return Ok(false),
+            Ok(k) => read_cli += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(le_u32(&cli, 68).unwrap_or(0) > 0)
+}
+
+/// Validates PE/optional/data-directory/section headers and returns
+/// `(cli_file_offset, cli_size, sections[(va, raw_size, raw_addr)])` with full bounds checks
+/// (`opt_sz`, `NumberOfRvaAndSizes > 14`, `cli_size >= 72`, file-backed RVA range, checked math).
+fn parse_pe_cli_header_location_from_headers(
+    data: &[u8],
+) -> Option<(usize, u32, Vec<(u32, u32, u32)>)> {
+    if data.len() < 64 || &data[..2] != b"MZ" {
+        return None;
+    }
+    let pe = le_u32(data, 60)? as usize;
+    let pe_end = pe.checked_add(4)?;
+    if data.get(pe..pe_end)? != b"PE\0\0" {
+        return None;
+    }
+    let n_sec = le_u16(data, pe.checked_add(6)?)? as usize;
+    let opt_sz = le_u16(data, pe.checked_add(20)?)? as usize;
+    let opt = pe.checked_add(24)?;
+    let magic = le_u16(data, opt)?;
+    let dirs_rel = match magic {
+        0x10b => 96usize,
+        0x20b => 112usize,
+        _ => return None,
+    };
+    // CLI header is data directory index 14 (requires 15 entries inside the optional header).
+    if opt_sz < dirs_rel.checked_add(15 * 8)? {
+        return None;
+    }
+    let dirs_off = opt.checked_add(dirs_rel)?;
+    let num_rva_and_sizes = le_u32(data, dirs_off.checked_sub(4)?)?;
+    if num_rva_and_sizes <= 14 {
+        return None;
+    }
+    let cli_dir_off = dirs_off.checked_add(14 * 8)?;
+    let cli_rva = le_u32(data, cli_dir_off)?;
+    let cli_sz = le_u32(data, cli_dir_off.checked_add(4)?)?;
+    if cli_rva == 0 || cli_sz < 72 {
+        return None;
+    }
+
+    let sec_off = opt.checked_add(opt_sz)?;
+    if n_sec > 4096 {
+        return None;
+    }
+    let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(n_sec);
+    for i in 0..n_sec {
+        let base = sec_off.checked_add(i.checked_mul(40)?)?;
+        let va = le_u32(data, base.checked_add(12)?)?;
+        let rsz = le_u32(data, base.checked_add(16)?)?;
+        let ra = le_u32(data, base.checked_add(20)?)?;
+        sections.push((va, rsz, ra));
+    }
+    let cli_off = sections.iter().find_map(|&(va, rsz, ra)| {
+        let delta = cli_rva.checked_sub(va)?;
+        (delta < rsz).then(|| (ra as usize).checked_add(delta as usize))?
+    })?;
+    Some((cli_off, cli_sz, sections))
+}
+
+fn parse_pe_cli_header_location(data: &[u8]) -> Option<(usize, u32, Vec<(u32, u32, u32)>)> {
+    let (cli_off, cli_sz, sections) = parse_pe_cli_header_location_from_headers(data)?;
+    if cli_off.checked_add(72)? > data.len() {
+        return None;
+    }
+    Some((cli_off, cli_sz, sections))
 }
 
 #[inline]
 fn le_u16(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+    let end = off.checked_add(2)?;
+    Some(u16::from_le_bytes(b.get(off..end)?.try_into().ok()?))
 }
 
 #[inline]
 fn le_u32(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(off..end)?.try_into().ok()?))
 }
 
 #[inline]
 fn le_u64(b: &[u8], off: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+    let end = off.checked_add(8)?;
+    Some(u64::from_le_bytes(b.get(off..end)?.try_into().ok()?))
 }
 
 #[inline]
@@ -547,56 +639,25 @@ fn read_idx(b: &[u8], off: usize, size: usize) -> Option<u32> {
     }
 }
 
-/// Parses ECMA-335 `AssemblyRef`, `TypeRef`, and `ExportedType` metadata tables from raw PE/CLI
-/// DLL bytes. Returns `None` if `data` is not a valid managed PE/CLI assembly.
+/// Parses ECMA-335 `AssemblyRef`, `TypeRef`, `CustomAttribute`, and `ExportedType` metadata tables
+/// from raw PE/CLI DLL bytes. Returns `None` if `data` is not a valid managed PE/CLI assembly.
 pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
-    if data.len() < 64 || &data[..2] != b"MZ" {
-        return None;
-    }
-    let pe = le_u32(data, 60)? as usize;
-    if data.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    let n_sec = le_u16(data, pe + 6)? as usize;
-    let opt_sz = le_u16(data, pe + 20)? as usize;
-    let opt = pe.checked_add(24)?;
-    let magic = le_u16(data, opt)?;
-    let dirs_off = opt.checked_add(match magic {
-        0x10b => 96,
-        0x20b => 112,
-        _ => return None,
-    })?;
-    let cli_rva = le_u32(data, dirs_off + 14 * 8)?;
-    if cli_rva == 0 {
-        return None;
-    }
-
-    let sec_off = opt.checked_add(opt_sz)?;
-    let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(n_sec);
-    for i in 0..n_sec {
-        let base = sec_off.checked_add(i * 40)?;
-        let vsz = le_u32(data, base + 8)?;
-        let va = le_u32(data, base + 12)?;
-        let rsz = le_u32(data, base + 16)?;
-        let ra = le_u32(data, base + 20)?;
-        sections.push((va, vsz.max(rsz), ra));
-    }
+    let (cli_off, _cli_sz, sections) = parse_pe_cli_header_location(data)?;
     let rva2off = |rva: u32| -> Option<usize> {
-        sections.iter().find_map(|&(va, span, ra)| {
-            (rva >= va && rva < va.saturating_add(span))
-                .then(|| (ra as usize).saturating_add((rva - va) as usize))
+        sections.iter().find_map(|&(va, rsz, ra)| {
+            let delta = rva.checked_sub(va)?;
+            (delta < rsz).then(|| (ra as usize).checked_add(delta as usize))?
         })
     };
 
-    let cli_off = rva2off(cli_rva)?;
-    let meta_rva = le_u32(data, cli_off + 8)?;
-    let meta_sz = le_u32(data, cli_off + 12)?;
-    let r2r_sz = le_u32(data, cli_off + 68).unwrap_or(0);
+    let meta_rva = le_u32(data, cli_off.checked_add(8)?)?;
+    let meta_sz = le_u32(data, cli_off.checked_add(12)?)?;
+    let r2r_sz = le_u32(data, cli_off.checked_add(68)?).unwrap_or(0);
     if meta_rva == 0 || meta_sz < 20 {
         return None;
     }
     let meta_off = rva2off(meta_rva)?;
-    if data.get(meta_off..meta_off + 4)? != b"BSJB" {
+    if data.get(meta_off..meta_off.checked_add(4)?)? != b"BSJB" {
         return None;
     }
     let ver_len = le_u32(data, meta_off + 12)? as usize;
@@ -905,10 +966,139 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
     })
 }
 
+/// Decodes an ECMA-335 compressed unsigned integer (`II.23.2`) used as `SerString` length prefix.
+fn read_ser_string(bytes: &[u8], pos: usize) -> Option<(&str, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 == 0xFF {
+        // Null SerString
+        return Some(("", pos + 1));
+    }
+    let (slen, hdr_len) = if (b0 & 0x80) == 0 {
+        (b0 as usize, 1usize)
+    } else if (b0 & 0xC0) == 0x80 {
+        let b1 = *bytes.get(pos + 1)?;
+        ((((b0 & 0x3F) as usize) << 8) | (b1 as usize), 2usize)
+    } else if (b0 & 0xE0) == 0xC0 {
+        let b1 = *bytes.get(pos + 1)?;
+        let b2 = *bytes.get(pos + 2)?;
+        let b3 = *bytes.get(pos + 3)?;
+        (
+            (((b0 & 0x1F) as usize) << 24)
+                | ((b1 as usize) << 16)
+                | ((b2 as usize) << 8)
+                | (b3 as usize),
+            4usize,
+        )
+    } else {
+        return None;
+    };
+    let start = pos + hdr_len;
+    let end = start.checked_add(slen)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let slice = &bytes[start..end];
+    if slice.contains(&0) {
+        return None;
+    }
+    let s = std::str::from_utf8(slice).ok()?;
+    Some((s, end))
+}
+
 /// Scans an ECMA-335 `CustomAttribute` `#Blob` payload (past the `0x0001` prolog) for
 /// assembly-qualified type strings (`"<FullType>, <AssemblyName>[, Version=...]"`) such as
-/// `typeof(T)` arguments in `[RequireComponent(typeof(Terrain))]` or `[TypeConverter("...")]`.
+/// `typeof(T)` arguments in `[RequireComponent(typeof(Terrain))]`, array/generic `typeof(T[])` /
+/// `typeof(List<T>)`, or `[TypeConverter("...")]`.
+///
+/// First attempts exact ECMA-335 `SerString` framing (handling blobs whose fixed args are strings
+/// or `System.Type` plus optional `string`/`Type` named args) so length-prefix bytes (e.g.
+/// `0x2C == ','` for a 44-byte string or `0x53 == 'S'` for an 83-byte string) are never confused
+/// with string content. Falls back to bounded byte scanning for blobs with mixed primitive fixed
+/// args, requiring a non-empty CLR type name before `,` so 44-byte `SerString` length prefixes
+/// (e.g. `[assembly: InternalsVisibleTo("UnityEngine.UnityWebRequestAssetBundleModule")]`) are
+/// still ignored.
 fn extract_custom_attr_type_refs(
+    bytes: &[u8],
+    asm_out: &mut BTreeSet<String>,
+    type_out: &mut BTreeMap<String, BTreeSet<(String, String)>>,
+) {
+    // Fast, exact path: 0+ leading `SerString` fixed args followed by `u16 NumNamed` and
+    // optional `string`/`System.Type` named arguments consuming the full blob.
+    if let Some(parsed_strings) = try_parse_ser_strings_exact(bytes) {
+        for s in parsed_strings {
+            extract_type_refs_from_slice(s.as_bytes(), asm_out, type_out);
+        }
+        return;
+    }
+    // Fallback for blobs with primitive fixed arguments (e.g. `(int, Type)` or `(bool, string)`).
+    extract_type_refs_from_slice(bytes, asm_out, type_out);
+}
+
+fn try_parse_ser_strings_exact(bytes: &[u8]) -> Option<Vec<&str>> {
+    // Try every valid split point where `pos` reaches `u16 NumNamed` followed by exact named args.
+    let mut strings = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        if pos + 2 <= bytes.len() {
+            let num_named = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if num_named == 0 && pos + 2 == bytes.len() {
+                return Some(strings);
+            }
+            if num_named > 0 {
+                if let Some(named_vals) = try_parse_named_args_exact(&bytes[pos + 2..], num_named) {
+                    strings.extend(named_vals);
+                    return Some(strings);
+                }
+            }
+        }
+        let (s, next) = read_ser_string(bytes, pos)?;
+        if !s.is_empty() {
+            strings.push(s);
+        }
+        if next == pos {
+            return None;
+        }
+        pos = next;
+    }
+}
+
+fn try_parse_named_args_exact(bytes: &[u8], num_named: usize) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..num_named {
+        let kind = *bytes.get(pos)?;
+        if kind != 0x53 && kind != 0x54 {
+            return None;
+        }
+        let field_type = *bytes.get(pos + 1)?;
+        pos += 2;
+        // Skip field/property name SerString.
+        let (_name, next) = read_ser_string(bytes, pos)?;
+        pos = next;
+        match field_type {
+            // ELEMENT_TYPE_STRING (0x0E) or System.Type (0x50)
+            0x0E | 0x50 => {
+                let (val, next) = read_ser_string(bytes, pos)?;
+                if !val.is_empty() {
+                    out.push(val);
+                }
+                pos = next;
+            }
+            // Fixed-size primitive named args: bool/i1/u1 (1), char/i2/u2 (2), i4/u4/r4 (4), i8/u8/r8 (8)
+            0x02 | 0x04 | 0x05 => pos = pos.checked_add(1)?,
+            0x03 | 0x06 | 0x07 => pos = pos.checked_add(2)?,
+            0x08 | 0x09 | 0x0C => pos = pos.checked_add(4)?,
+            0x0A | 0x0B | 0x0D => pos = pos.checked_add(8)?,
+            _ => return None,
+        }
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    if pos == bytes.len() { Some(out) } else { None }
+}
+
+fn extract_type_refs_from_slice(
     bytes: &[u8],
     asm_out: &mut BTreeSet<String>,
     type_out: &mut BTreeMap<String, BTreeSet<(String, String)>>,
@@ -946,16 +1136,56 @@ fn extract_custom_attr_type_refs(
         };
         let asm_lower = stem_lower(token_str);
 
-        // Scan backwards before `,` for a preceding CLR type name.
+        // Scan backwards before `,` for a preceding CLR type name, peeling off any trailing
+        // array (`[]`, `[,]`, `[*]`), pointer/byref (`*`, `&`), or balanced generic argument list
+        // (`[[...]]`) so `typeof(Foo[])` and `typeof(List<Bar>)` resolve their outer type name
+        // cleanly (while inner generic type arguments are visited at their own `,` positions).
         let mut type_end = i;
         while type_end > 0 && bytes[type_end - 1] == b' ' {
             type_end -= 1;
+        }
+        loop {
+            if type_end > 0 && matches!(bytes[type_end - 1], b'*' | b'&') {
+                type_end -= 1;
+            } else if type_end > 0 && bytes[type_end - 1] == b']' {
+                let mut depth = 0usize;
+                let mut scan = type_end;
+                let mut matched_open = None;
+                while scan > 0 {
+                    scan -= 1;
+                    match bytes[scan] {
+                        b']' => depth += 1,
+                        b'[' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                matched_open = Some(scan);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(open) = matched_open {
+                    type_end = open;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
         let mut type_start = type_end;
         while type_start > 0 && is_type_char(bytes[type_start - 1]) {
             type_start -= 1;
         }
         let raw_type = std::str::from_utf8(&bytes[type_start..type_end]).unwrap_or("");
+        // Require a valid preceding CLR type identifier so a 44-byte `SerString` length prefix
+        // (`0x2C == ','`) immediately before an assembly name (e.g. InternalsVisibleTo) is ignored.
+        if raw_type.is_empty()
+            || !raw_type.as_bytes()[0].is_ascii_alphabetic() && raw_type.as_bytes()[0] != b'_'
+        {
+            continue;
+        }
 
         // Avoid English prose false matches like "[Tooltip(\"Hello, world\")]" while preserving
         // every dotted assembly name, core short assembly name, or dotted CLR type reference.
@@ -970,15 +1200,13 @@ fn extract_custom_attr_type_refs(
         }
 
         asm_out.insert(asm_lower.clone());
-        if !raw_type.is_empty() {
-            let top = raw_type.split(['+', '/']).next().unwrap_or(raw_type).trim();
-            let (ns, name) = match top.rsplit_once('.') {
-                Some((ns, n)) => (ns.to_string(), n.to_string()),
-                None => (String::new(), top.to_string()),
-            };
-            if !name.is_empty() && !name.as_bytes()[0].is_ascii_digit() {
-                type_out.entry(asm_lower).or_default().insert((ns, name));
-            }
+        let top = raw_type.split(['+', '/']).next().unwrap_or(raw_type).trim();
+        let (ns, name) = match top.rsplit_once('.') {
+            Some((ns, n)) => (ns.to_string(), n.to_string()),
+            None => (String::new(), top.to_string()),
+        };
+        if !name.is_empty() && !name.as_bytes()[0].is_ascii_digit() {
+            type_out.entry(asm_lower).or_default().insert((ns, name));
         }
     }
 }
@@ -1545,6 +1773,7 @@ mod tests {
         pe[opt..opt + 2].copy_from_slice(&magic.to_le_bytes());
         let cli_rva: u32 = 0x2000;
         let dirs = opt + dirs_rel;
+        pe[dirs - 4..dirs].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
         pe[dirs + 14 * 8..dirs + 14 * 8 + 4].copy_from_slice(&cli_rva.to_le_bytes());
         pe[dirs + 14 * 8 + 4..dirs + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
 
@@ -2207,6 +2436,7 @@ mod tests {
         pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         let cli_rva: u32 = 0x2000;
         let dirs = opt + 112;
+        pe[dirs - 4..dirs].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
         pe[dirs + 14 * 8..dirs + 14 * 8 + 4].copy_from_slice(&cli_rva.to_le_bytes());
         pe[dirs + 14 * 8 + 4..dirs + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
         let sec = opt + 240;
@@ -2589,6 +2819,153 @@ mod tests {
             assert_eq!(first.kept_managed, next.kept_managed);
             assert_eq!(first.pruned_managed, next.pruned_managed);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_attribute_handles_array_generic_typeof_and_ignores_44_byte_serstring() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_cattr_edge_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Array `typeof(System.Foo[])` + generic `typeof(System.Box`1[[System.Bar, netstandard]])`
+        //    through pure facade `netstandard.dll` MUST forward to the defining BCL assemblies.
+        let arr_str = "System.Foo[], netstandard, Version=2.1.0.0";
+        let gen_str = "System.Box`1[[System.Bar, netstandard, Version=2.1.0.0]], netstandard, Version=2.1.0.0";
+
+        // 2. 44-byte SerString (`0x2C == ','`) as in
+        //    `[assembly: InternalsVisibleTo("UnityEngine.UnityWebRequestAssetBundleModule")]`
+        //    MUST NOT be misparsed as `, UnityEngine.UnityWebRequestAssetBundleModule`.
+        let ivt_name = "UnityEngine.UnityWebRequestAssetBundleModule";
+        assert_eq!(ivt_name.len(), 44);
+        assert_eq!(ivt_name.len() as u8, b',');
+
+        let game = dir.join("Game.dll");
+        fs::write(
+            &game,
+            build_synthetic_dll_with_custom_attrs(2, &[], &[arr_str, gen_str, ivt_name]),
+        )
+        .unwrap();
+        let netstandard = dir.join("netstandard.dll");
+        fs::write(
+            &netstandard,
+            build_synthetic_dll(
+                1,
+                &[
+                    "System.FooImpl",
+                    "System.BoxImpl",
+                    "System.BarImpl",
+                    "System.UnusedImpl",
+                ],
+                &[],
+                &[
+                    (1, "System", "Foo"),
+                    (2, "System", "Box`1"),
+                    (3, "System", "Bar"),
+                    (4, "System", "Unused"),
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+        let foo_impl = dir.join("System.FooImpl.dll");
+        let box_impl = dir.join("System.BoxImpl.dll");
+        let bar_impl = dir.join("System.BarImpl.dll");
+        let unused_impl = dir.join("System.UnusedImpl.dll");
+        for p in [&foo_impl, &box_impl, &bar_impl, &unused_impl] {
+            fs::write(p, build_synthetic_dll(2, &[], &[], &[], false)).unwrap();
+        }
+        let uwr_ab = dir.join("UnityEngine.UnityWebRequestAssetBundleModule.dll");
+        fs::write(&uwr_ab, build_synthetic_dll(1, &[], &[], &[], false)).unwrap();
+
+        let sel = compute_reachable_managed_assemblies_with_roots(
+            &[game],
+            &[
+                ("netstandard.dll".into(), netstandard),
+                ("System.FooImpl.dll".into(), foo_impl),
+                ("System.BoxImpl.dll".into(), box_impl),
+                ("System.BarImpl.dll".into(), bar_impl),
+                ("System.UnusedImpl.dll".into(), unused_impl),
+            ],
+            &[(
+                "UnityEngine.UnityWebRequestAssetBundleModule.dll".into(),
+                uwr_ab,
+            )],
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        let kept_m: BTreeSet<&str> = sel.kept_managed.iter().map(|(n, _)| n.as_str()).collect();
+        let pruned_m: BTreeSet<&str> = sel.pruned_managed.iter().map(|(n, _)| n.as_str()).collect();
+        let pruned_f: BTreeSet<&str> = sel.pruned_facades.iter().map(|(n, _)| n.as_str()).collect();
+
+        assert!(
+            kept_m.contains("System.FooImpl.dll"),
+            "array typeof(System.Foo[]) must resolve through facade"
+        );
+        assert!(
+            kept_m.contains("System.BoxImpl.dll"),
+            "generic outer typeof(System.Box`1[...]) must resolve through facade"
+        );
+        assert!(
+            kept_m.contains("System.BarImpl.dll"),
+            "generic arg typeof(...[System.Bar]) must resolve through facade"
+        );
+        assert!(
+            pruned_m.contains("System.UnusedImpl.dll"),
+            "unreferenced impl should be pruned"
+        );
+        assert!(
+            pruned_f.contains("UnityEngine.UnityWebRequestAssetBundleModule.dll"),
+            "44-byte InternalsVisibleTo SerString length (0x2C) must NOT keep unreferenced module"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pe_header_bounds_checks_reject_short_data_dirs_and_file_check_matches_memory() {
+        let mut with_r2r = build_synthetic_dll(4, &[], &[], &[], true);
+        let without_r2r = build_synthetic_dll(4, &[], &[], &[], false);
+        assert!(pe_has_ready_to_run(&with_r2r));
+        assert!(!pe_has_ready_to_run(&without_r2r));
+
+        // Verify file_has_ready_to_run matches pe_has_ready_to_run without full-file reads.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_pe_bounds_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p_r2r = dir.join("r2r.dll");
+        let p_il = dir.join("il.dll");
+        fs::write(&p_r2r, &with_r2r).unwrap();
+        fs::write(&p_il, &without_r2r).unwrap();
+        assert!(file_has_ready_to_run(&p_r2r).unwrap());
+        assert!(!file_has_ready_to_run(&p_il).unwrap());
+
+        // Set NumberOfRvaAndSizes = 14 (no CLI directory at index 14): both must reject cleanly.
+        let pe = le_u32(&with_r2r, 60).unwrap() as usize;
+        let opt = pe + 24;
+        let magic = le_u16(&with_r2r, opt).unwrap();
+        let dirs_rel = if magic == 0x10b { 96 } else { 112 };
+        let num_rva_off = opt + dirs_rel - 4;
+        with_r2r[num_rva_off..num_rva_off + 4].copy_from_slice(&14u32.to_le_bytes());
+        assert!(
+            !pe_has_ready_to_run(&with_r2r),
+            "PE with NumberOfRvaAndSizes == 14 must not read CLI directory"
+        );
+        assert!(
+            parse_assembly_metadata(&with_r2r).is_none(),
+            "parse_assembly_metadata must reject PE with NumberOfRvaAndSizes == 14"
+        );
+
+        // Also reject truncated SizeOfOptionalHeader smaller than 15 data directories.
+        let mut short_opt = build_synthetic_dll(4, &[], &[], &[], true);
+        short_opt[pe + 20..pe + 22].copy_from_slice(&(dirs_rel as u16 + 14 * 8).to_le_bytes());
+        assert!(!pe_has_ready_to_run(&short_opt));
+        assert!(parse_assembly_metadata(&short_opt).is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2580,7 +2580,7 @@ fn stage_android_managed_runtime_from_dir_into_sync(
 
 /// Cache format version for per-DLL R2R-stripped IL-only Android `.NET` BCL assemblies.
 /// Bumped from 1 -> 2 when switching from a monolithic directory cache to per-DLL content-addressed
-/// caching (`v2/{rid}/{blake3}.dll` + `.keep`) that only strips kept R2R assemblies.
+/// caching (`v2-{rid}/{blake3}.dll` + `.keep`) that only strips kept R2R assemblies.
 const ANDROID_DOTNET_IL_CACHE_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
@@ -2642,17 +2642,15 @@ fn plan_android_il_dotnet_cache_entries(
             if keep_marker.is_file() {
                 return Ok(EntryStatus::Skip);
             }
-            let bytes = fs::read(path)
-                .with_context(|| format!("reading {} for ReadyToRun check", path.display()))?;
-            if !crate::managed_trim::pe_has_ready_to_run(&bytes) {
+            if !crate::managed_trim::file_has_ready_to_run(path)
+                .with_context(|| format!("checking ReadyToRun header of {}", path.display()))?
+            {
                 return Ok(EntryStatus::Skip);
             }
-            Ok(EntryStatus::Miss(
-                idx,
-                name.clone(),
-                hash,
-                bytes.len() as u64,
-            ))
+            let orig_len = fs::metadata(path)
+                .with_context(|| format!("stat {} for ReadyToRun strip", path.display()))?
+                .len();
+            Ok(EntryStatus::Miss(idx, name.clone(), hash, orig_len))
         })
         .collect();
 
@@ -2669,6 +2667,37 @@ fn plan_android_il_dotnet_cache_entries(
     Ok(plan)
 }
 
+fn install_stripped_android_il_dotnet_outputs(
+    per_dll_cache_dir: &Path,
+    tmp_dir: &Path,
+    misses: Vec<(usize, String, String, u64)>,
+    report_failed: usize,
+    kept_dlls: &mut [(String, PathBuf)],
+) -> Result<(usize, u64, u64)> {
+    let mut installed_stripped = 0usize;
+    let mut bytes_before = 0u64;
+    let mut bytes_after = 0u64;
+    for (idx, name, hash, orig_len) in misses {
+        let out_file = tmp_dir.join(&name);
+        let new_len = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+        if new_len > 0 && new_len < orig_len {
+            let dst = per_dll_cache_dir.join(format!("{hash}.dll"));
+            android_incremental::atomic_copy_file(&out_file, &dst)?;
+            kept_dlls[idx].1 = dst;
+            installed_stripped += 1;
+            bytes_before = bytes_before.saturating_add(orig_len);
+            bytes_after = bytes_after.saturating_add(new_len);
+        } else if report_failed == 0 && new_len >= orig_len {
+            // Only record `.keep` when the stripper succeeded cleanly (`failed == 0`) and
+            // confirmed the assembly did not shrink — never poison the global cache on transient
+            // failures or missing outputs.
+            let keep_marker = per_dll_cache_dir.join(format!("{hash}.keep"));
+            let _ = android_incremental::atomic_write_bytes(&keep_marker, b"keep");
+        }
+    }
+    Ok((installed_stripped, bytes_before, bytes_after))
+}
+
 fn ensure_cached_android_il_dotnet_dlls(
     source_dir: &Path,
     rid: &str,
@@ -2676,6 +2705,13 @@ fn ensure_cached_android_il_dotnet_dlls(
     precomputed_hashes: &std::collections::HashMap<String, String>,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<()> {
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     let keep_r2r_corelib = std::env::var("UNBOUND_ANDROID_KEEP_R2R_CORELIB")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
@@ -2725,14 +2761,17 @@ fn ensure_cached_android_il_dotnet_dlls(
         .collect();
     exclude_names.sort();
 
-    let tmp_dir = per_dll_cache_dir.join(format!(".tmp-r2r-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let tmp_dir = per_dll_cache_dir.join(format!(
+        ".tmp-r2r-{}",
+        crate::incremental::unique_tmp_suffix()
+    ));
     fs::create_dir_all(&tmp_dir)?;
+    let _tmp_guard = TmpDirGuard(tmp_dir.clone());
 
     let runtime = managed_runtime
         .get_or_init()
         .context("starting CoreCLR to strip ReadyToRun native code from Android .NET BCL")?;
-    let report_res: Result<AndroidStripReadyToRunReport> = runtime
+    let report: AndroidStripReadyToRunReport = runtime
         .call(
             "strip-r2r-dotnet",
             &json!({
@@ -2741,14 +2780,7 @@ fn ensure_cached_android_il_dotnet_dlls(
                 "excludeNames": exclude_names,
             }),
         )
-        .context("stripping ReadyToRun native images from Android .NET BCL assemblies");
-    let report = match report_res {
-        Ok(r) => r,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(err);
-        }
-    };
+        .context("stripping ReadyToRun native images from Android .NET BCL assemblies")?;
     if report.failed > 0 {
         tracing::warn!(
             "R2R stripper fell back to verbatim copy for {} Android .NET BCL assembly(ies)",
@@ -2756,25 +2788,14 @@ fn ensure_cached_android_il_dotnet_dlls(
         );
     }
 
-    let mut installed_stripped = 0usize;
-    let mut bytes_before = 0u64;
-    let mut bytes_after = 0u64;
-    for (idx, name, hash, orig_len) in plan.misses {
-        let out_file = tmp_dir.join(&name);
-        let new_len = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
-        if new_len > 0 && new_len < orig_len {
-            let dst = per_dll_cache_dir.join(format!("{hash}.dll"));
-            android_incremental::atomic_copy_file(&out_file, &dst)?;
-            kept_dlls[idx].1 = dst;
-            installed_stripped += 1;
-            bytes_before = bytes_before.saturating_add(orig_len);
-            bytes_after = bytes_after.saturating_add(new_len);
-        } else {
-            let keep_marker = per_dll_cache_dir.join(format!("{hash}.keep"));
-            let _ = android_incremental::atomic_write_bytes(&keep_marker, b"keep");
-        }
-    }
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let (installed_stripped, bytes_before, bytes_after) =
+        install_stripped_android_il_dotnet_outputs(
+            &per_dll_cache_dir,
+            &tmp_dir,
+            plan.misses,
+            report.failed,
+            kept_dlls,
+        )?;
 
     if installed_stripped > 0 {
         let saved_mb = bytes_before.saturating_sub(bytes_after) as f64 / (1024.0 * 1024.0);
@@ -4698,7 +4719,9 @@ fn discover_android_scenes_and_assets(
 
     for (pack_rel, asset_path, entry, local_headers) in scanned {
         staged_asset_sources.insert(pack_rel.clone(), asset_path);
-        shader_headers.extend(local_headers);
+        for (k, v) in local_headers {
+            shader_headers.entry(k).or_insert(v);
+        }
         if let Some(e) = entry {
             asset_index.push(e);
         }
@@ -11417,6 +11440,58 @@ mod tests {
         assert_eq!(plan.misses.len(), 1);
         assert_eq!(plan.misses[0].0, 2);
         assert_eq!(plan.misses[0].1, "MissR2r.dll");
+
+        // Verify install_stripped_android_il_dotnet_outputs never writes `.keep` on failure or
+        // missing output, and DOES write `.keep` when report_failed == 0 and output didn't shrink.
+        let tmp_out = root.join("tmp_out");
+        fs::create_dir_all(&tmp_out).unwrap();
+        let mut kept_fail = kept.clone();
+        // Missing output + report_failed == 0 -> must NOT poison cache with `.keep`.
+        install_stripped_android_il_dotnet_outputs(
+            &cache_dir,
+            &tmp_out,
+            vec![(2, "MissR2r.dll".into(), "hash_missing".into(), 1000)],
+            0,
+            &mut kept_fail,
+        )
+        .unwrap();
+        assert!(!cache_dir.join("hash_missing.keep").exists());
+
+        // Verbatim output + report_failed == 1 -> must NOT poison cache with `.keep`.
+        fs::write(tmp_out.join("MissR2r.dll"), vec![0u8; 1000]).unwrap();
+        install_stripped_android_il_dotnet_outputs(
+            &cache_dir,
+            &tmp_out,
+            vec![(2, "MissR2r.dll".into(), "hash_transient_fail".into(), 1000)],
+            1,
+            &mut kept_fail,
+        )
+        .unwrap();
+        assert!(!cache_dir.join("hash_transient_fail.keep").exists());
+
+        // Control: verbatim output + report_failed == 0 -> legitimately writes `.keep`.
+        install_stripped_android_il_dotnet_outputs(
+            &cache_dir,
+            &tmp_out,
+            vec![(2, "MissR2r.dll".into(), "hash_clean_no_shrink".into(), 1000)],
+            0,
+            &mut kept_fail,
+        )
+        .unwrap();
+        assert!(cache_dir.join("hash_clean_no_shrink.keep").is_file());
+
+        // Control: smaller output -> installs cached `{hash}.dll` and updates `kept_dlls[idx]`.
+        fs::write(tmp_out.join("MissR2r.dll"), vec![0u8; 400]).unwrap();
+        let (installed, before, after) = install_stripped_android_il_dotnet_outputs(
+            &cache_dir,
+            &tmp_out,
+            vec![(2, "MissR2r.dll".into(), "hash_shrunk".into(), 1000)],
+            0,
+            &mut kept_fail,
+        )
+        .unwrap();
+        assert_eq!((installed, before, after), (1, 1000, 400));
+        assert_eq!(kept_fail[2].1, cache_dir.join("hash_shrunk.dll"));
 
         let _ = fs::remove_dir_all(&root);
     }
