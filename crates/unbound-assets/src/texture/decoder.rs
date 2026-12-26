@@ -114,7 +114,7 @@ pub fn has_valid_image_header(path: &Path) -> bool {
 }
 
 fn has_recognized_image_magic(head: &[u8]) -> bool {
-    head.starts_with(b"\x89PNG\r\n\x1a\n")
+    head.starts_with(PNG_SIGNATURE)
         || head.starts_with(&[0xFF, 0xD8, 0xFF])
         || head.starts_with(b"GIF87a")
         || head.starts_with(b"GIF89a")
@@ -134,8 +134,8 @@ pub(super) fn narrow_u16(v: u16) -> u8 {
     ((u32::from(v) + 128) / 257) as u8
 }
 
-/// How much of an image [`guid_only_image_size`] reads: its first MiB, a TIFF whole (its directory
-/// may follow the image data); `None` for the whole file.
+/// How much of an image [`guid_only_image_size`] reads first: its first MiB, a TIFF whole (its
+/// directory may follow the image data); `None` for the whole file.
 pub fn guid_only_header_len(source: &Path) -> Option<usize> {
     let tiff = source
         .extension()
@@ -144,25 +144,51 @@ pub fn guid_only_header_len(source: &Path) -> Option<usize> {
     (!tiff).then_some(1 << 20)
 }
 
-/// An image's size from the start of its file ([`guid_only_header_len`]), read for the format
-/// [`decode`] takes it as (its content, else its extension); `None` where the header does not
-/// give it.
-pub fn guid_only_image_size(source: &Path, bytes: &[u8]) -> Option<(u32, u32)> {
-    let bytes = &bytes[..bytes
-        .len()
-        .min(guid_only_header_len(source).unwrap_or(usize::MAX))];
-    if bytes.starts_with(b"8BPS")
-        || source
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
-    {
-        // A Photoshop file's header: height, then width, big-endian at 14.
-        let at = |i: usize| Some(u32::from_be_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
-        return Some((at(18)?, at(14)?));
+/// Standard 8-byte PNG signature (`\x89PNG\r\n\x1a\n`).
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// Byte offset immediately after a PNG's mandatory leading `IHDR` chunk:
+/// 8-byte signature + 4-byte length (`13`) + 4-byte type (`IHDR`) + 13-byte data + 4-byte CRC.
+const PNG_IHDR_CHUNK_END: usize = 33;
+
+/// Reads a PNG's `(width, height)` directly from its mandatory leading `IHDR` chunk without
+/// scanning subsequent ancillary chunks (`iTXt`, `zTXt`, `iCCP`, `eXIf`, ...).
+///
+/// Validates the 8-byte PNG signature, 13-byte `IHDR` data length, `IHDR` chunk type, positive
+/// spec-bounded dimensions (`1..=2^31 - 1`), valid PNG IHDR bit-depth/color-type/compression/
+/// filter/interlace fields, and the 4-byte `IHDR` CRC32 (33 bytes total).
+fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_MAX_DIM: u32 = 0x7FFF_FFFF;
+
+    let head = bytes.get(..PNG_IHDR_CHUNK_END)?;
+    if &head[..8] != PNG_SIGNATURE || &head[8..12] != &[0, 0, 0, 13] || &head[12..16] != b"IHDR" {
+        return None;
     }
-    let format = image::guess_format(bytes)
-        .ok()
-        .or_else(|| image::ImageFormat::from_path(source).ok())?;
+    let width = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    if width == 0 || height == 0 || width > PNG_MAX_DIM || height > PNG_MAX_DIM {
+        return None;
+    }
+    let bit_depth = head[24];
+    let color_type = head[25];
+    let compression = head[26];
+    let filter = head[27];
+    let interlace = head[28];
+    let valid_color_depth = matches!(
+        (color_type, bit_depth),
+        (0, 1 | 2 | 4 | 8 | 16) | (2, 8 | 16) | (3, 1 | 2 | 4 | 8) | (4, 8 | 16) | (6, 8 | 16)
+    );
+    if !valid_color_depth || compression != 0 || filter != 0 || interlace > 1 {
+        return None;
+    }
+    let expected_crc = u32::from_be_bytes(head[29..33].try_into().ok()?);
+    if crc32fast::hash(&head[12..29]) != expected_crc {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn image_dimensions_for_format(bytes: &[u8], format: image::ImageFormat) -> Option<(u32, u32)> {
     if format == image::ImageFormat::OpenExr {
         // The rectangle the decoder reads: an RGB(A) image's display window (the image crate's),
         // else the first layer's data window (decode_exr_channels).
@@ -202,6 +228,128 @@ pub fn guid_only_image_size(source: &Path, bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Reads a Photoshop (`8BPS`) file's `(width, height)` from its 26-byte header
+/// (height at byte 14, width at byte 18, big-endian).
+fn psd_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let at = |i: usize| Some(u32::from_be_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+    Some((at(18)?, at(14)?))
+}
+
+/// Whether `format` can legitimately place its dimension header past the initial 4 KiB file probe
+/// (e.g. JPEG with large APP1/XMP/EXIF segments before SOF, TIFF with trailing IFD, or OpenEXR/HDR
+/// with large headers). Fixed-offset formats (PNG, BMP, GIF, TGA, WebP, etc.) cannot succeed by
+/// reading more bytes once the initial 4 KiB probe fails.
+fn can_dimensions_exceed_probe(format: image::ImageFormat) -> bool {
+    matches!(
+        format,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Tiff
+            | image::ImageFormat::OpenExr
+            | image::ImageFormat::Hdr
+    )
+}
+
+/// An image's size from the start of its file ([`guid_only_header_len`]), read for the format
+/// [`decode`] takes it as (its content, else its extension); `None` where the header does not
+/// give it.
+///
+/// For PNG files, reads `IHDR` directly so arbitrarily large pre-`IDAT` ancillary chunks (such as
+/// `>1 MiB` Photoshop XMP `iTXt` payloads) never cause `UnexpectedEof` on a capped prefix. For
+/// other formats (e.g. JPEGs with `>1 MiB` APP1/XMP segments before SOF or TIFFs with non-`.tif`
+/// extensions), retries on the full `bytes` slice when the caller provided more than the capped
+/// prefix.
+pub fn guid_only_image_size(source: &Path, bytes: &[u8]) -> Option<(u32, u32)> {
+    let cap = guid_only_header_len(source).unwrap_or(usize::MAX);
+    let prefix = &bytes[..bytes.len().min(cap)];
+    if prefix.starts_with(b"8BPS")
+        || source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+    {
+        return psd_dimensions(prefix);
+    }
+    if prefix.starts_with(PNG_SIGNATURE) {
+        return png_ihdr_dimensions(prefix);
+    }
+    let format = image::guess_format(prefix)
+        .ok()
+        .or_else(|| image::ImageFormat::from_path(source).ok())?;
+    if let Some(dims) = image_dimensions_for_format(prefix, format) {
+        return Some(dims);
+    }
+    if bytes.len() > prefix.len() {
+        return image_dimensions_for_format(bytes, format);
+    }
+    None
+}
+
+/// Reads just enough of `path` to determine its image dimensions via [`guid_only_image_size`]:
+/// probes a small initial prefix first (covering PNG `IHDR`, PSD, TGA, GIF, BMP, and typical
+/// JPEGs without reading whole multi-megabyte assets), then extends to [`guid_only_header_len`],
+/// and falls back to reading the remainder of the file only for formats whose dimension header can
+/// legitimately sit past the initial probe (e.g. JPEGs with `>1 MiB` APP1/XMP metadata before SOF,
+/// large-header EXR/HDR, or TIFFs with non-`.tif` extensions).
+pub fn guid_only_image_size_from_file(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    const INITIAL_PROBE_LEN: usize = 4096;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let Some(cap) = guid_only_header_len(path) else {
+        // TIFF files may store their IFD after image data, so read the whole file directly.
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).ok()?;
+        return guid_only_image_size(path, &buf);
+    };
+
+    let first_len = INITIAL_PROBE_LEN.min(cap);
+    let mut buf = Vec::with_capacity(first_len);
+    (&mut file)
+        .take(first_len as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.starts_with(b"8BPS")
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+    {
+        return psd_dimensions(&buf);
+    }
+    if buf.starts_with(PNG_SIGNATURE) {
+        return png_ihdr_dimensions(&buf);
+    }
+    let format = image::guess_format(&buf)
+        .ok()
+        .or_else(|| image::ImageFormat::from_path(path).ok())?;
+    if let Some(dims) = image_dimensions_for_format(&buf, format) {
+        return Some(dims);
+    }
+    if buf.len() < first_len || !can_dimensions_exceed_probe(format) {
+        return None;
+    }
+
+    if cap > first_len {
+        let remaining = (cap - first_len) as u64;
+        let prev = buf.len();
+        (&mut file).take(remaining).read_to_end(&mut buf).ok()?;
+        if buf.len() == prev {
+            return None;
+        }
+        if let Some(dims) = image_dimensions_for_format(&buf, format) {
+            return Some(dims);
+        }
+        if buf.len() - prev < remaining as usize {
+            return None;
+        }
+    }
+
+    let prev = buf.len();
+    file.read_to_end(&mut buf).ok()?;
+    if buf.len() == prev {
+        return None;
+    }
+    image_dimensions_for_format(&buf, format)
+}
+
 /// Returns a copy of a 24-bit truecolor TGA with nonzero attribute bits in byte 17 cleared
 /// (SpeedTree Modeler writes `0x08` on opaque 24-bit TGAs; Unity ignores those bits when pixel
 /// depth is 24, whereas `image` rejects the header).
@@ -216,13 +364,18 @@ fn patch_24bit_tga_alpha_bits(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether an image of dimensions `(width, height)` has a measured auto-cubemap layout.
+pub fn guid_only_cube_measured_dims(width: u32, height: u32) -> bool {
+    cubemap::layout(width, height, 6).is_ok()
+}
+
 /// Whether an image whose `.meta` holds its GUID alone takes the texture importer's oldest
 /// settings, which make it a cube map laid out automatically: only where that layout is measured
 /// for its size ([`cubemap::UnmeasuredAutoCubemap`]); one whose size its header does not give, or
 /// of another aspect, keeps the new-asset settings, as before (the runtime warns). One rule for the
 /// import, the importer's settings and the sections written (tests/projects/guidonlymetas aspect.*).
 pub fn guid_only_cube_measured(source: &Path, bytes: &[u8]) -> bool {
-    guid_only_image_size(source, bytes).is_some_and(|(w, h)| cubemap::layout(w, h, 6).is_ok())
+    guid_only_image_size(source, bytes).is_some_and(|(w, h)| guid_only_cube_measured_dims(w, h))
 }
 
 /// The screen gamma a PNG's gamma is corrected for, 2.2 in the PNG fixed point (gamma x 100000).

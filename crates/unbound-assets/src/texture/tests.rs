@@ -5049,3 +5049,221 @@ fn resize_bilinear_mitchell_bottom_up_and_encode_memory_paths_match_reference() 
     .unwrap();
     assert_eq!(generated.mips.len(), 6);
 }
+
+#[test]
+fn guid_only_image_size_reads_png_ihdr_with_large_pre_idat_itxt_and_rejects_invalid_ihdr() {
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(&out[start..]).to_be_bytes());
+    }
+
+    fn synthetic_1bit_png(width: u32, height: u32, pre_idat_itxt_len: usize) -> Vec<u8> {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale, deflate, filter 0, no interlace
+
+        // Minimal valid 1-bit grayscale scanlines (filter byte 0 + ceil(width/8) zero bytes).
+        let row_bytes = 1 + (width as usize).div_ceil(8);
+        let raw = vec![0u8; row_bytes * (height as usize)];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut z, &raw).unwrap();
+        let idat = z.finish().unwrap();
+
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"pHYs", &[0, 0, 0x0B, 0x13, 0, 0, 0x0B, 0x13, 1]);
+        if pre_idat_itxt_len > 0 {
+            let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+            itxt.resize(pre_idat_itxt_len, b' ');
+            png_chunk(&mut out, b"iTXt", &itxt);
+        }
+        png_chunk(&mut out, b"IDAT", &idat);
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    // Valid 2048x2732 PNG with a >1 MiB (1,150,000-byte) iTXt chunk before IDAT.
+    let large_png = synthetic_1bit_png(2048, 2732, 1_150_000);
+    let cap = guid_only_header_len(Path::new("LargeMeta.png")).unwrap();
+    assert!(large_png.len() > cap);
+    // Sanity-check that the synthetic PNG is a genuinely valid PNG decodable by `image`.
+    assert_eq!(
+        image::ImageReader::with_format(std::io::Cursor::new(&large_png), image::ImageFormat::Png,)
+            .into_dimensions()
+            .unwrap(),
+        (2048, 2732)
+    );
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeMeta.png"), &large_png),
+        Some((2048, 2732))
+    );
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeMeta.png"), &large_png[..cap]),
+        Some((2048, 2732))
+    );
+    // PNG bytes with a mismatched `.jpg` extension are still sniffed by content.
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeMeta.jpg"), &large_png[..cap]),
+        Some((2048, 2732))
+    );
+
+    // Controls: invalid / zero / out-of-range / truncated / bad-CRC IHDRs must return None.
+    let make_ihdr_only = |width: u32, height: u32, fields: [u8; 5]| {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&fields);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        out
+    };
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("ZeroW.png"),
+            &make_ihdr_only(0, 2732, [8, 6, 0, 0, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("ZeroH.png"),
+            &make_ihdr_only(2048, 0, [8, 6, 0, 0, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("TooLarge.png"),
+            &make_ihdr_only(0x8000_0000, 16, [8, 6, 0, 0, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("BadColorDepth.png"),
+            &make_ihdr_only(64, 64, [1, 2, 0, 0, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("BadCompression.png"),
+            &make_ihdr_only(64, 64, [8, 6, 1, 0, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("BadFilter.png"),
+            &make_ihdr_only(64, 64, [8, 6, 0, 1, 0])
+        ),
+        None
+    );
+    assert_eq!(
+        guid_only_image_size(
+            Path::new("BadInterlace.png"),
+            &make_ihdr_only(64, 64, [8, 6, 0, 0, 2])
+        ),
+        None
+    );
+    // Truncated IHDR (only 24 bytes: missing bit depth, color type, compression, filter, interlace, CRC).
+    assert_eq!(
+        guid_only_image_size(Path::new("Truncated.png"), &large_png[..24]),
+        None
+    );
+    // Corrupted IHDR CRC.
+    let mut bad_crc = large_png[..33].to_vec();
+    bad_crc[32] ^= 0xFF;
+    assert_eq!(
+        guid_only_image_size(Path::new("BadCrc.png"), &bad_crc),
+        None
+    );
+    // Non-IHDR leading chunk.
+    let mut wrong_chunk = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut wrong_chunk, b"tEXt", &[0; 13]);
+    assert_eq!(
+        guid_only_image_size(Path::new("WrongChunk.png"), &wrong_chunk),
+        None
+    );
+
+    // File-based staged reader handles large-iTXt PNG, unsupported containers, and exact 4 KiB EOF.
+    let dir =
+        std::env::temp_dir().join(format!("unbound_guid_png_from_file_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let large_png_path = dir.join("LargeMeta.png");
+    let unsupported_dds = dir.join("Unsupported.dds");
+    let exact_4k_corrupt = dir.join("Exact4K.png");
+    std::fs::write(&large_png_path, &large_png).unwrap();
+    std::fs::write(&unsupported_dds, vec![b'D'; 8192]).unwrap();
+    std::fs::write(&exact_4k_corrupt, vec![0xAA; 4096]).unwrap();
+    assert_eq!(
+        guid_only_image_size_from_file(&large_png_path),
+        Some((2048, 2732))
+    );
+    assert_eq!(guid_only_image_size_from_file(&unsupported_dds), None);
+    assert_eq!(guid_only_image_size_from_file(&exact_4k_corrupt), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn guid_only_image_size_retries_full_slice_for_jpeg_with_large_pre_sof_metadata() {
+    let mut base_jpeg = Vec::new();
+    let img = image::RgbImage::from_pixel(320, 240, image::Rgb([128, 64, 32]));
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut base_jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    assert_eq!(&base_jpeg[..2], &[0xFF, 0xD8]);
+
+    // Insert 20 APP1 (0xFFE1) segments of 60,000 bytes (~1.2 MiB) right after SOI, before SOF0.
+    let mut large_jpeg = Vec::with_capacity(base_jpeg.len() + 20 * 60_004);
+    large_jpeg.extend_from_slice(&base_jpeg[..2]);
+    let seg_payload = vec![b'X'; 60_000];
+    let seg_len = (seg_payload.len() + 2) as u16;
+    for _ in 0..20 {
+        large_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        large_jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        large_jpeg.extend_from_slice(&seg_payload);
+    }
+    large_jpeg.extend_from_slice(&base_jpeg[2..]);
+
+    let cap = guid_only_header_len(Path::new("LargeXmp.jpg")).unwrap();
+    assert!(large_jpeg.len() > cap);
+    // Truncated at 1 MiB cannot reach SOF0.
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeXmp.jpg"), &large_jpeg[..cap]),
+        None
+    );
+    // Full slice succeeds via full-slice retry, both with `.jpg` and misnamed `.png`.
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeXmp.jpg"), &large_jpeg),
+        Some((320, 240))
+    );
+    assert_eq!(
+        guid_only_image_size(Path::new("LargeXmp.png"), &large_jpeg),
+        Some((320, 240))
+    );
+
+    // Staged file reader falls back past 1 MiB to read SOF0 on disk (for both `.jpg` and `.png`).
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_guid_size_from_file_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jpg_path = dir.join("LargeXmp.jpg");
+    let misnamed_path = dir.join("LargeXmp.png");
+    std::fs::write(&jpg_path, &large_jpeg).unwrap();
+    std::fs::write(&misnamed_path, &large_jpeg).unwrap();
+    assert_eq!(guid_only_image_size_from_file(&jpg_path), Some((320, 240)));
+    assert_eq!(
+        guid_only_image_size_from_file(&misnamed_path),
+        Some((320, 240))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

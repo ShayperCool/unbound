@@ -569,16 +569,9 @@ pub(super) fn guid_only_cube(s: &RuntimeState, asset: &unbound_project::assetdb:
     if let Some(&cube) = s.guid_only_cubes.lock_or_recover().get(&asset.guid) {
         return cube;
     }
-    use std::io::Read;
-    let mut header = Vec::new();
-    let limit =
-        unbound_assets::texture::guid_only_header_len(&asset.file).map_or(u64::MAX, |n| n as u64);
-    let read =
-        std::fs::File::open(&asset.file).and_then(|f| f.take(limit).read_to_end(&mut header));
-    let size = read
-        .ok()
-        .and_then(|_| unbound_assets::texture::guid_only_image_size(&asset.file, &header));
-    let cube = unbound_assets::texture::guid_only_cube_measured(&asset.file, &header);
+    let size = unbound_assets::texture::guid_only_image_size_from_file(&asset.file);
+    let cube =
+        size.is_some_and(|(w, h)| unbound_assets::texture::guid_only_cube_measured_dims(w, h));
     if !cube {
         tracing::warn!(
             "{}: its .meta holds its GUID alone, which the Editor imports as a cube map laid out automatically; that layout is not measured for {}: Unbound keeps the new-asset settings (a 2D texture)",

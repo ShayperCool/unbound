@@ -247,10 +247,8 @@ pub(crate) fn parse_texture_meta(
     if let Some(imp) = meta.get("TextureImporter")
         && settings.texture_type == unbound_assets::texture::TextureType::Sprite
     {
-        let dims = fs::read(asset_path)
-            .ok()
-            .and_then(|bytes| unbound_assets::texture::guid_only_image_size(asset_path, &bytes))
-            .unwrap_or((1, 1));
+        let dims =
+            unbound_assets::texture::guid_only_image_size_from_file(asset_path).unwrap_or((1, 1));
         let imported_dims = if policy.scale_sprites_to_imported_dims {
             unbound_assets::texture::imported_2d_dimensions(dims.0, dims.1, &settings)
         } else {
@@ -475,6 +473,149 @@ mod tests {
         assert!((sp.border[1] - 25.0).abs() < 1e-3);
         assert!((sp.border[2] - 20.0).abs() < 1e-3);
         assert!((sp.border[3] - 25.0).abs() < 1e-3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_meta_scales_sprite_rect_and_ppu_for_png_with_large_pre_idat_itxt() {
+        fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_pack_large_png_itxt_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tex = dir.join("portrait_sprite.png");
+
+        // Build a valid 2048x2732 1-bit grayscale PNG with a 1.15 MiB iTXt XMP chunk before IDAT.
+        let (w, h) = (2048u32, 2732u32);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+        let row_bytes = 1 + (w as usize).div_ceil(8);
+        let raw = vec![0u8; row_bytes * (h as usize)];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut z, &raw).unwrap();
+        let idat = z.finish().unwrap();
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut png, b"IHDR", &ihdr);
+        png_chunk(&mut png, b"pHYs", &[0, 0, 0x0B, 0x13, 0, 0, 0x0B, 0x13, 1]);
+        let mut itxt = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+        itxt.resize(1_150_000, b' ');
+        png_chunk(&mut png, b"iTXt", &itxt);
+        png_chunk(&mut png, b"IDAT", &idat);
+        png_chunk(&mut png, b"IEND", &[]);
+        fs::write(&tex, &png).unwrap();
+
+        let meta_path = dir.join("portrait_sprite.png.meta");
+        fs::write(
+            &meta_path,
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 10\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 4096\n    overridden: 0\n  - buildTarget: Android\n    maxTextureSize: 1024\n    overridden: 1\n  - buildTarget: Standalone\n    maxTextureSize: 1024\n    overridden: 1\n",
+        )
+        .unwrap();
+
+        let lighting = unbound_compat::LightingEncodings {
+            lightmap: unbound_compat::HdrEncoding::Native,
+            cubemap: unbound_compat::HdrEncoding::Native,
+        };
+        let expected_ppu = 10.0 * (1024.0 / 2732.0);
+        for (label, policy) in [
+            ("Android", ANDROID_TEXTURE_META_POLICY),
+            ("Desktop", DESKTOP_TEXTURE_META_POLICY),
+        ] {
+            let parsed = parse_texture_meta(&tex, lighting, policy).unwrap();
+            assert_eq!(parsed.sprites.len(), 1, "{label}");
+            let sp = &parsed.sprites[0];
+            assert!(
+                (sp.rect[0] - 0.0).abs() < 1e-3,
+                "{label}: rect={:?}",
+                sp.rect
+            );
+            assert!(
+                (sp.rect[1] - 0.0).abs() < 1e-3,
+                "{label}: rect={:?}",
+                sp.rect
+            );
+            assert!(
+                (sp.rect[2] - 768.0).abs() < 1e-3,
+                "{label}: rect={:?}",
+                sp.rect
+            );
+            assert!(
+                (sp.rect[3] - 1024.0).abs() < 1e-3,
+                "{label}: rect={:?}",
+                sp.rect
+            );
+            assert!(
+                (sp.pixels_per_unit - expected_ppu).abs() < 1e-3,
+                "{label}: ppu={} expected={expected_ppu}",
+                sp.pixels_per_unit
+            );
+            // World size stays ~204.8 x 273.2 (width is 768/3.74817 = 204.9 due to integer rounding
+            // of 767.625 -> 768; height is exact 273.2).
+            let world_w = sp.rect[2] / sp.pixels_per_unit;
+            let world_h = sp.rect[3] / sp.pixels_per_unit;
+            assert!((world_w - 204.8).abs() < 0.2, "{label}: world_w={world_w}");
+            assert!((world_h - 273.2).abs() < 1e-2, "{label}: world_h={world_h}");
+        }
+
+        // Control: unscaled maxTextureSize preserves full 2048x2732 rect and PPU=10.0.
+        fs::write(
+            &meta_path,
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 10\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 4096\n    overridden: 0\n",
+        )
+        .unwrap();
+        let unscaled = parse_texture_meta(&tex, lighting, ANDROID_TEXTURE_META_POLICY).unwrap();
+        let sp = &unscaled.sprites[0];
+        assert!((sp.rect[2] - 2048.0).abs() < 1e-3);
+        assert!((sp.rect[3] - 2732.0).abs() < 1e-3);
+        assert!((sp.pixels_per_unit - 10.0).abs() < 1e-3);
+
+        // Also verify a JPEG with >1 MiB APP1 metadata before SOF0 scales accurately via
+        // `guid_only_image_size_from_file`'s full-file fallback.
+        let mut base_jpeg = Vec::new();
+        let jpeg_img = image::RgbImage::from_pixel(1024, 512, image::Rgb([64, 128, 192]));
+        image::DynamicImage::ImageRgb8(jpeg_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut base_jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let mut large_jpeg = Vec::with_capacity(base_jpeg.len() + 20 * 60_004);
+        large_jpeg.extend_from_slice(&base_jpeg[..2]);
+        let seg_payload = vec![b'X'; 60_000];
+        let seg_len = (seg_payload.len() + 2) as u16;
+        for _ in 0..20 {
+            large_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+            large_jpeg.extend_from_slice(&seg_len.to_be_bytes());
+            large_jpeg.extend_from_slice(&seg_payload);
+        }
+        large_jpeg.extend_from_slice(&base_jpeg[2..]);
+        let jpg_tex = dir.join("large_xmp.jpg");
+        fs::write(&jpg_tex, &large_jpeg).unwrap();
+        fs::write(
+            dir.join("large_xmp.jpg.meta"),
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 512\n    overridden: 1\n",
+        )
+        .unwrap();
+        let jpg_parsed =
+            parse_texture_meta(&jpg_tex, lighting, ANDROID_TEXTURE_META_POLICY).unwrap();
+        assert_eq!(jpg_parsed.sprites.len(), 1);
+        let jsp = &jpg_parsed.sprites[0];
+        assert!((jsp.rect[2] - 512.0).abs() < 1e-3);
+        assert!((jsp.rect[3] - 256.0).abs() < 1e-3);
+        assert!((jsp.pixels_per_unit - 50.0).abs() < 1e-3);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

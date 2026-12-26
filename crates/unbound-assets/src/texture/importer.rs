@@ -407,7 +407,9 @@ impl Importer for TextureImporter {
     //     explicit formats (54..=59) as alpha-bearing so alpha preservation and dilation apply.
     // 77: deterministic horizontal-strip fast LDR ASTC compression (eliminates whole-image padding
     //     buffers and parallelizes across strips; uniform strips reuse one encoded block).
-    const VERSION: u32 = 77;
+    // 78: guid-only image size reads PNG IHDR directly and retries full slices for >1 MiB headers,
+    //     so guid-only PNGs/JPEGs with large metadata chunks resolve auto-cubemap layouts accurately.
+    const VERSION: u32 = 78;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

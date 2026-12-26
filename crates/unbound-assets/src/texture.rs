@@ -52,7 +52,8 @@ pub use compression::{
 };
 pub use decoder::{
     EXTENSIONS, GIT_LFS_POINTER_PREFIX, GitLfsPointerError, ImageHeaderKind,
-    guid_only_cube_measured, guid_only_header_len, guid_only_image_size, has_valid_image_header,
+    guid_only_cube_measured, guid_only_cube_measured_dims, guid_only_header_len,
+    guid_only_image_size, guid_only_image_size_from_file, has_valid_image_header,
     inspect_image_header, is_git_lfs_pointer, is_git_lfs_pointer_error,
 };
 pub use encode::{
