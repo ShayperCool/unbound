@@ -527,15 +527,6 @@ namespace Unbound.Runtime
         internal static IEnumerable<YNode> ChildrenOf(YNode body) => body.Get("m_Children")?.Seq() ?? Array.Empty<YNode>();
         internal static IEnumerable<YNode> ComponentOrder(YNode body) => body.Get("m_Component")?.Seq() ?? Array.Empty<YNode>();
 
-        /// <summary>Read a Sprite after the local texture documents it can reference.</summary>
-        static IEnumerable<(Object Asset, YDocument Doc)> AssetsInReadOrder(List<(Object Asset, YDocument Doc)> assets)
-        {
-            // A Sprite's local texture may occur later in the document stream. Fill textures
-            // before Sprites, keeping the original list intact for main-object selection.
-            foreach (var entry in assets) if (!(entry.Asset is Sprite)) yield return entry;
-            foreach (var entry in assets) if (entry.Asset is Sprite) yield return entry;
-        }
-
         /// <summary>The main object: a prefab's root GameObject; an asset file's first object.</summary>
         static void SetMainObject(LoadedFile file, Kind kind, List<(Object Asset, YDocument Doc)> assets)
         {

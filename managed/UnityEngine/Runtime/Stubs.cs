@@ -69,6 +69,7 @@ namespace Unbound.Runtime
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void NotImplemented(string member) => RecordNotImplemented(member, skipFrames: 2);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         static void RecordNotImplemented(string member, int skipFrames)
         {
             // Counted before logging, so a stub reached while logging does not log again.
@@ -158,18 +159,14 @@ namespace Unbound.Runtime
             {
                 if (leaf.StartsWith("get_", StringComparison.Ordinal))
                 {
-                    string prop = leaf.Substring(4);
-                    if (prop == "Item" && method.GetParameters().Length > 0)
-                        prop = "this[]";
+                    string prop = method.GetParameters().Length > 0 ? "this[]" : leaf.Substring(4);
                     if (lastDot >= 0) sb.Append(name, 0, lastDot + 1);
                     sb.Append(prop);
                     return;
                 }
                 if (leaf.StartsWith("set_", StringComparison.Ordinal))
                 {
-                    string prop = leaf.Substring(4);
-                    if (prop == "Item" && method.GetParameters().Length > 1)
-                        prop = "this[]";
+                    string prop = method.GetParameters().Length > 1 ? "this[]" : leaf.Substring(4);
                     if (lastDot >= 0) sb.Append(name, 0, lastDot + 1);
                     sb.Append(prop);
                     return;

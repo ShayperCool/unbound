@@ -864,5 +864,32 @@ MonoBehaviour:
                 Object.DestroyImmediate(leafPrefab);
             }
         }
+
+        [Fact]
+        public void YNode_AsRef_SingleKeyFastPath_PreservesNonFileIdKeys()
+        {
+            var fileIdOnly = YNode.MakeMap(("fileID", YNode.MakeScalar("12345"))).AsRef();
+            Assert.Equal(12345L, fileIdOnly.FileId);
+            Assert.Null(fileIdOnly.Guid);
+            Assert.Equal(0, fileIdOnly.Type);
+
+            var guidOnly = YNode.MakeMap(("guid", YNode.MakeScalar("0123456789abcdef0123456789abcdef"))).AsRef();
+            Assert.Equal(0L, guidOnly.FileId);
+            Assert.Equal("0123456789abcdef0123456789abcdef", guidOnly.Guid);
+            Assert.Equal(0, guidOnly.Type);
+
+            var typeOnly = YNode.MakeMap(("type", YNode.MakeScalar("2"))).AsRef();
+            Assert.Equal(0L, typeOnly.FileId);
+            Assert.Null(typeOnly.Guid);
+            Assert.Equal(2, typeOnly.Type);
+
+            var full = YNode.MakeMap(
+                ("fileID", YNode.MakeScalar("99")),
+                ("guid", YNode.MakeScalar("abcdef0123456789abcdef0123456789")),
+                ("type", YNode.MakeScalar("3"))).AsRef();
+            Assert.Equal(99L, full.FileId);
+            Assert.Equal("abcdef0123456789abcdef0123456789", full.Guid);
+            Assert.Equal(3, full.Type);
+        }
     }
 }

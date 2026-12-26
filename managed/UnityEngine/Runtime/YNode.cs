@@ -255,7 +255,8 @@ namespace Unbound.Runtime
         internal ObjectRef AsRef()
         {
             if (Kind != YKind.Map) return default;
-            if (!CoverageOn && !Trace.UnreadOn && Keys.Length == 1)
+            if (!CoverageOn && !Trace.UnreadOn && Keys.Length == 1
+                && (ReferenceEquals(Keys[0], "fileID") || Keys[0] == "fileID"))
                 return new ObjectRef(Long("fileID"), null, 0);
             return new ObjectRef(Long("fileID"), Str("guid"), Int("type"));
         }
