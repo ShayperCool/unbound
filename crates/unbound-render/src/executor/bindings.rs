@@ -907,6 +907,14 @@ impl SrpMaterialCacheMap {
     }
 
     #[cfg(test)]
+    pub(super) fn values(&self) -> impl Iterator<Item = &SrpMaterialCache> {
+        self.hot
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(_, v)| v.as_ref()))
+            .chain(self.entries.values().map(Box::as_ref))
+    }
+
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.hot.iter().filter(|s| s.is_some()).count() + self.entries.len()
     }

@@ -37,6 +37,8 @@ mod targets;
 mod tests;
 #[cfg(test)]
 mod tests_gpu;
+#[cfg(test)]
+mod tests_perf;
 mod uploads;
 pub(crate) mod vulkan_timing;
 mod warmup;
