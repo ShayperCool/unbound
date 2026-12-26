@@ -284,10 +284,15 @@ namespace Unbound.Tests
                 Assert.Equal(probe, RenderSettings.ambientProbe);
                 Assert.Same(sky, ReflectionProbe.defaultTexture);
                 // The first scene's lighting data read again while the other is in effect
-                // waits for its scene as well.
+                // waits for its scene as well, and replaces its saved probe/reflection/indirect
+                // specular once reactivated.
                 state.Activate(added);
                 RenderSettings.ReadLightingData(default, state.ResolverOf(first), firstScene: false);
                 Assert.Equal("UnityBlackCube", ReflectionProbe.defaultTexture.name);
+                state.Activate(first);
+                Assert.Equal(new SphericalHarmonicsL2(), RenderSettings.ambientProbe);
+                Assert.Equal("UnityBlackCube", ReflectionProbe.defaultTexture.name);
+                AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "first cleared while inactive");
             }
             finally
             {
@@ -602,6 +607,66 @@ namespace Unbound.Tests
                 Debug.unityLogger.logHandler = previous;
                 QualitySettings.s_ColorSpace = colorSpace;
                 foreach (var go in made) UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void DestroyedSkyboxAndReflectionIntensityBoundsMatchContract()
+        {
+            using var state = new State();
+            var scene = state.Scene(Version10, ProjectBake, Probe(L0));
+            state.Activate(scene);
+
+            RenderSettings.reflectionIntensity = 0f;
+            AssertNear(new[] { 0f, 0f, 0f, 0f }, RenderSettings.IndirectSpecularGlobal(true), "linear refl 0");
+            AssertNear(new[] { 0f, 0f, 0f, 0f }, RenderSettings.IndirectSpecularGlobal(false), "gamma refl 0");
+
+            RenderSettings.reflectionIntensity = 1.5f;
+            AssertNear(
+                new[] { L0[0] * 1.5f, L0[1] * 1.5f, L0[2] * 1.5f, 1.5f },
+                RenderSettings.IndirectSpecularGlobal(true), "linear refl 1.5");
+            AssertNear(
+                new[] {
+                    Mathf.LinearToGammaSpace(L0[0] * 1.5f),
+                    Mathf.LinearToGammaSpace(L0[1] * 1.5f),
+                    Mathf.LinearToGammaSpace(L0[2] * 1.5f),
+                    1.5f,
+                },
+                RenderSettings.IndirectSpecularGlobal(false), "gamma refl 1.5");
+
+            // Destroyed skybox behaves identically to null skybox -> (0, 0, 0, 1).
+            var transientSky = new Material();
+            RenderSettings.skybox = transientSky;
+            UnityEngine.Object.DestroyImmediate(transientSky);
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "destroyed skybox linear");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "destroyed skybox gamma");
+        }
+
+        [Fact]
+        public void PendingAutoSkyboxProbeIsDeferredWhileDrawingOrInSkyRender()
+        {
+            using var state = new State();
+            var scene = state.Scene(Version10, default, null);
+            state.Activate(scene);
+            RenderSettings.s_PendingAutoSkyboxProbe = true;
+
+            bool prevDrawing = FrameBuilder.InDrawingFrame;
+            bool prevSky = DynamicGI.InSkyRender;
+            try
+            {
+                FrameBuilder.InDrawingFrame = true;
+                AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "in drawing frame");
+                Assert.True(RenderSettings.s_PendingAutoSkyboxProbe);
+
+                FrameBuilder.InDrawingFrame = false;
+                DynamicGI.InSkyRender = true;
+                AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "in sky render");
+                Assert.True(RenderSettings.s_PendingAutoSkyboxProbe);
+            }
+            finally
+            {
+                FrameBuilder.InDrawingFrame = prevDrawing;
+                DynamicGI.InSkyRender = prevSky;
             }
         }
 

@@ -1452,12 +1452,6 @@ namespace UnityEngine
                 if (s_SceneSettings.TryGetValue(scene, out var owner))
                 {
                     SetBakedEnvironment(owner, ambient, sky);
-                    if (owner.Saved != null)
-                    {
-                        owner.Saved[s_IdxBakedProbe] = ambient;
-                        owner.Saved[s_IdxBakedReflection] = sky;
-                        owner.Saved[s_IdxEnvironmentProbe] = null;
-                    }
                 }
                 else if (scene == SceneRegistry.Active)
                 {
@@ -1588,6 +1582,14 @@ namespace UnityEngine
                 owner.BakedReflection = reflection;
                 if (ambient.HasValue) owner.PendingAutoSkyboxProbe = false;
                 if (reflection != null) owner.PendingAutoSkyboxReflection = false;
+                if (owner.Saved != null)
+                {
+                    owner.Saved[s_IdxBakedProbe] = ambient;
+                    owner.Saved[s_IdxBakedReflection] = reflection;
+                    owner.Saved[s_IdxEnvironmentProbe] = null;
+                    if (ambient.HasValue) owner.Saved[s_IdxPendingAutoSkyboxProbe] = false;
+                    if (reflection != null) owner.Saved[s_IdxPendingAutoSkyboxReflection] = false;
+                }
             }
         }
 

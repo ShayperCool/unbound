@@ -879,6 +879,7 @@ def verify_profile(unbound_bin: Path, work: Path, profile: str, active_color_spa
 
     # 2. Verify rendered 3D GPU pixels (global mean and localized 16x16 tile max diff).
     tile_names = ("Standard", "Standard_NoGloss", "Surface_Standard")
+    lambert_by_case: dict[str, tuple[float, float, float]] = {}
     for case_name, expected_tiles in UNITY_SURF_RGB_REF[profile].items():
         png = out_dir / f"{case_name}.png"
         if not png.is_file():
@@ -902,6 +903,7 @@ def verify_profile(unbound_bin: Path, work: Path, profile: str, active_color_spa
         # Control Tile 3: Custom Lambert + ShadeSH9 surface shader must be non-black and match
         # expected Flat/Skybox ambient SH brightness (and stay distinct between Flat & Skybox).
         lambert_rgb = region_mean_rgb(w, rgb, 192 + 8, 8, 256 - 8, 56)
+        lambert_by_case[case_name] = lambert_rgb
         summaries.append(f"LambertSH=({lambert_rgb[0]:.1f},{lambert_rgb[1]:.1f},{lambert_rgb[2]:.1f})")
         if min(lambert_rgb) < 20.0:
             raise AssertionError(f"[{profile}] {case_name} LambertSH looks unexpectedly dark: {lambert_rgb}")
@@ -918,29 +920,38 @@ def verify_profile(unbound_bin: Path, work: Path, profile: str, active_color_spa
                 )
         print(f"[{profile}] {case_name}: " + "  ".join(summaries))
 
-    # 3. Verify AutoBakeFlat_NoLight: Standard_NoGloss must match Standard (proving auto-baked
-    # skybox ambient probe populated unity_IndirectSpecColor in Flat mode, not black).
+    # Assert Flat vs Skybox ShadeSH9 control produces visibly distinct ambient colors.
+    flat_sh = lambert_by_case["Main_Flat_NoLight"]
+    sky_sh = lambert_by_case["Main_Skybox_NoLight"]
+    if max(abs(a - b) for a, b in zip(flat_sh, sky_sh)) < 6.0:
+        raise AssertionError(
+            f"[{profile}] LambertSH Flat {flat_sh} and Skybox {sky_sh} unexpectedly indistinguishable"
+        )
+
+    # 3. Verify AutoBakeFlat_NoLight: Standard_NoGloss must match Standard both globally and per
+    # 16x16 subtile (proving auto-baked skybox ambient probe populated unity_IndirectSpecColor in
+    # Flat mode, not black).
     auto_png = out_dir / "AutoBakeFlat_NoLight.png"
     aw, ah, argb = decode_png_rgb(auto_png)
     assert (aw, ah) == (256, 64)
     auto_std = region_mean_rgb(aw, argb, 8, 8, 56, 56)
-    auto_nogloss = region_mean_rgb(aw, argb, 72, 8, 120, 56)
-    auto_surf = region_mean_rgb(aw, argb, 136, 8, 184, 56)
-    max_ng_diff = max(abs(a - b) for a, b in zip(auto_std, auto_nogloss))
-    max_sf_diff = max(abs(a - b) for a, b in zip(auto_std, auto_surf))
+    auto_std_ref = tuple(round(c) for c in auto_std)
+    auto_nogloss, ng_global, ng_tile = region_stats_vs_rgb(aw, argb, 72, 8, 120, 56, auto_std_ref, subtile=16)
+    auto_surf, sf_global, sf_tile = region_stats_vs_rgb(aw, argb, 136, 8, 184, 56, auto_std_ref, subtile=16)
     print(
         f"[{profile}] AutoBakeFlat_NoLight: Standard=({auto_std[0]:.1f},{auto_std[1]:.1f},{auto_std[2]:.1f})  "
-        f"NoGloss=({auto_nogloss[0]:.1f},{auto_nogloss[1]:.1f},{auto_nogloss[2]:.1f})  "
-        f"SurfStd=({auto_surf[0]:.1f},{auto_surf[1]:.1f},{auto_surf[2]:.1f})"
+        f"NoGloss=({auto_nogloss[0]:.1f},{auto_nogloss[1]:.1f},{auto_nogloss[2]:.1f})[tile={ng_tile:.2f}]  "
+        f"SurfStd=({auto_surf[0]:.1f},{auto_surf[1]:.1f},{auto_surf[2]:.1f})[tile={sf_tile:.2f}]"
     )
-    if max_ng_diff > 2.5:
+    if ng_global > 2.5 or ng_tile > 3.0:
         raise AssertionError(
-            f"[{profile}] AutoBakeFlat_NoLight Standard vs NoGloss diverged by {max_ng_diff:.2f}/255 "
-            f"(std={auto_std}, nogloss={auto_nogloss})"
+            f"[{profile}] AutoBakeFlat_NoLight Standard vs NoGloss diverged "
+            f"(std={auto_std}, nogloss={auto_nogloss}, global={ng_global:.2f}, max_16x16_tile={ng_tile:.2f})"
         )
-    if max_sf_diff > 2.0:
+    if sf_global > 2.0 or sf_tile > 2.5:
         raise AssertionError(
-            f"[{profile}] AutoBakeFlat_NoLight Standard vs SurfStd diverged by {max_sf_diff:.2f}/255"
+            f"[{profile}] AutoBakeFlat_NoLight Standard vs SurfStd diverged "
+            f"(std={auto_std}, surf={auto_surf}, global={sf_global:.2f}, max_16x16_tile={sf_tile:.2f})"
         )
     # In Gamma AutoBakeFlat, NoGloss must be clearly brighter than Unbaked_Flat_NoLight (81,61,40).
     if profile == "Gamma" and auto_nogloss[0] < 92.0:
