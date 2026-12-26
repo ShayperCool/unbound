@@ -2728,99 +2728,6 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
     }
 }
 
-/// Returns `true` if any `values` or `values-*` directory under `res_dirs` declares `<style name="{style_name}" ...>`.
-fn res_dirs_define_style_in_any_values(res_dirs: &[PathBuf], style_name: &str) -> bool {
-    for res_dir in res_dirs {
-        let Ok(subdirs) = fs::read_dir(res_dir) else {
-            continue;
-        };
-        for subdir in subdirs.flatten() {
-            let sub_path = subdir.path();
-            if !sub_path.is_dir() {
-                continue;
-            }
-            let Some(name) = sub_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name != "values" && !name.starts_with("values-") {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&sub_path) else {
-                continue;
-            };
-            for file in files.flatten() {
-                let fp = file.path();
-                if !fp
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-                {
-                    continue;
-                }
-                let Ok(raw) = fs::read_to_string(&fp) else {
-                    continue;
-                };
-                let clean = strip_xml_comments(raw.trim_start_matches('\u{feff}'));
-                for el in extract_xml_elements(&clean, "style") {
-                    if extract_xml_attr(opening_tag_slice(&el), "name").as_deref()
-                        == Some(style_name)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Android 15 (API 35) `values-v35/styles.xml` emitted when `compileSdk >= 35`, non-edge-to-edge
-/// framing is explicitly requested (`!render_outside_safe_area || !start_in_fullscreen`), and no
-/// project/plugin resource already defines `UnityThemeSelector`.
-///
-/// Unity 6000.0 documents that on Android 15 targeting API 35, edge-to-edge is enforced by default
-/// (whereas targeting API 34 honors `renderOutsideSafeArea` and `startInFullscreen`). Emitting
-/// `windowOptOutEdgeToEdgeEnforcement="true"` only for projects that explicitly disable
-/// `renderOutsideSafeArea` or `startInFullscreen` preserves safe-area/non-fullscreen framing when
-/// the host SDK compiles with API 35, while default projects (`renderOutsideSafeArea == true &&
-/// startInFullscreen == true`) emit no `values-v35/styles.xml` and run standard API 35 behavior.
-pub fn android_v35_safe_area_styles_xml(render_outside_safe_area: bool) -> String {
-    let cutout_mode = if render_outside_safe_area {
-        "always"
-    } else {
-        "never"
-    };
-    format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-<resources>\n\
-    <style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\">\n\
-        <item name=\"android:windowLayoutInDisplayCutoutMode\">{cutout_mode}</item>\n\
-        <item name=\"android:windowOptOutEdgeToEdgeEnforcement\">true</item>\n\
-    </style>\n\
-</resources>\n"
-    )
-}
-
-/// Returns the Android 15 (API 35) `values-v35` style override XML when `compile_sdk >= 35`,
-/// non-edge-to-edge framing is requested (`!render_outside_safe_area || !start_in_fullscreen`),
-/// and none of `custom_res_dirs` already defines `UnityThemeSelector`.
-pub fn generate_android_v35_safe_area_styles_xml(
-    compile_sdk: u32,
-    display: AndroidDisplayManifestConfig,
-    custom_res_dirs: &[PathBuf],
-) -> Option<String> {
-    let needs_v35_opt_out = !display.render_outside_safe_area || !display.start_in_fullscreen;
-    if compile_sdk < 35
-        || !needs_v35_opt_out
-        || res_dirs_define_style_in_any_values(custom_res_dirs, "UnityThemeSelector")
-    {
-        return None;
-    }
-    Some(android_v35_safe_area_styles_xml(
-        display.render_outside_safe_area,
-    ))
-}
-
 fn emit_unbound_compat_subproject(
     sync: &mut SurgicalSync,
     cfg: &GradleProjectConfig<'_>,
@@ -2831,22 +2738,14 @@ fn emit_unbound_compat_subproject(
         "unbound_compat/src/main/AndroidManifest.xml",
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
     )?;
+    // Match Unity 6000.0 AndroidPlayer templates: ship base values/styles.xml only and never emit
+    // values-v35/styles.xml / windowOptOutEdgeToEdgeEnforcement. On Android 15 targeting API 35+,
+    // Unity 6000.0 renders edge-to-edge by default; any project/plugin-supplied values-v35/styles.xml
+    // is preserved intact via AGP resource merging.
     sync.add_bytes(
         "unbound_compat/src/main/res/values/styles.xml",
         default_unity_android_styles_xml(),
     )?;
-    let mut custom_res_dirs: Vec<PathBuf> = cfg.plugins.res_dirs.clone();
-    custom_res_dirs.push(cfg.res_stage.to_path_buf());
-    for lib in &cfg.plugins.androidlibs {
-        if let Some(res_dir) = &lib.res_dir {
-            custom_res_dirs.push(res_dir.clone());
-        }
-    }
-    if let Some(v35_xml) =
-        generate_android_v35_safe_area_styles_xml(compile_sdk, cfg.display, &custom_res_dirs)
-    {
-        sync.add_bytes("unbound_compat/src/main/res/values-v35/styles.xml", v35_xml)?;
-    }
     if has_firebase_crashlytics(cfg.plugins, main_template_extra_deps) {
         sync.add_bytes(
             "unbound_compat/src/main/res/values/crashlytics_build_id.xml",
@@ -6351,10 +6250,19 @@ android {
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER")
-                && UNITY_PLAYER_ACTIVITY_JAVA.contains("setDecorFitsSystemWindows(")
+                && UNITY_PLAYER_ACTIVITY_JAVA
+                    .contains("setDecorFitsSystemWindows(!mLaunchFullscreen)")
+                && !UNITY_PLAYER_ACTIVITY_JAVA
+                    .contains("!mRenderOutsideSafeArea || !mLaunchFullscreen")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("Build.VERSION.SDK_INT >= 35")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("targetSdkVersion")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mTargetSdkVersion >= 35")
+                && !UNITY_PLAYER_ACTIVITY_JAVA.contains("VANILLA_ICE_CREAM")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE")
-                && UNITY_PLAYER_ACTIVITY_JAVA.contains("SYSTEM_UI_FLAG_IMMERSIVE_STICKY"),
-            "UnityPlayerActivity.java must honor render-outside-safearea, launch-fullscreen, API 28-35 cutout modes, and immersive sticky flags"
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("SYSTEM_UI_FLAG_IMMERSIVE_STICKY")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("WindowInsets.Type.displayCutout()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("WindowInsets.Type.systemBars()"),
+            "UnityPlayerActivity.java must honor render-outside-safearea on API 28-34 / targetSdk < 35, enforce edge-to-edge on Android 15+ targeting API 35+ without VANILLA_ICE_CREAM, tie setDecorFitsSystemWindows solely to !mLaunchFullscreen, and keep reporting real WindowInsets"
         );
         assert!(
             UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.use-32-bit-display-buffer")
@@ -6719,7 +6627,7 @@ android {
     }
 
     #[test]
-    fn android_15_safe_area_and_fullscreen_manifest_and_v35_styles_follow_player_settings() {
+    fn android_15_edge_to_edge_and_safe_area_parity_with_unity_6000() {
         let mut settings = unbound_project::Settings::default();
         settings.android_render_outside_safe_area = false;
         settings.android_start_in_fullscreen = false;
@@ -6917,12 +6825,12 @@ android {
         assert!(display_windowed.render_outside_safe_area);
         assert!(!display_windowed.start_in_fullscreen);
 
-        // Gradle generation: renderOutsideSafeArea == false on compileSdk 35 emits values-v35/styles.xml
-        // opting out of Android 15 edge-to-edge enforcement with cutout mode "never".
-        let dir = std::env::temp_dir().join(format!(
-            "unbound-android-v35-safearea-{}",
-            std::process::id()
-        ));
+        // Gradle generation parity with Unity 6000.0.71f1:
+        // Neither renderOutsideSafeArea == false nor startInFullscreen == false ever emits
+        // unbound_compat values-v35/styles.xml or android:windowOptOutEdgeToEdgeEnforcement,
+        // while a custom project/plugin values-v35/styles.xml is preserved intact.
+        let dir =
+            std::env::temp_dir().join(format!("unbound-android-v35-parity-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let stage_assets = dir.join("stage/assets");
         let stage_java = dir.join("stage/java");
@@ -6952,95 +6860,109 @@ android {
         };
         let plugins = AndroidSdkPlugins::default();
         let gradle_out = dir.join("gradle-out");
-        let v35_styles_path = gradle_out.join("unbound_compat/src/main/res/values-v35/styles.xml");
+        let compat_v35_styles_path =
+            gradle_out.join("unbound_compat/src/main/res/values-v35/styles.xml");
+        let compat_base_styles_path =
+            gradle_out.join("unbound_compat/src/main/res/values/styles.xml");
 
         let mut safe_only = AndroidDisplayManifestConfig::default();
         safe_only.render_outside_safe_area = false;
-        generate_gradle_project(&GradleProjectConfig {
-            out_dir: &gradle_out,
-            package_name: "com.example.demo",
-            product_name: "Demo",
-            version_name: "1.0",
-            version_code: 1,
-            unity_version: "6000.0.71f1",
-            min_sdk: 24,
-            target_sdk: 35,
-            screen_orientation: "portrait",
-            is_game: true,
-            display: safe_only,
-            has_app_icon: false,
-            abis: &[AndroidAbi::Arm64V8a],
-            toolchain: &toolchain,
-            res_stage: &stage_res,
-            java_stage: &stage_java,
-            lib_stage: &stage_libs,
-            assets_stage: &stage_assets,
-            plugins: &plugins,
-            minify_release: false,
-            minify_debug: false,
-            use_custom_proguard_file: false,
-            signing: None,
-        })
-        .unwrap();
-        let v35_xml = fs::read_to_string(&v35_styles_path).unwrap();
-        assert!(
-            v35_xml.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
-            "{v35_xml}"
-        );
-        assert!(
-            v35_xml.contains("android:windowLayoutInDisplayCutoutMode\">never<"),
-            "{v35_xml}"
-        );
+        let mut safe_and_windowed = AndroidDisplayManifestConfig::default();
+        safe_and_windowed.render_outside_safe_area = false;
+        safe_and_windowed.start_in_fullscreen = false;
 
-        // Control 1: renderOutsideSafeArea == true && !startInFullscreen (windowed) on compileSdk 35
-        // keeps cutout mode "always" while opting out of edge-to-edge for visible navigation bars.
-        generate_gradle_project(&GradleProjectConfig {
-            out_dir: &gradle_out,
-            package_name: "com.example.demo",
-            product_name: "Demo",
-            version_name: "1.0",
-            version_code: 1,
-            unity_version: "6000.0.71f1",
-            min_sdk: 24,
-            target_sdk: 35,
-            screen_orientation: "portrait",
-            is_game: true,
-            display: display_windowed,
-            has_app_icon: false,
-            abis: &[AndroidAbi::Arm64V8a],
-            toolchain: &toolchain,
-            res_stage: &stage_res,
-            java_stage: &stage_java,
-            lib_stage: &stage_libs,
-            assets_stage: &stage_assets,
-            plugins: &plugins,
-            minify_release: false,
-            minify_debug: false,
-            use_custom_proguard_file: false,
-            signing: None,
-        })
-        .unwrap();
-        let v35_windowed_xml = fs::read_to_string(&v35_styles_path).unwrap();
-        assert!(
-            v35_windowed_xml.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
-            "{v35_windowed_xml}"
-        );
-        assert!(
-            v35_windowed_xml.contains("android:windowLayoutInDisplayCutoutMode\">always<"),
-            "{v35_windowed_xml}"
-        );
+        let cases = [
+            (
+                "renderOutsideSafeArea=false, fullscreen=true, compileSdk=35",
+                35u32,
+                safe_only,
+            ),
+            (
+                "renderOutsideSafeArea=true, fullscreen=false, compileSdk=35",
+                35u32,
+                display_windowed,
+            ),
+            (
+                "renderOutsideSafeArea=false, fullscreen=false, compileSdk=35",
+                35u32,
+                safe_and_windowed,
+            ),
+            (
+                "renderOutsideSafeArea=true, fullscreen=true, compileSdk=35",
+                35u32,
+                AndroidDisplayManifestConfig::default(),
+            ),
+            (
+                "renderOutsideSafeArea=false, fullscreen=true, compileSdk=34",
+                34u32,
+                safe_only,
+            ),
+        ];
 
-        // Control 2: custom project res/values/styles.xml defining UnityThemeSelector suppresses
-        // unbound_compat values-v35/styles.xml so AGP merging never clobbers the custom theme.
-        let custom_plugin_res = dir.join("plugin-res");
-        fs::create_dir_all(custom_plugin_res.join("values")).unwrap();
+        for (label, sdk, display_cfg) in cases {
+            let mut tc = toolchain.clone();
+            tc.target_sdk = sdk;
+            generate_gradle_project(&GradleProjectConfig {
+                out_dir: &gradle_out,
+                package_name: "com.example.demo",
+                product_name: "Demo",
+                version_name: "1.0",
+                version_code: 1,
+                unity_version: "6000.0.71f1",
+                min_sdk: 24,
+                target_sdk: sdk,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: display_cfg,
+                has_app_icon: false,
+                abis: &[AndroidAbi::Arm64V8a],
+                toolchain: &tc,
+                res_stage: &stage_res,
+                java_stage: &stage_java,
+                lib_stage: &stage_libs,
+                assets_stage: &stage_assets,
+                plugins: &plugins,
+                minify_release: false,
+                minify_debug: false,
+                use_custom_proguard_file: false,
+                signing: None,
+            })
+            .unwrap();
+            assert!(
+                !compat_v35_styles_path.exists(),
+                "unbound_compat must never emit values-v35/styles.xml ({label})"
+            );
+            let base_styles = fs::read_to_string(&compat_base_styles_path).unwrap();
+            assert!(
+                !base_styles.contains("windowOptOutEdgeToEdgeEnforcement"),
+                "unbound_compat values/styles.xml must never emit windowOptOutEdgeToEdgeEnforcement ({label}): {base_styles}"
+            );
+        }
+
+        // Control: an explicit project-supplied res/values-v35/styles.xml (e.g. a developer's
+        // custom theme or opt-out) is preserved verbatim in app/src/main/res/values-v35/styles.xml
+        // without unbound_compat generating any colliding values-v35/styles.xml.
+        let custom_project_res = dir.join("custom-project-res");
+        fs::create_dir_all(custom_project_res.join("values-v35")).unwrap();
+        let custom_v35_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="UnityThemeSelector" parent="BaseUnityTheme">
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>
+"#;
         fs::write(
-            custom_plugin_res.join("values/styles.xml"),
-            "<resources><style name=\"UnityThemeSelector\" parent=\"Theme.AppCompat.NoActionBar\" /></resources>",
+            custom_project_res.join("values-v35/styles.xml"),
+            custom_v35_xml,
         )
         .unwrap();
-        let mut plugins_with_theme = AndroidSdkPlugins::default();
-        plugins_with_theme.res_dirs.push(custom_plugin_res);
+        let mut plugins_with_custom_v35 = AndroidSdkPlugins::default();
+        plugins_with_custom_v35
+            .res_dirs
+            .push(custom_project_res.clone());
+        plugins_with_custom_v35
+            .project_res_dirs
+            .push(custom_project_res);
         generate_gradle_project(&GradleProjectConfig {
             out_dir: &gradle_out,
             package_name: "com.example.demo",
@@ -7060,7 +6982,7 @@ android {
             java_stage: &stage_java,
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
-            plugins: &plugins_with_theme,
+            plugins: &plugins_with_custom_v35,
             minify_release: false,
             minify_debug: false,
             use_custom_proguard_file: false,
@@ -7068,75 +6990,14 @@ android {
         })
         .unwrap();
         assert!(
-            !v35_styles_path.exists(),
-            "values-v35/styles.xml must not clobber a custom project/plugin UnityThemeSelector"
+            !compat_v35_styles_path.exists(),
+            "unbound_compat must not generate values-v35/styles.xml alongside custom project res"
         );
-
-        // Control 3: renderOutsideSafeArea == true + fullscreen on compileSdk 35 omits values-v35/styles.xml.
-        generate_gradle_project(&GradleProjectConfig {
-            out_dir: &gradle_out,
-            package_name: "com.example.demo",
-            product_name: "Demo",
-            version_name: "1.0",
-            version_code: 1,
-            unity_version: "6000.0.71f1",
-            min_sdk: 24,
-            target_sdk: 35,
-            screen_orientation: "portrait",
-            is_game: true,
-            display: AndroidDisplayManifestConfig::default(),
-            has_app_icon: false,
-            abis: &[AndroidAbi::Arm64V8a],
-            toolchain: &toolchain,
-            res_stage: &stage_res,
-            java_stage: &stage_java,
-            lib_stage: &stage_libs,
-            assets_stage: &stage_assets,
-            plugins: &plugins,
-            minify_release: false,
-            minify_debug: false,
-            use_custom_proguard_file: false,
-            signing: None,
-        })
-        .unwrap();
-        assert!(
-            !v35_styles_path.exists(),
-            "values-v35/styles.xml must not be emitted when renderOutsideSafeArea && fullscreen are enabled"
-        );
-
-        // Control 4: compileSdk 34 omits values-v35/styles.xml even when renderOutsideSafeArea == false
-        // so AAPT2 does not fail on API 35-only windowOptOutEdgeToEdgeEnforcement.
-        let mut toolchain_34 = toolchain;
-        toolchain_34.target_sdk = 34;
-        generate_gradle_project(&GradleProjectConfig {
-            out_dir: &gradle_out,
-            package_name: "com.example.demo",
-            product_name: "Demo",
-            version_name: "1.0",
-            version_code: 1,
-            unity_version: "6000.0.71f1",
-            min_sdk: 24,
-            target_sdk: 34,
-            screen_orientation: "portrait",
-            is_game: true,
-            display: safe_only,
-            has_app_icon: false,
-            abis: &[AndroidAbi::Arm64V8a],
-            toolchain: &toolchain_34,
-            res_stage: &stage_res,
-            java_stage: &stage_java,
-            lib_stage: &stage_libs,
-            assets_stage: &stage_assets,
-            plugins: &plugins,
-            minify_release: false,
-            minify_debug: false,
-            use_custom_proguard_file: false,
-            signing: None,
-        })
-        .unwrap();
-        assert!(
-            !v35_styles_path.exists(),
-            "values-v35/styles.xml must not be emitted when compileSdk < 35"
+        let preserved_v35_path = gradle_out.join("app/src/main/res/values-v35/styles.xml");
+        assert_eq!(
+            fs::read_to_string(&preserved_v35_path).unwrap(),
+            custom_v35_xml,
+            "custom project values-v35/styles.xml must be preserved verbatim in app/src/main/res"
         );
         let _ = fs::remove_dir_all(&dir);
     }

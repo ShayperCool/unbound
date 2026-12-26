@@ -150,6 +150,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     private boolean mRenderOutsideSafeArea = true;
     private boolean mLaunchFullscreen = true;
     private boolean mUse32BitDisplayBuffer = true;
+    private int mTargetSdkVersion = 0;
 
     @SuppressWarnings("deprecation")
     private static boolean getMetaBoolean(Bundle metaData, String key, boolean defaultValue) {
@@ -182,16 +183,26 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         }
         mDisplayMetaLoaded = true;
         try {
+            ApplicationInfo directAppInfo = getApplicationInfo();
+            if (directAppInfo != null && directAppInfo.targetSdkVersion > 0) {
+                mTargetSdkVersion = directAppInfo.targetSdkVersion;
+            }
             ApplicationInfo appInfo =
                     getPackageManager()
                             .getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA);
-            if (appInfo != null && appInfo.metaData != null) {
-                mRenderOutsideSafeArea =
-                        getMetaBoolean(appInfo.metaData, "unity.render-outside-safearea", true);
-                mLaunchFullscreen =
-                        getMetaBoolean(appInfo.metaData, "unity.launch-fullscreen", true);
-                mUse32BitDisplayBuffer =
-                        getMetaBoolean(appInfo.metaData, "unity.use-32-bit-display-buffer", true);
+            if (appInfo != null) {
+                if (appInfo.targetSdkVersion > 0) {
+                    mTargetSdkVersion = appInfo.targetSdkVersion;
+                }
+                if (appInfo.metaData != null) {
+                    mRenderOutsideSafeArea =
+                            getMetaBoolean(appInfo.metaData, "unity.render-outside-safearea", true);
+                    mLaunchFullscreen =
+                            getMetaBoolean(appInfo.metaData, "unity.launch-fullscreen", true);
+                    mUse32BitDisplayBuffer =
+                            getMetaBoolean(
+                                    appInfo.metaData, "unity.use-32-bit-display-buffer", true);
+                }
             }
         } catch (Exception ignored) {
             // Fall through to Unity 6000.0 defaults when metadata is absent.
@@ -221,17 +232,23 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         ensureDisplayMetaLoaded();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Unity 6000.0 documents that PlayerSettings.Android.renderOutsideSafeArea has no
+            // effect on Android 15 (API 35) and newer when targeting API 35+: Android enforces
+            // edge-to-edge rendering with LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS while Screen.safeArea
+            // reports the inset safe area. Use integer literal 35 so compileSdk 34 builds cleanly.
+            boolean edgeToEdgeEnforced =
+                    Build.VERSION.SDK_INT >= 35 && mTargetSdkVersion >= 35;
+            boolean renderOutsideSafeArea = edgeToEdgeEnforced || mRenderOutsideSafeArea;
             WindowManager.LayoutParams lp = window.getAttributes();
             lp.layoutInDisplayCutoutMode =
-                    mRenderOutsideSafeArea
+                    renderOutsideSafeArea
                             ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                             : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
             window.setAttributes(lp);
-            // Fit system windows when renderOutsideSafeArea or startInFullscreen is disabled so
-            // the Activity respects display cutouts / visible navigation bars instead of drawing
-            // edge-to-edge underneath them (paired with windowOptOutEdgeToEdgeEnforcement on
-            // API 35 when compileSdk >= 35 and no custom UnityThemeSelector overrides it).
-            window.setDecorFitsSystemWindows(!mRenderOutsideSafeArea || !mLaunchFullscreen);
+            // Fit system windows only when startInFullscreen is disabled so visible navigation
+            // bars are respected; do not tie this to renderOutsideSafeArea or fullscreen apps
+            // reserve a navigation bar inset even when navigationBars() are hidden.
+            window.setDecorFitsSystemWindows(!mLaunchFullscreen);
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
                 // Unity 6000.0 documents statusBarHidden as iOS-only; Android hides the status bar
