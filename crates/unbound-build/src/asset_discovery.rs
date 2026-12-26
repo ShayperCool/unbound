@@ -55,22 +55,33 @@ pub struct DiscoveredAssets {
     pub reachable_guids: BTreeSet<String>,
 }
 
-/// Returns true if any path segment matches `Editor` (case-insensitive).
+/// Returns true if any path segment matches Unity's documented editor-only special folders
+/// (`Editor`, `Editor Default Resources`, or `Gizmos`, case-insensitive).
 pub fn has_editor_segment(unity_path: &str) -> bool {
-    unity_path
-        .split(['/', '\\'])
-        .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+    unity_path.split(['/', '\\']).any(|seg| {
+        seg.eq_ignore_ascii_case("Editor")
+            || seg.eq_ignore_ascii_case("Editor Default Resources")
+            || seg.eq_ignore_ascii_case("Gizmos")
+    })
 }
 
-/// Returns true if any path segment matches `Tests`, `Test`, `Samples~`, or `Documentation~`.
+/// Returns true if any path segment matches `Tests`, `Test`, `Samples~`, `Documentation~`, or any
+/// Unity hidden folder whose directory name ends with `~`.
 pub fn has_test_segment(unity_path: &str, exclude_samples: bool) -> bool {
-    unity_path.split(['/', '\\']).any(|seg| {
-        seg.eq_ignore_ascii_case("Tests")
+    let mut segments = unity_path.split(['/', '\\']).peekable();
+    while let Some(seg) = segments.next() {
+        let is_dir = segments.peek().is_some();
+        if seg.eq_ignore_ascii_case("Tests")
             || seg.eq_ignore_ascii_case("Test")
             || seg.eq_ignore_ascii_case("Samples~")
             || seg.eq_ignore_ascii_case("Documentation~")
             || (exclude_samples && seg.eq_ignore_ascii_case("Samples"))
-    })
+            || (is_dir && seg.ends_with('~'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true if any directory (non-final) path segment is a native Apple/macOS bundle
@@ -115,14 +126,55 @@ pub fn is_streaming_assets_unity_path(unity_path: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case("StreamingAssets"))
 }
 
-/// Returns true for compile-time/native plugin files that are not packed as runtime Unity assets.
+/// Returns true for OS metadata files that should never be packed as player assets.
+pub fn is_os_junk_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case(".DS_Store") || name.eq_ignore_ascii_case("Thumbs.db")
+        })
+}
+
+/// Returns true for compile-time, editor-archive, or native/managed plugin files that are not
+/// packed as runtime Unity assets (managed plugins are packaged separately in `game/*.dll`;
+/// native plugins are merged via platform plugin staging). Callers should skip this check for
+/// `StreamingAssets/` files, where only `.meta` and OS junk files are excluded.
 pub fn is_excluded_runtime_asset(path: &Path) -> bool {
+    if is_os_junk_file(path) {
+        return true;
+    }
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .as_deref(),
-        Some("cs" | "asmdef" | "asmref" | "rsp" | "meta" | "so" | "aar" | "jar" | "java" | "kt")
+        Some(
+            "cs" | "asmdef"
+                | "asmref"
+                | "rsp"
+                | "meta"
+                | "so"
+                | "aar"
+                | "jar"
+                | "java"
+                | "kt"
+                | "dll"
+                | "pdb"
+                | "mdb"
+                | "dylib"
+                | "a"
+                | "lib"
+                | "m"
+                | "mm"
+                | "h"
+                | "hpp"
+                | "c"
+                | "cpp"
+                | "cc"
+                | "swift"
+                | "modulemap"
+                | "unitypackage"
+        )
     )
 }
 
@@ -309,9 +361,13 @@ pub fn discover_mobile_assets_with_scenes(
             continue;
         }
 
-        if is_excluded_runtime_asset(&asset.file) {
-            // Keep `.cs` GUIDs in `guid_to_path` only when not excluded? No: scripts are tracked
-            // by GUID in `reachable_guids` even without being packed as runtime assets.
+        let in_streaming_assets = is_streaming_assets_unity_path(&unity_path);
+        if in_streaming_assets {
+            if ext == "meta" || is_os_junk_file(&asset.file) {
+                continue;
+            }
+        } else if is_excluded_runtime_asset(&asset.file) {
+            // Scripts are tracked by GUID in `reachable_guids` without being packed as runtime assets.
             continue;
         }
 
@@ -366,7 +422,10 @@ pub fn discover_mobile_assets_with_scenes(
                     continue;
                 }
                 let p = entry.path();
-                if is_excluded_runtime_asset(p) {
+                if p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+                    || is_os_junk_file(p)
+                {
                     continue;
                 }
                 if let Ok(rel) = p.strip_prefix(&project.root) {
@@ -1160,6 +1219,215 @@ mod tests {
                 .all_reachable_files
                 .contains(&editor_unreferenced_path),
             "unreferenced Editor/Resources/ assets must never be auto-seeded"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_special_folders_hidden_tilde_and_plugin_binaries_excluded_while_streaming_preserved()
+    {
+        assert!(has_editor_segment(
+            "Assets/Editor Default Resources/Skin.guiskin"
+        ));
+        assert!(has_editor_segment("Assets/Gizmos/LightIcon.png"));
+        assert!(!has_editor_segment("Assets/Resources/Hud.png"));
+        assert!(!has_editor_segment("Assets/Editorials/Banner.png"));
+
+        assert!(has_test_segment("Assets/Plugins/Extras~/Demo.png", false));
+        assert!(has_test_segment(
+            "Packages/com.foo/Documentation~/img.png",
+            false
+        ));
+        assert!(!has_test_segment("Assets/Data/backup~", false));
+        assert!(!has_test_segment("Assets/Scenes/Main.unity", true));
+
+        for excluded in [
+            "Assets/Plugins/Helper.dll",
+            "Assets/Plugins/Helper.pdb",
+            "Assets/Plugins/macOS/libfoo.dylib",
+            "Assets/Plugins/iOS/libfoo.a",
+            "Assets/Plugins/iOS/Bridge.mm",
+            "Assets/Plugins/iOS/Bridge.h",
+            "Assets/Plugins/Native/core.cpp",
+            "Assets/Packages/Backup.unitypackage",
+            "Assets/.DS_Store",
+            "Assets/Textures/Thumbs.db",
+        ] {
+            assert!(
+                is_excluded_runtime_asset(Path::new(excluded)),
+                "expected {excluded} to be excluded from runtime assets"
+            );
+        }
+        for kept in [
+            "Assets/Models/Hero.obj",
+            "Assets/Textures/Albedo.png",
+            "Assets/Resources/Config.json",
+            "Assets/Data/Table.asset",
+            "Assets/Materials/Lit.mat",
+            "Assets/StreamingAssets/levels.bundle",
+        ] {
+            assert!(
+                !is_excluded_runtime_asset(Path::new(kept)),
+                "control: {kept} must remain a valid runtime asset"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_other_prune_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        fs::create_dir_all(assets.join("Scenes")).unwrap();
+        fs::create_dir_all(assets.join("Editor Default Resources/Resources")).unwrap();
+        fs::create_dir_all(assets.join("Gizmos/Resources")).unwrap();
+        fs::create_dir_all(assets.join("Extras~/Resources")).unwrap();
+        fs::create_dir_all(assets.join("Plugins/iOS/Resources")).unwrap();
+        fs::create_dir_all(assets.join("Resources")).unwrap();
+        fs::create_dir_all(assets.join("StreamingAssets")).unwrap();
+        fs::create_dir_all(assets.join("Models")).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+
+        let write_asset = |rel: &str, body: &str, guid: &str| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+            p
+        };
+
+        let scene_guid = "b0000000000000000000000000000001";
+        let obj_guid = "b0000000000000000000000000000002";
+        let _scene = write_asset(
+            "Scenes/Main.unity",
+            &format!(
+                "%YAML 1.1\n--- !u!33 &1\nMeshFilter:\n  m_Mesh: {{fileID: 1, guid: {obj_guid}, type: 3}}\n"
+            ),
+            scene_guid,
+        );
+        let model_obj = write_asset("Models/Prop.obj", "v 0 0 0\n", obj_guid);
+        let edr_file = write_asset(
+            "Editor Default Resources/Resources/Theme.png",
+            "png",
+            "b0000000000000000000000000000003",
+        );
+        let gizmo_file = write_asset(
+            "Gizmos/Resources/Icon.png",
+            "png",
+            "b0000000000000000000000000000004",
+        );
+        let tilde_file = write_asset(
+            "Extras~/Resources/Hidden.png",
+            "png",
+            "b0000000000000000000000000000005",
+        );
+        let plugin_mm = write_asset(
+            "Plugins/iOS/Resources/Bridge.mm",
+            "int x;",
+            "b0000000000000000000000000000006",
+        );
+        let plugin_dll = write_asset(
+            "Resources/Plugin.dll",
+            "mz",
+            "b0000000000000000000000000000007",
+        );
+        let ds_store = assets.join("Resources/.DS_Store");
+        fs::write(&ds_store, b"junk").unwrap();
+        let res_json = write_asset(
+            "Resources/Config.json",
+            "{}",
+            "b0000000000000000000000000000008",
+        );
+        let sa_dll = assets.join("StreamingAssets/raw.dll");
+        fs::write(&sa_dll, b"raw-bytes").unwrap();
+        let sa_ds = assets.join("StreamingAssets/.DS_Store");
+        fs::write(&sa_ds, b"junk").unwrap();
+
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(dir.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+        );
+        let files = &discovered.all_reachable_files;
+        let assets_canon = project.root.join("Assets");
+        let _ = (
+            edr_file, gizmo_file, tilde_file, plugin_mm, plugin_dll, ds_store, sa_ds, model_obj,
+            res_json, sa_dll,
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Editor Default Resources/Resources/Theme.png")),
+            "Editor Default Resources must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Gizmos/Resources/Icon.png")),
+            "Gizmos must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Extras~/Resources/Hidden.png")),
+            "hidden *~ folder must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Plugins/iOS/Resources/Bridge.mm")),
+            "native .mm plugin source must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Resources/Plugin.dll")),
+            "managed .dll in Resources must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("Resources/.DS_Store")),
+            ".DS_Store must be excluded"
+        );
+        assert!(
+            !files.contains(&assets_canon.join("StreamingAssets/.DS_Store")),
+            ".DS_Store inside StreamingAssets must be excluded"
+        );
+        assert!(
+            files.contains(&assets_canon.join("Models/Prop.obj")),
+            "control: reachable .obj model must be kept"
+        );
+        assert!(
+            files.contains(&assets_canon.join("Resources/Config.json")),
+            "control: Resources/Config.json must be kept"
+        );
+        assert!(
+            files.contains(&assets_canon.join("StreamingAssets/raw.dll")),
+            "control: raw payload inside StreamingAssets must be preserved"
         );
 
         let _ = fs::remove_dir_all(&dir);
