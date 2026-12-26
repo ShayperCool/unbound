@@ -2770,3 +2770,202 @@ fn try_push_dots_indirect_fast_matches_packed_visibility_and_invalidates_control
             .is_none()
     );
 }
+
+#[test]
+fn write_dynamic_list_inline_builtins_match_reference_eval() {
+    let mat4_u = |name: &str, offset: u32| Uniform {
+        name: name.into(),
+        offset,
+        scalar: unbound_shaders::Scalar::Float,
+        rows: 4,
+        columns: 4,
+        count: 1,
+        stride: 0,
+        unread: false,
+    };
+    let vec_u = |name: &str, offset: u32, rows: u32| Uniform {
+        name: name.into(),
+        offset,
+        scalar: unbound_shaders::Scalar::Float,
+        rows,
+        columns: 1,
+        count: 1,
+        stride: 0,
+        unread: false,
+    };
+    let program = Compiled {
+        vertex: String::new(),
+        fragment: String::new(),
+        vertex_entry: String::new(),
+        fragment_entry: String::new(),
+        uniforms: vec![
+            mat4_u("unity_ObjectToWorld", 0),
+            mat4_u("unity_WorldToObject", 64),
+            mat4_u("glstate_matrix_modelview0", 128),
+            mat4_u("glstate_matrix_transpose_modelview0", 192),
+            mat4_u("glstate_matrix_invtrans_modelview0", 256),
+            vec_u("unity_RenderingLayer", 320, 4),
+            vec_u("unity_RenderingLayer", 336, 1),
+        ],
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 352,
+        uniform_bindings: vec![unbound_shaders::UniformBinding {
+            offset: 0,
+            size: 352,
+        }],
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        main_texture: false,
+        keywords: Vec::new(),
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        blocks: Vec::new(),
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        extra_vertex_inputs: false,
+        vertex_inputs: true,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+    let plan: Vec<Source> = program
+        .uniforms
+        .iter()
+        .map(|u| {
+            let which = match u.name.as_str() {
+                "unity_ObjectToWorld" => Builtin::ObjectToWorld,
+                "unity_WorldToObject" => Builtin::WorldToObject,
+                "glstate_matrix_modelview0" => Builtin::ModelView,
+                "glstate_matrix_transpose_modelview0" => Builtin::TransposeModelView,
+                "glstate_matrix_invtrans_modelview0" => Builtin::InvTransModelView,
+                "unity_RenderingLayer" => Builtin::RenderingLayer,
+                other => panic!("unexpected uniform {other}"),
+            };
+            Source::Builtin {
+                which,
+                properties_first: false,
+            }
+        })
+        .collect();
+    let layout = ProgramBindings::of(&program, &plan);
+    let dynamics: Vec<DynamicUniform> = program
+        .uniforms
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let Source::Builtin { which: b, .. } = plan[i] else {
+                unreachable!()
+            };
+            DynamicUniform {
+                index: i as u32,
+                local_offset: u.offset,
+                shared: Shared::Builtin(b),
+                global_slot: GlobalSlot::default(),
+            }
+        })
+        .collect();
+
+    // Non-identity, non-uniformly scaled and rotated view & model matrices.
+    let view: [f32; 16] = [
+        0.8660254, 0.25, -0.4330127, 0.0, -0.5, 0.4330127, -0.75, 0.0, 0.0, 0.8660254, 0.5, 0.0,
+        1.5, -2.25, -7.75, 1.0,
+    ];
+    let model: [f32; 16] = [
+        2.0, 0.3, -0.1, 0.0, -0.4, 1.5, 0.2, 0.0, 0.25, -0.15, 0.75, 0.0, 3.25, -1.5, 4.5, 1.0,
+    ];
+    let proj: [f32; 16] = [
+        1.2, 0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.0, -1.002, -1.0, 0.0, 0.0, -0.2002, 0.0,
+    ];
+    let material = Material::default();
+    let lab = ShaderLab::default();
+    let globals: [(PropName, PropertyValue); 0] = [];
+    let globals_index = crate::protocol::owned::NameIndex::default();
+    let no_tex = |_: PropName| None;
+    let no_cb = |_: PropName| None;
+
+    for &(gizmo_draw, instance_empty, default_rendering_layer) in &[
+        (false, false, 0u32),
+        (false, false, 0x0000_0005u32),
+        (true, false, 0x0000_0001u32),
+        (false, true, 0xFFFF_FFFFu32),
+        (true, true, 0x0000_000Au32),
+    ] {
+        let values = DrawValues {
+            model: &model,
+            gizmo_draw,
+            default_rendering_layer,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            view: &view,
+            proj: &proj,
+            gpu_proj: &proj,
+            flipped: false,
+            reversed_z: false,
+            camera_view: &view,
+            camera_proj: &proj,
+            camera_clip_planes: Some([0.1, 100.0]),
+            screen: [640.0, 360.0],
+            time: 1.25,
+            linear: true,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &no_tex,
+            constant_buffer: &no_cb,
+            instance: None,
+            instance_empty,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
+
+        let mut fast = vec![0xAAu8; 352];
+        write_dynamic_list(
+            &program,
+            &plan,
+            &layout,
+            &dynamics,
+            &values,
+            false,
+            &cam,
+            fast.as_mut_slice(),
+        );
+
+        let mut reference = vec![0xAAu8; 352];
+        for entry in &dynamics {
+            let i = entry.index as usize;
+            let Source::Builtin { which, .. } = plan[i] else {
+                unreachable!()
+            };
+            if let Some(val) = builtin_value(
+                which,
+                layout.uniform_names[i],
+                layout.uniform_tex_base[i],
+                &values,
+                &layout.texture_names,
+                Some(&cam),
+            ) {
+                write_value_at(
+                    &program.uniforms[i],
+                    entry.local_offset as usize,
+                    &val,
+                    reference.as_mut_slice(),
+                );
+            }
+        }
+        assert_eq!(
+            fast, reference,
+            "write_dynamic_list diverged from builtin_value reference for gizmo={gizmo_draw} empty={instance_empty} layer={default_rendering_layer:#x}"
+        );
+    }
+}

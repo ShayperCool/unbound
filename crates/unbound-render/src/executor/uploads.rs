@@ -782,7 +782,15 @@ impl UnityRenderer {
                     indirect: d.has_indirect(),
                     vertex_bytes: u64::from(d.mesh.sections.vertices)
                         * size_of::<resources::Vertex>() as u64,
-                    extra_bytes: d.mesh.extra.as_ref().map(wgpu::Buffer::size),
+                    extra_bytes: if d.vertex_stream_mask & resources::VERTEX_STREAM_EXTRA != 0 {
+                        d.mesh
+                            .extra
+                            .as_ref()
+                            .or(self.resources.zero_extra.as_ref())
+                            .map(wgpu::Buffer::size)
+                    } else {
+                        None
+                    },
                 }),
                 _ => None,
             })
@@ -1346,31 +1354,6 @@ impl UnityRenderer {
         {
             return false;
         }
-        let end_a = dst_a + aligned_a as u64;
-        let end_b = dst_b + aligned_b as u64;
-        let already_direct_targeted = self.batch.pre_stage_direct_targets.contains(buffer);
-        if already_direct_targeted {
-            self.batch.pre_stage_direct_copies.retain(|c| {
-                !(c.destination == *buffer
-                    && ((c.dst_offset >= dst_a && c.dst_offset + c.size <= end_a)
-                        || (c.dst_offset >= dst_b && c.dst_offset + c.size <= end_b)))
-            });
-        }
-        if !self.batch.pre_stage_copies.is_empty() {
-            self.batch.pre_stage_copies.retain(|c| {
-                !(c.destination == *buffer
-                    && ((c.destination_offset >= dst_a && c.destination_offset + c.size <= end_a)
-                        || (c.destination_offset >= dst_b
-                            && c.destination_offset + c.size <= end_b)))
-            });
-        }
-        if !self.batch.pre_stage_mesh_copies.is_empty() {
-            self.batch.pre_stage_mesh_copies.retain(|c| {
-                !(c.destination == *buffer
-                    && ((c.dst_offset < end_a && c.dst_offset + c.size > dst_a)
-                        || (c.dst_offset < end_b && c.dst_offset + c.size > dst_b)))
-            });
-        }
         let total_slot_u64 = total_slot as u64;
         let need_new_chunk = self
             .batch
@@ -1417,6 +1400,41 @@ impl UnityRenderer {
         drop(mapped);
         dc.written += total_slot_u64;
         self.batch.pre_stage_direct_bytes += total_slot;
+        // Prune superseded copies only after staging acquisition and mapping succeed. When
+        // `contiguous` is true, `[dst_a, end_b)` is one uninterrupted span, so pruning against
+        // `[dst_a, end_b)` also removes an earlier coalesced pair copy for the same mesh.
+        let end_a = dst_a + aligned_a as u64;
+        let end_b = dst_b + aligned_b as u64;
+        let covered = |off: u64, sz: u64| {
+            let end = off + sz;
+            if contiguous {
+                off >= dst_a && end <= end_b
+            } else {
+                (off >= dst_a && end <= end_a) || (off >= dst_b && end <= end_b)
+            }
+        };
+        let already_direct_targeted = self.batch.pre_stage_direct_targets.contains(buffer);
+        if already_direct_targeted {
+            self.batch
+                .pre_stage_direct_copies
+                .retain(|c| !(c.destination == *buffer && covered(c.dst_offset, c.size)));
+        }
+        if !self.batch.pre_stage_copies.is_empty() {
+            self.batch
+                .pre_stage_copies
+                .retain(|c| !(c.destination == *buffer && covered(c.destination_offset, c.size)));
+        }
+        if !self.batch.pre_stage_mesh_copies.is_empty() {
+            self.batch.pre_stage_mesh_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && if contiguous {
+                        c.dst_offset < end_b && c.dst_offset + c.size > dst_a
+                    } else {
+                        (c.dst_offset < end_a && c.dst_offset + c.size > dst_a)
+                            || (c.dst_offset < end_b && c.dst_offset + c.size > dst_b)
+                    })
+            });
+        }
         if !already_direct_targeted {
             self.batch.pre_stage_direct_targets.insert(buffer.clone());
         }

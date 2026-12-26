@@ -1433,7 +1433,7 @@ impl UnityRenderer {
             key.aniso = self.effective_aniso(key.aniso);
             key.lod_bias_bits = self.sampler_lod_bias(base);
             let sampler = self.sampler(key);
-            if crate::stage_profile::is_enabled() {
+            if cfg!(test) || crate::stage_profile::is_enabled() {
                 self.frame.perf.bg_creates += 1;
             }
             let bg = self
@@ -1478,7 +1478,7 @@ impl UnityRenderer {
             key.aniso = self.effective_aniso(key.aniso);
             key.lod_bias_bits = self.sampler_lod_bias(handle);
             let sampler = self.sampler(key);
-            if crate::stage_profile::is_enabled() {
+            if cfg!(test) || crate::stage_profile::is_enabled() {
                 self.frame.perf.bg_creates += 1;
             }
             let bg = self
@@ -1531,7 +1531,7 @@ impl UnityRenderer {
             .resolve_history
             .get(&t.texture)
             .map_or(t.view_for(space), |history| history.view_for(space));
-        if crate::stage_profile::is_enabled() {
+        if cfg!(test) || crate::stage_profile::is_enabled() {
             self.frame.perf.bg_creates += 1;
         }
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1918,7 +1918,7 @@ impl UnityRenderer {
                 ),
             });
         }
-        if crate::stage_profile::is_enabled() {
+        if cfg!(test) || crate::stage_profile::is_enabled() {
             self.frame.perf.bg_creates += 1;
         }
         let group = self
@@ -2643,7 +2643,7 @@ impl UnityRenderer {
                 resource: wgpu::BindingResource::TextureView(&views[slot as usize]),
             });
         }
-        if crate::stage_profile::is_enabled() {
+        if cfg!(test) || crate::stage_profile::is_enabled() {
             self.frame.perf.bg_creates += 1;
         }
         let bg = self

@@ -1188,6 +1188,18 @@ impl UnityRenderer {
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let raw_shape = self.state.draw_shape.take();
+                        // An empty direct DOTS draw produces no instances: skip before SRP cache
+                        // lookup or `plan_draw` so it cannot record orphaned `depth_reads`, stamp
+                        // `target_generation`, or open an empty render pass.
+                        if dots.as_ref().is_some_and(|d| d.indirect == 0) && dots_visible.is_empty()
+                        {
+                            self.state.dots_visible = dots_visible;
+                            if instanced_batch.is_some() {
+                                self.state.instanced_floats = instanced_floats;
+                            }
+                            self.state.draw_setup = None;
+                            continue;
+                        }
                         // When the framebuffer only needs deferred mips (no pending packed/mips
                         // ops to flush), prepare it up front so pass-opening draws after an
                         // uncleared SetTarget still hit the zero-Vec SRP fast path.

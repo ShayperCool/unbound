@@ -670,7 +670,7 @@ impl UnityRenderer {
             true
         });
         let Some(cached) = cached else {
-            if crate::stage_profile::is_enabled() {
+            if cfg!(test) || crate::stage_profile::is_enabled() {
                 self.frame.perf.srp_misses += 1;
             }
             return SimpleSrpResult::Miss;
@@ -685,7 +685,7 @@ impl UnityRenderer {
             *gpu_batch_fallback = true;
             return SimpleSrpResult::Miss;
         }
-        if crate::stage_profile::is_enabled() {
+        if cfg!(test) || crate::stage_profile::is_enabled() {
             self.frame.perf.srp_hits += 1;
         }
         cached.global_textures_revision = global_textures_revision;
