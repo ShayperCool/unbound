@@ -2,6 +2,321 @@
 
 use super::*;
 
+/// Depth/stencil attachment store/read-only policy chosen per `Op::Pass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepthPolicy {
+    /// Preserve depth/stencil in DRAM for later passes or future frames.
+    Store,
+    /// Depth/stencil is provably overwritten before any reader or its RT is released mid-frame:
+    /// use `StoreOp::Discard` (emits `glInvalidateFramebuffer` on GLES3 and skips DRAM tile
+    /// writeback on Metal/Vulkan TBDR GPUs).
+    Discard,
+    /// Pass neither clears nor writes depth/stencil: bind depth/stencil read-only (`None` ops),
+    /// preserving contents 100% while avoiding DRAM depth writeback on Metal/Vulkan TBDR GPUs.
+    ReadOnly,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PassAttachmentPolicy {
+    depth: DepthPolicy,
+    /// Bitmask of color slots (`0` = primary, `1..8` = extra `0..7`) whose MSAA attachment uses
+    /// `StoreOp::Discard` alongside `resolve_target: Some(...)`.
+    msaa_discard_mask: u8,
+    /// Bitmask of color slots (`0..8`) whose MSAA discard happens at `EndFrame` on a persistent
+    /// target (not released or overwritten in-batch), so `discarded_msaa` must record it for
+    /// cross-frame `LoadOp::Load` seeding safety.
+    msaa_mark_discarded_mask: u8,
+}
+
+impl Default for PassAttachmentPolicy {
+    fn default() -> Self {
+        Self {
+            depth: DepthPolicy::Store,
+            msaa_discard_mask: 0,
+            msaa_mark_discarded_mask: 0,
+        }
+    }
+}
+
+/// Zero-allocation stack-resident render-pass state cache pre-seeded with WebGPU's guaranteed
+/// initial `begin_render_pass` state (`viewport = [0, 0, W, H]`, `scissor = [0, 0, W, H]`,
+/// `stencil_reference = 0`).
+struct PassStateCache<'a> {
+    viewport: [f32; 4],
+    raw_scissor: [u32; 4],
+    stencil: u32,
+    srp_bundle: Option<*const SrpBindBundle>,
+    pipeline: Option<&'a wgpu::RenderPipeline>,
+    program_id: Option<u32>,
+    group0: Option<(
+        &'a wgpu::BindGroup,
+        [u32; compiled::MAX_UNIFORM_BINDINGS + 1],
+        usize,
+    )>,
+    group1: Option<&'a wgpu::BindGroup>,
+    group2: Option<&'a wgpu::BindGroup>,
+    group3: Option<&'a wgpu::BindGroup>,
+    mesh: Option<(*const resources::GpuMeshBuffers, u32)>,
+    mesh_mask: u8,
+    vb: [Option<(&'a wgpu::Buffer, u64)>; 8],
+    ib: Option<(&'a wgpu::Buffer, wgpu::IndexFormat)>,
+    #[cfg(test)]
+    stats: TileOptStats,
+}
+
+impl<'a> PassStateCache<'a> {
+    #[inline]
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            viewport: [0.0, 0.0, width as f32, height as f32],
+            raw_scissor: [0, 0, width, height],
+            stencil: 0,
+            srp_bundle: None,
+            pipeline: None,
+            program_id: None,
+            group0: None,
+            group1: None,
+            group2: None,
+            group3: None,
+            mesh: None,
+            mesh_mask: 0,
+            vb: [None; 8],
+            ib: None,
+            #[cfg(test)]
+            stats: TileOptStats::default(),
+        }
+    }
+
+    #[inline]
+    fn set_viewport(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        viewport: [f32; 4],
+        target_height: u32,
+        top_down: bool,
+    ) {
+        if self.viewport == viewport {
+            #[cfg(test)]
+            {
+                self.stats.state_viewport_skips += 1;
+            }
+            return;
+        }
+        let y = if top_down {
+            target_height as f32 - viewport[1] - viewport[3]
+        } else {
+            viewport[1]
+        };
+        rp.set_viewport(viewport[0], y, viewport[2], viewport[3], 0.0, 1.0);
+        self.viewport = viewport;
+        #[cfg(test)]
+        {
+            self.stats.state_viewport_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_scissor(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        raw_scissor: [u32; 4],
+        target_height: u32,
+        top_down: bool,
+    ) {
+        if self.raw_scissor == raw_scissor {
+            #[cfg(test)]
+            {
+                self.stats.state_scissor_skips += 1;
+            }
+            return;
+        }
+        let y = if top_down {
+            target_height.saturating_sub(raw_scissor[1] + raw_scissor[3])
+        } else {
+            raw_scissor[1]
+        };
+        rp.set_scissor_rect(raw_scissor[0], y, raw_scissor[2], raw_scissor[3]);
+        self.raw_scissor = raw_scissor;
+        #[cfg(test)]
+        {
+            self.stats.state_scissor_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_stencil(&mut self, rp: &mut wgpu::RenderPass<'a>, stencil: u32) {
+        if self.stencil == stencil {
+            #[cfg(test)]
+            {
+                self.stats.state_stencil_skips += 1;
+            }
+            return;
+        }
+        rp.set_stencil_reference(stencil);
+        self.stencil = stencil;
+        #[cfg(test)]
+        {
+            self.stats.state_stencil_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_pipeline(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        pipeline: &'a wgpu::RenderPipeline,
+        program_id: u32,
+        set_pass_calls: &mut u32,
+    ) {
+        if self.pipeline == Some(pipeline) {
+            #[cfg(test)]
+            {
+                self.stats.state_pipeline_skips += 1;
+            }
+            return;
+        }
+        rp.set_pipeline(pipeline);
+        self.pipeline = Some(pipeline);
+        if self.program_id != Some(program_id) {
+            // Different shader programs may have incompatible bind-group layouts (e.g. dynamic
+            // uniform count in group 0), which invalidates all higher bind groups in WebGPU/Vulkan.
+            self.group0 = None;
+            self.group1 = None;
+            self.group2 = None;
+            self.group3 = None;
+            self.program_id = Some(program_id);
+        }
+        *set_pass_calls = set_pass_calls.saturating_add(1);
+        #[cfg(test)]
+        {
+            self.stats.state_pipeline_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_group0(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        bg: &'a wgpu::BindGroup,
+        offsets: [u32; compiled::MAX_UNIFORM_BINDINGS + 1],
+        count: usize,
+    ) {
+        let same = self.group0.as_ref().is_some_and(|(prev_bg, po, pc)| {
+            *prev_bg == bg && *pc == count && po[..count] == offsets[..count]
+        });
+        if same {
+            #[cfg(test)]
+            {
+                self.stats.state_bg_skips += 1;
+            }
+            return;
+        }
+        rp.set_bind_group(0, bg, &offsets[..count]);
+        self.group0 = Some((bg, offsets, count));
+        #[cfg(test)]
+        {
+            self.stats.state_bg_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_group1(&mut self, rp: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup) {
+        if self.group1 == Some(bg) {
+            #[cfg(test)]
+            {
+                self.stats.state_bg_skips += 1;
+            }
+            return;
+        }
+        rp.set_bind_group(1, bg, &[]);
+        self.group1 = Some(bg);
+        #[cfg(test)]
+        {
+            self.stats.state_bg_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_group2(&mut self, rp: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup) {
+        if self.group2 == Some(bg) {
+            #[cfg(test)]
+            {
+                self.stats.state_bg_skips += 1;
+            }
+            return;
+        }
+        rp.set_bind_group(2, bg, &[]);
+        self.group2 = Some(bg);
+        #[cfg(test)]
+        {
+            self.stats.state_bg_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_group3(&mut self, rp: &mut wgpu::RenderPass<'a>, bg: &'a wgpu::BindGroup) {
+        if self.group3 == Some(bg) {
+            #[cfg(test)]
+            {
+                self.stats.state_bg_skips += 1;
+            }
+            return;
+        }
+        rp.set_bind_group(3, bg, &[]);
+        self.group3 = Some(bg);
+        #[cfg(test)]
+        {
+            self.stats.state_bg_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_vb(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        slot: u32,
+        buf: &'a wgpu::Buffer,
+        off: u64,
+    ) {
+        let idx = slot as usize;
+        if self.vb[idx] == Some((buf, off)) {
+            #[cfg(test)]
+            {
+                self.stats.state_vb_skips += 1;
+            }
+            return;
+        }
+        rp.set_vertex_buffer(slot, buf.slice(off..));
+        self.vb[idx] = Some((buf, off));
+        #[cfg(test)]
+        {
+            self.stats.state_vb_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_ib(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        buf: &'a wgpu::Buffer,
+        fmt: wgpu::IndexFormat,
+    ) {
+        if self.ib == Some((buf, fmt)) {
+            #[cfg(test)]
+            {
+                self.stats.state_ib_skips += 1;
+            }
+            return;
+        }
+        rp.set_index_buffer(buf.slice(..), fmt);
+        self.ib = Some((buf, fmt));
+        #[cfg(test)]
+        {
+            self.stats.state_ib_sets += 1;
+        }
+    }
+}
+
 pub(super) enum TextureReadPlan {
     Immediate(Option<Vec<u8>>),
     Copy {
@@ -46,13 +361,25 @@ impl UnityRenderer {
         }
     }
 
-    /// Returns `true` when `op` is a render pass with no draws, no clears, no resolves, no
-    /// deferred mip generation, and no side-effect copies — a pure GPU no-op that can be dropped.
+    /// Returns `true` when `p` contains at least one item whose clamped viewport has non-zero area.
+    #[inline]
+    pub(super) fn pass_has_drawable_items(p: &Pass) -> bool {
+        p.items.iter().any(|item| {
+            let v = match item {
+                PassItem::Clear(_, _, v, _) => clamp_viewport(*v, p.target.width, p.target.height),
+                PassItem::Draw(d) => d.viewport,
+            };
+            v[2] > 0.0 && v[3] > 0.0
+        })
+    }
+
+    /// Returns `true` when `op` is a render pass with no drawable items, no clears, no resolves,
+    /// no deferred mip generation, and no side-effect copies — a pure GPU no-op that can be dropped.
     pub(super) fn is_noop_empty_pass(op: &Op) -> bool {
         matches!(
             op,
             Op::Pass(p)
-                if p.items.is_empty()
+                if !Self::pass_has_drawable_items(p)
                     && p.args.is_empty()
                     && p.windows.is_empty()
                     && p.seed.is_none()
@@ -74,26 +401,46 @@ impl UnityRenderer {
     }
 
     /// Folds consecutive empty clear-only render passes into the immediately following draw pass
-    /// when that pass binds the same color/depth attachments (avoiding standalone clear-store +
-    /// reload DRAM round-trips on tile-based GPUs, including multi-RT G-buffer clear runs).
-    /// Never reorders a clear past any draw pass, non-pass op, or kept clear targeting the same
-    /// attachment.
-    pub(super) fn coalesce_empty_clear_passes(passes: &mut Vec<Op>) {
+    /// when that pass binds the same color/resolve/depth attachments (avoiding standalone
+    /// clear-store + reload DRAM round-trips on tile-based GPUs, including multi-RT G-buffer and
+    /// MSAA clear runs). Never reorders a clear past any draw pass, non-pass op, or kept clear
+    /// targeting the same attachment.
+    pub(super) fn coalesce_empty_clear_passes(passes: &mut Vec<Op>) -> u64 {
         let len = passes.len();
         if len < 2 {
-            return;
+            return 0;
         }
+        let pass_clears_any_color = |p: &Pass| {
+            matches!(p.color_load, wgpu::LoadOp::Clear(_))
+                || p.extra_color_loads
+                    .iter()
+                    .any(|l| matches!(l, wgpu::LoadOp::Clear(_)))
+        };
         let is_foldable_clear = |op: &Op| match op {
             Op::Pass(p) => {
+                // Never fold or drop a pass that generates automatic mipmaps or performs an MSAA
+                // resolve on an uncleared (`LoadOp::Load`) attachment — those have observable GPU
+                // side effects even when `items` is empty.
+                let uncleared_primary_resolve =
+                    matches!(p.color_load, wgpu::LoadOp::Load) && p.target.resolve.is_some();
+                let uncleared_extra_resolve = p.target.extra.iter().enumerate().any(|(k, e)| {
+                    let load = p.extra_color_loads.get(k).copied().unwrap_or(p.color_load);
+                    matches!(load, wgpu::LoadOp::Load) && e.resolve.is_some()
+                });
                 p.items.is_empty()
                     && p.args.is_empty()
                     && p.windows.is_empty()
                     && p.seed.is_none()
                     && p.native_depth.is_none()
-                    && p.target.extra.is_empty()
-                    && p.target.resolve.is_none()
+                    && !p.target.auto_mips
                     && p.target.native_packed == wgpu::MetalPackedFormat::None
-                    && (matches!(p.color_load, wgpu::LoadOp::Clear(_)) || p.depth_clear.is_some())
+                    && p.target
+                        .extra
+                        .iter()
+                        .all(|e| !e.auto_mips && e.native_packed == wgpu::MetalPackedFormat::None)
+                    && !uncleared_primary_resolve
+                    && !uncleared_extra_resolve
+                    && (pass_clears_any_color(p) || p.depth_clear.is_some())
             }
             _ => false,
         };
@@ -105,6 +452,7 @@ impl UnityRenderer {
             drop_heap.resize(len, false);
             &mut drop_heap
         };
+        let mut folded_count = 0u64;
         let mut i = 0;
         while i < len {
             if !is_foldable_clear(&passes[i]) {
@@ -133,71 +481,165 @@ impl UnityRenderer {
                 let Op::Pass(next) = &mut tail[0] else {
                     unreachable!();
                 };
-                let mut blocked_colors: Vec<(&wgpu::TextureView, Option<u32>)> = Vec::new();
-                let mut blocked_depths: Vec<&wgpu::TextureView> = Vec::new();
+                let mut blocked_colors_stack: [Option<(&wgpu::TextureView, Option<u32>)>; 16] =
+                    [None; 16];
+                let mut blocked_colors_len = 0usize;
+                let mut blocked_colors_heap: Vec<(&wgpu::TextureView, Option<u32>)> = Vec::new();
+                let mut blocked_depths_stack: [Option<&wgpu::TextureView>; 8] = [None; 8];
+                let mut blocked_depths_len = 0usize;
+                let mut blocked_depths_heap: Vec<&wgpu::TextureView> = Vec::new();
+
+                let is_color_blocked =
+                    |view: &wgpu::TextureView,
+                     slice: Option<u32>,
+                     stack: &[Option<(&wgpu::TextureView, Option<u32>)>],
+                     stack_len: usize,
+                     heap: &[(&wgpu::TextureView, Option<u32>)]| {
+                        stack[..stack_len]
+                            .iter()
+                            .flatten()
+                            .any(|&(v, s)| v == view && s == slice)
+                            || heap.iter().any(|&(v, s)| v == view && s == slice)
+                    };
+                let is_depth_blocked =
+                    |view: &wgpu::TextureView,
+                     stack: &[Option<&wgpu::TextureView>],
+                     stack_len: usize,
+                     heap: &[&wgpu::TextureView]| {
+                        stack[..stack_len].iter().flatten().any(|&v| v == view)
+                            || heap.iter().any(|&v| v == view)
+                    };
+                let find_matching_slot = |next: &Pass,
+                                          view: &wgpu::TextureView,
+                                          slice: Option<u32>,
+                                          resolve: Option<&wgpu::TextureView>|
+                 -> Option<usize> {
+                    if next.target.color.as_ref() == Some(view)
+                        && next.target.depth_slice == slice
+                        && next.target.resolve.as_ref() == resolve
+                    {
+                        Some(0)
+                    } else {
+                        next.target
+                            .extra
+                            .iter()
+                            .position(|e| {
+                                &e.color == view
+                                    && e.depth_slice == slice
+                                    && e.resolve.as_ref() == resolve
+                            })
+                            .map(|k| k + 1)
+                    }
+                };
+
                 for idx in (run_start..j).rev() {
                     let Op::Pass(p) = &prefix[idx] else {
                         continue;
                     };
-                    let clears_color = matches!(p.color_load, wgpu::LoadOp::Clear(_));
                     let clears_depth = p.depth_clear.is_some();
-
-                    let color_blocked = clears_color
-                        && p.target
-                            .color
-                            .as_ref()
-                            .is_some_and(|pv| blocked_colors.contains(&(pv, p.target.depth_slice)));
                     let depth_blocked = clears_depth
-                        && p.target
-                            .depth
-                            .as_ref()
-                            .is_some_and(|dv| blocked_depths.contains(&dv));
-
-                    let color_slot = if clears_color && !color_blocked {
-                        p.target.color.as_ref().and_then(|pv| {
-                            if next.target.color.as_ref() == Some(pv)
-                                && next.target.depth_slice == p.target.depth_slice
-                            {
-                                Some(0usize)
-                            } else {
-                                next.target
-                                    .extra
-                                    .iter()
-                                    .position(|e| {
-                                        &e.color == pv && e.depth_slice == p.target.depth_slice
-                                    })
-                                    .map(|k| k + 1)
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    let can_fold_color = !clears_color || color_slot.is_some();
+                        && p.target.depth.as_ref().is_some_and(|dv| {
+                            is_depth_blocked(
+                                dv,
+                                &blocked_depths_stack,
+                                blocked_depths_len,
+                                &blocked_depths_heap,
+                            )
+                        });
                     let can_fold_depth = !clears_depth
                         || (!depth_blocked
                             && p.target.depth.is_some()
                             && next.target.depth == p.target.depth);
 
-                    if can_fold_color && can_fold_depth {
-                        if let Some(slot) = color_slot {
+                    // Match every color attachment that `p` clears (slot 0 + extra slots).
+                    let mut matched_slots: [Option<(usize, wgpu::LoadOp<wgpu::Color>)>; 8] =
+                        [None; 8];
+                    let mut matched_len = 0usize;
+                    let mut can_fold_colors = true;
+
+                    if matches!(p.color_load, wgpu::LoadOp::Clear(_)) {
+                        if let Some(pv) = p.target.color.as_ref() {
+                            if is_color_blocked(
+                                pv,
+                                p.target.depth_slice,
+                                &blocked_colors_stack,
+                                blocked_colors_len,
+                                &blocked_colors_heap,
+                            ) {
+                                can_fold_colors = false;
+                            } else if let Some(slot) = find_matching_slot(
+                                next,
+                                pv,
+                                p.target.depth_slice,
+                                p.target.resolve.as_ref(),
+                            ) {
+                                matched_slots[matched_len] = Some((slot, p.color_load));
+                                matched_len += 1;
+                            } else {
+                                can_fold_colors = false;
+                            }
+                        }
+                    }
+                    if can_fold_colors && !p.target.extra.is_empty() {
+                        if p.target.extra.len() >= matched_slots.len() {
+                            can_fold_colors = false;
+                        } else {
+                            for (k, e) in p.target.extra.iter().enumerate() {
+                                let op =
+                                    p.extra_color_loads.get(k).copied().unwrap_or(p.color_load);
+                                if !matches!(op, wgpu::LoadOp::Clear(_)) {
+                                    continue;
+                                }
+                                if is_color_blocked(
+                                    &e.color,
+                                    e.depth_slice,
+                                    &blocked_colors_stack,
+                                    blocked_colors_len,
+                                    &blocked_colors_heap,
+                                ) {
+                                    can_fold_colors = false;
+                                    break;
+                                }
+                                if let Some(slot) = find_matching_slot(
+                                    next,
+                                    &e.color,
+                                    e.depth_slice,
+                                    e.resolve.as_ref(),
+                                ) {
+                                    matched_slots[matched_len] = Some((slot, op));
+                                    matched_len += 1;
+                                } else {
+                                    can_fold_colors = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if can_fold_colors && can_fold_depth {
+                        for &(slot, clear_op) in matched_slots[..matched_len].iter().flatten() {
                             if slot == 0 {
                                 if !next.target.extra.is_empty()
                                     && next.extra_color_loads.is_empty()
                                 {
-                                    next.extra_color_loads =
-                                        vec![next.color_load; next.target.extra.len()];
+                                    next.extra_color_loads = ExtraColorLoads::fill(
+                                        next.color_load,
+                                        next.target.extra.len(),
+                                    );
                                 }
                                 if matches!(next.color_load, wgpu::LoadOp::Load) {
-                                    next.color_load = p.color_load;
+                                    next.color_load = clear_op;
                                 }
                             } else {
                                 let extra_idx = slot - 1;
                                 if next.extra_color_loads.is_empty() {
-                                    next.extra_color_loads =
-                                        vec![next.color_load; next.target.extra.len()];
+                                    next.extra_color_loads = ExtraColorLoads::fill(
+                                        next.color_load,
+                                        next.target.extra.len(),
+                                    );
                                 }
                                 if matches!(next.extra_color_loads[extra_idx], wgpu::LoadOp::Load) {
-                                    next.extra_color_loads[extra_idx] = p.color_load;
+                                    next.extra_color_loads[extra_idx] = clear_op;
                                 }
                             }
                         }
@@ -205,25 +647,326 @@ impl UnityRenderer {
                             next.depth_clear = p.depth_clear;
                         }
                         drop_mask[idx] = true;
+                        folded_count += 1;
                     } else {
-                        if clears_color && let Some(pv) = p.target.color.as_ref() {
-                            blocked_colors.push((pv, p.target.depth_slice));
+                        if matches!(p.color_load, wgpu::LoadOp::Clear(_))
+                            && let Some(pv) = p.target.color.as_ref()
+                        {
+                            if blocked_colors_len < blocked_colors_stack.len() {
+                                blocked_colors_stack[blocked_colors_len] =
+                                    Some((pv, p.target.depth_slice));
+                                blocked_colors_len += 1;
+                            } else {
+                                blocked_colors_heap.push((pv, p.target.depth_slice));
+                            }
+                        }
+                        for (k, e) in p.target.extra.iter().enumerate() {
+                            let op = p.extra_color_loads.get(k).copied().unwrap_or(p.color_load);
+                            if matches!(op, wgpu::LoadOp::Clear(_)) {
+                                if blocked_colors_len < blocked_colors_stack.len() {
+                                    blocked_colors_stack[blocked_colors_len] =
+                                        Some((&e.color, e.depth_slice));
+                                    blocked_colors_len += 1;
+                                } else {
+                                    blocked_colors_heap.push((&e.color, e.depth_slice));
+                                }
+                            }
                         }
                         if clears_depth && let Some(dv) = p.target.depth.as_ref() {
-                            blocked_depths.push(dv);
+                            if blocked_depths_len < blocked_depths_stack.len() {
+                                blocked_depths_stack[blocked_depths_len] = Some(dv);
+                                blocked_depths_len += 1;
+                            } else {
+                                blocked_depths_heap.push(dv);
+                            }
                         }
                     }
                 }
             }
             i = j;
         }
-        if drop_mask.iter().any(|&d| d) {
+        if folded_count > 0 {
             let mut idx = 0;
             passes.retain(|_| {
                 let keep = !drop_mask[idx];
                 idx += 1;
                 keep
             });
+        }
+        folded_count
+    }
+
+    /// Computes depth/stencil (`Store` / `Discard` / `ReadOnly`) and MSAA color `StoreOp::Discard`
+    /// policies for every op in `passes` without heap allocations for typical frame sizes (`<= 64`
+    /// ops).
+    fn analyze_attachment_policies(
+        passes: &[Op],
+        closing_frame: bool,
+        depth_sampled: &HashSet<wgpu::Texture>,
+        released_depth: &HashSet<wgpu::Texture>,
+        released_msaa: &HashSet<wgpu::Texture>,
+        out: &mut [PassAttachmentPolicy],
+    ) {
+        debug_assert_eq!(passes.len(), out.len());
+        let analyze_msaa = |idx: usize,
+                            msaa_view: &wgpu::TextureView,
+                            resolve_view: Option<&wgpu::TextureView>,
+                            format: wgpu::TextureFormat,
+                            depth_slice: Option<u32>,
+                            native_packed: wgpu::MetalPackedFormat,
+                            bind_ms: bool,
+                            plugin_shared: bool|
+         -> (bool, bool) {
+            let Some(resolve_view) = resolve_view else {
+                return (false, false);
+            };
+            if bind_ms || plugin_shared || resources::is_integer(format) {
+                return (false, false);
+            }
+            let msaa_tex = msaa_view.texture();
+            let mut read_before_overwrite = false;
+            let mut overwritten_in_batch = false;
+            for later in &passes[idx + 1..] {
+                match later {
+                    Op::Copy(c) if c.source == *msaa_tex => {
+                        read_before_overwrite = true;
+                        break;
+                    }
+                    Op::AsyncReadback(Some(_)) => {
+                        read_before_overwrite = true;
+                        break;
+                    }
+                    Op::SelectionOutline(o) if o.dst_view.texture() == msaa_tex => {
+                        read_before_overwrite = true;
+                        break;
+                    }
+                    Op::Pass(next) => {
+                        let mut matched_clear = false;
+                        let mut matched_load = false;
+                        if let Some(cv) = next.target.color.as_ref()
+                            && cv.texture() == msaa_tex
+                        {
+                            if cv == msaa_view
+                                && next.target.depth_slice == depth_slice
+                                && matches!(next.color_load, wgpu::LoadOp::Clear(_))
+                            {
+                                matched_clear = true;
+                            } else {
+                                matched_load = true;
+                            }
+                        }
+                        if !matched_load {
+                            for (k, e) in next.target.extra.iter().enumerate() {
+                                if e.color.texture() == msaa_tex {
+                                    let load = next
+                                        .extra_color_loads
+                                        .get(k)
+                                        .copied()
+                                        .unwrap_or(next.color_load);
+                                    if &e.color == msaa_view
+                                        && e.depth_slice == depth_slice
+                                        && matches!(load, wgpu::LoadOp::Clear(_))
+                                    {
+                                        matched_clear = true;
+                                    } else {
+                                        matched_load = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if matched_load {
+                            read_before_overwrite = true;
+                            break;
+                        }
+                        if matched_clear {
+                            overwritten_in_batch = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if read_before_overwrite {
+                return (false, false);
+            }
+            if overwritten_in_batch || released_msaa.contains(msaa_tex) {
+                return (true, false);
+            }
+            if closing_frame
+                && depth_slice.is_none()
+                && msaa_tex.depth_or_array_layers() == 1
+                && msaa_tex.mip_level_count() == 1
+                && native_packed == wgpu::MetalPackedFormat::None
+                && resolve_view.texture().dimension() == wgpu::TextureDimension::D2
+                && resolve_view
+                    .texture()
+                    .usage()
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            {
+                return (true, true);
+            }
+            (false, false)
+        };
+
+        for (idx, op) in passes.iter().enumerate() {
+            let mut policy = PassAttachmentPolicy::default();
+            match op {
+                Op::Pass(p) => {
+                    // 1. Depth / Stencil policy.
+                    if let Some(depth_view) = p.target.depth.as_ref() {
+                        let can_discard = p.native_depth.is_none()
+                            && p.target.format.is_some()
+                            && !p.target.depth_bind_ms
+                            && !p.target.depth_plugin_shared;
+                        let mut discarded = false;
+                        if can_discard {
+                            let depth_tex = depth_view.texture();
+                            let sampled_by_shader =
+                                !p.target.screen && depth_sampled.contains(depth_tex);
+                            let mut read_before_overwrite = false;
+                            let mut overwritten_in_batch = false;
+                            for later in &passes[idx + 1..] {
+                                match later {
+                                    Op::DepthCopy(c) if c.depth.texture() == depth_tex => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::DepthBlit(b) if b.source.texture() == depth_tex => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::DepthBlit(b) if b.destination.texture() == depth_tex => {
+                                        if &b.destination == depth_view
+                                            && !b.format.has_stencil_aspect()
+                                        {
+                                            overwritten_in_batch = true;
+                                        } else {
+                                            read_before_overwrite = true;
+                                        }
+                                        break;
+                                    }
+                                    Op::Copy(c) if c.source == *depth_tex => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::Mips(t, ..) if t == depth_tex => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::AsyncReadback(Some(_)) => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::Dispatch(_) if sampled_by_shader => {
+                                        read_before_overwrite = true;
+                                        break;
+                                    }
+                                    Op::Pass(next) => {
+                                        if next.target.depth.as_ref() == Some(depth_view)
+                                            && next.depth_clear.is_some()
+                                        {
+                                            overwritten_in_batch = true;
+                                            break;
+                                        }
+                                        if next
+                                            .target
+                                            .depth
+                                            .as_ref()
+                                            .is_some_and(|v| v.texture() == depth_tex)
+                                        {
+                                            read_before_overwrite = true;
+                                            break;
+                                        }
+                                        if sampled_by_shader && Self::pass_has_drawable_items(next)
+                                        {
+                                            read_before_overwrite = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !read_before_overwrite
+                                && (overwritten_in_batch
+                                    || (!p.target.screen && released_depth.contains(depth_tex)))
+                            {
+                                policy.depth = DepthPolicy::Discard;
+                                discarded = true;
+                            }
+                        }
+                        if !discarded
+                            && p.native_depth.is_none()
+                            && p.depth_clear.is_none()
+                            && !p.writes_depth
+                            && !p.writes_stencil
+                        {
+                            policy.depth = DepthPolicy::ReadOnly;
+                        }
+                    }
+
+                    // 2. MSAA color attachment `StoreOp::Discard` policy (slots 0..8).
+                    if let (Some(view), Some(format)) = (p.target.color.as_ref(), p.target.format) {
+                        let (discard, mark) = analyze_msaa(
+                            idx,
+                            view,
+                            p.target.resolve.as_ref(),
+                            format,
+                            p.target.depth_slice,
+                            p.target.native_packed,
+                            p.target.color_bind_ms,
+                            p.target.color_plugin_shared,
+                        );
+                        if discard {
+                            policy.msaa_discard_mask |= 1u8 << 0;
+                        }
+                        if mark {
+                            policy.msaa_mark_discarded_mask |= 1u8 << 0;
+                        }
+                    }
+                    for (k, e) in p.target.extra.iter().enumerate() {
+                        if k + 1 >= 8 {
+                            break;
+                        }
+                        let (discard, mark) = analyze_msaa(
+                            idx,
+                            &e.color,
+                            e.resolve.as_ref(),
+                            e.format,
+                            e.depth_slice,
+                            e.native_packed,
+                            e.color_bind_ms,
+                            e.color_plugin_shared,
+                        );
+                        if discard {
+                            policy.msaa_discard_mask |= 1u8 << (k + 1);
+                        }
+                        if mark {
+                            policy.msaa_mark_discarded_mask |= 1u8 << (k + 1);
+                        }
+                    }
+                }
+                Op::SelectionOutline(o) => {
+                    let (discard, mark) = analyze_msaa(
+                        idx,
+                        &o.dst_view,
+                        o.resolve_view.as_ref(),
+                        o.format,
+                        None,
+                        wgpu::MetalPackedFormat::None,
+                        o.bind_ms,
+                        o.plugin_shared,
+                    );
+                    if discard {
+                        policy.msaa_discard_mask |= 1u8 << 0;
+                    }
+                    if mark {
+                        policy.msaa_mark_discarded_mask |= 1u8 << 0;
+                    }
+                }
+                _ => {}
+            }
+            out[idx] = policy;
         }
     }
 
@@ -267,9 +1010,138 @@ impl UnityRenderer {
             return false;
         }
         if !self.frame.frame_debug_active {
+            let before_noop = passes.len();
             passes.retain(|op| !Self::is_noop_empty_pass(op));
+            #[cfg(test)]
+            {
+                self.gpu.tile_opt_stats.dropped_noop_passes +=
+                    before_noop.saturating_sub(passes.len()) as u64;
+            }
+            let _ = before_noop;
         }
-        Self::coalesce_empty_clear_passes(&mut passes);
+        let folded_clears = Self::coalesce_empty_clear_passes(&mut passes);
+        #[cfg(test)]
+        {
+            self.gpu.tile_opt_stats.folded_clear_passes += folded_clears;
+        }
+        let _ = folded_clears;
+
+        // Skip repeated empty depth-only shadow cascade clears when the depth view is already
+        // uniformly clean at the exact requested `(depth_bits, stencil)`, updating clean state
+        // in strict command order.
+        if !passes.is_empty() {
+            let mut skip_stack = [false; 64];
+            let mut skip_heap = Vec::new();
+            let skip_mask: &mut [bool] = if passes.len() <= skip_stack.len() {
+                &mut skip_stack[..passes.len()]
+            } else {
+                skip_heap.resize(passes.len(), false);
+                &mut skip_heap
+            };
+            let mut any_skipped = false;
+            for (idx, op) in passes.iter().enumerate() {
+                match op {
+                    Op::Pass(p) => {
+                        let is_empty_depth_only_clear = !self.frame.frame_debug_active
+                            && p.target.format.is_none()
+                            && p.target.color.is_none()
+                            && p.target.extra.is_empty()
+                            && p.native_depth.is_none()
+                            && !p.target.depth_plugin_shared
+                            && p.args.is_empty()
+                            && p.windows.is_empty()
+                            && !Self::pass_has_drawable_items(p)
+                            && p.depth_clear.is_some();
+                        if is_empty_depth_only_clear
+                            && let (Some(dv), Some((d, s))) =
+                                (p.target.depth.as_ref(), p.depth_clear)
+                        {
+                            let key = (d.to_bits(), s);
+                            if self.targets.clean_depth_only_clear.get(dv) == Some(&key) {
+                                skip_mask[idx] = true;
+                                any_skipped = true;
+                                #[cfg(test)]
+                                {
+                                    self.gpu.tile_opt_stats.skipped_empty_shadow_passes += 1;
+                                }
+                            } else {
+                                self.targets.clean_depth_only_clear.insert(dv.clone(), key);
+                            }
+                        } else if let Some(dv) = p.target.depth.as_ref()
+                            && (p.depth_clear.is_some() || p.writes_depth || p.writes_stencil)
+                        {
+                            self.targets
+                                .clean_depth_only_clear
+                                .retain(|v, _| v.texture() != dv.texture());
+                        }
+                    }
+                    Op::DepthBlit(b) => {
+                        self.targets
+                            .clean_depth_only_clear
+                            .retain(|v, _| v.texture() != b.destination.texture());
+                    }
+                    Op::Copy(c) => {
+                        self.targets
+                            .clean_depth_only_clear
+                            .retain(|v, _| v.texture() != &c.destination);
+                    }
+                    _ => {}
+                }
+            }
+            if any_skipped {
+                let mut idx = 0usize;
+                passes.retain(|_| {
+                    let keep = !skip_mask[idx];
+                    idx += 1;
+                    keep
+                });
+            }
+        }
+        if passes.is_empty()
+            && self.batch.pre_stage_copies.is_empty()
+            && self.batch.pre_stage_direct_copies.is_empty()
+            && self.batch.pre_stage_mesh_copies.is_empty()
+            && !closing_frame
+        {
+            for dc in self.batch.pre_stage_direct_chunks.drain(..) {
+                self.batch.staging_ring.return_mapped_unused(dc.chunk);
+            }
+            self.batch.pre_stage_direct_targets.clear();
+            self.batch.pre_stage_direct_bytes = 0;
+            let mut upload = self.shaders.compiled.take_mapped_upload();
+            for (buf, sz, frame) in upload.unused_mapped.drain(..) {
+                self.batch
+                    .staging_ring
+                    .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
+            }
+            for chunk in upload.chunks {
+                self.batch
+                    .staging_ring
+                    .recycle(staging::AcquiredChunk::from_parts(
+                        chunk.buffer,
+                        chunk.size,
+                        chunk.last_used_frame,
+                    ));
+            }
+            self.recycle_passes_scratch(passes);
+            return false;
+        }
+        let mut policy_stack = [PassAttachmentPolicy::default(); 64];
+        let mut policy_heap = Vec::new();
+        let policies: &mut [PassAttachmentPolicy] = if passes.len() <= policy_stack.len() {
+            &mut policy_stack[..passes.len()]
+        } else {
+            policy_heap.resize(passes.len(), PassAttachmentPolicy::default());
+            &mut policy_heap
+        };
+        Self::analyze_attachment_policies(
+            &passes,
+            closing_frame,
+            &self.shaders.depth_textures_sampled,
+            &self.batch.released_depth_textures,
+            &self.batch.released_msaa_textures,
+            policies,
+        );
         let device = self.gpu.device.clone();
         const _: () = assert!(size_of::<DrawUniform>() == DRAW_SLOT as usize);
         let draw_bytes_len = self.batch.uniforms.len() * size_of::<DrawUniform>();
@@ -595,6 +1467,7 @@ impl UnityRenderer {
                 );
                 continue;
             }
+            let cur_policy = policies[op_idx];
             let op = &mut passes[op_idx];
             op_idx += 1;
             let pass = match op {
@@ -665,21 +1538,19 @@ impl UnityRenderer {
                             }],
                         })
                     });
+                    // Fullscreen `depth_compare: Always` overwrites every depth texel, so
+                    // `LoadOp::Clear(1.0)` avoids DRAM depth load; stencil is untouched (`None`
+                    // keeps stencil read-only and preserved without load/store).
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound depth blit"),
                         color_attachments: &[],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &b.destination,
                             depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
+                                load: wgpu::LoadOp::Clear(1.0),
                                 store: wgpu::StoreOp::Store,
                             }),
-                            stencil_ops: b.format.has_stencil_aspect().then_some(
-                                wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            ),
+                            stencil_ops: None,
                         }),
                         timestamp_writes: self
                             .gpu
@@ -734,6 +1605,7 @@ impl UnityRenderer {
                         uniform,
                         *cap,
                     );
+                    // Fullscreen `blend: None` with `ColorWrites::ALL` overwrites every pixel.
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound desaturate"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -741,7 +1613,7 @@ impl UnityRenderer {
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -781,6 +1653,31 @@ impl UnityRenderer {
                         uniform,
                         *cap,
                     );
+                    if let Some(resolve_view) = o.resolve_view.as_ref()
+                        && self.targets.discarded_msaa.remove(o.dst_view.texture())
+                    {
+                        self.encode_msaa_seed_pass(
+                            &mut encoder,
+                            &o.dst_view,
+                            resolve_view,
+                            o.format,
+                            o.samples,
+                        );
+                    }
+                    let discard_msaa = cur_policy.msaa_discard_mask & 1 != 0;
+                    let store_op = if discard_msaa {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    };
+                    #[cfg(test)]
+                    if o.resolve_view.is_some() {
+                        if discard_msaa {
+                            self.gpu.tile_opt_stats.msaa_store_discards += 1;
+                        } else {
+                            self.gpu.tile_opt_stats.msaa_store_keeps += 1;
+                        }
+                    }
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound selection outline"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -789,7 +1686,7 @@ impl UnityRenderer {
                             resolve_target: o.resolve_view.as_ref(),
                             ops: wgpu::Operations {
                                 load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
+                                store: store_op,
                             },
                         })],
                         depth_stencil_attachment: None,
@@ -804,6 +1701,12 @@ impl UnityRenderer {
                     rp.set_pipeline(&pipeline);
                     rp.set_bind_group(0, &group, &[offset]);
                     rp.draw(0..3, 0..1);
+                    drop(rp);
+                    if cur_policy.msaa_mark_discarded_mask & 1 != 0 {
+                        self.targets
+                            .discarded_msaa
+                            .insert(o.dst_view.texture().clone());
+                    }
                     continue;
                 }
                 Op::DepthCopy(c) => {
@@ -962,6 +1865,49 @@ impl UnityRenderer {
                     texture.size(),
                 );
             }
+            // Seed any previously discarded persistent MSAA color attachment before a cross-frame
+            // `LoadOp::Load` pass, or clear its discarded flag on `LoadOp::Clear`.
+            if !self.targets.discarded_msaa.is_empty() {
+                if let (Some(msaa_view), Some(resolve_view), Some(format)) = (
+                    pass.target.color.as_ref(),
+                    pass.target.resolve.as_ref(),
+                    pass.target.format,
+                ) {
+                    let msaa_tex = msaa_view.texture();
+                    if matches!(pass.color_load, wgpu::LoadOp::Clear(_)) {
+                        self.targets.discarded_msaa.remove(msaa_tex);
+                    } else if self.targets.discarded_msaa.remove(msaa_tex) {
+                        self.encode_msaa_seed_pass(
+                            &mut encoder,
+                            msaa_view,
+                            resolve_view,
+                            format,
+                            pass.target.samples,
+                        );
+                    }
+                }
+                for (k, e) in pass.target.extra.iter().enumerate() {
+                    if let Some(resolve_view) = e.resolve.as_ref() {
+                        let op = pass
+                            .extra_color_loads
+                            .get(k)
+                            .copied()
+                            .unwrap_or(pass.color_load);
+                        let msaa_tex = e.color.texture();
+                        if matches!(op, wgpu::LoadOp::Clear(_)) {
+                            self.targets.discarded_msaa.remove(msaa_tex);
+                        } else if self.targets.discarded_msaa.remove(msaa_tex) {
+                            self.encode_msaa_seed_pass(
+                                &mut encoder,
+                                &e.color,
+                                resolve_view,
+                                e.format,
+                                pass.target.samples,
+                            );
+                        }
+                    }
+                }
+            }
             // The first color, then the further ones (cleared or loaded alike; integer ones
             // store the clear color's bits or truncate floats as their device does, packed ones
             // round it as their device does).
@@ -1011,6 +1957,15 @@ impl UnityRenderer {
                 usize::from(pass.target.color.is_some() && pass.target.format.is_some())
                     + pass.target.extra.len();
             if let Some((view, format)) = pass.target.color.as_ref().zip(pass.target.format) {
+                let discard_msaa = cur_policy.msaa_discard_mask & (1u8 << 0) != 0;
+                #[cfg(test)]
+                if pass.target.resolve.is_some() {
+                    if discard_msaa {
+                        self.gpu.tile_opt_stats.msaa_store_discards += 1;
+                    } else {
+                        self.gpu.tile_opt_stats.msaa_store_keeps += 1;
+                    }
+                }
                 let att = Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: pass.target.depth_slice,
@@ -1024,7 +1979,11 @@ impl UnityRenderer {
                             pass.target.native_packed,
                             level_of(&pass.target.texture),
                         ),
-                        store: wgpu::StoreOp::Store,
+                        store: if discard_msaa {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 });
                 if total_colors <= colors_stack.len() {
@@ -1040,6 +1999,16 @@ impl UnityRenderer {
                     .get(idx)
                     .copied()
                     .unwrap_or(pass.color_load);
+                let discard_msaa =
+                    idx + 1 < 8 && (cur_policy.msaa_discard_mask & (1u8 << (idx + 1)) != 0);
+                #[cfg(test)]
+                if e.resolve.is_some() {
+                    if discard_msaa {
+                        self.gpu.tile_opt_stats.msaa_store_discards += 1;
+                    } else {
+                        self.gpu.tile_opt_stats.msaa_store_keeps += 1;
+                    }
+                }
                 let att = Some(wgpu::RenderPassColorAttachment {
                     view: &e.color,
                     depth_slice: e.depth_slice,
@@ -1053,7 +2022,11 @@ impl UnityRenderer {
                             e.native_packed,
                             level_of(&e.texture),
                         ),
-                        store: wgpu::StoreOp::Store,
+                        store: if discard_msaa {
+                            wgpu::StoreOp::Discard
+                        } else {
+                            wgpu::StoreOp::Store
+                        },
                     },
                 });
                 if total_colors <= colors_stack.len() {
@@ -1133,33 +2106,78 @@ impl UnityRenderer {
             } else {
                 None
             };
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("unbound pass"),
-                color_attachments: colors,
-                depth_stencil_attachment: pass.target.depth.as_ref().map(|depth| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view: depth,
-                        depth_ops: Some(wgpu::Operations {
-                            load: match pass.depth_clear {
-                                Some((d, _)) => wgpu::LoadOp::Clear(d),
-                                None => wgpu::LoadOp::Load,
-                            },
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        // A buffer without stencil (16 bits) has no stencil to load or clear.
-                        stencil_ops: pass
-                            .target
-                            .depth_format
-                            .is_some_and(|f| f.has_stencil_aspect())
-                            .then_some(wgpu::Operations {
+            let depth_attachment = pass.target.depth.as_ref().map(|depth| {
+                let has_stencil = pass
+                    .target
+                    .depth_format
+                    .is_some_and(|f| f.has_stencil_aspect());
+                match cur_policy.depth {
+                    DepthPolicy::ReadOnly => {
+                        #[cfg(test)]
+                        {
+                            self.gpu.tile_opt_stats.depth_read_only_passes += 1;
+                        }
+                        wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: None,
+                            stencil_ops: None,
+                        }
+                    }
+                    DepthPolicy::Discard => {
+                        #[cfg(test)]
+                        {
+                            self.gpu.tile_opt_stats.depth_store_discards += 1;
+                        }
+                        wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: match pass.depth_clear {
+                                    Some((d, _)) => wgpu::LoadOp::Clear(d),
+                                    None => wgpu::LoadOp::Load,
+                                },
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            // Both aspects use `StoreOp::Discard` together so `wgpu-core` never
+                            // inserts a diverging-aspect zero-out pass.
+                            stencil_ops: has_stencil.then_some(wgpu::Operations {
+                                load: match pass.depth_clear {
+                                    Some((_, s)) => wgpu::LoadOp::Clear(s),
+                                    None => wgpu::LoadOp::Load,
+                                },
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                        }
+                    }
+                    DepthPolicy::Store => {
+                        #[cfg(test)]
+                        {
+                            self.gpu.tile_opt_stats.depth_store_keeps += 1;
+                        }
+                        wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: match pass.depth_clear {
+                                    Some((d, _)) => wgpu::LoadOp::Clear(d),
+                                    None => wgpu::LoadOp::Load,
+                                },
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            // A buffer without stencil (16 bits) has no stencil to load or clear.
+                            stencil_ops: has_stencil.then_some(wgpu::Operations {
                                 load: match pass.depth_clear {
                                     Some((_, s)) => wgpu::LoadOp::Clear(s),
                                     None => wgpu::LoadOp::Load,
                                 },
                                 store: wgpu::StoreOp::Store,
                             }),
+                        }
                     }
-                }),
+                }
+            });
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound pass"),
+                color_attachments: colors,
+                depth_stencil_attachment: depth_attachment,
                 timestamp_writes: self
                     .gpu
                     .vulkan_timing
@@ -1168,55 +2186,14 @@ impl UnityRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let mut current_viewport = None;
-            let mut current_srp_bundle: Option<*const SrpBindBundle> = None;
-            let mut current_pipeline: Option<&wgpu::RenderPipeline> = None;
-            let mut current_program_id: Option<u32> = None;
-            let mut current_group0: Option<(
-                &wgpu::BindGroup,
-                [u32; compiled::MAX_UNIFORM_BINDINGS + 1],
-                usize,
-            )> = None;
-            let mut current_group1: Option<&wgpu::BindGroup> = None;
-            let mut current_group2: Option<&wgpu::BindGroup> = None;
-            let mut current_group3: Option<&wgpu::BindGroup> = None;
-            let mut current_mesh: Option<(*const resources::GpuMeshBuffers, u32)> = None;
-            let mut current_mesh_mask: u8 = 0;
-            let mut current_vb: [Option<(&wgpu::Buffer, u64)>; 8] = [None; 8];
-            let mut current_ib: Option<(&wgpu::Buffer, wgpu::IndexFormat)> = None;
-            let mut current_stencil: Option<u32> = None;
-            let mut current_scissor: Option<[u32; 4]> = None;
+            let mut state_cache = PassStateCache::new(pass.target.width, pass.target.height);
             // Viewports and scissors are bottom-up (Unity's); a target stored top-down counts its
             // rows from the top.
             let target_height = pass.target.height;
             let top_down = self.gpu.conventions.top_down(pass.target.screen_like);
-            let stored = |[x, y, w, h]: [f32; 4]| {
-                [
-                    x,
-                    if top_down {
-                        target_height as f32 - y - h
-                    } else {
-                        y
-                    },
-                    w,
-                    h,
-                ]
-            };
-            let stored_rect = |[x, y, w, h]: [u32; 4]| {
-                [
-                    x,
-                    if top_down {
-                        target_height.saturating_sub(y + h)
-                    } else {
-                        y
-                    },
-                    w,
-                    h,
-                ]
-            };
             for item in &pass.items {
                 let viewport = match item {
-                    PassItem::Clear(_, _, v) => {
+                    PassItem::Clear(_, _, v, _) => {
                         clamp_viewport(*v, pass.target.width, pass.target.height)
                     }
                     PassItem::Draw(d) => d.viewport,
@@ -1224,37 +2201,36 @@ impl UnityRenderer {
                 if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
                     continue;
                 }
-                if current_viewport != Some(viewport) {
-                    let [x, y, w, h] = stored(viewport);
-                    rp.set_viewport(x, y, w, h, 0.0, 1.0);
-                    current_viewport = Some(viewport);
-                }
+                state_cache.set_viewport(&mut rp, viewport, target_height, top_down);
                 match item {
-                    PassItem::Clear(pipeline, offset, _) => {
-                        let s = stored_rect(clamp_rect(
-                            viewport,
-                            pass.target.width,
-                            pass.target.height,
-                        ));
-                        if current_pipeline != Some(pipeline) {
+                    PassItem::Clear(pipeline, offset, _, stencil) => {
+                        let raw_s = clamp_rect(viewport, pass.target.width, pass.target.height);
+                        if state_cache.pipeline != Some(pipeline) {
                             rp.set_pipeline(pipeline);
-                            current_pipeline = Some(pipeline);
+                            state_cache.pipeline = Some(pipeline);
+                            #[cfg(test)]
+                            {
+                                state_cache.stats.state_pipeline_sets += 1;
+                            }
+                        } else {
+                            #[cfg(test)]
+                            {
+                                state_cache.stats.state_pipeline_skips += 1;
+                            }
                         }
                         rp.set_bind_group(0, draw_bg.as_ref().unwrap(), &[*offset]);
-                        current_srp_bundle = None;
-                        current_program_id = None;
-                        current_group0 = None;
-                        current_group1 = None;
-                        current_group2 = None;
-                        current_group3 = None;
-                        if current_stencil != Some(0) {
-                            rp.set_stencil_reference(0);
-                            current_stencil = Some(0);
+                        #[cfg(test)]
+                        {
+                            state_cache.stats.state_bg_sets += 1;
                         }
-                        if current_scissor != Some(s) {
-                            rp.set_scissor_rect(s[0], s[1], s[2], s[3]);
-                            current_scissor = Some(s);
-                        }
+                        state_cache.srp_bundle = None;
+                        state_cache.program_id = None;
+                        state_cache.group0 = None;
+                        state_cache.group1 = None;
+                        state_cache.group2 = None;
+                        state_cache.group3 = None;
+                        state_cache.set_stencil(&mut rp, *stencil);
+                        state_cache.set_scissor(&mut rp, raw_s, target_height, top_down);
                         rp.draw(0..3, 0..1);
                     }
                     PassItem::Draw(d) => {
@@ -1279,57 +2255,33 @@ impl UnityRenderer {
                         if !skip_gpu_draw {
                             match &d.bindings {
                                 DrawBindings::Srp(bundle)
-                                    if current_srp_bundle == Some(Arc::as_ptr(bundle)) =>
+                                    if state_cache.srp_bundle == Some(Arc::as_ptr(bundle)) =>
                                 {
-                                    let same_g0 =
-                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
-                                            *bg == uniform_group
-                                                && *pc == count
-                                                && po[..count] == offsets[..count]
-                                        });
-                                    if !same_g0 {
-                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                                        current_group0 = Some((uniform_group, offsets, count));
+                                    #[cfg(test)]
+                                    {
+                                        state_cache.stats.state_pipeline_skips += 1;
+                                        state_cache.stats.state_bg_skips += 1
+                                            + u64::from(bundle.texture.is_some())
+                                            + u64::from(bundle.buffers.is_some());
                                     }
+                                    state_cache.set_group0(&mut rp, uniform_group, offsets, count);
                                 }
                                 DrawBindings::Srp(bundle) => {
-                                    if current_pipeline != Some(&bundle.pipeline) {
-                                        rp.set_pipeline(&bundle.pipeline);
-                                        current_pipeline = Some(&bundle.pipeline);
-                                        if current_program_id != Some(id) {
-                                            current_group0 = None;
-                                            current_program_id = Some(id);
-                                        }
-                                        self.frame.frame_stats.set_pass_calls =
-                                            self.frame.frame_stats.set_pass_calls.saturating_add(1);
+                                    state_cache.set_pipeline(
+                                        &mut rp,
+                                        &bundle.pipeline,
+                                        id,
+                                        &mut self.frame.frame_stats.set_pass_calls,
+                                    );
+                                    state_cache.set_group0(&mut rp, uniform_group, offsets, count);
+                                    state_cache.set_group1(&mut rp, &bundle.material);
+                                    if let Some(texture) = &bundle.texture {
+                                        state_cache.set_group2(&mut rp, texture);
                                     }
-                                    let same_g0 =
-                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
-                                            *bg == uniform_group
-                                                && *pc == count
-                                                && po[..count] == offsets[..count]
-                                        });
-                                    if !same_g0 {
-                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                                        current_group0 = Some((uniform_group, offsets, count));
+                                    if let Some(buffers) = &bundle.buffers {
+                                        state_cache.set_group3(&mut rp, buffers);
                                     }
-                                    if current_group1 != Some(&bundle.material) {
-                                        rp.set_bind_group(1, &bundle.material, &[]);
-                                        current_group1 = Some(&bundle.material);
-                                    }
-                                    if let Some(texture) = &bundle.texture
-                                        && current_group2 != Some(texture)
-                                    {
-                                        rp.set_bind_group(2, texture, &[]);
-                                        current_group2 = Some(texture);
-                                    }
-                                    if let Some(buffers) = &bundle.buffers
-                                        && current_group3 != Some(buffers)
-                                    {
-                                        rp.set_bind_group(3, buffers, &[]);
-                                        current_group3 = Some(buffers);
-                                    }
-                                    current_srp_bundle = Some(Arc::as_ptr(bundle));
+                                    state_cache.srp_bundle = Some(Arc::as_ptr(bundle));
                                 }
                                 DrawBindings::Owned(owned) => {
                                     let OwnedDrawBindings {
@@ -1338,42 +2290,20 @@ impl UnityRenderer {
                                         texture,
                                         buffers,
                                     } = owned.as_ref();
-                                    current_srp_bundle = None;
-                                    if current_pipeline != Some(pipeline) {
-                                        rp.set_pipeline(pipeline);
-                                        current_pipeline = Some(pipeline);
-                                        if current_program_id != Some(id) {
-                                            current_group0 = None;
-                                            current_program_id = Some(id);
-                                        }
-                                        self.frame.frame_stats.set_pass_calls =
-                                            self.frame.frame_stats.set_pass_calls.saturating_add(1);
+                                    state_cache.srp_bundle = None;
+                                    state_cache.set_pipeline(
+                                        &mut rp,
+                                        pipeline,
+                                        id,
+                                        &mut self.frame.frame_stats.set_pass_calls,
+                                    );
+                                    state_cache.set_group0(&mut rp, uniform_group, offsets, count);
+                                    state_cache.set_group1(&mut rp, material);
+                                    if let Some(texture) = texture {
+                                        state_cache.set_group2(&mut rp, texture);
                                     }
-                                    let same_g0 =
-                                        current_group0.as_ref().is_some_and(|(bg, po, pc)| {
-                                            *bg == uniform_group
-                                                && *pc == count
-                                                && po[..count] == offsets[..count]
-                                        });
-                                    if !same_g0 {
-                                        rp.set_bind_group(0, uniform_group, &offsets[..count]);
-                                        current_group0 = Some((uniform_group, offsets, count));
-                                    }
-                                    if current_group1 != Some(material) {
-                                        rp.set_bind_group(1, material, &[]);
-                                        current_group1 = Some(material);
-                                    }
-                                    if let Some(texture) = texture
-                                        && current_group2 != Some(texture)
-                                    {
-                                        rp.set_bind_group(2, texture, &[]);
-                                        current_group2 = Some(texture);
-                                    }
-                                    if let Some(buffers) = buffers
-                                        && current_group3 != Some(buffers)
-                                    {
-                                        rp.set_bind_group(3, buffers, &[]);
-                                        current_group3 = Some(buffers);
+                                    if let Some(buffers) = buffers {
+                                        state_cache.set_group3(&mut rp, buffers);
                                     }
                                 }
                             }
@@ -1382,13 +2312,25 @@ impl UnityRenderer {
                             let mask = d.vertex_stream_mask;
                             let override_ib =
                                 d.rare.as_deref().and_then(|r| r.override_index.as_ref());
-                            let fast_same_mesh = current_mesh == Some(mesh_key)
-                                && (mask & !current_mesh_mask) == 0
+                            let fast_same_mesh = state_cache.mesh == Some(mesh_key)
+                                && (mask & !state_cache.mesh_mask) == 0
                                 && override_ib.is_none();
-                            if !fast_same_mesh {
+                            if fast_same_mesh {
+                                #[cfg(test)]
+                                {
+                                    state_cache.stats.state_vb_skips +=
+                                        u64::from(mask.count_ones());
+                                    state_cache.stats.state_ib_skips += 1;
+                                }
+                            } else {
                                 let mesh = d.mesh.as_ref();
-                                let bind_mask = if current_mesh == Some(mesh_key) {
-                                    mask & !current_mesh_mask
+                                let bind_mask = if state_cache.mesh == Some(mesh_key) {
+                                    #[cfg(test)]
+                                    {
+                                        state_cache.stats.state_vb_skips +=
+                                            u64::from((mask & state_cache.mesh_mask).count_ones());
+                                    }
+                                    mask & !state_cache.mesh_mask
                                 } else {
                                     mask
                                 };
@@ -1398,10 +2340,7 @@ impl UnityRenderer {
                                     if bind_mask & resources::VERTEX_STREAM_POS != 0 {
                                         let off =
                                             first * size_of::<resources::PositionVertex>() as u64;
-                                        if current_vb[0] != Some((&mesh.vertex, off)) {
-                                            rp.set_vertex_buffer(0, mesh.vertex.slice(off..));
-                                            current_vb[0] = Some((&mesh.vertex, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 0, &mesh.vertex, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_UV0 != 0 {
                                         let (buf, off) = if mesh.sections.uv0_offset
@@ -1420,10 +2359,7 @@ impl UnityRenderer {
                                                 first * uv_stride,
                                             )
                                         };
-                                        if current_vb[1] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(1, buf.slice(off..));
-                                            current_vb[1] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 1, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_NT != 0 {
                                         let nt_stride =
@@ -1444,10 +2380,7 @@ impl UnityRenderer {
                                                 first * nt_stride,
                                             )
                                         };
-                                        if current_vb[2] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(2, buf.slice(off..));
-                                            current_vb[2] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 2, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_COLOR != 0 {
                                         let (buf, off) = if mesh.sections.color_offset
@@ -1473,10 +2406,7 @@ impl UnityRenderer {
                                                 first * color_stride,
                                             )
                                         };
-                                        if current_vb[3] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(3, buf.slice(off..));
-                                            current_vb[3] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 3, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_UV1 != 0 {
                                         let (buf, off) = if mesh.sections.uv1_offset
@@ -1495,10 +2425,7 @@ impl UnityRenderer {
                                                 first * uv_stride,
                                             )
                                         };
-                                        if current_vb[4] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(4, buf.slice(off..));
-                                            current_vb[4] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 4, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_UV2 != 0 {
                                         let (buf, off) = if mesh.sections.uv2_offset
@@ -1517,10 +2444,7 @@ impl UnityRenderer {
                                                 first * uv_stride,
                                             )
                                         };
-                                        if current_vb[5] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(5, buf.slice(off..));
-                                            current_vb[5] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 5, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_UV3 != 0 {
                                         let (buf, off) = if mesh.sections.uv3_offset
@@ -1539,10 +2463,7 @@ impl UnityRenderer {
                                                 first * uv_stride,
                                             )
                                         };
-                                        if current_vb[6] != Some((buf, off)) {
-                                            rp.set_vertex_buffer(6, buf.slice(off..));
-                                            current_vb[6] = Some((buf, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 6, buf, off);
                                     }
                                     if bind_mask & resources::VERTEX_STREAM_EXTRA != 0 {
                                         let extra = mesh.extra.as_ref().unwrap_or_else(|| {
@@ -1553,41 +2474,28 @@ impl UnityRenderer {
                                         });
                                         let off =
                                             first * size_of::<resources::ExtraVertex>() as u64;
-                                        if current_vb[7] != Some((extra, off)) {
-                                            rp.set_vertex_buffer(7, extra.slice(off..));
-                                            current_vb[7] = Some((extra, off));
-                                        }
+                                        state_cache.set_vb(&mut rp, 7, extra, off);
                                     }
                                 }
                                 let (ib_buf, ib_fmt) = match override_ib {
                                     Some((buf, fmt)) => (buf, *fmt),
                                     None => (&mesh.index, mesh.index_format),
                                 };
-                                if current_ib != Some((ib_buf, ib_fmt)) {
-                                    rp.set_index_buffer(ib_buf.slice(..), ib_fmt);
-                                    current_ib = Some((ib_buf, ib_fmt));
-                                }
+                                state_cache.set_ib(&mut rp, ib_buf, ib_fmt);
                                 if override_ib.is_none() {
-                                    if current_mesh == Some(mesh_key) {
-                                        current_mesh_mask |= bind_mask;
+                                    if state_cache.mesh == Some(mesh_key) {
+                                        state_cache.mesh_mask |= bind_mask;
                                     } else {
-                                        current_mesh = Some(mesh_key);
-                                        current_mesh_mask = mask;
+                                        state_cache.mesh = Some(mesh_key);
+                                        state_cache.mesh_mask = mask;
                                     }
                                 } else {
-                                    current_mesh = None;
-                                    current_mesh_mask = 0;
+                                    state_cache.mesh = None;
+                                    state_cache.mesh_mask = 0;
                                 }
                             }
-                            if current_stencil != Some(d.stencil_ref) {
-                                rp.set_stencil_reference(d.stencil_ref);
-                                current_stencil = Some(d.stencil_ref);
-                            }
-                            let s = stored_rect(d.scissor);
-                            if current_scissor != Some(s) {
-                                rp.set_scissor_rect(s[0], s[1], s[2], s[3]);
-                                current_scissor = Some(s);
-                            }
+                            state_cache.set_stencil(&mut rp, d.stencil_ref);
+                            state_cache.set_scissor(&mut rp, d.scissor, target_height, top_down);
                             let (indirect, multi_draw) = match d.rare.as_deref() {
                                 Some(r) => (r.indirect.as_ref(), r.multi_draw),
                                 None => (None, None),
@@ -1764,6 +2672,39 @@ impl UnityRenderer {
                 }
             }
             drop(rp);
+            #[cfg(test)]
+            {
+                let dst = &mut self.gpu.tile_opt_stats;
+                let src = &state_cache.stats;
+                dst.state_pipeline_sets += src.state_pipeline_sets;
+                dst.state_pipeline_skips += src.state_pipeline_skips;
+                dst.state_bg_sets += src.state_bg_sets;
+                dst.state_bg_skips += src.state_bg_skips;
+                dst.state_vb_sets += src.state_vb_sets;
+                dst.state_vb_skips += src.state_vb_skips;
+                dst.state_ib_sets += src.state_ib_sets;
+                dst.state_ib_skips += src.state_ib_skips;
+                dst.state_viewport_sets += src.state_viewport_sets;
+                dst.state_viewport_skips += src.state_viewport_skips;
+                dst.state_scissor_sets += src.state_scissor_sets;
+                dst.state_scissor_skips += src.state_scissor_skips;
+                dst.state_stencil_sets += src.state_stencil_sets;
+                dst.state_stencil_skips += src.state_stencil_skips;
+            }
+            if cur_policy.msaa_mark_discarded_mask != 0 {
+                if cur_policy.msaa_mark_discarded_mask & (1u8 << 0) != 0
+                    && let Some(view) = pass.target.color.as_ref()
+                {
+                    self.targets.discarded_msaa.insert(view.texture().clone());
+                }
+                for (k, e) in pass.target.extra.iter().enumerate() {
+                    if k + 1 < 8 && (cur_policy.msaa_mark_discarded_mask & (1u8 << (k + 1)) != 0) {
+                        self.targets
+                            .discarded_msaa
+                            .insert(e.color.texture().clone());
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             if let Some(native) = pass.native_depth.as_ref().and_then(|d| d.native.as_ref()) {
                 native.encode(&mut encoder);

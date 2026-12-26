@@ -280,9 +280,20 @@ impl UnityRenderer {
                                 .textures
                                 .get(&handle)
                                 .filter(|t| texture_dimension(t) == *dim)
-                                .and_then(|t| Some((t.texture.clone(), t.depth_sample.clone()?)));
+                                .and_then(|t| {
+                                    Some((
+                                        t.texture.clone(),
+                                        t.depth_texture.clone(),
+                                        t.depth_sample.clone()?,
+                                    ))
+                                });
                             let (source, view) = match depth {
-                                Some((texture, view)) => (Some(texture), view),
+                                Some((texture, depth_tex, view)) => {
+                                    if let Some(dt) = depth_tex {
+                                        self.shaders.depth_textures_sampled.insert(dt);
+                                    }
+                                    (Some(texture), view)
+                                }
                                 // The far-plane default is 2D or a cube: an array slot without a
                                 // depth texture of its shape is skipped.
                                 None if !matches!(*dim, TextureDim::D2 | TextureDim::Cube) => {

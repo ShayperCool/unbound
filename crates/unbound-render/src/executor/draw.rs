@@ -1021,6 +1021,7 @@ impl UnityRenderer {
                 ..PlannedDrawRare::default()
             })
         });
+        let draw_flags = cached.bindings.depth_stencil_write_flags;
         SimpleSrpResult::Hit(PlannedDraw {
             bindings: DrawBindings::Srp(Arc::clone(&cached.bindings)),
             mesh: mesh_buffers,
@@ -1036,7 +1037,7 @@ impl UnityRenderer {
             instances,
             first_instance: 0,
             vertex_stream_mask: stream_mask,
-            writes_buffers: false,
+            draw_flags,
         })
     }
 
@@ -1905,7 +1906,7 @@ impl UnityRenderer {
                     }
                 );
             }
-            let (id, pipeline, stencil_ref) = if is_async_placeholder {
+            let (id, pipeline, stencil_ref, depth_stencil_write_flags) = if is_async_placeholder {
                 if self.state.draw_setup.is_some()
                     || vertex_sections.vertices == 0
                     || all_positions_zero
@@ -1921,6 +1922,10 @@ impl UnityRenderer {
                     self.gpu.conventions.clip_depth_zero_to_one,
                 );
                 let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
+                let ds_flags = render_state_depth_stencil_write_flags(
+                    &placeholder_key.state,
+                    placeholder_key.depth,
+                );
                 let Ok(pipeline) = self.shaders.compiled.pipeline(
                     &self.gpu.device,
                     placeholder_id,
@@ -1928,7 +1933,7 @@ impl UnityRenderer {
                 ) else {
                     continue;
                 };
-                (placeholder_id, pipeline, stencil_ref)
+                (placeholder_id, pipeline, stencil_ref, ds_flags)
             } else {
                 let Some(id) = id else {
                     if mode == InstancingMode::GpuBatch {
@@ -1961,6 +1966,7 @@ impl UnityRenderer {
                     (pass.state, pass.stencil_ref)
                 };
                 let (key, stencil_ref) = build_pipeline_key(self, base_state, base_stencil);
+                let ds_flags = render_state_depth_stencil_write_flags(&key.state, key.depth);
                 if trace_render() {
                     tracing::info!(
                         "[trace]   state cull {} zwrite {} ztest {} blend {:?} mirrored {}",
@@ -1978,7 +1984,7 @@ impl UnityRenderer {
                         .pipeline_async(&self.gpu.device, id, key)
                     {
                         crate::async_shader::PipelineLookup::Ready(pipeline) => {
-                            (id, pipeline, stencil_ref)
+                            (id, pipeline, stencil_ref, ds_flags)
                         }
                         crate::async_shader::PipelineLookup::Pending => {
                             is_async_placeholder = true;
@@ -1996,6 +2002,10 @@ impl UnityRenderer {
                                 self.gpu.conventions.clip_depth_zero_to_one,
                             );
                             let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
+                            let placeholder_ds_flags = render_state_depth_stencil_write_flags(
+                                &placeholder_key.state,
+                                placeholder_key.depth,
+                            );
                             let Ok(pipeline) = self.shaders.compiled.pipeline(
                                 &self.gpu.device,
                                 placeholder_id,
@@ -2003,7 +2013,7 @@ impl UnityRenderer {
                             ) else {
                                 continue;
                             };
-                            (placeholder_id, pipeline, stencil_ref)
+                            (placeholder_id, pipeline, stencil_ref, placeholder_ds_flags)
                         }
                         crate::async_shader::PipelineLookup::Failed(why) => {
                             let shader = resolved.shader.clone();
@@ -2025,7 +2035,7 @@ impl UnityRenderer {
                     }
                 } else {
                     match self.shaders.compiled.pipeline(&self.gpu.device, id, key) {
-                        Ok(pipeline) => (id, pipeline, stencil_ref),
+                        Ok(pipeline) => (id, pipeline, stencil_ref, ds_flags),
                         Err(why) => {
                             let shader = resolved.shader.clone();
                             self.warn_once(
@@ -2779,6 +2789,7 @@ impl UnityRenderer {
                         material: material_bg.clone(),
                         texture: texture_bg.clone(),
                         buffers: buffers_bg.clone(),
+                        depth_stencil_write_flags,
                     }),
                     block: cached_block,
                     stencil_ref,
@@ -2887,6 +2898,12 @@ impl UnityRenderer {
             } else {
                 None
             };
+            let draw_flags = depth_stencil_write_flags
+                | if writes_buffers {
+                    DRAW_FLAG_WRITES_BUFFERS
+                } else {
+                    0
+                };
             planned.push(Planned::Draw(PlannedDraw {
                 bindings: DrawBindings::Owned(Box::new(OwnedDrawBindings {
                     pipeline,
@@ -2913,7 +2930,7 @@ impl UnityRenderer {
                 instances,
                 first_instance: 0,
                 vertex_stream_mask: stream_mask,
-                writes_buffers,
+                draw_flags,
             }));
         }
         self.batch.pass_indices_scratch = pass_indices;

@@ -380,6 +380,7 @@ impl UnityRenderer {
                         // care where it runs runs inside it on the Vulkan device.
                         self.gpu.plugin_pass_open |= open;
                         self.run_plugin(call);
+                        self.targets.clean_depth_only_clear.clear();
                         self.mark_current_depth_dirty();
                         open = false;
                         // What the callback drew into a multisampled target's samples reaches the
@@ -436,12 +437,6 @@ impl UnityRenderer {
                                 .is_some_and(|t| t.depth_copy.is_some())
                         });
                         let changed = !self.same_target(color, depth, mip, slice, extra);
-                        let keep_open = !changed
-                            && open
-                            && self.gpu.conventions.native_metal_packed
-                            && passes.len() == before_ops
-                            && Self::last_pass_is_native_packed(&passes);
-                        self.targets.framebuffer_dirty |= changed;
                         let target_still_valid = !changed
                             && self.state.target.is_some()
                             && self.targets.target_resolved_generation == self.resources.generation
@@ -454,6 +449,28 @@ impl UnityRenderer {
                             && self.targets.target_resolved_screen_size == self.targets.screen_size
                             && self.targets.target_resolved_stand_in
                                 == self.targets.screen_stand_in;
+                        // Keep the active render pass open on redundant `SetTarget(same_target)` so
+                        // consecutive sub-passes (Opaque -> Skybox -> Transparent -> UI, or
+                        // CameraClearFlags.Nothing / Depth camera stacks) share one GPU render pass
+                        // and stay on-chip in tile memory instead of storing + reloading DRAM.
+                        let can_coalesce_open = target_still_valid
+                            && open
+                            && passes.len() == before_ops
+                            && !self.frame.frame_debug_active
+                            && matches!(
+                                (passes.last(), self.state.target.as_ref()),
+                                (Some(Op::Pass(p)), Some(t))
+                                    if Arc::ptr_eq(&p.target, t)
+                                        && !t.auto_mips
+                                        && t.extra.iter().all(|e| !e.auto_mips)
+                            );
+                        let keep_open = can_coalesce_open
+                            || (!changed
+                                && open
+                                && self.gpu.conventions.native_metal_packed
+                                && passes.len() == before_ops
+                                && Self::last_pass_is_native_packed(&passes));
+                        self.targets.framebuffer_dirty |= changed;
                         if target_still_valid {
                             if !self.targets.resolve_history.is_empty()
                                 || self.targets.resolve_targets.iter().any(Option::is_some)
@@ -466,6 +483,10 @@ impl UnityRenderer {
                                 self.state.cached_viewport = None;
                             }
                             open = keep_open && passes.len() == before_ops;
+                            #[cfg(test)]
+                            if open {
+                                self.gpu.tile_opt_stats.coalesced_same_target_sets += 1;
+                            }
                             continue;
                         }
                         self.targets.target_handles = (color, depth);
@@ -544,6 +565,8 @@ impl UnityRenderer {
                                     defer_mips: t.defer_mips,
                                     packed: t.packed,
                                     native_packed: t.native_packed,
+                                    color_bind_ms: t.color_bind_ms,
+                                    color_plugin_shared: t.color_plugin_shared,
                                 });
                             }
                             let fmt_key = {
@@ -977,14 +1000,21 @@ impl UnityRenderer {
                             && viewport[1] <= 0.0
                             && viewport[0] + viewport[2] >= target.width as f32
                             && viewport[1] + viewport[3] >= target.height as f32;
-                        // Integer targets are cleared by a pass's load (the clear pipeline writes
-                        // floats): a whole-target clear after draws starts a pass of its own.
+                        // Start a fresh pass for hardware `LoadOp::Clear` when the full-target
+                        // clear overwrites every attachment of the target (or clears an integer
+                        // / MRT target where the float clear pipeline cannot clear all targets).
+                        // For partial-attachment clears (e.g. `CameraClearFlags.Depth` keeping
+                        // color), stay in the same pass via `PassItem::Clear` so the surviving
+                        // attachment stays on-chip in tile memory without DRAM store + reload.
                         let integer = target.format.is_some_and(resources::is_integer);
-                        if full
-                            && integer
+                        let should_split_clear = full
                             && (clear_color || clear_depth)
                             && !last_pass(&mut passes).items.is_empty()
-                        {
+                            && (integer
+                                || !target.extra.is_empty()
+                                || (clear_color && (clear_depth || target.depth.is_none()))
+                                || (clear_depth && target.format.is_none()));
+                        if should_split_clear {
                             let pass = self.new_pass(target.clone());
                             passes.push(Op::Pass(pass));
                         }
@@ -1057,9 +1087,15 @@ impl UnityRenderer {
                                 misc: [self.gpu.conventions.depth(depth), 0.0, 0.0, 0.0],
                                 ..Zeroable::zeroed()
                             });
-                            last_pass(&mut passes)
-                                .items
-                                .push(PassItem::Clear(pipeline, offset, viewport));
+                            let pass = last_pass(&mut passes);
+                            if clear_depth && target.depth.is_some() {
+                                pass.writes_depth = true;
+                                if target.depth_format.is_some_and(|f| f.has_stencil_aspect()) {
+                                    pass.writes_stencil = true;
+                                }
+                            }
+                            pass.items
+                                .push(PassItem::Clear(pipeline, offset, viewport, stencil));
                         }
                         if clear_depth {
                             if let Some(resolve) =
@@ -1351,6 +1387,8 @@ impl UnityRenderer {
                                             let need_depth = next_pass.target.depth.is_some();
                                             next_pass.msaa_marked = true;
                                             next_pass.depth_marked = need_depth;
+                                            next_pass.writes_depth |= d.writes_depth();
+                                            next_pass.writes_stencil |= d.writes_stencil();
                                             next_pass.items.push(PassItem::Draw(d));
                                             self.mark_msaa_written_if_needed(&next_pass.target);
                                             if need_depth {
@@ -1374,6 +1412,8 @@ impl UnityRenderer {
                                         if need_depth {
                                             pass.depth_marked = true;
                                         }
+                                        pass.writes_depth |= d.writes_depth();
+                                        pass.writes_stencil |= d.writes_stencil();
                                         pass.items.push(PassItem::Draw(d));
                                         if need_msaa {
                                             self.mark_msaa_written_if_needed(&pass.target);
@@ -1460,6 +1500,8 @@ impl UnityRenderer {
                                         let need_depth = pass.target.depth.is_some();
                                         pass.msaa_marked = true;
                                         pass.depth_marked = need_depth;
+                                        pass.writes_depth |= d.writes_depth();
+                                        pass.writes_stencil |= d.writes_stencil();
                                         pass.items.push(PassItem::Draw(d));
                                         self.mark_msaa_written_if_needed(&pass.target);
                                         if need_depth {
@@ -1960,7 +2002,9 @@ impl UnityRenderer {
                                     if need_depth {
                                         pass.depth_marked = true;
                                     }
-                                    pass.writes_buffers |= d.writes_buffers;
+                                    pass.writes_buffers |= d.writes_buffers();
+                                    pass.writes_depth |= d.writes_depth();
+                                    pass.writes_stencil |= d.writes_stencil();
                                     pass.items.push(PassItem::Draw(d));
                                     if need_msaa {
                                         self.mark_msaa_written_if_needed(&target);

@@ -974,12 +974,43 @@ pub(super) enum SimpleSrpResult {
     Miss,
 }
 
+/// Computes `DRAW_FLAG_WRITES_DEPTH` / `DRAW_FLAG_WRITES_STENCIL` for a resolved pipeline state,
+/// matching `pipelines::create_pipeline_inner` and `wgpu-core`'s read-only depth/stencil rules.
+#[inline]
+pub(super) fn render_state_depth_stencil_write_flags(
+    state: &crate::materials::RenderState,
+    depth_format: Option<wgpu::TextureFormat>,
+) -> u8 {
+    let Some(fmt) = depth_format else {
+        return 0;
+    };
+    let mut flags = 0u8;
+    if state.zwrite {
+        flags |= DRAW_FLAG_WRITES_DEPTH;
+    }
+    if fmt.has_stencil_aspect()
+        && let Some(st) = state.stencil
+        && st.write_mask != 0
+    {
+        let front_writes =
+            matches!(st.pass, 1..=7) || matches!(st.fail, 1..=7) || matches!(st.zfail, 1..=7);
+        let back_writes = matches!(st.back[1], 1..=7)
+            || matches!(st.back[2], 1..=7)
+            || matches!(st.back[3], 1..=7);
+        if front_writes || back_writes {
+            flags |= DRAW_FLAG_WRITES_STENCIL;
+        }
+    }
+    flags
+}
+
 /// Immutable pipeline and bind-group bundle shared across all SRP draws hitting one cache entry.
 pub(super) struct SrpBindBundle {
     pub(super) pipeline: wgpu::RenderPipeline,
     pub(super) material: wgpu::BindGroup,
     pub(super) texture: Option<wgpu::BindGroup>,
     pub(super) buffers: Option<wgpu::BindGroup>,
+    pub(super) depth_stencil_write_flags: u8,
 }
 
 /// Owned pipeline and bind groups for non-SRP draws, boxed out-of-line so [`DrawBindings`] stays
@@ -2550,11 +2581,21 @@ impl UnityRenderer {
                     .get(&h)
                     .filter(|t| t.cube == cube_slot)
                     .and_then(|t| {
-                        t.depth_sample
+                        let v = t
+                            .depth_sample
                             .clone()
-                            .or_else(|| t.native_depth.as_ref().map(|r| r.sample.clone()))
-                    })
-                    .unwrap_or_else(|| self.depth_default(cube_slot));
+                            .or_else(|| t.native_depth.as_ref().map(|r| r.sample.clone()))?;
+                        Some((t.depth_texture.clone(), v))
+                    });
+                let view = match view {
+                    Some((depth_tex, v)) => {
+                        if let Some(dt) = depth_tex {
+                            self.shaders.depth_textures_sampled.insert(dt);
+                        }
+                        v
+                    }
+                    None => self.depth_default(cube_slot),
+                };
                 views.push(view);
             } else if is_2d(dim) && self.drawn_into(h) {
                 samplers.push(self.sampler(key));

@@ -1463,6 +1463,8 @@ fn coalesce_empty_clear_passes_folds_mrt_clears_and_respects_order() {
             defer_mips: None,
             packed: 0,
             native_packed: wgpu::MetalPackedFormat::None,
+            color_bind_ms: false,
+            color_plugin_shared: false,
         },
         ExtraColor {
             color: t2.color.clone().unwrap(),
@@ -1475,6 +1477,8 @@ fn coalesce_empty_clear_passes_folds_mrt_clears_and_respects_order() {
             defer_mips: None,
             packed: 0,
             native_packed: wgpu::MetalPackedFormat::None,
+            color_bind_ms: false,
+            color_plugin_shared: false,
         },
     ];
     mrt.refresh_cached_formats();

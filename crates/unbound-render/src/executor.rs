@@ -39,6 +39,8 @@ mod tests;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_perf;
+#[cfg(test)]
+mod tests_tile_opt;
 mod uploads;
 pub(crate) mod vulkan_timing;
 mod warmup;
@@ -197,6 +199,14 @@ struct Target {
     packed: u8,
     /// Native Metal 16-bit packed pixel format when active on the primary color attachment.
     native_packed: wgpu::MetalPackedFormat,
+    /// True when the primary color target's MSAA texture may be bound directly (`bind_ms`).
+    color_bind_ms: bool,
+    /// True when the primary color target is shared with a native plugin.
+    color_plugin_shared: bool,
+    /// True when the depth target's MSAA texture may be bound directly (`bind_ms`).
+    depth_bind_ms: bool,
+    /// True when the depth target is shared with a native plugin.
+    depth_plugin_shared: bool,
     /// Precomputed pipeline-key attachment metadata (computed once per `SetTarget`).
     cached_extra_formats: [Option<wgpu::TextureFormat>; 7],
     cached_packed_formats: [wgpu::MetalPackedFormat; 8],
@@ -219,6 +229,8 @@ struct ExtraColor {
     defer_mips: Option<(wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
     packed: u8,
     native_packed: wgpu::MetalPackedFormat,
+    color_bind_ms: bool,
+    color_plugin_shared: bool,
 }
 
 impl Target {
@@ -304,6 +316,11 @@ struct PlannedDrawRare {
     debug_meta: Option<crate::frame_debugger::FrameDebugDrawMeta>,
 }
 
+/// Bit flags packed into [`PlannedDraw::draw_flags`] (zero struct-size overhead).
+pub(super) const DRAW_FLAG_WRITES_BUFFERS: u8 = 1 << 0;
+pub(super) const DRAW_FLAG_WRITES_DEPTH: u8 = 1 << 1;
+pub(super) const DRAW_FLAG_WRITES_STENCIL: u8 = 1 << 2;
+
 struct PlannedDraw {
     bindings: DrawBindings,
     /// Shared immutable GPU vertex/index buffers and section offsets for the mesh version.
@@ -327,11 +344,26 @@ struct PlannedDraw {
     first_instance: u32,
     /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
     vertex_stream_mask: u8,
-    /// Whether this draw's program binds a writable storage buffer (false on SRP cache hits).
-    writes_buffers: bool,
+    /// Packed `DRAW_FLAG_*` bits (writable storage buffers, depth write, stencil write).
+    draw_flags: u8,
 }
 
 impl PlannedDraw {
+    #[inline]
+    fn writes_buffers(&self) -> bool {
+        self.draw_flags & DRAW_FLAG_WRITES_BUFFERS != 0
+    }
+
+    #[inline]
+    fn writes_depth(&self) -> bool {
+        self.draw_flags & DRAW_FLAG_WRITES_DEPTH != 0
+    }
+
+    #[inline]
+    fn writes_stencil(&self) -> bool {
+        self.draw_flags & DRAW_FLAG_WRITES_STENCIL != 0
+    }
+
     #[inline]
     fn rare_mut(&mut self) -> &mut PlannedDrawRare {
         self.rare
@@ -379,8 +411,8 @@ enum Planned {
 }
 
 enum PassItem {
-    /// A clear drawn over the viewport: pipeline, uniform offset, viewport.
-    Clear(wgpu::RenderPipeline, u32, [f32; 4]),
+    /// A clear drawn over the viewport: pipeline, uniform offset, viewport, stencil reference.
+    Clear(wgpu::RenderPipeline, u32, [f32; 4], u32),
     Draw(PlannedDraw),
 }
 
@@ -411,6 +443,49 @@ enum Op {
     AsyncReadback(Option<readback::PendingReadback>),
 }
 
+/// Zero-allocation inline storage for per-MRT load ops (`target.extra.len() <= 7`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExtraColorLoads {
+    loads: [wgpu::LoadOp<wgpu::Color>; 7],
+    len: u8,
+}
+
+impl ExtraColorLoads {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self {
+            loads: [wgpu::LoadOp::Load; 7],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn fill(op: wgpu::LoadOp<wgpu::Color>, len: usize) -> Self {
+        debug_assert!(len <= 7);
+        let n = len.min(7);
+        Self {
+            loads: [op; 7],
+            len: n as u8,
+        }
+    }
+}
+
+impl std::ops::Deref for ExtraColorLoads {
+    type Target = [wgpu::LoadOp<wgpu::Color>];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.loads[..self.len as usize]
+    }
+}
+
+impl std::ops::DerefMut for ExtraColorLoads {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.loads[..self.len as usize]
+    }
+}
+
 /// A render pass being built: consecutive commands on one target.
 struct Pass {
     native_depth: Option<DepthBlit>,
@@ -421,7 +496,7 @@ struct Pass {
     color_load: wgpu::LoadOp<wgpu::Color>,
     /// Per-attachment load ops for `target.extra` when a preceding clear-only pass was folded
     /// into one or more MRT attachments; empty means every extra attachment shares `color_load`.
-    extra_color_loads: Vec<wgpu::LoadOp<wgpu::Color>>,
+    extra_color_loads: ExtraColorLoads,
     /// Depth and stencil clear values; `None` loads them.
     depth_clear: Option<(f32, u32)>,
     items: Vec<PassItem>,
@@ -432,6 +507,10 @@ struct Pass {
     /// A draw in the pass binds a buffer it can write: later indirect arguments may depend on
     /// it, so they are copied after the pass instead.
     writes_buffers: bool,
+    /// At least one draw or in-pass clear in this pass has `depth_write_enabled == true`.
+    writes_depth: bool,
+    /// At least one draw or in-pass clear in this pass writes the stencil buffer.
+    writes_stencil: bool,
     /// Whether MSAA write tracking has already been marked for this pass's target.
     msaa_marked: bool,
     /// Whether the current target's depth attachment has already been marked dirty for this pass.
@@ -557,6 +636,35 @@ struct FullResolution {
     resolve: Option<msaa::ResolveHistory>,
 }
 
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct TileOptStats {
+    pub(super) depth_store_discards: u64,
+    pub(super) depth_read_only_passes: u64,
+    pub(super) depth_store_keeps: u64,
+    pub(super) msaa_store_discards: u64,
+    pub(super) msaa_store_keeps: u64,
+    pub(super) msaa_seed_passes: u64,
+    pub(super) skipped_empty_shadow_passes: u64,
+    pub(super) dropped_noop_passes: u64,
+    pub(super) folded_clear_passes: u64,
+    pub(super) coalesced_same_target_sets: u64,
+    pub(super) state_pipeline_sets: u64,
+    pub(super) state_pipeline_skips: u64,
+    pub(super) state_bg_sets: u64,
+    pub(super) state_bg_skips: u64,
+    pub(super) state_vb_sets: u64,
+    pub(super) state_vb_skips: u64,
+    pub(super) state_ib_sets: u64,
+    pub(super) state_ib_skips: u64,
+    pub(super) state_viewport_sets: u64,
+    pub(super) state_viewport_skips: u64,
+    pub(super) state_scissor_sets: u64,
+    pub(super) state_scissor_skips: u64,
+    pub(super) state_stencil_sets: u64,
+    pub(super) state_stencil_skips: u64,
+}
+
 struct GpuContext {
     /// Native plugins' shared textures and callbacks (`plugins`).
     ///
@@ -620,6 +728,8 @@ struct GpuContext {
     fence_completed: Arc<std::sync::atomic::AtomicU64>,
     /// Total `submit_timed` queue submissions issued by this renderer.
     submit_count: u64,
+    #[cfg(test)]
+    tile_opt_stats: TileOptStats,
     /// The adapter the device was opened on (its formats as the backend stores them).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     adapter: wgpu::Adapter,
@@ -754,6 +864,15 @@ struct ShaderAndBindingCache {
     /// Cached bind group for `SelectionOutline` keyed by `(mask_handle, mask_gen, format, samples, uniform_cap)`.
     selection_outline_bind_group:
         Option<(u64, u64, wgpu::TextureFormat, u32, u32, wgpu::BindGroup)>,
+    /// Lazy bind-group layout and pipelines used to seed a previously discarded persistent MSAA
+    /// color texture from its resolved single-sample image if a future frame loads it with
+    /// `LoadOp::Load` (`CameraClearFlags.Nothing` on a persistent MSAA RT).
+    msaa_seed_layout: Option<wgpu::BindGroupLayout>,
+    msaa_seed_pipelines: HashMap<(wgpu::TextureFormat, u32), wgpu::RenderPipeline>,
+    /// Depth textures that have been bound for direct shader sampling (via `depth_sample`,
+    /// `stencil_views`, or compute depth slots) and therefore cannot be assumed unread across
+    /// subsequent shader passes unless overwritten by a clear.
+    depth_textures_sampled: HashSet<wgpu::Texture>,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
     bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
     /// Cached stencil-aspect texture views (`RenderTextureSubElement.Stencil`), keyed by handle
@@ -822,6 +941,14 @@ struct RenderTargetState {
     pending_packed: HashMap<(wgpu::Texture, u32, u32), (wgpu::Extent3d, CopyKind)>,
     resolve_history: HashMap<wgpu::Texture, msaa::ResolveHistory>,
     resolve_targets: msaa::ResolveTargets,
+    /// Depth-only views (e.g. shadow map cascades/faces) known to be uniformly cleared to
+    /// `(depth_bits, stencil)` with no subsequent draws, so repeated empty clears skip opening a
+    /// GPU render pass.
+    clean_depth_only_clear: HashMap<wgpu::TextureView, (u32, u32)>,
+    /// Persistent MSAA sample textures whose last pass discarded MSAA samples after resolving to
+    /// their single-sample texture; if a later frame binds one with `LoadOp::Load`, it is seeded
+    /// from its resolved view before the pass.
+    discarded_msaa: HashSet<wgpu::Texture>,
     framebuffer_dirty: bool,
     /// The render target with a depth copy being drawn into (a depth-only one, or one whose depth
     /// element draws sample), tracked so plugins can flush its depth copy when needed.
@@ -900,6 +1027,12 @@ struct DrawBatchAndStagingState {
     /// Underlying GPU texture storages referenced by deferred `Op::Mips` / `Op::Copy` /
     /// `auto_mips` passes (covers cross-batch `pending_mips` and MSAA resolve drains).
     pending_texture_storage: rustc_hash::FxHashSet<wgpu::Texture>,
+    /// Depth textures whose owning render target was released mid-batch (no later frame can read
+    /// them, so passes writing them in the current batch can use `StoreOp::Discard` if unread).
+    released_depth_textures: rustc_hash::FxHashSet<wgpu::Texture>,
+    /// MSAA sample textures whose owning render target was released mid-batch (can use
+    /// `StoreOp::Discard` if no later op in this batch reads/loads them).
+    released_msaa_textures: rustc_hash::FxHashSet<wgpu::Texture>,
     /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
     pending_buffer_handles: rustc_hash::FxHashSet<u64>,
     last_pending_buffer: u64,

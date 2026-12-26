@@ -382,6 +382,8 @@ impl UnityRenderer {
                 fence_issued: 0,
                 fence_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 submit_count: 0,
+                #[cfg(test)]
+                tile_opt_stats: TileOptStats::default(),
             },
             resources: ResourceTables {
                 meshes: HashMap::default(),
@@ -437,6 +439,9 @@ impl UnityRenderer {
                 selection_outline_pipelines: HashMap::default(),
                 selection_outline_uniform: None,
                 selection_outline_bind_group: None,
+                msaa_seed_layout: None,
+                msaa_seed_pipelines: HashMap::default(),
+                depth_textures_sampled: HashSet::default(),
                 bit_views: HashMap::default(),
                 stencil_views: HashMap::default(),
                 depth_main_groups: HashMap::default(),
@@ -473,6 +478,8 @@ impl UnityRenderer {
                 pending_packed: Default::default(),
                 resolve_history: Default::default(),
                 resolve_targets: Default::default(),
+                clean_depth_only_clear: HashMap::default(),
+                discarded_msaa: HashSet::default(),
                 framebuffer_dirty: true,
                 depth_target: None,
                 repack_textures: Vec::new(),
@@ -507,6 +514,8 @@ impl UnityRenderer {
                 last_pending_mesh: 0,
                 pending_texture_handles: Default::default(),
                 pending_texture_storage: Default::default(),
+                released_depth_textures: Default::default(),
+                released_msaa_textures: Default::default(),
                 pending_buffer_handles: Default::default(),
                 last_pending_buffer: 0,
                 last_indirect_args: None,
@@ -904,6 +913,15 @@ impl UnityRenderer {
         self.batch.last_pending_mesh = 0;
         self.batch.pending_texture_handles.clear();
         self.batch.pending_texture_storage.clear();
+        for depth_tex in self.batch.released_depth_textures.drain() {
+            self.targets
+                .clean_depth_only_clear
+                .retain(|v, _| v.texture() != &depth_tex);
+            self.shaders.depth_textures_sampled.remove(&depth_tex);
+        }
+        for msaa_tex in self.batch.released_msaa_textures.drain() {
+            self.targets.discarded_msaa.remove(&msaa_tex);
+        }
         self.batch.pending_buffer_handles.clear();
         self.batch.last_pending_buffer = 0;
         self.batch.last_indirect_args = None;
@@ -921,7 +939,7 @@ impl UnityRenderer {
                 .is_some_and(|f| self.batch.pending_texture_storage.contains(&f.gpu.texture))
     }
 
-    pub(super) fn texture_upload_needs_flush(&self, handle: u64) -> bool {
+    pub(super) fn is_plugin_shared(&self, handle: u64) -> bool {
         #[cfg(target_os = "linux")]
         let vulkan_shared = self
             .gpu
@@ -938,15 +956,46 @@ impl UnityRenderer {
             .is_some_and(|p| p.has_shared(handle));
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let metal_shared = false;
+        self.gpu.plugins.has_shared(handle) || vulkan_shared || metal_shared
+    }
+
+    pub(super) fn texture_upload_needs_flush(&self, handle: u64) -> bool {
         self.batch.pending_texture_handles.contains(&handle)
             || self.texture_storage_pending(handle)
             || self.targets.target_handles.0 == handle
             || self.targets.target_handles.1 == handle
             || self.targets.target_extra_handles.contains(&handle)
             || self.targets.depth_target == Some(handle)
-            || self.gpu.plugins.has_shared(handle)
-            || vulkan_shared
-            || metal_shared
+            || self.is_plugin_shared(handle)
+    }
+
+    /// Whether `Upload::ReleaseTexture(handle)` requires flushing `deferred_passes` first.
+    /// Deferred passes hold cloned `wgpu::Texture` / `wgpu::TextureView` / `wgpu::BindGroup`
+    /// handles, so releasing an unbound temporary render target mid-frame does not need to split
+    /// `queue.submit()` unless mipmap/packed/resolve state or native plugins still reference it.
+    pub(super) fn texture_release_needs_flush(&self, handle: u64) -> bool {
+        if self.texture_storage_pending(handle)
+            || self.targets.target_handles.0 == handle
+            || self.targets.target_handles.1 == handle
+            || self.targets.target_extra_handles.contains(&handle)
+            || self.targets.depth_target == Some(handle)
+            || self.is_plugin_shared(handle)
+        {
+            return true;
+        }
+        if let Some(t) = self.resources.textures.get(&handle) {
+            if self.targets.pending_mips.contains_key(&t.texture)
+                || self.targets.resolve_history.contains_key(&t.texture)
+                || self
+                    .targets
+                    .pending_packed
+                    .keys()
+                    .any(|(tex, _, _)| *tex == t.texture)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Encodes and submits any unsubmitted deferred passes.
@@ -1154,9 +1203,8 @@ impl UnityRenderer {
             Upload::UploadMeshPrepackedBatch(meshes) => meshes
                 .iter()
                 .any(|(handle, _)| self.mesh_requires_flush(*handle)),
-            Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
-                self.texture_upload_needs_flush(*handle)
-            }
+            Upload::UploadTexture(handle, _) => self.texture_upload_needs_flush(*handle),
+            Upload::ReleaseTexture(handle) => self.texture_release_needs_flush(*handle),
         }
     }
 
@@ -2669,11 +2717,18 @@ impl UnityRenderer {
                 texture.screen_order &= self.gpu.conventions.screen_bgra;
                 self.resources.generation += 1;
                 let mut old = self.resources.textures.remove(&handle);
+                let prev_depth = old.as_ref().and_then(|g| g.depth_texture.clone());
+                let prev_msaa = old
+                    .as_ref()
+                    .and_then(|g| g.msaa.as_ref().map(|(v, _)| v.texture().clone()));
                 let previous = old
                     .as_ref()
                     .map(|gpu| (gpu.texture.clone(), gpu.sampler_key));
                 let size = (texture.width.max(1) as u32, texture.height.max(1) as u32);
                 let mut restored = None;
+                let mut stashed_full_resolution = false;
+                let mut dropped_full_res_depth: Option<wgpu::Texture> = None;
+                let mut dropped_full_res_msaa: Option<wgpu::Texture> = None;
                 if let (Some(logical), Some(full)) = (texture.logical, &old)
                     && size != logical
                     && (full.width, full.height) == logical
@@ -2687,7 +2742,12 @@ impl UnityRenderer {
                         resolve: self.targets.resolve_history.remove(&gpu.texture),
                         gpu,
                     };
-                    self.resources.full_resolution.insert(handle, kept);
+                    if let Some(prev_full) = self.resources.full_resolution.insert(handle, kept) {
+                        dropped_full_res_depth = prev_full.gpu.depth_texture;
+                        dropped_full_res_msaa =
+                            prev_full.gpu.msaa.map(|(v, _)| v.texture().clone());
+                    }
+                    stashed_full_resolution = true;
                 } else if let Some(full) = self.resources.full_resolution.remove(&handle) {
                     if (full.gpu.width, full.gpu.height) == size {
                         // At its full size again (the factors may still round up to it): the
@@ -2697,6 +2757,9 @@ impl UnityRenderer {
                     } else if texture.logical.is_some() {
                         // Scaled to another size: still kept.
                         self.resources.full_resolution.insert(handle, full);
+                    } else {
+                        dropped_full_res_depth = full.gpu.depth_texture;
+                        dropped_full_res_msaa = full.gpu.msaa.map(|(v, _)| v.texture().clone());
                     }
                 }
                 let gpu = resources::upload_texture_with_packed(
@@ -2724,25 +2787,73 @@ impl UnityRenderer {
                             .insert(gpu.texture.clone(), resolve);
                     }
                 }
+                if !stashed_full_resolution {
+                    if let Some(prev_d) = prev_depth.as_ref() {
+                        self.targets
+                            .clean_depth_only_clear
+                            .retain(|v, _| v.texture() != prev_d);
+                        if gpu.depth_texture.as_ref() != Some(prev_d) {
+                            self.shaders.depth_textures_sampled.remove(prev_d);
+                        }
+                    }
+                    if let Some(prev_m) = prev_msaa.as_ref()
+                        && gpu.msaa.as_ref().map(|(v, _)| v.texture()) != Some(prev_m)
+                    {
+                        self.targets.discarded_msaa.remove(prev_m);
+                    }
+                }
+                if let Some(dropped_d) = dropped_full_res_depth.as_ref() {
+                    self.targets
+                        .clean_depth_only_clear
+                        .retain(|v, _| v.texture() != dropped_d);
+                    self.shaders.depth_textures_sampled.remove(dropped_d);
+                }
+                if let Some(dropped_m) = dropped_full_res_msaa.as_ref() {
+                    self.targets.discarded_msaa.remove(dropped_m);
+                }
                 self.install_texture(handle, gpu, previous, &texture);
             }
             Upload::ReleaseTexture(handle) => {
                 #[cfg(target_os = "linux")]
                 self.restore_external_vulkan(handle);
                 self.resources.generation += 1;
+                let has_pending = self.has_pending_work();
                 // Before the plugins forget it: an external texture's storage stays its source's.
-                if let Some(texture) = self.resources.textures.remove(&handle)
-                    && !self.storage_held(&texture.texture)
-                {
-                    self.shaders
-                        .compute_bindings
-                        .release_texture(&texture.texture);
-                    self.shaders.mipmaps.release(&texture.texture);
-                    self.targets.pending_mips.remove(&texture.texture);
-                    self.targets
-                        .pending_packed
-                        .retain(|(t, _, _), _| *t != texture.texture);
-                    self.release_resolve_history(&texture.texture);
+                if let Some(texture) = self.resources.textures.remove(&handle) {
+                    if let Some(depth_tex) = texture.depth_texture.as_ref() {
+                        if has_pending {
+                            // Keep `depth_textures_sampled` and `clean_depth_only_clear` intact
+                            // until the pending batch finishes encoding, then clean them up in
+                            // `reset_pending_batch`.
+                            self.batch.released_depth_textures.insert(depth_tex.clone());
+                        } else {
+                            self.targets
+                                .clean_depth_only_clear
+                                .retain(|v, _| v.texture() != depth_tex);
+                            self.shaders.depth_textures_sampled.remove(depth_tex);
+                        }
+                    }
+                    if let Some((msaa_view, _)) = texture.msaa.as_ref() {
+                        let msaa_tex = msaa_view.texture().clone();
+                        if has_pending {
+                            // Keep `discarded_msaa` intact until the pending batch finishes
+                            // encoding so any earlier pending LoadOp::Load pass still seeds it.
+                            self.batch.released_msaa_textures.insert(msaa_tex);
+                        } else {
+                            self.targets.discarded_msaa.remove(&msaa_tex);
+                        }
+                    }
+                    if !self.storage_held(&texture.texture) {
+                        self.shaders
+                            .compute_bindings
+                            .release_texture(&texture.texture);
+                        self.shaders.mipmaps.release(&texture.texture);
+                        self.targets.pending_mips.remove(&texture.texture);
+                        self.targets
+                            .pending_packed
+                            .retain(|(t, _, _), _| *t != texture.texture);
+                        self.release_resolve_history(&texture.texture);
+                    }
                 }
                 self.release_plugin_texture(handle);
                 self.resources.texture_mip_biases.remove(&handle);
@@ -2754,7 +2865,26 @@ impl UnityRenderer {
                     .retain(|(h, _), _| *h != handle);
                 self.targets.feedback_copies.remove(&handle);
                 self.targets.grab_last_frame.remove(&handle);
-                self.resources.full_resolution.remove(&handle);
+                if let Some(full) = self.resources.full_resolution.remove(&handle) {
+                    if let Some(depth_tex) = full.gpu.depth_texture.as_ref() {
+                        if has_pending {
+                            self.batch.released_depth_textures.insert(depth_tex.clone());
+                        } else {
+                            self.targets
+                                .clean_depth_only_clear
+                                .retain(|v, _| v.texture() != depth_tex);
+                            self.shaders.depth_textures_sampled.remove(depth_tex);
+                        }
+                    }
+                    if let Some((msaa_view, _)) = full.gpu.msaa.as_ref() {
+                        let msaa_tex = msaa_view.texture().clone();
+                        if has_pending {
+                            self.batch.released_msaa_textures.insert(msaa_tex);
+                        } else {
+                            self.targets.discarded_msaa.remove(&msaa_tex);
+                        }
+                    }
+                }
                 self.evict_texture_groups(handle);
             }
             Upload::TextureMipBias(handle, bias) => {

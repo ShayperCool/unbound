@@ -474,8 +474,32 @@ pub(super) struct SelectionOutlineOp {
     pub(super) target_texture: Option<wgpu::Texture>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) samples: u32,
+    pub(super) bind_ms: bool,
+    pub(super) plugin_shared: bool,
     pub(super) params: [f32; 16],
 }
+
+const MSAA_SEED_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(src_tex, 0));
+    let coord = clamp(
+        vec2<i32>(pos.xy),
+        vec2<i32>(0, 0),
+        max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0)),
+    );
+    return textureLoad(src_tex, coord, 0);
+}
+"#;
 
 const SELECTION_OUTLINE_WGSL: &str = r#"
 struct SelectionOutlineParams {
@@ -1043,6 +1067,11 @@ impl UnityRenderer {
         if let Some((cached_gen, view)) = self.shaders.stencil_views.get(&handle)
             && *cached_gen == generation
         {
+            if let Some(depth_tex) = t.depth_texture.as_ref() {
+                self.shaders
+                    .depth_textures_sampled
+                    .insert(depth_tex.clone());
+            }
             return Some(view.clone());
         }
         let depth_tex = t.depth_texture.as_ref()?;
@@ -1062,9 +1091,11 @@ impl UnityRenderer {
             array_layer_count: Some(1),
             ..Default::default()
         });
+        let depth_tex = depth_tex.clone();
         self.shaders
             .stencil_views
             .insert(handle, (generation, view.clone()));
+        self.shaders.depth_textures_sampled.insert(depth_tex);
         Some(view)
     }
 
@@ -1736,6 +1767,117 @@ impl UnityRenderer {
         self.shaders.depth_blit_pipelines[&key].clone()
     }
 
+    /// Seeds a previously discarded persistent MSAA color texture from its resolved single-sample
+    /// image so a rare cross-frame `LoadOp::Load` (`CameraClearFlags.Nothing`) sees the prior
+    /// frame's resolved pixels intact.
+    pub(super) fn encode_msaa_seed_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        msaa_view: &wgpu::TextureView,
+        resolve_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        samples: u32,
+    ) {
+        let device = &self.gpu.device;
+        let layout = self
+            .shaders
+            .msaa_seed_layout
+            .get_or_insert_with(|| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("unbound msaa seed"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                })
+            })
+            .clone();
+        let pipeline = self
+            .shaders
+            .msaa_seed_pipelines
+            .entry((format, samples))
+            .or_insert_with(|| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("unbound msaa seed"),
+                    source: wgpu::ShaderSource::Wgsl(MSAA_SEED_WGSL.into()),
+                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("unbound msaa seed"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("unbound msaa seed"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState {
+                        count: samples,
+                        ..Default::default()
+                    },
+                    multiview_mask: None,
+                    cache: self.gpu.pipeline_cache.as_deref().map(
+                        crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+                    ),
+                })
+            })
+            .clone();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unbound msaa seed"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(resolve_view),
+            }],
+        });
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unbound msaa seed"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: msaa_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(&pipeline);
+        rp.set_bind_group(0, &group, &[]);
+        rp.draw(0..3, 0..1);
+        #[cfg(test)]
+        {
+            self.gpu.tile_opt_stats.msaa_seed_passes += 1;
+        }
+    }
+
     pub(super) fn plan_desaturate(
         &mut self,
         target: u64,
@@ -2055,69 +2197,105 @@ impl UnityRenderer {
             }
             (m.view.clone(), m.generation, m.width, m.height)
         };
-        let (dst_view, resolve_view, target_texture, dst_format, dst_samples, dst_w, dst_h) =
-            if target == 0 {
-                let s = self.ensure_screen(self.targets.screen_slot);
-                let (view, fmt) = s.view(color_space);
-                (view.clone(), None, None, fmt, 1u32, s.width, s.height)
-            } else {
-                let t = self.resources.textures.get(&target)?;
-                let raw_fmt = t.texture.format();
-                if t.width == 0
-                    || t.height == 0
-                    || !t
-                        .texture
-                        .usage()
-                        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-                    || raw_fmt.has_depth_aspect()
-                    || raw_fmt.has_stencil_aspect()
-                {
-                    tracing::warn!(
-                        target,
-                        format = ?raw_fmt,
-                        usage = ?t.texture.usage(),
-                        "SelectionOutline skipped: target must be a color texture with RENDER_ATTACHMENT"
-                    );
-                    return None;
+        let plugin_shared = target != 0 && self.is_plugin_shared(target);
+        let (
+            dst_view,
+            resolve_view,
+            target_texture,
+            dst_format,
+            dst_samples,
+            dst_w,
+            dst_h,
+            bind_ms,
+        ) = if target == 0 {
+            let s = self.ensure_screen(self.targets.screen_slot);
+            let (view, fmt) = s.view(color_space);
+            (
+                view.clone(),
+                None,
+                None,
+                fmt,
+                1u32,
+                s.width,
+                s.height,
+                false,
+            )
+        } else {
+            let t = self.resources.textures.get(&target)?;
+            let raw_fmt = t.texture.format();
+            if t.width == 0
+                || t.height == 0
+                || !t
+                    .texture
+                    .usage()
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                || raw_fmt.has_depth_aspect()
+                || raw_fmt.has_stencil_aspect()
+            {
+                tracing::warn!(
+                    target,
+                    format = ?raw_fmt,
+                    usage = ?t.texture.usage(),
+                    "SelectionOutline skipped: target must be a color texture with RENDER_ATTACHMENT"
+                );
+                return None;
+            }
+            let samples = t.samples.max(1);
+            let single_d2_resolve = |fmt: wgpu::TextureFormat, fallback: &wgpu::TextureView| {
+                if t.layers > 1 || t.volume {
+                    t.texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(fmt),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_mip_level: 0,
+                        mip_level_count: Some(1),
+                        base_array_layer: 0,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                } else {
+                    fallback.clone()
                 }
-                let samples = t.samples.max(1);
-                let (view, resolve, tex, fmt) = if samples > 1 {
-                    let (lin_v, srgb_v) = t.msaa.as_ref()?;
-                    if color_space == 1 {
-                        if let (Some(sv), Some(rv)) = (srgb_v, &t.srgb_view) {
-                            (
-                                sv.clone(),
-                                Some(rv.clone()),
-                                Some(t.texture.clone()),
-                                raw_fmt.add_srgb_suffix(),
-                            )
-                        } else {
-                            (
-                                lin_v.clone(),
-                                Some(t.view.clone()),
-                                Some(t.texture.clone()),
-                                raw_fmt,
-                            )
-                        }
+            };
+            let (view, resolve, tex, fmt) = if samples > 1 {
+                let (lin_v, srgb_v) = t.msaa.as_ref()?;
+                if color_space == 1 {
+                    if let (Some(sv), Some(rv)) = (srgb_v, &t.srgb_view) {
+                        let srgb_fmt = raw_fmt.add_srgb_suffix();
+                        (
+                            sv.clone(),
+                            Some(single_d2_resolve(srgb_fmt, rv)),
+                            Some(t.texture.clone()),
+                            srgb_fmt,
+                        )
                     } else {
                         (
                             lin_v.clone(),
-                            Some(t.view.clone()),
+                            Some(single_d2_resolve(raw_fmt, &t.view)),
                             Some(t.texture.clone()),
                             raw_fmt,
                         )
                     }
-                } else if color_space == 1 {
-                    if let Some(sv) = &t.srgb_view {
-                        (sv.clone(), None, None, raw_fmt.add_srgb_suffix())
-                    } else {
-                        (t.view.clone(), None, None, raw_fmt)
-                    }
+                } else {
+                    (
+                        lin_v.clone(),
+                        Some(single_d2_resolve(raw_fmt, &t.view)),
+                        Some(t.texture.clone()),
+                        raw_fmt,
+                    )
+                }
+            } else if color_space == 1 {
+                if let Some(sv) = &t.srgb_view {
+                    (sv.clone(), None, None, raw_fmt.add_srgb_suffix())
                 } else {
                     (t.view.clone(), None, None, raw_fmt)
-                };
-                (view, resolve, tex, fmt, samples, t.width, t.height)
+                }
+            } else {
+                (t.view.clone(), None, None, raw_fmt)
             };
+            (
+                view, resolve, tex, fmt, samples, t.width, t.height, t.bind_ms,
+            )
+        };
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
@@ -2159,6 +2337,8 @@ impl UnityRenderer {
             target_texture,
             format: dst_format,
             samples: dst_samples,
+            bind_ms,
+            plugin_shared,
             params: [
                 p_col[0],
                 p_col[1],
@@ -3206,6 +3386,7 @@ mod tests {
         validate_wgsl("DEPTH_COPY_WGSL", DEPTH_COPY_WGSL);
         validate_wgsl("DEPTH_BLIT_WGSL", DEPTH_BLIT_WGSL);
         validate_wgsl("DEPTH_BLIT_PER_SAMPLE_WGSL", DEPTH_BLIT_PER_SAMPLE_WGSL);
+        validate_wgsl("MSAA_SEED_WGSL", MSAA_SEED_WGSL);
 
         // Framebuffer transfer variants (covers CHANNEL_COPY_WGSL, FRAMEBUFFER_RESIZE_WGSL,
         // and FRAMEBUFFER_UNORM_COPY_WGSL for both float16-truncating and full-precision targets).

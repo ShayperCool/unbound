@@ -169,6 +169,10 @@ impl UnityRenderer {
             defer_mips: None,
             packed: 0,
             native_packed: wgpu::MetalPackedFormat::None,
+            color_bind_ms: false,
+            color_plugin_shared: false,
+            depth_bind_ms: false,
+            depth_plugin_shared: false,
             cached_extra_formats: [None; 7],
             cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
             any_alpha_one: false,
@@ -225,6 +229,7 @@ impl UnityRenderer {
             };
             (*self.screen_target(screen_space)).clone()
         } else {
+            let color_plugin_shared = self.is_plugin_shared(color);
             let Some(t) = self
                 .resources
                 .textures
@@ -301,6 +306,10 @@ impl UnityRenderer {
                     defer_mips: None,
                     packed: 0,
                     native_packed: wgpu::MetalPackedFormat::None,
+                    color_bind_ms: false,
+                    color_plugin_shared: false,
+                    depth_bind_ms: t.bind_ms,
+                    depth_plugin_shared: color_plugin_shared,
                     cached_extra_formats: [None; 7],
                     cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
                     any_alpha_one: false,
@@ -349,6 +358,7 @@ impl UnityRenderer {
                     && mip == 0
                     && t.mip_count > 1
                     && !resources::is_integer(t.texture.format());
+                let has_depth = depth_view.is_some();
                 Target {
                     color: Some(color_view),
                     depth_slice: t.volume.then_some(layer),
@@ -370,6 +380,10 @@ impl UnityRenderer {
                         .then_some((t.target_format(self.targets.color_space), t.native_packed)),
                     packed: t.packed,
                     native_packed: t.native_packed,
+                    color_bind_ms: t.bind_ms,
+                    color_plugin_shared,
+                    depth_bind_ms: has_depth && t.bind_ms,
+                    depth_plugin_shared: has_depth && color_plugin_shared,
                     cached_extra_formats: [None; 7],
                     cached_packed_formats: {
                         let mut p = [wgpu::MetalPackedFormat::None; 8];
@@ -385,14 +399,19 @@ impl UnityRenderer {
         if depth == commands::NO_TEXTURE {
             target.depth = None;
             target.depth_format = None;
+            target.depth_bind_ms = false;
+            target.depth_plugin_shared = false;
         } else if depth != 0 && depth != color {
+            let depth_plugin_shared = self.is_plugin_shared(depth);
             let separate = self
                 .resources
                 .textures
                 .get(&depth)
-                .and_then(|d| Some((d.depth.clone()?, d.depth_format()?)));
-            target.depth_format = separate.as_ref().map(|(_, format)| *format);
-            target.depth = separate.map(|(view, _)| view);
+                .and_then(|d| Some((d.depth.clone()?, d.depth_format()?, d.bind_ms)));
+            target.depth_format = separate.as_ref().map(|(_, format, _)| *format);
+            target.depth_bind_ms = separate.as_ref().is_some_and(|(_, _, bind_ms)| *bind_ms);
+            target.depth_plugin_shared = separate.is_some() && depth_plugin_shared;
+            target.depth = separate.map(|(view, _, _)| view);
         }
         if target.color.is_none() && target.depth.is_none() {
             // A depth-only target paired with no depth (or a texture without one): nothing to
@@ -576,12 +595,14 @@ impl UnityRenderer {
             target,
             seed: None,
             color_load: wgpu::LoadOp::Load,
-            extra_color_loads: Vec::new(),
+            extra_color_loads: ExtraColorLoads::new(),
             depth_clear: None,
             items: self.batch.pass_item_pool.pop_front().unwrap_or_default(),
             args: Vec::new(),
             windows: Vec::new(),
             writes_buffers: false,
+            writes_depth: false,
+            writes_stencil: false,
             msaa_marked: false,
             depth_marked: false,
         };
