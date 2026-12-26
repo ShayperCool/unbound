@@ -2397,3 +2397,263 @@ fn rt_callback_never_blocks_on_contended_locks_and_survives_concurrent_clip_regi
         );
     }
 }
+
+struct RtTestCompressedDecoder {
+    samples: Arc<[f32]>,
+    channels: usize,
+    cursor: usize,
+}
+
+impl mixer::CompressedDecoder for RtTestCompressedDecoder {
+    fn seek(&mut self, frame: usize) -> anyhow::Result<()> {
+        let total = self.samples.len() / self.channels.max(1);
+        self.cursor = frame.min(total);
+        Ok(())
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels.max(1);
+        let total = self.samples.len() / ch;
+        let avail = total.saturating_sub(self.cursor);
+        let take = (out.len() / ch).min(avail);
+        if take == 0 {
+            return 0;
+        }
+        let start = self.cursor * ch;
+        out[..take * ch].copy_from_slice(&self.samples[start..start + take * ch]);
+        self.cursor += take;
+        take
+    }
+}
+
+struct RtTestCompressedSource {
+    samples: Arc<[f32]>,
+    channels: usize,
+    resident_bytes: usize,
+}
+
+impl mixer::CompressedClipSource for RtTestCompressedSource {
+    fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    fn open_decoder(&self) -> anyhow::Result<Box<dyn mixer::CompressedDecoder>> {
+        Ok(Box::new(RtTestCompressedDecoder {
+            samples: self.samples.clone(),
+            channels: self.channels,
+            cursor: 0,
+        }))
+    }
+}
+
+#[test]
+fn compressed_voice_rt_render_seek_loop_and_completion_allocate_nothing() {
+    let total_frames = 48_000usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(total_frames * channels);
+    for i in 0..total_frames {
+        let t = i as f32 / 48_000.0;
+        samples.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.5);
+        samples.push((t * 554.37 * std::f32::consts::TAU).cos() * 0.5);
+    }
+    let source: Arc<dyn mixer::CompressedClipSource> = Arc::new(RtTestCompressedSource {
+        samples: samples.into(),
+        channels,
+        resident_bytes: 20_000,
+    });
+
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip_compressed(1, Clip::unloaded(channels, 48_000, total_frames), source);
+    assert_eq!(engine.clip_memory(), (1, 20_000));
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 512 * 2];
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let _ = engine.frame(&frame_pkt);
+    render(&mut out, 2);
+
+    // Start looping compressed main voice; pre-fill and worker registration happen on the calling
+    // thread, so even the very first RT render block allocates and frees nothing.
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&frame_pkt);
+
+    // 1. Steady-state RT render across multiple blocks (starting from block 0) allocates and
+    //    frees nothing.
+    allocations::start();
+    let mut peak = 0.0f32;
+    for _ in 0..8 {
+        render(&mut out, 2);
+        for &s in &out {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "steady-state compressed RT render allocated or freed"
+    );
+    assert!(
+        peak > 0.1,
+        "async compressed voice should produce audible output (peak={peak})"
+    );
+
+    // 1b. Concurrent PlayOneShot compressed voice: after initial Vec growth, rendering &
+    //     retirement allocate and free nothing on RT.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 1,
+                volume_scale: 0.4,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&frame_pkt);
+    render(&mut out, 2);
+    allocations::start();
+    for _ in 0..4 {
+        render(&mut out, 2);
+    }
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "concurrent compressed PlayOneShot RT render allocated or freed"
+    );
+
+    // 2. Mid-playback SEEK (near end to exercise loop wraparound) allocates/frees nothing on RT.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: (total_frames - 256) as f64,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "compressed SEEK allocated or freed on RT thread"
+    );
+    // Let the background DecodeWorker process the seek and refill across loop wrap.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    allocations::start();
+    let mut post_seek_peak = 0.0f32;
+    for _ in 0..4 {
+        render(&mut out, 2);
+        for &s in &out {
+            post_seek_peak = post_seek_peak.max(s.abs());
+        }
+    }
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "compressed loop wraparound allocated or freed on RT thread"
+    );
+    assert!(
+        post_seek_peak > 0.1,
+        "compressed loop wraparound should stay audible (peak={post_seek_peak})"
+    );
+
+    // 3. Pausing and resuming via PLAY must retire any unused prepared compressed stream off RT.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PAUSE,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "compressed PAUSE allocated or freed on RT thread"
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "resuming paused compressed voice allocated or freed on RT thread"
+    );
+
+    // 4. Disable LOOP, seek near EOF, and let voice complete naturally on RT: Box<StreamState>
+    //    must be retired to retire_queue, never freed on RT.
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: (total_frames - 256) as f64,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "natural completion of compressed voice allocated or freed on RT thread"
+    );
+    assert_eq!(engine.source_state(1).main, voice_state::NONE);
+    let _ = engine.frame(&frame_pkt);
+}

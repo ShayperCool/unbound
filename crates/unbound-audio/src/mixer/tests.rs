@@ -6760,3 +6760,303 @@ fn fast_path_voice_rendering_and_direct_mix_match_general_path() {
     );
     assert!(out_fb.iter().any(|&v| v.abs() > 1e-4));
 }
+
+struct SyntheticCompressedDecoder {
+    samples: Arc<[f32]>,
+    channels: usize,
+    cursor: usize,
+}
+
+impl CompressedDecoder for SyntheticCompressedDecoder {
+    fn seek(&mut self, frame: usize) -> anyhow::Result<()> {
+        let total_frames = self.samples.len() / self.channels.max(1);
+        self.cursor = frame.min(total_frames);
+        Ok(())
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels.max(1);
+        let total_frames = self.samples.len() / ch;
+        let avail = total_frames.saturating_sub(self.cursor);
+        let take = (out.len() / ch).min(avail);
+        if take == 0 {
+            return 0;
+        }
+        let start = self.cursor * ch;
+        let count = take * ch;
+        out[..count].copy_from_slice(&self.samples[start..start + count]);
+        self.cursor += take;
+        take
+    }
+}
+
+struct SyntheticCompressedSource {
+    samples: Arc<[f32]>,
+    channels: usize,
+    reported_resident_bytes: usize,
+}
+
+impl CompressedClipSource for SyntheticCompressedSource {
+    fn resident_bytes(&self) -> usize {
+        self.reported_resident_bytes
+    }
+
+    fn open_decoder(&self) -> anyhow::Result<Box<dyn CompressedDecoder>> {
+        Ok(Box::new(SyntheticCompressedDecoder {
+            samples: self.samples.clone(),
+            channels: self.channels,
+            cursor: 0,
+        }))
+    }
+}
+
+#[test]
+fn prepare_clip_pcm_compact_halves_ram_for_normalized_assets_and_preserves_hdr_f32() {
+    let frames = 48_000usize;
+    let channels = 2usize;
+    let mut normalized = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / 48_000.0;
+        normalized.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.85);
+        normalized.push((t * 660.0 * std::f32::consts::TAU).cos() * 0.72);
+    }
+    let f32_bytes = normalized.len() * std::mem::size_of::<f32>();
+
+    // Strict lossless API keeps F32 for non-exact floats.
+    assert!(matches!(
+        prepare_clip_pcm(normalized.clone()),
+        PreparedClipPcm::F32(_)
+    ));
+
+    // Compact asset API quantizes normalized [-1.0, 1.0] floats to I16 (exact 2x RAM savings).
+    let compact = prepare_clip_pcm_compact(normalized.clone());
+    let i16_buf = match &compact {
+        PreparedClipPcm::I16(buf) => buf,
+        other => panic!(
+            "expected compact I16, got {:?}",
+            std::mem::discriminant(other)
+        ),
+    };
+    assert_eq!(i16_buf.len() * std::mem::size_of::<i16>(), f32_bytes / 2);
+
+    // Verify 16-bit SNR > 90 dB and max sample error <= 1/65536 + eps.
+    let mut sig_pow = 0.0f64;
+    let mut err_pow = 0.0f64;
+    let mut max_err = 0.0f32;
+    for (&orig, &q) in normalized.iter().zip(i16_buf.iter()) {
+        let recon = f32::from(q) * (1.0 / 32768.0);
+        let diff = (orig - recon).abs();
+        max_err = max_err.max(diff);
+        sig_pow += f64::from(orig) * f64::from(orig);
+        err_pow += f64::from(diff) * f64::from(diff);
+    }
+    let snr_db = 10.0 * (sig_pow / err_pow.max(1e-30)).log10();
+    assert!(
+        max_err <= 2e-5 && snr_db > 90.0,
+        "compact PCM16 fidelity out of bounds: max_err={max_err}, snr_db={snr_db:.2}"
+    );
+
+    // All exact i16 / 32768.0 values (including -1.0 and 32767/32768) round-trip bit-exact.
+    let exact: Vec<f32> = (i16::MIN..=i16::MAX)
+        .map(|s| f32::from(s) / 32768.0)
+        .collect();
+    match prepare_clip_pcm_compact(exact) {
+        PreparedClipPcm::I16(q) => {
+            for (i, &v) in q.iter().enumerate() {
+                assert_eq!(v, i16::MIN.wrapping_add(i as i16));
+            }
+        }
+        _ => panic!("expected exact I16 round-trip"),
+    }
+
+    // HDR (>1.0 / <-1.0) and non-finite (NaN / Inf) clips remain F32 without clamping.
+    for hdr in [
+        vec![0.0, 1.25, -0.5, 0.25],
+        vec![0.0, -1.5, 0.5, 0.25],
+        vec![0.0, f32::NAN, 0.5, 0.25],
+        vec![0.0, f32::INFINITY, -0.5, 0.25],
+    ] {
+        assert!(matches!(
+            prepare_clip_pcm_compact(hdr),
+            PreparedClipPcm::F32(_)
+        ));
+    }
+
+    // Mixer ClipStore reports exact halved byte count and SetData promotes I16 -> F32 cleanly.
+    let mut mixer = Mixer::new(MixerConfig::default());
+    mixer.add_clip_pcm(1, Clip::unloaded(channels, 48_000, frames), compact);
+    assert_eq!(mixer.clip_memory(), (1, f32_bytes / 2));
+
+    let hdr_write = [1.75f32, -1.25f32, 0.333_333_34, -0.666_666_7];
+    assert!(mixer.clip_data(1, 10, &mut hdr_write.clone(), true));
+    assert_eq!(mixer.clip_memory(), (1, f32_bytes));
+    let mut read_back = [0.0f32; 4];
+    assert!(mixer.clip_data(1, 10, &mut read_back, false));
+    assert_eq!(read_back, hdr_write);
+}
+
+#[test]
+fn compressed_and_streaming_clips_cut_ram_and_preserve_playback_parity() {
+    let frames = 48_000usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / 48_000.0;
+        samples.push((t * 330.0 * std::f32::consts::TAU).sin() * 0.6);
+        samples.push((t * 550.0 * std::f32::consts::TAU).cos() * 0.5);
+    }
+    let f32_bytes = samples.len() * std::mem::size_of::<f32>();
+    let raw_bytes = 24_000usize; // 16x smaller than f32, 8x smaller than PCM16
+    let shared: Arc<[f32]> = samples.clone().into();
+    let comp_source: Arc<dyn CompressedClipSource> = Arc::new(SyntheticCompressedSource {
+        samples: shared.clone(),
+        channels,
+        reported_resident_bytes: raw_bytes,
+    });
+    let stream_source: Arc<dyn CompressedClipSource> = Arc::new(SyntheticCompressedSource {
+        samples: shared,
+        channels,
+        reported_resident_bytes: 0,
+    });
+
+    let mut m_comp = Mixer::new(MixerConfig::default());
+    let mut m_ref = Mixer::new(MixerConfig::default());
+    m_comp.output_rules.stream_completion = true;
+    m_ref.output_rules.stream_completion = true;
+
+    let mut comp_clip = Clip::unloaded(channels, 48_000, frames);
+    comp_clip.disallows_negative_pitch = true;
+    m_comp.add_backed_clip(1, comp_clip, "guid:comp".into());
+    assert_eq!(m_comp.clip_memory(), (1, 0));
+    let (installed, _) = m_comp.set_clip_compressed(1, comp_source.clone());
+    assert!(installed);
+    assert_eq!(m_comp.clip_memory(), (1, raw_bytes));
+    assert!(raw_bytes * 16 <= f32_bytes);
+
+    let mut stream_clip = Clip::unloaded(channels, 48_000, frames);
+    stream_clip.disallows_negative_pitch = true;
+    m_comp.add_clip_compressed(2, stream_clip, stream_source);
+    assert_eq!(
+        m_comp.clip_memory(),
+        (2, raw_bytes),
+        "Streaming clip must contribute 0 resident bytes"
+    );
+
+    let mut ref_clip = Clip::new(channels, 48_000, samples.clone());
+    ref_clip.disallows_negative_pitch = true;
+    m_ref.add_clip(1, ref_clip);
+
+    // GetData works on compressed clips (including wraparound); SetData is rejected.
+    let mut got = vec![0.0f32; 128 * channels];
+    assert!(m_comp.clip_data(1, frames - 64, &mut got, false));
+    for i in 0..128 {
+        let idx = ((frames - 64 + i) % frames) * channels;
+        assert!((got[i * 2] - samples[idx]).abs() < 1e-6);
+        assert!((got[i * 2 + 1] - samples[idx + 1]).abs() < 1e-6);
+    }
+    assert!(!m_comp.clip_data(1, 0, &mut got, true));
+
+    // 1. Steady-state playback, fractional pitch, SEEK, and concurrent PlayOneShot + 2nd source
+    //    render identically to the full decoded reference.
+    for m in [&mut m_comp, &mut m_ref] {
+        source_with(m, 10, 1, |p| {
+            p.volume = 0.8;
+            p.pitch = 1.0;
+        });
+        source_with(m, 11, 1, |p| {
+            p.volume = 0.4;
+            p.pitch = 1.37;
+        });
+        play(m, 10, command::PLAY, 0.0);
+        play(m, 11, command::PLAY, 0.0);
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 1,
+                volume_scale: 0.5,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // While playing, unload_clip_samples must refuse to unload the active clip.
+    assert!(!m_comp.unload_clip_samples(1).0);
+
+    let mut out_c = vec![0.0f32; 1024 * 2];
+    let mut out_r = vec![0.0f32; 1024 * 2];
+    for step in 0..4 {
+        if step == 2 {
+            for m in [&mut m_comp, &mut m_ref] {
+                play(m, 10, command::SEEK, 20_000.0);
+            }
+        }
+        m_comp.render(&mut out_c, 2);
+        m_ref.render(&mut out_r, 2);
+        let diff = out_c
+            .iter()
+            .zip(&out_r)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-5,
+            "compressed vs reference mismatch at step {step}: diff={diff}"
+        );
+    }
+    assert!(out_c.iter().any(|&v| v.abs() > 0.1));
+
+    // 2. Toggle LOOP mid-playback near EOF and verify seamless wraparound matches reference.
+    for m in [&mut m_comp, &mut m_ref] {
+        play(m, 11, command::STOP, 0.0);
+        play(m, 10, command::SEEK, (frames - 256) as f64);
+        source_with(m, 10, 1, |p| {
+            p.volume = 1.0;
+            p.pitch = 1.0;
+            p.flags = source_flags::LOOP;
+        });
+    }
+    m_comp.render(&mut out_c, 2);
+    m_ref.render(&mut out_r, 2);
+    let wrap_diff = out_c
+        .iter()
+        .zip(&out_r)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        wrap_diff < 1e-5,
+        "loop wraparound mismatch after mid-playback loop toggle: {wrap_diff}"
+    );
+
+    // 3. Negative pitch on compressed clip with `disallows_negative_pitch` clamps step to 0
+    //    (matching Unity's Vorbis/ADPCM/MPEG rule) instead of crashing or reversing.
+    for m in [&mut m_comp, &mut m_ref] {
+        play(m, 10, command::STOP, 0.0);
+        source_with(m, 10, 1, |p| {
+            p.volume = 1.0;
+            p.pitch = -1.0;
+        });
+        play(m, 10, command::PLAY, 0.0);
+    }
+    m_comp.render(&mut out_c, 2);
+    m_ref.render(&mut out_r, 2);
+    let neg_diff = out_c
+        .iter()
+        .zip(&out_r)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        neg_diff < 1e-5,
+        "negative pitch parity mismatch on compressed clip: {neg_diff}"
+    );
+
+    // 4. Stopping allows UnloadAudioData() to drop resident bytes to 0 and re-hydrating works.
+    play(&mut m_comp, 10, command::STOP, 0.0);
+    m_comp.render(&mut out_c, 2);
+    let (unloaded, freed) = m_comp.unload_clip_samples(1);
+    assert!(unloaded);
+    assert!(freed.is_some());
+    assert_eq!(m_comp.clip_memory(), (2, 0));
+    let (reinstalled, _) = m_comp.set_clip_compressed(1, comp_source);
+    assert!(reinstalled);
+    assert_eq!(m_comp.clip_memory(), (2, raw_bytes));
+}
