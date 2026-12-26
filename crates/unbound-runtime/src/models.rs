@@ -3,6 +3,8 @@
 //! a model and expanding a scene's instance of one go through the same prefab machinery as a
 //! `.prefab` file; and the geometry of its meshes, which the Mesh documents only point at.
 use crate::render_protocol::{SubMeshPacket, Vector3, Vector4, owned};
+use base64::Engine as _;
+use rustc_hash::FxHashMap;
 use serde_json::{Value as Json, json};
 use unbound_assets::{
     ImportedModel,
@@ -44,7 +46,7 @@ fn scalar(v: impl ToString) -> Value {
     Value::Scalar(v.to_string())
 }
 
-fn map(entries: Vec<(&str, Value)>) -> Value {
+fn map<'a>(entries: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
     Value::Map(Map::from(
         entries
             .into_iter()
@@ -54,11 +56,11 @@ fn map(entries: Vec<(&str, Value)>) -> Value {
 }
 
 fn local(file_id: i64) -> Value {
-    map(vec![("fileID", scalar(file_id))])
+    map([("fileID", scalar(file_id))])
 }
 
 fn external(file_id: i64, guid: &str, kind: i32) -> Value {
-    map(vec![
+    map([
         ("fileID", scalar(file_id)),
         ("guid", scalar(guid)),
         ("type", scalar(kind)),
@@ -66,11 +68,11 @@ fn external(file_id: i64, guid: &str, kind: i32) -> Value {
 }
 
 fn vec2(v: [f32; 2]) -> Value {
-    map(vec![("x", scalar(v[0])), ("y", scalar(v[1]))])
+    map([("x", scalar(v[0])), ("y", scalar(v[1]))])
 }
 
 fn vec3(v: [f32; 3]) -> Value {
-    map(vec![
+    map([
         ("x", scalar(v[0])),
         ("y", scalar(v[1])),
         ("z", scalar(v[2])),
@@ -468,9 +470,12 @@ fn documents_inner(
     defer_clips: bool,
     mut bundle_stream: Option<(&str, &mut Vec<u8>)>,
 ) -> Vec<Document> {
-    let mut docs = Vec::new();
+    let mut docs = Vec::with_capacity(
+        model.materials.len() + model.meshes.len() + model.clips.len() + model.nodes.len() * 2 + 2,
+    );
     let guid_text = guid.to_string();
     let settings = &model.settings;
+    let mut file_name_index = FileNameIndex::default();
 
     // Material slots: a remapped Material asset; with the legacy external location, the Material
     // asset the importer made and the material search finds; a sub-asset the managed side builds
@@ -489,7 +494,14 @@ fn documents_inner(
             continue;
         }
         if settings.material_location == MaterialLocation::External {
-            if let Some(found) = find_material(db, path, &model.name, material, settings) {
+            if let Some(found) = find_material(
+                db,
+                &mut file_name_index,
+                path,
+                &model.name,
+                material,
+                settings,
+            ) {
                 slot_refs.push(external(MATERIAL_MAIN, &found.to_string(), 2));
                 continue;
             }
@@ -503,23 +515,57 @@ fn documents_inner(
             MATERIAL,
             material.file_id.id,
             "Material",
-            map(vec![
+            map([
                 ("m_Name", scalar(&material.name)),
                 ("m_Shader", external(STANDARD_SHADER, BUILTIN_EXTRA, 0)),
                 (
                     "m_UnboundMaterialImport",
-                    material_import(db, path, settings.material_import, &material.description),
+                    material_import(
+                        db,
+                        &mut file_name_index,
+                        path,
+                        settings.material_import,
+                        &material.description,
+                    ),
                 ),
             ]),
         ));
         slot_refs.push(local(material.file_id.id));
     }
+    drop(file_name_index);
     let material_ref = |slot: &Option<u32>| match slot {
         Some(i) => slot_refs
             .get(*i as usize)
             .cloned()
             .unwrap_or_else(|| local(0)),
         None => external(DEFAULT_MATERIAL, BUILTIN_EXTRA, 0),
+    };
+
+    // Precompute the first SkinnedMeshRenderer per mesh index in O(nodes) instead of O(meshes * nodes),
+    // and memoize root-relative node paths across bones.
+    let mut first_skin_for_mesh: Vec<Option<usize>> = vec![None; model.meshes.len()];
+    for (node_idx, node) in model.nodes.iter().enumerate() {
+        if let Some(r) = &node.renderer
+            && r.kind == RendererKind::SkinnedMesh
+            && let Some(slot) = first_skin_for_mesh.get_mut(r.mesh as usize)
+            && slot.is_none()
+        {
+            *slot = Some(node_idx);
+        }
+    }
+    let mut node_paths: Vec<Option<String>> = Vec::new();
+    let mut cached_node_path = |node: u32| -> String {
+        let idx = node as usize;
+        if idx < model.nodes.len() {
+            if node_paths.is_empty() {
+                node_paths.resize(model.nodes.len(), None);
+            }
+            node_paths[idx]
+                .get_or_insert_with(|| node_path(model, node))
+                .clone()
+        } else {
+            node_path(model, node)
+        }
     };
 
     for (index, mesh) in model.meshes.iter().enumerate() {
@@ -538,26 +584,25 @@ fn documents_inner(
         };
         // A skinned mesh names its bones by their paths below the model's root (Unity's
         // bone name hashes): what skins it from an Animator's skeleton once the bones are gone.
-        if let Some(skin) = model.nodes.iter().find_map(|n| {
-            n.renderer
-                .as_ref()
-                .filter(|r| r.kind == RendererKind::SkinnedMesh && r.mesh as usize == index)
-        }) {
+        if let Some(skin) =
+            first_skin_for_mesh[index].and_then(|node_idx| model.nodes[node_idx].renderer.as_ref())
+        {
             body.push((
                 "m_UnboundBonePaths",
                 Value::Seq(
                     skin.bones
                         .iter()
-                        .map(|&b| scalar(node_path(model, b)))
+                        .map(|&b| scalar(cached_node_path(b)))
                         .collect(),
                 ),
             ));
             if let Some(root) = skin.root_bone {
-                body.push(("m_UnboundRootBonePath", scalar(node_path(model, root))));
+                body.push(("m_UnboundRootBonePath", scalar(cached_node_path(root))));
             }
         }
         docs.push(doc(MESH, mesh.file_id.id, "Mesh", map(body)));
     }
+    drop(node_paths);
 
     // A Humanoid model's clips are muscle clips of its avatar: when `avatarSetup == 2`
     // (CopyFromOther) and the clip model carries its own `humanDescription`, Unity builds an
@@ -578,15 +623,32 @@ fn documents_inner(
         && model.avatar.is_none()
         && model.human_description.is_some())
     .then(|| map(avatar_body(model, false)));
+    // Cache parsed AvatarMask assets by GUID across clips on this model so shared masks are read
+    // and YAML-parsed once while still warning per clip on missing masks.
+    let mut mask_cache: FxHashMap<&str, Option<Vec<(String, f32)>>> = FxHashMap::default();
     for (clip_index, clip) in model.clips.iter().enumerate() {
-        let mask = match &clip.mask {
-            ClipMask::Asset { guid, .. } => Some(mask_asset(db, path, &clip.name, guid, true)),
+        let mask: Option<&[(String, f32)]> = match &clip.mask {
+            ClipMask::Asset { guid, .. } => {
+                let entry = mask_cache
+                    .entry(guid.as_str())
+                    .or_insert_with(|| try_read_mask_asset(db, guid));
+                match entry.as_deref() {
+                    Some(elements) => Some(elements),
+                    None => {
+                        tracing::warn!(
+                            "{path}: clip '{}' copies its mask from a missing AvatarMask ({guid}); masking nothing",
+                            clip.name
+                        );
+                        Some(&[])
+                    }
+                }
+            }
             _ => None,
         };
         // A Humanoid clip's asset mask is measured with every transform on
         // (tests/projects/modelclips HumanMaskAsset): warn when it takes out transform curves
         // the clip has.
-        if let (Some(listed), Some(m)) = (&clip.human_transforms, &mask)
+        if let (Some(listed), Some(m)) = (&clip.human_transforms, mask)
             && human_transforms_kept(listed, Some(m)).len() != listed.len()
         {
             tracing::warn!(
@@ -595,9 +657,9 @@ fn documents_inner(
             );
         }
         let mut document = if defer_clips {
-            clip_document_inner(clip, mask.as_deref(), Some((&guid_text, clip_index)))
+            clip_document_inner(clip, mask, Some((&guid_text, clip_index)))
         } else {
-            clip_document(clip, mask.as_deref())
+            clip_document(clip, mask)
         };
         if let (false, Value::Map(map)) = (clip.legacy, &mut document.body) {
             if let Some(avatar) = &human_avatar {
@@ -698,34 +760,30 @@ fn documents_inner(
                         SKINNED_MESH_RENDERER,
                         renderer.renderer.id,
                         "SkinnedMeshRenderer",
-                        map(aabb
-                            .map(|aabb| ("m_AABB", aabb))
-                            .into_iter()
-                            .chain([
-                                ("m_GameObject", local(go)),
-                                ("m_Enabled", scalar(1)),
-                                ("m_CastShadows", scalar(1)),
-                                ("m_ReceiveShadows", scalar(1)),
-                                ("m_Materials", materials),
-                                ("m_Mesh", local(mesh_id)),
-                                ("m_Bones", Value::Seq(bones)),
-                                ("m_RootBone", local(root)),
-                                (
-                                    "m_UpdateWhenOffscreen",
-                                    scalar(i32::from(renderer.update_when_offscreen)),
+                        map(aabb.map(|aabb| ("m_AABB", aabb)).into_iter().chain([
+                            ("m_GameObject", local(go)),
+                            ("m_Enabled", scalar(1)),
+                            ("m_CastShadows", scalar(1)),
+                            ("m_ReceiveShadows", scalar(1)),
+                            ("m_Materials", materials),
+                            ("m_Mesh", local(mesh_id)),
+                            ("m_Bones", Value::Seq(bones)),
+                            ("m_RootBone", local(root)),
+                            (
+                                "m_UpdateWhenOffscreen",
+                                scalar(i32::from(renderer.update_when_offscreen)),
+                            ),
+                            (
+                                "m_BlendShapeWeights",
+                                Value::Seq(
+                                    renderer
+                                        .blend_shape_weights
+                                        .iter()
+                                        .map(|w| scalar(w))
+                                        .collect(),
                                 ),
-                                (
-                                    "m_BlendShapeWeights",
-                                    Value::Seq(
-                                        renderer
-                                            .blend_shape_weights
-                                            .iter()
-                                            .map(|w| scalar(w))
-                                            .collect(),
-                                    ),
-                                ),
-                            ])
-                            .collect()),
+                            ),
+                        ])),
                     ));
                 }
             }
@@ -959,27 +1017,59 @@ fn node_path(model: &ImportedModel, node: u32) -> String {
     names.join("/")
 }
 
+/// Lazy case-insensitive file-name index over [`AssetDb`] preserving exact lex-smallest path
+/// tie-breaking, built at most once per model import only when fallback filename search runs.
+#[derive(Default)]
+struct FileNameIndex<'a> {
+    by_lower_name: Option<FxHashMap<String, (&'a str, Guid)>>,
+}
+
+impl<'a> FileNameIndex<'a> {
+    fn get(&mut self, db: &'a AssetDb, name: &str) -> Option<Guid> {
+        let map = self.by_lower_name.get_or_insert_with(|| {
+            let mut m: FxHashMap<String, (&'a str, Guid)> = FxHashMap::default();
+            for a in db.iter() {
+                if a.is_folder {
+                    continue;
+                }
+                let Some(file_name) = a.path.rsplit('/').next() else {
+                    continue;
+                };
+                let key = file_name.to_ascii_lowercase();
+                m.entry(key)
+                    .and_modify(|existing| {
+                        if a.path.as_str() < existing.0 {
+                            *existing = (a.path.as_str(), a.guid);
+                        }
+                    })
+                    .or_insert((a.path.as_str(), a.guid));
+            }
+            m
+        });
+        map.get(&name.to_ascii_lowercase()).map(|&(_, guid)| guid)
+    }
+}
+
 /// What the managed side needs to make a model's material: the importer (`legacy` or
 /// `description`), the model's path, and the description with each texture's asset found.
-fn material_import(
-    db: &AssetDb,
+fn material_import<'a>(
+    db: &'a AssetDb,
+    file_name_index: &mut FileNameIndex<'a>,
     model_path: &str,
     mode: MaterialImportMode,
     description: &MaterialDescription,
 ) -> Value {
-    let named = |entries: Vec<(String, Value)>| {
-        Value::Map(Map::from(entries.into_iter().collect::<Vec<_>>()))
-    };
-    let xy = |v: [f32; 2]| map(vec![("x", scalar(v[0])), ("y", scalar(v[1]))]);
+    let named = |entries: Vec<(String, Value)>| Value::Map(Map::from(entries));
+    let xy = |v: [f32; 2]| map([("x", scalar(v[0])), ("y", scalar(v[1]))]);
     let textures = description
         .textures
         .iter()
         .map(|t| {
-            let texture = find_texture(db, model_path, &t.relative_path, &t.path)
+            let texture = find_texture(db, file_name_index, model_path, &t.relative_path, &t.path)
                 .map_or_else(|| local(0), |g| external(TEXTURE_MAIN, &g.to_string(), 3));
             (
                 t.property.clone(),
-                map(vec![
+                map([
                     ("path", scalar(&t.path)),
                     ("relativePath", scalar(&t.relative_path)),
                     ("texture", texture),
@@ -989,7 +1079,7 @@ fn material_import(
             )
         })
         .collect();
-    map(vec![
+    map([
         (
             "importer",
             scalar(match mode {
@@ -1079,7 +1169,13 @@ fn up_from(dir: &str) -> Vec<&str> {
 /// `Textures` folder of each folder above, then by file name anywhere in the project (measured:
 /// tests/projects/modelimport). An embedded texture is not extracted: unless such a file exists
 /// in the project, the slot stays empty, as in the Editor.
-fn find_texture(db: &AssetDb, model_path: &str, relative: &str, path: &str) -> Option<Guid> {
+fn find_texture<'a>(
+    db: &'a AssetDb,
+    file_name_index: &mut FileNameIndex<'a>,
+    model_path: &str,
+    relative: &str,
+    path: &str,
+) -> Option<Guid> {
     let dir = folder(model_path);
     let is_file = |p: &str| db.by_path(p).filter(|a| !a.is_folder).map(|a| a.guid);
     for candidate in [relative, path] {
@@ -1105,29 +1201,16 @@ fn find_texture(db: &AssetDb, model_path: &str, relative: &str, path: &str) -> O
             return Some(found);
         }
     }
-    by_file_name(db, name)
-}
-
-/// The asset with this file name anywhere in the project (the first by path).
-fn by_file_name(db: &AssetDb, name: &str) -> Option<Guid> {
-    db.iter()
-        .filter(|a| {
-            !a.is_folder
-                && a.path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })
-        .min_by(|a, b| a.path.cmp(&b.path))
-        .map(|a| a.guid)
+    file_name_index.get(db, name)
 }
 
 /// The Material asset the legacy importer made for a material with the external location, found
 /// by `materialName` and `materialSearch` (measured: tests/projects/modelimport): named after the
 /// diffuse texture, the material, or the model and the material (`<model>-<material>`), looked up
 /// in the `Materials` folder next to the model, in those of the folders above it, or anywhere.
-fn find_material(
-    db: &AssetDb,
+fn find_material<'a>(
+    db: &'a AssetDb,
+    file_name_index: &mut FileNameIndex<'a>,
     model_path: &str,
     model_name: &str,
     material: &ModelMaterial,
@@ -1164,39 +1247,40 @@ fn find_material(
         }
     }
     if settings.material_search == 2 {
-        return by_file_name(db, &file);
+        return file_name_index.get(db, &file);
     }
     None
+}
+
+fn try_read_mask_asset(db: &AssetDb, guid: &str) -> Option<Vec<(String, f32)>> {
+    let asset = db.by_guid(Guid::parse(guid)?)?;
+    let text = std::fs::read_to_string(&asset.file).ok()?;
+    let docs = unbound_yaml::parse_documents(&text).ok()?;
+    let mask = docs.iter().find(|d| d.type_name == "AvatarMask")?;
+    Some(
+        mask.body
+            .get("m_Elements")
+            .and_then(Value::as_seq)
+            .unwrap_or_default()
+            .iter()
+            .map(|e| {
+                (
+                    e.get("m_Path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    e.get("m_Weight").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The transform list of the AvatarMask a clip copies its mask from (`maskSource`). The Editor
 /// reads the asset when it imports, not the copy in the clip's `transformMask`. A missing or
 /// unreadable mask keeps every curve, with a warning.
 fn mask_asset(db: &AssetDb, model: &str, clip: &str, guid: &str, warn: bool) -> Vec<(String, f32)> {
-    let read = || -> Option<Vec<(String, f32)>> {
-        let asset = db.by_guid(Guid::parse(guid)?)?;
-        let text = std::fs::read_to_string(&asset.file).ok()?;
-        let docs = unbound_yaml::parse_documents(&text).ok()?;
-        let mask = docs.iter().find(|d| d.type_name == "AvatarMask")?;
-        Some(
-            mask.body
-                .get("m_Elements")
-                .and_then(Value::as_seq)
-                .unwrap_or_default()
-                .iter()
-                .map(|e| {
-                    (
-                        e.get("m_Path")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        e.get("m_Weight").and_then(Value::as_f64).unwrap_or(1.0) as f32,
-                    )
-                })
-                .collect(),
-        )
-    };
-    read().unwrap_or_else(|| {
+    try_read_mask_asset(db, guid).unwrap_or_else(|| {
         if warn {
             tracing::warn!("{model}: clip '{clip}' copies its mask from a missing AvatarMask ({guid}); masking nothing");
         }
@@ -1421,7 +1505,7 @@ fn clip_document_inner(
         if N == 1 && names[0].is_empty() {
             return scalar(v[0]);
         }
-        map(names.iter().zip(v).map(|(n, x)| (*n, scalar(x))).collect())
+        map(names.iter().zip(v).map(|(n, x)| (*n, scalar(x))))
     }
     fn curve<const N: usize>(
         path: &str,
@@ -1477,17 +1561,31 @@ fn clip_document_inner(
         .as_ref()
         .map(|paths| paths.iter().map(|path| scalar(path.as_str())).collect());
     let human_transform_channels: Option<Vec<Value>> = kept_human_paths.as_ref().map(|paths| {
-        paths
-            .iter()
-            .map(|path| {
-                let bits = clip
-                    .human_transform_channels
-                    .iter()
-                    .find(|(p, _)| p == path)
-                    .map_or(7, |&(_, bits)| bits);
-                scalar(bits as i32)
-            })
-            .collect()
+        if clip.human_transform_channels.len() > 8 {
+            let mut lookup: FxHashMap<&str, u8> = FxHashMap::with_capacity_and_hasher(
+                clip.human_transform_channels.len(),
+                Default::default(),
+            );
+            for (p, bits) in &clip.human_transform_channels {
+                lookup.entry(p.as_str()).or_insert(*bits);
+            }
+            paths
+                .iter()
+                .map(|path| scalar(lookup.get(path.as_str()).copied().unwrap_or(7) as i32))
+                .collect()
+        } else {
+            paths
+                .iter()
+                .map(|path| {
+                    let bits = clip
+                        .human_transform_channels
+                        .iter()
+                        .find(|(p, _)| p == path)
+                        .map_or(7, |&(_, bits)| bits);
+                    scalar(bits as i32)
+                })
+                .collect()
+        }
     });
     let (rotations, positions, scales, floats, deferred_meta) =
         if let Some((model_guid, clip_index)) = deferred {
@@ -1958,13 +2056,42 @@ pub fn model_mesh_owned(mesh: &ModelMesh) -> owned::Mesh {
 }
 
 fn floats_base64<const N: usize>(items: &[[f32; N]]) -> String {
-    let mut bytes = Vec::with_capacity(items.len() * N * 4);
-    for item in items {
-        for v in item {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `[f32; N]` has size `N * 4` with no padding bytes and `u8` has alignment 1.
+        // For an empty slice, `items.as_ptr()` is non-null and `size_of_val(items) == 0`.
+        let byte_len = std::mem::size_of_val(items);
+        let bytes = unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<u8>(), byte_len) };
+        base64(bytes)
     }
-    base64(&bytes)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(items.len() * N * 4);
+        for item in items {
+            for v in item {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        base64(&bytes)
+    }
+}
+
+fn u32s_base64(indices: &[u32]) -> String {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has size 4 with no padding bytes and `u8` has alignment 1.
+        let byte_len = std::mem::size_of_val(indices);
+        let bytes = unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), byte_len) };
+        base64(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(indices.len() * 4);
+        for i in indices {
+            bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        base64(&bytes)
+    }
 }
 
 fn bone_weights_base64(mesh: &ModelMesh) -> String {
@@ -2019,13 +2146,7 @@ pub fn mesh_json(mesh: &ModelMesh) -> Json {
     let submeshes: Vec<String> = mesh
         .submeshes
         .iter()
-        .map(|indices| {
-            let mut bytes = Vec::with_capacity(indices.len() * 4);
-            for i in indices {
-                bytes.extend_from_slice(&i.to_le_bytes());
-            }
-            base64(&bytes)
-        })
+        .map(|indices| u32s_base64(indices))
         .collect();
     json!({
         "name": mesh.name,
@@ -2046,29 +2167,7 @@ pub fn mesh_json(mesh: &ModelMesh) -> Json {
 
 /// Standard base64 with padding.
 pub(crate) fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(test)]
@@ -3119,5 +3218,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runtime_opt_models_mesh_json_and_base64() {
+        use std::time::Instant;
+        let vcount = 50_000usize;
+        let mesh = unbound_assets::model::ModelMesh {
+            file_id: unbound_assets::model::FileId {
+                id: 4300000,
+                source: unbound_assets::meta::FileIdSource::Fixed,
+            },
+            name: "BenchMesh".into(),
+            positions: (0..vcount)
+                .map(|i| [i as f32 * 0.01, (i % 97) as f32, -1.5])
+                .collect(),
+            normals: vec![[0.0, 1.0, 0.0]; vcount],
+            tangents: vec![[1.0, 0.0, 0.0, 1.0]; vcount],
+            uvs: vec![vec![[0.5, 0.25]; vcount], vec![[0.1, 0.9]; vcount]],
+            colors: vec![[1.0, 0.5, 0.25, 1.0]; vcount],
+            submeshes: vec![
+                (0..150_000u32).map(|i| i % vcount as u32).collect(),
+                (0..150_000u32).map(|i| (i * 3) % vcount as u32).collect(),
+            ],
+            bone_weights: Vec::new(),
+            bind_poses: Vec::new(),
+            bounds_min: [0.0; 3],
+            bounds_max: [10.0; 3],
+            blend_shapes: Vec::new(),
+        };
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let j = super::mesh_json(&mesh);
+            assert_eq!(j["vertexCount"].as_u64(), Some(vcount as u64));
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let raw = vec![0x5Au8; 4 << 20];
+        let mut b64_samples = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let encoded = base64(&raw);
+            assert!(!encoded.is_empty());
+            b64_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        b64_samples.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_OPT models: mesh_json_50k_med={:.2}ms base64_4MiB_med={:.2}ms",
+            samples[2], b64_samples[2]
+        );
+    }
+
+    #[test]
+    fn models_zero_copy_base64_readable_parity_and_filename_index_tiebreaker() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{FileId, ModelMesh, ModelSettings};
+
+        // 1. Zero-copy little-endian floats_base64 & u32s_base64 match manual to_le_bytes exactly,
+        // including empty slices, -0.0, and explicit NaN bit patterns.
+        assert_eq!(super::floats_base64::<3>(&[]), "");
+        assert_eq!(super::u32s_base64(&[]), "");
+        let special = [
+            [0.0f32, -0.0f32, 1.5f32],
+            [f32::from_bits(0x7fc0_1234), -42.25f32, f32::INFINITY],
+        ];
+        let mut manual_f = Vec::new();
+        for item in &special {
+            for v in item {
+                manual_f.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(super::floats_base64(&special), base64(&manual_f));
+        let idx = [0u32, 1, 2, 65537, u32::MAX];
+        let mut manual_u = Vec::new();
+        for i in &idx {
+            manual_u.extend_from_slice(&i.to_le_bytes());
+        }
+        assert_eq!(super::u32s_base64(&idx), base64(&manual_u));
+
+        // 2. isReadable parity: non-readable static mesh gets deferred metadata, whereas
+        // isReadable == true MUST NOT defer so CPU mesh reads keep full parity.
+        let make_model = |is_readable: bool| {
+            let mut settings = ModelSettings::read(&Value::Null);
+            settings.is_readable = is_readable;
+            unbound_assets::ImportedModel {
+                name: "ParityCube".to_string(),
+                settings,
+                materials: Vec::new(),
+                meshes: vec![ModelMesh {
+                    name: "Cube".to_string(),
+                    file_id: FileId {
+                        id: 4300000,
+                        source: FileIdSource::Fixed,
+                    },
+                    positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    tangents: Vec::new(),
+                    uvs: vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+                    colors: Vec::new(),
+                    submeshes: vec![vec![0, 1, 2]],
+                    bone_weights: Vec::new(),
+                    bind_poses: Vec::new(),
+                    bounds_min: [0.0, 0.0, 0.0],
+                    bounds_max: [1.0, 1.0, 0.0],
+                    blend_shapes: Vec::new(),
+                }],
+                nodes: Vec::new(),
+                clips: Vec::new(),
+                avatar: None,
+                animator: None,
+                lod_group: None,
+                file_order: Vec::new(),
+                human_description: None,
+                scale: 1.0,
+                warnings: Vec::new(),
+                user_properties: Vec::new(),
+                animated_user_properties: Vec::new(),
+                takes: Vec::new(),
+                root_node_name: None,
+                file_id_table: Default::default(),
+                read_error: None,
+            }
+        };
+        let guid = unbound_yaml::Guid::parse("55555555555555555555555555555555").unwrap();
+        let db = unbound_project::AssetDb::default();
+        let unreadable_docs =
+            super::documents_for_runtime(guid, "Assets/Cube.fbx", &make_model(false), &db);
+        let unreadable_mesh = unreadable_docs
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .unwrap();
+        assert_eq!(
+            unreadable_mesh
+                .body
+                .get("m_UnboundDeferred")
+                .and_then(Value::as_i64),
+            Some(1)
+        );
+        let readable_docs =
+            super::documents_for_runtime(guid, "Assets/Cube.fbx", &make_model(true), &db);
+        let readable_mesh = readable_docs
+            .iter()
+            .find(|d| d.class_id == super::MESH)
+            .unwrap();
+        assert!(
+            readable_mesh.body.get("m_UnboundDeferred").is_none(),
+            "isReadable == true mesh must NOT be marked deferred"
+        );
+
+        // 3. FileNameIndex case-insensitive lookup & lex-smallest path tie-breaking parity.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-models-fnidx-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(assets.join("Z")).unwrap();
+        std::fs::create_dir_all(assets.join("A")).unwrap();
+        let g_z = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+        let g_a = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+        std::fs::write(assets.join("Z/Tex.png"), b"").unwrap();
+        std::fs::write(assets.join("Z/Tex.png.meta"), format!("guid: {g_z}\n")).unwrap();
+        std::fs::write(assets.join("A/tex.PNG"), b"").unwrap();
+        std::fs::write(assets.join("A/tex.PNG.meta"), format!("guid: {g_a}\n")).unwrap();
+        let db_files = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let mut idx = super::FileNameIndex::default();
+        assert_eq!(
+            idx.get(&db_files, "TEX.png"),
+            Some(unbound_yaml::Guid::parse(g_a).unwrap()),
+            "lex-smallest path Assets/A/tex.PNG must win over Assets/Z/Tex.png"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
