@@ -4941,7 +4941,7 @@ pub fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 6;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 7;
 
     struct ModelJob {
         index: usize,
@@ -13542,7 +13542,7 @@ mod tests {
             );
         }
 
-        // Verify Android-baked `.umesh` uses UMSH v5 + CHUNK_CODEC_RAW + UMB3, round-trips
+        // Verify Android-baked `.umesh` uses UMSH v6 + CHUNK_CODEC_RAW + UMB3, round-trips
         // losslessly, and shrinks ZIP_DEFLATE vs legacy `encode_imported_model_umesh`.
         let umesh_path = staged_sources
             .get("assets/Assets/Models/Grid.obj.umesh")

@@ -767,6 +767,25 @@ pub unsafe extern "C" fn unbound_ios_call_binary(
     };
 
     match method_str.as_ref() {
+        "model-clip-curves" => {
+            let models_dir = resources::bundle_data_dir().join("unbound/assets/models");
+            match unbound_mobile_runtime::bundles::model_clip_curves_request(&req_str, &models_dir)
+            {
+                Ok(umc1) => {
+                    unsafe {
+                        *out_json = NativeBuffer::from_vec(b"{}".to_vec());
+                        *out_blob = NativeBuffer::from_vec(umc1);
+                    }
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    ios_log_error(&msg);
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
         "bundle-open" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -1573,5 +1592,65 @@ mod tests {
             unsafe { std::slice::from_raw_parts(png_buf.data, png_buf.length as usize) };
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
         unsafe { unbound_ios_free_buffer(png_buf) };
+    }
+
+    #[test]
+    fn ios_call_binary_model_clip_curves_resolves_v6_umesh() {
+        let _idx_guard = resources::TEST_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_dir = resources::bundle_data_dir();
+        let dir =
+            std::env::temp_dir().join(format!("unbound_ios_clip_curves_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models_dir = dir.join("unbound/assets/models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        resources::set_bundle_data_dir(dir.clone());
+
+        let mut umc1 = b"UMC1".to_vec();
+        umc1.extend_from_slice(&1u32.to_le_bytes());
+        umc1.push(3u8);
+        umc1.extend_from_slice(&4u32.to_le_bytes());
+        umc1.extend_from_slice(b"Root");
+        umc1.extend_from_slice(&4u32.to_le_bytes());
+        umc1.extend_from_slice(b"Fade");
+        umc1.extend_from_slice(&23i32.to_le_bytes());
+        umc1.extend_from_slice(&1u32.to_le_bytes());
+        for f in [0.0f32, 0.5, 0.0, 0.0] {
+            umc1.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let guid = "dddddddddddddddddddddddddddddddd";
+        let umesh = unbound_bundle::umesh::encode_with_clips(100000, b"UYB2", &[], &[umc1.clone()])
+            .unwrap();
+        std::fs::write(models_dir.join(format!("{guid}.umesh")), &umesh).unwrap();
+
+        let method = "model-clip-curves";
+        let req = format!(r#"{{"guid":"{}","index":0}}"#, guid.to_ascii_uppercase());
+        let mut out_json = NativeBuffer::empty();
+        let mut out_blob = NativeBuffer::empty();
+        let rc = unsafe {
+            unbound_ios_call_binary(
+                method.as_ptr(),
+                method.len() as i32,
+                req.as_ptr(),
+                req.len() as i32,
+                std::ptr::null(),
+                0,
+                &mut out_json,
+                &mut out_blob,
+            )
+        };
+        assert_eq!(rc, 0);
+        let got_blob =
+            unsafe { std::slice::from_raw_parts(out_blob.data, out_blob.length as usize).to_vec() };
+        assert_eq!(got_blob, umc1);
+        unsafe {
+            unbound_ios_free_buffer(out_json);
+            unbound_ios_free_buffer(out_blob);
+        }
+
+        resources::set_bundle_data_dir(prev_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

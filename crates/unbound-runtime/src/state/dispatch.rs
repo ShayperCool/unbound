@@ -32,6 +32,11 @@ pub(crate) fn dispatch_binary(
             Ok((json.to_string(), Vec::new()))
         }
         "model-clip-curves" => {
+            let s = state();
+            if let Some(pack) = &s.standalone_pack {
+                let curves = pack.rpc_model_clip_curves(request)?;
+                return Ok(("{}".to_string(), curves));
+            }
             #[derive(Deserialize)]
             struct Request {
                 guid: String,
@@ -40,7 +45,6 @@ pub(crate) fn dispatch_binary(
             let r: Request = serde_json::from_str(request)?;
             let guid = Guid::parse(&r.guid).context("bad guid")?;
             let model = imported_model(guid)?;
-            let s = state();
             let db = s.db();
             let path = db.by_guid(guid).map_or("", |a| a.path.as_str());
             let curves = crate::models::model_clip_curves_binary(&model, r.index, path, &db)?;

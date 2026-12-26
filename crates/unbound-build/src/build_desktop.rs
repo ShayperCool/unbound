@@ -97,7 +97,7 @@ pub const DESKTOP_STANDALONE_FORMAT: &str = "unbound-desktop-standalone-v2";
 const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 
 /// Cache format version for host-baked desktop `.umesh` blobs.
-const DESKTOP_UMESH_CACHE_VERSION: u32 = 4;
+const DESKTOP_UMESH_CACHE_VERSION: u32 = 5;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
 const DESKTOP_UTEX_CACHE_VERSION: u32 = 5;

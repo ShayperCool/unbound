@@ -253,6 +253,34 @@ pub fn model_mesh_request(request: &str, models_dir: &Path) -> Result<String> {
     String::from_utf8(json_bytes).context("model-mesh payload is not valid UTF-8")
 }
 
+/// Handles `Native.CallBinary("model-clip-curves", request, ...)` against
+/// `<models_dir>/<guid>.umesh`, returning canonical `UMC1` binary curve bytes.
+pub fn model_clip_curves_request(request: &str, models_dir: &Path) -> Result<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        guid: String,
+        #[serde(default)]
+        index: usize,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let guid = r.guid.trim().to_ascii_lowercase();
+    if guid.is_empty()
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    {
+        bail!("invalid model-clip-curves guid");
+    }
+    let path = models_dir.join(format!("{guid}.umesh"));
+    unbound_bundle::umesh::read_clip_payload_from_file(&path, r.index).with_context(|| {
+        format!(
+            "reading model-clip-curves {guid}[{}] from {}",
+            r.index,
+            path.display()
+        )
+    })
+}
+
 /// Loads `YBinary` encoded documents from a packed `.umesh` file (`umesh:<rel_path>`).
 pub fn load_umesh_documents(key: &str, unbound_dir: &Path) -> Result<Vec<u8>> {
     let rel = key
@@ -415,6 +443,50 @@ mod tests {
         let dir = Path::new("/nonexistent");
         assert!(model_mesh_request(r#"{"guid":"../etc/passwd","index":0}"#, dir).is_err());
         assert!(model_mesh_request(r#"{"guid":"","index":0}"#, dir).is_err());
+    }
+
+    #[test]
+    fn model_clip_curves_roundtrips_umesh_v6_and_rejects_path_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_mobile_rt_clip_curves_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(model_clip_curves_request(r#"{"guid":"../etc/passwd","index":0}"#, &dir).is_err());
+        assert!(model_clip_curves_request(r#"{"guid":"","index":0}"#, &dir).is_err());
+
+        // Build a minimal canonical UMC1 payload with 1 float curve (1 key).
+        let mut umc1 = b"UMC1".to_vec();
+        umc1.extend_from_slice(&1u32.to_le_bytes()); // record_count = 1
+        umc1.push(3u8); // float curve
+        umc1.extend_from_slice(&4u32.to_le_bytes());
+        umc1.extend_from_slice(b"Root");
+        umc1.extend_from_slice(&5u32.to_le_bytes());
+        umc1.extend_from_slice(b"Alpha");
+        umc1.extend_from_slice(&23i32.to_le_bytes());
+        umc1.extend_from_slice(&1u32.to_le_bytes());
+        for f in [0.0f32, 1.0, 0.0, 0.0] {
+            umc1.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let guid = "0123456789abcdef0123456789abcdef";
+        let umesh = unbound_bundle::umesh::encode_with_clips(100000, b"UYB2", &[], &[umc1.clone()])
+            .unwrap();
+        std::fs::write(dir.join(format!("{guid}.umesh")), &umesh).unwrap();
+
+        let got = model_clip_curves_request(
+            &format!(r#"{{"guid":"{}","index":0}}"#, guid.to_ascii_uppercase()),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(got, umc1);
+        assert!(
+            model_clip_curves_request(&format!(r#"{{"guid":"{guid}","index":1}}"#), &dir).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

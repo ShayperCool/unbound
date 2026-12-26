@@ -868,7 +868,7 @@ Transform:\n\
         );
     }
 
-    // 2. `.umesh` must emit UMSH v5 + CHUNK_CODEC_RAW + UMB3 (never inner LZ4) and beat
+    // 2. `.umesh` must emit UMSH v6 + CHUNK_CODEC_RAW + UMB3 (never inner LZ4) and beat
     //    double-compressed inner-LZ4 `.umesh` inside outer ZIP DEFLATE.
     let umesh_key = "assets/Assets/Models/Surface.obj.umesh";
     let android_umesh = fs::read(

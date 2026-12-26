@@ -5,6 +5,7 @@
 //! and `Avatar`) alongside LZ4-compressed `model-mesh` JSON payloads for O(1) indexed mesh lookup
 //! at runtime without shipping `ufbx` or raw `.fbx`/`.obj` sources.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -12,21 +13,28 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-/// Current `.umesh` container version. Version 5 adds lossless `UMB3` (per-channel component-
-/// deinterleaved byte-plane shuffle with adaptive ZigZag-delta filtering, triangle-aware
-/// ZigZag-varint submesh index coding, and lossless Base64 metadata blob compaction for skinned
-/// `boneWeights`/`bindPoses`/`blendShapes`) plus `CHUNK_CODEC_RAW` (`encode_for_zip_archive`) to
-/// eliminate double-compression inside DEFLATE-compressed Android APKs. Readers remain 100%
-/// backwards-compatible with versions 2 (JSON), 3 (`UMB1` LZ4), and 4 (`UMB2` LZ4/Deflate).
-pub const UMESH_FORMAT_VERSION: u16 = 5;
+/// Current `.umesh` container version. Version 6 adds an optional O(1)-seekable, deduplicated
+/// binary animation clip section (`HEADER_FLAG_HAS_CLIPS`) with lossless `UMC2` clip curve
+/// compaction (deduplicated string & time tables, bit-exact constant/zero-slope/symmetric-slope
+/// curve modes, and component-deinterleaved ZigZag-delta byte-plane shuffling) plus 3-component
+/// `UMB3` blendshape delta packing. Readers remain 100% backwards-compatible with versions 2
+/// (JSON), 3 (`UMB1` LZ4), 4 (`UMB2` LZ4/Deflate), and 5 (`UMB3` LZ4/Deflate/Raw).
+pub const UMESH_FORMAT_VERSION: u16 = 6;
 /// Magic prefix for a binary mesh chunk inside a `.umesh` container (`UMB1`).
 pub const UMB1_MAGIC: &[u8; 4] = b"UMB1";
 /// Legacy v4 wire magic for byte-plane-shuffled + `u16`-index-compacted binary mesh chunks.
 const UMB2_MAGIC: &[u8; 4] = b"UMB2";
-/// Current v5 wire magic for adaptive component-delta + triangle-varint + Base64-compacted chunks.
+/// Current v5+ wire magic for adaptive component-delta + triangle-varint + Base64-compacted chunks.
 pub const UMB3_MAGIC: &[u8; 4] = b"UMB3";
+/// Wire magic for canonical binary model animation clip curve payloads (`UMC1`).
+pub const UMC1_MAGIC: &[u8; 4] = b"UMC1";
+/// Wire magic for compact lossless `.umesh` v6 animation clip curve payloads (`UMC2`).
+pub const UMC2_MAGIC: &[u8; 4] = b"UMC2";
 /// Header flag indicating codec-tagged chunk framing (`[u32 uncompressed_len][u8 codec][payload]`).
 pub const HEADER_FLAG_CODEC_TAGGED: u16 = 1;
+/// Header flag indicating a v6 clip directory (`[u32 clip_count][(u32 off, u32 len); clip_count]`)
+/// immediately following the mesh directory.
+pub const HEADER_FLAG_HAS_CLIPS: u16 = 1 << 1;
 const CHUNK_CODEC_LZ4: u8 = 0;
 const CHUNK_CODEC_DEFLATE: u8 = 1;
 pub const CHUNK_CODEC_RAW: u8 = 2;
@@ -37,6 +45,22 @@ const MAX_DECOMPRESSED_MESH_BYTES: usize = 128 * 1024 * 1024;
 /// Upper bound on a decompressed `.umesh` `UYB2` document blob to prevent OOM aborts on
 /// corrupted `.umesh` files.
 const MAX_DECOMPRESSED_DOCS_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound on a single decompressed/unpacked `UMC1` animation clip payload to prevent OOM
+/// aborts on corrupted `.umesh` files.
+const MAX_DECOMPRESSED_CLIP_BYTES: usize = 128 * 1024 * 1024;
+const MAX_UMC2_STRINGS: usize = 1_000_000;
+const MAX_UMC2_TIME_TABLES: usize = 1_000_000;
+const MAX_UMC2_RECORDS: usize = 1_000_000;
+
+const CURVE_KIND_POSITION: u8 = 0;
+const CURVE_KIND_ROTATION: u8 = 1;
+const CURVE_KIND_SCALE: u8 = 2;
+const CURVE_KIND_FLOAT: u8 = 3;
+const CURVE_KIND_PARAMETER: u8 = 4;
+
+const CURVE_FLAG_CONSTANT: u8 = 1 << 0;
+const CURVE_FLAG_ZERO_SLOPES: u8 = 1 << 1;
+const CURVE_FLAG_SYMMETRIC_SLOPES: u8 = 1 << 2;
 /// Theoretical upper bound on LZ4 block expansion (`<= 255x` per length byte, padded to 256x + 64B)
 /// so tiny corrupted chunks claiming huge uncompressed lengths fail immediately without OOM.
 const LZ4_MAX_EXPANSION_RATIO: usize = 256;
@@ -542,7 +566,8 @@ fn extract_meta_b64_blobs(meta_json: &[u8]) -> (Vec<u8>, Vec<MetaB64Blob>) {
                     let comps: u8 = match key {
                         b"boneWeights" => 8,
                         b"bindPoses" => 16,
-                        b"deltaVertices" | b"deltaNormals" | b"deltaTangents" => 3,
+                        b"deltaVertices" | b"deltaNormals" | b"deltaTangents" | b"vertices"
+                        | b"normals" | b"tangents" => 3,
                         _ => 1,
                     };
                     if let Ok(offset) = u32::try_from(template.len() + (v_start - copy_cursor)) {
@@ -1026,10 +1051,697 @@ fn decompress_v4_chunk(compressed: &[u8], max_bytes: usize, label: &str) -> Resu
     }
 }
 
+/// Returns `true` when `bytes` begins with the `UMC1` binary animation clip magic header.
+pub fn is_binary_clip(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == UMC1_MAGIC
+}
+
+#[inline]
+fn all_zero_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+enum ParsedUmc1Record {
+    Vec {
+        kind: u8,
+        comps: usize,
+        path_idx: u32,
+        time_idx: u32,
+        key_count: usize,
+        values: Vec<u8>,
+        in_slopes: Vec<u8>,
+        out_slopes: Vec<u8>,
+    },
+    Float {
+        path_idx: u32,
+        attr_idx: u32,
+        class_id: [u8; 4],
+        time_idx: u32,
+        key_count: usize,
+        values: Vec<u8>,
+        in_slopes: Vec<u8>,
+        out_slopes: Vec<u8>,
+    },
+    Parameter {
+        path_idx: u32,
+        attr_idx: u32,
+        class_id: [u8; 4],
+        pre_infinity: [u8; 4],
+        post_infinity: [u8; 4],
+        time_idx: u32,
+        key_count: usize,
+        fields: Vec<u8>,
+    },
+}
+
+/// Losslessly packs a canonical `UMC1` binary animation clip payload into `UMC2` (deduplicated
+/// string & time tables, bit-exact constant/zero-slope/symmetric-slope curve modes, and
+/// component-deinterleaved ZigZag-delta byte-plane shuffling) while expanding back bit-for-bit
+/// identically to `UMC1`.
+fn pack_umc1_to_umc2<'a>(umc1: &'a [u8]) -> Option<Vec<u8>> {
+    if umc1.len() < 8 || &umc1[..4] != UMC1_MAGIC {
+        return None;
+    }
+    let record_count = u32::from_le_bytes(umc1[4..8].try_into().ok()?) as usize;
+    if record_count > MAX_UMC2_RECORDS || record_count > umc1.len() {
+        return None;
+    }
+    let mut pos = 8usize;
+    let read_u8 = |pos: &mut usize| -> Option<u8> {
+        let b = *umc1.get(*pos)?;
+        *pos += 1;
+        Some(b)
+    };
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let s = umc1.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_arr4 = |pos: &mut usize| -> Option<[u8; 4]> {
+        let end = pos.checked_add(4)?;
+        let s = umc1.get(*pos..end)?;
+        *pos = end;
+        Some([s[0], s[1], s[2], s[3]])
+    };
+    let read_slice = |pos: &mut usize, len: usize| -> Option<&'a [u8]> {
+        let end = pos.checked_add(len)?;
+        let s = umc1.get(*pos..end)?;
+        *pos = end;
+        Some(s)
+    };
+    let read_str_bytes = |pos: &mut usize| -> Option<&'a [u8]> {
+        let len = read_u32(pos)? as usize;
+        read_slice(pos, len)
+    };
+
+    let mut strings: Vec<&'a [u8]> = Vec::new();
+    let mut string_map: HashMap<&'a [u8], u32> = HashMap::new();
+    let mut intern_str = |s: &'a [u8]| -> Option<u32> {
+        if let Some(&idx) = string_map.get(s) {
+            return Some(idx);
+        }
+        if strings.len() >= MAX_UMC2_STRINGS {
+            return None;
+        }
+        let idx = u32::try_from(strings.len()).ok()?;
+        strings.push(s);
+        string_map.insert(s, idx);
+        Some(idx)
+    };
+
+    let mut time_tables: Vec<Vec<u8>> = Vec::new();
+    let mut time_map: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut intern_times = |times: Vec<u8>| -> Option<u32> {
+        if let Some(&idx) = time_map.get(&times) {
+            return Some(idx);
+        }
+        if time_tables.len() >= MAX_UMC2_TIME_TABLES {
+            return None;
+        }
+        let idx = u32::try_from(time_tables.len()).ok()?;
+        time_map.insert(times.clone(), idx);
+        time_tables.push(times);
+        Some(idx)
+    };
+
+    let mut records = Vec::with_capacity(record_count.min(1024));
+    for _ in 0..record_count {
+        let kind = read_u8(&mut pos)?;
+        let path_idx = intern_str(read_str_bytes(&mut pos)?)?;
+        match kind {
+            CURVE_KIND_POSITION | CURVE_KIND_ROTATION | CURVE_KIND_SCALE => {
+                let comps = if kind == CURVE_KIND_ROTATION { 4 } else { 3 };
+                let val_bytes = comps * 4;
+                let key_stride = 4 + val_bytes * 3;
+                let key_count = read_u32(&mut pos)? as usize;
+                let raw_keys = read_slice(&mut pos, key_count.checked_mul(key_stride)?)?;
+                let mut times = Vec::with_capacity(key_count * 4);
+                let mut values = Vec::with_capacity(key_count * val_bytes);
+                let mut in_slopes = Vec::with_capacity(key_count * val_bytes);
+                let mut out_slopes = Vec::with_capacity(key_count * val_bytes);
+                for key in raw_keys.chunks_exact(key_stride) {
+                    times.extend_from_slice(&key[0..4]);
+                    values.extend_from_slice(&key[4..4 + val_bytes]);
+                    in_slopes.extend_from_slice(&key[4 + val_bytes..4 + val_bytes * 2]);
+                    out_slopes.extend_from_slice(&key[4 + val_bytes * 2..4 + val_bytes * 3]);
+                }
+                let time_idx = intern_times(times)?;
+                records.push(ParsedUmc1Record::Vec {
+                    kind,
+                    comps,
+                    path_idx,
+                    time_idx,
+                    key_count,
+                    values,
+                    in_slopes,
+                    out_slopes,
+                });
+            }
+            CURVE_KIND_FLOAT => {
+                let attr_idx = intern_str(read_str_bytes(&mut pos)?)?;
+                let class_id = read_arr4(&mut pos)?;
+                let key_count = read_u32(&mut pos)? as usize;
+                let raw_keys = read_slice(&mut pos, key_count.checked_mul(16)?)?;
+                let mut times = Vec::with_capacity(key_count * 4);
+                let mut values = Vec::with_capacity(key_count * 4);
+                let mut in_slopes = Vec::with_capacity(key_count * 4);
+                let mut out_slopes = Vec::with_capacity(key_count * 4);
+                for key in raw_keys.chunks_exact(16) {
+                    times.extend_from_slice(&key[0..4]);
+                    values.extend_from_slice(&key[4..8]);
+                    in_slopes.extend_from_slice(&key[8..12]);
+                    out_slopes.extend_from_slice(&key[12..16]);
+                }
+                let time_idx = intern_times(times)?;
+                records.push(ParsedUmc1Record::Float {
+                    path_idx,
+                    attr_idx,
+                    class_id,
+                    time_idx,
+                    key_count,
+                    values,
+                    in_slopes,
+                    out_slopes,
+                });
+            }
+            CURVE_KIND_PARAMETER => {
+                let attr_idx = intern_str(read_str_bytes(&mut pos)?)?;
+                let class_id = read_arr4(&mut pos)?;
+                let pre_infinity = read_arr4(&mut pos)?;
+                let post_infinity = read_arr4(&mut pos)?;
+                let key_count = read_u32(&mut pos)? as usize;
+                let raw_keys = read_slice(&mut pos, key_count.checked_mul(32)?)?;
+                let mut times = Vec::with_capacity(key_count * 4);
+                let mut fields = Vec::with_capacity(key_count * 28);
+                for key in raw_keys.chunks_exact(32) {
+                    times.extend_from_slice(&key[0..4]);
+                    fields.extend_from_slice(&key[4..32]);
+                }
+                let time_idx = intern_times(times)?;
+                records.push(ParsedUmc1Record::Parameter {
+                    path_idx,
+                    attr_idx,
+                    class_id,
+                    pre_infinity,
+                    post_infinity,
+                    time_idx,
+                    key_count,
+                    fields,
+                });
+            }
+            _ => return None,
+        }
+    }
+    if pos != umc1.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(umc1.len() / 2 + 64);
+    out.extend_from_slice(UMC2_MAGIC);
+
+    let mut scratch_a = Vec::new();
+    let mut scratch_b = Vec::new();
+    let mut lz4_scratch = Vec::new();
+
+    write_varint_u32(strings.len() as u32, &mut out);
+    for s in &strings {
+        write_varint_u32(u32::try_from(s.len()).ok()?, &mut out);
+        out.extend_from_slice(s);
+    }
+
+    write_varint_u32(time_tables.len() as u32, &mut out);
+    for table in &time_tables {
+        write_umb3_attr_channel(
+            table,
+            1,
+            &mut out,
+            &mut scratch_a,
+            &mut scratch_b,
+            &mut lz4_scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_curve_channels(
+        comps: usize,
+        key_count: usize,
+        values: &[u8],
+        in_slopes: &[u8],
+        out_slopes: &[u8],
+        out: &mut Vec<u8>,
+        scratch_a: &mut Vec<u8>,
+        scratch_b: &mut Vec<u8>,
+        lz4_scratch: &mut Vec<u8>,
+    ) {
+        if key_count == 0 {
+            return;
+        }
+        let stride = comps * 4;
+        let zero_slopes = all_zero_bytes(in_slopes) && all_zero_bytes(out_slopes);
+        if zero_slopes
+            && values
+                .chunks_exact(stride)
+                .all(|chunk| chunk == &values[..stride])
+        {
+            out.push(CURVE_FLAG_CONSTANT);
+            out.extend_from_slice(&values[..stride]);
+            return;
+        }
+        if zero_slopes {
+            out.push(CURVE_FLAG_ZERO_SLOPES);
+            write_umb3_attr_channel(values, comps, out, scratch_a, scratch_b, lz4_scratch);
+            return;
+        }
+        if in_slopes == out_slopes {
+            out.push(CURVE_FLAG_SYMMETRIC_SLOPES);
+            write_umb3_attr_channel(values, comps, out, scratch_a, scratch_b, lz4_scratch);
+            write_umb3_attr_channel(in_slopes, comps, out, scratch_a, scratch_b, lz4_scratch);
+            return;
+        }
+        out.push(0);
+        write_umb3_attr_channel(values, comps, out, scratch_a, scratch_b, lz4_scratch);
+        write_umb3_attr_channel(in_slopes, comps, out, scratch_a, scratch_b, lz4_scratch);
+        write_umb3_attr_channel(out_slopes, comps, out, scratch_a, scratch_b, lz4_scratch);
+    }
+
+    write_varint_u32(records.len() as u32, &mut out);
+    for rec in &records {
+        match rec {
+            ParsedUmc1Record::Vec {
+                kind,
+                comps,
+                path_idx,
+                time_idx,
+                key_count,
+                values,
+                in_slopes,
+                out_slopes,
+            } => {
+                out.push(*kind);
+                write_varint_u32(*path_idx, &mut out);
+                write_varint_u32(*time_idx, &mut out);
+                write_curve_channels(
+                    *comps,
+                    *key_count,
+                    values,
+                    in_slopes,
+                    out_slopes,
+                    &mut out,
+                    &mut scratch_a,
+                    &mut scratch_b,
+                    &mut lz4_scratch,
+                );
+            }
+            ParsedUmc1Record::Float {
+                path_idx,
+                attr_idx,
+                class_id,
+                time_idx,
+                key_count,
+                values,
+                in_slopes,
+                out_slopes,
+            } => {
+                out.push(CURVE_KIND_FLOAT);
+                write_varint_u32(*path_idx, &mut out);
+                write_varint_u32(*attr_idx, &mut out);
+                out.extend_from_slice(class_id);
+                write_varint_u32(*time_idx, &mut out);
+                write_curve_channels(
+                    1,
+                    *key_count,
+                    values,
+                    in_slopes,
+                    out_slopes,
+                    &mut out,
+                    &mut scratch_a,
+                    &mut scratch_b,
+                    &mut lz4_scratch,
+                );
+            }
+            ParsedUmc1Record::Parameter {
+                path_idx,
+                attr_idx,
+                class_id,
+                pre_infinity,
+                post_infinity,
+                time_idx,
+                key_count,
+                fields,
+            } => {
+                out.push(CURVE_KIND_PARAMETER);
+                write_varint_u32(*path_idx, &mut out);
+                write_varint_u32(*attr_idx, &mut out);
+                out.extend_from_slice(class_id);
+                out.extend_from_slice(pre_infinity);
+                out.extend_from_slice(post_infinity);
+                write_varint_u32(*time_idx, &mut out);
+                if *key_count > 0 {
+                    write_umb3_attr_channel(
+                        fields,
+                        7,
+                        &mut out,
+                        &mut scratch_a,
+                        &mut scratch_b,
+                        &mut lz4_scratch,
+                    );
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Losslessly expands a `UMC2` binary clip payload back into canonical bit-exact `UMC1` bytes.
+fn unpack_umc2_to_umc1(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 4 || &bytes[..4] != UMC2_MAGIC {
+        bail!("invalid UMC2 magic");
+    }
+    let mut pos = 4usize;
+    let read_u8 = |pos: &mut usize| -> Result<u8> {
+        let b = *bytes.get(*pos).context("truncated UMC2 u8")?;
+        *pos += 1;
+        Ok(b)
+    };
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos.checked_add(4).context("UMC2 offset overflow")?;
+        let slice = bytes.get(*pos..end).context("truncated UMC2 u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let read_slice = |pos: &mut usize, len: usize| -> Result<&[u8]> {
+        let end = pos.checked_add(len).context("UMC2 slice overflow")?;
+        let slice = bytes.get(*pos..end).context("truncated UMC2 slice")?;
+        *pos = end;
+        Ok(slice)
+    };
+
+    let string_count = read_varint_u32(bytes, &mut pos)? as usize;
+    if string_count > MAX_UMC2_STRINGS || string_count > bytes.len().saturating_sub(pos) {
+        bail!("UMC2 string table count {string_count} exceeds limit");
+    }
+    let mut strings: Vec<&[u8]> = Vec::with_capacity(string_count.min(4096));
+    for _ in 0..string_count {
+        let len = read_varint_u32(bytes, &mut pos)? as usize;
+        strings.push(read_slice(&mut pos, len)?);
+    }
+
+    let time_table_count = read_varint_u32(bytes, &mut pos)? as usize;
+    if time_table_count > MAX_UMC2_TIME_TABLES
+        || time_table_count > bytes.len().saturating_sub(pos) / 5
+    {
+        bail!("UMC2 time table count {time_table_count} exceeds limit");
+    }
+    let mut time_tables: Vec<Vec<u8>> = Vec::with_capacity(time_table_count.min(1024));
+    let mut total_time_bytes = 0usize;
+    for _ in 0..time_table_count {
+        let mode = read_u8(&mut pos)?;
+        let len = read_u32(&mut pos)? as usize;
+        if !len.is_multiple_of(4) {
+            bail!("UMC2 time table byte length {len} is not a multiple of 4");
+        }
+        total_time_bytes = total_time_bytes
+            .checked_add(len)
+            .context("UMC2 time table byte total overflow")?;
+        if total_time_bytes > MAX_DECOMPRESSED_CLIP_BYTES {
+            bail!(
+                "UMC2 time table total {total_time_bytes} exceeds limit {MAX_DECOMPRESSED_CLIP_BYTES}"
+            );
+        }
+        let payload = read_slice(&mut pos, len)?;
+        let mut table = Vec::with_capacity(len);
+        read_umb3_attr_channel(mode, payload, 1, &mut table)?;
+        time_tables.push(table);
+    }
+
+    let record_count = read_varint_u32(bytes, &mut pos)? as usize;
+    if record_count > MAX_UMC2_RECORDS || record_count > bytes.len().saturating_sub(pos) / 3 {
+        bail!("UMC2 record count {record_count} exceeds limit");
+    }
+
+    let mut out = Vec::with_capacity(
+        bytes
+            .len()
+            .saturating_mul(2)
+            .min(MAX_DECOMPRESSED_CLIP_BYTES),
+    );
+    out.extend_from_slice(UMC1_MAGIC);
+    out.extend_from_slice(&(record_count as u32).to_le_bytes());
+
+    let check_budget = |out_len: usize, add: usize| -> Result<()> {
+        let new_len = out_len
+            .checked_add(add)
+            .context("UMC2 unpacked clip size overflow")?;
+        if new_len > MAX_DECOMPRESSED_CLIP_BYTES {
+            bail!("UMC2 unpacked clip size {new_len} exceeds limit {MAX_DECOMPRESSED_CLIP_BYTES}");
+        }
+        Ok(())
+    };
+    let write_umc1_str = |out: &mut Vec<u8>, s: &[u8]| -> Result<()> {
+        check_budget(out.len(), 4usize.saturating_add(s.len()))?;
+        let len: u32 = s.len().try_into().context("UMC2 string exceeds 4 GiB")?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(s);
+        Ok(())
+    };
+
+    let mut values_buf = Vec::new();
+    let mut in_buf = Vec::new();
+    let mut out_buf = Vec::new();
+    let zero_block = [0u8; 32]; // max 4 floats * 2 slopes = 32 zero bytes
+
+    for _ in 0..record_count {
+        let kind = read_u8(&mut pos)?;
+        let path_idx = read_varint_u32(bytes, &mut pos)? as usize;
+        let path = *strings
+            .get(path_idx)
+            .context("UMC2 path index out of range")?;
+
+        match kind {
+            CURVE_KIND_POSITION | CURVE_KIND_ROTATION | CURVE_KIND_SCALE | CURVE_KIND_FLOAT => {
+                let comps = match kind {
+                    CURVE_KIND_ROTATION => 4usize,
+                    CURVE_KIND_FLOAT => 1usize,
+                    _ => 3usize,
+                };
+                let stride = comps * 4;
+                let attr_and_class = if kind == CURVE_KIND_FLOAT {
+                    let attr_idx = read_varint_u32(bytes, &mut pos)? as usize;
+                    let attr = *strings
+                        .get(attr_idx)
+                        .context("UMC2 attribute index out of range")?;
+                    let class_id = read_slice(&mut pos, 4)?;
+                    Some((attr, class_id))
+                } else {
+                    None
+                };
+                let time_idx = read_varint_u32(bytes, &mut pos)? as usize;
+                let times = time_tables
+                    .get(time_idx)
+                    .context("UMC2 time table index out of range")?;
+                let key_count = times.len() / 4;
+                let key_stride = 4 + stride * 3;
+                let keys_bytes = key_count
+                    .checked_mul(key_stride)
+                    .context("UMC2 curve byte size overflow")?;
+                let header_bytes =
+                    1 + 4 + path.len() + attr_and_class.map_or(0, |(a, _)| 4 + a.len() + 4) + 4;
+                check_budget(
+                    out.len(),
+                    header_bytes
+                        .checked_add(keys_bytes)
+                        .context("UMC2 curve total overflow")?,
+                )?;
+
+                out.push(kind);
+                write_umc1_str(&mut out, path)?;
+                if let Some((attr, class_id)) = attr_and_class {
+                    write_umc1_str(&mut out, attr)?;
+                    out.extend_from_slice(class_id);
+                }
+                out.extend_from_slice(&(key_count as u32).to_le_bytes());
+
+                if key_count == 0 {
+                    continue;
+                }
+                let expected_chan_len = key_count
+                    .checked_mul(stride)
+                    .context("UMC2 channel byte length overflow")?;
+                let flags = read_u8(&mut pos)?;
+                match flags {
+                    CURVE_FLAG_CONSTANT => {
+                        let const_val = read_slice(&mut pos, stride)?;
+                        let zeros = &zero_block[..stride * 2];
+                        out.reserve(keys_bytes);
+                        for k in 0..key_count {
+                            out.extend_from_slice(&times[k * 4..k * 4 + 4]);
+                            out.extend_from_slice(const_val);
+                            out.extend_from_slice(zeros);
+                        }
+                    }
+                    CURVE_FLAG_ZERO_SLOPES => {
+                        let mode = read_u8(&mut pos)?;
+                        let len = read_u32(&mut pos)? as usize;
+                        if len != expected_chan_len {
+                            bail!(
+                                "UMC2 values channel length {len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let ch = read_slice(&mut pos, len)?;
+                        values_buf.clear();
+                        read_umb3_attr_channel(mode, ch, comps, &mut values_buf)?;
+                        let zeros = &zero_block[..stride * 2];
+                        out.reserve(keys_bytes);
+                        for k in 0..key_count {
+                            out.extend_from_slice(&times[k * 4..k * 4 + 4]);
+                            out.extend_from_slice(&values_buf[k * stride..(k + 1) * stride]);
+                            out.extend_from_slice(zeros);
+                        }
+                    }
+                    CURVE_FLAG_SYMMETRIC_SLOPES => {
+                        let v_mode = read_u8(&mut pos)?;
+                        let v_len = read_u32(&mut pos)? as usize;
+                        if v_len != expected_chan_len {
+                            bail!(
+                                "UMC2 values channel length {v_len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let v_ch = read_slice(&mut pos, v_len)?;
+                        values_buf.clear();
+                        read_umb3_attr_channel(v_mode, v_ch, comps, &mut values_buf)?;
+
+                        let s_mode = read_u8(&mut pos)?;
+                        let s_len = read_u32(&mut pos)? as usize;
+                        if s_len != expected_chan_len {
+                            bail!(
+                                "UMC2 symmetric slopes channel length {s_len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let s_ch = read_slice(&mut pos, s_len)?;
+                        in_buf.clear();
+                        read_umb3_attr_channel(s_mode, s_ch, comps, &mut in_buf)?;
+
+                        out.reserve(keys_bytes);
+                        for k in 0..key_count {
+                            out.extend_from_slice(&times[k * 4..k * 4 + 4]);
+                            out.extend_from_slice(&values_buf[k * stride..(k + 1) * stride]);
+                            let slope = &in_buf[k * stride..(k + 1) * stride];
+                            out.extend_from_slice(slope);
+                            out.extend_from_slice(slope);
+                        }
+                    }
+                    0 => {
+                        let v_mode = read_u8(&mut pos)?;
+                        let v_len = read_u32(&mut pos)? as usize;
+                        if v_len != expected_chan_len {
+                            bail!(
+                                "UMC2 values channel length {v_len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let v_ch = read_slice(&mut pos, v_len)?;
+                        values_buf.clear();
+                        read_umb3_attr_channel(v_mode, v_ch, comps, &mut values_buf)?;
+
+                        let in_mode = read_u8(&mut pos)?;
+                        let in_len = read_u32(&mut pos)? as usize;
+                        if in_len != expected_chan_len {
+                            bail!(
+                                "UMC2 in_slopes channel length {in_len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let in_ch = read_slice(&mut pos, in_len)?;
+                        in_buf.clear();
+                        read_umb3_attr_channel(in_mode, in_ch, comps, &mut in_buf)?;
+
+                        let out_mode = read_u8(&mut pos)?;
+                        let out_len = read_u32(&mut pos)? as usize;
+                        if out_len != expected_chan_len {
+                            bail!(
+                                "UMC2 out_slopes channel length {out_len} != expected {expected_chan_len}"
+                            );
+                        }
+                        let out_ch = read_slice(&mut pos, out_len)?;
+                        out_buf.clear();
+                        read_umb3_attr_channel(out_mode, out_ch, comps, &mut out_buf)?;
+
+                        out.reserve(keys_bytes);
+                        for k in 0..key_count {
+                            out.extend_from_slice(&times[k * 4..k * 4 + 4]);
+                            out.extend_from_slice(&values_buf[k * stride..(k + 1) * stride]);
+                            out.extend_from_slice(&in_buf[k * stride..(k + 1) * stride]);
+                            out.extend_from_slice(&out_buf[k * stride..(k + 1) * stride]);
+                        }
+                    }
+                    other => bail!("unsupported UMC2 curve flags 0x{other:02x}"),
+                }
+            }
+            CURVE_KIND_PARAMETER => {
+                let attr_idx = read_varint_u32(bytes, &mut pos)? as usize;
+                let attr = *strings
+                    .get(attr_idx)
+                    .context("UMC2 parameter attribute index out of range")?;
+                let meta_12 = read_slice(&mut pos, 12)?;
+                let time_idx = read_varint_u32(bytes, &mut pos)? as usize;
+                let times = time_tables
+                    .get(time_idx)
+                    .context("UMC2 time table index out of range")?;
+                let key_count = times.len() / 4;
+                let keys_bytes = key_count
+                    .checked_mul(32)
+                    .context("UMC2 parameter curve byte size overflow")?;
+                let header_bytes = 1 + 4 + path.len() + 4 + attr.len() + 12 + 4;
+                check_budget(
+                    out.len(),
+                    header_bytes
+                        .checked_add(keys_bytes)
+                        .context("UMC2 parameter total overflow")?,
+                )?;
+
+                out.push(CURVE_KIND_PARAMETER);
+                write_umc1_str(&mut out, path)?;
+                write_umc1_str(&mut out, attr)?;
+                out.extend_from_slice(meta_12);
+                out.extend_from_slice(&(key_count as u32).to_le_bytes());
+
+                if key_count == 0 {
+                    continue;
+                }
+                let expected_fields_len = key_count
+                    .checked_mul(28)
+                    .context("UMC2 parameter fields length overflow")?;
+                let mode = read_u8(&mut pos)?;
+                let len = read_u32(&mut pos)? as usize;
+                if len != expected_fields_len {
+                    bail!("UMC2 parameter fields length {len} != expected {expected_fields_len}");
+                }
+                let ch = read_slice(&mut pos, len)?;
+                values_buf.clear();
+                read_umb3_attr_channel(mode, ch, 7, &mut values_buf)?;
+                out.reserve(keys_bytes);
+                for k in 0..key_count {
+                    out.extend_from_slice(&times[k * 4..k * 4 + 4]);
+                    out.extend_from_slice(&values_buf[k * 28..(k + 1) * 28]);
+                }
+            }
+            other => bail!("unsupported UMC2 curve kind {other}"),
+        }
+    }
+
+    if pos != bytes.len() {
+        bail!(
+            "UMC2 trailing bytes after curves (consumed {pos} of {})",
+            bytes.len()
+        );
+    }
+    Ok(out)
+}
+
 fn encode_container(
     main_file_id: i64,
     docs_blob: &[u8],
     mesh_jsons: &[Vec<u8>],
+    clip_payloads: &[Vec<u8>],
     for_zip_archive: bool,
 ) -> Result<Vec<u8>> {
     let compressed_docs = if for_zip_archive {
@@ -1045,8 +1757,12 @@ fn encode_container(
         .len()
         .try_into()
         .context("umesh mesh count exceeds u32::MAX")?;
+    let clip_count: u32 = clip_payloads
+        .len()
+        .try_into()
+        .context("umesh clip count exceeds u32::MAX")?;
 
-    let mut compressed = Vec::with_capacity(mesh_jsons.len());
+    let mut compressed_meshes = Vec::with_capacity(mesh_jsons.len());
     for raw in mesh_jsons {
         let prepared = if is_binary_mesh(raw) {
             pack_umb1_to_umb3(raw)
@@ -1064,21 +1780,73 @@ fn encode_container(
                 None => compress_v4_chunk(raw, true)?,
             }
         };
-        compressed.push(chunk);
+        compressed_meshes.push(chunk);
     }
 
+    // Deduplicate identical clip payloads (e.g. partial-take humanoid clips that share the same
+    // full-take curve data) so multiple clip directory entries point to one stored chunk.
+    let mut unique_clip_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut clip_dedup: HashMap<&[u8], usize> = HashMap::new();
+    let mut clip_to_unique: Vec<usize> = Vec::with_capacity(clip_payloads.len());
+    for raw in clip_payloads {
+        if let Some(&unique_idx) = clip_dedup.get(raw.as_slice()) {
+            clip_to_unique.push(unique_idx);
+            continue;
+        }
+        let prepared = if is_binary_clip(raw) {
+            pack_umc1_to_umc2(raw)
+        } else {
+            None
+        };
+        let chunk = if for_zip_archive {
+            match prepared.as_deref() {
+                Some(umc2) => frame_raw_chunk(umc2)?,
+                None => frame_raw_chunk(raw)?,
+            }
+        } else {
+            match prepared.as_deref() {
+                Some(umc2) => compress_v4_chunk(umc2, true)?,
+                None => compress_v4_chunk(raw, true)?,
+            }
+        };
+        let unique_idx = unique_clip_chunks.len();
+        unique_clip_chunks.push(chunk);
+        clip_dedup.insert(raw.as_slice(), unique_idx);
+        clip_to_unique.push(unique_idx);
+    }
+
+    let has_clips = !clip_payloads.is_empty();
+    let flags = HEADER_FLAG_CODEC_TAGGED | if has_clips { HEADER_FLAG_HAS_CLIPS } else { 0 };
     let dir_offset = HEADER_LEN
         .checked_add(compressed_docs.len())
         .context("umesh directory offset overflow")?;
-    let dir_bytes = compressed
+    let mesh_dir_bytes = compressed_meshes
         .len()
         .checked_mul(8)
-        .context("umesh directory size overflow")?;
+        .context("umesh mesh directory size overflow")?;
+    let clip_dir_bytes = if has_clips {
+        4usize
+            .checked_add(
+                clip_payloads
+                    .len()
+                    .checked_mul(8)
+                    .context("umesh clip directory size overflow")?,
+            )
+            .context("umesh clip directory size overflow")?
+    } else {
+        0
+    };
     let payload_start = dir_offset
-        .checked_add(dir_bytes)
+        .checked_add(mesh_dir_bytes)
+        .and_then(|n| n.checked_add(clip_dir_bytes))
         .context("umesh payload start overflow")?;
     let mut total_size = payload_start;
-    for chunk in &compressed {
+    for chunk in &compressed_meshes {
+        total_size = total_size
+            .checked_add(chunk.len())
+            .context("umesh total size overflow")?;
+    }
+    for chunk in &unique_clip_chunks {
         total_size = total_size
             .checked_add(chunk.len())
             .context("umesh total size overflow")?;
@@ -1087,14 +1855,14 @@ fn encode_container(
     let mut out = Vec::with_capacity(total_size);
     out.extend_from_slice(UMESH_MAGIC);
     out.extend_from_slice(&UMESH_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&HEADER_FLAG_CODEC_TAGGED.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&main_file_id.to_le_bytes());
     out.extend_from_slice(&docs_len.to_le_bytes());
     out.extend_from_slice(&mesh_count.to_le_bytes());
     out.extend_from_slice(&compressed_docs);
 
     let mut cursor = payload_start;
-    for chunk in &compressed {
+    for chunk in &compressed_meshes {
         let off: u32 = cursor
             .try_into()
             .context("umesh payload offset exceeds 4 GiB")?;
@@ -1108,20 +1876,58 @@ fn encode_container(
             .checked_add(chunk.len())
             .context("umesh payload cursor overflow")?;
     }
-    for chunk in &compressed {
+
+    if has_clips {
+        let mut unique_entries: Vec<(u32, u32)> = Vec::with_capacity(unique_clip_chunks.len());
+        for chunk in &unique_clip_chunks {
+            let off: u32 = cursor
+                .try_into()
+                .context("umesh clip payload offset exceeds 4 GiB")?;
+            let len: u32 = chunk
+                .len()
+                .try_into()
+                .context("umesh compressed clip exceeds 4 GiB")?;
+            unique_entries.push((off, len));
+            cursor = cursor
+                .checked_add(chunk.len())
+                .context("umesh clip payload cursor overflow")?;
+        }
+        out.extend_from_slice(&clip_count.to_le_bytes());
+        for &unique_idx in &clip_to_unique {
+            let (off, len) = unique_entries[unique_idx];
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+    }
+
+    for chunk in &compressed_meshes {
+        out.extend_from_slice(chunk);
+    }
+    for chunk in &unique_clip_chunks {
         out.extend_from_slice(chunk);
     }
     Ok(out)
 }
 
 /// Encodes a model's binary document blob and per-mesh payloads (`UMB1` binary or JSON) into a
-/// `.umesh` v5 buffer for standalone disk/bundle storage (Deflate/LZ4HC docs + LZ4HC `UMB3`
+/// `.umesh` v6 buffer for standalone disk/bundle storage (Deflate/LZ4HC docs + LZ4HC `UMB3`
 /// geometry chunks for multi-GB/s runtime decode).
 pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, false)
+    encode_container(main_file_id, docs_blob, mesh_jsons, &[], false)
 }
 
-/// Encodes a model's binary document blob and per-mesh payloads into a `.umesh` v5 buffer for
+/// Encodes a model's binary document blob, per-mesh payloads (`UMB1` binary or JSON), and
+/// per-clip `UMC1` binary payloads into a `.umesh` v6 buffer for standalone disk/bundle storage.
+pub fn encode_with_clips(
+    main_file_id: i64,
+    docs_blob: &[u8],
+    mesh_jsons: &[Vec<u8>],
+    clip_payloads: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    encode_container(main_file_id, docs_blob, mesh_jsons, clip_payloads, false)
+}
+
+/// Encodes a model's binary document blob and per-mesh payloads into a `.umesh` v6 buffer for
 /// storage inside a DEFLATE-compressed archive (such as an Android APK): uses `UMB3` lossless
 /// geometry transforms with `CHUNK_CODEC_RAW` framing so APK ZIP DEFLATE compresses once without
 /// `DEFLATE(LZ4HC)` / `DEFLATE(DEFLATE)` double-compression or inner runtime decompression.
@@ -1130,7 +1936,20 @@ pub fn encode_for_zip_archive(
     docs_blob: &[u8],
     mesh_jsons: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, true)
+    encode_container(main_file_id, docs_blob, mesh_jsons, &[], true)
+}
+
+/// Encodes a model's binary document blob, per-mesh payloads, and per-clip `UMC1` payloads into
+/// a `.umesh` v6 buffer for storage inside a DEFLATE-compressed archive (such as an Android APK):
+/// uses `UMB3` + `UMC2` lossless transforms with `CHUNK_CODEC_RAW` framing so outer ZIP DEFLATE
+/// compresses once without double-compression.
+pub fn encode_for_zip_archive_with_clips(
+    main_file_id: i64,
+    docs_blob: &[u8],
+    mesh_jsons: &[Vec<u8>],
+    clip_payloads: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    encode_container(main_file_id, docs_blob, mesh_jsons, clip_payloads, true)
 }
 
 /// Returns true when `bytes` begins with the `.umesh` magic header.
@@ -1150,20 +1969,28 @@ fn parse_header_bytes(header: &[u8; HEADER_LEN], total_len: u64) -> Result<Heade
         bail!("invalid .umesh magic");
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if !matches!(version, 2 | 3 | 4 | UMESH_FORMAT_VERSION) {
+    if !matches!(version, 2 | 3 | 4 | 5 | UMESH_FORMAT_VERSION) {
         bail!("unsupported .umesh format version {version}");
     }
     let flags = u16::from_le_bytes([header[6], header[7]]);
+    if flags & HEADER_FLAG_HAS_CLIPS != 0 && version < 6 {
+        bail!("unsupported .umesh clip flag on format version {version}");
+    }
     let main_file_id = i64::from_le_bytes(header[8..16].try_into()?);
     let docs_len = u32::from_le_bytes(header[16..20].try_into()?) as usize;
     let mesh_count = u32::from_le_bytes(header[20..24].try_into()?) as usize;
     let dir_bytes = mesh_count
         .checked_mul(8)
         .context("umesh directory size overflow")?;
-    let dir_end = (HEADER_LEN as u64)
+    let mut dir_end = (HEADER_LEN as u64)
         .checked_add(docs_len as u64)
         .and_then(|n| n.checked_add(dir_bytes as u64))
         .context("umesh header size overflow")?;
+    if flags & HEADER_FLAG_HAS_CLIPS != 0 {
+        dir_end = dir_end
+            .checked_add(4)
+            .context("umesh clip header size overflow")?;
+    }
     if total_len < dir_end {
         bail!("truncated .umesh body");
     }
@@ -1588,6 +2415,191 @@ pub fn read_mesh_json_from_file(path: &Path, index: usize) -> Result<Vec<u8>> {
     } else {
         Ok(payload)
     }
+}
+
+fn unpack_clip_payload(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+    if raw.len() >= 4 && &raw[..4] == UMC2_MAGIC {
+        Ok(Some(unpack_umc2_to_umc1(raw)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn decompress_clip_chunk(flags: u16, compressed: &[u8], index: usize) -> Result<Vec<u8>> {
+    if flags & HEADER_FLAG_CODEC_TAGGED == 0 {
+        bail!(".umesh clip {index} requires codec-tagged framing");
+    }
+    if compressed.len() < 5 {
+        bail!("truncated .umesh codec-tagged clip {index}");
+    }
+    if compressed[4] == CHUNK_CODEC_RAW {
+        let uncompressed_len = u32::from_le_bytes(compressed[..4].try_into()?) as usize;
+        if uncompressed_len > MAX_DECOMPRESSED_CLIP_BYTES {
+            bail!(
+                ".umesh clip {index} uncompressed size {uncompressed_len} exceeds limit {MAX_DECOMPRESSED_CLIP_BYTES}"
+            );
+        }
+        let body = &compressed[5..];
+        if body.len() != uncompressed_len {
+            bail!(
+                ".umesh raw clip {index} length mismatch (expected {uncompressed_len}, got {})",
+                body.len()
+            );
+        }
+        return match unpack_clip_payload(body)? {
+            Some(unpacked) => Ok(unpacked),
+            None => Ok(body.to_vec()),
+        };
+    }
+    let raw = decompress_v4_chunk(
+        compressed,
+        MAX_DECOMPRESSED_CLIP_BYTES,
+        &format!("clip {index}"),
+    )?;
+    match unpack_clip_payload(&raw)? {
+        Some(unpacked) => Ok(unpacked),
+        None => Ok(raw),
+    }
+}
+
+/// Returns the number of binary animation clips stored in a `.umesh` buffer (`0` for v2–v5 or
+/// clip-less v6 containers).
+pub fn read_clip_count(bytes: &[u8]) -> Result<usize> {
+    let h = parse_header(bytes)?;
+    if h.flags & HEADER_FLAG_HAS_CLIPS == 0 {
+        return Ok(0);
+    }
+    let clip_off = HEADER_LEN + h.docs_len + h.mesh_count * 8;
+    let clip_count = u32::from_le_bytes(
+        bytes
+            .get(clip_off..clip_off + 4)
+            .context("truncated .umesh clip count")?
+            .try_into()?,
+    ) as usize;
+    let clip_dir_end = clip_off
+        .checked_add(4)
+        .and_then(|n| clip_count.checked_mul(8).and_then(|b| n.checked_add(b)))
+        .context("umesh clip directory overflow")?;
+    if bytes.len() < clip_dir_end {
+        bail!("truncated .umesh clip directory");
+    }
+    Ok(clip_count)
+}
+
+/// Reads the number of binary animation clips stored in a `.umesh` file on disk.
+pub fn read_clip_count_from_file(path: &Path) -> Result<usize> {
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header)?;
+    let h = parse_header_bytes(&header, total_len)?;
+    if h.flags & HEADER_FLAG_HAS_CLIPS == 0 {
+        return Ok(0);
+    }
+    let clip_off = (HEADER_LEN as u64) + (h.docs_len as u64) + (h.mesh_count as u64) * 8;
+    file.seek(SeekFrom::Start(clip_off))?;
+    let mut count_buf = [0u8; 4];
+    file.read_exact(&mut count_buf)?;
+    let clip_count = u32::from_le_bytes(count_buf) as usize;
+    let clip_dir_end = clip_off
+        .checked_add(4)
+        .and_then(|n| {
+            (clip_count as u64)
+                .checked_mul(8)
+                .and_then(|b| n.checked_add(b))
+        })
+        .context("umesh clip directory overflow")?;
+    if total_len < clip_dir_end {
+        bail!("truncated .umesh clip directory");
+    }
+    Ok(clip_count)
+}
+
+/// Decompresses and expands the `UMC1` binary clip curve payload for clip `index`.
+pub fn read_clip_payload(bytes: &[u8], index: usize) -> Result<Vec<u8>> {
+    let h = parse_header(bytes)?;
+    if h.flags & HEADER_FLAG_HAS_CLIPS == 0 {
+        bail!("no such clip {index} (umesh has 0 clip(s))");
+    }
+    let clip_off = HEADER_LEN + h.docs_len + h.mesh_count * 8;
+    let clip_count = u32::from_le_bytes(
+        bytes
+            .get(clip_off..clip_off + 4)
+            .context("truncated .umesh clip count")?
+            .try_into()?,
+    ) as usize;
+    let clip_dir_end = clip_off
+        .checked_add(4)
+        .and_then(|n| clip_count.checked_mul(8).and_then(|b| n.checked_add(b)))
+        .context("umesh clip directory overflow")?;
+    if bytes.len() < clip_dir_end {
+        bail!("truncated .umesh clip directory");
+    }
+    if index >= clip_count {
+        bail!("no such clip {index} (umesh has {clip_count} clip(s))");
+    }
+    let entry_off = clip_off + 4 + index * 8;
+    let off = u32::from_le_bytes(bytes[entry_off..entry_off + 4].try_into()?) as usize;
+    let len = u32::from_le_bytes(bytes[entry_off + 4..entry_off + 8].try_into()?) as usize;
+    let end = off.checked_add(len).context("umesh clip slice overflow")?;
+    let compressed = bytes
+        .get(off..end)
+        .context("truncated .umesh clip payload")?;
+    decompress_clip_chunk(h.flags, compressed, index)
+}
+
+/// Seeks directly to the v6 clip directory entry and returns the expanded `UMC1` binary clip
+/// curve payload for clip `index`.
+pub fn read_clip_payload_from_file(path: &Path, index: usize) -> Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let mut header = [0u8; HEADER_LEN];
+    file.read_exact(&mut header)?;
+    let h = parse_header_bytes(&header, total_len)?;
+    if h.flags & HEADER_FLAG_HAS_CLIPS == 0 {
+        bail!("no such clip {index} (umesh has 0 clip(s))");
+    }
+    let clip_off = (HEADER_LEN as u64) + (h.docs_len as u64) + (h.mesh_count as u64) * 8;
+    file.seek(SeekFrom::Start(clip_off))?;
+    let mut count_buf = [0u8; 4];
+    file.read_exact(&mut count_buf)?;
+    let clip_count = u32::from_le_bytes(count_buf) as usize;
+    let clip_dir_end = clip_off
+        .checked_add(4)
+        .and_then(|n| {
+            (clip_count as u64)
+                .checked_mul(8)
+                .and_then(|b| n.checked_add(b))
+        })
+        .context("umesh clip directory overflow")?;
+    if total_len < clip_dir_end {
+        bail!("truncated .umesh clip directory");
+    }
+    if index >= clip_count {
+        bail!("no such clip {index} (umesh has {clip_count} clip(s))");
+    }
+    if index > 0 {
+        file.seek(SeekFrom::Start(clip_off + 4 + (index as u64) * 8))?;
+    }
+    let mut entry = [0u8; 8];
+    file.read_exact(&mut entry)?;
+    let off = u32::from_le_bytes(entry[0..4].try_into()?) as u64;
+    let len = u32::from_le_bytes(entry[4..8].try_into()?) as usize;
+    if len > MAX_DECOMPRESSED_CLIP_BYTES.saturating_add(64) {
+        bail!(
+            ".umesh clip {index} stored chunk size {len} exceeds limit {MAX_DECOMPRESSED_CLIP_BYTES}"
+        );
+    }
+    let end = off
+        .checked_add(len as u64)
+        .context("umesh clip slice overflow")?;
+    if end > total_len {
+        bail!("truncated .umesh clip payload");
+    }
+    file.seek(SeekFrom::Start(off))?;
+    let mut compressed = vec![0u8; len];
+    file.read_exact(&mut compressed)?;
+    decompress_clip_chunk(h.flags, &compressed, index)
 }
 
 #[cfg(test)]
@@ -2299,5 +3311,409 @@ mod tests {
             unaligned.extend_from_slice(&0u32.to_le_bytes()); // blob_count
             assert!(unpack_umb3_to_umb1(&unaligned).is_err());
         }
+    }
+
+    fn build_umc1_curve_fixture() -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn push_f32s(out: &mut Vec<u8>, vals: &[f32]) {
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let mut umc1 = Vec::new();
+        umc1.extend_from_slice(UMC1_MAGIC);
+        umc1.extend_from_slice(&10u32.to_le_bytes()); // 10 records covering all modes & edge cases
+
+        let n_frames = 60usize;
+        let times: Vec<f32> = (0..n_frames).map(|i| i as f32 / 30.0).collect();
+
+        // 0: Constant Position (60 keys, identical value, +0.0 slopes -> CURVE_FLAG_CONSTANT)
+        umc1.push(CURVE_KIND_POSITION);
+        push_str(&mut umc1, "Root/Hips/Spine");
+        umc1.extend_from_slice(&(n_frames as u32).to_le_bytes());
+        for &t in &times {
+            push_f32s(
+                &mut umc1,
+                &[t, 0.25, 1.5, -0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            );
+        }
+
+        // 1: Constant-looking Position with -0.0 slope (MUST NOT collapse to CURVE_FLAG_CONSTANT)
+        umc1.push(CURVE_KIND_POSITION);
+        push_str(&mut umc1, "Root/Hips/NegZeroSlope");
+        umc1.extend_from_slice(&2u32.to_le_bytes());
+        for &t in &[0.0f32, 0.5] {
+            push_f32s(
+                &mut umc1,
+                &[t, 1.0, 2.0, 3.0, -0.0, 0.0, 0.0, -0.0, 0.0, 0.0],
+            );
+        }
+
+        // 2: Position with +0.0 vs -0.0 values (MUST NOT collapse to constant)
+        umc1.push(CURVE_KIND_POSITION);
+        push_str(&mut umc1, "Root/Hips/SignedZeroVal");
+        umc1.extend_from_slice(&2u32.to_le_bytes());
+        push_f32s(
+            &mut umc1,
+            &[0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        push_f32s(
+            &mut umc1,
+            &[1.0, -0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+
+        // 3: Symmetric-slope Rotation (60 keys, smooth animated quaternion -> CURVE_FLAG_SYMMETRIC_SLOPES)
+        umc1.push(CURVE_KIND_ROTATION);
+        push_str(&mut umc1, "Root/Hips/Spine");
+        umc1.extend_from_slice(&(n_frames as u32).to_le_bytes());
+        for (i, &t) in times.iter().enumerate() {
+            let a = i as f32 * 0.05;
+            let (s, c) = (a * 0.5).sin_cos();
+            let ds = 0.5 * c * 0.05;
+            let dc = -0.5 * s * 0.05;
+            push_f32s(
+                &mut umc1,
+                &[t, 0.0, s, 0.0, c, 0.0, ds, 0.0, dc, 0.0, ds, 0.0, dc],
+            );
+        }
+
+        // 4: Asymmetric-slope Rotation with NaN bit pattern & -0.0 (flags = 0)
+        umc1.push(CURVE_KIND_ROTATION);
+        push_str(&mut umc1, "Root/Hips/Asym");
+        umc1.extend_from_slice(&3u32.to_le_bytes());
+        let nan_payload = f32::from_bits(0x7fc0_4321);
+        push_f32s(
+            &mut umc1,
+            &[
+                0.0,
+                nan_payload,
+                -0.0,
+                0.5,
+                1.0,
+                0.1,
+                -0.0,
+                0.3,
+                0.4,
+                -0.1,
+                0.0,
+                0.6,
+                0.7,
+            ],
+        );
+        push_f32s(
+            &mut umc1,
+            &[
+                0.5, 0.2, 0.3, 0.4, 0.8, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2,
+            ],
+        );
+        push_f32s(
+            &mut umc1,
+            &[
+                1.0, 0.0, 0.0, 0.0, 1.0, -0.2, -0.3, -0.4, -0.5, 0.2, 0.3, 0.4, 0.5,
+            ],
+        );
+
+        // 5: Zero-slope non-constant Scale (CURVE_FLAG_ZERO_SLOPES)
+        umc1.push(CURVE_KIND_SCALE);
+        push_str(&mut umc1, "Root/Hips/Spine");
+        umc1.extend_from_slice(&4u32.to_le_bytes());
+        for i in 0..4 {
+            let s = 1.0 + i as f32 * 0.25;
+            push_f32s(
+                &mut umc1,
+                &[i as f32 * 0.2, s, s, s, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            );
+        }
+
+        // 6: 0-key Scale (edge case: empty curve)
+        umc1.push(CURVE_KIND_SCALE);
+        push_str(&mut umc1, "Root/Empty");
+        umc1.extend_from_slice(&0u32.to_le_bytes());
+
+        // 7: 1-key Float curve
+        umc1.push(CURVE_KIND_FLOAT);
+        push_str(&mut umc1, "Mesh");
+        push_str(&mut umc1, "blendShape.Blink");
+        umc1.extend_from_slice(&137i32.to_le_bytes());
+        umc1.extend_from_slice(&1u32.to_le_bytes());
+        push_f32s(&mut umc1, &[0.25, 100.0, 0.0, 0.0]);
+
+        // 8: Animated Float curve with asymmetric slopes
+        umc1.push(CURVE_KIND_FLOAT);
+        push_str(&mut umc1, "Mesh");
+        push_str(&mut umc1, "blendShape.Smile");
+        umc1.extend_from_slice(&137i32.to_le_bytes());
+        umc1.extend_from_slice(&3u32.to_le_bytes());
+        push_f32s(&mut umc1, &[0.0, 0.0, 0.0, 50.0]);
+        push_f32s(&mut umc1, &[0.5, 80.0, 120.0, -40.0]);
+        push_f32s(&mut umc1, &[1.0, 20.0, -90.0, 0.0]);
+
+        // 9: Parameter curve (all 8 per-key fields + pre/post infinity)
+        umc1.push(CURVE_KIND_PARAMETER);
+        push_str(&mut umc1, "");
+        push_str(&mut umc1, "FootstepWeight");
+        umc1.extend_from_slice(&95i32.to_le_bytes());
+        umc1.extend_from_slice(&1i32.to_le_bytes()); // pre_infinity = Loop
+        umc1.extend_from_slice(&0i32.to_le_bytes()); // post_infinity = PingPong
+        umc1.extend_from_slice(&2u32.to_le_bytes());
+        push_f32s(&mut umc1, &[0.0, 0.0, 0.0, 1.5]);
+        umc1.extend_from_slice(&136i32.to_le_bytes()); // tangent_mode
+        umc1.extend_from_slice(&3i32.to_le_bytes()); // weighted_mode
+        push_f32s(&mut umc1, &[0.33333334, 0.5]);
+        push_f32s(&mut umc1, &[1.0, 1.0, -1.5, 0.0]);
+        umc1.extend_from_slice(&68i32.to_le_bytes());
+        umc1.extend_from_slice(&1i32.to_le_bytes());
+        push_f32s(&mut umc1, &[0.25, 0.33333334]);
+
+        umc1
+    }
+
+    #[test]
+    fn umesh_v6_umc2_round_trips_bit_exact_and_deduplicates_clips() {
+        let rich_clip = build_umc1_curve_fixture();
+        let empty_clip = [UMC1_MAGIC.as_slice(), &0u32.to_le_bytes()].concat();
+
+        // Direct UMC1 -> UMC2 -> UMC1 bit-exact round-trip + compression check.
+        let umc2 = pack_umc1_to_umc2(&rich_clip).expect("pack rich UMC1 to UMC2");
+        assert_eq!(&umc2[..4], UMC2_MAGIC);
+        assert!(
+            umc2.len() < rich_clip.len() * 65 / 100,
+            "expected UMC2 ({}) < 65% of UMC1 ({})",
+            umc2.len(),
+            rich_clip.len()
+        );
+        assert_eq!(
+            unpack_umc2_to_umc1(&umc2).unwrap(),
+            rich_clip,
+            "UMC2 -> UMC1 must be bit-for-bit identical (including -0.0 and NaN payloads)"
+        );
+
+        let empty_umc2 = pack_umc1_to_umc2(&empty_clip).expect("pack empty UMC1");
+        assert_eq!(unpack_umc2_to_umc1(&empty_umc2).unwrap(), empty_clip);
+
+        // Container with 4 clips where 3 share identical take data (e.g. partial-take humanoid
+        // clips): clip_dir must deduplicate them to the exact same (off, len).
+        let clips = vec![
+            rich_clip.clone(),
+            rich_clip.clone(),
+            empty_clip.clone(),
+            rich_clip.clone(),
+        ];
+        for for_zip in [false, true] {
+            let one_clip_container = if for_zip {
+                encode_for_zip_archive_with_clips(100, b"UYB2", &[], &[rich_clip.clone()]).unwrap()
+            } else {
+                encode_with_clips(100, b"UYB2", &[], &[rich_clip.clone()]).unwrap()
+            };
+            let multi_clip_container = if for_zip {
+                encode_for_zip_archive_with_clips(100, b"UYB2", &[], &clips).unwrap()
+            } else {
+                encode_with_clips(100, b"UYB2", &[], &clips).unwrap()
+            };
+
+            // Adding 2 exact duplicates + 1 empty clip should add only directory entries + tiny
+            // empty clip, NOT 2x rich_clip payload.
+            assert!(
+                multi_clip_container.len() < one_clip_container.len() + 128,
+                "duplicate clips must be deduplicated in clip directory ({} vs {})",
+                multi_clip_container.len(),
+                one_clip_container.len()
+            );
+
+            assert_eq!(read_clip_count(&multi_clip_container).unwrap(), 4);
+            for (idx, expected) in clips.iter().enumerate() {
+                assert_eq!(
+                    read_clip_payload(&multi_clip_container, idx).unwrap(),
+                    *expected,
+                    "for_zip={for_zip} clip[{idx}] in-memory mismatch"
+                );
+            }
+            assert!(read_clip_payload(&multi_clip_container, 4).is_err());
+
+            // Verify clip_dir entries 0, 1, 3 share identical (off, len).
+            let docs_len =
+                u32::from_le_bytes(multi_clip_container[16..20].try_into().unwrap()) as usize;
+            let clip_dir = HEADER_LEN + docs_len + 4;
+            let entry = |i: usize| -> (u32, u32) {
+                let off = u32::from_le_bytes(
+                    multi_clip_container[clip_dir + i * 8..clip_dir + i * 8 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                let len = u32::from_le_bytes(
+                    multi_clip_container[clip_dir + i * 8 + 4..clip_dir + i * 8 + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                (off, len)
+            };
+            assert_eq!(entry(0), entry(1));
+            assert_eq!(entry(0), entry(3));
+            assert_ne!(entry(0), entry(2));
+
+            // Verify O(1) disk seek reader.
+            let tmp = std::env::temp_dir().join(format!(
+                "unbound_umesh_v6_clips_{}_{}.umesh",
+                std::process::id(),
+                u8::from(for_zip)
+            ));
+            std::fs::write(&tmp, &multi_clip_container).unwrap();
+            assert_eq!(read_clip_count_from_file(&tmp).unwrap(), 4);
+            for (idx, expected) in clips.iter().enumerate() {
+                assert_eq!(
+                    read_clip_payload_from_file(&tmp, idx).unwrap(),
+                    *expected,
+                    "for_zip={for_zip} clip[{idx}] file-seek mismatch"
+                );
+            }
+            assert!(read_clip_payload_from_file(&tmp, 4).is_err());
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[test]
+    fn umesh_v6_reads_legacy_v5_containers_and_rejects_corrupt_umc2() {
+        // Legacy v5 container (version = 5, HEADER_FLAG_CODEC_TAGGED, no clip section).
+        let mesh = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: &[[0.0, 0.0, 1.0]; 3],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: br#"{"name":"LegacyV5","vertexCount":3}"#,
+        })
+        .unwrap();
+        let mut v5 = encode(4300000, b"UYB2_v5", &[mesh.clone()]).unwrap();
+        v5[4..6].copy_from_slice(&5u16.to_le_bytes());
+        assert_eq!(read_docs_blob(&v5).unwrap(), b"UYB2_v5");
+        assert_eq!(read_mesh_payload(&v5, 0).unwrap(), mesh);
+        assert_eq!(read_clip_count(&v5).unwrap(), 0);
+        assert!(read_clip_payload(&v5, 0).is_err());
+
+        // Setting HEADER_FLAG_HAS_CLIPS on a v5 header must be rejected.
+        let mut bad_v5 = v5.clone();
+        bad_v5[6..8]
+            .copy_from_slice(&(HEADER_FLAG_CODEC_TAGGED | HEADER_FLAG_HAS_CLIPS).to_le_bytes());
+        assert!(read_docs_blob(&bad_v5).is_err());
+
+        // Corrupt UMC2 inputs must fail cleanly without OOM/panic.
+        assert!(unpack_umc2_to_umc1(b"BAD!").is_err());
+        assert!(unpack_umc2_to_umc1(b"UMC2").is_err());
+
+        // Huge string_count on tiny buffer.
+        let mut huge_str = UMC2_MAGIC.to_vec();
+        write_varint_u32(999_999, &mut huge_str);
+        assert!(unpack_umc2_to_umc1(&huge_str).is_err());
+
+        // Huge time_table_count on tiny buffer.
+        let mut huge_tt = UMC2_MAGIC.to_vec();
+        write_varint_u32(0, &mut huge_tt);
+        write_varint_u32(999_999, &mut huge_tt);
+        assert!(unpack_umc2_to_umc1(&huge_tt).is_err());
+
+        // Non-4-aligned time table byte length.
+        let mut bad_tt_len = UMC2_MAGIC.to_vec();
+        write_varint_u32(0, &mut bad_tt_len);
+        write_varint_u32(1, &mut bad_tt_len);
+        bad_tt_len.push(ATTR_MODE_STRIDE4);
+        bad_tt_len.extend_from_slice(&3u32.to_le_bytes());
+        bad_tt_len.extend_from_slice(&[0u8; 3]);
+        assert!(unpack_umc2_to_umc1(&bad_tt_len).is_err());
+
+        // Trailing bytes after valid empty UMC2.
+        let mut trailing =
+            pack_umc1_to_umc2(&[UMC1_MAGIC.as_slice(), &0u32.to_le_bytes()].concat()).unwrap();
+        trailing.push(0xFF);
+        assert!(unpack_umc2_to_umc1(&trailing).is_err());
+
+        // Invalid curve flag combination (CONSTANT | SYMMETRIC).
+        let mut bad_flags = UMC2_MAGIC.to_vec();
+        write_varint_u32(1, &mut bad_flags); // 1 string
+        write_varint_u32(1, &mut bad_flags);
+        bad_flags.push(b'a');
+        write_varint_u32(1, &mut bad_flags); // 1 time table (1 key)
+        bad_flags.push(ATTR_MODE_STRIDE4);
+        bad_flags.extend_from_slice(&4u32.to_le_bytes());
+        bad_flags.extend_from_slice(&0.0f32.to_le_bytes());
+        write_varint_u32(1, &mut bad_flags); // 1 record
+        bad_flags.push(CURVE_KIND_POSITION);
+        write_varint_u32(0, &mut bad_flags); // path_idx
+        write_varint_u32(0, &mut bad_flags); // time_idx
+        bad_flags.push(CURVE_FLAG_CONSTANT | CURVE_FLAG_SYMMETRIC_SLOPES);
+        bad_flags.extend_from_slice(&[0u8; 12]);
+        assert!(unpack_umc2_to_umc1(&bad_flags).is_err());
+
+        // Out-of-bounds clip directory count.
+        let mut bad_clip_dir = encode_with_clips(
+            1,
+            b"UYB2",
+            &[],
+            &[[UMC1_MAGIC.as_slice(), &0u32.to_le_bytes()].concat()],
+        )
+        .unwrap();
+        let docs_len = u32::from_le_bytes(bad_clip_dir[16..20].try_into().unwrap()) as usize;
+        bad_clip_dir[HEADER_LEN + docs_len..HEADER_LEN + docs_len + 4]
+            .copy_from_slice(&100_000u32.to_le_bytes());
+        assert!(read_clip_count(&bad_clip_dir).is_err());
+        assert!(read_clip_payload(&bad_clip_dir, 0).is_err());
+    }
+
+    #[test]
+    fn umb3_extracts_blendshape_vertices_normals_tangents_with_3_components() {
+        let n_verts = 512usize;
+        let mut dv = Vec::with_capacity(n_verts * 12);
+        let mut dn = Vec::with_capacity(n_verts * 12);
+        let mut dt = Vec::with_capacity(n_verts * 12);
+        for i in 0..n_verts {
+            let t = i as f32 * 0.002;
+            for f in [t, t * 0.5, -t * 0.25] {
+                dv.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.0f32, 0.01 * (i % 16) as f32, 0.0] {
+                dn.extend_from_slice(&f.to_le_bytes());
+            }
+            for f in [0.005 * (i % 8) as f32, 0.0, 0.0] {
+                dt.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let meta = serde_json::json!({
+            "name": "BlendShapeMesh",
+            "vertexCount": n_verts,
+            "blendShapes": [{
+                "name": "Smile",
+                "frames": [{
+                    "weight": 100.0,
+                    "vertices": encode_base64_standard(&dv),
+                    "normals": encode_base64_standard(&dn),
+                    "tangents": encode_base64_standard(&dt)
+                }]
+            }]
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let (_template, blobs) = extract_meta_b64_blobs(&meta_bytes);
+        assert_eq!(blobs.len(), 3);
+        assert!(
+            blobs.iter().all(|b| b.comps == 3),
+            "mesh_meta_json blendshape keys vertices/normals/tangents must use comps=3, got {:?}",
+            blobs.iter().map(|b| b.comps).collect::<Vec<_>>()
+        );
+
+        let umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[[0.0, 0.0, 0.0]; 3],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: &meta_bytes,
+        })
+        .unwrap();
+        let container = encode_for_zip_archive(4300000, b"UYB2", &[umb1.clone()]).unwrap();
+        assert_eq!(read_mesh_payload(&container, 0).unwrap(), umb1);
     }
 }

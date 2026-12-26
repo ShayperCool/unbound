@@ -4,7 +4,7 @@
 //! `.prefab` file; and the geometry of its meshes, which the Mesh documents only point at.
 use crate::render_protocol::{SubMeshPacket, Vector3, Vector4, owned};
 use base64::Engine as _;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value as Json, json};
 use unbound_assets::{
     ImportedModel,
@@ -110,7 +110,7 @@ fn doc(class_id: i32, file_id: i64, type_name: &str, body: Value) -> Document {
 /// The documents of a model's prefab. `path` is the model's asset path; `db` finds the textures
 /// and external materials its materials name.
 pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) -> Vec<Document> {
-    documents_inner(guid, path, model, db, false, None)
+    documents_inner(guid, path, model, db, false, false, None, None)
 }
 
 /// Like [`documents`], but emits lightweight metadata stubs for model `AnimationClip` sub-assets
@@ -122,7 +122,34 @@ pub fn documents_for_runtime(
     model: &ImportedModel,
     db: &AssetDb,
 ) -> Vec<Document> {
-    documents_inner(guid, path, model, db, true, None)
+    documents_inner(guid, path, model, db, true, false, None, None)
+}
+
+/// Like [`documents_for_runtime`], but tailored for standalone `.umesh` v6 containers:
+/// - Omits Editor-only `__preview__<take>` clips (`clip.preview == true`) unless referenced by a
+///   non-preview clip's `additive_reference.clip`.
+/// - Emits deferred `AnimationClip` metadata stubs (`m_UnboundModel` = 32-char lowercase model
+///   GUID, `m_UnboundClip` = dense index into the returned `UMC1` binary clip payloads).
+/// - Returns `(docs, clip_payloads)` where `clip_payloads[i]` is the canonical `UMC1` binary curve
+///   payload for the kept clip whose stub carries `m_UnboundClip == i`.
+pub fn documents_and_clips_for_umesh(
+    guid: Guid,
+    path: &str,
+    model: &ImportedModel,
+    db: &AssetDb,
+) -> (Vec<Document>, Vec<Vec<u8>>) {
+    let mut clip_payloads = Vec::new();
+    let docs = documents_inner(
+        guid,
+        path,
+        model,
+        db,
+        true,
+        true,
+        Some(&mut clip_payloads),
+        None,
+    );
+    (docs, clip_payloads)
 }
 
 /// Like [`documents`], but writes every `Mesh` sub-asset in Unity's serialized mesh layout
@@ -143,6 +170,8 @@ pub fn documents_for_bundle(
         model,
         db,
         false,
+        false,
+        None,
         Some((res_s_internal, res_s_buf)),
     )
 }
@@ -462,12 +491,15 @@ fn serialized_mesh_body_for_bundle(
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn documents_inner(
     guid: Guid,
     path: &str,
     model: &ImportedModel,
     db: &AssetDb,
     defer_clips: bool,
+    strip_unreferenced_previews: bool,
+    mut clip_payloads_out: Option<&mut Vec<Vec<u8>>>,
     mut bundle_stream: Option<(&str, &mut Vec<u8>)>,
 ) -> Vec<Document> {
     let mut docs = Vec::with_capacity(
@@ -623,10 +655,26 @@ fn documents_inner(
         && model.avatar.is_none()
         && model.human_description.is_some())
     .then(|| map(avatar_body(model, false)));
+    let referenced_previews: FxHashSet<i64> = if strip_unreferenced_previews {
+        model
+            .clips
+            .iter()
+            .filter(|c| !c.preview)
+            .filter_map(|c| c.additive_reference.clip)
+            .collect()
+    } else {
+        FxHashSet::default()
+    };
     // Cache parsed AvatarMask assets by GUID across clips on this model so shared masks are read
     // and YAML-parsed once while still warning per clip on missing masks.
     let mut mask_cache: FxHashMap<&str, Option<Vec<(String, f32)>>> = FxHashMap::default();
     for (clip_index, clip) in model.clips.iter().enumerate() {
+        if strip_unreferenced_previews
+            && clip.preview
+            && !referenced_previews.contains(&clip.file_id.id)
+        {
+            continue;
+        }
         let mask: Option<&[(String, f32)]> = match &clip.mask {
             ClipMask::Asset { guid, .. } => {
                 let entry = mask_cache
@@ -656,8 +704,15 @@ fn documents_inner(
                 clip.name
             );
         }
+        let deferred_index = if let Some(out_clips) = clip_payloads_out.as_deref_mut() {
+            let idx = out_clips.len();
+            out_clips.push(encode_clip_curves_binary(clip, mask));
+            idx
+        } else {
+            clip_index
+        };
         let mut document = if defer_clips {
-            clip_document_inner(clip, mask, Some((&guid_text, clip_index)))
+            clip_document_inner(clip, mask, Some((&guid_text, deferred_index)))
         } else {
             clip_document(clip, mask)
         };

@@ -1985,6 +1985,22 @@ impl StandalonePack {
         String::from_utf8(json_bytes).context("model-mesh UTF-8")
     }
 
+    pub(crate) fn rpc_model_clip_curves(&self, request: &str) -> Result<Vec<u8>> {
+        #[derive(Deserialize)]
+        struct Req {
+            guid: String,
+            #[serde(default)]
+            index: usize,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let guid = r.guid.trim();
+        let asset = self
+            .asset_by_guid(guid)
+            .with_context(|| format!("model-clip-curves: no asset {guid}"))?;
+        let file = self.data_dir.join(&asset.pack_path);
+        unbound_bundle::umesh::read_clip_payload_from_file(&file, r.index)
+    }
+
     fn rpc_upload_model_mesh(&self, request: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Req {
@@ -3494,6 +3510,169 @@ mod tests {
         })
         .to_string();
         assert!(pack.rpc_sprite_geometry(&inline_req).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_pack_resolves_deferred_model_clip_curves_from_umesh_v6() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, FileId, ImportedModel, Key, ModelClip,
+            ModelSettings, NodeCurves,
+        };
+        use unbound_yaml::Guid;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_standalone_pack_clip_curves_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets/Assets/Models")).unwrap();
+
+        let guid_str = "0123456789abcdef0123456789abcdef";
+        let guid = Guid::parse(guid_str).unwrap();
+        let clip = ModelClip {
+            name: "Run".into(),
+            file_id: FileId {
+                id: 7400000,
+                source: FileIdSource::Fixed,
+            },
+            legacy: false,
+            sample_rate: 30.0,
+            take_start: 0.0,
+            length: 0.5,
+            wrap_mode: 0,
+            loop_time: true,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            curves: vec![NodeCurves {
+                path: "Root/Hips".into(),
+                positions: vec![
+                    Key {
+                        time: 0.0,
+                        value: [0.0, 1.0, 0.0],
+                    },
+                    Key {
+                        time: 0.5,
+                        value: [0.0, 1.0, 0.0],
+                    },
+                ],
+                rotations: vec![
+                    Key {
+                        time: 0.0,
+                        value: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    Key {
+                        time: 0.5,
+                        value: [0.0, 0.70710677, 0.0, 0.70710677],
+                    },
+                ],
+                scales: Vec::new(),
+                position_slopes: Vec::new(),
+                rotation_slopes: Vec::new(),
+                scale_slopes: Vec::new(),
+            }],
+            floats: Vec::new(),
+            events: Vec::new(),
+            parameters: Vec::new(),
+            mask: ClipMask::None,
+            additive_reference: AdditiveReference::default(),
+            settings: ClipSettings::default(),
+            preview: false,
+            smooth: true,
+            human_key_reduction: None,
+            human_transforms: None,
+            human_transform_channels: Vec::new(),
+            human_parts_off: 0,
+            human_clip_range: None,
+        };
+        let model = ImportedModel {
+            name: "Runner".into(),
+            settings: ModelSettings::read(&unbound_yaml::Value::Null),
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![clip],
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+
+        let db = unbound_project::AssetDb::default();
+        let (docs, clip_payloads) = crate::models::documents_and_clips_for_umesh(
+            guid,
+            "Assets/Models/Runner.fbx",
+            &model,
+            &db,
+        );
+        assert_eq!(clip_payloads.len(), 1);
+        let clip_doc = docs.iter().find(|d| d.class_id == 74).unwrap();
+        assert_eq!(
+            clip_doc.body.get("m_UnboundModel").and_then(|v| v.as_str()),
+            Some(guid_str)
+        );
+        assert_eq!(
+            clip_doc.body.get("m_UnboundClip").and_then(|v| v.as_str()),
+            Some("0")
+        );
+
+        let docs_blob = unbound_scene::encode_documents(&docs);
+        let umesh_bytes =
+            unbound_bundle::umesh::encode_with_clips(7400000, &docs_blob, &[], &clip_payloads)
+                .unwrap();
+        let pack_path = "assets/Assets/Models/Runner.fbx.umesh";
+        fs::write(dir.join(pack_path), &umesh_bytes).unwrap();
+
+        let index = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".to_string(),
+            scenes: Vec::new(),
+            assets: vec![DesktopPackedAsset {
+                guid: guid_str.to_string(),
+                unity_path: "Assets/Models/Runner.fbx".to_string(),
+                pack_path: pack_path.to_string(),
+                kind: "model".to_string(),
+                main_file_id: 7400000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            }],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: Default::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_string_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let pack = StandalonePack::open(&dir, None).unwrap();
+        let req = json!({ "guid": guid_str.to_ascii_uppercase(), "index": 0 }).to_string();
+        let decoded = pack.rpc_model_clip_curves(&req).unwrap();
+        assert_eq!(decoded, clip_payloads[0]);
+        assert!(
+            pack.rpc_model_clip_curves(&json!({ "guid": guid_str, "index": 1 }).to_string())
+                .is_err()
+        );
+        assert!(
+            pack.rpc_model_clip_curves(
+                &json!({ "guid": "ffffffffffffffffffffffffffffffff", "index": 0 }).to_string()
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

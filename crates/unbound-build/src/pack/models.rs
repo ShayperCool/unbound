@@ -30,9 +30,10 @@ pub(crate) fn encode_imported_model_umesh(
     encode_imported_model_umesh_with_mode(guid, unity_path, imported, db, skip_if_empty_docs, false)
 }
 
-/// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v5 container
-/// (`CHUNK_CODEC_RAW` + lossless `UMB3`) so enclosing APK ZIP DEFLATE compresses once without
-/// `DEFLATE(LZ4HC)` double-compression or extra runtime decompression passes.
+/// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v6 container
+/// (`CHUNK_CODEC_RAW` + lossless `UMB3` + `UMC2` deferred clips with unreferenced preview clips
+/// stripped) so enclosing APK ZIP DEFLATE compresses once without `DEFLATE(LZ4HC)`
+/// double-compression or extra runtime decompression passes.
 pub(crate) fn encode_imported_model_umesh_for_zip_archive(
     guid: Guid,
     unity_path: &str,
@@ -51,7 +52,8 @@ fn encode_imported_model_umesh_with_mode(
     skip_if_empty_docs: bool,
     for_zip_archive: bool,
 ) -> Result<Option<EncodedUmesh>> {
-    let docs = unbound_runtime::models::documents(guid, unity_path, imported, db);
+    let (docs, clip_payloads) =
+        unbound_runtime::models::documents_and_clips_for_umesh(guid, unity_path, imported, db);
     if skip_if_empty_docs && docs.is_empty() {
         return Ok(None);
     }
@@ -81,9 +83,19 @@ fn encode_imported_model_umesh_with_mode(
         mesh_payloads.push(payload);
     }
     let bytes = if for_zip_archive {
-        unbound_bundle::umesh::encode_for_zip_archive(main_file_id, &docs_blob, &mesh_payloads)?
+        unbound_bundle::umesh::encode_for_zip_archive_with_clips(
+            main_file_id,
+            &docs_blob,
+            &mesh_payloads,
+            &clip_payloads,
+        )?
     } else {
-        unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?
+        unbound_bundle::umesh::encode_with_clips(
+            main_file_id,
+            &docs_blob,
+            &mesh_payloads,
+            &clip_payloads,
+        )?
     };
     Ok(Some(EncodedUmesh {
         main_file_id,
@@ -198,5 +210,266 @@ mod tests {
                 unbound_bundle::umesh::read_mesh_payload(&encoded.bytes, i).expect("mesh payload")
             );
         }
+    }
+
+    #[test]
+    fn encode_imported_model_umesh_v6_strips_unreferenced_previews_and_shrinks_animated_models() {
+        use std::io::Write as _;
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, FileId, ImportedModel, Key, ModelClip,
+            ModelSettings, NodeCurves,
+        };
+
+        fn deflate6(bytes: &[u8]) -> Vec<u8> {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap()
+        }
+
+        // Build a synthetic 24-bone, 60-frame Humanoid-style animated model with:
+        // - Constant Position & Scale tracks on every bone (typical of Humanoid clips).
+        // - Smooth animated Rotation tracks on every bone.
+        // - An unreferenced `__preview__TakeMain` clip (MUST be stripped).
+        // - A referenced `__preview__TakeAdditive` clip referenced by `additive_reference.clip`
+        //   (MUST be kept!).
+        // - Two partial-take clips sharing identical take curves (deduplicated in v6 clip_dir).
+        let n_bones = 24usize;
+        let n_frames = 60usize;
+        let make_curves = |phase_offset: f32| -> Vec<NodeCurves> {
+            (0..n_bones)
+                .map(|b| {
+                    let mut positions = Vec::with_capacity(n_frames);
+                    let mut rotations = Vec::with_capacity(n_frames);
+                    let mut scales = Vec::with_capacity(n_frames);
+                    for f in 0..n_frames {
+                        let t = f as f32 / 30.0;
+                        positions.push(Key {
+                            time: t,
+                            value: [0.0, 0.1 * (b as f32 + 1.0), 0.0],
+                        });
+                        let angle = (t * 2.0 + b as f32 * 0.2 + phase_offset).sin() * 0.4;
+                        let (s, c) = (angle * 0.5).sin_cos();
+                        rotations.push(Key {
+                            time: t,
+                            value: [0.0, s, 0.0, c],
+                        });
+                        scales.push(Key {
+                            time: t,
+                            value: [1.0, 1.0, 1.0],
+                        });
+                    }
+                    NodeCurves {
+                        path: format!("Root/Hips/Spine/Bone_{b:02}"),
+                        positions,
+                        rotations,
+                        scales,
+                        position_slopes: Vec::new(),
+                        rotation_slopes: Vec::new(),
+                        scale_slopes: Vec::new(),
+                    }
+                })
+                .collect()
+        };
+
+        let main_curves = make_curves(0.0);
+        let add_curves = make_curves(1.5);
+
+        let make_clip = |name: &str,
+                         file_id: i64,
+                         preview: bool,
+                         curves: Vec<NodeCurves>,
+                         additive_clip: Option<i64>| {
+            ModelClip {
+                name: name.into(),
+                file_id: FileId {
+                    id: file_id,
+                    source: FileIdSource::Fixed,
+                },
+                legacy: false,
+                sample_rate: 30.0,
+                take_start: 0.0,
+                length: (n_frames - 1) as f32 / 30.0,
+                wrap_mode: 0,
+                loop_time: true,
+                loop_blend: false,
+                cycle_offset: 0.0,
+                curves,
+                floats: Vec::new(),
+                events: Vec::new(),
+                parameters: Vec::new(),
+                mask: ClipMask::None,
+                additive_reference: AdditiveReference {
+                    enabled: additive_clip.is_some(),
+                    clip: additive_clip,
+                    time: 0.0,
+                },
+                settings: ClipSettings::default(),
+                preview,
+                smooth: true,
+                human_key_reduction: None,
+                human_transforms: None,
+                human_transform_channels: Vec::new(),
+                human_parts_off: 0,
+                human_clip_range: None,
+            }
+        };
+
+        let unref_preview_id = 7400000i64;
+        let ref_preview_id = 7400002i64;
+        let idle_id = 7400004i64;
+        let walk_id = 7400006i64;
+        let additive_id = 7400008i64;
+
+        let model = ImportedModel {
+            name: "RiggedChar".to_string(),
+            settings: ModelSettings::read(&unbound_yaml::Value::Null),
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![
+                make_clip(
+                    "__preview__TakeMain",
+                    unref_preview_id,
+                    true,
+                    main_curves.clone(),
+                    None,
+                ),
+                make_clip(
+                    "__preview__TakeAdditive",
+                    ref_preview_id,
+                    true,
+                    add_curves.clone(),
+                    None,
+                ),
+                // Two partial-take clips sharing identical full-take curves -> deduplicated.
+                make_clip("Idle", idle_id, false, main_curves.clone(), None),
+                make_clip("Walk", walk_id, false, main_curves, None),
+                make_clip(
+                    "AimAdditive",
+                    additive_id,
+                    false,
+                    add_curves,
+                    Some(ref_preview_id),
+                ),
+            ],
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+
+        let guid = Guid::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let db = unbound_project::AssetDb::default();
+
+        // Baseline: eager UYB2 docs inside v5/raw container (all clips serialized as YAML maps).
+        let eager_docs =
+            unbound_runtime::models::documents(guid, "Assets/RiggedChar.fbx", &model, &db);
+        let eager_docs_blob = unbound_scene::encode_documents(&eager_docs);
+        let eager_umesh_zip =
+            unbound_bundle::umesh::encode_for_zip_archive(idle_id, &eager_docs_blob, &[]).unwrap();
+        let eager_deflate_len = deflate6(&eager_umesh_zip).len();
+
+        // New v6 + UMC2 + preview-stripped containers (both ZIP-archive and disk modes).
+        let v6_zip = encode_imported_model_umesh_for_zip_archive(
+            guid,
+            "Assets/RiggedChar.fbx",
+            &model,
+            &db,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let v6_disk =
+            encode_imported_model_umesh(guid, "Assets/RiggedChar.fbx", &model, &db, false)
+                .unwrap()
+                .unwrap();
+        let v6_zip_deflate_len = deflate6(&v6_zip.bytes).len();
+
+        // 1. Preview stripping contract: unreferenced preview omitted, referenced preview kept.
+        let clip_docs: Vec<&unbound_yaml::Document> =
+            v6_zip.docs.iter().filter(|d| d.class_id == 74).collect();
+        let kept_ids: Vec<i64> = clip_docs.iter().map(|d| d.file_id).collect();
+        assert!(
+            !kept_ids.contains(&unref_preview_id),
+            "unreferenced __preview__ clip must be stripped"
+        );
+        assert_eq!(
+            kept_ids,
+            vec![ref_preview_id, idle_id, walk_id, additive_id],
+            "referenced __preview__ clip and non-preview clips must be kept in order"
+        );
+
+        // 2. Every kept clip stub points at the exact lowercase GUID and dense clip index, and
+        //    reading via `read_clip_payload_from_file` returns bit-exact `UMC1` curves.
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_pack_umesh_v6_anim_{}.umesh",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &v6_zip.bytes).unwrap();
+        assert_eq!(
+            unbound_bundle::umesh::read_clip_count_from_file(&tmp).unwrap(),
+            4
+        );
+        for (expected_idx, clip_doc) in clip_docs.iter().enumerate() {
+            assert_eq!(
+                clip_doc.body.get("m_UnboundModel").and_then(|v| v.as_str()),
+                Some("0123456789abcdef0123456789abcdef"),
+                "m_UnboundModel must be exact 32-char lowercase GUID"
+            );
+            assert_eq!(
+                clip_doc.body.get("m_UnboundClip").and_then(|v| v.as_str()),
+                Some(expected_idx.to_string().as_str())
+            );
+            let orig_clip = model
+                .clips
+                .iter()
+                .find(|c| c.file_id.id == clip_doc.file_id)
+                .unwrap();
+            let expected_umc1 = unbound_runtime::models::encode_clip_curves_binary(orig_clip, None);
+            assert_eq!(
+                unbound_bundle::umesh::read_clip_payload_from_file(&tmp, expected_idx).unwrap(),
+                expected_umc1,
+                "v6 zip clip[{expected_idx}] must round-trip bit-exact UMC1"
+            );
+            assert_eq!(
+                unbound_bundle::umesh::read_clip_payload(&v6_disk.bytes, expected_idx).unwrap(),
+                expected_umc1,
+                "v6 disk clip[{expected_idx}] must round-trip bit-exact UMC1"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
+
+        // 3. Compression ratios: >5x raw AND >3x ZIP DEFLATE reduction vs eager UYB2.
+        let raw_ratio = eager_umesh_zip.len() as f64 / v6_zip.bytes.len() as f64;
+        let deflate_ratio = eager_deflate_len as f64 / v6_zip_deflate_len as f64;
+        eprintln!(
+            "umesh v6 animated compression: raw {} -> {} B ({raw_ratio:.2}x), ZIP-DEFLATE {} -> {} B ({deflate_ratio:.2}x), disk {} B",
+            eager_umesh_zip.len(),
+            v6_zip.bytes.len(),
+            eager_deflate_len,
+            v6_zip_deflate_len,
+            v6_disk.bytes.len(),
+        );
+        assert!(
+            raw_ratio > 5.0,
+            "expected >5x raw compression (eager {} B -> v6 {} B, ratio {raw_ratio:.2}x)",
+            eager_umesh_zip.len(),
+            v6_zip.bytes.len()
+        );
+        assert!(
+            deflate_ratio > 3.0,
+            "expected >3x ZIP DEFLATE compression (eager {eager_deflate_len} B -> v6 {v6_zip_deflate_len} B, ratio {deflate_ratio:.2}x)"
+        );
     }
 }

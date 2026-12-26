@@ -642,6 +642,20 @@ fn read_umesh_json_fast(
     unbound_bundle::umesh::read_mesh_json(&bytes, index)
 }
 
+/// Reads an indexed binary `UMC1` animation clip payload from a `.umesh` directly from disk (if
+/// extracted) or in-memory from the APK without copying the `.umesh` onto `/data`.
+fn read_umesh_clip_fast(
+    pack_path: &str,
+    local_file: &std::path::Path,
+    index: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if local_file.is_file() {
+        return unbound_bundle::umesh::read_clip_payload_from_file(local_file, index);
+    }
+    let bytes = read_umesh_bytes_cached(pack_path, local_file)?;
+    unbound_bundle::umesh::read_clip_payload(&bytes, index)
+}
+
 /// Converts a `.umesh` mesh payload (`UMB1` binary or legacy JSON) directly into an
 /// `unbound_render::protocol::owned::Mesh` via `unbound_render::ffi`.
 fn parse_umesh_payload_to_owned_mesh(
@@ -2345,6 +2359,49 @@ pub unsafe extern "C" fn unbound_android_call_binary(
     };
 
     match method_str.as_ref() {
+        "model-clip-curves" => {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                guid: String,
+                #[serde(default)]
+                index: usize,
+            }
+            let parsed: Req = match serde_json::from_str(&req_str) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("model-clip-curves invalid request: {err}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    return 1;
+                }
+            };
+            let guid = parsed.guid.trim().to_ascii_lowercase();
+            let entry = extracted_assets().lock().ok().and_then(|t| {
+                t.by_guid
+                    .get(&guid)
+                    .map(|a| (a.pack_path.clone(), a.local_file.clone()))
+            });
+            match entry {
+                Some((pack, local)) => match read_umesh_clip_fast(&pack, &local, parsed.index) {
+                    Ok(umc1) => {
+                        unsafe {
+                            *out_json = NativeBuffer::from_vec(b"{}".to_vec());
+                            *out_blob = NativeBuffer::from_vec(umc1);
+                        }
+                        0
+                    }
+                    Err(err) => {
+                        let msg = format!("model-clip-curves {guid}[{}]: {err:#}", parsed.index);
+                        unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                        1
+                    }
+                },
+                None => {
+                    let msg = format!("model-clip-curves: no asset {guid}");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
         "bundle-open" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -5653,6 +5710,113 @@ mod tests {
             unbound_android_free_buffer(out_json2);
             unbound_android_free_buffer(out_blob2);
         }
+    }
+
+    #[test]
+    fn android_call_binary_model_clip_curves_resolves_v6_umesh() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_clip_curves_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut umc1 = b"UMC1".to_vec();
+        umc1.extend_from_slice(&1u32.to_le_bytes());
+        umc1.push(3u8); // float curve
+        umc1.extend_from_slice(&4u32.to_le_bytes());
+        umc1.extend_from_slice(b"Body");
+        umc1.extend_from_slice(&5u32.to_le_bytes());
+        umc1.extend_from_slice(b"Blink");
+        umc1.extend_from_slice(&137i32.to_le_bytes());
+        umc1.extend_from_slice(&2u32.to_le_bytes());
+        for f in [0.0f32, 0.0, 0.0, 100.0, 1.0, 100.0, 100.0, 0.0] {
+            umc1.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let umesh_bytes = unbound_bundle::umesh::encode_for_zip_archive_with_clips(
+            919132149155446097,
+            b"UYB2",
+            &[],
+            &[umc1.clone()],
+        )
+        .unwrap();
+        let umesh_path = dir.join("char.fbx.umesh");
+        std::fs::write(&umesh_path, &umesh_bytes).unwrap();
+
+        let guid = "cccccccccccccccccccccccccccccccc";
+        {
+            let mut table = extracted_assets().lock().unwrap_or_else(|e| e.into_inner());
+            table.by_guid.insert(
+                guid.into(),
+                IndexedAsset {
+                    guid: guid.into(),
+                    unity_path: "Assets/char.fbx".into(),
+                    pack_path: "assets/Assets/char.fbx.umesh".into(),
+                    local_file: umesh_path.clone(),
+                    kind: "model".into(),
+                    main_file_id: 919132149155446097,
+                    main_name: None,
+                    texture: None,
+                },
+            );
+        }
+
+        let method = "model-clip-curves";
+        let req = format!(r#"{{"guid":"{}","index":0}}"#, guid.to_ascii_uppercase());
+        let mut out_json = NativeBuffer::empty();
+        let mut out_blob = NativeBuffer::empty();
+        let rc = unsafe {
+            unbound_android_call_binary(
+                method.as_ptr(),
+                method.len() as i32,
+                req.as_ptr(),
+                req.len() as i32,
+                std::ptr::null(),
+                0,
+                &mut out_json,
+                &mut out_blob,
+            )
+        };
+        assert_eq!(rc, 0);
+        let got_blob =
+            unsafe { std::slice::from_raw_parts(out_blob.data, out_blob.length as usize).to_vec() };
+        assert_eq!(got_blob, umc1);
+        unsafe {
+            unbound_android_free_buffer(out_json);
+            unbound_android_free_buffer(out_blob);
+        }
+
+        // Out-of-range clip index must fail cleanly.
+        let req_bad = format!(r#"{{"guid":"{guid}","index":1}}"#);
+        let mut err_json = NativeBuffer::empty();
+        let mut err_blob = NativeBuffer::empty();
+        let rc_bad = unsafe {
+            unbound_android_call_binary(
+                method.as_ptr(),
+                method.len() as i32,
+                req_bad.as_ptr(),
+                req_bad.len() as i32,
+                std::ptr::null(),
+                0,
+                &mut err_json,
+                &mut err_blob,
+            )
+        };
+        assert_ne!(rc_bad, 0);
+        unsafe {
+            unbound_android_free_buffer(err_json);
+            unbound_android_free_buffer(err_blob);
+        }
+
+        {
+            let mut table = extracted_assets().lock().unwrap_or_else(|e| e.into_inner());
+            table.by_guid.remove(guid);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
