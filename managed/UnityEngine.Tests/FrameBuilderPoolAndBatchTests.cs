@@ -77,15 +77,15 @@ namespace UnityEngine.Tests
                 cb.DrawMesh(mesh, Matrix4x4.identity, material, 0, 0, mpb);
                 // Mutating MPB after recording must not mutate the recorded snapshot.
                 mpb.SetFloat(mpbValId, -1f);
-                var recordedSnapshot = Assert.IsType<Dictionary<int, object>>(cb.m_Commands[drawCmdIdx].Obj2);
-                Assert.NotSame(mpb.m_Values, recordedSnapshot);
-                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
+                var recordedSnapshot = Assert.IsType<DrawPropertyBuffer>(cb.m_Commands[drawCmdIdx].Obj2);
+                Assert.True(recordedSnapshot.TryGetFloat(mpbValId, out float recordedVal));
+                Assert.Equal(99f, recordedVal);
 
                 // Invalid DrawMesh calls must not allocate or leak a pooled MPB snapshot.
-                int propDictUsedBeforeInvalid = cb.m_PropDictUsed;
+                int propBufferUsedBeforeInvalid = cb.m_PropBufferUsed;
                 Assert.Throws<ArgumentNullException>(() => cb.DrawMesh(null, Matrix4x4.identity, material, 0, 0, mpb));
                 Assert.Throws<ArgumentNullException>(() => cb.DrawMesh(mesh, Matrix4x4.identity, null, 0, 0, mpb));
-                Assert.Equal(propDictUsedBeforeInvalid, cb.m_PropDictUsed);
+                Assert.Equal(propBufferUsedBeforeInvalid, cb.m_PropBufferUsed);
 
                 int countBefore = cb.CommandCount;
                 int sizeBefore = cb.sizeInBytes;
@@ -94,7 +94,8 @@ namespace UnityEngine.Tests
 
                 // Execute twice without Clear(): second execution must still see recorded state and 99f snapshot.
                 Graphics.ExecuteCommandBuffer(cb);
-                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
+                Assert.True(recordedSnapshot.TryGetFloat(mpbValId, out recordedVal));
+                Assert.Equal(99f, recordedVal);
                 Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
                 Assert.Equal(7, Shader.GetGlobalInt(intId));
                 Assert.Equal(19, Shader.GetGlobalInteger(integerId));
@@ -107,7 +108,8 @@ namespace UnityEngine.Tests
                 Shader.SetGlobalFloat(floatId, 0f);
                 Shader.DisableKeyword(globalKw);
                 Graphics.ExecuteCommandBuffer(cb);
-                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
+                Assert.True(recordedSnapshot.TryGetFloat(mpbValId, out recordedVal));
+                Assert.Equal(99f, recordedVal);
                 Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
                 Assert.True(Shader.IsKeywordEnabled(globalKw));
                 Assert.Equal(countBefore, cb.CommandCount);

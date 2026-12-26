@@ -156,6 +156,19 @@ namespace Unbound.Runtime
         /// no mask (an engine-made draw), keeps the properties as they are. The draw's own value of
         /// the constant wins (Unbound's choice, as for unity_LightData in a block; unmeasured for
         /// this constant).</summary>
+        internal static bool TryGetRenderingLayerValue(uint renderingLayerMask, bool srp, out int propertyId, out Vector4 value)
+        {
+            if ((!srp && Compat.RenderingMeasured) || renderingLayerMask == DefaultRenderingLayerMask)
+            {
+                propertyId = 0;
+                value = default;
+                return false;
+            }
+            propertyId = s_RenderingLayerId;
+            value = new Vector4(BitConverter.Int32BitsToSingle((int)renderingLayerMask), 0f, 0f, 0f);
+            return true;
+        }
+
         internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, bool srp = true)
         {
             bool owned = false;

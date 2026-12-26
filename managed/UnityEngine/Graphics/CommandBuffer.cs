@@ -282,7 +282,7 @@ namespace UnityEngine.Rendering
         public void Dispose()
         {
             Clear();
-            m_BufferDataBytes = null;
+            DisposeStorage();
             m_Disposed = true;
         }
 
@@ -768,10 +768,10 @@ namespace UnityEngine.Rendering
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            DrawMeshCommand(mesh, matrix, material, submeshIndex, shaderPass, SnapshotProperties(properties), 84);
+            DrawMeshCommand(mesh, matrix, material, submeshIndex, shaderPass, SnapshotTypedProperties(properties), 84);
         }
 
-        void DrawMeshCommand(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, Dictionary<int, object> values, int size)
+        void DrawMeshCommand(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, DrawPropertyBuffer values, int size)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
             if (material == null) throw new ArgumentNullException(nameof(material));
@@ -797,7 +797,7 @@ namespace UnityEngine.Rendering
             if (material == null) throw new ArgumentNullException(nameof(material));
             if (count < 0 || count > matrices.Length || count > meshes.Length || count > subsetIndices.Length)
                 throw new ArgumentOutOfRangeException(nameof(count), "count exceeds the arrays' lengths.");
-            var values = SnapshotProperties(properties);
+            var values = SnapshotTypedProperties(properties);
             // One command: 16 bytes and 72 for each mesh (measured: tests/projects/runtimeapis size.draw_multiple*).
             for (int i = 0; i < count; i++)
                 if (meshes[i] != null) DrawMeshCommand(meshes[i], matrices[i], material, subsetIndices[i], shaderPass, values, 0);
@@ -961,25 +961,29 @@ namespace UnityEngine.Rendering
         public void SetComputeMatrixParam(ComputeShader computeShader, string name, Matrix4x4 val) => SetComputeMatrixParam(computeShader, Shader.PropertyToID(name), val);
         public void SetComputeFloatParams(ComputeShader computeShader, int nameID, params float[] values)
         {
-            var copy = (float[])values.Clone();
+            var copy = RentFloatArray(values.Length);
+            Array.Copy(values, copy, values.Length);
             AddCmd(new Cmd { Kind = CmdKind.SetComputeFloatParams, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 4 * copy.Length);
         }
         public void SetComputeFloatParams(ComputeShader computeShader, string name, params float[] values) => SetComputeFloatParams(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeIntParams(ComputeShader computeShader, int nameID, params int[] values)
         {
-            var copy = (int[])values.Clone();
+            var copy = RentIntArray(values.Length);
+            Array.Copy(values, copy, values.Length);
             AddCmd(new Cmd { Kind = CmdKind.SetComputeIntParams, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 4 * copy.Length);
         }
         public void SetComputeIntParams(ComputeShader computeShader, string name, params int[] values) => SetComputeIntParams(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeVectorArrayParam(ComputeShader computeShader, int nameID, Vector4[] values)
         {
-            var copy = (Vector4[])values.Clone();
+            var copy = RentVectorArray(values.Length);
+            Array.Copy(values, copy, values.Length);
             AddCmd(new Cmd { Kind = CmdKind.SetComputeVectorArrayParam, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 16 * copy.Length);
         }
         public void SetComputeVectorArrayParam(ComputeShader computeShader, string name, Vector4[] values) => SetComputeVectorArrayParam(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeMatrixArrayParam(ComputeShader computeShader, int nameID, Matrix4x4[] values)
         {
-            var copy = (Matrix4x4[])values.Clone();
+            var copy = RentMatrixArray(values.Length);
+            Array.Copy(values, copy, values.Length);
             AddCmd(new Cmd { Kind = CmdKind.SetComputeMatrixArrayParam, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 64 * copy.Length);
         }
         public void SetComputeMatrixArrayParam(ComputeShader computeShader, string name, Matrix4x4[] values) => SetComputeMatrixArrayParam(computeShader, Shader.PropertyToID(name), values);
@@ -1206,16 +1210,16 @@ namespace UnityEngine.Rendering
         public void SetGlobalMatrix(string name, Matrix4x4 value) => SetGlobalMatrix(Shader.PropertyToID(name), value);
         public void SetGlobalFloatArray(int nameID, float[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalFloatArray, Int0 = nameID, Obj0 = values }, 12 + 4 * (values?.Length ?? 0));
         public void SetGlobalFloatArray(string propertyName, float[] values) => SetGlobalFloatArray(Shader.PropertyToID(propertyName), values);
-        public void SetGlobalFloatArray(int nameID, List<float> values) => SetGlobalFloatArray(nameID, values.ToArray());
-        public void SetGlobalFloatArray(string propertyName, List<float> values) => SetGlobalFloatArray(Shader.PropertyToID(propertyName), values.ToArray());
+        public void SetGlobalFloatArray(int nameID, List<float> values) => SetGlobalFloatArray(nameID, CopyListToPooledArray(values));
+        public void SetGlobalFloatArray(string propertyName, List<float> values) => SetGlobalFloatArray(Shader.PropertyToID(propertyName), values);
         public void SetGlobalVectorArray(int nameID, Vector4[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalVectorArray, Int0 = nameID, Obj0 = values }, 12 + 16 * (values?.Length ?? 0));
         public void SetGlobalVectorArray(string propertyName, Vector4[] values) => SetGlobalVectorArray(Shader.PropertyToID(propertyName), values);
-        public void SetGlobalVectorArray(int nameID, List<Vector4> values) => SetGlobalVectorArray(nameID, values.ToArray());
-        public void SetGlobalVectorArray(string propertyName, List<Vector4> values) => SetGlobalVectorArray(Shader.PropertyToID(propertyName), values.ToArray());
+        public void SetGlobalVectorArray(int nameID, List<Vector4> values) => SetGlobalVectorArray(nameID, CopyListToPooledArray(values));
+        public void SetGlobalVectorArray(string propertyName, List<Vector4> values) => SetGlobalVectorArray(Shader.PropertyToID(propertyName), values);
         public void SetGlobalMatrixArray(int nameID, Matrix4x4[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalMatrixArray, Int0 = nameID, Obj0 = values }, 12 + 64 * (values?.Length ?? 0));
         public void SetGlobalMatrixArray(string propertyName, Matrix4x4[] values) => SetGlobalMatrixArray(Shader.PropertyToID(propertyName), values);
-        public void SetGlobalMatrixArray(int nameID, List<Matrix4x4> values) => SetGlobalMatrixArray(nameID, values.ToArray());
-        public void SetGlobalMatrixArray(string propertyName, List<Matrix4x4> values) => SetGlobalMatrixArray(Shader.PropertyToID(propertyName), values.ToArray());
+        public void SetGlobalMatrixArray(int nameID, List<Matrix4x4> values) => SetGlobalMatrixArray(nameID, CopyListToPooledArray(values));
+        public void SetGlobalMatrixArray(string propertyName, List<Matrix4x4> values) => SetGlobalMatrixArray(Shader.PropertyToID(propertyName), values);
 
         public void SetGlobalTexture(int nameID, RenderTargetIdentifier value) => SetGlobalTexture(nameID, value, RenderTextureSubElement.Default);
         public void SetGlobalTexture(string name, RenderTargetIdentifier value) => SetGlobalTexture(Shader.PropertyToID(name), value);

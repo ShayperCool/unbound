@@ -141,21 +141,26 @@ namespace UnityEngine.Rendering
         List<Color> m_ClearColors;
         List<Dictionary<int, object>> m_PropDicts;
         internal int m_PropDictUsed;
+        List<DrawPropertyBuffer> m_PropBuffers;
+        internal int m_PropBufferUsed;
+        List<float[]> m_UsedFloatArrays, m_SpareFloatArrays;
+        List<int[]> m_UsedIntArrays, m_SpareIntArrays;
+        List<Vector4[]> m_UsedVectorArrays, m_SpareVectorArrays;
+        List<Matrix4x4[]> m_UsedMatrixArrays, m_SpareMatrixArrays;
         byte[] m_BufferDataBytes;
         int m_BufferDataLength;
         const int MaxRetainedBufferDataSlab = 2 * 1024 * 1024;
+        const int MaxPooledArraysPerKind = 32;
+        const int MaxPooledArrayElements = 4096;
 
-        static readonly ulong[][] s_MrtHandles = NewMrtHandles();
+        static readonly Stack<DrawPropertyBuffer> s_DrawRendererPropPool = new Stack<DrawPropertyBuffer>(4);
         static readonly Color[][] s_ClearColorBuffers = NewClearColorBuffers();
 
-        static ulong[][] NewMrtHandles()
+        internal static void ClearDomainState()
         {
-            var buffers = new ulong[17][];
-            for (int i = 0; i < buffers.Length; i++) buffers[i] = new ulong[i];
-            return buffers;
+            Context.ClearDomainState();
+            s_DrawRendererPropPool.Clear();
         }
-
-        static ulong[] RentMrtHandles(int count) => count < s_MrtHandles.Length ? s_MrtHandles[count] : new ulong[count];
 
         static Color[][] NewClearColorBuffers()
         {
@@ -261,6 +266,88 @@ namespace UnityEngine.Rendering
             return index;
         }
 
+        static T[] RentPooledArray<T>(ref List<T[]> used, ref List<T[]> spare, int length)
+        {
+            if (length == 0) return Array.Empty<T>();
+            if (spare != null)
+            {
+                for (int i = spare.Count - 1; i >= 0; i--)
+                {
+                    if (spare[i].Length == length)
+                    {
+                        var recycled = spare[i];
+                        int last = spare.Count - 1;
+                        if (i != last) spare[i] = spare[last];
+                        spare.RemoveAt(last);
+                        (used ??= new List<T[]>()).Add(recycled);
+                        return recycled;
+                    }
+                }
+            }
+            var created = new T[length];
+            if (length <= MaxPooledArrayElements)
+                (used ??= new List<T[]>()).Add(created);
+            return created;
+        }
+
+        static void RecyclePooledArrays<T>(List<T[]> used, ref List<T[]> spare)
+        {
+            if (used == null || used.Count == 0) return;
+            spare ??= new List<T[]>();
+            for (int i = 0; i < used.Count; i++)
+            {
+                if (spare.Count < MaxPooledArraysPerKind)
+                    spare.Add(used[i]);
+            }
+            used.Clear();
+        }
+
+        internal float[] RentFloatArray(int length) => RentPooledArray(ref m_UsedFloatArrays, ref m_SpareFloatArrays, length);
+        internal int[] RentIntArray(int length) => RentPooledArray(ref m_UsedIntArrays, ref m_SpareIntArrays, length);
+        internal Vector4[] RentVectorArray(int length) => RentPooledArray(ref m_UsedVectorArrays, ref m_SpareVectorArrays, length);
+        internal Matrix4x4[] RentMatrixArray(int length) => RentPooledArray(ref m_UsedMatrixArrays, ref m_SpareMatrixArrays, length);
+
+        float[] CopyListToPooledArray(List<float> values)
+        {
+            int count = values.Count;
+            if (count == 0) return Array.Empty<float>();
+            var arr = RentFloatArray(count);
+            values.CopyTo(arr);
+            return arr;
+        }
+
+        Vector4[] CopyListToPooledArray(List<Vector4> values)
+        {
+            int count = values.Count;
+            if (count == 0) return Array.Empty<Vector4>();
+            var arr = RentVectorArray(count);
+            values.CopyTo(arr);
+            return arr;
+        }
+
+        Matrix4x4[] CopyListToPooledArray(List<Matrix4x4> values)
+        {
+            int count = values.Count;
+            if (count == 0) return Array.Empty<Matrix4x4>();
+            var arr = RentMatrixArray(count);
+            values.CopyTo(arr);
+            return arr;
+        }
+
+        internal DrawPropertyBuffer SnapshotTypedProperties(MaterialPropertyBlock properties)
+        {
+            if (properties == null || properties.isEmpty) return null;
+            m_PropBuffers ??= new List<DrawPropertyBuffer>();
+            DrawPropertyBuffer buffer;
+            if (m_PropBufferUsed < m_PropBuffers.Count)
+                buffer = m_PropBuffers[m_PropBufferUsed];
+            else
+                m_PropBuffers.Add(buffer = new DrawPropertyBuffer(Math.Max(properties.m_Entries.Count, 8)));
+            m_PropBufferUsed++;
+            properties.CopyTo(buffer, arrayOwner: this);
+            return buffer;
+        }
+
         internal Dictionary<int, object> SnapshotProperties(MaterialPropertyBlock properties)
         {
             if (properties == null || properties.isEmpty) return null;
@@ -292,9 +379,29 @@ namespace UnityEngine.Rendering
                 for (int i = 0; i < m_PropDictUsed; i++) m_PropDicts[i].Clear();
                 m_PropDictUsed = 0;
             }
+            if (m_PropBuffers != null)
+            {
+                for (int i = 0; i < m_PropBufferUsed; i++) m_PropBuffers[i].Clear();
+                m_PropBufferUsed = 0;
+            }
+            RecyclePooledArrays(m_UsedFloatArrays, ref m_SpareFloatArrays);
+            RecyclePooledArrays(m_UsedIntArrays, ref m_SpareIntArrays);
+            RecyclePooledArrays(m_UsedVectorArrays, ref m_SpareVectorArrays);
+            RecyclePooledArrays(m_UsedMatrixArrays, ref m_SpareMatrixArrays);
             m_BufferDataLength = 0;
             if (m_BufferDataBytes != null && m_BufferDataBytes.Length > MaxRetainedBufferDataSlab)
                 m_BufferDataBytes = null;
+        }
+
+        void DisposeStorage()
+        {
+            m_BufferDataBytes = null;
+            m_PropDicts = null;
+            m_PropBuffers = null;
+            m_UsedFloatArrays = m_SpareFloatArrays = null;
+            m_UsedIntArrays = m_SpareIntArrays = null;
+            m_UsedVectorArrays = m_SpareVectorArrays = null;
+            m_UsedMatrixArrays = m_SpareMatrixArrays = null;
         }
 
         void ExecuteCommand(in Cmd cmd, Context c)
@@ -350,11 +457,11 @@ namespace UnityEngine.Rendering
                     if (WarnMissingBuiltin(depth, c, "SetRenderTarget")) return;
                     c.BoundTargets = true;
                     var first = Resolve(targets[start], c);
-                    var handles = RentMrtHandles(count);
+                    Span<ulong> handles = count <= 16 ? stackalloc ulong[count] : new ulong[count];
                     for (int i = 0; i < count; i++) handles[i] = TextureHandles.Of(Resolve(targets[start + i], c));
                     ulong depthHandle = depth == targets[start] ? 0 : TextureHandles.Of(Resolve(depth, c));
                     RenderTexture.SetActiveQuietly(first as RenderTexture);
-                    GfxStream.SetTargets(handles, depthHandle, cmd.Int2, cmd.Int3, GfxStream.LayersOf(first));
+                    GfxStream.SetTargets((ReadOnlySpan<ulong>)handles, depthHandle, cmd.Int2, cmd.Int3, GfxStream.LayersOf(first));
                     return;
                 }
                 case CmdKind.ClearRenderTarget:
@@ -441,7 +548,7 @@ namespace UnityEngine.Rendering
                 {
                     var mesh = (Mesh)cmd.Obj0;
                     var material = (Material)cmd.Obj1;
-                    var values = (Dictionary<int, object>)cmd.Obj2;
+                    var values = (DrawPropertyBuffer)cmd.Obj2;
                     int submeshIndex = cmd.Int0;
                     int shaderPass = cmd.Int1;
                     ulong meshHandle = mesh.Sync();
@@ -451,7 +558,7 @@ namespace UnityEngine.Rendering
                     Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
                     GfxStream.Draw(meshHandle, submeshIndex, materialHandle,
                         shaderPass < 0 ? GfxStream.AllPasses : shaderPass,
-                        m_Matrices[cmd.Int2], Color.white, properties: values,
+                        m_Matrices[cmd.Int2], Color.white, typedProperties: values,
                         rawWinding: Unbound.Runtime.Compat.ImmediateMeshKeepsWinding);
                     return;
                 }
@@ -461,7 +568,6 @@ namespace UnityEngine.Rendering
                     var material = (Material)cmd.Obj1;
                     int submeshIndex = cmd.Int0;
                     int shaderPass = cmd.Int1;
-                    using var pooled = Unbound.Runtime.DrawPropertyPool.Begin();
                     int pass = shaderPass < 0 ? GfxStream.AllPasses : shaderPass;
                     bool srp = GraphicsSettings.currentRenderPipeline != null;
                     var mesh = renderer.DrawGeometry(out var model);
@@ -473,11 +579,33 @@ namespace UnityEngine.Rendering
                         c.ObserveMaterialDraw(material);
                         if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
                         Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, drawSubmesh);
-                        GfxStream.Draw(meshHandle, drawSubmesh, materialHandle, pass, model, Color.white,
-                            properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values, srp),
-                            flipWinding: renderer.DrawFlipWinding(model));
+                        var block = renderer.BlockFor(submeshIndex);
+                        bool hasBlock = block != null && !block.isEmpty;
+                        bool needRlm = FrameBuilder.TryGetRenderingLayerValue(renderer.renderingLayerMask, srp, out int rlmId, out var rlmVal)
+                            && !(hasBlock && block.HasProperty(rlmId));
+                        if (!hasBlock && !needRlm)
+                        {
+                            GfxStream.Draw(meshHandle, drawSubmesh, materialHandle, pass, model, Color.white,
+                                flipWinding: renderer.DrawFlipWinding(model));
+                            return;
+                        }
+                        var typed = s_DrawRendererPropPool.Count > 0 ? s_DrawRendererPropPool.Pop() : new DrawPropertyBuffer(8);
+                        try
+                        {
+                            if (hasBlock) block.CopyTo(typed);
+                            if (needRlm) typed.SetVector(rlmId, rlmVal);
+                            GfxStream.Draw(meshHandle, drawSubmesh, materialHandle, pass, model, Color.white,
+                                typedProperties: typed,
+                                flipWinding: renderer.DrawFlipWinding(model));
+                        }
+                        finally
+                        {
+                            typed.Clear();
+                            if (s_DrawRendererPropPool.Count < 8) s_DrawRendererPropPool.Push(typed);
+                        }
                         return;
                     }
+                    using var pooled = Unbound.Runtime.DrawPropertyPool.Begin();
                     var camera = Camera.current ?? Camera.main;
                     if (camera == null) return;
                     using var ctxScope = Unbound.Runtime.FrameBuilder.RentContext(camera);

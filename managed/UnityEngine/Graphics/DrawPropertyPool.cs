@@ -350,6 +350,20 @@ namespace Unbound.Runtime
             }
         }
 
+        internal bool TryGetFloat(int propertyId, out float value)
+        {
+            for (int i = 0; i < m_Count; i++)
+            {
+                if (m_Entries[i].PropertyId == propertyId && m_Entries[i].Kind == GfxStream.FloatKind)
+                {
+                    value = m_Entries[i].Float;
+                    return true;
+                }
+            }
+            value = default;
+            return false;
+        }
+
         internal bool TryGetVector(int propertyId, out UnityEngine.Vector4 value)
         {
             for (int i = 0; i < m_Count; i++)

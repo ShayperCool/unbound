@@ -547,7 +547,7 @@ namespace Unbound.Runtime
             s_ActiveListScratch = null;
             DrawPropertyPool.ClearDomainState();
             GfxStream.ClearDomainState();
-            CommandBuffer.Context.ClearDomainState();
+            CommandBuffer.ClearDomainState();
             Material.ClearSyncPool();
             Shader.ClearGlobalArrayPool();
             ForwardLights.ClearDomainState();

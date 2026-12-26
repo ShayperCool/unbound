@@ -2170,6 +2170,76 @@ namespace UnityEngine
             return false;
         }
 
+        internal void CopyTo(DrawPropertyBuffer target, CommandBuffer arrayOwner = null)
+        {
+            foreach (var p in m_Entries)
+            {
+                var v = p.Value;
+                switch (v.Kind)
+                {
+                    case PropertyKind.Float:
+                        target.SetFloat(p.Key, v.Vec.x);
+                        break;
+                    case PropertyKind.Int:
+                        target.SetInt(p.Key, v.IntValue);
+                        break;
+                    case PropertyKind.Vector:
+                    case PropertyKind.Color:
+                        target.SetVector(p.Key, v.Vec);
+                        break;
+                    case PropertyKind.Matrix:
+                        target.SetMatrix(p.Key, m_MatrixValues[v.IntValue]);
+                        break;
+                    case PropertyKind.Texture:
+                        target.SetTexture(p.Key, v.Ref as Texture);
+                        break;
+                    case PropertyKind.TextureElement:
+                        target.SetTextureElement(p.Key, (RenderTexture)v.Ref, (RenderTextureSubElement)v.IntValue);
+                        break;
+                    case PropertyKind.ComputeBuffer:
+                    case PropertyKind.GraphicsBuffer:
+                        target.SetBuffer(p.Key, v.Ref);
+                        break;
+                    case PropertyKind.FloatArray:
+                    {
+                        var src = (float[])v.Ref;
+                        if (arrayOwner != null)
+                        {
+                            var copy = arrayOwner.RentFloatArray(src.Length);
+                            Array.Copy(src, copy, src.Length);
+                            target.SetFloatArray(p.Key, copy);
+                        }
+                        else target.SetFloatArray(p.Key, src);
+                        break;
+                    }
+                    case PropertyKind.VectorArray:
+                    {
+                        var src = (Vector4[])v.Ref;
+                        if (arrayOwner != null)
+                        {
+                            var copy = arrayOwner.RentVectorArray(src.Length);
+                            Array.Copy(src, copy, src.Length);
+                            target.SetVectorArray(p.Key, copy);
+                        }
+                        else target.SetVectorArray(p.Key, src);
+                        break;
+                    }
+                    case PropertyKind.MatrixArray:
+                    {
+                        var src = (Matrix4x4[])v.Ref;
+                        if (arrayOwner != null)
+                        {
+                            var copy = arrayOwner.RentMatrixArray(src.Length);
+                            Array.Copy(src, copy, src.Length);
+                            target.SetMatrixArray(p.Key, copy);
+                        }
+                        else target.SetMatrixArray(p.Key, src);
+                        break;
+                    }
+                }
+            }
+        }
+
         internal void ApplyToMaterial(Material drawn)
         {
             foreach (var p in m_Entries)
