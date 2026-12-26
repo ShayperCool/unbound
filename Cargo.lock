@@ -6340,6 +6340,7 @@ dependencies = [
  "symphonia",
  "tracing",
  "ttf-parser",
+ "unbound-assets",
  "unbound-audio",
  "unbound-bundle",
  "unbound-scene",
