@@ -2801,6 +2801,26 @@ pub fn android_v35_safe_area_styles_xml(render_outside_safe_area: bool) -> Strin
     )
 }
 
+/// Returns the Android 15 (API 35) `values-v35` style override XML when `compile_sdk >= 35`,
+/// non-edge-to-edge framing is requested (`!render_outside_safe_area || !start_in_fullscreen`),
+/// and none of `custom_res_dirs` already defines `UnityThemeSelector`.
+pub fn generate_android_v35_safe_area_styles_xml(
+    compile_sdk: u32,
+    display: AndroidDisplayManifestConfig,
+    custom_res_dirs: &[PathBuf],
+) -> Option<String> {
+    let needs_v35_opt_out = !display.render_outside_safe_area || !display.start_in_fullscreen;
+    if compile_sdk < 35
+        || !needs_v35_opt_out
+        || res_dirs_define_style_in_any_values(custom_res_dirs, "UnityThemeSelector")
+    {
+        return None;
+    }
+    Some(android_v35_safe_area_styles_xml(
+        display.render_outside_safe_area,
+    ))
+}
+
 fn emit_unbound_compat_subproject(
     sync: &mut SurgicalSync,
     cfg: &GradleProjectConfig<'_>,
@@ -2815,8 +2835,6 @@ fn emit_unbound_compat_subproject(
         "unbound_compat/src/main/res/values/styles.xml",
         default_unity_android_styles_xml(),
     )?;
-    let needs_v35_opt_out =
-        !cfg.display.render_outside_safe_area || !cfg.display.start_in_fullscreen;
     let mut custom_res_dirs: Vec<PathBuf> = cfg.plugins.res_dirs.clone();
     custom_res_dirs.push(cfg.res_stage.to_path_buf());
     for lib in &cfg.plugins.androidlibs {
@@ -2824,13 +2842,10 @@ fn emit_unbound_compat_subproject(
             custom_res_dirs.push(res_dir.clone());
         }
     }
-    let has_custom_theme_selector =
-        res_dirs_define_style_in_any_values(&custom_res_dirs, "UnityThemeSelector");
-    if compile_sdk >= 35 && needs_v35_opt_out && !has_custom_theme_selector {
-        sync.add_bytes(
-            "unbound_compat/src/main/res/values-v35/styles.xml",
-            android_v35_safe_area_styles_xml(cfg.display.render_outside_safe_area),
-        )?;
+    if let Some(v35_xml) =
+        generate_android_v35_safe_area_styles_xml(compile_sdk, cfg.display, &custom_res_dirs)
+    {
+        sync.add_bytes("unbound_compat/src/main/res/values-v35/styles.xml", v35_xml)?;
     }
     if has_firebase_crashlytics(cfg.plugins, main_template_extra_deps) {
         sync.add_bytes(
@@ -6752,6 +6767,72 @@ android {
         assert!(
             !merged_safe.contains("unity.status-bar-hidden"),
             "statusBarHidden is iOS-only in Unity 6000.0 and must not be emitted to Android manifest: {merged_safe}"
+        );
+
+        // Control: default Unity 6000.0 settings emit unity.launch-fullscreen="true" and
+        // unity.render-outside-safearea="true".
+        let merged_default_fullscreen = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_default_fullscreen.contains(
+                r#"<meta-data android:name="unity.render-outside-safearea" android:value="true" />"#
+            ),
+            "{merged_default_fullscreen}"
+        );
+        assert!(
+            merged_default_fullscreen.contains(
+                r#"<meta-data android:name="unity.launch-fullscreen" android:value="true" />"#
+            ),
+            "{merged_default_fullscreen}"
+        );
+
+        // Control: custom launcher <activity> without <application android:theme> or
+        // <activity android:theme> receives android:theme="@style/UnityThemeSelector".
+        let unthemed_activity_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity android:name="com.example.UnthemedActivity">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"#;
+        let merged_unthemed = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: display_safe,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[unthemed_activity_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            merged_unthemed.contains(r#"android:theme="@style/UnityThemeSelector""#),
+            "unthemed launcher activity must receive UnityThemeSelector: {merged_unthemed}"
         );
 
         // Custom launcher activity inherits <application android:theme="..."> instead of being

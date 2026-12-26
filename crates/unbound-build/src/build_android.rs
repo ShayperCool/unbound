@@ -1751,7 +1751,13 @@ pub(crate) fn build_android_with_runtime(
     let run_gradle_mode = use_gradle && toolchain.gradle.is_some();
 
     let mut stage_manifest = if !run_gradle_mode && args.export_gradle.is_none() {
-        schedule_direct_mode_plugin_overlays(&mut stage_sync, &plugins, &package_name)?;
+        schedule_direct_mode_plugin_overlays(
+            &mut stage_sync,
+            &plugins,
+            &package_name,
+            toolchain.target_sdk,
+            display_manifest,
+        )?;
         let (_stats, m) = stage_sync.commit(&stage_preserve_dirs)?;
         m
     } else {
@@ -1969,7 +1975,13 @@ pub(crate) fn build_android_with_runtime(
         for rel in stage_manifest.files.keys() {
             direct_sync.add_file(rel, &stage.join(rel))?;
         }
-        schedule_direct_mode_plugin_overlays(&mut direct_sync, &plugins, &package_name)?;
+        schedule_direct_mode_plugin_overlays(
+            &mut direct_sync,
+            &plugins,
+            &package_name,
+            toolchain.target_sdk,
+            display_manifest,
+        )?;
         let (_stats, m) = direct_sync.commit(&stage_preserve_dirs)?;
         stage_manifest = m;
     }
@@ -6950,6 +6962,8 @@ fn schedule_direct_mode_plugin_overlays(
     sync: &mut SurgicalSync,
     plugins: &build_android_gradle::AndroidSdkPlugins,
     package_name: &str,
+    target_sdk: u32,
+    display: AndroidDisplayManifestConfig,
 ) -> Result<()> {
     for (abi_name, libs) in &plugins.native_libs {
         for lib in libs {
@@ -6972,6 +6986,13 @@ fn schedule_direct_mode_plugin_overlays(
         build_android_gradle::generate_missing_unity_android_styles_xml(&plugins.res_dirs)
     {
         sync.add_bytes("res/values/unbound_unity_styles.xml", styles_xml)?;
+    }
+    if let Some(v35_xml) = build_android_gradle::generate_android_v35_safe_area_styles_xml(
+        target_sdk,
+        display,
+        &plugins.res_dirs,
+    ) {
+        sync.add_bytes("res/values-v35/unbound_unity_styles.xml", v35_xml)?;
     }
     for src in &plugins.java_sources {
         let rel = build_android_gradle::jvm_source_package_rel_path(src)?;
@@ -10613,6 +10634,110 @@ mod tests {
             android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap()),
             mtime1
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_mode_plugin_overlays_emit_v35_safe_area_opt_out_and_controls() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-direct-v35-safearea-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let stage = root.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+
+        let plugins = build_android_gradle::AndroidSdkPlugins::default();
+        let v35_path = stage.join("res/values-v35/unbound_unity_styles.xml");
+
+        // 1) API 35 + renderOutsideSafeArea == false emits values-v35 opt-out with cutout="never".
+        let mut safe_only = AndroidDisplayManifestConfig::default();
+        safe_only.render_outside_safe_area = false;
+        let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        schedule_direct_mode_plugin_overlays(
+            &mut sync,
+            &plugins,
+            "com.example.demo",
+            35,
+            safe_only,
+        )
+        .unwrap();
+        sync.commit(&[]).unwrap();
+        let xml_safe = fs::read_to_string(&v35_path).unwrap();
+        assert!(
+            xml_safe.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
+            "{xml_safe}"
+        );
+        assert!(
+            xml_safe.contains("android:windowLayoutInDisplayCutoutMode\">never<"),
+            "{xml_safe}"
+        );
+
+        // 2) Control: API 35 + renderOutsideSafeArea == true + !startInFullscreen keeps cutout="always".
+        let mut windowed = AndroidDisplayManifestConfig::default();
+        windowed.start_in_fullscreen = false;
+        let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        schedule_direct_mode_plugin_overlays(&mut sync, &plugins, "com.example.demo", 35, windowed)
+            .unwrap();
+        sync.commit(&[]).unwrap();
+        let xml_windowed = fs::read_to_string(&v35_path).unwrap();
+        assert!(
+            xml_windowed.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
+            "{xml_windowed}"
+        );
+        assert!(
+            xml_windowed.contains("android:windowLayoutInDisplayCutoutMode\">always<"),
+            "{xml_windowed}"
+        );
+
+        // 3) Control: API 35 + default (renderOutsideSafeArea && startInFullscreen) omits values-v35.
+        let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        schedule_direct_mode_plugin_overlays(
+            &mut sync,
+            &plugins,
+            "com.example.demo",
+            35,
+            AndroidDisplayManifestConfig::default(),
+        )
+        .unwrap();
+        sync.commit(&[]).unwrap();
+        assert!(!v35_path.exists());
+
+        // 4) Control: API 34 omits values-v35 even when renderOutsideSafeArea == false.
+        let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        schedule_direct_mode_plugin_overlays(
+            &mut sync,
+            &plugins,
+            "com.example.demo",
+            34,
+            safe_only,
+        )
+        .unwrap();
+        sync.commit(&[]).unwrap();
+        assert!(!v35_path.exists());
+
+        // 5) Control: plugin res dir defining UnityThemeSelector suppresses generated values-v35.
+        let custom_res = root.join("plugin-res");
+        fs::create_dir_all(custom_res.join("values")).unwrap();
+        fs::write(
+            custom_res.join("values/styles.xml"),
+            "<resources><style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\" /></resources>",
+        )
+        .unwrap();
+        let mut custom_plugins = build_android_gradle::AndroidSdkPlugins::default();
+        custom_plugins.res_dirs.push(custom_res);
+        let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        schedule_direct_mode_plugin_overlays(
+            &mut sync,
+            &custom_plugins,
+            "com.example.demo",
+            35,
+            safe_only,
+        )
+        .unwrap();
+        sync.commit(&[]).unwrap();
+        assert!(!v35_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }
