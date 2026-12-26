@@ -113,6 +113,27 @@ pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool
     fmt.to_gpu_packet_format(srgb)
 }
 
+fn packed_gpu_byte_len(
+    format: unbound_bundle::utex::UtexFormat,
+    mips: &[unbound_bundle::utex::UtexMip],
+) -> usize {
+    use unbound_bundle::utex::UtexFormat as U;
+    match format {
+        U::Rgba16F => mips.iter().map(|m| m.data.len().saturating_mul(2)).sum(),
+        U::R11G11B10F => mips.iter().map(|m| m.data.len().saturating_mul(4)).sum(),
+        _ => mips.iter().map(|m| m.data.len()).sum(),
+    }
+}
+
+fn append_utex_mip(format: unbound_bundle::utex::UtexFormat, data: &[u8], buf: &mut Vec<u8>) {
+    use unbound_bundle::utex::UtexFormat as U;
+    match format {
+        U::Rgba16F => unbound_bundle::utex::extend_rgba16f_as_rgba32f(data, buf),
+        U::R11G11B10F => unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(data, buf),
+        _ => buf.extend_from_slice(data),
+    }
+}
+
 /// Flattens a decoded `.utex` v3 image into `(dimension, layers, mip_count, payload_bytes)` in
 /// the exact layout expected by `unbound_render::resources::upload_texture_with_packed`:
 ///
@@ -121,33 +142,13 @@ pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool
 /// - `Rgba16F` and `R11G11B10F` expand to tightly packed `f32` RGBA (`16` bytes/texel) for
 ///   `texture_format::RGBA_HALF`, preserving unclamped HDR values `> 1.0`.
 pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i32, Vec<u8>) {
-    use unbound_bundle::utex::UtexFormat as U;
     let dimension = utex.dimension.unity_dimension();
     let layers = utex.layer_count.max(1) as i32;
     let mip_count = i32::from(utex.mip_count.max(1));
 
-    let total_bytes: usize = match utex.format {
-        U::Rgba16F => utex
-            .mips
-            .iter()
-            .map(|m| m.data.len().saturating_mul(2))
-            .sum(),
-        U::R11G11B10F => utex
-            .mips
-            .iter()
-            .map(|m| m.data.len().saturating_mul(4))
-            .sum(),
-        _ => utex.mips.iter().map(|m| m.data.len()).sum(),
-    };
-    let mut buf = Vec::with_capacity(total_bytes);
+    let mut buf = Vec::with_capacity(packed_gpu_byte_len(utex.format, &utex.mips));
     for mip in &utex.mips {
-        match utex.format {
-            U::Rgba16F => unbound_bundle::utex::extend_rgba16f_as_rgba32f(&mip.data, &mut buf),
-            U::R11G11B10F => {
-                unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(&mip.data, &mut buf)
-            }
-            _ => buf.extend_from_slice(&mip.data),
-        }
+        append_utex_mip(utex.format, &mip.data, &mut buf);
     }
     (dimension, layers, mip_count, buf)
 }
@@ -169,28 +170,9 @@ pub fn pack_utex_into_gpu(mut utex: unbound_bundle::utex::UtexImage) -> (i32, i3
         return (dimension, layers, mip_count, data);
     }
 
-    let total_bytes: usize = match utex.format {
-        U::Rgba16F => utex
-            .mips
-            .iter()
-            .map(|m| m.data.len().saturating_mul(2))
-            .sum(),
-        U::R11G11B10F => utex
-            .mips
-            .iter()
-            .map(|m| m.data.len().saturating_mul(4))
-            .sum(),
-        _ => utex.mips.iter().map(|m| m.data.len()).sum(),
-    };
-    let mut buf = Vec::with_capacity(total_bytes);
+    let mut buf = Vec::with_capacity(packed_gpu_byte_len(utex.format, &utex.mips));
     for mip in utex.mips {
-        match utex.format {
-            U::Rgba16F => unbound_bundle::utex::extend_rgba16f_as_rgba32f(&mip.data, &mut buf),
-            U::R11G11B10F => {
-                unbound_bundle::utex::extend_r11g11b10f_as_rgba32f(&mip.data, &mut buf)
-            }
-            _ => buf.extend_from_slice(&mip.data),
-        }
+        append_utex_mip(utex.format, &mip.data, &mut buf);
     }
     (dimension, layers, mip_count, buf)
 }
@@ -343,5 +325,31 @@ mod tests {
         let expected_hdr = pack_utex_for_gpu(&decoded_hdr);
         let owned_hdr = pack_utex_into_gpu(decoded_hdr);
         assert_eq!(owned_hdr, expected_hdr);
+
+        // 6-face cubemap control matches `pack_utex_for_gpu` byte-for-byte.
+        let cube_faces: Vec<(u32, u32, Vec<u8>)> = (0u8..6)
+            .map(|face| (2, 2, vec![face.wrapping_add(1); 2 * 2 * 4]))
+            .collect();
+        let encoded_cube = encode_layered(
+            UtexFormat::Rgba8,
+            true,
+            UtexDimension::Cube,
+            2,
+            2,
+            6,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &cube_faces,
+        )
+        .unwrap();
+        let decoded_cube = unbound_bundle::utex::decode(&encoded_cube).unwrap();
+        let expected_cube = pack_utex_for_gpu(&decoded_cube);
+        let owned_cube = pack_utex_into_gpu(decoded_cube);
+        assert_eq!(owned_cube, expected_cube);
+        assert_eq!(owned_cube.0, 4); // Unity TextureDimension.Cube
+        assert_eq!(owned_cube.1, 6);
     }
 }

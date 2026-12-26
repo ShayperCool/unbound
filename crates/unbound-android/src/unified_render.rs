@@ -108,7 +108,6 @@ fn backend_arc() -> Arc<GpuBackend> {
 
 /// Maps a packed `shaders.ushader` bundle's Unity release string to ShaderLab selection rules
 /// through `unbound-compat`'s measured-family table (`None` for unmeasured releases).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn selection_rules_for_unity_version(
     unity_version: &str,
 ) -> Option<unbound_shaders::shaderlab::SelectionRules> {
@@ -216,6 +215,107 @@ pub(crate) fn spawn_precompiled_shader_load(
     })
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LazyShaderBundleOutcome {
+    Opened {
+        shaders: usize,
+        variants: usize,
+        reused: bool,
+    },
+    Vanished,
+    Fallback,
+}
+
+/// Coordinates cached on-disk extraction and lazy opening of `shaders.ushader` under `data_dir`.
+///
+/// If a stamped file on disk fails lazy open (for example due to on-disk corruption or a local
+/// rebuild reusing `build_id` and byte length), `.shaders_stamp` and `shaders.ushader` are removed
+/// and one fresh extraction + lazy open is attempted before signaling fallback, ensuring a corrupt
+/// cache never permanently pins future launches on eager in-memory decode.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn open_or_extract_lazy_shader_bundle<E, O, W>(
+    data_dir: &std::path::Path,
+    build_id: &str,
+    asset_len: u64,
+    mut extract: E,
+    mut open: O,
+    mut warn: W,
+) -> LazyShaderBundleOutcome
+where
+    E: FnMut(&std::path::Path) -> Result<bool>,
+    O: FnMut(&std::path::Path) -> Result<(usize, usize)>,
+    W: FnMut(&str),
+{
+    let dst = data_dir.join("shaders.ushader");
+    let stamp_path = data_dir.join(".shaders_stamp");
+    let expected_stamp = format!("v1:{build_id}:{asset_len}");
+    let reused = !build_id.is_empty()
+        && std::fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s == expected_stamp)
+        && std::fs::metadata(&dst)
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() == asset_len);
+
+    if reused {
+        match open(&dst) {
+            Ok((shaders, variants)) => {
+                return LazyShaderBundleOutcome::Opened {
+                    shaders,
+                    variants,
+                    reused: true,
+                };
+            }
+            Err(err) => {
+                warn(&format!(
+                    "Unbound: lazy open of cached {} failed ({err:#}); invalidating stamp and re-extracting",
+                    dst.display()
+                ));
+                let _ = std::fs::remove_file(&stamp_path);
+                let _ = std::fs::remove_file(&dst);
+            }
+        }
+    }
+
+    match extract(&dst) {
+        Ok(true) => {
+            if !build_id.is_empty() {
+                let _ = std::fs::write(&stamp_path, &expected_stamp);
+            }
+        }
+        Ok(false) => {
+            warn("Unbound: assets/unbound/shaders.ushader vanished during extraction");
+            return LazyShaderBundleOutcome::Vanished;
+        }
+        Err(err) => {
+            warn(&format!(
+                "Unbound: streaming extraction of shaders.ushader failed ({err:#}); falling back to in-memory decode"
+            ));
+            let _ = std::fs::remove_file(&stamp_path);
+            let _ = std::fs::remove_file(&dst);
+            return LazyShaderBundleOutcome::Fallback;
+        }
+    }
+
+    match open(&dst) {
+        Ok((shaders, variants)) => LazyShaderBundleOutcome::Opened {
+            shaders,
+            variants,
+            reused: false,
+        },
+        Err(err) => {
+            warn(&format!(
+                "Unbound: lazy open of {} failed ({err:#}); invalidating cache and falling back to in-memory decode",
+                dst.display()
+            ));
+            let _ = std::fs::remove_file(&stamp_path);
+            let _ = std::fs::remove_file(&dst);
+            LazyShaderBundleOutcome::Fallback
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn load_precompiled_shaders_from_apk(
     android_app: &AndroidApp,
@@ -241,61 +341,34 @@ fn load_precompiled_shaders_from_apk(
         // Drop the probe handle before reuse/extraction so we never hold an extra AAsset open.
         drop(asset);
         let data_dir = base_dir.join("unbound");
-        let dst = data_dir.join("shaders.ushader");
-        let stamp_path = data_dir.join(".shaders_stamp");
-        let expected_stamp = format!("v1:{build_id}:{asset_len}");
-        let reused = !build_id.is_empty()
-            && std::fs::read_to_string(&stamp_path)
-                .ok()
-                .is_some_and(|s| s == expected_stamp)
-            && std::fs::metadata(&dst)
-                .ok()
-                .is_some_and(|m| m.is_file() && m.len() == asset_len);
-        let ready = if reused {
-            true
-        } else {
-            match crate::asset_pack::extract_android_asset_to_file(
-                android_app,
-                "unbound/shaders.ushader",
-                &dst,
-            ) {
-                Ok(true) => {
-                    if !build_id.is_empty() {
-                        let _ = std::fs::write(&stamp_path, &expected_stamp);
-                    }
-                    true
-                }
-                Ok(false) => {
-                    crate::android_log_warn(
-                        "Unbound: assets/unbound/shaders.ushader vanished during extraction",
-                    );
-                    return;
-                }
-                Err(err) => {
-                    crate::android_log_warn(&format!(
-                        "Unbound: streaming extraction of shaders.ushader failed ({err:#}); falling back to in-memory decode"
-                    ));
-                    false
-                }
+        match open_or_extract_lazy_shader_bundle(
+            &data_dir,
+            build_id,
+            asset_len,
+            |dst| {
+                crate::asset_pack::extract_android_asset_to_file(
+                    android_app,
+                    "unbound/shaders.ushader",
+                    dst,
+                )
+            },
+            |dst| install_precompiled_bundle_file(dst, unity_version),
+            crate::android_log_warn,
+        ) {
+            LazyShaderBundleOutcome::Opened {
+                shaders,
+                variants,
+                reused,
+            } => {
+                crate::android_log_info(&format!(
+                    "Unbound: opened lazy precompiled shader bundle (shaders={shaders}, variants={variants}, resident_variants={}, bytes={asset_len}, reused={reused}) in {}ms",
+                    precompiled_resident_variant_count(),
+                    t0.elapsed().as_millis(),
+                ));
+                return;
             }
-        };
-        if ready {
-            match install_precompiled_bundle_file(&dst, unity_version) {
-                Ok((shaders, variants)) => {
-                    crate::android_log_info(&format!(
-                        "Unbound: opened lazy precompiled shader bundle (shaders={shaders}, variants={variants}, resident_variants={}, bytes={asset_len}, reused={reused}) in {}ms",
-                        precompiled_resident_variant_count(),
-                        t0.elapsed().as_millis(),
-                    ));
-                    return;
-                }
-                Err(err) => {
-                    crate::android_log_warn(&format!(
-                        "Unbound: lazy open of {} failed ({err:#}); falling back to in-memory decode",
-                        dst.display()
-                    ));
-                }
-            }
+            LazyShaderBundleOutcome::Vanished => return,
+            LazyShaderBundleOutcome::Fallback => {}
         }
         // Re-open AAsset for in-memory fallback when extraction or lazy open failed.
         let Some(mut fallback_asset) = android_app.asset_manager().open(&cname) else {
@@ -1421,8 +1494,9 @@ pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
 #[cfg(test)]
 mod selection_rules_tests {
     use super::{
-        AdapterDeviceKind, MobileBackend, SelectedAdapterMeta, effective_backend_order,
-        is_software_adapter, select_mobile_backend, selection_rules_for_unity_version,
+        AdapterDeviceKind, LazyShaderBundleOutcome, MobileBackend, SelectedAdapterMeta,
+        effective_backend_order, is_software_adapter, open_or_extract_lazy_shader_bundle,
+        select_mobile_backend, selection_rules_for_unity_version,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1720,5 +1794,131 @@ mod selection_rules_tests {
             tried_gl_first,
             vec![MobileBackend::Gl, MobileBackend::Vulkan]
         );
+    }
+
+    #[test]
+    fn lazy_shader_bundle_cache_recovers_from_corrupt_stamped_file_and_invalidates_on_failure() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_lazy_stamp_recovery_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let good_payload = b"GOOD_SHADER_BUNDLE_BYTES";
+        let asset_len = good_payload.len() as u64;
+        let dst = tmp.join("shaders.ushader");
+        let stamp = tmp.join(".shaders_stamp");
+
+        let mut extracts = 0usize;
+        let first = open_or_extract_lazy_shader_bundle(
+            &tmp,
+            "build-7",
+            asset_len,
+            |path| {
+                extracts += 1;
+                std::fs::write(path, good_payload)?;
+                Ok(true)
+            },
+            |path| {
+                let bytes = std::fs::read(path)?;
+                anyhow::ensure!(bytes == good_payload, "corrupt shader bundle");
+                Ok((3, 12))
+            },
+            |_| {},
+        );
+        assert_eq!(
+            first,
+            LazyShaderBundleOutcome::Opened {
+                shaders: 3,
+                variants: 12,
+                reused: false,
+            }
+        );
+        assert_eq!(extracts, 1);
+        assert!(stamp.is_file());
+
+        // Second launch with intact stamped file reuses without re-extracting.
+        let second = open_or_extract_lazy_shader_bundle(
+            &tmp,
+            "build-7",
+            asset_len,
+            |_| {
+                extracts += 1;
+                Ok(true)
+            },
+            |path| {
+                let bytes = std::fs::read(path)?;
+                anyhow::ensure!(bytes == good_payload, "corrupt shader bundle");
+                Ok((3, 12))
+            },
+            |_| {},
+        );
+        assert_eq!(
+            second,
+            LazyShaderBundleOutcome::Opened {
+                shaders: 3,
+                variants: 12,
+                reused: true,
+            }
+        );
+        assert_eq!(extracts, 1);
+
+        // Corrupt the cached file in-place keeping the exact same length so stamp + len still match.
+        let corrupt_payload = vec![0xFFu8; good_payload.len()];
+        std::fs::write(&dst, &corrupt_payload).unwrap();
+        let recovered = open_or_extract_lazy_shader_bundle(
+            &tmp,
+            "build-7",
+            asset_len,
+            |path| {
+                extracts += 1;
+                std::fs::write(path, good_payload)?;
+                Ok(true)
+            },
+            |path| {
+                let bytes = std::fs::read(path)?;
+                anyhow::ensure!(bytes == good_payload, "corrupt shader bundle");
+                Ok((3, 12))
+            },
+            |_| {},
+        );
+        assert_eq!(
+            recovered,
+            LazyShaderBundleOutcome::Opened {
+                shaders: 3,
+                variants: 12,
+                reused: false,
+            }
+        );
+        assert_eq!(extracts, 2, "corrupt cached file must trigger re-extract");
+        assert!(stamp.is_file());
+
+        // Control: when both cached and freshly extracted bundles fail open, stamp & file are removed
+        // so subsequent launches are not permanently stuck on a broken cached file.
+        std::fs::write(&dst, &corrupt_payload).unwrap();
+        let failed = open_or_extract_lazy_shader_bundle(
+            &tmp,
+            "build-7",
+            asset_len,
+            |path| {
+                extracts += 1;
+                std::fs::write(path, &corrupt_payload)?;
+                Ok(true)
+            },
+            |_| anyhow::bail!("unparseable bundle"),
+            |_| {},
+        );
+        assert_eq!(failed, LazyShaderBundleOutcome::Fallback);
+        assert_eq!(extracts, 3);
+        assert!(
+            !stamp.exists(),
+            "failed lazy open must remove .shaders_stamp"
+        );
+        assert!(!dst.exists(), "failed lazy open must remove corrupt bundle");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

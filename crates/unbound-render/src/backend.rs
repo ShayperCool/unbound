@@ -1512,22 +1512,26 @@ impl GpuBackend {
         queue: wgpu::Queue,
         backend: wgpu::Backend,
     ) {
-        let mut slot = self
-            .0
-            .staging_flusher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if backend == wgpu::Backend::Gl {
-            *slot = None;
-            return;
-        }
-        *slot = Some(Arc::new(move || {
-            let idx = queue.submit(std::iter::empty());
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: Some(idx),
-                timeout: None,
-            });
-        }));
+        let next: Option<Arc<dyn Fn() + Send + Sync>> = if backend == wgpu::Backend::Gl {
+            None
+        } else {
+            Some(Arc::new(move || {
+                let idx = queue.submit(std::iter::empty());
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(idx),
+                    timeout: None,
+                });
+            }))
+        };
+        let prev = {
+            let mut slot = self
+                .0
+                .staging_flusher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, next)
+        };
+        drop(prev);
     }
 
     /// Configures whether `poll_async_readbacks` deterministically flushes and waits for mapped
