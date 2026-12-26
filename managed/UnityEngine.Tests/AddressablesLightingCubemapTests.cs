@@ -403,9 +403,17 @@ namespace UnityEngine.Tests
             }
         }
 
+        static int StubHits(string member)
+        {
+            foreach (var hit in Stubs.HitReport())
+                if (hit.Key == member) return hit.Value;
+            return 0;
+        }
+
         [Fact]
         public void ReadLightingData_UnmeasuredReleaseSuppressesMissingWarningOnlyWithBuiltEnvironment()
         {
+            const string MissingLightingMember = "A scene without lighting data";
             var prevActive = SceneRegistry.Active;
             SceneData builtScene = null;
             SceneData emptyScene = null;
@@ -414,7 +422,7 @@ namespace UnityEngine.Tests
                 using var _ = TestRelease.Pin(TestRelease.Unmeasured);
 
                 // Built scene with inline m_AmbientProbe and m_LightingDataAsset = {fileID: 0}:
-                // must NOT log "A scene without lighting data".
+                // must NOT trigger "A scene without lighting data".
                 var builtFile = new LoadedFile();
                 builtScene = SceneRegistry.Create("BuiltEnvUnmeasured", "Assets/BuiltEnvUnmeasured.unity", -1);
                 builtScene.File = builtFile;
@@ -431,6 +439,7 @@ namespace UnityEngine.Tests
                         ("m_AmbientProbe", BuildShNode(0.3f, 0.2f, 0.1f))
                     ),
                 }, builtFile, builtScene, firstOverride: true);
+                int beforeBuilt = StubHits(MissingLightingMember);
                 var builtWarnings = CaptureWarnings(() =>
                     SceneSettings.Apply(new YDocument
                     {
@@ -439,10 +448,12 @@ namespace UnityEngine.Tests
                         TypeName = "LightmapSettings",
                         Body = YNode.MakeMap(("m_LightingDataAsset", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
                     }, builtFile, builtScene, firstOverride: true));
+                Assert.Equal(beforeBuilt, StubHits(MissingLightingMember));
                 Assert.DoesNotContain(builtWarnings, w => w.Contains("without lighting data", StringComparison.OrdinalIgnoreCase));
 
                 // Control: empty scene with NO inline m_AmbientProbe / m_GeneratedSkyboxReflection
-                // and m_LightingDataAsset = {fileID: 0} still logs the unmeasured-release fallback warning.
+                // and m_LightingDataAsset = {fileID: 0} still hits the unmeasured-release fallback
+                // stub (Stubs.Ignored logs once per process, so track hit count across test order).
                 var emptyFile = new LoadedFile();
                 emptyScene = SceneRegistry.Create("EmptyEnvUnmeasured", "Assets/EmptyEnvUnmeasured.unity", -1);
                 emptyScene.File = emptyFile;
@@ -458,6 +469,7 @@ namespace UnityEngine.Tests
                         ("m_AmbientIntensity", YNode.MakeScalar("1"))
                     ),
                 }, emptyFile, emptyScene, firstOverride: true);
+                int beforeEmpty = StubHits(MissingLightingMember);
                 var emptyWarnings = CaptureWarnings(() =>
                     SceneSettings.Apply(new YDocument
                     {
@@ -466,7 +478,9 @@ namespace UnityEngine.Tests
                         TypeName = "LightmapSettings",
                         Body = YNode.MakeMap(("m_LightingDataAsset", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
                     }, emptyFile, emptyScene, firstOverride: true));
-                Assert.Contains(emptyWarnings, w => w.Contains("without lighting data", StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(beforeEmpty + 1, StubHits(MissingLightingMember));
+                if (beforeEmpty == 0)
+                    Assert.Contains(emptyWarnings, w => w.Contains("without lighting data", StringComparison.OrdinalIgnoreCase));
             }
             finally
             {
