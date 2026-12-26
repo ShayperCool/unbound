@@ -77,8 +77,12 @@ namespace Unbound.Box2D.Dynamics
             {
                 if (_isSensor != value)
                 {
-                    Body.IsAwake = true;
                     _isSensor = value;
+                    if (Body != null)
+                    {
+                        Body.IsAwake = true;
+                        Body._world?.ContactManager.AdjustSensorFixtureCount(value ? 1 : -1);
+                    }
                 }
             }
         }

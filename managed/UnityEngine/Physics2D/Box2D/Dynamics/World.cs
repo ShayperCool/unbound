@@ -130,6 +130,14 @@ namespace Unbound.Box2D.Dynamics
         // these slots in ascending order; removal fills a hole with the last body.
         private readonly List<Body> _solverBodies = new List<Body>();
 
+        private int _bulletBodyCount;
+
+        internal void AdjustBulletBodyCount(int delta)
+        {
+            _bulletBodyCount += delta;
+            Debug.Assert(_bulletBodyCount >= 0);
+        }
+
         /// <summary>
         /// 关节链表
         /// </summary>
@@ -196,6 +204,7 @@ namespace Unbound.Box2D.Dynamics
 
             BodyList?.Clear();
             _solverBodies.Clear();
+            _bulletBodyCount = 0;
             BodyList = null;
             JointList?.Clear();
             JointList = null;
@@ -256,6 +265,10 @@ namespace Unbound.Box2D.Dynamics
             // 添加物体到物体链表头部
             body.Node = BodyList.AddFirst(body);
             UpdateSolverBodyType(body, body.BodyType);
+            if (body.IsBullet)
+            {
+                ++_bulletBodyCount;
+            }
             return body;
         }
 
@@ -329,12 +342,20 @@ namespace Unbound.Box2D.Dynamics
             foreach (var fixture in body.Fixtures)
             {
                 DestructionListener?.SayGoodbye(fixture);
+                if (fixture.IsSensor)
+                {
+                    ContactManager.AdjustSensorFixtureCount(-1);
+                }
                 fixture.DestroyProxies(ContactManager.BroadPhase);
             }
 
             // Remove world body list.
             BodyList.Remove(body.Node);
             RemoveSolverBody(body);
+            if (body.IsBullet)
+            {
+                --_bulletBodyCount;
+            }
             body.Dispose();
             return true;
         }
@@ -444,10 +465,6 @@ namespace Unbound.Box2D.Dynamics
             }
         }
 
-        private readonly Stopwatch _stepTimer = new Stopwatch();
-
-        private readonly Stopwatch _timer = new Stopwatch();
-
         /// <summary>
         /// Take a time step. This performs collision detection, integration, and constraint solution.
         /// </summary>
@@ -456,9 +473,6 @@ namespace Unbound.Box2D.Dynamics
         /// <param name="positionIterations">for the position constraint solver.</param>
         public void Step(float timeStep, int velocityIterations, int positionIterations, bool updateContacts = true)
         {
-            // profile 计时
-            _stepTimer.Restart();
-
             // If new fixtures were added, we need to find the new contacts.
             // 如果存在新增夹具,则需要找到新接触点
             if (HasNewContacts)
@@ -493,34 +507,22 @@ namespace Unbound.Box2D.Dynamics
             step.DtRatio = _invDt0 * timeStep;
 
             step.WarmStarting = WarmStarting;
-            _timer.Restart();
 
             // Update contacts. This is where some contacts are destroyed.
             // 更新接触点
-            {
-                if (updateContacts) ContactManager.Collide();
-                _timer.Stop();
-                Profile.Collide = _timer.ElapsedMilliseconds;
-            }
+            if (updateContacts) ContactManager.Collide();
 
             // Integrate velocities, solve velocity constraints, and integrate positions.
             // 对速度进行积分，求解速度约束，整合位置
             if (_stepComplete && step.Dt > 0.0f)
             {
-                _timer.Restart();
                 Solve(step);
-                _timer.Stop();
-                Profile.Solve = _timer.ElapsedMilliseconds;
             }
 
-            // Handle TOI events.
-            // 处理碰撞时间
-            if (ContinuousPhysics && step.Dt > 0.0f)
+            // Handle TOI events only when at least one continuous (bullet) body exists or a substep is pending.
+            if (ContinuousPhysics && step.Dt > 0.0f && (_bulletBodyCount > 0 || !_stepComplete))
             {
-                _timer.Restart();
                 SolveTOI(step);
-                _timer.Stop();
-                Profile.SolveTOI = _timer.ElapsedMilliseconds;
             }
 
             // Unity's measured sensor phase also evaluates the integrated poses. Solve and
@@ -543,8 +545,6 @@ namespace Unbound.Box2D.Dynamics
 
             // 时间步完成,解锁世界
             IsLocked = false;
-            _stepTimer.Stop();
-            Profile.Step = _stepTimer.ElapsedMilliseconds;
         }
 
         /// Manually clear the force buffer on all bodies. By default, forces are cleared automatically
@@ -556,11 +556,10 @@ namespace Unbound.Box2D.Dynamics
         /// @see SetAutoClearForces
         public void ClearForces()
         {
-            var node = BodyList.First;
-            while (node != null)
+            var bodies = _solverBodies;
+            for (int i = 0; i < bodies.Count; ++i)
             {
-                var body = node.Value;
-                node = node.Next;
+                var body = bodies[i];
                 body.Force.SetZero();
                 body.Torque = 0.0f;
             }
@@ -676,6 +675,35 @@ namespace Unbound.Box2D.Dynamics
             }
         }
 
+        public void QueryAABB<TCallback>(ref TCallback callback, in AABB aabb)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            ContactManager.BroadPhase.Query(ref callback, in aabb);
+        }
+
+        public void QuerySweptAABB<TCallback>(
+            ref TCallback callback,
+            in AABB sweptAABB,
+            in Vector2 startCenter,
+            in Vector2 halfExtents,
+            in Vector2 delta)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            ContactManager.BroadPhase.QuerySweptAABB(ref callback, in sweptAABB, in startCenter, in halfExtents, in delta);
+        }
+
+        public void RayCast<TCallback>(ref TCallback callback, in Vector2 point1, in Vector2 point2)
+            where TCallback : struct, ITreeRayCallback
+        {
+            var input = new RayCastInput
+            {
+                MaxFraction = 1.0f,
+                P1 = point1,
+                P2 = point2
+            };
+            ContactManager.BroadPhase.RayCast(ref callback, in input);
+        }
+
         /// Shift the world origin. Useful for large worlds.
         /// The body shift formula is: position -= newOrigin
         /// @param newOrigin the new origin with respect to the old origin
@@ -709,8 +737,6 @@ namespace Unbound.Box2D.Dynamics
 
         private readonly Stack<Body> _solveStack = new Stack<Body>(256);
 
-        private readonly Stopwatch _solveTimer = new Stopwatch();
-
         private readonly Island _solveIsland = new Island();
 
         /// <summary>
@@ -720,10 +746,6 @@ namespace Unbound.Box2D.Dynamics
         /// <param name="step"></param>
         private void Solve(in TimeStep step)
         {
-            Profile.SolveInit = 0.0f;
-            Profile.SolveVelocity = 0.0f;
-            Profile.SolvePosition = 0.0f;
-
             // Size the island for the worst case.
             // 最坏情况岛屿容量,即全世界在同一个岛屿
             var island = _solveIsland;
@@ -733,20 +755,23 @@ namespace Unbound.Box2D.Dynamics
                 JointList.Count,
                 ContactManager.ContactListener);
 
-            // Clear all the island flags.
-            // 清除所有岛屿标志
-            var bodyNode = BodyList.First;
-            while (bodyNode != null)
+            // Clear all the island flags (static bodies always have Island unset after each island).
+            var solverBodies = _solverBodies;
+            for (int i = 0; i < solverBodies.Count; ++i)
             {
-                bodyNode.Value.UnsetFlag(BodyFlags.Island);
-                bodyNode = bodyNode.Next;
+                solverBodies[i].UnsetFlag(BodyFlags.Island);
             }
 
-            var contactNode = ContactManager.ContactList.First;
-            while (contactNode != null)
+            var discreteContacts = ContactManager.DiscreteContacts;
+            for (int i = 0; i < discreteContacts.Count; ++i)
             {
-                contactNode.Value.Flags &= ~Contact.ContactFlag.IslandFlag;
-                contactNode = contactNode.Next;
+                discreteContacts[i].Flags &= ~Contact.ContactFlag.IslandFlag;
+            }
+
+            var continuousContacts = ContactManager.ContinuousContacts;
+            for (int i = 0; i < continuousContacts.Count; ++i)
+            {
+                continuousContacts[i].Flags &= ~Contact.ContactFlag.IslandFlag;
             }
 
             var jointNode = JointList.First;
@@ -760,9 +785,9 @@ namespace Unbound.Box2D.Dynamics
             var stack = _solveStack;
             stack.Clear();
 
-            for (int seedIndex = 0; seedIndex < _solverBodies.Count; seedIndex++)
+            for (int seedIndex = 0; seedIndex < solverBodies.Count; seedIndex++)
             {
-                var body = _solverBodies[seedIndex];
+                var body = solverBodies[seedIndex];
                 if (body.Flags.IsSet(BodyFlags.Island)) // 已经分配到岛屿则跳过
                 {
                     continue;
@@ -901,10 +926,7 @@ namespace Unbound.Box2D.Dynamics
                 }
 
                 // 岛屿碰撞求解
-                island.Solve(out var profile, step, Gravity, AllowSleep);
-                Profile.SolveInit += profile.SolveInit;
-                Profile.SolveVelocity += profile.SolveVelocity;
-                Profile.SolvePosition += profile.SolvePosition;
+                island.Solve(step, Gravity, AllowSleep);
 
                 // Post solve cleanup.
                 for (var i = 0; i < island.BodyCount; ++i)
@@ -919,22 +941,14 @@ namespace Unbound.Box2D.Dynamics
             }
 
             {
-                _solveTimer.Restart();
-
-                // Synchronize fixtures, check for out of range bodies.
-                bodyNode = BodyList.First;
-                while (bodyNode != null)
+                // Synchronize fixtures in BodyList order (reverse of _solverBodies creation order)
+                // so DynamicTree leaf reinsertion order stays identical to upstream Box2D.
+                for (int i = solverBodies.Count - 1; i >= 0; --i)
                 {
-                    var b = bodyNode.Value;
-                    bodyNode = bodyNode.Next;
+                    var b = solverBodies[i];
 
                     // If a body was not in an island then it did not move.
                     if (!b.Flags.IsSet(BodyFlags.Island))
-                    {
-                        continue;
-                    }
-
-                    if (b.BodyType == BodyType.StaticBody)
                     {
                         continue;
                     }
@@ -945,8 +959,6 @@ namespace Unbound.Box2D.Dynamics
 
                 // Look for new contacts.
                 ContactManager.FindNewContacts();
-                _solveTimer.Stop();
-                Profile.Broadphase = _solveTimer.ElapsedMilliseconds;
             }
             island.Reset();
         }

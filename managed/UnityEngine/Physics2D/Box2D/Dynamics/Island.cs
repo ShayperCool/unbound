@@ -29,6 +29,10 @@ namespace Unbound.Box2D.Dynamics
 
         internal Velocity[] Velocities;
 
+        private int _peakBodyCount;
+        private int _peakContactCount;
+        private int _peakJointCount;
+
         public void Setup(
             int bodyCapacity,
             int contactCapacity,
@@ -38,68 +42,67 @@ namespace Unbound.Box2D.Dynamics
             BodyCount = 0;
             ContactCount = 0;
             JointCount = 0;
+            _peakBodyCount = 0;
+            _peakContactCount = 0;
+            _peakJointCount = 0;
 
             ContactListener = contactListener;
 
-            Bodies = ArrayPool<Body>.Shared.Rent(bodyCapacity);
-            Contacts = ArrayPool<Contact>.Shared.Rent(contactCapacity);
-            Joints = ArrayPool<Joint>.Shared.Rent(jointCapacity);
-            Positions = ArrayPool<Position>.Shared.Rent(bodyCapacity);
-            Velocities = ArrayPool<Velocity>.Shared.Rent(bodyCapacity);
+            if (Bodies == null || Bodies.Length < bodyCapacity)
+            {
+                int cap = Math.Max(bodyCapacity, Bodies == null ? 16 : Bodies.Length * 2);
+                Bodies = new Body[cap];
+                Positions = new Position[cap];
+                Velocities = new Velocity[cap];
+            }
+
+            if (Contacts == null || Contacts.Length < contactCapacity)
+            {
+                int cap = Math.Max(contactCapacity, Contacts == null ? 16 : Contacts.Length * 2);
+                Contacts = new Contact[cap];
+            }
+
+            if (Joints == null || Joints.Length < jointCapacity)
+            {
+                int cap = Math.Max(jointCapacity, Joints == null ? 8 : Joints.Length * 2);
+                Joints = new Joint[cap];
+            }
         }
 
         internal void Reset()
         {
+            int clearBodies = Math.Max(_peakBodyCount, BodyCount);
+            if (clearBodies > 0 && Bodies != null)
+            {
+                Array.Clear(Bodies, 0, clearBodies);
+            }
+
+            int clearContacts = Math.Max(_peakContactCount, ContactCount);
+            if (clearContacts > 0 && Contacts != null)
+            {
+                Array.Clear(Contacts, 0, clearContacts);
+            }
+
+            int clearJoints = Math.Max(_peakJointCount, JointCount);
+            if (clearJoints > 0 && Joints != null)
+            {
+                Array.Clear(Joints, 0, clearJoints);
+            }
+
             BodyCount = 0;
             ContactCount = 0;
             JointCount = 0;
-
-            ArrayPool<Body>.Shared.Return(Bodies, true);
-            Bodies = default;
-
-            ArrayPool<Contact>.Shared.Return(Contacts, true);
-            Contacts = default;
-
-            ArrayPool<Joint>.Shared.Return(Joints, true);
-            Joints = default;
-
-            ArrayPool<Position>.Shared.Return(Positions, true);
-            Positions = default;
-
-            ArrayPool<Velocity>.Shared.Return(Velocities, true);
-            Velocities = default;
-        }
-
-        ~Island()
-        {
-            if (Bodies != null)
-            {
-                ArrayPool<Body>.Shared.Return(Bodies, true);
-            }
-
-            if (Contacts != null)
-            {
-                ArrayPool<Contact>.Shared.Return(Contacts, true);
-            }
-
-            if (Joints != null)
-            {
-                ArrayPool<Joint>.Shared.Return(Joints, true);
-            }
-
-            if (Positions != null)
-            {
-                ArrayPool<Position>.Shared.Return(Positions, true);
-            }
-
-            if (Velocities != null)
-            {
-                ArrayPool<Velocity>.Shared.Return(Velocities, true);
-            }
+            _peakBodyCount = 0;
+            _peakContactCount = 0;
+            _peakJointCount = 0;
+            ContactListener = null;
         }
 
         internal void Clear()
         {
+            if (BodyCount > _peakBodyCount) _peakBodyCount = BodyCount;
+            if (ContactCount > _peakContactCount) _peakContactCount = ContactCount;
+            if (JointCount > _peakJointCount) _peakJointCount = JointCount;
             BodyCount = 0;
             ContactCount = 0;
             JointCount = 0;
@@ -107,12 +110,8 @@ namespace Unbound.Box2D.Dynamics
 
         private readonly ContactSolver _solveContactSolver = new ContactSolver();
 
-        private readonly Stopwatch _solveTimer = new Stopwatch();
-
-        internal void Solve(out Profile profile, in TimeStep step, in Vector2 gravity, bool allowSleep)
+        internal void Solve(in TimeStep step, in Vector2 gravity, bool allowSleep)
         {
-            profile = default;
-
             var h = step.Dt;
 
             // Integrate velocities and apply damping. Initialize the body state.
@@ -152,8 +151,6 @@ namespace Unbound.Box2D.Dynamics
                 Velocities[i].W = w;
             }
 
-            _solveTimer.Restart();
-
             // Solver data
             var solverData = new SolverData(in step, Positions, Velocities);
 
@@ -174,10 +171,7 @@ namespace Unbound.Box2D.Dynamics
                 Joints[i].InitVelocityConstraints(in solverData);
             }
 
-            profile.SolveInit = _solveTimer.ElapsedMilliseconds;
-
             // Solve velocity constraints
-            _solveTimer.Restart();
             for (var i = 0; i < step.VelocityIterations; ++i)
             {
                 for (var j = 0; j < JointCount; ++j)
@@ -190,8 +184,6 @@ namespace Unbound.Box2D.Dynamics
 
             // Store impulses for warm starting
             contactSolver.StoreImpulses();
-            _solveTimer.Stop();
-            profile.SolveVelocity = _solveTimer.ElapsedMilliseconds;
 
             // Integrate positions
             for (var i = 0; i < BodyCount; ++i)
@@ -238,7 +230,6 @@ namespace Unbound.Box2D.Dynamics
             }
 
             // Solve position constraints
-            _solveTimer.Restart();
             var positionSolved = false;
             for (var i = 0; i < step.PositionIterations; ++i)
             {
@@ -281,9 +272,6 @@ namespace Unbound.Box2D.Dynamics
                 body.AngularVelocity = Velocities[i].W;
                 body.SynchronizeTransform();
             }
-
-            _solveTimer.Stop();
-            profile.SolvePosition = _solveTimer.ElapsedMilliseconds;
 
             Report(contactSolver.VelocityConstraints);
 

@@ -37,7 +37,16 @@ namespace Unbound.Box2D.Dynamics
         public LinkedList<Contact> ContactList { get; private set; } = new LinkedList<Contact>();
         private readonly List<Contact> _discreteContacts = new List<Contact>();
         private readonly List<Contact> _continuousContacts = new List<Contact>();
-        private readonly Dictionary<Contact, (List<Contact> list, int index)> _contactSlots = new Dictionary<Contact, (List<Contact>, int)>();
+        private int _sensorFixtureCount;
+
+        internal List<Contact> DiscreteContacts => _discreteContacts;
+        internal List<Contact> ContinuousContacts => _continuousContacts;
+
+        internal void AdjustSensorFixtureCount(int delta)
+        {
+            _sensorFixtureCount += delta;
+            Debug.Assert(_sensorFixtureCount >= 0);
+        }
 
         internal IEnumerable<Contact> ContactsInUpdateOrder
         {
@@ -54,19 +63,26 @@ namespace Unbound.Box2D.Dynamics
 
         private void AddContactSlot(Contact contact)
         {
-            var list = ContinuousContact(contact) ? _continuousContacts : _discreteContacts;
-            _contactSlots.Add(contact, (list, list.Count));
+            bool continuous = ContinuousContact(contact);
+            var list = continuous ? _continuousContacts : _discreteContacts;
+            contact.IsContinuousSlot = continuous;
+            contact.SlotIndex = list.Count;
             list.Add(contact);
         }
 
         private void RemoveContactSlot(Contact contact)
         {
-            var (list, index) = _contactSlots[contact];
-            var moved = list[list.Count - 1];
-            list[index] = moved;
-            _contactSlots[moved] = (list, index);
-            list.RemoveAt(list.Count - 1);
-            _contactSlots.Remove(contact);
+            var list = contact.IsContinuousSlot ? _continuousContacts : _discreteContacts;
+            int index = contact.SlotIndex;
+            int last = list.Count - 1;
+            if (index != last)
+            {
+                var moved = list[last];
+                list[index] = moved;
+                moved.SlotIndex = index;
+            }
+            list.RemoveAt(last);
+            contact.SlotIndex = -1;
         }
 
         public IContactListener ContactListener;
@@ -116,7 +132,7 @@ namespace Unbound.Box2D.Dynamics
             ContactList = null;
             _discreteContacts.Clear();
             _continuousContacts.Clear();
-            _contactSlots.Clear();
+            _sensorFixtureCount = 0;
 
             ContactFilter = null;
             ContactListener = null;
@@ -188,23 +204,30 @@ namespace Unbound.Box2D.Dynamics
                 return;
             }
 
-            // TODO_ERIN use a hash table to remove a potential bottleneck when both
-            // bodies have a lot of contacts.
-            // Does a contact already exist?
-            var node1 = bodyB.ContactEdges.First;
+            // Does a contact already exist? Scan the body with fewer contact edges
+            // (avoids O(all static contacts) scans against a shared static body).
+            var scanBody = bodyA.ContactEdges.Count <= bodyB.ContactEdges.Count ? bodyA : bodyB;
+            var otherBody = scanBody == bodyA ? bodyB : bodyA;
+            var node1 = scanBody.ContactEdges.First;
             while (node1 != null)
             {
                 var contactEdge = node1.Value;
                 node1 = node1.Next;
 
-                if ((contactEdge.Contact.FixtureA == fixtureA
-                  && contactEdge.Contact.FixtureB == fixtureB
-                  && contactEdge.Contact.ChildIndexA == indexA
-                  && contactEdge.Contact.ChildIndexB == indexB)
-                 || (contactEdge.Contact.FixtureA == fixtureB
-                  && contactEdge.Contact.FixtureB == fixtureA
-                  && contactEdge.Contact.ChildIndexA == indexB
-                  && contactEdge.Contact.ChildIndexB == indexA))
+                if (contactEdge.Other != otherBody)
+                {
+                    continue;
+                }
+
+                var existing = contactEdge.Contact;
+                if ((existing.FixtureA == fixtureA
+                  && existing.FixtureB == fixtureB
+                  && existing.ChildIndexA == indexA
+                  && existing.ChildIndexB == indexB)
+                 || (existing.FixtureA == fixtureB
+                  && existing.FixtureB == fixtureA
+                  && existing.ChildIndexA == indexB
+                  && existing.ChildIndexB == indexA))
                 {
                     // A contact already exists.
                     return;
@@ -290,6 +313,10 @@ namespace Unbound.Box2D.Dynamics
 
         public void Collide(bool sensorsOnly = false)
         {
+            if (sensorsOnly && _sensorFixtureCount <= 0)
+            {
+                return;
+            }
             Collide(_discreteContacts, sensorsOnly);
             Collide(_continuousContacts, sensorsOnly);
         }

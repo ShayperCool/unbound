@@ -209,17 +209,14 @@ namespace Unbound.Box2D.Collision
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool TestOverlap(in AABB a, AABB b)
+        public static bool TestOverlap(in AABB a, in AABB b)
         {
-            //var d1 = b.LowerBound - a.UpperBound;
-
-            if (b.LowerBound.X - a.UpperBound.X > 0.0f || b.LowerBound.Y - a.UpperBound.Y > 0.0f)
+            if (b.LowerBound.X > a.UpperBound.X || b.LowerBound.Y > a.UpperBound.Y)
             {
                 return false;
             }
 
-            //var d2 = a.LowerBound - b.UpperBound;
-            if (a.LowerBound.X - b.UpperBound.X > 0.0f || a.LowerBound.Y - b.UpperBound.Y > 0.0f)
+            if (a.LowerBound.X > b.UpperBound.X || a.LowerBound.Y > b.UpperBound.Y)
             {
                 return false;
             }

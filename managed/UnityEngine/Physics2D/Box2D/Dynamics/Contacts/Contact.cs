@@ -27,6 +27,10 @@ namespace Unbound.Box2D.Dynamics.Contacts
         /// <c>contactCaptureLayers</c> masks (tests/projects/contactcapturelayers2d).</summary>
         internal bool Captured;
 
+        /// <summary>Unbound: direct slot index in ContactManager's discrete/continuous list.</summary>
+        internal int SlotIndex = -1;
+        internal bool IsContinuousSlot;
+
         internal float Friction;
 
         /// <summary>
@@ -91,6 +95,8 @@ namespace Unbound.Box2D.Dynamics.Contacts
         internal virtual void Reset()
         {
             Captured = false;
+            SlotIndex = -1;
+            IsContinuousSlot = false;
             FixtureA = default;
             FixtureB = default;
             Flags = default;

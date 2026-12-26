@@ -373,6 +373,7 @@ namespace Unbound.Box2D.Dynamics
                     Sweep.A0 = Sweep.A;
                     Sweep.C0 = Sweep.C;
                     UnsetFlag(BodyFlags.IsAwake);
+                    UnsetFlag(BodyFlags.Island);
                     SynchronizeFixtures();
                 }
 
@@ -414,13 +415,21 @@ namespace Unbound.Box2D.Dynamics
             get => Flags.IsSet(BodyFlags.IsBullet);
             set
             {
+                bool wasBullet = Flags.IsSet(BodyFlags.IsBullet);
+                if (wasBullet == value)
+                {
+                    return;
+                }
+
                 if (value)
                 {
                     Flags |= BodyFlags.IsBullet;
+                    _world?.AdjustBulletBodyCount(1);
                 }
                 else
                 {
                     Flags &= ~BodyFlags.IsBullet;
+                    _world?.AdjustBulletBodyCount(-1);
                 }
             }
         }
@@ -745,6 +754,10 @@ namespace Unbound.Box2D.Dynamics
             }
 
             Fixtures.Remove(fixture);
+            if (fixture.IsSensor)
+            {
+                _world?.ContactManager.AdjustSensorFixtureCount(-1);
+            }
             fixture.Body = null;
             Fixture.Destroy(fixture);
 

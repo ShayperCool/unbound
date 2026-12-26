@@ -1,13 +1,14 @@
 using System;
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Unbound.Box2D.Collision.Collider;
 using Unbound.Box2D.Dynamics;
 using Unbound.Box2D.Dynamics.Internal;
 
 namespace Unbound.Box2D.Collision
 {
-    internal class BroadPhase : ITreeQueryCallback
+    internal class BroadPhase
     {
         public const int NullProxy = -1;
 
@@ -21,13 +22,12 @@ namespace Unbound.Box2D.Collision
 
         private int _moveCount;
 
-        private Pair[] _pairBuffer;
+        // Packed (ProxyIdA << 32) | ProxyIdB keys for fast primitive sort without IComparer dispatch.
+        private ulong[] _pairBuffer;
 
         private int _pairCapacity;
 
         private int _pairCount;
-
-        private int _queryProxyId;
 
         public BroadPhase()
         {
@@ -35,7 +35,7 @@ namespace Unbound.Box2D.Collision
             _tree = new DynamicTree();
             _pairCapacity = 16;
             _pairCount = 0;
-            _pairBuffer = ArrayPool<Pair>.Shared.Rent(_pairCapacity);
+            _pairBuffer = ArrayPool<ulong>.Shared.Rent(_pairCapacity);
             _moveCapacity = 16;
             _moveCount = 0;
             _moveBuffer = ArrayPool<int>.Shared.Rent(_moveCapacity);
@@ -45,12 +45,12 @@ namespace Unbound.Box2D.Collision
         {
             if (_pairBuffer != null)
             {
-                ArrayPool<Pair>.Shared.Return(_pairBuffer, true);
+                ArrayPool<ulong>.Shared.Return(_pairBuffer);
             }
 
             if (_moveBuffer != null)
             {
-                ArrayPool<int>.Shared.Return(_moveBuffer, true);
+                ArrayPool<int>.Shared.Return(_moveBuffer);
             }
         }
 
@@ -90,6 +90,7 @@ namespace Unbound.Box2D.Collision
         }
 
         /// Get the fat AABB for a proxy.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public AABB GetFatAABB(int proxyId)
         {
             return _tree.GetFatAABB(proxyId);
@@ -99,21 +100,73 @@ namespace Unbound.Box2D.Collision
         public bool TryGetBounds(out AABB aabb) => _tree.TryGetRootAABB(out aabb);
 
         /// Get user data from a proxy. Returns nullptr if the id is invalid.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal object GetUserData(int proxyId)
         {
             return _tree.GetUserData(proxyId);
         }
 
         /// Test overlap of fat AABBs.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TestOverlap(int proxyIdA, int proxyIdB)
         {
-            return CollisionUtils.TestOverlap(_tree.GetFatAABB(proxyIdA), _tree.GetFatAABB(proxyIdB));
+            return CollisionUtils.TestOverlap(in _tree.GetFatAABBRef(proxyIdA), in _tree.GetFatAABBRef(proxyIdB));
         }
 
         /// Get the number of proxies.
         public int GetProxyCount()
         {
             return _proxyCount;
+        }
+
+        private struct UpdatePairsCallback : ITreeNodeCallback
+        {
+            public BroadPhase BroadPhase;
+            public int QueryProxyId;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool OnLeaf(int proxyId, object userData)
+            {
+                return BroadPhase.AddPair(proxyId, QueryProxyId);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool AddPair(int proxyId, int queryProxyId)
+        {
+            // A proxy cannot form a pair with itself.
+            if (proxyId == queryProxyId)
+            {
+                return true;
+            }
+
+            if (_tree.WasMoved(proxyId) && proxyId > queryProxyId)
+            {
+                // Both proxies are moving. Avoid duplicate pairs.
+                return true;
+            }
+
+            // Grow the pair buffer as needed.
+            if (_pairCount == _pairCapacity)
+            {
+                GrowPairBuffer();
+            }
+
+            int idA = proxyId < queryProxyId ? proxyId : queryProxyId;
+            int idB = proxyId < queryProxyId ? queryProxyId : proxyId;
+            _pairBuffer[_pairCount++] = ((ulong)(uint)idA << 32) | (uint)idB;
+
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowPairBuffer()
+        {
+            var oldBuffer = _pairBuffer;
+            _pairCapacity += _pairCapacity >> 1;
+            _pairBuffer = ArrayPool<ulong>.Shared.Rent(_pairCapacity);
+            Array.Copy(oldBuffer, _pairBuffer, _pairCount);
+            ArrayPool<ulong>.Shared.Return(oldBuffer);
         }
 
         /// Update the pairs. This results in pair callbacks. This can only add pairs.
@@ -123,37 +176,67 @@ namespace Unbound.Box2D.Collision
             // Reset pair buffer
             _pairCount = 0;
 
+            if (_moveCount == 0)
+            {
+                return;
+            }
+
+            var queryCb = new UpdatePairsCallback { BroadPhase = this };
+
             // Perform tree queries for all moving proxies.
             for (var j = 0; j < _moveCount; ++j)
             {
-                _queryProxyId = _moveBuffer[j];
-                if (_queryProxyId == NullProxy)
+                var queryProxyId = _moveBuffer[j];
+                if (queryProxyId == NullProxy)
                 {
                     continue;
                 }
 
                 // We have to query the tree with the fat AABB so that
                 // we don't fail to create a pair that may touch later.
-                var fatAABB = _tree.GetFatAABB(_queryProxyId);
+                ref readonly var fatAABB = ref _tree.GetFatAABBRef(queryProxyId);
+                queryCb.QueryProxyId = queryProxyId;
 
                 // Query tree, create pairs and add them pair buffer.
-                _tree.Query(this, fatAABB);
+                _tree.Query(ref queryCb, in fatAABB);
             }
 
             // Native sorts numeric proxy pairs before contact creation.
-            Array.Sort(_pairBuffer, 0, _pairCount, PairComparer.Instance);
+            if (_pairCount > 1)
+            {
+                if (_pairCount <= 16)
+                {
+                    var pairs = _pairBuffer;
+                    for (int i = 1; i < _pairCount; ++i)
+                    {
+                        ulong key = pairs[i];
+                        int k = i - 1;
+                        while (k >= 0 && pairs[k] > key)
+                        {
+                            pairs[k + 1] = pairs[k];
+                            --k;
+                        }
+                        pairs[k + 1] = key;
+                    }
+                }
+                else
+                {
+                    Array.Sort(_pairBuffer, 0, _pairCount);
+                }
+            }
 
             // Send pairs to caller
+            var pairBuffer = _pairBuffer;
             for (var i = 0; i < _pairCount; ++i)
             {
-                ref readonly var primaryPair = ref _pairBuffer[i];
-                var userDataA = _tree.GetUserData(primaryPair.ProxyIdA);
-                var userDataB = _tree.GetUserData(primaryPair.ProxyIdB);
+                ulong primaryKey = pairBuffer[i];
+                int proxyIdA = (int)(primaryKey >> 32);
+                int proxyIdB = (int)(uint)primaryKey;
+                var userDataA = _tree.GetUserData(proxyIdA);
+                var userDataB = _tree.GetUserData(proxyIdB);
 
                 callback.AddPairCallback(userDataA, userDataB);
-                while (i + 1 < _pairCount &&
-                    _pairBuffer[i + 1].ProxyIdA == primaryPair.ProxyIdA &&
-                    _pairBuffer[i + 1].ProxyIdB == primaryPair.ProxyIdB) ++i;
+                while (i + 1 < _pairCount && pairBuffer[i + 1] == primaryKey) ++i;
             }
 
             // Clear move flags
@@ -179,6 +262,23 @@ namespace Unbound.Box2D.Collision
             _tree.Query(callback, aabb);
         }
 
+        public void Query<TCallback>(ref TCallback callback, in AABB aabb)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            _tree.Query(ref callback, in aabb);
+        }
+
+        public void QuerySweptAABB<TCallback>(
+            ref TCallback callback,
+            in AABB sweptAABB,
+            in Vector2 startCenter,
+            in Vector2 halfExtents,
+            in Vector2 delta)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            _tree.QuerySweptAABB(ref callback, in sweptAABB, in startCenter, in halfExtents, in delta);
+        }
+
         /// Ray-cast against the proxies in the tree. This relies on the callback
         /// to perform a exact ray-cast in the case were the proxy contains a shape.
         /// The callback also performs the any collision filtering. This has performance
@@ -189,6 +289,12 @@ namespace Unbound.Box2D.Collision
         public void RayCast(in ITreeRayCastCallback callback, in RayCastInput input)
         {
             _tree.RayCast(callback, input);
+        }
+
+        public void RayCast<TCallback>(ref TCallback callback, in RayCastInput input)
+            where TCallback : struct, ITreeRayCallback
+        {
+            _tree.RayCast(ref callback, in input);
         }
 
         /// Get the height of the embedded tree.
@@ -225,7 +331,6 @@ namespace Unbound.Box2D.Collision
                 _moveCapacity *= 2;
                 _moveBuffer = ArrayPool<int>.Shared.Rent(_moveCapacity);
                 Array.Copy(oldBuffer, _moveBuffer, _moveCount);
-                Array.Clear(oldBuffer, 0, _moveCount);
                 ArrayPool<int>.Shared.Return(oldBuffer);
             }
 
@@ -243,55 +348,5 @@ namespace Unbound.Box2D.Collision
                 }
             }
         }
-
-        public bool QueryCallback(int proxyId)
-        {
-            // A proxy cannot form a pair with itself.
-            if (proxyId == _queryProxyId)
-            {
-                return true;
-            }
-
-            var moved = _tree.WasMoved(proxyId);
-            if (moved && proxyId > _queryProxyId)
-            {
-                // Both proxies are moving. Avoid duplicate pairs.
-                return true;
-            }
-
-            // Grow the pair buffer as needed.
-            if (_pairCount == _pairCapacity)
-            {
-                var oldBuffer = _pairBuffer;
-                _pairCapacity += _pairCapacity >> 1;
-                _pairBuffer = ArrayPool<Pair>.Shared.Rent(_pairCapacity);
-                Array.Copy(oldBuffer, _pairBuffer, _pairCount);
-                Array.Clear(oldBuffer, 0, _pairCount);
-                ArrayPool<Pair>.Shared.Return(oldBuffer);
-            }
-
-            _pairBuffer[_pairCount].ProxyIdA = Math.Min(proxyId, _queryProxyId);
-            _pairBuffer[_pairCount].ProxyIdB = Math.Max(proxyId, _queryProxyId);
-            ++_pairCount;
-
-            return true;
-        }
-    }
-
-    internal sealed class PairComparer : System.Collections.Generic.IComparer<Pair>
-    {
-        internal static readonly PairComparer Instance = new PairComparer();
-        public int Compare(Pair a, Pair b)
-        {
-            int first = a.ProxyIdA.CompareTo(b.ProxyIdA);
-            return first != 0 ? first : a.ProxyIdB.CompareTo(b.ProxyIdB);
-        }
-    }
-
-    internal struct Pair
-    {
-        public int ProxyIdA;
-
-        public int ProxyIdB;
     }
 }

@@ -187,18 +187,21 @@ namespace Unbound.Box2D.Collision
 
         /// Get proxy user data.
         /// @return the proxy user data or 0 if the id is invalid.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public object GetUserData(int proxyId)
         {
             Debug.Assert(0 <= proxyId && proxyId < _nodeCapacity);
             return _treeNodes[proxyId].UserData;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool WasMoved(int proxyId)
         {
             Debug.Assert(0 <= proxyId && proxyId < _nodeCapacity);
             return _treeNodes[proxyId].Moved;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ClearMoved(int proxyId)
         {
             Debug.Assert(0 <= proxyId && proxyId < _nodeCapacity);
@@ -213,54 +216,194 @@ namespace Unbound.Box2D.Collision
         }
 
         /// Get the fat AABB for a proxy.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public AABB GetFatAABB(int proxyId)
         {
             Debug.Assert(0 <= proxyId && proxyId < _nodeCapacity);
             return _treeNodes[proxyId].AABB;
         }
 
-        private readonly Stack<int> _queryStack = new Stack<int>(256);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ref readonly AABB GetFatAABBRef(int proxyId)
+        {
+            Debug.Assert(0 <= proxyId && proxyId < _nodeCapacity);
+            return ref _treeNodes[proxyId].AABB;
+        }
+
+        private const int InlineStackCapacity = 256;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void GrowOverflowStack(ref int[] overflow, ref Span<int> active, int count)
+        {
+            int newCapacity = active.Length * 2;
+            var next = ArrayPool<int>.Shared.Rent(newCapacity);
+            active.Slice(0, count).CopyTo(next);
+            if (overflow != null)
+            {
+                ArrayPool<int>.Shared.Return(overflow);
+            }
+            overflow = next;
+            active = next;
+        }
 
         /// Query an AABB for overlapping proxies. The callback class
         /// is called for each proxy that overlaps the supplied AABB.
         public void Query(in ITreeQueryCallback callback, in AABB aabb)
         {
-            var stack = _queryStack;
-            stack.Clear();
-            stack.Push(_root);
+            var adapter = new InterfaceQueryAdapter(callback);
+            Query(ref adapter, in aabb);
+        }
 
-            while (stack.Count > 0)
+        private readonly struct InterfaceQueryAdapter : ITreeNodeCallback
+        {
+            private readonly ITreeQueryCallback _callback;
+            public InterfaceQueryAdapter(ITreeQueryCallback callback) => _callback = callback;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool OnLeaf(int proxyId, object userData) => _callback.QueryCallback(proxyId);
+        }
+
+        /// Zero-dispatch AABB query using a value-type callback and stackalloc traversal stack.
+        public void Query<TCallback>(ref TCallback callback, in AABB aabb)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            if (_root == NullNode)
             {
-                var nodeId = stack.Pop();
-                if (nodeId == NullNode)
+                return;
+            }
+
+            Span<int> stack = stackalloc int[InlineStackCapacity];
+            int[] overflow = null;
+            int sp = 0;
+            stack[sp++] = _root;
+            var nodes = _treeNodes;
+
+            try
+            {
+                while (sp > 0)
                 {
-                    continue;
+                    var nodeId = stack[--sp];
+                    if (nodeId == NullNode)
+                    {
+                        continue;
+                    }
+
+                    ref readonly var node = ref nodes[nodeId];
+
+                    if (CollisionUtils.TestOverlap(in node.AABB, in aabb))
+                    {
+                        if (node.IsLeaf())
+                        {
+                            if (!callback.OnLeaf(nodeId, node.UserData))
+                            {
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            if (sp + 2 > stack.Length)
+                            {
+                                GrowOverflowStack(ref overflow, ref stack, sp);
+                            }
+                            stack[sp++] = node.Child1;
+                            stack[sp++] = node.Child2;
+                        }
+                    }
                 }
-
-                ref readonly var node = ref _treeNodes[nodeId];
-
-                if (CollisionUtils.TestOverlap(node.AABB, aabb))
+            }
+            finally
+            {
+                if (overflow != null)
                 {
+                    ArrayPool<int>.Shared.Return(overflow);
+                }
+            }
+        }
+
+        /// Zero-dispatch swept-AABB query using Minkowski separating-axis pruning along a cast segment.
+        public void QuerySweptAABB<TCallback>(
+            ref TCallback callback,
+            in AABB sweptAABB,
+            in Vector2 startCenter,
+            in Vector2 halfExtents,
+            in Vector2 delta)
+            where TCallback : struct, ITreeNodeCallback
+        {
+            if (_root == NullNode)
+            {
+                return;
+            }
+
+            float lenSq = delta.LengthSquared();
+            bool useSeparatingAxis = lenSq > 0.0f && delta.X != 0.0f && delta.Y != 0.0f;
+            Vector2 v = default;
+            Vector2 absV = default;
+            if (useSeparatingAxis)
+            {
+                float invLen = 1.0f / MathF.Sqrt(lenSq);
+                v = new Vector2(-delta.Y * invLen, delta.X * invLen);
+                absV = Vector2.Abs(v);
+            }
+
+            Span<int> stack = stackalloc int[InlineStackCapacity];
+            int[] overflow = null;
+            int sp = 0;
+            stack[sp++] = _root;
+            var nodes = _treeNodes;
+
+            try
+            {
+                while (sp > 0)
+                {
+                    var nodeId = stack[--sp];
+                    if (nodeId == NullNode)
+                    {
+                        continue;
+                    }
+
+                    ref readonly var node = ref nodes[nodeId];
+
+                    if (!CollisionUtils.TestOverlap(in node.AABB, in sweptAABB))
+                    {
+                        continue;
+                    }
+
+                    if (useSeparatingAxis)
+                    {
+                        var c = node.AABB.GetCenter();
+                        var h = node.AABB.GetExtents() + halfExtents;
+                        float separation = MathF.Abs(Vector2.Dot(v, startCenter - c)) - Vector2.Dot(absV, h);
+                        if (separation > 1e-4f)
+                        {
+                            continue;
+                        }
+                    }
+
                     if (node.IsLeaf())
                     {
-                        var proceed = callback.QueryCallback(nodeId);
-                        if (proceed == false)
+                        if (!callback.OnLeaf(nodeId, node.UserData))
                         {
                             return;
                         }
                     }
                     else
                     {
-                        stack.Push(node.Child1);
-                        stack.Push(node.Child2);
+                        if (sp + 2 > stack.Length)
+                        {
+                            GrowOverflowStack(ref overflow, ref stack, sp);
+                        }
+                        stack[sp++] = node.Child1;
+                        stack[sp++] = node.Child2;
                     }
                 }
             }
-
-            stack.Clear();
+            finally
+            {
+                if (overflow != null)
+                {
+                    ArrayPool<int>.Shared.Return(overflow);
+                }
+            }
         }
-
-        private readonly Stack<int> _rayCastStack = new Stack<int>(256);
 
         /// Ray-cast against the proxies in the tree. This relies on the callback
         /// to perform a exact ray-cast in the case were the proxy contains a shape.
@@ -271,6 +414,28 @@ namespace Unbound.Box2D.Collision
         /// @param callback a callback class that is called for each proxy that is hit by the ray.
         public void RayCast(in ITreeRayCastCallback inputCallback, in RayCastInput input)
         {
+            var adapter = new InterfaceRayCastAdapter(inputCallback);
+            RayCast(ref adapter, in input);
+        }
+
+        private readonly struct InterfaceRayCastAdapter : ITreeRayCallback
+        {
+            private readonly ITreeRayCastCallback _callback;
+            public InterfaceRayCastAdapter(ITreeRayCastCallback callback) => _callback = callback;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public float OnLeaf(in RayCastInput input, int proxyId, object userData) =>
+                _callback.RayCastCallback(in input, proxyId);
+        }
+
+        /// Zero-dispatch ray-cast using a value-type callback and stackalloc traversal stack.
+        public void RayCast<TCallback>(ref TCallback inputCallback, in RayCastInput input)
+            where TCallback : struct, ITreeRayCallback
+        {
+            if (_root == NullNode)
+            {
+                return;
+            }
+
             var p1 = input.P1;
             var p2 = input.P2;
             var r = p2 - p1;
@@ -294,65 +459,81 @@ namespace Unbound.Box2D.Collision
                 segmentAABB.UpperBound = Vector2.Max(p1, t);
             }
 
-            var stack = _rayCastStack;
-            stack.Clear();
-            stack.Push(_root);
+            Span<int> stack = stackalloc int[InlineStackCapacity];
+            int[] overflow = null;
+            int sp = 0;
+            stack[sp++] = _root;
+            var nodes = _treeNodes;
 
-            while (stack.Count > 0)
+            try
             {
-                var nodeId = stack.Pop();
-                if (nodeId == NullNode)
+                while (sp > 0)
                 {
-                    continue;
-                }
-
-                ref readonly var node = ref _treeNodes[nodeId];
-
-                if (CollisionUtils.TestOverlap(node.AABB, segmentAABB) == false)
-                {
-                    continue;
-                }
-
-                // Separating axis for segment (Gino, p80).
-                // |dot(v, p1 - c)| > dot(|v|, h)
-                var c = node.AABB.GetCenter();
-                var h = node.AABB.GetExtents();
-                var separation = Math.Abs(Vector2.Dot(v, p1 - c)) - Vector2.Dot(abs_v, h);
-                if (separation > 0.0f)
-                {
-                    continue;
-                }
-
-                if (node.IsLeaf())
-                {
-                    var subInput = new RayCastInput
+                    var nodeId = stack[--sp];
+                    if (nodeId == NullNode)
                     {
-                        P1 = input.P1,
-                        P2 = input.P2,
-                        MaxFraction = maxFraction
-                    };
-
-                    var value = inputCallback.RayCastCallback(subInput, nodeId);
-
-                    if (value.Equals(0.0f))
-                    {
-                        // The client has terminated the ray cast.
-                        return;
+                        continue;
                     }
 
-                    if (value > 0.0f)
+                    ref readonly var node = ref nodes[nodeId];
+
+                    if (CollisionUtils.TestOverlap(in node.AABB, in segmentAABB) == false)
                     {
-                        // Update segment bounding box.
-                        maxFraction = value;
-                        var t = p1 + maxFraction * (p2 - p1);
-                        segmentAABB.LowerBound = Vector2.Min(p1, t);
-                        segmentAABB.UpperBound = Vector2.Max(p1, t);
+                        continue;
+                    }
+
+                    // Separating axis for segment (Gino, p80).
+                    // |dot(v, p1 - c)| > dot(|v|, h)
+                    var c = node.AABB.GetCenter();
+                    var h = node.AABB.GetExtents();
+                    var separation = MathF.Abs(Vector2.Dot(v, p1 - c)) - Vector2.Dot(abs_v, h);
+                    if (separation > 0.0f)
+                    {
+                        continue;
+                    }
+
+                    if (node.IsLeaf())
+                    {
+                        var subInput = new RayCastInput
+                        {
+                            P1 = input.P1,
+                            P2 = input.P2,
+                            MaxFraction = maxFraction
+                        };
+
+                        var value = inputCallback.OnLeaf(in subInput, nodeId, node.UserData);
+
+                        if (value == 0.0f)
+                        {
+                            // The client has terminated the ray cast.
+                            return;
+                        }
+
+                        if (value > 0.0f)
+                        {
+                            // Update segment bounding box.
+                            maxFraction = value;
+                            var t = p1 + maxFraction * (p2 - p1);
+                            segmentAABB.LowerBound = Vector2.Min(p1, t);
+                            segmentAABB.UpperBound = Vector2.Max(p1, t);
+                        }
+                    }
+                    else
+                    {
+                        if (sp + 2 > stack.Length)
+                        {
+                            GrowOverflowStack(ref overflow, ref stack, sp);
+                        }
+                        stack[sp++] = node.Child1;
+                        stack[sp++] = node.Child2;
                     }
                 }
-                else
+            }
+            finally
+            {
+                if (overflow != null)
                 {
-                    stack.Push(node.Child1);
-                    stack.Push(node.Child2);
+                    ArrayPool<int>.Shared.Return(overflow);
                 }
             }
         }
@@ -960,6 +1141,16 @@ namespace Unbound.Box2D.Collision
             ValidateMetrics(child1);
             ValidateMetrics(child2);
         }
+    }
+
+    internal interface ITreeNodeCallback
+    {
+        bool OnLeaf(int proxyId, object userData);
+    }
+
+    internal interface ITreeRayCallback
+    {
+        float OnLeaf(in RayCastInput input, int proxyId, object userData);
     }
 
     internal struct TreeNode
