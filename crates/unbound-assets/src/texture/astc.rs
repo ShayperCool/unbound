@@ -1,6 +1,7 @@
 //! ASTC encoding and decoding through Arm astc-encoder 4.3.0; standard Fast LDR through the MIT-licensed ISPCTextureCompressor C interface packaged by
 //! intel_tex_2. The dependency's Rust ASTC encoder is unfinished; its C interface is complete.
 use super::BlockFormat;
+use rayon::prelude::*;
 
 #[repr(C)]
 struct Surface {
@@ -10,6 +11,7 @@ struct Surface {
     stride: i32,
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Settings {
     block_width: i32,
@@ -24,19 +26,149 @@ unsafe extern "C" {
     fn compress_blocks(surface: *const Surface, output: *mut u8, settings: *const Settings);
 }
 
+/// Fast chunked opacity check for RGBA8 buffers (`p[3] == 255` for every pixel).
+#[inline]
+pub(super) fn is_opaque_rgba8(rgba: &[u8]) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        const ALPHA_MASK_U64: u64 = 0xff00_0000_ff00_0000;
+        let (chunks, rem) = rgba.as_chunks::<32>();
+        for c in chunks {
+            let a = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let b = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let d = u64::from_le_bytes(c[16..24].try_into().unwrap());
+            let e = u64::from_le_bytes(c[24..32].try_into().unwrap());
+            if ((a & b & d & e) & ALPHA_MASK_U64) != ALPHA_MASK_U64 {
+                return false;
+            }
+        }
+        rem.chunks_exact(4).all(|p| p[3] == 255)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        rgba.chunks_exact(4).all(|p| p[3] == 255)
+    }
+}
+
+/// Returns `Some(px)` if every 4-byte pixel in `slice` equals the first pixel.
+#[inline]
+fn uniform_rgba8(slice: &[u8]) -> Option<[u8; 4]> {
+    if slice.len() < 4 {
+        return None;
+    }
+    let px: [u8; 4] = slice[..4].try_into().unwrap();
+    let p32 = u32::from_ne_bytes(px);
+    let p64 = u64::from(p32) | (u64::from(p32) << 32);
+    let (chunks, rem) = slice.as_chunks::<8>();
+    for c in chunks {
+        if u64::from_ne_bytes(*c) != p64 {
+            return None;
+        }
+    }
+    for c in rem.chunks_exact(4) {
+        if c != px {
+            return None;
+        }
+    }
+    Some(px)
+}
+
+/// Compresses one horizontal strip of block rows `[by0..by1)` through ISPC `CompressBlocksASTC`,
+/// avoiding whole-image padding allocations and short-circuiting uniform strips.
+#[allow(clippy::too_many_arguments)]
+fn compress_fast_strip(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    pw: usize,
+    side: usize,
+    by0: usize,
+    by1: usize,
+    settings: &Settings,
+    strip_out: &mut [u8],
+) {
+    let y0 = by0 * side;
+    let y1 = by1 * side;
+    let src_y1 = y1.min(h);
+    let src_slice = &rgba[y0 * w * 4..src_y1 * w * 4];
+    if let Some(px) = uniform_rgba8(src_slice) {
+        // Clamping any partial edge block preserves the identical uniform pixel `px`, and
+        // CompressBlocksASTC encodes every block independently, so one block matches every block.
+        debug_assert!(side <= 8);
+        let mut single = [0u8; 8 * 8 * 4];
+        let count = side * side;
+        for dst in single[..count * 4].chunks_exact_mut(4) {
+            dst.copy_from_slice(&px);
+        }
+        let surface = Surface {
+            pixels: single.as_ptr(),
+            width: side as i32,
+            height: side as i32,
+            stride: (side * 4) as i32,
+        };
+        let mut one_block = [0u8; 16];
+        unsafe {
+            compress_blocks(&surface, one_block.as_mut_ptr(), settings);
+        }
+        for dst in strip_out.chunks_exact_mut(16) {
+            dst.copy_from_slice(&one_block);
+        }
+        return;
+    }
+
+    let strip_h = y1 - y0;
+    if pw == w && y1 <= h {
+        // Aligned full strip: pass source slice directly with zero allocation or copy.
+        let surface = Surface {
+            pixels: src_slice.as_ptr(),
+            width: pw as i32,
+            height: strip_h as i32,
+            stride: (pw * 4) as i32,
+        };
+        unsafe {
+            compress_blocks(&surface, strip_out.as_mut_ptr(), settings);
+        }
+    } else {
+        // Only pad this strip (tens of KB) instead of allocating a full padded image.
+        let mut padded = vec![0u8; pw * strip_h * 4];
+        let row_src_bytes = w * 4;
+        let row_dst_bytes = pw * 4;
+        for dy in 0..strip_h {
+            let sy = (y0 + dy).min(h - 1);
+            let src_row = &rgba[sy * row_src_bytes..(sy + 1) * row_src_bytes];
+            let dst_row = &mut padded[dy * row_dst_bytes..(dy + 1) * row_dst_bytes];
+            dst_row[..row_src_bytes].copy_from_slice(src_row);
+            if pw > w {
+                let last_px = &src_row[row_src_bytes - 4..row_src_bytes];
+                for pad_px in dst_row[row_src_bytes..].chunks_exact_mut(4) {
+                    pad_px.copy_from_slice(last_px);
+                }
+            }
+        }
+        let surface = Surface {
+            pixels: padded.as_ptr(),
+            width: pw as i32,
+            height: strip_h as i32,
+            stride: row_dst_bytes as i32,
+        };
+        unsafe {
+            compress_blocks(&surface, strip_out.as_mut_ptr(), settings);
+        }
+    }
+}
+
+/// Fixed strip height (in block rows) for fast LDR ASTC compression. Keeping strip
+/// boundaries independent of thread count or concurrency guarantees deterministic output
+/// bytes across single-threaded, parallel, and batch-import runs while bounding scratch RAM.
+const FAST_STRIP_BLOCK_ROWS: usize = 8;
+
 pub(super) fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat) -> Vec<u8> {
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
     let side = format.footprint() as usize;
-    let (pw, ph) = (w.next_multiple_of(side), h.next_multiple_of(side));
-    // ASTC clamps padding, including sub-block mip levels (texturecompression q0 controls).
-    let mut padded = vec![0; pw * ph * 4];
-    for y in 0..ph {
-        for x in 0..pw {
-            let from = (y.min(h - 1) * w + x.min(w - 1)) * 4;
-            padded[(y * pw + x) * 4..][..4].copy_from_slice(&rgba[from..][..4]);
-        }
-    }
-    let opaque = rgba[..w * h * 4].chunks_exact(4).all(|p| p[3] == 255);
+    let bw = w.div_ceil(side);
+    let bh = h.div_ceil(side);
+    let pw = bw * side;
+    let opaque = is_opaque_rgba8(&rgba[..w * h * 4]);
     let preset = if opaque {
         intel_tex_2::astc::opaque_fast_settings(side as u32, side as u32)
     } else {
@@ -49,17 +181,31 @@ pub(super) fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat
         fast_skip_threshold: preset.fast_skip_threshold as i32,
         refine_iterations: preset.refine_iterations as i32,
     };
-    let surface = Surface {
-        pixels: padded.as_ptr(),
-        width: pw as i32,
-        height: ph as i32,
-        stride: (pw * 4) as i32,
-    };
-    let mut output = vec![0; format.level_size(width, height)];
-    // The padded surface contains whole blocks. The C interface writes exactly 16 bytes per
-    // block; all working buffers and settings are local to this call.
-    unsafe {
-        compress_blocks(&surface, output.as_mut_ptr(), &settings);
+    let mut output = vec![0u8; format.level_size(width, height)];
+    let row_blocks_bytes = bw * 16;
+    let block_count = bw * bh;
+    let strip_bytes = FAST_STRIP_BLOCK_ROWS * row_blocks_bytes;
+    let (_active_guard, active) = ActiveAstcEncodeGuard::enter();
+    if block_count >= MT_BLOCK_THRESHOLD && bh > FAST_STRIP_BLOCK_ROWS && active <= 2 {
+        // Dispatch horizontal strips of block rows in parallel; each strip compresses whole
+        // blocks independently with thread-local stack/strip scratch.
+        output
+            .par_chunks_mut(strip_bytes)
+            .enumerate()
+            .for_each(|(strip_idx, strip_out)| {
+                let by0 = strip_idx * FAST_STRIP_BLOCK_ROWS;
+                let by1 = (by0 + FAST_STRIP_BLOCK_ROWS).min(bh);
+                compress_fast_strip(rgba, w, h, pw, side, by0, by1, &settings, strip_out);
+            });
+    } else {
+        output
+            .chunks_mut(strip_bytes)
+            .enumerate()
+            .for_each(|(strip_idx, strip_out)| {
+                let by0 = strip_idx * FAST_STRIP_BLOCK_ROWS;
+                let by1 = (by0 + FAST_STRIP_BLOCK_ROWS).min(bh);
+                compress_fast_strip(rgba, w, h, pw, side, by0, by1, &settings, strip_out);
+            });
     }
     output
 }
@@ -505,8 +651,8 @@ impl AstcMtPool {
     fn global() -> &'static Self {
         static POOL: std::sync::OnceLock<AstcMtPool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
-            let target_threads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get().saturating_sub(2).clamp(1, 12));
+            let target_threads =
+                std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 16));
             let dispatch = std::sync::Arc::new(AstcDispatch {
                 state: std::sync::Mutex::new((0, None)),
                 start_cv: std::sync::Condvar::new(),
@@ -815,10 +961,20 @@ impl Encoder {
         // HDR compression consumes half-float texels, including non-finite and negative inputs.
         // A typed buffer guarantees the C interface's alignment and is shared by every block.
         let half: Vec<u16> = if hdr {
-            pixels[..count * 4]
-                .chunks_exact(4)
-                .map(|p| crate::texture::bcn::f32_to_f16(f32::from_le_bytes(p.try_into().unwrap())))
-                .collect()
+            let src = &pixels[..count * 4];
+            if count >= 65536 {
+                src.par_chunks_exact(4)
+                    .map(|p| {
+                        crate::texture::bcn::f32_to_f16(f32::from_le_bytes(p.try_into().unwrap()))
+                    })
+                    .collect()
+            } else {
+                src.chunks_exact(4)
+                    .map(|p| {
+                        crate::texture::bcn::f32_to_f16(f32::from_le_bytes(p.try_into().unwrap()))
+                    })
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -827,7 +983,7 @@ impl Encoder {
         } else {
             pixels.as_ptr().cast()
         };
-        let opaque = !hdr && pixels[..count].chunks_exact(4).all(|p| p[3] == 255);
+        let opaque = !hdr && is_opaque_rgba8(&pixels[..count]);
         let mut output = vec![0; self.format.level_size(width, height)];
         let (_active_guard, active) = ActiveAstcEncodeGuard::enter();
         let side = self.format.footprint() as usize;

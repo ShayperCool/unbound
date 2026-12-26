@@ -405,7 +405,9 @@ impl Importer for TextureImporter {
     //     matching Unity 6000.0.71f1 precision (tests/projects/spritemeta).
     // 76: preserve DirectionalLightmap alpha under AlphaSource::None and treat legacy ASTC_RGBA_*
     //     explicit formats (54..=59) as alpha-bearing so alpha preservation and dilation apply.
-    const VERSION: u32 = 76;
+    // 77: deterministic horizontal-strip fast LDR ASTC compression (eliminates whole-image padding
+    //     buffers and parallelizes across strips; uniform strips reuse one encoded block).
+    const VERSION: u32 = 77;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
