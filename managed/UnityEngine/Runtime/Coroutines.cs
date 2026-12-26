@@ -1,6 +1,10 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -8,6 +12,18 @@ namespace Unbound.Runtime
     /// <summary>Runtime state for a started coroutine, referenced by <see cref="Coroutine.m_Ptr"/>.</summary>
     internal sealed class CoroutineState
     {
+        internal enum WaitKind : byte
+        {
+            NextFrame = 0,
+            FixedUpdate = 1,
+            EndOfFrame = 2,
+            Seconds = 3,
+            CoroutineState = 4,
+            CoroutineHandle = 5,
+            Custom = 6,
+            AsyncOp = 7,
+        }
+
         internal IntPtr Handle;
         internal MonoBehaviour Owner;
         internal string MethodName;
@@ -18,10 +34,16 @@ namespace Unbound.Runtime
         internal IEnumerator Root;
         internal CoroutineState Prev;
         internal CoroutineState Next;
+        internal CoroutineState OwnerPrev;
+        internal CoroutineState OwnerNext;
         internal bool InRunning;
+        internal bool InOwnerList;
         internal bool Done;
         internal bool NativeAlive;
         internal bool ManagedAlive;
+        internal bool InPool;
+        internal int AwaitCount;
+        internal WaitKind Kind;
         internal CoroutineState Waiter;
         object m_Waiting;
         FrameTimedWait m_Timed;
@@ -31,6 +53,27 @@ namespace Unbound.Runtime
         internal object Waiting => m_Waiting;
         internal FrameTimedWait Timed => m_Timed;
         internal int WaitFrame => m_WaitFrame;
+
+        static WaitKind ClassifyWait(object waiting) => waiting switch
+        {
+            WaitForFixedUpdate => WaitKind.FixedUpdate,
+            WaitForEndOfFrame => WaitKind.EndOfFrame,
+            WaitForSeconds => WaitKind.Seconds,
+            CoroutineState => WaitKind.CoroutineState,
+            Coroutine => WaitKind.CoroutineHandle,
+            CustomYieldInstruction => WaitKind.Custom,
+            AsyncOperation => WaitKind.AsyncOp,
+            _ => WaitKind.NextFrame,
+        };
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void SetWaitKind(WaitKind newKind)
+        {
+            var oldKind = Kind;
+            if (oldKind == newKind) return;
+            Kind = newKind;
+            if (InRunning) Coroutines.OnWaitKindChanged(oldKind, newKind);
+        }
 
         /// <summary>Snapshots the active IEnumerator call stack from bottom (Root) to top (active).
         /// Called ONLY during explicit PlayMode checkpoint capture (zero per-frame overhead).</summary>
@@ -47,10 +90,22 @@ namespace Unbound.Runtime
             return result;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void ReleaseAwaitedTarget()
+        {
+            if (Kind == WaitKind.CoroutineState && m_Waiting is CoroutineState prevOther)
+            {
+                prevOther.AwaitCount--;
+                if (prevOther.Done && prevOther.AwaitCount == 0)
+                    Coroutines.TryRecycle(prevOther);
+            }
+        }
+
         /// <summary>Restores the IEnumerator call stack and wait condition on a freshly allocated shell.
         /// Called ONLY during explicit PlayMode checkpoint restore.</summary>
         internal void RestoreRuntimeState(IEnumerator[] stack, object waiting, FrameTimedWait timed, int waitFrame)
         {
+            ReleaseAwaitedTarget();
             Root = stack[0];
             Top = stack[stack.Length - 1];
             if (stack.Length > 1)
@@ -68,14 +123,18 @@ namespace Unbound.Runtime
             m_Timed = timed;
             m_WaitFrame = waitFrame;
             m_WaitVersion++;
+            SetWaitKind(ClassifyWait(waiting));
+            if (waiting is CoroutineState other) other.AwaitCount++;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void PushNested(IEnumerator nested)
         {
             (m_Nested ??= new Stack<IEnumerator>(2)).Push(Top);
             Top = nested;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool PopTop()
         {
             if (m_Nested != null && m_Nested.Count > 0)
@@ -90,6 +149,7 @@ namespace Unbound.Runtime
         internal void Finish(bool resumeWaiter = false)
         {
             if (Done) return;
+            ReleaseAwaitedTarget();
             Done = true;
             NativeAlive = false;
             Top = null;
@@ -98,72 +158,110 @@ namespace Unbound.Runtime
             m_WaitVersion++;
             Root = null;
             Coroutines.Unlink(this);
+            Kind = WaitKind.NextFrame;
             Coroutines.OnNativeFinished(this);
             var waiter = Waiter;
             Waiter = null;
             if (resumeWaiter && waiter != null && !waiter.Done)
                 Coroutines.Resume(waiter, this);
+            Coroutines.TryRecycle(this);
         }
 
         internal void Wait(object instruction)
         {
-            m_WaitFrame = Time.frameCount;
+            ReleaseAwaitedTarget();
+            m_WaitFrame = Time.s_FrameCount;
             m_WaitVersion++;
+            if (instruction == null)
+            {
+                m_Waiting = null;
+                SetWaitKind(WaitKind.NextFrame);
+                return;
+            }
             switch (instruction)
             {
                 case WaitForSeconds seconds:
                     m_Waiting = instruction;
                     m_Timed = FrameTimedWait.Start(seconds.m_Seconds);
+                    SetWaitKind(WaitKind.Seconds);
+                    break;
+                case WaitForFixedUpdate _:
+                    m_Waiting = instruction;
+                    SetWaitKind(WaitKind.FixedUpdate);
+                    break;
+                case WaitForEndOfFrame _:
+                    m_Waiting = instruction;
+                    SetWaitKind(WaitKind.EndOfFrame);
+                    break;
+                case CustomYieldInstruction _:
+                    m_Waiting = instruction;
+                    SetWaitKind(WaitKind.Custom);
                     break;
                 case AsyncOperation operation when Compat.YieldWrapperMarshallingMeasured && operation.m_Ptr == IntPtr.Zero:
                     // A bare AsyncOperation with zero m_Ptr waits one frame without throwing
                     // (Unity 6000.0.71f1, tests/projects/yieldmarshalling).
                     m_Waiting = null;
+                    SetWaitKind(WaitKind.NextFrame);
                     break;
                 case AsyncOperation operation:
                     m_Waiting = operation;
+                    SetWaitKind(WaitKind.AsyncOp);
                     if (!operation.IsDoneNoPump && (operation.WaiterInternal == null || operation.WaiterInternal.Done))
                         operation.WaiterInternal = this;
                     break;
                 case CoroutineState other:
                     m_Waiting = other;
+                    other.AwaitCount++;
+                    SetWaitKind(WaitKind.CoroutineState);
                     if (Compat.YieldWrapperMarshallingMeasured && !other.Done && (other.Waiter == null || other.Waiter.Done))
                         other.Waiter = this;
                     break;
+                case Coroutine _:
+                    m_Waiting = instruction;
+                    SetWaitKind(WaitKind.CoroutineHandle);
+                    break;
                 default:
                     m_Waiting = instruction;
+                    SetWaitKind(WaitKind.NextFrame);
                     break;
             }
         }
 
         internal bool IsWaitingFor(object instruction) => ReferenceEquals(m_Waiting, instruction);
 
-        internal bool ReadyIn(Coroutines.Phase phase)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool ReadyIn(Coroutines.Phase phase, int frame, double now)
         {
-            switch (m_Waiting)
+            switch (Kind)
             {
-                case WaitForFixedUpdate _:
+                case WaitKind.NextFrame:
+                    return phase == Coroutines.Phase.Update && frame > m_WaitFrame;
+                case WaitKind.Seconds:
+                    return phase == Coroutines.Phase.Update && frame > m_Timed.Frame && now >= m_Timed.Until;
+                case WaitKind.FixedUpdate:
                     return phase == Coroutines.Phase.FixedUpdate;
-                case WaitForEndOfFrame _:
+                case WaitKind.EndOfFrame:
                     return phase == Coroutines.Phase.EndOfFrame;
-                case WaitForSeconds _:
-                    return phase == Coroutines.Phase.Update && m_Timed.IsOver;
-                case CoroutineState other:
-                    return phase == Coroutines.Phase.Update && other.Done;
-                case Coroutine otherHandle:
-                    return phase == Coroutines.Phase.Update && (Coroutines.Find(otherHandle.m_Ptr)?.Done ?? true);
-                case CustomYieldInstruction custom:
-                    if (phase != Coroutines.Phase.Update || Time.frameCount <= m_WaitFrame) return false;
+                case WaitKind.CoroutineState:
+                    return phase == Coroutines.Phase.Update && ((CoroutineState)m_Waiting).Done;
+                case WaitKind.CoroutineHandle:
+                    return phase == Coroutines.Phase.Update && (Coroutines.Find(((Coroutine)m_Waiting).m_Ptr)?.Done ?? true);
+                case WaitKind.AsyncOp:
+                    return phase == Coroutines.Phase.Update && ((AsyncOperation)m_Waiting).IsDoneNoPump;
+                case WaitKind.Custom:
+                {
+                    if (phase != Coroutines.Phase.Update || frame <= m_WaitFrame) return false;
+                    var custom = (CustomYieldInstruction)m_Waiting;
                     int version = m_WaitVersion;
                     try { return !custom.keepWaiting && !Done && m_WaitVersion == version; }
                     catch (Exception e) { Debug.LogException(e, Owner); return !Done && m_WaitVersion == version; }
-                case AsyncOperation operation:
-                    return phase == Coroutines.Phase.Update && operation.IsDoneNoPump;
+                }
                 default:
-                    // null and anything else: the next frame's Update phase.
-                    return phase == Coroutines.Phase.Update && Time.frameCount > m_WaitFrame;
+                    return phase == Coroutines.Phase.Update && frame > m_WaitFrame;
             }
         }
+
+        internal bool ReadyIn(Coroutines.Phase phase) => ReadyIn(phase, Time.s_FrameCount, Time.s_Time);
     }
 
     /// <summary>
@@ -195,12 +293,63 @@ namespace Unbound.Runtime
         // Reused by Run (the player loop's coroutine points, never nested).
         static readonly List<CoroutineState> s_Scan = new List<CoroutineState>();
         static readonly List<(CoroutineState State, int WaitVersion)> s_Due = new List<(CoroutineState, int)>();
+        static readonly Stack<CoroutineState> s_StatePool = new Stack<CoroutineState>(64);
+        static readonly List<CoroutineState> s_DeferredPool = new List<CoroutineState>();
+        static readonly Stack<List<IEnumerator>> s_EnteredPool = new Stack<List<IEnumerator>>(4);
+        const int MaxStatePoolSize = 512;
+        static int s_RunDepth;
 
         sealed class RunningList : IList
         {
             internal CoroutineState Head;
             internal CoroutineState Tail;
             internal int CountValue;
+            internal int FixedUpdateCount;
+            internal int EndOfFrameCount;
+            internal int CustomCount;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            void AdjustKind(CoroutineState.WaitKind kind, int delta)
+            {
+                if (kind == CoroutineState.WaitKind.FixedUpdate) FixedUpdateCount += delta;
+                else if (kind == CoroutineState.WaitKind.EndOfFrame) EndOfFrameCount += delta;
+                else if (kind == CoroutineState.WaitKind.Custom) CustomCount += delta;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void OnKindChanged(CoroutineState.WaitKind oldKind, CoroutineState.WaitKind newKind)
+            {
+                AdjustKind(oldKind, -1);
+                AdjustKind(newKind, 1);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            static void LinkOwner(CoroutineState state)
+            {
+                var owner = state.Owner;
+                if (owner == null || state.InOwnerList) return;
+                var head = owner.m_CoroutinesHead;
+                state.OwnerPrev = null;
+                state.OwnerNext = head;
+                if (head != null) head.OwnerPrev = state;
+                owner.m_CoroutinesHead = state;
+                state.InOwnerList = true;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            static void UnlinkOwner(CoroutineState state)
+            {
+                if (!state.InOwnerList) return;
+                var prev = state.OwnerPrev;
+                var next = state.OwnerNext;
+                if (prev != null) prev.OwnerNext = next;
+                else if (state.Owner != null && ReferenceEquals(state.Owner.m_CoroutinesHead, state))
+                    state.Owner.m_CoroutinesHead = next;
+                if (next != null) next.OwnerPrev = prev;
+                state.OwnerPrev = null;
+                state.OwnerNext = null;
+                state.InOwnerList = false;
+            }
 
             internal void AppendTail(CoroutineState state)
             {
@@ -212,11 +361,17 @@ namespace Unbound.Runtime
                 Tail = state;
                 state.InRunning = true;
                 CountValue++;
+                AdjustKind(state.Kind, 1);
+                LinkOwner(state);
             }
 
             internal void Unlink(CoroutineState state)
             {
-                if (!state.InRunning) return;
+                if (!state.InRunning)
+                {
+                    if (state.InOwnerList) UnlinkOwner(state);
+                    return;
+                }
                 var prev = state.Prev;
                 var next = state.Next;
                 if (prev != null) prev.Next = next;
@@ -227,8 +382,11 @@ namespace Unbound.Runtime
                 state.Next = null;
                 state.InRunning = false;
                 CountValue--;
+                AdjustKind(state.Kind, -1);
+                UnlinkOwner(state);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal void MoveToTail(CoroutineState state)
             {
                 if (!state.InRunning)
@@ -237,8 +395,16 @@ namespace Unbound.Runtime
                     return;
                 }
                 if (ReferenceEquals(Tail, state)) return;
-                Unlink(state);
-                AppendTail(state);
+                var prev = state.Prev;
+                var next = state.Next;
+                if (prev != null) prev.Next = next;
+                else Head = next;
+                if (next != null) next.Prev = prev;
+                state.Prev = Tail;
+                state.Next = null;
+                if (Tail != null) Tail.Next = state;
+                else Head = state;
+                Tail = state;
             }
 
             public void Clear()
@@ -249,11 +415,15 @@ namespace Unbound.Runtime
                     c.Prev = null;
                     c.Next = null;
                     c.InRunning = false;
+                    UnlinkOwner(c);
                     c = next;
                 }
                 Head = null;
                 Tail = null;
                 CountValue = 0;
+                FixedUpdateCount = 0;
+                EndOfFrameCount = 0;
+                CustomCount = 0;
             }
 
             public int Count => CountValue;
@@ -324,6 +494,55 @@ namespace Unbound.Runtime
 
         internal static void Unlink(CoroutineState state) => s_Running.Unlink(state);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void OnWaitKindChanged(CoroutineState.WaitKind oldKind, CoroutineState.WaitKind newKind) =>
+            s_Running.OnKindChanged(oldKind, newKind);
+
+        static CoroutineState RentState(MonoBehaviour owner, IEnumerator routine, string methodName)
+        {
+            CoroutineState state;
+            if (s_StatePool.Count > 0)
+            {
+                state = s_StatePool.Pop();
+                state.InPool = false;
+                state.Handle = IntPtr.Zero;
+                state.Owner = owner;
+                state.MethodName = methodName;
+                state.Root = routine;
+                state.Top = routine;
+                state.Done = false;
+                state.NativeAlive = true;
+                state.ManagedAlive = false;
+                state.AwaitCount = 0;
+                state.Kind = CoroutineState.WaitKind.NextFrame;
+                state.Waiter = null;
+                return state;
+            }
+            return new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, Top = routine, NativeAlive = true };
+        }
+
+        internal static void TryRecycle(CoroutineState state)
+        {
+            if (state.InPool || !state.Done || state.AwaitCount > 0 || state.InRunning || state.InOwnerList) return;
+            state.Owner = null;
+            state.MethodName = null;
+            state.Handle = IntPtr.Zero;
+            if (s_RunDepth > 0)
+            {
+                if (s_DeferredPool.Count < MaxStatePoolSize)
+                {
+                    state.InPool = true;
+                    s_DeferredPool.Add(state);
+                }
+                return;
+            }
+            if (s_StatePool.Count < MaxStatePoolSize)
+            {
+                state.InPool = true;
+                s_StatePool.Push(state);
+            }
+        }
+
         static readonly object s_HandleLock = new object();
         static readonly Dictionary<IntPtr, CoroutineState> s_ByPtr = new Dictionary<IntPtr, CoroutineState>();
         static long s_NextHandle = 1;
@@ -348,11 +567,12 @@ namespace Unbound.Runtime
 
         internal static void OnNativeFinished(CoroutineState state)
         {
-            if (state.Handle == IntPtr.Zero) return;
+            var handle = state.Handle;
+            if (handle == IntPtr.Zero) return;
+            state.Handle = IntPtr.Zero;
+            state.ManagedAlive = false;
             lock (s_HandleLock)
-            {
-                if (!state.ManagedAlive) s_ByPtr.Remove(state.Handle);
-            }
+                s_ByPtr.Remove(handle);
         }
 
         static bool BelongsToDomain(CoroutineState state, System.Runtime.Loader.AssemblyLoadContext oldContext)
@@ -379,50 +599,59 @@ namespace Unbound.Runtime
             }
             s_Scan.Clear();
             s_Due.Clear();
+            s_StatePool.Clear();
+            s_DeferredPool.Clear();
+            s_EnteredPool.Clear();
             lock (s_HandleLock)
             {
-                if (s_ByPtr.Count == 0) return;
-                List<(IntPtr Key, CoroutineState State)> remove = null;
-                foreach (var pair in s_ByPtr)
+                if (s_ByPtr.Count > 0)
                 {
-                    if (BelongsToDomain(pair.Value, oldContext))
-                        (remove ??= new List<(IntPtr, CoroutineState)>()).Add((pair.Key, pair.Value));
-                }
-                if (remove != null)
-                {
-                    for (int i = 0; i < remove.Count; i++)
+                    List<(IntPtr Key, CoroutineState State)> remove = null;
+                    foreach (var pair in s_ByPtr)
                     {
-                        var (key, state) = remove[i];
-                        state.Finish();
-                        state.Owner = null;
-                        s_ByPtr.Remove(key);
+                        if (BelongsToDomain(pair.Value, oldContext))
+                            (remove ??= new List<(IntPtr, CoroutineState)>()).Add((pair.Key, pair.Value));
+                    }
+                    if (remove != null)
+                    {
+                        for (int i = 0; i < remove.Count; i++)
+                        {
+                            var (key, state) = remove[i];
+                            state.Finish();
+                            state.Owner = null;
+                            s_ByPtr.Remove(key);
+                        }
                     }
                 }
             }
+            Invokes.ClearDomainState(oldContext);
         }
 
         internal static Coroutine Start(MonoBehaviour owner, IEnumerator routine, string methodName)
         {
-            var state = new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, Top = routine, NativeAlive = true };
+            var state = RentState(owner, routine, methodName);
             s_Running.AppendTail(state);
             Step(state);
             if (state.Done)
                 return null;
+            IntPtr handle;
             lock (s_HandleLock)
             {
-                state.Handle = new IntPtr(s_NextHandle++);
+                handle = new IntPtr(s_NextHandle++);
+                state.Handle = handle;
                 state.ManagedAlive = true;
-                s_ByPtr[state.Handle] = state;
+                s_ByPtr[handle] = state;
             }
-            return Coroutine.Create(state.Handle);
+            return Coroutine.Create(handle);
         }
 
         internal static void Stop(MonoBehaviour owner, IEnumerator routine)
         {
-            for (var c = s_Running.Head; c != null;)
+            if (owner == null) return;
+            for (var c = owner.m_CoroutinesHead; c != null;)
             {
-                var next = c.Next;
-                if (ReferenceEquals(c.Owner, owner) && c.Top != null && c.Root == routine)
+                var next = c.OwnerNext;
+                if (c.Top != null && c.Root == routine)
                     c.Finish();
                 c = next;
             }
@@ -438,10 +667,11 @@ namespace Unbound.Runtime
 
         internal static void StopByName(MonoBehaviour owner, string methodName)
         {
-            for (var c = s_Running.Head; c != null;)
+            if (owner == null) return;
+            for (var c = owner.m_CoroutinesHead; c != null;)
             {
-                var next = c.Next;
-                if (ReferenceEquals(c.Owner, owner) && c.MethodName == methodName)
+                var next = c.OwnerNext;
+                if (c.MethodName == methodName)
                     c.Finish();
                 c = next;
             }
@@ -509,11 +739,11 @@ namespace Unbound.Runtime
 
         internal static void StopAll(MonoBehaviour owner)
         {
-            for (var c = s_Running.Head; c != null;)
+            if (owner == null) return;
+            for (var c = owner.m_CoroutinesHead; c != null;)
             {
-                var next = c.Next;
-                if (ReferenceEquals(c.Owner, owner))
-                    c.Finish();
+                var next = c.OwnerNext;
+                c.Finish();
                 c = next;
             }
         }
@@ -523,80 +753,114 @@ namespace Unbound.Runtime
         {
             // Nested routines entered during this step: one that ends before ever waiting lets its
             // parent go on only in the next frame (measured: an IEnumerator that ends at once, a
-            // finished WaitUntil).
-            HashSet<IEnumerator> enteredNow = null;
-            while (!c.Done)
+            // finished WaitUntil). Keep first two inline to avoid per-step heap allocations.
+            IEnumerator entered0 = null;
+            IEnumerator entered1 = null;
+            List<IEnumerator> enteredOverflow = null;
+            try
             {
-                if (c.Owner.m_Destroyed)
+                while (!c.Done)
                 {
-                    c.Finish();
-                    return;
-                }
-                var top = c.Top;
-                bool moved = false;
-                try
-                {
-                    unsafe { SetupCoroutine.InvokeMoveNext(top, (IntPtr)(&moved)); }
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e, c.Owner);
-                    c.Finish();
-                    return;
-                }
-                // The routine may have stopped itself (StopCoroutine, StopAllCoroutines, Destroy).
-                if (c.Done) return;
-                if (!moved)
-                {
-                    if (!c.PopTop())
+                    if (c.Owner.m_Destroyed)
                     {
-                        c.Finish(resumeWaiter: Compat.YieldWrapperMarshallingMeasured);
+                        c.Finish();
                         return;
                     }
-                    if (enteredNow != null && enteredNow.Contains(top))
+                    var top = c.Top;
+                    bool moved = false;
+                    try
                     {
-                        c.Wait(null);
+                        unsafe { SetupCoroutine.InvokeMoveNext(top, (IntPtr)(&moved)); }
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e, c.Owner);
+                        c.Finish();
                         return;
                     }
-                    continue; // the parent routine resumes at once
-                }
-                var current = top.Current;
-                if (current is CustomYieldInstruction custom)
-                {
-                    // Checked at once, as the nested routine it is; then each frame.
-                    bool waiting;
-                    try { waiting = custom.keepWaiting; }
-                    catch (Exception e) { Debug.LogException(e, c.Owner); waiting = false; }
-                    c.Wait(waiting ? custom : null);
-                    return;
-                }
-                if (current is IEnumerator nested)
-                {
-                    (enteredNow ??= new HashSet<IEnumerator>(ReferenceEqualityComparer.Instance)).Add(nested);
-                    c.PushNested(nested);
-                    continue;
-                }
-                if (current is Coroutine yieldedCoroutine)
-                {
-                    var target = Find(yieldedCoroutine.m_Ptr);
-                    if (Compat.YieldWrapperMarshallingMeasured)
+                    // The routine may have stopped itself (StopCoroutine, StopAllCoroutines, Destroy).
+                    if (c.Done) return;
+                    if (!moved)
                     {
-                        if (yieldedCoroutine.m_Ptr == IntPtr.Zero)
+                        if (!c.PopTop())
+                        {
+                            c.Finish(resumeWaiter: Compat.YieldWrapperMarshallingMeasured);
+                            return;
+                        }
+                        if (ReferenceEquals(entered0, top) || ReferenceEquals(entered1, top) ||
+                            (enteredOverflow != null && ContainsRef(enteredOverflow, top)))
                         {
                             c.Wait(null);
                             return;
                         }
-                        if (target == null || target.Done)
-                            continue;
-                        c.Wait(target);
+                        continue; // the parent routine resumes at once
+                    }
+                    var current = top.Current;
+                    if (current == null)
+                    {
+                        c.Wait(null);
                         return;
                     }
-                    c.Wait(target ?? (object)yieldedCoroutine);
+                    if (current is CustomYieldInstruction custom)
+                    {
+                        // Checked at once, as the nested routine it is; then each frame.
+                        bool waiting;
+                        try { waiting = custom.keepWaiting; }
+                        catch (Exception e) { Debug.LogException(e, c.Owner); waiting = false; }
+                        c.Wait(waiting ? custom : null);
+                        return;
+                    }
+                    if (current is IEnumerator nested)
+                    {
+                        if (entered0 == null) entered0 = nested;
+                        else if (entered1 == null) entered1 = nested;
+                        else
+                        {
+                            if (enteredOverflow == null)
+                                enteredOverflow = s_EnteredPool.Count > 0 ? s_EnteredPool.Pop() : new List<IEnumerator>(4);
+                            enteredOverflow.Add(nested);
+                        }
+                        c.PushNested(nested);
+                        continue;
+                    }
+                    if (current is Coroutine yieldedCoroutine)
+                    {
+                        var target = Find(yieldedCoroutine.m_Ptr);
+                        if (Compat.YieldWrapperMarshallingMeasured)
+                        {
+                            if (yieldedCoroutine.m_Ptr == IntPtr.Zero)
+                            {
+                                c.Wait(null);
+                                return;
+                            }
+                            if (target == null || target.Done)
+                                continue;
+                            c.Wait(target);
+                            return;
+                        }
+                        c.Wait(target ?? (object)yieldedCoroutine);
+                        return;
+                    }
+                    c.Wait(current);
                     return;
                 }
-                c.Wait(current);
-                return;
             }
+            finally
+            {
+                if (enteredOverflow != null)
+                {
+                    enteredOverflow.Clear();
+                    if (s_EnteredPool.Count < 8) s_EnteredPool.Push(enteredOverflow);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ContainsRef(List<IEnumerator> list, IEnumerator target)
+        {
+            for (int i = 0; i < list.Count; i++)
+                if (ReferenceEquals(list[i], target)) return true;
+            return false;
         }
 
         /// <summary>Resumes routines whose wait is over, for the phase of the frame that just ran.</summary>
@@ -605,24 +869,45 @@ namespace Unbound.Runtime
         internal static void Run(Phase phase)
         {
             if (s_Running.CountValue == 0) return;
+            if (phase == Phase.FixedUpdate && s_Running.FixedUpdateCount == 0) return;
+            if (phase == Phase.EndOfFrame && s_Running.EndOfFrameCount == 0) return;
+
+            int frame = Time.s_FrameCount;
+            double now = Time.s_Time;
             var due = s_Due;
             due.Clear();
-            s_Scan.Clear();
+            s_RunDepth++;
             try
             {
-                // A snapshot: a wait's check (keepWaiting) may complete an operation, whose waiting
-                // routine then resumes and moves in the running list.
-                for (var node = s_Running.Head; node != null; node = node.Next)
-                    s_Scan.Add(node);
-                for (int i = 0; i < s_Scan.Count; i++)
+                if (s_Running.CustomCount == 0 || phase != Phase.Update)
                 {
-                    var c = s_Scan[i];
-                    if (c.Done) continue;
-                    int version = c.m_WaitVersion;
-                    if (c.ReadyIn(phase) && !c.Done && c.m_WaitVersion == version)
-                        due.Add((c, version));
+                    // No CustomYieldInstruction.keepWaiting callbacks can execute during this scan,
+                    // so s_Running cannot be mutated — walk directly without snapshotting into s_Scan.
+                    for (var c = s_Running.Head; c != null; c = c.Next)
+                    {
+                        if (c.Done) continue;
+                        if (c.ReadyIn(phase, frame, now))
+                            due.Add((c, c.m_WaitVersion));
+                    }
                 }
-                s_Scan.Clear();
+                else
+                {
+                    // A snapshot: a wait's check (keepWaiting) may complete an operation, whose waiting
+                    // routine then resumes and moves in the running list.
+                    s_Scan.Clear();
+                    for (var node = s_Running.Head; node != null; node = node.Next)
+                        s_Scan.Add(node);
+                    for (int i = 0; i < s_Scan.Count; i++)
+                    {
+                        var c = s_Scan[i];
+                        if (c.Done) continue;
+                        int version = c.m_WaitVersion;
+                        if (c.ReadyIn(phase, frame, now) && !c.Done && c.m_WaitVersion == version)
+                            due.Add((c, version));
+                    }
+                    s_Scan.Clear();
+                }
+
                 for (int i = 0; i < due.Count; i++)
                 {
                     var (c, version) = due[i];
@@ -636,6 +921,16 @@ namespace Unbound.Runtime
             {
                 s_Scan.Clear();
                 due.Clear();
+                s_RunDepth--;
+                if (s_RunDepth == 0 && s_DeferredPool.Count > 0)
+                {
+                    for (int i = 0; i < s_DeferredPool.Count; i++)
+                    {
+                        if (s_StatePool.Count < MaxStatePoolSize)
+                            s_StatePool.Push(s_DeferredPool[i]);
+                    }
+                    s_DeferredPool.Clear();
+                }
             }
         }
 
@@ -651,6 +946,9 @@ namespace Unbound.Runtime
         internal static void Reset()
         {
             s_Running.Clear();
+            s_StatePool.Clear();
+            s_DeferredPool.Clear();
+            s_EnteredPool.Clear();
             lock (s_HandleLock)
                 s_ByPtr.Clear();
         }
@@ -723,7 +1021,32 @@ namespace Unbound.Runtime
     /// (6000.0.71f1, tests/projects/invokesteps).</summary>
     internal static class Invokes
     {
-        sealed class Entry
+        internal readonly struct CompiledInvoke
+        {
+            internal const byte ModeFallback = 0;
+            internal const byte ModeAction = 1;
+            internal const byte ModeEnumerator = 2;
+
+            internal readonly Action<MonoBehaviour> Action;
+            internal readonly Func<MonoBehaviour, IEnumerator> Enumerator;
+            internal readonly byte Mode;
+
+            internal CompiledInvoke(Action<MonoBehaviour> action)
+            {
+                Action = action;
+                Enumerator = null;
+                Mode = ModeAction;
+            }
+
+            internal CompiledInvoke(Func<MonoBehaviour, IEnumerator> enumerator)
+            {
+                Action = null;
+                Enumerator = enumerator;
+                Mode = ModeEnumerator;
+            }
+        }
+
+        internal sealed class Entry
         {
             internal MonoBehaviour Target;
             internal string Method;
@@ -732,57 +1055,286 @@ namespace Unbound.Runtime
             internal bool Cancelled;
             internal long CreatedCheck;
             internal long Sequence;
+            internal int EntryIndex = -1;
+            internal bool InQueue;
+            internal bool Deferred;
+            internal Entry OwnerPrev;
+            internal Entry OwnerNext;
+            internal bool InOwnerList;
+            internal CompiledInvoke Invoker;
         }
 
-        static readonly List<Entry> s_Entries = new List<Entry>();
-        static readonly PriorityQueue<Entry, (double Time, long Sequence)> s_Due = new PriorityQueue<Entry, (double, long)>();
-        static long s_Check, s_Sequence;
-        static bool s_QueueDirty;
-        static Entry s_SyncedFirst;
-        static Entry s_SyncedLast;
+        sealed class PriorityComparer : IComparer<(double Time, long Sequence)>
+        {
+            internal static readonly PriorityComparer Instance = new PriorityComparer();
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int Compare((double Time, long Sequence) x, (double Time, long Sequence) y)
+            {
+                if (x.Time < y.Time) return -1;
+                if (x.Time > y.Time) return 1;
+                if (double.IsNaN(x.Time)) return double.IsNaN(y.Time) ? x.Sequence.CompareTo(y.Sequence) : -1;
+                if (double.IsNaN(y.Time)) return 1;
+                return x.Sequence.CompareTo(y.Sequence);
+            }
+        }
+
+        // Implements IList so test fixtures saving/clearing/restoring `s_Entries` via reflection
+        // keep owner links and queue sync intact automatically.
+        sealed class EntryList : IList
+        {
+            internal readonly List<Entry> Items = new List<Entry>();
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static void LinkOwner(Entry e)
+            {
+                var owner = e.Target;
+                if (owner == null || e.InOwnerList) return;
+                var head = owner.m_InvokesHead;
+                e.OwnerPrev = null;
+                e.OwnerNext = head;
+                if (head != null) head.OwnerPrev = e;
+                owner.m_InvokesHead = e;
+                e.InOwnerList = true;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static void UnlinkOwner(Entry e)
+            {
+                if (!e.InOwnerList) return;
+                var prev = e.OwnerPrev;
+                var next = e.OwnerNext;
+                if (prev != null) prev.OwnerNext = next;
+                else if (e.Target != null && ReferenceEquals(e.Target.m_InvokesHead, e))
+                    e.Target.m_InvokesHead = next;
+                if (next != null) next.OwnerPrev = prev;
+                e.OwnerPrev = null;
+                e.OwnerNext = null;
+                e.InOwnerList = false;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void AddInternal(Entry e)
+            {
+                e.EntryIndex = Items.Count;
+                Items.Add(e);
+                LinkOwner(e);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal void RemoveSwap(Entry e)
+            {
+                int idx = e.EntryIndex;
+                if (idx >= 0)
+                {
+                    int last = Items.Count - 1;
+                    if (idx != last)
+                    {
+                        var moved = Items[last];
+                        Items[idx] = moved;
+                        moved.EntryIndex = idx;
+                    }
+                    Items.RemoveAt(last);
+                    e.EntryIndex = -1;
+                }
+                UnlinkOwner(e);
+            }
+
+            internal void ClearInternal()
+            {
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    var e = Items[i];
+                    e.EntryIndex = -1;
+                    UnlinkOwner(e);
+                }
+                Items.Clear();
+            }
+
+            public int Count => Items.Count;
+            public bool IsFixedSize => false;
+            public bool IsReadOnly => false;
+            public bool IsSynchronized => false;
+            public object SyncRoot => this;
+
+            public void Clear()
+            {
+                ClearInternal();
+                s_ExternalMutated = true;
+            }
+
+            public int Add(object value)
+            {
+                if (value is Entry e)
+                {
+                    AddInternal(e);
+                    s_ExternalMutated = true;
+                }
+                return Items.Count - 1;
+            }
+
+            public bool Contains(object value) => value is Entry e && e.EntryIndex >= 0 && e.EntryIndex < Items.Count && ReferenceEquals(Items[e.EntryIndex], e);
+
+            public int IndexOf(object value) => value is Entry e && Contains(e) ? e.EntryIndex : -1;
+
+            public void Remove(object value)
+            {
+                if (value is Entry e && Contains(e))
+                {
+                    RemoveSwap(e);
+                    s_ExternalMutated = true;
+                }
+            }
+
+            public void RemoveAt(int index)
+            {
+                RemoveSwap(Items[index]);
+                s_ExternalMutated = true;
+            }
+
+            public void Insert(int index, object value) => Add(value);
+
+            public object this[int index]
+            {
+                get => Items[index];
+                set => throw new NotSupportedException();
+            }
+
+            public void CopyTo(Array array, int index)
+            {
+                for (int i = 0; i < Items.Count; i++)
+                    array.SetValue(Items[i], index + i);
+            }
+
+            public IEnumerator GetEnumerator() => Items.GetEnumerator();
+        }
+
+        static readonly EntryList s_Entries = new EntryList();
+        static readonly PriorityQueue<Entry, (double Time, long Sequence)> s_Due =
+            new PriorityQueue<Entry, (double, long)>(PriorityComparer.Instance);
+        static readonly List<Entry> s_DeferredRequeue = new List<Entry>();
+        static readonly Stack<Entry> s_EntryPool = new Stack<Entry>(64);
+        static readonly ConcurrentDictionary<(Type, string), CompiledInvoke> s_InvokeCache =
+            new ConcurrentDictionary<(Type, string), CompiledInvoke>();
+        const int MaxEntryPoolSize = 512;
+        static long s_Check, s_Sequence;
+        static int s_CancelledInQueue;
+        static bool s_ExternalMutated;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static (double Time, long Sequence) Priority(Entry entry) => (entry.Time, entry.Sequence);
+
+        static CompiledInvoke ResolveInvoker(Type type, string methodName)
+        {
+            if (string.IsNullOrEmpty(methodName) || !RuntimeFeature.IsDynamicCodeSupported)
+                return default;
+            return s_InvokeCache.GetOrAdd((type, methodName), static key =>
+            {
+                var method = ScriptMessages.Find(key.Item1, key.Item2, Type.EmptyTypes);
+                if (method == null || method.IsStatic || method.ContainsGenericParameters)
+                    return default;
+                var ret = method.ReturnType;
+                if (ret.IsByRef || ret.IsPointer)
+                    return default;
+                var target = Expression.Parameter(typeof(MonoBehaviour), "target");
+                var instance = Expression.Convert(target, method.DeclaringType);
+                var call = Expression.Call(instance, method);
+                if (typeof(IEnumerator).IsAssignableFrom(ret))
+                {
+                    var body = ret == typeof(IEnumerator) ? (Expression)call : Expression.Convert(call, typeof(IEnumerator));
+                    return new CompiledInvoke(Expression.Lambda<Func<MonoBehaviour, IEnumerator>>(body, target).Compile());
+                }
+                if (ret == typeof(void))
+                    return new CompiledInvoke(Expression.Lambda<Action<MonoBehaviour>>(call, target).Compile());
+                if (!ret.IsInterface && ret != typeof(object))
+                {
+                    var body = Expression.Block(typeof(void), call);
+                    return new CompiledInvoke(Expression.Lambda<Action<MonoBehaviour>>(body, target).Compile());
+                }
+                return default;
+            });
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void TryRecycle(Entry e)
+        {
+            if (e.InQueue || e.Deferred || e.EntryIndex >= 0 || e.InOwnerList) return;
+            e.Target = null;
+            e.Method = null;
+            e.Invoker = default;
+            if (s_EntryPool.Count < MaxEntryPoolSize) s_EntryPool.Push(e);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void InvokeTarget(Entry e)
+        {
+            var inv = e.Invoker;
+            if (inv.Mode == CompiledInvoke.ModeAction)
+            {
+                try { inv.Action(e.Target); }
+                catch (Exception ex) { Debug.LogException(ex, e.Target); }
+                return;
+            }
+            if (inv.Mode == CompiledInvoke.ModeEnumerator)
+            {
+                IEnumerator routine = null;
+                try { routine = inv.Enumerator(e.Target); }
+                catch (Exception ex) { Debug.LogException(ex, e.Target); }
+                if (routine != null && e.Target.IsActiveAndEnabledNoThrow)
+                    Coroutines.Start(e.Target, routine, e.Method);
+                return;
+            }
+            if (!Messaging.TryCall(e.Target, e.Method, null, out _))
+                Debug.LogError($"Trying to Invoke method: {e.Target.GetType().Name}.{e.Method} couldn't be called.", e.Target);
+        }
 
         internal static void Schedule(MonoBehaviour target, string method, float delay, float repeat)
         {
             MainThreadCheck.Check("InvokeDelayed");
-            var entry = new Entry
-            {
-                Target = target,
-                Method = method,
-                Time = (Compat.InvokeTimingMeasured ? Math.Min(UnityEngine.Time.s_Time, UnityEngine.Time.s_FixedTime)
-                    : UnityEngine.Time.TimeAsDoubleNoCheck) + Math.Max(0f, delay),
-                Repeat = repeat,
-                CreatedCheck = s_Check,
-                Sequence = ++s_Sequence,
-            };
-            s_Entries.Add(entry);
+            var entry = s_EntryPool.Count > 0 ? s_EntryPool.Pop() : new Entry();
+            entry.Target = target;
+            entry.Method = method;
+            entry.Time = (Compat.InvokeTimingMeasured ? Math.Min(UnityEngine.Time.s_Time, UnityEngine.Time.s_FixedTime)
+                : UnityEngine.Time.TimeAsDoubleNoCheck) + Math.Max(0f, delay);
+            entry.Repeat = repeat;
+            entry.Cancelled = false;
+            entry.CreatedCheck = s_Check;
+            entry.Sequence = ++s_Sequence;
+            entry.Deferred = false;
+            entry.Invoker = target != null ? ResolveInvoker(target.GetType(), method) : default;
+            s_Entries.AddInternal(entry);
             // Reserve when scheduling, so repeat delivery and rebuilding the queue do not allocate.
-            s_Due.EnsureCapacity(s_Entries.Count);
+            s_Due.EnsureCapacity(s_Entries.Items.Count + s_CancelledInQueue);
+            entry.InQueue = true;
             s_Due.Enqueue(entry, Priority(entry));
-            if (s_Entries.Count == 1) s_SyncedFirst = entry;
-            s_SyncedLast = entry;
         }
 
         internal static void Cancel(MonoBehaviour target, string method)
         {
-            for (int i = 0; i < s_Entries.Count; i++)
+            if (target == null) return;
+            for (var e = target.m_InvokesHead; e != null;)
             {
-                var e = s_Entries[i];
-                if (ReferenceEquals(e.Target, target) && (method == null || e.Method == method))
+                var next = e.OwnerNext;
+                if (method == null || e.Method == method)
                 {
-                    e.Cancelled = true;
-                    s_QueueDirty = true;
+                    if (!e.Cancelled)
+                    {
+                        e.Cancelled = true;
+                        if (e.InQueue) s_CancelledInQueue++;
+                    }
+                    s_Entries.RemoveSwap(e);
+                    TryRecycle(e);
                 }
+                e = next;
             }
         }
 
         internal static bool IsInvoking(MonoBehaviour target, string method)
         {
-            for (int i = 0; i < s_Entries.Count; i++)
+            if (target == null) return false;
+            for (var e = target.m_InvokesHead; e != null; e = e.OwnerNext)
             {
-                var e = s_Entries[i];
-                if (!e.Cancelled && ReferenceEquals(e.Target, target) && (method == null || e.Method == method))
+                if (!e.Cancelled && (method == null || e.Method == method))
                     return true;
             }
             return false;
@@ -790,92 +1342,216 @@ namespace Unbound.Runtime
 
         static void DiscardCancelledHeads()
         {
-            while (s_Due.TryPeek(out var entry, out _) && entry.Cancelled) s_Due.Dequeue();
+            while (s_Due.TryPeek(out var entry, out _) && entry.Cancelled)
+            {
+                s_Due.Dequeue();
+                entry.InQueue = false;
+                if (s_CancelledInQueue > 0) s_CancelledInQueue--;
+                TryRecycle(entry);
+            }
+        }
+
+        static void RebuildQueue()
+        {
+            s_Due.Clear();
+            s_CancelledInQueue = 0;
+            var items = s_Entries.Items;
+            int write = 0;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var e = items[i];
+                if (!e.Cancelled)
+                {
+                    e.EntryIndex = write;
+                    items[write++] = e;
+                    e.InQueue = true;
+                    e.Deferred = false;
+                    s_Due.Enqueue(e, Priority(e));
+                }
+                else
+                {
+                    e.EntryIndex = -1;
+                    e.InQueue = false;
+                    EntryList.UnlinkOwner(e);
+                    TryRecycle(e);
+                }
+            }
+            if (write < items.Count) items.RemoveRange(write, items.Count - write);
+            s_ExternalMutated = false;
         }
 
         internal static void Run()
         {
-            if (s_Entries.Count == 0)
+            var items = s_Entries.Items;
+            if (items.Count == 0)
             {
-                if (s_Due.Count > 0) s_Due.Clear();
-                s_QueueDirty = false;
-                s_SyncedFirst = null;
-                s_SyncedLast = null;
+                if (s_Due.Count > 0)
+                {
+                    while (s_Due.TryDequeue(out var dead, out _))
+                    {
+                        dead.InQueue = false;
+                        TryRecycle(dead);
+                    }
+                }
+                s_CancelledInQueue = 0;
+                s_ExternalMutated = false;
                 return;
             }
-            if (s_Due.Count != s_Entries.Count
-                || !ReferenceEquals(s_Entries[0], s_SyncedFirst)
-                || !ReferenceEquals(s_Entries[s_Entries.Count - 1], s_SyncedLast))
-            {
-                s_Due.Clear();
-                for (int i = 0; i < s_Entries.Count; i++)
-                    s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
-                s_SyncedFirst = s_Entries[0];
-                s_SyncedLast = s_Entries[s_Entries.Count - 1];
-            }
+            if (s_ExternalMutated)
+                RebuildQueue();
+
             double now = UnityEngine.Time.TimeAsDoubleNoCheck;
             bool measured = Compat.InvokeTimingMeasured;
             long check = ++s_Check;
-            bool touched = false;
+
             while (s_Due.TryPeek(out var e, out var priority) && !(priority.Time > now))
             {
-                touched = true;
                 s_Due.Dequeue();
-                if (e.Cancelled || e.CreatedCheck == check) continue;
-                if (e.Target.m_Destroyed) { e.Cancelled = true; continue; }
+                e.InQueue = false;
+                if (e.Cancelled)
+                {
+                    if (s_CancelledInQueue > 0) s_CancelledInQueue--;
+                    TryRecycle(e);
+                    continue;
+                }
+                if (e.CreatedCheck == check)
+                {
+                    e.Deferred = true;
+                    s_DeferredRequeue.Add(e);
+                    continue;
+                }
+                if (e.Target.m_Destroyed)
+                {
+                    e.Cancelled = true;
+                    s_Entries.RemoveSwap(e);
+                    TryRecycle(e);
+                    continue;
+                }
                 // Non-finite deadlines remain pending until cancelled; they must not enter a
                 // repeat traversal that cannot advance to a later deadline.
-                if (measured && !double.IsFinite(e.Time)) continue;
+                if (measured && !double.IsFinite(e.Time))
+                {
+                    e.Deferred = true;
+                    s_DeferredRequeue.Add(e);
+                    continue;
+                }
                 // Delivery walks the due calls in deadline order. A repeat inserted behind the
                 // next pending call can be visited again; one inserted before it waits for the
                 // next check. With a single late repeat this gives one call per check.
                 DiscardCancelledHeads();
                 bool hasNext = s_Due.TryPeek(out _, out var next);
+                bool recycleAfterCall = false;
                 if (measured)
                 {
                     if (e.Repeat > 0f)
                     {
                         e.Time += e.Repeat;
                         e.Sequence = ++s_Sequence;
-                        if (hasNext && Comparer<(double, long)>.Default.Compare(Priority(e), next) >= 0)
-                            s_Due.Enqueue(e, Priority(e));
+                        if (hasNext && PriorityComparer.Instance.Compare((e.Time, e.Sequence), next) >= 0)
+                        {
+                            e.InQueue = true;
+                            s_Due.Enqueue(e, (e.Time, e.Sequence));
+                        }
+                        else
+                        {
+                            e.Deferred = true;
+                            s_DeferredRequeue.Add(e);
+                        }
                     }
-                    else e.Cancelled = true;
+                    else
+                    {
+                        e.Cancelled = true;
+                        s_Entries.RemoveSwap(e);
+                        recycleAfterCall = true;
+                    }
                 }
-                if (e.Target.m_GameObject.activeInHierarchy)
-                {
-                    if (!Messaging.TryCall(e.Target, e.Method, null, out _))
-                        Debug.LogError($"Trying to Invoke method: {e.Target.GetType().Name}.{e.Method} couldn't be called.", e.Target);
-                }
+                if (e.Target.m_GameObject.ActiveInHierarchyNoThrow)
+                    InvokeTarget(e);
                 if (!measured)
                 {
-                    if (e.Repeat > 0f) e.Time += e.Repeat;
-                    else e.Cancelled = true;
+                    if (e.Repeat > 0f && !e.Cancelled)
+                    {
+                        e.Time += e.Repeat;
+                        e.Deferred = true;
+                        s_DeferredRequeue.Add(e);
+                    }
+                    else
+                    {
+                        if (!e.Cancelled)
+                        {
+                            e.Cancelled = true;
+                            s_Entries.RemoveSwap(e);
+                        }
+                        recycleAfterCall = true;
+                    }
+                }
+                if (recycleAfterCall) TryRecycle(e);
+            }
+
+            if (s_DeferredRequeue.Count > 0)
+            {
+                for (int i = 0; i < s_DeferredRequeue.Count; i++)
+                {
+                    var d = s_DeferredRequeue[i];
+                    d.Deferred = false;
+                    if (!d.Cancelled)
+                    {
+                        d.InQueue = true;
+                        s_Due.Enqueue(d, Priority(d));
+                    }
+                    else
+                    {
+                        TryRecycle(d);
+                    }
+                }
+                s_DeferredRequeue.Clear();
+            }
+
+            // Periodically compact dead cancelled entries if churn left many tombstones in s_Due.
+            if (s_CancelledInQueue >= 64 && s_CancelledInQueue * 2 >= s_Due.Count)
+                RebuildQueue();
+        }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null)
+            {
+                Reset();
+                return;
+            }
+            var items = s_Entries.Items;
+            for (int i = items.Count - 1; i >= 0; i--)
+            {
+                var e = items[i];
+                if (e.Target != null && (e.Target.m_Destroyed || GameDomain.BelongsTo(e.Target.GetType(), oldContext)))
+                {
+                    if (!e.Cancelled)
+                    {
+                        e.Cancelled = true;
+                        if (e.InQueue) s_CancelledInQueue++;
+                    }
+                    s_Entries.RemoveSwap(e);
                 }
             }
-            if (!touched && !s_QueueDirty) return;
-            s_QueueDirty = false;
-            // Include repeats skipped by the traversal and calls scheduled by callbacks; discard
-            // cancelled calls immediately, including ones with far-future deadlines.
-            int write = 0;
-            for (int i = 0; i < s_Entries.Count; i++)
-                if (!s_Entries[i].Cancelled) s_Entries[write++] = s_Entries[i];
-            if (write < s_Entries.Count) s_Entries.RemoveRange(write, s_Entries.Count - write);
-            s_Due.Clear();
-            for (int i = 0; i < s_Entries.Count; i++)
-                s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
-            s_SyncedFirst = s_Entries.Count > 0 ? s_Entries[0] : null;
-            s_SyncedLast = s_Entries.Count > 0 ? s_Entries[s_Entries.Count - 1] : null;
+            s_EntryPool.Clear();
+            foreach (var key in s_InvokeCache.Keys)
+            {
+                if (GameDomain.BelongsTo(key.Item1, oldContext))
+                    s_InvokeCache.TryRemove(key, out _);
+            }
+            if (s_CancelledInQueue > 0) RebuildQueue();
         }
 
         internal static void Reset()
         {
-            s_Entries.Clear();
+            s_Entries.ClearInternal();
             s_Due.Clear();
+            s_DeferredRequeue.Clear();
+            s_EntryPool.Clear();
+            s_InvokeCache.Clear();
             s_Check = s_Sequence = 0;
-            s_QueueDirty = false;
-            s_SyncedFirst = null;
-            s_SyncedLast = null;
+            s_CancelledInQueue = 0;
+            s_ExternalMutated = false;
         }
 
     }
@@ -890,7 +1566,14 @@ namespace UnityEngine
 
         Coroutine() { }
 
-        internal static Coroutine Create(IntPtr ptr) => new Coroutine { m_Ptr = ptr };
+        internal static Coroutine Create(IntPtr ptr)
+        {
+            var c = new Coroutine { m_Ptr = ptr };
+            // Coroutines.OnNativeFinished removes finished handles from s_ByPtr immediately,
+            // so the finalizer never needs to run for normal handles.
+            GC.SuppressFinalize(c);
+            return c;
+        }
 
         ~Coroutine()
         {

@@ -28,6 +28,8 @@ namespace UnityEngine
 
         internal uint m_MbFlags = MbFlagUseGUILayout;
         internal long m_LifecycleSeq;
+        internal CoroutineState m_CoroutinesHead;
+        internal Invokes.Entry m_InvokesHead;
         static ConditionalWeakTable<MonoBehaviour, CancellationTokenSource> s_DestroyTokens;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -194,9 +196,10 @@ namespace UnityEngine
             if (routine == null)
                 throw new NullReferenceException("routine is null");
             MainThreadCheck.Check("IsObjectMonoBehaviour");
+            ThrowIfDestroyed();
             // A disabled behaviour of an active object starts and runs coroutines (measured:
             // tests/projects/messages); an inactive object refuses.
-            if (!gameObject.activeInHierarchy)
+            if (!m_GameObject.ActiveInHierarchyNoThrow)
             {
                 Debug.LogError($"Coroutine couldn't be started because the the game object '{name}' is inactive!", this);
                 return null;
@@ -209,7 +212,8 @@ namespace UnityEngine
             if (string.IsNullOrEmpty(methodName))
                 throw new NullReferenceException("methodName is null or empty");
             MainThreadCheck.Check("IsObjectMonoBehaviour");
-            if (!gameObject.activeInHierarchy)
+            ThrowIfDestroyed();
+            if (!m_GameObject.ActiveInHierarchyNoThrow)
             {
                 Debug.LogError($"Coroutine '{methodName}' couldn't be started because the the game object '{name}' is inactive!", this);
                 return null;
