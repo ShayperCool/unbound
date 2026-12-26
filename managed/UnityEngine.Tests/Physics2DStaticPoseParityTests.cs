@@ -18,6 +18,8 @@ namespace UnityEngine.Tests
                 var go = new GameObject("contact"); go.transform.position = new Vector3(x, 0, 0);
                 objects.Add(go); return go;
             }
+            var prevSimMode = Physics2D.simulationMode;
+            var prevGravity = Physics2D.gravity;
             try
             {
                 Physics2D.simulationMode = SimulationMode2D.Script; Physics2D.gravity = Vector2.zero;
@@ -39,7 +41,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(sensor ? 1 : 0, target.GetContacts(new Collider2D[8]));
                 Physics2D.Simulate(.02f); Assert.False(collider.IsTouching(target));
             }
-            finally { foreach (var go in objects) Object.DestroyImmediate(go); }
+            finally
+            {
+                Physics2D.simulationMode = prevSimMode;
+                Physics2D.gravity = prevGravity;
+                foreach (var go in objects) Object.DestroyImmediate(go);
+            }
         }
     }
 }

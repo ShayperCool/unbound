@@ -885,9 +885,11 @@ namespace UnityEngine.Tests
             T Own<T>(T obj) where T : Object { owned.Add(obj); return obj; }
             bool prevReuse = Physics2D.reuseCollisionCallbacks;
             var prevSimMode = Physics2D.simulationMode;
+            var prevGravity = Physics2D.gravity;
             try
             {
                 Physics2D.simulationMode = SimulationMode2D.Script;
+                Physics2D.gravity = new Vector2(0f, -9.81f);
                 var floor = Own(new GameObject("Floor2D_Reuse"));
                 floor.transform.position = new Vector3(0f, -1f, 0f);
                 floor.AddComponent<BoxCollider2D>().size = new Vector2(10f, 1f);
@@ -952,6 +954,7 @@ namespace UnityEngine.Tests
             {
                 Physics2D.reuseCollisionCallbacks = prevReuse;
                 Physics2D.simulationMode = prevSimMode;
+                Physics2D.gravity = prevGravity;
                 for (int i = owned.Count - 1; i >= 0; i--) Object.DestroyImmediate(owned[i]);
             }
         }

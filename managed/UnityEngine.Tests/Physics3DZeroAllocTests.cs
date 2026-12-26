@@ -318,8 +318,10 @@ namespace UnityEngine.Tests
 
             try
             {
-                // Warm up through >1 full agitator cycle so the pile settles and pools reach peak concurrency.
-                const int WarmupFrames = 240;
+                // Warm up through >2 full cycles of the slowest agitator wave (cos(0.5t), period ~180 frames)
+                // so the 128-body/ragdoll pile settles and reaches its peak concurrent pair high-water mark
+                // before steady-state zero-allocation measurement.
+                const int WarmupFrames = 400;
                 const int MeasureFrames = 200;
 
                 for (int f = 0; f < WarmupFrames; f++)
