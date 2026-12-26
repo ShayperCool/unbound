@@ -23,17 +23,35 @@ use std::{
 pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 
 /// Binary envelope format version. Bumped whenever the `shaders.ushader` envelope changes.
-/// Version 4 splits the bundle into a small LZ4-compressed metadata TOC followed by
-/// independently LZ4-compressed payload chunks (~256 KiB uncompressed each) so standalone players
-/// keep only the compact TOC in RAM, preserve cross-variant LZ4 compression on disk, and
-/// decompress individual shader variants on demand.
-/// Version 5 keeps the identical chunk-indexed TOC layout and adds a 1-byte per-block codec tag
-/// (`0` = LZ4, `1` = XZ) so desktop standalone builds (`encode_compact`) shrink `shaders.ushader`
-/// ~4-5x on disk while keeping lazy ~256 KiB on-demand chunk reads.
-pub const BUNDLE_FORMAT_VERSION: u32 = 4;
-const BUNDLE_FORMAT_VERSION_COMPACT: u32 = 5;
+/// - Version 4: small LZ4-compressed metadata TOC followed by independently LZ4-compressed
+///   payload chunks (~256 KiB uncompressed each).
+/// - Version 5: identical chunk-indexed TOC layout with a 1-byte per-block codec tag (`0` = LZ4,
+///   `1` = XZ) for compact desktop bundles.
+/// - Version 6: content-addressed stage WGSL pool (unique vertex, fragment, depth-stripped
+///   fragment, and compute WGSL sources stored once and grouped by stage kind into ~256 KiB LZ4
+///   chunks) plus deduplicated variant/kernel metadata payloads (omitting redundant
+///   `compiled.keywords` from payloads). Readers remain backward-compatible with v4 and v5.
+/// - Version 7: v6 pooled layout with the v5 per-block LZ4/XZ codec tag (`encode_compact`).
+const BUNDLE_FORMAT_VERSION_V4: u32 = 4;
+const BUNDLE_FORMAT_VERSION_V5_COMPACT: u32 = 5;
+pub const BUNDLE_FORMAT_VERSION: u32 = 6;
+const BUNDLE_FORMAT_VERSION_COMPACT: u32 = 7;
 const BLOCK_CODEC_LZ4: u8 = 0;
 const BLOCK_CODEC_XZ: u8 = 1;
+
+fn is_compact_block_ver(bundle_ver: u32) -> bool {
+    matches!(
+        bundle_ver,
+        BUNDLE_FORMAT_VERSION_V5_COMPACT | BUNDLE_FORMAT_VERSION_COMPACT
+    )
+}
+
+fn is_pooled_ver(bundle_ver: u32) -> bool {
+    matches!(
+        bundle_ver,
+        BUNDLE_FORMAT_VERSION | BUNDLE_FORMAT_VERSION_COMPACT
+    )
+}
 
 /// Header size of a v4 `shaders.ushader` file: magic (8) + bundle_ver (4) + shader_ver (4) +
 /// compressed TOC length (4).
@@ -211,12 +229,12 @@ fn compress_bundle_block(raw: &[u8], compact: bool) -> Result<Vec<u8>> {
 }
 
 fn decompress_bundle_block(bundle_ver: u32, block: &[u8], context_label: &str) -> Result<Vec<u8>> {
-    if bundle_ver == BUNDLE_FORMAT_VERSION {
+    if !is_compact_block_ver(bundle_ver) {
         return decompress_bounded_lz4(block, context_label);
     }
     if block.len() < 5 {
         bail!(
-            "{context_label}: truncated v5 block ({} bytes)",
+            "{context_label}: truncated compact block ({} bytes)",
             block.len()
         );
     }
@@ -272,9 +290,15 @@ fn validate_bundle_header(header: &[u8]) -> Result<(u32, usize)> {
         bail!("invalid precompiled shader bundle magic");
     }
     let bundle_ver = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if bundle_ver != BUNDLE_FORMAT_VERSION && bundle_ver != BUNDLE_FORMAT_VERSION_COMPACT {
+    if !matches!(
+        bundle_ver,
+        BUNDLE_FORMAT_VERSION_V4
+            | BUNDLE_FORMAT_VERSION_V5_COMPACT
+            | BUNDLE_FORMAT_VERSION
+            | BUNDLE_FORMAT_VERSION_COMPACT
+    ) {
         bail!(
-            "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION} or {BUNDLE_FORMAT_VERSION_COMPACT})"
+            "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION_V4}..={BUNDLE_FORMAT_VERSION_COMPACT})"
         );
     }
     let shader_ver = u32::from_le_bytes(header[12..16].try_into().unwrap());
@@ -299,6 +323,8 @@ struct VariantTocEntry {
     shader_name: String,
     program_key: String,
     keywords: Vec<String>,
+    /// Keywords stamped onto `Compiled::keywords` when loaded from a v6/v7 pooled bundle.
+    compiled_keywords: Vec<String>,
     linear: bool,
     uav_formats: Vec<(u32, String)>,
     location: ChunkLocation,
@@ -308,6 +334,8 @@ struct ComputeTocEntry {
     file: String,
     kernel: String,
     keywords: Vec<String>,
+    /// Keywords stamped onto `CompiledKernel::keywords` when loaded from a v6/v7 pooled bundle.
+    compiled_keywords: Vec<String>,
     workgroup_size: [u32; 3],
     location: ChunkLocation,
 }
@@ -317,6 +345,8 @@ struct BundleToc {
     unity_version: String,
     shaders: Vec<PackedShaderEntry>,
     chunks: Vec<(u64, u32)>,
+    /// Content-addressed stage WGSL locations (1-based IDs; empty for legacy v4/v5 bundles).
+    stage_locs: Vec<ChunkLocation>,
     variants: Vec<VariantTocEntry>,
     compute_kernels: Vec<ComputeTocEntry>,
 }
@@ -352,91 +382,234 @@ fn build_shader_index_from_entries(
 }
 
 impl PrecompiledShaderBundle {
-    /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v4 format.
+    /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v6 format
+    /// with content-addressed stage WGSL and payload deduplication.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_with_mode(false)
     }
 
-    /// Encodes this bundle into the compact chunk-indexed `shaders.ushader` v5 format using
-    /// per-chunk XZ compression (when `native-lzma` is enabled) so desktop standalone bundles
-    /// shrink ~4-5x on disk while preserving lazy ~256 KiB on-demand chunk reads.
+    /// Encodes this bundle into the compact chunk-indexed `shaders.ushader` v7 format using
+    /// content-addressed stage/payload deduplication plus per-chunk XZ compression (when
+    /// `native-lzma` is enabled) while preserving lazy ~256 KiB on-demand chunk reads.
     pub fn encode_compact(&self) -> Result<Vec<u8>> {
         self.encode_with_mode(true)
     }
 
+    fn flush_payload_chunk(
+        chunk_buf: &mut BinWriter,
+        chunks: &mut Vec<(u64, u32)>,
+        payload_section: &mut Vec<u8>,
+        compact: bool,
+    ) -> Result<()> {
+        if chunk_buf.buf.is_empty() {
+            return Ok(());
+        }
+        if chunk_buf.buf.len() > MAX_DECOMPRESSED_BLOCK_BYTES {
+            bail!(
+                "precompiled shader payload chunk size {} exceeds limit {MAX_DECOMPRESSED_BLOCK_BYTES}",
+                chunk_buf.buf.len()
+            );
+        }
+        let compressed = compress_bundle_block(&chunk_buf.buf, compact)?;
+        let offset = payload_section.len() as u64;
+        let len = u32::try_from(compressed.len())
+            .context("precompiled shader payload chunk exceeds u32::MAX")?;
+        payload_section.extend_from_slice(&compressed);
+        chunks.push((offset, len));
+        chunk_buf.buf.clear();
+        Ok(())
+    }
+
     fn encode_with_mode(&self, compact: bool) -> Result<Vec<u8>> {
-        let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 4);
+        let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 6);
         let mut chunk_buf = BinWriter::with_capacity(PAYLOAD_CHUNK_TARGET_BYTES + 64 * 1024);
         let mut chunks: Vec<(u64, u32)> = Vec::new();
 
-        let flush_chunk = |chunk_buf: &mut BinWriter,
-                           chunks: &mut Vec<(u64, u32)>,
-                           payload_section: &mut Vec<u8>|
-         -> Result<()> {
-            if chunk_buf.buf.is_empty() {
-                return Ok(());
+        // 1. Content-addressed stage WGSL pool: intern unique non-empty stage sources grouped by
+        //    stage kind (vertex, fragment/depth-stripped fragment, compute) so similar stages land
+        //    adjacent in the same ~256 KiB LZ4/XZ chunk for optimal sliding-window compression.
+        //    ID 0 is reserved for the empty string; non-empty stages use 1-based IDs indexing
+        //    `stage_locs[id - 1]`.
+        fn intern_stage<'a>(
+            src: &'a str,
+            stage_ids: &mut HashMap<&'a str, u32>,
+            stage_locs: &mut Vec<ChunkLocation>,
+            chunk_buf: &mut BinWriter,
+            chunks: &mut Vec<(u64, u32)>,
+            payload_section: &mut Vec<u8>,
+            compact: bool,
+        ) -> Result<u32> {
+            if src.is_empty() {
+                return Ok(0);
             }
-            if chunk_buf.buf.len() > MAX_DECOMPRESSED_BLOCK_BYTES {
-                bail!(
-                    "precompiled shader payload chunk size {} exceeds limit {MAX_DECOMPRESSED_BLOCK_BYTES}",
-                    chunk_buf.buf.len()
-                );
+            if let Some(&id) = stage_ids.get(src) {
+                return Ok(id);
             }
-            let compressed = compress_bundle_block(&chunk_buf.buf, compact)?;
-            let offset = payload_section.len() as u64;
-            let len = u32::try_from(compressed.len())
-                .context("precompiled shader payload chunk exceeds u32::MAX")?;
-            payload_section.extend_from_slice(&compressed);
-            chunks.push((offset, len));
-            chunk_buf.buf.clear();
-            Ok(())
-        };
-
-        let mut variant_locs = Vec::with_capacity(self.variants.len());
-        for v in &self.variants {
             if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
-                flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+                PrecompiledShaderBundle::flush_payload_chunk(
+                    chunk_buf,
+                    chunks,
+                    payload_section,
+                    compact,
+                )?;
             }
             let chunk_index =
                 u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
             let start = chunk_buf.buf.len();
-            chunk_buf.write_compiled(&v.compiled);
-            let len = chunk_buf.buf.len() - start;
-            variant_locs.push(ChunkLocation {
+            chunk_buf.buf.extend_from_slice(src.as_bytes());
+            let len = src.len();
+            let loc = ChunkLocation {
+                chunk_index,
+                offset: u32::try_from(start).context("stage chunk offset exceeds u32::MAX")?,
+                len: u32::try_from(len).context("stage payload length exceeds u32::MAX")?,
+            };
+            stage_locs.push(loc);
+            let id = u32::try_from(stage_locs.len())
+                .context("precompiled shader stage pool exceeds u32::MAX")?;
+            stage_ids.insert(src, id);
+            Ok(id)
+        }
+
+        let mut stage_ids: HashMap<&str, u32> = HashMap::new();
+        let mut stage_locs: Vec<ChunkLocation> = Vec::new();
+        let mut variant_stage_ids: Vec<(u32, u32, u32)> = vec![(0, 0, 0); self.variants.len()];
+        for (idx, v) in self.variants.iter().enumerate() {
+            variant_stage_ids[idx].0 = intern_stage(
+                &v.compiled.vertex,
+                &mut stage_ids,
+                &mut stage_locs,
+                &mut chunk_buf,
+                &mut chunks,
+                &mut payload_section,
+                compact,
+            )?;
+        }
+        for (idx, v) in self.variants.iter().enumerate() {
+            variant_stage_ids[idx].1 = intern_stage(
+                &v.compiled.fragment,
+                &mut stage_ids,
+                &mut stage_locs,
+                &mut chunk_buf,
+                &mut chunks,
+                &mut payload_section,
+                compact,
+            )?;
+            if let Some((ref frag_nd, _)) = v.compiled.fragment_without_depth {
+                variant_stage_ids[idx].2 = intern_stage(
+                    frag_nd,
+                    &mut stage_ids,
+                    &mut stage_locs,
+                    &mut chunk_buf,
+                    &mut chunks,
+                    &mut payload_section,
+                    compact,
+                )?;
+            }
+        }
+        let mut compute_stage_ids: Vec<u32> = Vec::with_capacity(self.compute_kernels.len());
+        for k in &self.compute_kernels {
+            compute_stage_ids.push(intern_stage(
+                &k.compiled.wgsl,
+                &mut stage_ids,
+                &mut stage_locs,
+                &mut chunk_buf,
+                &mut chunks,
+                &mut payload_section,
+                compact,
+            )?);
+        }
+
+        // Flush stage pool before metadata payloads when nearly full so metadata stays tightly
+        // clustered in dedicated chunks for fast sequential decode and compact lazy reads.
+        if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES / 2 {
+            Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, compact)?;
+        }
+
+        // 2. Deduplicated variant & compute metadata payloads (referencing stage IDs and omitting
+        //    `compiled.keywords`, which are restored from the TOC).
+        let mut variant_payload_dedup: HashMap<Vec<u8>, ChunkLocation> =
+            HashMap::with_capacity(self.variants.len());
+        let mut variant_locs = Vec::with_capacity(self.variants.len());
+        let mut scratch = BinWriter::with_capacity(1024);
+        for (v, &sids) in self.variants.iter().zip(&variant_stage_ids) {
+            scratch.buf.clear();
+            scratch.write_compiled_inner(&v.compiled, Some(sids));
+            if let Some(&existing) = variant_payload_dedup.get(&scratch.buf) {
+                variant_locs.push(existing);
+                continue;
+            }
+            if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
+                Self::flush_payload_chunk(
+                    &mut chunk_buf,
+                    &mut chunks,
+                    &mut payload_section,
+                    compact,
+                )?;
+            }
+            let chunk_index =
+                u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
+            let start = chunk_buf.buf.len();
+            chunk_buf.buf.extend_from_slice(&scratch.buf);
+            let len = scratch.buf.len();
+            let loc = ChunkLocation {
                 chunk_index,
                 offset: u32::try_from(start).context("variant chunk offset exceeds u32::MAX")?,
                 len: u32::try_from(len).context("variant payload length exceeds u32::MAX")?,
-            });
+            };
+            variant_payload_dedup.insert(scratch.buf.clone(), loc);
+            variant_locs.push(loc);
         }
 
+        let mut compute_payload_dedup: HashMap<Vec<u8>, ChunkLocation> =
+            HashMap::with_capacity(self.compute_kernels.len());
         let mut compute_locs = Vec::with_capacity(self.compute_kernels.len());
-        for k in &self.compute_kernels {
+        for (k, &wid) in self.compute_kernels.iter().zip(&compute_stage_ids) {
+            scratch.buf.clear();
+            scratch.write_compiled_kernel_inner(&k.compiled, Some(wid));
+            if let Some(&existing) = compute_payload_dedup.get(&scratch.buf) {
+                compute_locs.push(existing);
+                continue;
+            }
             if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
-                flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+                Self::flush_payload_chunk(
+                    &mut chunk_buf,
+                    &mut chunks,
+                    &mut payload_section,
+                    compact,
+                )?;
             }
             let chunk_index =
                 u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
             let start = chunk_buf.buf.len();
-            chunk_buf.write_compiled_kernel(&k.compiled);
-            let len = chunk_buf.buf.len() - start;
-            compute_locs.push(ChunkLocation {
+            chunk_buf.buf.extend_from_slice(&scratch.buf);
+            let len = scratch.buf.len();
+            let loc = ChunkLocation {
                 chunk_index,
                 offset: u32::try_from(start).context("compute chunk offset exceeds u32::MAX")?,
                 len: u32::try_from(len).context("compute payload length exceeds u32::MAX")?,
-            });
+            };
+            compute_payload_dedup.insert(scratch.buf.clone(), loc);
+            compute_locs.push(loc);
         }
 
-        flush_chunk(&mut chunk_buf, &mut chunks, &mut payload_section)?;
+        Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, compact)?;
 
         let mut toc_writer = BinWriter::with_capacity(
             64 + self.device.len()
                 + self.unity_version.len()
                 + self.shaders.len() * 256
                 + chunks.len() * 12
+                + stage_locs.len() * 12
                 + self.variants.len() * 128
                 + self.compute_kernels.len() * 96,
         );
-        toc_writer.write_toc(self, &chunks, &variant_locs, &compute_locs);
+        toc_writer.write_toc(
+            self,
+            &chunks,
+            Some(&stage_locs),
+            &variant_locs,
+            &compute_locs,
+        );
         let toc_compressed = compress_bundle_block(&toc_writer.buf, compact)?;
         let toc_len = u32::try_from(toc_compressed.len())
             .context("precompiled shader bundle TOC exceeds u32::MAX")?;
@@ -457,10 +630,75 @@ impl PrecompiledShaderBundle {
         Ok(out)
     }
 
-    /// Decodes a `shaders.ushader` v4/v5 binary bundle in full, validating magic, format versions,
-    /// TOC integrity, every payload chunk, and every variant/kernel entry.
+    #[cfg(test)]
+    fn encode_v4_for_test(&self) -> Result<Vec<u8>> {
+        let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 4);
+        let mut chunk_buf = BinWriter::with_capacity(PAYLOAD_CHUNK_TARGET_BYTES + 64 * 1024);
+        let mut chunks: Vec<(u64, u32)> = Vec::new();
+        let mut variant_locs = Vec::with_capacity(self.variants.len());
+        for v in &self.variants {
+            if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
+                Self::flush_payload_chunk(
+                    &mut chunk_buf,
+                    &mut chunks,
+                    &mut payload_section,
+                    false,
+                )?;
+            }
+            let chunk_index =
+                u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
+            let start = chunk_buf.buf.len();
+            chunk_buf.write_compiled_inner(&v.compiled, None);
+            let len = chunk_buf.buf.len() - start;
+            variant_locs.push(ChunkLocation {
+                chunk_index,
+                offset: u32::try_from(start).context("variant chunk offset exceeds u32::MAX")?,
+                len: u32::try_from(len).context("variant payload length exceeds u32::MAX")?,
+            });
+        }
+        let mut compute_locs = Vec::with_capacity(self.compute_kernels.len());
+        for k in &self.compute_kernels {
+            if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES {
+                Self::flush_payload_chunk(
+                    &mut chunk_buf,
+                    &mut chunks,
+                    &mut payload_section,
+                    false,
+                )?;
+            }
+            let chunk_index =
+                u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
+            let start = chunk_buf.buf.len();
+            chunk_buf.write_compiled_kernel_inner(&k.compiled, None);
+            let len = chunk_buf.buf.len() - start;
+            compute_locs.push(ChunkLocation {
+                chunk_index,
+                offset: u32::try_from(start).context("compute chunk offset exceeds u32::MAX")?,
+                len: u32::try_from(len).context("compute payload length exceeds u32::MAX")?,
+            });
+        }
+        Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, false)?;
+        let mut toc_writer = BinWriter::with_capacity(4096);
+        toc_writer.write_toc(self, &chunks, None, &variant_locs, &compute_locs);
+        let toc_compressed = compress_bundle_block(&toc_writer.buf, false)?;
+        let toc_len = u32::try_from(toc_compressed.len())
+            .context("precompiled shader bundle TOC exceeds u32::MAX")?;
+        let mut out =
+            Vec::with_capacity(BUNDLE_HEADER_LEN + toc_compressed.len() + payload_section.len());
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(&BUNDLE_FORMAT_VERSION_V4.to_le_bytes());
+        out.extend_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&toc_len.to_le_bytes());
+        out.extend_from_slice(&toc_compressed);
+        out.extend_from_slice(&payload_section);
+        Ok(out)
+    }
+
+    /// Decodes a `shaders.ushader` v4/v5/v6/v7 binary bundle in full, validating magic, format
+    /// versions, TOC integrity, every payload chunk, and every stage/variant/kernel entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (bundle_ver, toc_len) = validate_bundle_header(bytes)?;
+        let pooled = is_pooled_ver(bundle_ver);
         let data_base = BUNDLE_HEADER_LEN
             .checked_add(toc_len)
             .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
@@ -477,7 +715,7 @@ impl PrecompiledShaderBundle {
         )?;
         let mut toc_reader = BinReader::new(&toc_payload);
         let toc = toc_reader
-            .read_toc()
+            .read_toc(pooled)
             .context("decoding binary precompiled shader bundle TOC")?;
         if toc_reader.remaining() != 0 {
             bail!(
@@ -508,61 +746,130 @@ impl PrecompiledShaderBundle {
             );
         }
 
+        // Small 4-slot chunk cache keeps sequential decode from re-decompressing the active
+        // vertex, fragment, and metadata chunks on every variant.
+        const DECODE_CHUNK_CACHE_SLOTS: usize = 4;
         fn load_decoded_chunk<'a>(
-            cached: &'a mut Option<(u32, Vec<u8>)>,
+            cache: &'a mut Vec<(u32, Vec<u8>)>,
             bundle_ver: u32,
             chunks: &[(u64, u32)],
             payload_bytes: &[u8],
             chunk_index: u32,
         ) -> Result<&'a [u8]> {
-            if cached.as_ref().is_none_or(|(idx, _)| *idx != chunk_index) {
-                let &(rel_offset, comp_len) =
-                    chunks.get(chunk_index as usize).ok_or_else(|| {
-                        anyhow::anyhow!("precompiled shader chunk index {chunk_index} out of range")
-                    })?;
-                let start = rel_offset as usize;
-                let end = start + comp_len as usize;
-                let raw = decompress_bundle_block(
-                    bundle_ver,
-                    &payload_bytes[start..end],
-                    "decompressing precompiled shader payload chunk",
-                )?;
-                *cached = Some((chunk_index, raw));
+            if let Some(pos) = cache.iter().position(|(idx, _)| *idx == chunk_index) {
+                return Ok(&cache[pos].1);
             }
-            Ok(&cached.as_ref().unwrap().1)
+            let &(rel_offset, comp_len) = chunks.get(chunk_index as usize).ok_or_else(|| {
+                anyhow::anyhow!("precompiled shader chunk index {chunk_index} out of range")
+            })?;
+            let start = rel_offset as usize;
+            let end = start + comp_len as usize;
+            let raw = decompress_bundle_block(
+                bundle_ver,
+                &payload_bytes[start..end],
+                "decompressing precompiled shader payload chunk",
+            )?;
+            if cache.len() >= DECODE_CHUNK_CACHE_SLOTS {
+                cache.remove(0);
+            }
+            cache.push((chunk_index, raw));
+            Ok(&cache.last().unwrap().1)
         }
 
-        let mut cached_chunk: Option<(u32, Vec<u8>)> = None;
+        fn load_stage_source(
+            cache: &mut Vec<(u32, Vec<u8>)>,
+            bundle_ver: u32,
+            chunks: &[(u64, u32)],
+            stage_locs: &[ChunkLocation],
+            payload_bytes: &[u8],
+            stage_id: u32,
+        ) -> Result<String> {
+            if stage_id == 0 {
+                return Ok(String::new());
+            }
+            let loc = *stage_locs.get((stage_id - 1) as usize).ok_or_else(|| {
+                anyhow::anyhow!("precompiled shader stage id {stage_id} out of range")
+            })?;
+            let raw_chunk =
+                load_decoded_chunk(cache, bundle_ver, chunks, payload_bytes, loc.chunk_index)?;
+            let start = loc.offset as usize;
+            let end = start
+                .checked_add(loc.len as usize)
+                .ok_or_else(|| anyhow::anyhow!("stage slice end overflow"))?;
+            let slice = raw_chunk.get(start..end).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "precompiled shader stage #{stage_id} out of chunk bounds (need {end}, chunk len {})",
+                    raw_chunk.len()
+                )
+            })?;
+            let text = std::str::from_utf8(slice)
+                .context("invalid UTF-8 in precompiled shader stage WGSL")?;
+            Ok(text.to_owned())
+        }
+
+        let mut cached_chunks: Vec<(u32, Vec<u8>)> = Vec::with_capacity(DECODE_CHUNK_CACHE_SLOTS);
 
         let mut variants = Vec::with_capacity(toc.variants.len());
         for v in toc.variants {
-            let raw_chunk = load_decoded_chunk(
-                &mut cached_chunk,
-                bundle_ver,
-                &toc.chunks,
-                payload_bytes,
-                v.location.chunk_index,
-            )?;
-            let start = v.location.offset as usize;
-            let end = start
-                .checked_add(v.location.len as usize)
-                .ok_or_else(|| anyhow::anyhow!("variant slice end overflow"))?;
-            if end > raw_chunk.len() {
-                bail!(
-                    "precompiled shader variant `{}` out of chunk bounds (need {end}, chunk len {})",
-                    v.shader_name,
-                    raw_chunk.len()
-                );
-            }
-            let mut r = BinReader::new(&raw_chunk[start..end]);
-            let compiled = r
-                .read_compiled()
-                .context("decoding precompiled shader variant")?;
-            if r.remaining() != 0 {
-                bail!(
-                    "precompiled shader variant has {} trailing byte(s)",
-                    r.remaining()
-                );
+            let (mut compiled, (vs_id, fs_id, fs_nd_id)) = {
+                let raw_chunk = load_decoded_chunk(
+                    &mut cached_chunks,
+                    bundle_ver,
+                    &toc.chunks,
+                    payload_bytes,
+                    v.location.chunk_index,
+                )?;
+                let start = v.location.offset as usize;
+                let end = start
+                    .checked_add(v.location.len as usize)
+                    .ok_or_else(|| anyhow::anyhow!("variant slice end overflow"))?;
+                if end > raw_chunk.len() {
+                    bail!(
+                        "precompiled shader variant `{}` out of chunk bounds (need {end}, chunk len {})",
+                        v.shader_name,
+                        raw_chunk.len()
+                    );
+                }
+                let mut r = BinReader::new(&raw_chunk[start..end]);
+                let decoded = r
+                    .read_compiled_inner(pooled)
+                    .context("decoding precompiled shader variant")?;
+                if r.remaining() != 0 {
+                    bail!(
+                        "precompiled shader variant has {} trailing byte(s)",
+                        r.remaining()
+                    );
+                }
+                decoded
+            };
+            if pooled {
+                compiled.vertex = load_stage_source(
+                    &mut cached_chunks,
+                    bundle_ver,
+                    &toc.chunks,
+                    &toc.stage_locs,
+                    payload_bytes,
+                    vs_id,
+                )?;
+                compiled.fragment = load_stage_source(
+                    &mut cached_chunks,
+                    bundle_ver,
+                    &toc.chunks,
+                    &toc.stage_locs,
+                    payload_bytes,
+                    fs_id,
+                )?;
+                if let Some((ref mut nd_src, _)) = compiled.fragment_without_depth {
+                    *nd_src = load_stage_source(
+                        &mut cached_chunks,
+                        bundle_ver,
+                        &toc.chunks,
+                        &toc.stage_locs,
+                        payload_bytes,
+                        fs_nd_id,
+                    )?;
+                }
+                compiled.keywords = v.compiled_keywords;
             }
             variants.push(PrecompiledVariant {
                 shader_name: v.shader_name,
@@ -576,34 +883,48 @@ impl PrecompiledShaderBundle {
 
         let mut compute_kernels = Vec::with_capacity(toc.compute_kernels.len());
         for k in toc.compute_kernels {
-            let raw_chunk = load_decoded_chunk(
-                &mut cached_chunk,
-                bundle_ver,
-                &toc.chunks,
-                payload_bytes,
-                k.location.chunk_index,
-            )?;
-            let start = k.location.offset as usize;
-            let end = start
-                .checked_add(k.location.len as usize)
-                .ok_or_else(|| anyhow::anyhow!("compute slice end overflow"))?;
-            if end > raw_chunk.len() {
-                bail!(
-                    "precompiled compute kernel `{}:{}` out of chunk bounds (need {end}, chunk len {})",
-                    k.file,
-                    k.kernel,
-                    raw_chunk.len()
-                );
-            }
-            let mut r = BinReader::new(&raw_chunk[start..end]);
-            let compiled = r
-                .read_compiled_kernel()
-                .context("decoding precompiled compute kernel")?;
-            if r.remaining() != 0 {
-                bail!(
-                    "precompiled compute kernel has {} trailing byte(s)",
-                    r.remaining()
-                );
+            let (mut compiled, wgsl_id) = {
+                let raw_chunk = load_decoded_chunk(
+                    &mut cached_chunks,
+                    bundle_ver,
+                    &toc.chunks,
+                    payload_bytes,
+                    k.location.chunk_index,
+                )?;
+                let start = k.location.offset as usize;
+                let end = start
+                    .checked_add(k.location.len as usize)
+                    .ok_or_else(|| anyhow::anyhow!("compute slice end overflow"))?;
+                if end > raw_chunk.len() {
+                    bail!(
+                        "precompiled compute kernel `{}:{}` out of chunk bounds (need {end}, chunk len {})",
+                        k.file,
+                        k.kernel,
+                        raw_chunk.len()
+                    );
+                }
+                let mut r = BinReader::new(&raw_chunk[start..end]);
+                let decoded = r
+                    .read_compiled_kernel_inner(pooled)
+                    .context("decoding precompiled compute kernel")?;
+                if r.remaining() != 0 {
+                    bail!(
+                        "precompiled compute kernel has {} trailing byte(s)",
+                        r.remaining()
+                    );
+                }
+                decoded
+            };
+            if pooled {
+                compiled.wgsl = load_stage_source(
+                    &mut cached_chunks,
+                    bundle_ver,
+                    &toc.chunks,
+                    &toc.stage_locs,
+                    payload_bytes,
+                    wgsl_id,
+                )?;
+                compiled.keywords = k.compiled_keywords;
             }
             compute_kernels.push(PrecompiledComputeKernel {
                 file: k.file,
@@ -696,10 +1017,10 @@ enum VariantBacking {
         variants: Vec<Arc<Compiled>>,
         computes: Vec<Arc<compute::CompiledKernel>>,
     },
-    /// Lazy on-demand storage backed by a `shaders.ushader` v4 file on disk. Only the lightweight
-    /// metadata TOC stays resident in RAM; individual ~256 KiB payload chunks are read and
-    /// LZ4-decompressed on demand, with weak handles deduplicating live active variants without
-    /// retaining unused entries.
+    /// Lazy on-demand storage backed by a `shaders.ushader` v4/v5/v6/v7 file on disk. Only the
+    /// lightweight metadata TOC (and stage location table for v6/v7) stays resident in RAM;
+    /// individual ~256 KiB payload chunks are read and decompressed on demand, with weak handles
+    /// deduplicating live active variants without retaining unused entries.
     File {
         file: File,
         #[cfg(not(unix))]
@@ -707,8 +1028,11 @@ enum VariantBacking {
         bundle_ver: u32,
         data_base: u64,
         chunks: Vec<(u64, u32)>,
+        stage_locs: Vec<ChunkLocation>,
         variant_locs: Vec<ChunkLocation>,
+        variant_compiled_keywords: Vec<Vec<String>>,
         compute_locs: Vec<ChunkLocation>,
+        compute_compiled_keywords: Vec<Vec<String>>,
         live_variants: Mutex<HashMap<usize, Weak<Compiled>>>,
         live_computes: Mutex<HashMap<usize, Weak<compute::CompiledKernel>>>,
     },
@@ -768,6 +1092,53 @@ impl VariantBacking {
         )
     }
 
+    fn load_stage_from_file(
+        file: &File,
+        #[cfg(not(unix))] io_lock: &Mutex<()>,
+        bundle_ver: u32,
+        data_base: u64,
+        chunks: &[(u64, u32)],
+        stage_locs: &[ChunkLocation],
+        local_chunk: &mut Option<(u32, Vec<u8>)>,
+        stage_id: u32,
+    ) -> Result<String> {
+        if stage_id == 0 {
+            return Ok(String::new());
+        }
+        let loc = *stage_locs.get((stage_id - 1) as usize).ok_or_else(|| {
+            anyhow::anyhow!("precompiled shader stage id {stage_id} out of range")
+        })?;
+        if local_chunk
+            .as_ref()
+            .is_none_or(|(idx, _)| *idx != loc.chunk_index)
+        {
+            let raw = Self::read_chunk(
+                file,
+                #[cfg(not(unix))]
+                io_lock,
+                bundle_ver,
+                data_base,
+                chunks,
+                loc.chunk_index,
+            )?;
+            *local_chunk = Some((loc.chunk_index, raw));
+        }
+        let raw_chunk = &local_chunk.as_ref().unwrap().1;
+        let start = loc.offset as usize;
+        let end = start
+            .checked_add(loc.len as usize)
+            .ok_or_else(|| anyhow::anyhow!("stage slice end overflow"))?;
+        let slice = raw_chunk.get(start..end).ok_or_else(|| {
+            anyhow::anyhow!(
+                "precompiled shader stage #{stage_id} slice {start}..{end} out of chunk bounds ({})",
+                raw_chunk.len()
+            )
+        })?;
+        let text =
+            std::str::from_utf8(slice).context("invalid UTF-8 in lazy precompiled shader stage")?;
+        Ok(text.to_owned())
+    }
+
     fn load_variant(&self, id: usize) -> Option<Arc<Compiled>> {
         match self {
             VariantBacking::Memory { variants, .. } => variants.get(id).cloned(),
@@ -778,7 +1149,9 @@ impl VariantBacking {
                 bundle_ver,
                 data_base,
                 chunks,
+                stage_locs,
                 variant_locs,
+                variant_compiled_keywords,
                 live_variants,
                 ..
             } => {
@@ -791,6 +1164,7 @@ impl VariantBacking {
                     return Some(existing);
                 }
                 let loc = *variant_locs.get(id)?;
+                let pooled = is_pooled_ver(*bundle_ver);
                 let raw_chunk = match Self::read_chunk(
                     file,
                     #[cfg(not(unix))]
@@ -819,8 +1193,10 @@ impl VariantBacking {
                     return None;
                 };
                 let mut reader = BinReader::new(slice);
-                let compiled = match reader.read_compiled() {
-                    Ok(compiled) if reader.remaining() == 0 => compiled,
+                let (mut compiled, (vs_id, fs_id, fs_nd_id)) = match reader
+                    .read_compiled_inner(pooled)
+                {
+                    Ok(decoded) if reader.remaining() == 0 => decoded,
                     Ok(_) => {
                         tracing::error!(
                             "lazy precompiled shader variant #{id} has {} trailing byte(s)",
@@ -833,6 +1209,53 @@ impl VariantBacking {
                         return None;
                     }
                 };
+                if pooled {
+                    // Reuse the already-decompressed chunk buffer for this single load when
+                    // stages share a chunk; dropped at function exit (0 retained RAM).
+                    let mut local_chunk = Some((loc.chunk_index, raw_chunk));
+                    let load_stage = |sid: u32, local_chunk: &mut Option<(u32, Vec<u8>)>| {
+                        Self::load_stage_from_file(
+                            file,
+                            #[cfg(not(unix))]
+                            io_lock,
+                            *bundle_ver,
+                            *data_base,
+                            chunks,
+                            stage_locs,
+                            local_chunk,
+                            sid,
+                        )
+                    };
+                    compiled.vertex = match load_stage(vs_id, &mut local_chunk) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!("failed loading vertex stage for variant #{id}: {e}");
+                            return None;
+                        }
+                    };
+                    compiled.fragment = match load_stage(fs_id, &mut local_chunk) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!("failed loading fragment stage for variant #{id}: {e}");
+                            return None;
+                        }
+                    };
+                    if let Some((ref mut nd_src, _)) = compiled.fragment_without_depth {
+                        *nd_src = match load_stage(fs_nd_id, &mut local_chunk) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(
+                                    "failed loading depth-stripped fragment stage for variant #{id}: {e}"
+                                );
+                                return None;
+                            }
+                        };
+                    }
+                    compiled.keywords = variant_compiled_keywords
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default();
+                }
                 let arc = Arc::new(compiled);
                 let mut live = live_variants.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = live.get(&id).and_then(Weak::upgrade) {
@@ -854,7 +1277,9 @@ impl VariantBacking {
                 bundle_ver,
                 data_base,
                 chunks,
+                stage_locs,
                 compute_locs,
+                compute_compiled_keywords,
                 live_computes,
                 ..
             } => {
@@ -867,6 +1292,7 @@ impl VariantBacking {
                     return Some(existing);
                 }
                 let loc = *compute_locs.get(id)?;
+                let pooled = is_pooled_ver(*bundle_ver);
                 let raw_chunk = match Self::read_chunk(
                     file,
                     #[cfg(not(unix))]
@@ -895,8 +1321,8 @@ impl VariantBacking {
                     return None;
                 };
                 let mut reader = BinReader::new(slice);
-                let compiled = match reader.read_compiled_kernel() {
-                    Ok(compiled) if reader.remaining() == 0 => compiled,
+                let (mut compiled, wgsl_id) = match reader.read_compiled_kernel_inner(pooled) {
+                    Ok(decoded) if reader.remaining() == 0 => decoded,
                     Ok(_) => {
                         tracing::error!(
                             "lazy precompiled compute kernel #{id} has {} trailing byte(s)",
@@ -909,6 +1335,30 @@ impl VariantBacking {
                         return None;
                     }
                 };
+                if pooled {
+                    let mut local_chunk = Some((loc.chunk_index, raw_chunk));
+                    compiled.wgsl = match Self::load_stage_from_file(
+                        file,
+                        #[cfg(not(unix))]
+                        io_lock,
+                        *bundle_ver,
+                        *data_base,
+                        chunks,
+                        stage_locs,
+                        &mut local_chunk,
+                        wgsl_id,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!("failed loading compute stage for kernel #{id}: {e}");
+                            return None;
+                        }
+                    };
+                    compiled.keywords = compute_compiled_keywords
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default();
+                }
                 let arc = Arc::new(compiled);
                 let mut live = live_computes.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = live.get(&id).and_then(Weak::upgrade) {
@@ -973,6 +1423,7 @@ impl PrecompiledShaderIndex {
         file.read_exact(&mut header)
             .with_context(|| format!("reading header of {}", path.display()))?;
         let (bundle_ver, toc_len) = validate_bundle_header(&header)?;
+        let pooled = is_pooled_ver(bundle_ver);
         let data_base = (BUNDLE_HEADER_LEN as u64)
             .checked_add(toc_len as u64)
             .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
@@ -992,7 +1443,7 @@ impl PrecompiledShaderIndex {
         )?;
         let mut toc_reader = BinReader::new(&toc_raw);
         let toc = toc_reader
-            .read_toc()
+            .read_toc(pooled)
             .with_context(|| format!("decoding TOC of {}", path.display()))?;
         if toc_reader.remaining() != 0 {
             bail!(
@@ -1020,7 +1471,20 @@ impl PrecompiledShaderIndex {
                 payload_len.saturating_sub(consumed_end)
             );
         }
+        for (idx, loc) in toc.stage_locs.iter().enumerate() {
+            if (loc.chunk_index as usize) >= toc.chunks.len() {
+                bail!(
+                    "precompiled shader stage #{} references missing chunk #{}",
+                    idx + 1,
+                    loc.chunk_index
+                );
+            }
+            if loc.offset.checked_add(loc.len).is_none() {
+                bail!("precompiled shader stage #{} slice overflow", idx + 1);
+            }
+        }
         let mut variant_locs = Vec::with_capacity(toc.variants.len());
+        let mut variant_compiled_keywords = Vec::with_capacity(toc.variants.len());
         for v in &toc.variants {
             if (v.location.chunk_index as usize) >= toc.chunks.len() {
                 bail!(
@@ -1036,8 +1500,12 @@ impl PrecompiledShaderIndex {
                 );
             }
             variant_locs.push(v.location);
+            if pooled {
+                variant_compiled_keywords.push(v.compiled_keywords.clone());
+            }
         }
         let mut compute_locs = Vec::with_capacity(toc.compute_kernels.len());
+        let mut compute_compiled_keywords = Vec::with_capacity(toc.compute_kernels.len());
         for k in &toc.compute_kernels {
             if (k.location.chunk_index as usize) >= toc.chunks.len() {
                 bail!(
@@ -1055,6 +1523,9 @@ impl PrecompiledShaderIndex {
                 );
             }
             compute_locs.push(k.location);
+            if pooled {
+                compute_compiled_keywords.push(k.compiled_keywords.clone());
+            }
         }
 
         let shader_index = build_shader_index_from_entries(&toc.shaders, rules);
@@ -1065,8 +1536,11 @@ impl PrecompiledShaderIndex {
             bundle_ver,
             data_base,
             chunks: toc.chunks,
+            stage_locs: toc.stage_locs,
             variant_locs,
+            variant_compiled_keywords,
             compute_locs,
+            compute_compiled_keywords,
             live_variants: Mutex::new(HashMap::new()),
             live_computes: Mutex::new(HashMap::new()),
         };
@@ -1080,11 +1554,13 @@ impl PrecompiledShaderIndex {
         let mut variant_storage = Vec::with_capacity(bundle.variants.len());
         let mut variant_toc = Vec::with_capacity(bundle.variants.len());
         for v in bundle.variants {
+            let compiled_keywords = v.compiled.keywords.clone();
             variant_storage.push(Arc::new(v.compiled));
             variant_toc.push(VariantTocEntry {
                 shader_name: v.shader_name,
                 program_key: v.program_key,
                 keywords: v.keywords,
+                compiled_keywords,
                 linear: v.linear,
                 uav_formats: v.uav_formats,
                 location: ChunkLocation::default(),
@@ -1094,11 +1570,13 @@ impl PrecompiledShaderIndex {
         let mut compute_toc = Vec::with_capacity(bundle.compute_kernels.len());
         for k in bundle.compute_kernels {
             let wg = k.compiled.workgroup_size;
+            let compiled_keywords = k.compiled.keywords.clone();
             compute_storage.push(Arc::new(k.compiled));
             compute_toc.push(ComputeTocEntry {
                 file: k.file,
                 kernel: k.kernel,
                 keywords: k.keywords,
+                compiled_keywords,
                 workgroup_size: wg,
                 location: ChunkLocation::default(),
             });
@@ -1945,7 +2423,7 @@ impl BinWriter {
         }
     }
 
-    fn write_compiled(&mut self, c: &Compiled) {
+    fn write_compiled_inner(&mut self, c: &Compiled, stage_ids: Option<(u32, u32, u32)>) {
         let Compiled {
             vertex,
             fragment,
@@ -1975,8 +2453,13 @@ impl BinWriter {
             native_fragment_output_kinds,
             fragment_without_depth,
         } = c;
-        self.write_str(vertex);
-        self.write_str(fragment);
+        if let Some((vs_id, fs_id, _)) = stage_ids {
+            self.write_u32(vs_id);
+            self.write_u32(fs_id);
+        } else {
+            self.write_str(vertex);
+            self.write_str(fragment);
+        }
         self.write_str(vertex_entry);
         self.write_str(fragment_entry);
         self.write_len(uniforms.len());
@@ -1999,7 +2482,9 @@ impl BinWriter {
             self.write_texture_dim(d);
         }
         self.write_bool(*main_texture);
-        self.write_str_slice(keywords);
+        if stage_ids.is_none() {
+            self.write_str_slice(keywords);
+        }
         self.write_len(texture_slots.len());
         for TextureSlot {
             sample,
@@ -2084,14 +2569,18 @@ impl BinWriter {
         match fragment_without_depth {
             Some((src, entry)) => {
                 self.write_bool(true);
-                self.write_str(src);
+                if let Some((_, _, fs_nd_id)) = stage_ids {
+                    self.write_u32(fs_nd_id);
+                } else {
+                    self.write_str(src);
+                }
                 self.write_str(entry);
             }
             None => self.write_bool(false),
         }
     }
 
-    fn write_compiled_kernel(&mut self, k: &compute::CompiledKernel) {
+    fn write_compiled_kernel_inner(&mut self, k: &compute::CompiledKernel, wgsl_id: Option<u32>) {
         let compute::CompiledKernel {
             wgsl,
             entry,
@@ -2100,7 +2589,11 @@ impl BinWriter {
             resources,
             keywords,
         } = k;
-        self.write_str(wgsl);
+        if let Some(id) = wgsl_id {
+            self.write_u32(id);
+        } else {
+            self.write_str(wgsl);
+        }
         self.write_str(entry);
         self.write_u32(workgroup_size[0]);
         self.write_u32(workgroup_size[1]);
@@ -2167,13 +2660,16 @@ impl BinWriter {
                 }
             }
         }
-        self.write_str_slice(keywords);
+        if wgsl_id.is_none() {
+            self.write_str_slice(keywords);
+        }
     }
 
     fn write_toc(
         &mut self,
         bundle: &PrecompiledShaderBundle,
         chunks: &[(u64, u32)],
+        stage_locs: Option<&[ChunkLocation]>,
         variant_locs: &[ChunkLocation],
         compute_locs: &[ChunkLocation],
     ) {
@@ -2204,6 +2700,15 @@ impl BinWriter {
             self.write_u64(offset);
             self.write_u32(len);
         }
+        if let Some(stages) = stage_locs {
+            self.write_len(stages.len());
+            for loc in stages {
+                self.write_u32(loc.chunk_index);
+                self.write_u32(loc.offset);
+                self.write_u32(loc.len);
+            }
+        }
+        let pooled = stage_locs.is_some();
         self.write_len(variants.len());
         for (
             PrecompiledVariant {
@@ -2212,7 +2717,7 @@ impl BinWriter {
                 keywords,
                 linear,
                 uav_formats,
-                ..
+                compiled,
             },
             loc,
         ) in variants.iter().zip(variant_locs)
@@ -2229,6 +2734,13 @@ impl BinWriter {
             self.write_u32(loc.chunk_index);
             self.write_u32(loc.offset);
             self.write_u32(loc.len);
+            if pooled {
+                let differs = compiled.keywords != *keywords;
+                self.write_bool(differs);
+                if differs {
+                    self.write_str_slice(&compiled.keywords);
+                }
+            }
         }
         self.write_len(compute_kernels.len());
         for (
@@ -2250,6 +2762,13 @@ impl BinWriter {
             self.write_u32(loc.chunk_index);
             self.write_u32(loc.offset);
             self.write_u32(loc.len);
+            if pooled {
+                let differs = compiled.keywords != *keywords;
+                self.write_bool(differs);
+                if differs {
+                    self.write_str_slice(&compiled.keywords);
+                }
+            }
         }
     }
 }
@@ -2447,9 +2966,17 @@ impl<'a> BinReader<'a> {
         })
     }
 
-    fn read_compiled(&mut self) -> Result<Compiled> {
-        let vertex = self.read_str()?;
-        let fragment = self.read_str()?;
+    fn read_compiled_inner(&mut self, pooled: bool) -> Result<(Compiled, (u32, u32, u32))> {
+        let (vertex, fragment, vs_id, fs_id) = if pooled {
+            (
+                String::new(),
+                String::new(),
+                self.read_u32()?,
+                self.read_u32()?,
+            )
+        } else {
+            (self.read_str()?, self.read_str()?, 0, 0)
+        };
         let vertex_entry = self.read_str()?;
         let fragment_entry = self.read_str()?;
         let uniforms = self.read_vec(Self::read_uniform)?;
@@ -2467,7 +2994,11 @@ impl<'a> BinReader<'a> {
         let textures = self.read_str_vec()?;
         let texture_dims = self.read_vec(Self::read_texture_dim)?;
         let main_texture = self.read_bool()?;
-        let keywords = self.read_str_vec()?;
+        let keywords = if pooled {
+            Vec::new()
+        } else {
+            self.read_str_vec()?
+        };
         let texture_slots = self.read_vec(|r| {
             let sample = r.read_sample_kind()?;
             let multisampled = r.read_bool()?;
@@ -2525,44 +3056,60 @@ impl<'a> BinReader<'a> {
         let native_fragment_outputs = self.read_u8()?;
         let native_fragment_output_kinds =
             self.read_vec(|r| Ok((r.read_u32()?, r.read_scalar()?)))?;
-        let fragment_without_depth = if self.read_bool()? {
-            Some((self.read_str()?, self.read_str()?))
+        let (fragment_without_depth, fs_nd_id) = if self.read_bool()? {
+            if pooled {
+                let id = self.read_u32()?;
+                let entry = self.read_str()?;
+                (Some((String::new(), entry)), id)
+            } else {
+                (Some((self.read_str()?, self.read_str()?)), 0)
+            }
         } else {
-            None
+            (None, 0)
         };
-        Ok(Compiled {
-            vertex,
-            fragment,
-            vertex_entry,
-            fragment_entry,
-            uniforms,
-            instanced_properties,
-            mesh_instance_stride,
-            mesh_instance_uniform_scaling,
-            mesh_instance_max_count,
-            uniform_size,
-            uniform_bindings,
-            textures,
-            texture_dims,
-            main_texture,
-            keywords,
-            texture_slots,
-            texture_aliases,
-            blocks,
-            buffers,
-            storage_textures,
-            extra_vertex_inputs,
-            vertex_inputs,
-            framebuffer_fetch,
-            native_stages,
-            native_fragment_outputs,
-            native_fragment_output_kinds,
-            fragment_without_depth,
-        })
+        Ok((
+            Compiled {
+                vertex,
+                fragment,
+                vertex_entry,
+                fragment_entry,
+                uniforms,
+                instanced_properties,
+                mesh_instance_stride,
+                mesh_instance_uniform_scaling,
+                mesh_instance_max_count,
+                uniform_size,
+                uniform_bindings,
+                textures,
+                texture_dims,
+                main_texture,
+                keywords,
+                texture_slots,
+                texture_aliases,
+                blocks,
+                buffers,
+                storage_textures,
+                extra_vertex_inputs,
+                vertex_inputs,
+                framebuffer_fetch,
+                native_stages,
+                native_fragment_outputs,
+                native_fragment_output_kinds,
+                fragment_without_depth,
+            },
+            (vs_id, fs_id, fs_nd_id),
+        ))
     }
 
-    fn read_compiled_kernel(&mut self) -> Result<compute::CompiledKernel> {
-        let wgsl = self.read_str()?;
+    fn read_compiled_kernel_inner(
+        &mut self,
+        pooled: bool,
+    ) -> Result<(compute::CompiledKernel, u32)> {
+        let (wgsl, wgsl_id) = if pooled {
+            (String::new(), self.read_u32()?)
+        } else {
+            (self.read_str()?, 0)
+        };
         let entry = self.read_str()?;
         let workgroup_size = [self.read_u32()?, self.read_u32()?, self.read_u32()?];
         let blocks = self.read_vec(|r| {
@@ -2603,18 +3150,25 @@ impl<'a> BinReader<'a> {
                 kind,
             })
         })?;
-        let keywords = self.read_str_vec()?;
-        Ok(compute::CompiledKernel {
-            wgsl,
-            entry,
-            workgroup_size,
-            blocks,
-            resources,
-            keywords,
-        })
+        let keywords = if pooled {
+            Vec::new()
+        } else {
+            self.read_str_vec()?
+        };
+        Ok((
+            compute::CompiledKernel {
+                wgsl,
+                entry,
+                workgroup_size,
+                blocks,
+                resources,
+                keywords,
+            },
+            wgsl_id,
+        ))
     }
 
-    fn read_toc(&mut self) -> Result<BundleToc> {
+    fn read_toc(&mut self, pooled: bool) -> Result<BundleToc> {
         let device = self.read_str()?;
         let unity_version = self.read_str()?;
         let shaders = self.read_vec(|r| {
@@ -2626,31 +3180,73 @@ impl<'a> BinReader<'a> {
             })
         })?;
         let chunks = self.read_vec(|r| Ok((r.read_u64()?, r.read_u32()?)))?;
-        let variants = self.read_vec(|r| {
-            Ok(VariantTocEntry {
-                shader_name: r.read_str()?,
-                program_key: r.read_str()?,
-                keywords: r.read_str_vec()?,
-                linear: r.read_bool()?,
-                uav_formats: r.read_vec(|r2| Ok((r2.read_u32()?, r2.read_str()?)))?,
-                location: ChunkLocation {
+        let stage_locs = if pooled {
+            self.read_vec(|r| {
+                Ok(ChunkLocation {
                     chunk_index: r.read_u32()?,
                     offset: r.read_u32()?,
                     len: r.read_u32()?,
-                },
+                })
+            })?
+        } else {
+            Vec::new()
+        };
+        let variants = self.read_vec(|r| {
+            let shader_name = r.read_str()?;
+            let program_key = r.read_str()?;
+            let keywords = r.read_str_vec()?;
+            let linear = r.read_bool()?;
+            let uav_formats = r.read_vec(|r2| Ok((r2.read_u32()?, r2.read_str()?)))?;
+            let location = ChunkLocation {
+                chunk_index: r.read_u32()?,
+                offset: r.read_u32()?,
+                len: r.read_u32()?,
+            };
+            let compiled_keywords = if pooled {
+                if r.read_bool()? {
+                    r.read_str_vec()?
+                } else {
+                    keywords.clone()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok(VariantTocEntry {
+                shader_name,
+                program_key,
+                keywords,
+                compiled_keywords,
+                linear,
+                uav_formats,
+                location,
             })
         })?;
         let compute_kernels = self.read_vec(|r| {
+            let file = r.read_str()?;
+            let kernel = r.read_str()?;
+            let keywords = r.read_str_vec()?;
+            let workgroup_size = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+            let location = ChunkLocation {
+                chunk_index: r.read_u32()?,
+                offset: r.read_u32()?,
+                len: r.read_u32()?,
+            };
+            let compiled_keywords = if pooled {
+                if r.read_bool()? {
+                    r.read_str_vec()?
+                } else {
+                    keywords.clone()
+                }
+            } else {
+                Vec::new()
+            };
             Ok(ComputeTocEntry {
-                file: r.read_str()?,
-                kernel: r.read_str()?,
-                keywords: r.read_str_vec()?,
-                workgroup_size: [r.read_u32()?, r.read_u32()?, r.read_u32()?],
-                location: ChunkLocation {
-                    chunk_index: r.read_u32()?,
-                    offset: r.read_u32()?,
-                    len: r.read_u32()?,
-                },
+                file,
+                kernel,
+                keywords,
+                compiled_keywords,
+                workgroup_size,
+                location,
             })
         })?;
         Ok(BundleToc {
@@ -2658,6 +3254,7 @@ impl<'a> BinReader<'a> {
             unity_version,
             shaders,
             chunks,
+            stage_locs,
             variants,
             compute_kernels,
         })
@@ -3428,16 +4025,16 @@ mod tests {
             .expect("variant 5 reloaded");
         assert_eq!(*v5_reloaded, bundle.variants[5].compiled);
 
-        // Verify v5 compact encoding (`encode_compact`) round-trips through both `decode` and
+        // Verify compact encoding (`encode_compact`) round-trips through both `decode` and
         // lazy `open_file` while keeping chunk-indexed lazy loading.
-        let compact_bytes = bundle.encode_compact().expect("encode_compact v5");
-        let v4_bytes = bundle.encode().expect("encode v4");
+        let compact_bytes = bundle.encode_compact().expect("encode_compact");
+        let _standard_bytes = bundle.encode().expect("encode standard");
         #[cfg(feature = "native-lzma")]
         assert!(
-            compact_bytes.len() < v4_bytes.len(),
-            "compact v5 ({}) should be smaller than v4 LZ4 ({})",
+            compact_bytes.len() < _standard_bytes.len(),
+            "compact v7 ({}) should be smaller than v6 LZ4 ({})",
             compact_bytes.len(),
-            v4_bytes.len()
+            _standard_bytes.len()
         );
         let decoded_v5 = PrecompiledShaderBundle::decode(&compact_bytes).expect("decode v5");
         assert_eq!(decoded_v5.variants.len(), bundle.variants.len());
@@ -3922,5 +4519,171 @@ mod tests {
             strong_match_with_dir > zero_match_wrong_features,
             "strong multi-keyword match must beat 0-match unrelated material features"
         );
+    }
+
+    #[test]
+    fn v6_stage_and_payload_dedup_shrinks_bundle_dramatically_and_keeps_v4_compat() {
+        // Construct a realistic commercial-style shader bundle where:
+        // - 32 lighting/fog variants share 1 large pseudo-incompressible vertex WGSL (~24 KiB)
+        //   across 4 distinct large fragment WGSLs (~24 KiB each, each repeated 8x across unused
+        //   keyword combinations).
+        // - 8 compute kernel variants share 2 compute WGSLs (~16 KiB each).
+        // Deterministic pseudo-random WGSL identifiers simulate real high-entropy compiled WGSL
+        // so LZ4 alone cannot collapse copies across ~256 KiB chunk boundaries.
+        fn synth_wgsl(seed: u64, lines: usize) -> String {
+            let mut s = String::with_capacity(lines * 64);
+            let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+            s.push_str("@vertex fn main() -> @builtin(position) vec4<f32> {\n");
+            for i in 0..lines {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push_str(&format!(
+                    "    let v{i}_{:08x}: f32 = f32({}u) * 0.0001 + f32({}u);\n",
+                    (x as u32),
+                    (x >> 32) & 0xffff,
+                    (x >> 48) & 0xffff
+                ));
+            }
+            s.push_str("    return vec4<f32>(0.0, 0.0, 0.0, 1.0);\n}\n");
+            s
+        }
+
+        let shared_vs = synth_wgsl(100, 350);
+        let frags: Vec<String> = (0..4).map(|i| synth_wgsl(200 + i, 350)).collect();
+        let compute_wgsls: Vec<String> = (0..2).map(|i| synth_wgsl(300 + i, 240)).collect();
+
+        let mut variants = Vec::new();
+        for f_idx in 0..4usize {
+            for u_idx in 0..8usize {
+                let kws = vec![format!("FRAG_MODE_{f_idx}"), format!("UNUSED_KW_{u_idx}")];
+                let mut c = dummy_compiled("dedup", &[]);
+                c.vertex = shared_vs.clone();
+                c.fragment = frags[f_idx].clone();
+                // Test both matching compiled.keywords == v.keywords AND mismatched override
+                // on one variant to guarantee exact lossless round-trip.
+                c.keywords = if f_idx == 3 && u_idx == 7 {
+                    vec!["CUSTOM_COMPILED_KW".into()]
+                } else {
+                    kws.clone()
+                };
+                if f_idx == 0 {
+                    c.fragment_without_depth = Some((frags[f_idx].clone(), "fs_no_depth".into()));
+                }
+                variants.push(PrecompiledVariant {
+                    shader_name: "Test/PBR".into(),
+                    program_key: "pk_pbr".into(),
+                    keywords: kws,
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: c,
+                });
+            }
+        }
+
+        let mut compute_kernels = Vec::new();
+        for k_idx in 0..8usize {
+            let kws = vec![format!("CK_{k_idx}")];
+            compute_kernels.push(PrecompiledComputeKernel {
+                file: "Assets/Shaders/Sim.compute".into(),
+                kernel: "CSMain".into(),
+                keywords: kws.clone(),
+                compiled: compute::CompiledKernel {
+                    wgsl: compute_wgsls[k_idx % 2].clone(),
+                    entry: "CSMain".into(),
+                    workgroup_size: [8, 8, 1],
+                    blocks: Vec::new(),
+                    resources: Vec::new(),
+                    keywords: kws,
+                },
+            });
+        }
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/PBR".into(),
+                guid: None,
+                virtual_path: "precompiled/PBR.shader".into(),
+                stripped_shaderlab: "Shader \"Test/PBR\" { SubShader { Pass {} } }".into(),
+            }],
+            variants,
+            compute_kernels,
+        };
+
+        let v4_bytes = bundle.encode_v4_for_test().expect("encode v4");
+        let v6_bytes = bundle.encode().expect("encode v6");
+        let v7_bytes = bundle.encode_compact().expect("encode v7");
+
+        // v6 pools 1 shared vertex + 4 unique fragments + 2 unique compute WGSLs = 7 unique
+        // stages (vs 80 raw stage copies in v4) and deduplicates metadata payloads -> >3x smaller
+        // even against LZ4-compressed v4 chunks!
+        assert!(
+            v6_bytes.len() * 3 < v4_bytes.len(),
+            "expected v6 ({} bytes) to be >3x smaller than v4 ({} bytes)",
+            v6_bytes.len(),
+            v4_bytes.len()
+        );
+        // Truncated v6 bundle must be rejected cleanly.
+        assert!(PrecompiledShaderBundle::decode(&v6_bytes[..v6_bytes.len() - 4]).is_err());
+        eprintln!(
+            "bundle dedup benchmark: v4={} bytes, v6={} bytes ({:.1}% smaller), v7={} bytes",
+            v4_bytes.len(),
+            v6_bytes.len(),
+            100.0 * (1.0 - v6_bytes.len() as f64 / v4_bytes.len() as f64),
+            v7_bytes.len()
+        );
+
+        // Lossless exact round-trip across v4 (backward-compat), v6, and v7!
+        assert_eq!(PrecompiledShaderBundle::decode(&v4_bytes).unwrap(), bundle);
+        assert_eq!(PrecompiledShaderBundle::decode(&v6_bytes).unwrap(), bundle);
+        assert_eq!(PrecompiledShaderBundle::decode(&v7_bytes).unwrap(), bundle);
+
+        // Lazy file-backed open_file works on v4 AND v6, retains 0 resident variants, and
+        // preserves both standard and overridden `compiled.keywords` + `fragment_without_depth`.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-shader-v6-dedup-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let prog = Program {
+            cg: false,
+            source: "// __UNBOUND_PRECOMPILED__:pk_pbr\n".into(),
+            file: PathBuf::from("precompiled/PBR.shader"),
+            light_mode: None,
+        };
+        for (label, data) in [("v4", &v4_bytes), ("v6", &v6_bytes), ("v7", &v7_bytes)] {
+            let path = tmp_dir.join(format!("shaders_{label}.ushader"));
+            std::fs::write(&path, data).unwrap();
+            let (idx, _) = PrecompiledShaderIndex::open_file(&path, None).expect(label);
+            assert_eq!(idx.resident_variant_count(), 0);
+            let v0 = idx
+                .lookup_graphics(
+                    "Test/PBR",
+                    &prog,
+                    &["FRAG_MODE_0".into(), "UNUSED_KW_0".into()],
+                    true,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(*v0, bundle.variants[0].compiled);
+            let v_override = idx
+                .lookup_graphics(
+                    "Test/PBR",
+                    &prog,
+                    &["FRAG_MODE_3".into(), "UNUSED_KW_7".into()],
+                    true,
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(*v_override, bundle.variants[31].compiled);
+            assert_eq!(v_override.keywords, vec!["CUSTOM_COMPILED_KW"]);
+            let k = idx
+                .lookup_compute("Assets/Shaders/Sim.compute", "CSMain", &["CK_5".into()])
+                .unwrap();
+            assert_eq!(*k, bundle.compute_kernels[5].compiled);
+            drop((v0, v_override, k));
+            assert_eq!(idx.resident_variant_count(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
