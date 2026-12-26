@@ -85,7 +85,7 @@ fn emit_order_from_packed(sorted: &[u64], out_order: &mut Vec<i32>) {
     }
 }
 
-pub(super) fn compute_sort_order(
+pub(crate) fn compute_sort_order(
     particles: &[NativeParticle],
     sort_mode: u8,
     to_world: &[f32; 16],

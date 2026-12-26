@@ -141,7 +141,7 @@ pub(super) extern "C" fn ffi_build_quads(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_quads_raw(
+pub(crate) fn build_quads_raw(
     particles: *const NativeParticle,
     count: u32,
     config: *const NativeParticleBuildConfig,

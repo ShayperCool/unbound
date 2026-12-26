@@ -296,6 +296,12 @@ impl SpriteMeshCache {
         }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     #[inline]
     fn sync_global_count(&self) {
         if self.is_global {
@@ -951,6 +957,16 @@ impl SpriteBatchPool {
         self.empty_hashes_scratch.shrink_to_fit();
         self.resolved_meshes_scratch.0.clear();
         self.resolved_meshes_scratch.0.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn pool_retained_bytes(&self) -> usize {
+        self.cached_batches.capacity() * std::mem::size_of::<(u64, Vec<CachedBatchEntry>)>()
+            + self.free_entries.capacity() * std::mem::size_of::<CachedBatchEntry>()
+            + self.free_buckets.capacity() * std::mem::size_of::<Vec<CachedBatchEntry>>()
+            + self.empty_hashes_scratch.capacity() * std::mem::size_of::<u64>()
+            + self.resolved_meshes_scratch.0.capacity() * std::mem::size_of::<usize>()
     }
 }
 

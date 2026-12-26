@@ -6,7 +6,7 @@ use super::types::NativeBlendShapeTerm;
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub(super) unsafe fn add_scaled_vec3_neon(
+pub(crate) unsafe fn add_scaled_vec3_neon(
     dst: *mut [f32; 3],
     src: *const [f32; 3],
     start: usize,
@@ -54,7 +54,7 @@ pub(super) unsafe fn add_scaled_vec3_neon(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub(super) unsafe fn add_scaled2_vec3_neon(
+pub(crate) unsafe fn add_scaled2_vec3_neon(
     dst: *mut [f32; 3],
     src_a: *const [f32; 3],
     wa: f32,
@@ -106,7 +106,7 @@ pub(super) unsafe fn add_scaled2_vec3_neon(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub(super) unsafe fn add_scaled_tan_neon(
+pub(crate) unsafe fn add_scaled_tan_neon(
     dst: *mut [f32; 4],
     src: *const [f32; 3],
     start: usize,
@@ -139,7 +139,7 @@ pub(super) unsafe fn add_scaled_tan_neon(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub(super) unsafe fn add_scaled2_tan_neon(
+pub(crate) unsafe fn add_scaled2_tan_neon(
     dst: *mut [f32; 4],
     src_a: *const [f32; 3],
     wa: f32,
@@ -177,7 +177,7 @@ pub(super) unsafe fn add_scaled2_tan_neon(
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
-pub(super) unsafe fn add_scaled_vec3_scalar(
+pub(crate) unsafe fn add_scaled_vec3_scalar(
     dst: *mut [f32; 3],
     src: *const [f32; 3],
     start: usize,
@@ -197,7 +197,7 @@ pub(super) unsafe fn add_scaled_vec3_scalar(
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
-pub(super) unsafe fn add_scaled2_vec3_scalar(
+pub(crate) unsafe fn add_scaled2_vec3_scalar(
     dst: *mut [f32; 3],
     src_a: *const [f32; 3],
     wa: f32,
@@ -220,7 +220,7 @@ pub(super) unsafe fn add_scaled2_vec3_scalar(
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
-pub(super) unsafe fn add_scaled_tan_scalar(
+pub(crate) unsafe fn add_scaled_tan_scalar(
     dst: *mut [f32; 4],
     src: *const [f32; 3],
     start: usize,
@@ -240,7 +240,7 @@ pub(super) unsafe fn add_scaled_tan_scalar(
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline]
-pub(super) unsafe fn add_scaled2_tan_scalar(
+pub(crate) unsafe fn add_scaled2_tan_scalar(
     dst: *mut [f32; 4],
     src_a: *const [f32; 3],
     wa: f32,

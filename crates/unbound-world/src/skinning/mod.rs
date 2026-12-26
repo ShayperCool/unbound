@@ -15,6 +15,9 @@
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
+#[cfg(test)]
+pub(crate) mod blend;
+#[cfg(not(test))]
 mod blend;
 mod bones;
 mod dispatch;
@@ -22,6 +25,9 @@ mod ffi;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod portable;
+#[cfg(test)]
+pub(crate) mod retained;
+#[cfg(not(test))]
 mod retained;
 mod types;
 

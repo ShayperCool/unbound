@@ -20,6 +20,16 @@ pub mod terrain_trees;
 pub mod world;
 
 #[cfg(test)]
+mod test_alloc;
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOC: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
+
+#[cfg(test)]
+mod perf_bench;
+#[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod tests;
 
 pub use hierarchy::{

@@ -555,7 +555,7 @@ pub(super) extern "C" fn ffi_build_trails_native(
     })
 }
 
-pub(super) extern "C" fn ffi_reset_buffers() {
+pub(crate) extern "C" fn ffi_reset_buffers() {
     ffi_guard!("particle_mesh_reset_buffers", (), {
         let mut store = particle_mesh_store()
             .lock()

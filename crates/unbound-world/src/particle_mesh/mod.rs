@@ -8,12 +8,18 @@
 mod batch;
 mod color;
 mod eval;
-mod ffi;
+pub(crate) mod ffi;
 mod math;
 mod meshes;
 mod quads;
 mod scratch;
+#[cfg(test)]
+pub(crate) mod sort;
+#[cfg(not(test))]
 mod sort;
+#[cfg(test)]
+pub(crate) mod staging;
+#[cfg(not(test))]
 mod staging;
 mod streams;
 mod trails;
