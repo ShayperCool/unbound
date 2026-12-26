@@ -173,25 +173,64 @@ pub(super) fn encode_instanced_batch_models(
     } else {
         0u8
     };
-    buf.reserve(6 + keys.len() * 64 + if has_lm_st { keys.len() * 16 } else { 0 });
-    buf.push(GFX_OP_INSTANCED_BATCH);
-    buf.extend_from_slice(&count.to_le_bytes());
-    buf.push(flags);
-    for k in keys {
-        let e = &entries[k.index as usize];
-        let m = if (e.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
-            &e.model
-        } else {
-            &IDENTITY_MATRIX
-        };
-        for &f in m {
-            buf.extend_from_slice(&f.to_le_bytes());
+    let total = 6 + keys.len() * 64 + if has_lm_st { keys.len() * 16 } else { 0 };
+    buf.reserve(total);
+
+    #[cfg(target_endian = "little")]
+    {
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(total)` guarantees `total` writable bytes starting at `old_len`.
+        // On little-endian hosts, `u32` and `[f32; N]` have identical wire representation.
+        unsafe {
+            let mut p = buf.as_mut_ptr().add(old_len);
+            *p = GFX_OP_INSTANCED_BATCH;
+            p = p.add(1);
+            std::ptr::write_unaligned(p.cast::<u32>(), count);
+            p = p.add(4);
+            *p = flags;
+            p = p.add(1);
+            for k in keys {
+                let e = &entries[k.index as usize];
+                let m = if (e.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
+                    &e.model
+                } else {
+                    &IDENTITY_MATRIX
+                };
+                std::ptr::copy_nonoverlapping(m.as_ptr().cast::<u8>(), p, 64);
+                p = p.add(64);
+            }
+            if has_lm_st {
+                std::ptr::copy_nonoverlapping(
+                    lightmap_sts.as_ptr().cast::<u8>(),
+                    p,
+                    lightmap_sts.len() * 16,
+                );
+            }
+            buf.set_len(old_len + total);
         }
     }
-    if has_lm_st {
-        for st in lightmap_sts {
-            for &f in st {
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        buf.push(GFX_OP_INSTANCED_BATCH);
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.push(flags);
+        for k in keys {
+            let e = &entries[k.index as usize];
+            let m = if (e.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
+                &e.model
+            } else {
+                &IDENTITY_MATRIX
+            };
+            for &f in m {
                 buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        if has_lm_st {
+            for st in lightmap_sts {
+                for &f in st {
+                    buf.extend_from_slice(&f.to_le_bytes());
+                }
             }
         }
     }
@@ -202,14 +241,30 @@ pub(super) fn push_prop_vec4(buf: &mut Vec<u8>, str_id: u32, v: &[f32; 4]) {
     if str_id == 0 {
         return;
     }
-    let mut raw = [0u8; 21];
-    raw[0..4].copy_from_slice(&str_id.to_le_bytes());
-    raw[4] = GFX_PROP_VECTOR_KIND;
-    raw[5..9].copy_from_slice(&v[0].to_le_bytes());
-    raw[9..13].copy_from_slice(&v[1].to_le_bytes());
-    raw[13..17].copy_from_slice(&v[2].to_le_bytes());
-    raw[17..21].copy_from_slice(&v[3].to_le_bytes());
-    buf.extend_from_slice(&raw);
+    #[cfg(target_endian = "little")]
+    {
+        buf.reserve(21);
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(21)` guarantees 21 writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            std::ptr::write_unaligned(p.cast::<u32>(), str_id);
+            *p.add(4) = GFX_PROP_VECTOR_KIND;
+            std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), p.add(5), 16);
+            buf.set_len(old_len + 21);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = [0u8; 21];
+        raw[0..4].copy_from_slice(&str_id.to_le_bytes());
+        raw[4] = GFX_PROP_VECTOR_KIND;
+        raw[5..9].copy_from_slice(&v[0].to_le_bytes());
+        raw[9..13].copy_from_slice(&v[1].to_le_bytes());
+        raw[13..17].copy_from_slice(&v[2].to_le_bytes());
+        raw[17..21].copy_from_slice(&v[3].to_le_bytes());
+        buf.extend_from_slice(&raw);
+    }
 }
 
 #[inline]
@@ -217,15 +272,32 @@ pub(super) fn push_prop_tex(buf: &mut Vec<u8>, str_id: u32, handle: u64) {
     if str_id == 0 {
         return;
     }
-    let mut raw = [0u8; 29];
-    raw[0..4].copy_from_slice(&str_id.to_le_bytes());
-    raw[4] = GFX_PROP_TEXTURE_KIND;
-    raw[5..13].copy_from_slice(&handle.to_le_bytes());
-    raw[13..17].copy_from_slice(&DEFAULT_TEX_ST[0].to_le_bytes());
-    raw[17..21].copy_from_slice(&DEFAULT_TEX_ST[1].to_le_bytes());
-    raw[21..25].copy_from_slice(&DEFAULT_TEX_ST[2].to_le_bytes());
-    raw[25..29].copy_from_slice(&DEFAULT_TEX_ST[3].to_le_bytes());
-    buf.extend_from_slice(&raw);
+    #[cfg(target_endian = "little")]
+    {
+        buf.reserve(29);
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(29)` guarantees 29 writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            std::ptr::write_unaligned(p.cast::<u32>(), str_id);
+            *p.add(4) = GFX_PROP_TEXTURE_KIND;
+            std::ptr::write_unaligned(p.add(5).cast::<u64>(), handle);
+            std::ptr::copy_nonoverlapping(DEFAULT_TEX_ST.as_ptr().cast::<u8>(), p.add(13), 16);
+            buf.set_len(old_len + 29);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = [0u8; 29];
+        raw[0..4].copy_from_slice(&str_id.to_le_bytes());
+        raw[4] = GFX_PROP_TEXTURE_KIND;
+        raw[5..13].copy_from_slice(&handle.to_le_bytes());
+        raw[13..17].copy_from_slice(&DEFAULT_TEX_ST[0].to_le_bytes());
+        raw[17..21].copy_from_slice(&DEFAULT_TEX_ST[1].to_le_bytes());
+        raw[21..25].copy_from_slice(&DEFAULT_TEX_ST[2].to_le_bytes());
+        raw[25..29].copy_from_slice(&DEFAULT_TEX_ST[3].to_le_bytes());
+        buf.extend_from_slice(&raw);
+    }
 }
 
 #[inline]
@@ -233,11 +305,27 @@ pub(super) fn push_prop_matrix(buf: &mut Vec<u8>, str_id: u32, m: &[f32; 16]) {
     if str_id == 0 {
         return;
     }
-    buf.reserve(69);
-    buf.extend_from_slice(&str_id.to_le_bytes());
-    buf.push(GFX_PROP_MATRIX_KIND);
-    for &f in m {
-        buf.extend_from_slice(&f.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        buf.reserve(69);
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(69)` guarantees 69 writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            std::ptr::write_unaligned(p.cast::<u32>(), str_id);
+            *p.add(4) = GFX_PROP_MATRIX_KIND;
+            std::ptr::copy_nonoverlapping(m.as_ptr().cast::<u8>(), p.add(5), 64);
+            buf.set_len(old_len + 69);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        buf.reserve(69);
+        buf.extend_from_slice(&str_id.to_le_bytes());
+        buf.push(GFX_PROP_MATRIX_KIND);
+        for &f in m {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
     }
 }
 
@@ -246,13 +334,33 @@ pub(super) fn push_prop_vec4_array(buf: &mut Vec<u8>, str_id: u32, floats: &[f32
     if str_id == 0 {
         return;
     }
-    buf.reserve(13 + floats.len() * 4);
-    buf.extend_from_slice(&str_id.to_le_bytes());
-    buf.push(GFX_PROP_ARRAY_KIND);
-    buf.extend_from_slice(&4u32.to_le_bytes());
-    buf.extend_from_slice(&(floats.len() as u32).to_le_bytes());
-    for &f in floats {
-        buf.extend_from_slice(&f.to_le_bytes());
+    let byte_len = floats.len() * 4;
+    buf.reserve(13 + byte_len);
+    #[cfg(target_endian = "little")]
+    {
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(13 + byte_len)` guarantees sufficient writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            std::ptr::write_unaligned(p.cast::<u32>(), str_id);
+            *p.add(4) = GFX_PROP_ARRAY_KIND;
+            std::ptr::write_unaligned(p.add(5).cast::<u32>(), 4u32);
+            std::ptr::write_unaligned(p.add(9).cast::<u32>(), floats.len() as u32);
+            if byte_len > 0 {
+                std::ptr::copy_nonoverlapping(floats.as_ptr().cast::<u8>(), p.add(13), byte_len);
+            }
+            buf.set_len(old_len + 13 + byte_len);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        buf.extend_from_slice(&str_id.to_le_bytes());
+        buf.push(GFX_PROP_ARRAY_KIND);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&(floats.len() as u32).to_le_bytes());
+        for &f in floats {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
     }
 }
 
@@ -266,32 +374,63 @@ pub(super) fn write_draw_header(
     model: &[f32; 16],
     clip: Option<[f32; 4]>,
 ) -> usize {
-    let mut raw = [0u8; 134];
-    raw[0] = GFX_OP_DRAW;
-    raw[1..9].copy_from_slice(&mesh.to_le_bytes());
-    raw[9..13].copy_from_slice(&submesh.to_le_bytes());
-    raw[13..21].copy_from_slice(&material.to_le_bytes());
-    raw[21..25].copy_from_slice(&pass.to_le_bytes());
-    for (i, &f) in model.iter().enumerate() {
-        let off = 25 + i * 4;
-        raw[off..off + 4].copy_from_slice(&f.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        const ONE_VEC4: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+        buf.reserve(134);
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(134)` guarantees 134 writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            *p = GFX_OP_DRAW;
+            std::ptr::write_unaligned(p.add(1).cast::<u64>(), mesh);
+            std::ptr::write_unaligned(p.add(9).cast::<i32>(), submesh);
+            std::ptr::write_unaligned(p.add(13).cast::<u64>(), material);
+            std::ptr::write_unaligned(p.add(21).cast::<i32>(), pass);
+            std::ptr::copy_nonoverlapping(model.as_ptr().cast::<u8>(), p.add(25), 64);
+            std::ptr::copy_nonoverlapping(ONE_VEC4.as_ptr().cast::<u8>(), p.add(89), 16);
+            if let Some(c) = clip {
+                std::ptr::write_unaligned(p.add(105).cast::<u64>(), 0u64);
+                *p.add(113) = GFX_DRAW_FLAG_CLIP;
+                std::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), p.add(114), 16);
+                std::ptr::write_unaligned(p.add(130).cast::<u32>(), 0u32);
+            } else {
+                // mainTexture(8) + flags(1) + clip(16) + prop_count(4) = 29 zero bytes
+                std::ptr::write_bytes(p.add(105), 0, 29);
+            }
+            buf.set_len(old_len + 134);
+        }
+        old_len + 130
     }
-    let one = 1.0f32.to_le_bytes();
-    raw[89..93].copy_from_slice(&one);
-    raw[93..97].copy_from_slice(&one);
-    raw[97..101].copy_from_slice(&one);
-    raw[101..105].copy_from_slice(&one);
-    // mainTexture = 0 (105..113), flags (113), clip (114..130), prop_count = 0 (130..134)
-    if let Some(c) = clip {
-        raw[113] = GFX_DRAW_FLAG_CLIP;
-        raw[114..118].copy_from_slice(&c[0].to_le_bytes());
-        raw[118..122].copy_from_slice(&c[1].to_le_bytes());
-        raw[122..126].copy_from_slice(&c[2].to_le_bytes());
-        raw[126..130].copy_from_slice(&c[3].to_le_bytes());
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = [0u8; 134];
+        raw[0] = GFX_OP_DRAW;
+        raw[1..9].copy_from_slice(&mesh.to_le_bytes());
+        raw[9..13].copy_from_slice(&submesh.to_le_bytes());
+        raw[13..21].copy_from_slice(&material.to_le_bytes());
+        raw[21..25].copy_from_slice(&pass.to_le_bytes());
+        for (i, &f) in model.iter().enumerate() {
+            let off = 25 + i * 4;
+            raw[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let one = 1.0f32.to_le_bytes();
+        raw[89..93].copy_from_slice(&one);
+        raw[93..97].copy_from_slice(&one);
+        raw[97..101].copy_from_slice(&one);
+        raw[101..105].copy_from_slice(&one);
+        // mainTexture = 0 (105..113), flags (113), clip (114..130), prop_count = 0 (130..134)
+        if let Some(c) = clip {
+            raw[113] = GFX_DRAW_FLAG_CLIP;
+            raw[114..118].copy_from_slice(&c[0].to_le_bytes());
+            raw[118..122].copy_from_slice(&c[1].to_le_bytes());
+            raw[122..126].copy_from_slice(&c[2].to_le_bytes());
+            raw[126..130].copy_from_slice(&c[3].to_le_bytes());
+        }
+        let prop_count_pos = buf.len() + 130;
+        buf.extend_from_slice(&raw);
+        prop_count_pos
     }
-    let prop_count_pos = buf.len() + 130;
-    buf.extend_from_slice(&raw);
-    prop_count_pos
 }
 
 #[allow(clippy::too_many_arguments)]

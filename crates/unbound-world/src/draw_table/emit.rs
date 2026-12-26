@@ -134,30 +134,39 @@ pub(super) fn emit_sorted_segments(
     let mut cached_light_slot = u32::MAX;
     let mut cached_light_val = ResolvedObjectLights::default();
 
+    let RenderWorld {
+        renderers,
+        draw_tables,
+        per_object_lights,
+        builtin_lights,
+        wind_profiles,
+        ..
+    } = rw;
+    let dt = &mut draw_tables[table_id];
+
     let mut i = 0usize;
     while i < key_count {
-        let key = rw.draw_tables[table_id].sort_keys[i];
+        let key = dt.sort_keys[i];
         if key.index < 0 {
             if seg_open {
                 // Restore global keywords and clear any active tagged state override before handing
                 // control to a fallback draw.
                 emit_keyword_diff(
-                    &mut rw.draw_tables[table_id].stream_bytes,
+                    &mut dt.stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     global_kw_bits,
                 );
                 if current_tagged_block != 0 {
-                    encode_state_override(&mut rw.draw_tables[table_id].stream_bytes, None);
+                    encode_state_override(&mut dt.stream_bytes, None);
                     current_tagged_block = 0;
                 }
-                seg.byte_len =
-                    (rw.draw_tables[table_id].stream_bytes.len() as u32) - seg.byte_offset;
-                rw.draw_tables[table_id].segments.push(seg);
+                seg.byte_len = (dt.stream_bytes.len() as u32) - seg.byte_offset;
+                dt.segments.push(seg);
                 seg_open = false;
                 seg_prev_props = None;
             }
-            rw.draw_tables[table_id].segments.push(NativeEmitSegment {
+            dt.segments.push(NativeEmitSegment {
                 fallback_index: !key.index,
                 ..Default::default()
             });
@@ -171,7 +180,7 @@ pub(super) fn emit_sorted_segments(
             current_tagged_block = 0;
             seg_prev_props = None;
             seg = NativeEmitSegment {
-                byte_offset: rw.draw_tables[table_id].stream_bytes.len() as u32,
+                byte_offset: dt.stream_bytes.len() as u32,
                 byte_len: 0,
                 fallback_index: -1,
                 draw_commands: 0,
@@ -188,22 +197,30 @@ pub(super) fn emit_sorted_segments(
             };
         }
 
-        let head = rw.draw_tables[table_id].entries[key.index as usize];
+        let head = &dt.entries[key.index as usize];
         let head_mat = head.material_handle;
         let head_mesh = head.mesh_handle;
         let head_rlm = head.rendering_layer_mask;
+        let head_pass_count = head.pass_count;
+        let head_mat_slot = head.material_slot;
         let head_mirrored = ((key.state_mat >> 32) & 1) != 0;
-        let head_lighting = rw.draw_tables[table_id]
-            .slot_lighting_for_entry(&head)
-            .copied();
-        let head_wind_profile_id = head_lighting.as_ref().map_or(0, |sl| sl.wind_profile_id);
+        let head_lighting_idx = dt
+            .slots
+            .get(head.renderer_slot as usize)
+            .map_or(-1, |m| m.lighting_index);
+        let head_lighting = if head_lighting_idx >= 0 {
+            dt.slot_lighting.get(head_lighting_idx as usize)
+        } else {
+            None
+        };
+        let head_wind_profile_id = head_lighting.map_or(0, |sl| sl.wind_profile_id);
 
         let head_obj_lights = if need_per_obj_lights {
             if head.renderer_slot == cached_light_slot {
                 cached_light_val
             } else {
-                let resolved = rw.per_object_lights.resolve_for_slot(
-                    &rw.renderers,
+                let resolved = per_object_lights.resolve_for_slot(
+                    renderers,
                     head.renderer_slot as usize,
                     need_lightmaps,
                 );
@@ -217,13 +234,13 @@ pub(super) fn emit_sorted_segments(
 
         // Compute draw-scoped keyword bits for this draw.
         let mut target_kw_bits = global_kw_bits;
-        if let Some(ref sl) = head_lighting {
+        if let Some(sl) = head_lighting {
             if need_lightmaps && (sl.flags & SLOT_LIGHT_HAS_LIGHTMAP) != 0 {
                 target_kw_bits |= sl.keyword_bits;
             }
         }
         if is_builtin_forward
-            && rw.builtin_lights.screen_shadows
+            && builtin_lights.screen_shadows
             && (head.flags & ENTRY_FLAG_IS_LIT) != 0
             && (head.flags & ENTRY_FLAG_RECEIVES_SHADOWS) != 0
         {
@@ -231,17 +248,14 @@ pub(super) fn emit_sorted_segments(
         }
 
         let head_lightmapped = need_lightmaps
-            && head_lighting
-                .as_ref()
-                .is_some_and(|sl| (sl.flags & SLOT_LIGHT_HAS_LIGHTMAP) != 0);
+            && head_lighting.is_some_and(|sl| (sl.flags & SLOT_LIGHT_HAS_LIGHTMAP) != 0);
         let head_lm_idx = if head_lightmapped {
-            head_lighting.as_ref().map_or(-1, |sl| sl.lightmap_index)
+            head_lighting.map_or(-1, |sl| sl.lightmap_index)
         } else {
             -1
         };
-        let head_baked_static_st = head_lighting
-            .as_ref()
-            .is_some_and(|sl| (sl.flags & SLOT_LIGHT_BAKED_STATIC_ST) != 0);
+        let head_baked_static_st =
+            head_lighting.is_some_and(|sl| (sl.flags & SLOT_LIGHT_BAKED_STATIC_ST) != 0);
 
         let mut draw_mode = 0u32;
         let mut total_tris = head.triangles;
@@ -261,23 +275,21 @@ pub(super) fn emit_sorted_segments(
         // -----------------------------------------------------------------
         if is_builtin_forward {
             let is_lit = (head.flags & ENTRY_FLAG_IS_LIT) != 0;
-            let (pixel_fade, vertex_fade) = if is_lit && !rw.builtin_lights.lights.is_empty() {
-                rw.builtin_lights
-                    .classify_for_slot(&rw.renderers, head.renderer_slot as usize)
+            let (pixel_fade, vertex_fade) = if is_lit && !builtin_lights.lights.is_empty() {
+                builtin_lights.classify_for_slot(renderers, head.renderer_slot as usize)
             } else {
-                rw.builtin_lights.pixel_indices.clear();
-                rw.builtin_lights.vertex_indices.clear();
-                rw.builtin_lights.spherical_indices.clear();
+                builtin_lights.pixel_indices.clear();
+                builtin_lights.vertex_indices.clear();
+                builtin_lights.spherical_indices.clear();
                 (1.0, 1.0)
             };
-            let has_vertex = !rw.builtin_lights.vertex_indices.is_empty();
+            let has_vertex = !builtin_lights.vertex_indices.is_empty();
             if has_vertex {
                 target_kw_bits |= KW_BIT_VERTEXLIGHT_ON;
             }
-            let has_spherical = !rw.builtin_lights.spherical_indices.is_empty();
+            let has_spherical = !builtin_lights.spherical_indices.is_empty();
 
-            let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
-            let dt = &mut rw.draw_tables[table_id];
+            let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
             emit_keyword_diff(
                 &mut dt.stream_bytes,
                 &string_ids.kw_ids,
@@ -298,8 +310,8 @@ pub(super) fn emit_sorted_segments(
             };
             let builtin_sh = if has_spherical {
                 Some(compute_builtin_spherical_sh(
-                    &rw.builtin_lights,
-                    &rw.renderers,
+                    builtin_lights,
+                    renderers,
                     head.renderer_slot as usize,
                 ))
             } else {
@@ -317,13 +329,13 @@ pub(super) fn emit_sorted_segments(
                 0,
                 0,
                 None,
-                head_lighting.as_ref(),
+                head_lighting,
                 need_lightmaps,
                 need_probes,
                 need_reflections,
                 false,
                 if has_vertex {
-                    Some((&rw.builtin_lights, pixel_fade, vertex_fade))
+                    Some((builtin_lights, pixel_fade, vertex_fade))
                 } else {
                     None
                 },
@@ -338,14 +350,14 @@ pub(super) fn emit_sorted_segments(
                 &mut seg_prev_pass,
                 &mut seg_prev_srp,
                 head_mat,
-                head.pass_count,
+                head_pass_count,
                 total_tris,
                 total_verts,
                 0,
             );
 
             // Emit ForwardAdd draws for each pixel light reaching this object.
-            if is_lit && head.forward_add_pass >= 0 && !rw.builtin_lights.pixel_indices.is_empty() {
+            if is_lit && head.forward_add_pass >= 0 && !builtin_lights.pixel_indices.is_empty() {
                 // Restore base-pass draw keywords before ForwardAdd passes.
                 emit_keyword_diff(
                     &mut dt.stream_bytes,
@@ -353,10 +365,10 @@ pub(super) fn emit_sorted_segments(
                     &mut current_kw_bits,
                     global_kw_bits,
                 );
-                let pixel_count = rw.builtin_lights.pixel_indices.len();
+                let pixel_count = builtin_lights.pixel_indices.len();
                 for p in 0..pixel_count {
-                    let bl_idx = rw.builtin_lights.pixel_indices[p];
-                    let bl = &rw.builtin_lights.lights[bl_idx];
+                    let bl_idx = builtin_lights.pixel_indices[p];
+                    let bl = &builtin_lights.lights[bl_idx];
                     let scale = if p + 1 == pixel_count {
                         pixel_fade
                     } else {
@@ -414,8 +426,8 @@ pub(super) fn emit_sorted_segments(
                 dt.used_meshes.push(head_mesh);
                 last_used_mesh = head_mesh;
             }
-            if head.pass_count > 0 {
-                dt.mark_used_mat_slot(head.material_slot);
+            if head_pass_count > 0 {
+                dt.mark_used_mat_slot(head_mat_slot);
             }
             i += 1;
             continue;
@@ -431,17 +443,16 @@ pub(super) fn emit_sorted_segments(
             && (!head_lightmapped || head_baked_static_st);
         if can_static_head {
             let head_has_model = (head.flags & ENTRY_FLAG_HAS_MODEL) != 0;
-            rw.draw_tables[table_id].sb_ranges_scratch.clear();
-            rw.draw_tables[table_id]
-                .sb_ranges_scratch
+            dt.sb_ranges_scratch.clear();
+            dt.sb_ranges_scratch
                 .push((head.sb_index_start, head.sb_index_count));
             for j in (i + 1)..key_count {
-                let nk = rw.draw_tables[table_id].sort_keys[j];
+                let nk = dt.sort_keys[j];
                 if nk.index < 0 {
                     break;
                 }
                 let next_mirrored = ((nk.state_mat >> 32) & 1) != 0;
-                let next = rw.draw_tables[table_id].entries[nk.index as usize];
+                let next = &dt.entries[nk.index as usize];
                 let next_has_model = (next.flags & ENTRY_FLAG_HAS_MODEL) != 0;
                 if next.material_handle != head_mat
                     || next.mesh_handle != head_mesh
@@ -456,25 +467,33 @@ pub(super) fn emit_sorted_segments(
                 {
                     break;
                 }
-                let next_lighting = rw.draw_tables[table_id]
-                    .slot_lighting_for_entry(&next)
-                    .copied();
-                if !lighting_compatible_for_batch(
-                    head_lighting.as_ref(),
-                    next_lighting.as_ref(),
-                    need_lightmaps,
-                    need_probes,
-                    need_reflections,
-                    true,
-                ) {
-                    break;
+                let next_lighting_idx = dt
+                    .slots
+                    .get(next.renderer_slot as usize)
+                    .map_or(-1, |m| m.lighting_index);
+                if next_lighting_idx != head_lighting_idx {
+                    let next_lighting = if next_lighting_idx >= 0 {
+                        dt.slot_lighting.get(next_lighting_idx as usize)
+                    } else {
+                        None
+                    };
+                    if !lighting_compatible_for_batch(
+                        head_lighting,
+                        next_lighting,
+                        need_lightmaps,
+                        need_probes,
+                        need_reflections,
+                        true,
+                    ) {
+                        break;
+                    }
                 }
                 if need_per_obj_lights {
                     let next_lights = if next.renderer_slot == cached_light_slot {
                         cached_light_val
                     } else {
-                        let r = rw.per_object_lights.resolve_for_slot(
-                            &rw.renderers,
+                        let r = per_object_lights.resolve_for_slot(
+                            renderers,
                             next.renderer_slot as usize,
                             need_lightmaps,
                         );
@@ -486,20 +505,19 @@ pub(super) fn emit_sorted_segments(
                         break;
                     }
                 }
-                let ranges = &mut rw.draw_tables[table_id].sb_ranges_scratch;
-                let last = ranges.last_mut().unwrap();
+                let last = dt.sb_ranges_scratch.last_mut().unwrap();
                 if next.sb_index_start == last.0.saturating_add(last.1) {
                     last.1 = last.1.saturating_add(next.sb_index_count);
                 } else {
-                    ranges.push((next.sb_index_start, next.sb_index_count));
+                    dt.sb_ranges_scratch
+                        .push((next.sb_index_start, next.sb_index_count));
                 }
                 total_tris += next.triangles;
                 total_verts += next.vertices;
                 batch_len += 1;
             }
             if batch_len >= 2 {
-                let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
-                let dt = &mut rw.draw_tables[table_id];
+                let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
                 emit_keyword_diff(
                     &mut dt.stream_bytes,
                     &string_ids.kw_ids,
@@ -535,7 +553,7 @@ pub(super) fn emit_sorted_segments(
                     } else {
                         None
                     },
-                    head_lighting.as_ref(),
+                    head_lighting,
                     need_lightmaps,
                     need_probes,
                     need_reflections,
@@ -561,18 +579,16 @@ pub(super) fn emit_sorted_segments(
         {
             let max_end = key_count.min(i + MAX_GPU_INSTANCES_PER_BATCH);
             if head_lightmapped {
-                rw.draw_tables[table_id].instanced_lm_st_scratch.clear();
-                let st = head_lighting
-                    .as_ref()
-                    .map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
-                rw.draw_tables[table_id].instanced_lm_st_scratch.push(st);
+                dt.instanced_lm_st_scratch.clear();
+                let st = head_lighting.map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
+                dt.instanced_lm_st_scratch.push(st);
             }
             for j in (i + 1)..max_end {
-                let nk = rw.draw_tables[table_id].sort_keys[j];
+                let nk = dt.sort_keys[j];
                 if nk.index < 0 {
                     break;
                 }
-                let next = rw.draw_tables[table_id].entries[nk.index as usize];
+                let next = &dt.entries[nk.index as usize];
                 if next.material_handle != head_mat
                     || next.mesh_handle != head_mesh
                     || next.submesh != head.submesh
@@ -585,25 +601,33 @@ pub(super) fn emit_sorted_segments(
                 {
                     break;
                 }
-                let next_lighting = rw.draw_tables[table_id]
-                    .slot_lighting_for_entry(&next)
-                    .copied();
-                if !lighting_compatible_for_batch(
-                    head_lighting.as_ref(),
-                    next_lighting.as_ref(),
-                    need_lightmaps,
-                    need_probes,
-                    need_reflections,
-                    false,
-                ) {
+                let next_lighting_idx = dt
+                    .slots
+                    .get(next.renderer_slot as usize)
+                    .map_or(-1, |m| m.lighting_index);
+                let next_lighting = if next_lighting_idx >= 0 {
+                    dt.slot_lighting.get(next_lighting_idx as usize)
+                } else {
+                    None
+                };
+                if next_lighting_idx != head_lighting_idx
+                    && !lighting_compatible_for_batch(
+                        head_lighting,
+                        next_lighting,
+                        need_lightmaps,
+                        need_probes,
+                        need_reflections,
+                        false,
+                    )
+                {
                     break;
                 }
                 if need_per_obj_lights {
                     let next_lights = if next.renderer_slot == cached_light_slot {
                         cached_light_val
                     } else {
-                        let r = rw.per_object_lights.resolve_for_slot(
-                            &rw.renderers,
+                        let r = per_object_lights.resolve_for_slot(
+                            renderers,
                             next.renderer_slot as usize,
                             need_lightmaps,
                         );
@@ -616,10 +640,8 @@ pub(super) fn emit_sorted_segments(
                     }
                 }
                 if head_lightmapped {
-                    let st = next_lighting
-                        .as_ref()
-                        .map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
-                    rw.draw_tables[table_id].instanced_lm_st_scratch.push(st);
+                    let st = next_lighting.map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
+                    dt.instanced_lm_st_scratch.push(st);
                 }
                 total_tris += next.triangles;
                 total_verts += next.vertices;
@@ -627,8 +649,7 @@ pub(super) fn emit_sorted_segments(
             }
             if batch_len >= 2 {
                 draw_mode = 1;
-                let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
-                let dt = &mut rw.draw_tables[table_id];
+                let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
                 emit_keyword_diff(
                     &mut dt.stream_bytes,
                     &string_ids.kw_ids,
@@ -674,7 +695,7 @@ pub(super) fn emit_sorted_segments(
                     } else {
                         None
                     },
-                    head_lighting.as_ref(),
+                    head_lighting,
                     need_lightmaps,
                     need_probes,
                     need_reflections,
@@ -692,8 +713,7 @@ pub(super) fn emit_sorted_segments(
         // Path 3: Single draw.
         // -----------------------------------------------------------------
         if batch_len == 1 {
-            let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
-            let dt = &mut rw.draw_tables[table_id];
+            let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
             emit_keyword_diff(
                 &mut dt.stream_bytes,
                 &string_ids.kw_ids,
@@ -728,7 +748,7 @@ pub(super) fn emit_sorted_segments(
                 } else {
                     None
                 },
-                head_lighting.as_ref(),
+                head_lighting,
                 need_lightmaps,
                 need_probes,
                 need_reflections,
@@ -741,7 +761,6 @@ pub(super) fn emit_sorted_segments(
             );
         }
 
-        let dt = &mut rw.draw_tables[table_id];
         // Deduplicate emitted handles for `GfxStream` pending sets and profiler tracking.
         if head_mat != last_used_mat {
             dt.used_materials.push(head_mat);
@@ -751,8 +770,8 @@ pub(super) fn emit_sorted_segments(
             dt.used_meshes.push(head_mesh);
             last_used_mesh = head_mesh;
         }
-        if head.pass_count > 0 {
-            dt.mark_used_mat_slot(head.material_slot);
+        if head_pass_count > 0 {
+            dt.mark_used_mat_slot(head_mat_slot);
         }
 
         // Exact RenderStats tracking matching `RenderStats.DrawFast`.
@@ -767,7 +786,7 @@ pub(super) fn emit_sorted_segments(
             &mut seg_prev_pass,
             &mut seg_prev_srp,
             head_mat,
-            head.pass_count,
+            head_pass_count,
             total_tris,
             total_verts,
             srp_key,
@@ -776,7 +795,6 @@ pub(super) fn emit_sorted_segments(
         i += batch_len;
     }
 
-    let dt = &mut rw.draw_tables[table_id];
     if seg_open {
         emit_keyword_diff(
             &mut dt.stream_bytes,

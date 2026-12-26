@@ -10,7 +10,8 @@ use super::sort_msd::{
 use super::sort_radix::{
     MsdField, RADIX_SMALL_THRESHOLD, SortScratch, append_key32_to_out, append_key64_to_out,
     append_key128_to_out, build_and_radix_sort_key32, build_and_radix_sort_key32_direct,
-    build_and_radix_sort_key64, build_and_radix_sort_key64_direct, build_and_radix_sort_key128,
+    build_and_radix_sort_key64, build_and_radix_sort_key64_bits,
+    build_and_radix_sort_key64_direct_bits, build_and_radix_sort_key128,
     build_and_radix_sort_key128_direct, f32_to_u32_asc, f32_to_u32_desc, i32_to_u32_asc,
 };
 use super::types::{
@@ -231,12 +232,15 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
         scratch.keys_out.clear();
         if !seq_strict {
             let indices = std::mem::take(&mut scratch.idx_a);
-            let in_b =
-                build_and_radix_sort_key64(&indices, scratch, |idx| pack64(&keys[idx as usize]));
+            let in_b = build_and_radix_sort_key64_bits(&indices, scratch, total_bits, |idx| {
+                pack64(&keys[idx as usize])
+            });
             append_key64_to_out(keys, scratch, n, in_b);
             scratch.idx_a = indices;
         } else {
-            let in_b = build_and_radix_sort_key64_direct(n, scratch, |i| pack64(&keys[i]));
+            let in_b = build_and_radix_sort_key64_direct_bits(n, scratch, total_bits, |i| {
+                pack64(&keys[i])
+            });
             append_key64_to_out(keys, scratch, n, in_b);
         }
         return SortOutcome::WrittenToOut;
@@ -630,7 +634,7 @@ fn sort_builtin_camera_opaque_subset_append(
     }
 
     if total_bits <= 64 {
-        let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
+        let in_b = build_and_radix_sort_key64_bits(subset, scratch, total_bits, |idx| {
             let k = &keys[idx as usize];
             let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
             let qd = if no_dist {

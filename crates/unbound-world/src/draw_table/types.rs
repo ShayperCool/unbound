@@ -319,7 +319,9 @@ pub struct NativeWindProfileStore {
 impl NativeWindProfileStore {
     pub fn clear(&mut self) {
         self.ranges.clear();
+        self.ranges.shrink_to_fit();
         self.props.clear();
+        self.props.shrink_to_fit();
     }
 
     pub fn set(&mut self, ranges: &[NativeWindProfileRange], props: &[NativeWindProp]) {

@@ -91,20 +91,47 @@ impl DrawTable {
         }
     }
 
-    /// Clears all cached slots and entries (called on `RendererTable::compact` / `reset_all`).
+    /// Clears all cached slots and entries (called on `RendererTable::compact` / `reset_all`),
+    /// releasing retained heap capacity back to the allocator.
     pub fn clear_all(&mut self) {
         self.stamp = 0;
         self.slots.clear();
+        self.slots.shrink_to_fit();
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.slot_lighting.clear();
+        self.slot_lighting.shrink_to_fit();
+        self.vis_scratch.clear();
+        self.vis_scratch.shrink_to_fit();
+        self.new_vis_scratch.clear();
+        self.new_vis_scratch.shrink_to_fit();
+        self.uncached_scratch.clear();
+        self.uncached_scratch.shrink_to_fit();
+        self.fallback_scratch.clear();
+        self.fallback_scratch.shrink_to_fit();
         self.sort_keys.clear();
+        self.sort_keys.shrink_to_fit();
         self.fallback_group_levels.clear();
+        self.fallback_group_levels.shrink_to_fit();
         self.stream_bytes.clear();
+        self.stream_bytes.shrink_to_fit();
         self.segments.clear();
+        self.segments.shrink_to_fit();
         self.used_materials.clear();
+        self.used_materials.shrink_to_fit();
         self.used_meshes.clear();
+        self.used_meshes.shrink_to_fit();
         self.used_mat_slots.clear();
+        self.used_mat_slots.shrink_to_fit();
+        self.used_mat_slot_marks.clear();
+        self.used_mat_slot_marks.shrink_to_fit();
+        self.used_mat_slot_gen = 0;
+        self.instanced_lm_st_scratch.clear();
+        self.instanced_lm_st_scratch.shrink_to_fit();
+        self.sb_ranges_scratch.clear();
+        self.sb_ranges_scratch.shrink_to_fit();
         self.tagged_blocks.clear();
+        self.tagged_blocks.shrink_to_fit();
     }
 
     /// Updates the GPU material handle across all cached entries referencing `material_slot`
@@ -253,16 +280,23 @@ impl DrawTable {
     }
 
     #[inline]
+    pub(super) fn slot_lighting_index_for_entry(&self, entry: &NativeDrawEntry) -> i32 {
+        self.slots
+            .get(entry.renderer_slot as usize)
+            .map_or(-1, |meta| meta.lighting_index)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     pub(super) fn slot_lighting_for_entry(
         &self,
         entry: &NativeDrawEntry,
     ) -> Option<&NativeSlotLighting> {
-        let s = entry.renderer_slot as usize;
-        let meta = self.slots.get(s)?;
-        if meta.lighting_index < 0 {
+        let idx = self.slot_lighting_index_for_entry(entry);
+        if idx < 0 {
             None
         } else {
-            self.slot_lighting.get(meta.lighting_index as usize)
+            self.slot_lighting.get(idx as usize)
         }
     }
 

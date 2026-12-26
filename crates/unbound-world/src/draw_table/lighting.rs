@@ -71,10 +71,15 @@ impl PerObjectLightStore {
         self.main_light_in_lightmap = false;
         self.main_light_culling_mask = 0;
         self.lights.clear();
+        self.lights.shrink_to_fit();
         self.culling_indices.clear();
+        self.culling_indices.shrink_to_fit();
         self.culling_in_lightmap.clear();
+        self.culling_in_lightmap.shrink_to_fit();
         self.slot_ranges.clear();
+        self.slot_ranges.shrink_to_fit();
         self.candidates.clear();
+        self.candidates.shrink_to_fit();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -230,10 +235,15 @@ impl BuiltinLightStore {
         self.screen_shadows = false;
         self.ambient_sh = [[0.0; 4]; 7];
         self.lights.clear();
+        self.lights.shrink_to_fit();
         self.candidates.clear();
+        self.candidates.shrink_to_fit();
         self.pixel_indices.clear();
+        self.pixel_indices.shrink_to_fit();
         self.vertex_indices.clear();
+        self.vertex_indices.shrink_to_fit();
         self.spherical_indices.clear();
+        self.spherical_indices.shrink_to_fit();
     }
 
     pub fn set(
