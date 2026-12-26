@@ -933,11 +933,17 @@ namespace Unbound.Runtime
 
         static void WriteSingleLayerDirect(AnimationBindings b, AnimationPose p0, bool skipTransforms, Transform rootDuringCull, bool placedGoals)
         {
+            var plan = b.GetWritePlan();
+            if (!skipTransforms && !placedGoals && b.ObjectCount == 0 && b.Skeleton == null
+                && plan.OtherGroups.Length == 0 && plan.TrsEntries.Length > 0)
+            {
+                WriteSingleLayerTrsDirect(b, p0, plan.TrsEntries);
+                return;
+            }
             var s = Rent(b);
             try
             {
                 ComposeSingleLayer(b, p0, s.Result, s.Touched, s.Objects, s.ObjectTouched, placedGoals);
-                var plan = b.GetWritePlan();
                 if (plan.HasReentrantGroups) ReadCurrentPartialOtherGroups(b, s, b.FloatCount, skipTransforms, rootDuringCull);
                 WriteComposed(b, s.Result, s.Touched, b.FloatCount, s.Objects, s.ObjectTouched, b.ObjectCount,
                     skipRoot: null, skipTransforms, rootDuringCull, s.Scripts,
@@ -946,6 +952,122 @@ namespace Unbound.Runtime
             finally
             {
                 Return(s);
+            }
+        }
+
+        /// <summary>Fused single-layer plain-TRS pose write: evaluates weights and writes directly into
+        /// Transform local TRS storage and a batched dirty pass without renting intermediate arrays.</summary>
+        static unsafe void WriteSingleLayerTrsDirect(AnimationBindings b, AnimationPose p0, AnimationBindings.TrsWriteEntry[] trsEntries)
+        {
+            using var physics = AnimatedPhysicsWrites.Begin(b.Owner);
+            Transform.SyncJobs();
+            int n = b.FloatCount;
+            var v0 = p0.Value;
+            var w0 = p0.Weight;
+            var defaults = b.Defaults;
+            Span<byte> dirtyMarks = stackalloc byte[512];
+            var dirtyBatch = new Transform.AnimatedDirtyBatch(dirtyMarks);
+            try
+            {
+                for (int k = 0; k < trsEntries.Length; k++)
+                {
+                    ref readonly var e = ref trsEntries[k];
+                    var t = e.Transform;
+                    if (ReferenceEquals(t, null) || t.m_Destroyed) continue;
+                    bool changed = false;
+
+                    int p = e.PosFirst;
+                    if (p >= 0 && p + 2 < n)
+                    {
+                        float wx = w0[p], wy = w0[p + 1], wz = w0[p + 2];
+                        if (wx > 0f || wy > 0f || wz > 0f)
+                        {
+                            var cur = t.m_LocalPosition;
+                            float x = wx > 0f ? (wx == 1f ? v0[p] : (wx > 1f ? v0[p] / wx : v0[p] + (1f - wx) * defaults[p])) : cur.x;
+                            float y = wy > 0f ? (wy == 1f ? v0[p + 1] : (wy > 1f ? v0[p + 1] / wy : v0[p + 1] + (1f - wy) * defaults[p + 1])) : cur.y;
+                            float z = wz > 0f ? (wz == 1f ? v0[p + 2] : (wz > 1f ? v0[p + 2] / wz : v0[p + 2] + (1f - wz) * defaults[p + 2])) : cur.z;
+                            if (x != cur.x || y != cur.y || z != cur.z)
+                            {
+                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                {
+                                    t.m_LocalPosition = new Vector3(x, y, z);
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    dirtyBatch.Flush();
+                                    t.localPosition = new Vector3(x, y, z);
+                                }
+                            }
+                        }
+                    }
+
+                    int r = e.RotFirst;
+                    if (r >= 0 && r + 3 < n)
+                    {
+                        float w = w0[r];
+                        if (w > 0f)
+                        {
+                            float x = v0[r], y = v0[r + 1], z = v0[r + 2], qw = v0[r + 3];
+                            if (w < 1f)
+                            {
+                                var defR = Normalized(defaults[r], defaults[r + 1], defaults[r + 2], defaults[r + 3]);
+                                float f = (x * defR.x + y * defR.y + z * defR.z + qw * defR.w < 0f ? -1f : 1f) * (1f - w);
+                                x += f * defR.x; y += f * defR.y; z += f * defR.z; qw += f * defR.w;
+                            }
+                            float m = MathF.Sqrt(x * x + y * y + z * z + qw * qw);
+                            if (float.IsFinite(m))
+                            {
+                                if (m < 1e-6f)
+                                {
+                                    x = 0f; y = 0f; z = 0f; qw = 1f;
+                                }
+                                else
+                                {
+                                    x /= m; y /= m; z /= m; qw /= m;
+                                }
+                                var cur = t.m_LocalRotation;
+                                if (x != cur.x || y != cur.y || z != cur.z || qw != cur.w)
+                                {
+                                    t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x, y, z, qw));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    int sc = e.ScaleFirst;
+                    if (sc >= 0 && sc + 2 < n)
+                    {
+                        float wx = w0[sc], wy = w0[sc + 1], wz = w0[sc + 2];
+                        if (wx > 0f || wy > 0f || wz > 0f)
+                        {
+                            var cur = t.m_LocalScale;
+                            float x = wx > 0f ? (wx == 1f ? v0[sc] : (wx > 1f ? v0[sc] / wx : v0[sc] + (1f - wx) * defaults[sc])) : cur.x;
+                            float y = wy > 0f ? (wy == 1f ? v0[sc + 1] : (wy > 1f ? v0[sc + 1] / wy : v0[sc + 1] + (1f - wy) * defaults[sc + 1])) : cur.y;
+                            float z = wz > 0f ? (wz == 1f ? v0[sc + 2] : (wz > 1f ? v0[sc + 2] / wz : v0[sc + 2] + (1f - wz) * defaults[sc + 2])) : cur.z;
+                            if (x != cur.x || y != cur.y || z != cur.z)
+                            {
+                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                {
+                                    t.m_LocalScale = new Vector3(x, y, z);
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    dirtyBatch.Flush();
+                                    t.localScale = new Vector3(x, y, z);
+                                }
+                            }
+                        }
+                    }
+
+                    if (changed) dirtyBatch.Mark(t);
+                }
+            }
+            finally
+            {
+                dirtyBatch.Flush();
             }
         }
 
@@ -1520,90 +1642,101 @@ namespace Unbound.Runtime
             if (trsEntries.Length > 0 && (!skipTransforms || rootDuringCull != null))
             {
                 Transform.SyncJobs();
-                for (int k = 0; k < trsEntries.Length; k++)
+                Span<byte> dirtyMarks = stackalloc byte[512];
+                var dirtyBatch = new Transform.AnimatedDirtyBatch(dirtyMarks);
+                try
                 {
-                    ref readonly var e = ref trsEntries[k];
-                    var t = e.Transform;
-                    if (ReferenceEquals(t, null) || t.m_Destroyed) continue;
-                    if (skipTransforms && !ReferenceEquals(t, rootDuringCull)) continue;
-                    if (skipRoot != null && ReferenceEquals(t, skipRoot)) continue;
-                    bool changed = false;
-
-                    int p = e.PosFirst;
-                    if (p >= 0 && p + 2 < n)
+                    for (int k = 0; k < trsEntries.Length; k++)
                     {
-                        bool t0 = touched[p], t1 = touched[p + 1], t2 = touched[p + 2];
-                        if (t0 | t1 | t2)
+                        ref readonly var e = ref trsEntries[k];
+                        var t = e.Transform;
+                        if (ReferenceEquals(t, null) || t.m_Destroyed) continue;
+                        if (skipTransforms && !ReferenceEquals(t, rootDuringCull)) continue;
+                        if (skipRoot != null && ReferenceEquals(t, skipRoot)) continue;
+                        bool changed = false;
+
+                        int p = e.PosFirst;
+                        if (p >= 0 && p + 2 < n)
                         {
-                            var cur = t.m_LocalPosition;
-                            float x = t0 ? values[p] : cur.x;
-                            float y = t1 ? values[p + 1] : cur.y;
-                            float z = t2 ? values[p + 2] : cur.z;
-                            if (x != cur.x || y != cur.y || z != cur.z)
+                            bool t0 = touched[p], t1 = touched[p + 1], t2 = touched[p + 2];
+                            if (t0 | t1 | t2)
                             {
-                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                var cur = t.m_LocalPosition;
+                                float x = t0 ? values[p] : cur.x;
+                                float y = t1 ? values[p + 1] : cur.y;
+                                float z = t2 ? values[p + 2] : cur.z;
+                                if (x != cur.x || y != cur.y || z != cur.z)
                                 {
-                                    t.m_LocalPosition = new Vector3(x, y, z);
-                                    changed = true;
-                                }
-                                else
-                                {
-                                    t.localPosition = new Vector3(x, y, z);
+                                    if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                    {
+                                        t.m_LocalPosition = new Vector3(x, y, z);
+                                        changed = true;
+                                    }
+                                    else
+                                    {
+                                        dirtyBatch.Flush();
+                                        t.localPosition = new Vector3(x, y, z);
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    int r = e.RotFirst;
-                    if (r >= 0 && r + 3 < n)
-                    {
-                        bool t0 = touched[r], t1 = touched[r + 1], t2 = touched[r + 2], t3 = touched[r + 3];
-                        if (t0 | t1 | t2 | t3)
+                        int r = e.RotFirst;
+                        if (r >= 0 && r + 3 < n)
                         {
-                            var cur = t.m_LocalRotation;
-                            float x = t0 ? values[r] : cur.x;
-                            float y = t1 ? values[r + 1] : cur.y;
-                            float z = t2 ? values[r + 2] : cur.z;
-                            float w = t3 ? values[r + 3] : cur.w;
-                            if (x != cur.x || y != cur.y || z != cur.z || w != cur.w)
+                            bool t0 = touched[r], t1 = touched[r + 1], t2 = touched[r + 2], t3 = touched[r + 3];
+                            if (t0 | t1 | t2 | t3)
                             {
-                                float m2 = x * x + y * y + z * z + w * w;
-                                if (m2 >= 1e-12f)
+                                var cur = t.m_LocalRotation;
+                                float x = t0 ? values[r] : cur.x;
+                                float y = t1 ? values[r + 1] : cur.y;
+                                float z = t2 ? values[r + 2] : cur.z;
+                                float w = t3 ? values[r + 3] : cur.w;
+                                if (x != cur.x || y != cur.y || z != cur.z || w != cur.w)
                                 {
-                                    float inv = MathF.Sqrt(m2);
-                                    t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x / inv, y / inv, z / inv, w / inv));
-                                    changed = true;
+                                    float m2 = x * x + y * y + z * z + w * w;
+                                    if (m2 >= 1e-12f)
+                                    {
+                                        float inv = MathF.Sqrt(m2);
+                                        t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x / inv, y / inv, z / inv, w / inv));
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    int sc = e.ScaleFirst;
-                    if (sc >= 0 && sc + 2 < n)
-                    {
-                        bool t0 = touched[sc], t1 = touched[sc + 1], t2 = touched[sc + 2];
-                        if (t0 | t1 | t2)
+                        int sc = e.ScaleFirst;
+                        if (sc >= 0 && sc + 2 < n)
                         {
-                            var cur = t.m_LocalScale;
-                            float x = t0 ? values[sc] : cur.x;
-                            float y = t1 ? values[sc + 1] : cur.y;
-                            float z = t2 ? values[sc + 2] : cur.z;
-                            if (x != cur.x || y != cur.y || z != cur.z)
+                            bool t0 = touched[sc], t1 = touched[sc + 1], t2 = touched[sc + 2];
+                            if (t0 | t1 | t2)
                             {
-                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                var cur = t.m_LocalScale;
+                                float x = t0 ? values[sc] : cur.x;
+                                float y = t1 ? values[sc + 1] : cur.y;
+                                float z = t2 ? values[sc + 2] : cur.z;
+                                if (x != cur.x || y != cur.y || z != cur.z)
                                 {
-                                    t.m_LocalScale = new Vector3(x, y, z);
-                                    changed = true;
-                                }
-                                else
-                                {
-                                    t.localScale = new Vector3(x, y, z);
+                                    if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                    {
+                                        t.m_LocalScale = new Vector3(x, y, z);
+                                        changed = true;
+                                    }
+                                    else
+                                    {
+                                        dirtyBatch.Flush();
+                                        t.localScale = new Vector3(x, y, z);
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if (changed) t.MarkChanged();
+                        if (changed) dirtyBatch.Mark(t);
+                    }
+                }
+                finally
+                {
+                    dirtyBatch.Flush();
                 }
             }
 

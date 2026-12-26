@@ -29,6 +29,7 @@ namespace Unbound.Runtime
         internal const uint HierarchyFlagPartialRead = 1u << 4;
         internal const uint HierarchyFlagJobWritten = 1u << 5;
         internal const uint HierarchyFlagPropagating = 1u << 6;
+        internal const uint HierarchyFlagHasRenderLink = 1u << 7;
 
         internal uint Count;
         internal uint Capacity;

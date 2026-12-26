@@ -913,6 +913,184 @@ namespace UnityEngine
             OnLocalChanged(rectLayoutChanged);
         }
 
+        [ThreadStatic] static byte[] t_AnimatedDirtyOverflow;
+
+        /// <summary>
+        /// Batches plain-Transform dirty propagation across a pose write so all animated bones in a
+        /// hierarchy are propagated in one O(N) topological pass instead of one native
+        /// <see cref="TransformWorldNative.MarkSubtreeDirty"/> FFI call per non-leaf bone.
+        /// Falls back immediately to <see cref="MarkChanged"/> for RectTransforms, Rect hierarchies,
+        /// detached transforms, parent changes, or active transform/motion dispatch observers.
+        /// </summary>
+        internal unsafe ref struct AnimatedDirtyBatch
+        {
+            readonly Span<byte> m_StackMarks;
+            Span<byte> m_Marks;
+            TransformHierarchyHeader* m_Header;
+            int m_Count;
+            int m_MinDirtySlot;
+            int m_MaxDirtySlot;
+            bool m_HasNonLeaf;
+
+            public AnimatedDirtyBatch(Span<byte> stackMarks)
+            {
+                m_StackMarks = stackMarks;
+                m_Marks = default;
+                m_Header = null;
+                m_Count = 0;
+                m_MinDirtySlot = int.MaxValue;
+                m_MaxDirtySlot = -1;
+                m_HasNonLeaf = false;
+            }
+
+            public void Mark(Transform t)
+            {
+                var h = t.m_Header;
+                int slot = t.m_Slot;
+                if (t is RectTransform
+                    || h == null
+                    || (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0
+                    || (uint)slot >= h->Count
+                    || !ReferenceEquals(t.m_PoseParent, t.m_Parent)
+                    || ObjectDispatch.HasTransformTracking
+                    || FrameBuilder.IsMotionSeeded)
+                {
+                    Flush();
+                    t.MarkChanged();
+                    return;
+                }
+
+                if (m_Header != h)
+                {
+                    if (m_Header != null) Flush();
+                    int count = (int)h->Count;
+                    Span<byte> marks;
+                    if (count <= m_StackMarks.Length)
+                    {
+                        marks = m_StackMarks.Slice(0, count);
+                    }
+                    else
+                    {
+                        var overflow = t_AnimatedDirtyOverflow;
+                        if (overflow == null || overflow.Length < count)
+                        {
+                            overflow = new byte[Math.Max(count, 1024)];
+                            t_AnimatedDirtyOverflow = overflow;
+                        }
+                        marks = overflow.AsSpan(0, count);
+                    }
+                    marks.Clear();
+                    m_Marks = marks;
+                    m_Header = h;
+                    m_Count = count;
+                    m_MinDirtySlot = int.MaxValue;
+                    m_MaxDirtySlot = -1;
+                    m_HasNonLeaf = false;
+                }
+
+                if (s_AnimatedPhysicsStamp != 0) t.m_AnimatedPhysicsStamp = s_AnimatedPhysicsStamp;
+                if (Unbound.Runtime.PrefabRecordTiming.Quiet == 0)
+                {
+                    if (t.m_ChangeStamp == 0) t.m_HasTakenPose = false;
+                    else if (t.m_ChangeStamp < Unbound.Runtime.PrefabRecordTiming.TransformsTaken)
+                    {
+                        t.m_TakenPose = t.m_PoseAfterChange;
+                        t.m_HasTakenPose = true;
+                    }
+                    t.m_ChangeStamp = Unbound.Runtime.PrefabRecordTiming.Stamp;
+                }
+
+                var pose = new LocalPose
+                {
+                    Position = h->LocalPos[slot],
+                    Rotation = h->LocalRot[slot],
+                    Scale = h->LocalScale[slot],
+                    EulerHint = t.m_LocalEulerAnglesHint,
+                };
+                bool poseChanged = !pose.Position.Equals(t.m_PoseAfterChange.Position)
+                    || !pose.Rotation.Equals(t.m_PoseAfterChange.Rotation)
+                    || !pose.Scale.Equals(t.m_PoseAfterChange.Scale);
+                t.m_PoseAfterChange = pose;
+                if (poseChanged && !t.m_PendingDirty)
+                    t.QueuePendingDirty();
+
+                byte mark = poseChanged ? (byte)2 : (byte)1;
+                if (mark > m_Marks[slot]) m_Marks[slot] = mark;
+                if (slot < m_MinDirtySlot) m_MinDirtySlot = slot;
+                if (slot > m_MaxDirtySlot) m_MaxDirtySlot = slot;
+
+                if (t.m_Children.Count != 0)
+                {
+                    m_HasNonLeaf = true;
+                }
+                else
+                {
+                    var go = t.m_GameObject;
+                    if (go != null && go.m_HasRenderWorldComponent)
+                        t.NotifyLeafRenderWorldDirty();
+                }
+            }
+
+            public void Flush()
+            {
+                var h = m_Header;
+                if (h == null) return;
+                m_Header = null;
+
+                int count = m_Count;
+                int start = m_MinDirtySlot;
+                if (start >= count || m_MaxDirtySlot < 0) return;
+                int end = m_HasNonLeaf ? count : (m_MaxDirtySlot + 1);
+                if (end > count) end = count;
+
+                var parents = h->ParentIdx;
+                var nodeFlags = h->NodeFlags;
+                var versions = h->Versions;
+                var poseVersions = h->PoseVersions;
+                var marks = m_Marks;
+
+                if (m_HasNonLeaf)
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        byte m = marks[i];
+                        int p = parents[i];
+                        if (p >= start)
+                        {
+                            byte pm = marks[p];
+                            if (pm > m) m = pm;
+                        }
+                        marks[i] = m;
+                        if (m != 0 && (nodeFlags[i] & TransformHierarchyHeader.NodeFlagAlive) != 0)
+                        {
+                            nodeFlags[i] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                            versions[i]++;
+                            if (m == 2) poseVersions[i]++;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        byte m = marks[i];
+                        if (m != 0 && (nodeFlags[i] & TransformHierarchyHeader.NodeFlagAlive) != 0)
+                        {
+                            nodeFlags[i] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
+                            versions[i]++;
+                            if (m == 2) poseVersions[i]++;
+                        }
+                    }
+                }
+
+                h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
+                    & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                if (m_HasNonLeaf && (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRenderLink) != 0)
+                    RenderWorldNative.BumpTransformEpoch();
+                marks.Slice(start, end - start).Clear();
+            }
+        }
+
         internal void MarkParentChanged(bool poseChanged)
         {
             var h = m_Header;
