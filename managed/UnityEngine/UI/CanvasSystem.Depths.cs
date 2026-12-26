@@ -51,6 +51,7 @@ namespace Unbound.Runtime
             s_NumberedBefore.Clear();
             s_LastDepthsHierarchyRev = -1;
             s_LastDepthsStructureVer = -1;
+            s_Instance.m_Batches.Clear();
             ClearCameraCanvasCaches();
             CanvasRenderer.ClearDomainState();
             ResetCaches();

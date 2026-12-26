@@ -990,7 +990,7 @@ namespace UnityEngine
             }
             if (mesh == null)
             {
-                if (m_Mesh == null) return;
+                if (ReferenceEquals(m_Mesh, null)) return;
                 m_MeshVersion++;
                 m_Mesh = null;
                 m_LastSourceInstanceId = 0;
@@ -1047,6 +1047,9 @@ namespace UnityEngine
             if (m_Own != null) DestroyImmediate(m_Own, true);
             if (m_PreparedMesh != null) DestroyImmediate(m_PreparedMesh, true);
             m_PreparedMesh = null;
+            m_PreparedRootTransform = null;
+            m_PreparedHasTransformKey = false;
+            m_PreparedHasLocalToWorld = false;
             m_Own = null;
             m_Mesh = null;
             m_LastSourceInstanceId = 0;
@@ -1063,7 +1066,7 @@ namespace UnityEngine
 
         public void Clear()
         {
-            if (m_Mesh == null && m_Texture == null && ReferenceEquals(m_AlphaTexture, null) && m_MaterialCount == 0)
+            if (ReferenceEquals(m_Mesh, null) && ReferenceEquals(m_Texture, null) && ReferenceEquals(m_AlphaTexture, null) && m_MaterialCount == 0)
                 return;
             m_MeshVersion++;
             m_Mesh = null;

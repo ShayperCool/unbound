@@ -79,8 +79,15 @@ namespace UnityEngine
             s_ClipBoxNext = 0;
         }
 
-        Dictionary<int, object> m_CanvasProperties;
+        internal Dictionary<int, object> m_CanvasProperties;
         List<Dictionary<int, object>> m_ExtraCanvasProperties;
+
+        internal void ClearSlot0AlphaTexture(int alphaTexProperty)
+        {
+            m_Slot0HasAlphaTex = false;
+            if (m_CanvasProperties != null && m_CanvasProperties.Remove(alphaTexProperty))
+                GfxStream.InvalidateDrawPropertyReuse();
+        }
 
         // Renderer data wins over material properties, including when clipping is disabled.
         // For unclipped slot-0 reads without per-draw overrides, returns a shared immutable

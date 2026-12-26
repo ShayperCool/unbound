@@ -109,6 +109,11 @@ namespace Unbound.Runtime
         {
             s_RenderOrderDirty = true;
             s_StructureVersion++;
+            if (s_ScreenSpaceCamCount > 0)
+            {
+                Array.Clear(s_ScreenSpaceCamEntries, 0, s_ScreenSpaceCamCount);
+                s_ScreenSpaceCamCount = 0;
+            }
         }
 
         internal static void MarkStructureDirty() => s_StructureVersion++;
@@ -388,7 +393,12 @@ namespace Unbound.Runtime
         {
             if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) return;
             if (!(canvas.transform is RectTransform rect)) return;
-            if (canvas.ParentCanvas() != null) return;
+            if (canvas.ParentCanvas() != null)
+            {
+                canvas.m_DriveCacheValid = false;
+                canvas.m_DriveCamera = null;
+                return;
+            }
             if (canvas.m_RenderMode == RenderMode.WorldSpace)
             {
                 canvas.m_DriveCacheValid = false;
@@ -398,7 +408,7 @@ namespace Unbound.Runtime
             }
             float scale = canvas.m_ScaleFactor;
             var camera = canvas.m_RenderMode == RenderMode.ScreenSpaceCamera ? canvas.m_Camera : null;
-            if (camera != null && camera.m_Destroyed) camera = null;
+            if (!ReferenceEquals(camera, null) && camera.m_Destroyed) camera = null;
             long hRev = SceneRegistry.HierarchyRevision;
             int sVer = s_StructureVersion;
             bool nestedCheckDone = s_Canvases.Count <= 1
@@ -505,7 +515,8 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_Canvases.Count; i++)
                 {
                     var nested = s_Canvases[i];
-                    if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);
+                    if (nested != null && !nested.m_Destroyed && nested.ParentCanvas() != null)
+                        ReleaseNestedDriver(nested);
                 }
             }
             if (!canvas.m_Destroyed)
@@ -605,12 +616,11 @@ namespace Unbound.Runtime
             for (int s = 0; s < CameraCacheSlotCount; s++)
             {
                 var slot = s_CameraCacheSlots[s];
-                if (slot.Used && ReferenceEquals(slot.Target, targetCamera))
-                {
+                if (slot.Used && !ReferenceEquals(slot.Target, null) && slot.Target.m_Destroyed)
+                    slot.Clear();
+                if (matched == null && slot.Used && ReferenceEquals(slot.Target, targetCamera))
                     matched = slot;
-                    break;
-                }
-                if (!slot.Used || (lru.Used && slot.LastUseStamp < lru.LastUseStamp))
+                else if (matched == null && (!slot.Used || (lru.Used && slot.LastUseStamp < lru.LastUseStamp)))
                     lru = slot;
             }
 
@@ -1762,7 +1772,10 @@ namespace Unbound.Runtime
         {
             bool alpha8 = mainTexture != null && mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8;
             if (!cr.m_HasRectClipping && alphaTexture == null && drawSlot == 0)
+            {
+                if (cr.m_Slot0HasAlphaTex) cr.ClearSlot0AlphaTexture(s_AlphaTexProperty);
                 return CanvasRenderer.SharedUnclippedProperties(alwaysGamma, alpha8);
+            }
 
             var properties = cr.CanvasPropertiesMutable(alwaysGamma, drawSlot);
             bool mutated = false;

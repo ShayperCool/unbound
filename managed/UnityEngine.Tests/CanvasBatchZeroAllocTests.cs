@@ -439,7 +439,8 @@ namespace UnityEngine.Tests
             Assert.Equal(4f, (float)draws[0].Properties[s_SoftnessXId]);
             Assert.Same(alphaTex, draws[1].Properties[s_AlphaTexId]);
 
-            // Disabling clipping and clearing alpha texture returns both cleanly to shared immutable dict.
+            // Disabling clipping and clearing alpha texture returns both cleanly to shared immutable dict,
+            // and clears the stale _AlphaTex reference from crB.m_CanvasProperties so it is not retained.
             crA.DisableRectClipping();
             crB.DisableRectClipping();
             crB.SetAlphaTexture(null);
@@ -448,6 +449,8 @@ namespace UnityEngine.Tests
             Assert.Equal(3, draws.Count);
             Assert.Same(draws[0].Properties, draws[1].Properties);
             Assert.False(draws[1].Properties.ContainsKey(s_AlphaTexId));
+            Assert.False(crB.m_Slot0HasAlphaTex);
+            Assert.False(crB.m_CanvasProperties != null && crB.m_CanvasProperties.ContainsKey(s_AlphaTexId));
             Assert.Equal(float.NegativeInfinity, ((Vector4)draws[0].Properties[s_ClipRectId]).x);
             Assert.Equal(0f, (float)draws[0].Properties[s_SoftnessXId]);
         }
@@ -897,6 +900,121 @@ namespace UnityEngine.Tests
             Assert.NotEqual(cEarly.renderOrder, cLate.renderOrder);
             cEarly.sortingOrder = 60;
             Assert.True(cLate.renderOrder < cEarly.renderOrder);
+        }
+
+        [Fact]
+        public void ReviewRegressions_MultiRootReparent_DestroyedCameraSlot_AndTier2MultiMaterialTransitions()
+        {
+            var mat0 = CreateUiMaterial("Rev0", 3000);
+            var mat1 = CreateUiMaterial("Rev1", 3001);
+            var mat2 = CreateUiMaterial("Rev2", 3002);
+            var tempMat = CreateUiMaterial("RevTemp", 3003);
+            var quad = CreateQuadMesh(1, 20f, 20f);
+
+            // 1. Multi-root reparenting: RootA is first in s_Canvases; RootC (ScreenSpaceCamera) is reparented
+            // under RootB -> DriveRootRects must release RootC's driven rect AND clear RootC.m_DriveCamera.
+            var camGo = Track(new GameObject("RevCam"));
+            var cam = camGo.AddComponent<Camera>();
+            var tempCamGo = new GameObject("TempCam");
+            var tempCam = tempCamGo.AddComponent<Camera>();
+
+            var rootAGo = Track(new GameObject("RootA", typeof(RectTransform)));
+            var rootA = rootAGo.AddComponent<Canvas>();
+            rootA.renderMode = RenderMode.ScreenSpaceOverlay;
+
+            var rootBGo = Track(new GameObject("RootB", typeof(RectTransform)));
+            var rootB = rootBGo.AddComponent<Canvas>();
+            rootB.renderMode = RenderMode.ScreenSpaceOverlay;
+
+            var rootCGo = Track(new GameObject("RootC", typeof(RectTransform)));
+            var rootC = rootCGo.AddComponent<Canvas>();
+            rootC.renderMode = RenderMode.ScreenSpaceCamera;
+            rootC.worldCamera = tempCam;
+            rootC.planeDistance = 15f;
+
+            CanvasSystem.DriveRootRects();
+            var rootCRt = (RectTransform)rootCGo.transform;
+            Assert.Same(rootC, rootCRt.m_DrivenBy);
+            Assert.Same(tempCam, rootC.m_DriveCamera);
+
+            // Populate camera cache slot with tempCam, then destroy tempCam and query with cam.
+            _ = CanvasSystem.DrawnCameraCanvases(tempCam);
+            _ = rootC.renderOrder;
+            Object.DestroyImmediate(tempCamGo);
+            _ = CanvasSystem.DrawnCameraCanvases(cam);
+            // Verify s_CameraCacheSlots no longer retains destroyed tempCam.
+            var slotsField = typeof(CanvasSystem).GetField("s_CameraCacheSlots", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(slotsField);
+            var slots = (Array)slotsField.GetValue(null);
+            for (int i = 0; i < slots.Length; i++)
+            {
+                var slotObj = slots.GetValue(i);
+                var target = (Camera)slotObj.GetType().GetField("Target", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(slotObj);
+                Assert.False(ReferenceEquals(target, tempCam), "Destroyed camera was retained in s_CameraCacheSlots");
+            }
+
+            // Reparent RootC under RootB while RootA is first in s_Canvases.
+            rootCGo.transform.SetParent(rootBGo.transform, false);
+            CanvasSystem.DriveRootRects();
+            Assert.Null(rootCRt.m_DrivenBy);
+            Assert.Null(rootC.m_DriveCamera);
+            Assert.False(rootC.m_DriveCacheValid);
+
+            // 2. Tier 2 multi-material transitions (1 -> 2 -> 1) and destroyed material alongside cached siblings.
+            var e0Go = new GameObject("MM0", typeof(RectTransform), typeof(CanvasRenderer));
+            e0Go.transform.SetParent(rootAGo.transform, false);
+            var cr0 = e0Go.GetComponent<CanvasRenderer>();
+            cr0.SetMesh(quad);
+            cr0.SetMaterial(mat0, 0);
+
+            var e1Go = new GameObject("MM1", typeof(RectTransform), typeof(CanvasRenderer));
+            e1Go.transform.SetParent(rootAGo.transform, false);
+            var cr1 = e1Go.GetComponent<CanvasRenderer>();
+            cr1.SetMesh(quad);
+            cr1.SetMaterial(mat1, 0);
+
+            var e2Go = new GameObject("MM2", typeof(RectTransform), typeof(CanvasRenderer));
+            e2Go.transform.SetParent(rootAGo.transform, false);
+            var cr2 = e2Go.GetComponent<CanvasRenderer>();
+            cr2.SetMesh(quad);
+            cr2.SetMaterial(mat2, 0);
+
+            var draws = new List<FrameBuilder.DrawItem>();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Equal(3, draws.Count);
+            Assert.Equal(3000, draws[0].Queue);
+            Assert.Equal(3001, draws[1].Queue);
+            Assert.Equal(3002, draws[2].Queue);
+
+            // Transition cr0 from 1 material -> 2 materials while cr1 and cr2 stay cached.
+            cr0.materialCount = 2;
+            cr0.SetMaterial(mat0, 0);
+            cr0.SetMaterial(tempMat, 1);
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Equal(4, draws.Count);
+            Assert.Equal(3000, draws[0].Queue);
+            Assert.Equal(3003, draws[1].Queue);
+            Assert.Equal(3001, draws[2].Queue);
+            Assert.Equal(3002, draws[3].Queue);
+
+            // Destroy tempMat while cr0 holds it in slot 1 -> slot 1 is skipped, cr1 and cr2 stay aligned.
+            Object.DestroyImmediate(tempMat, true);
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Equal(3, draws.Count);
+            Assert.Equal(3000, draws[0].Queue);
+            Assert.Equal(3001, draws[1].Queue);
+            Assert.Equal(3002, draws[2].Queue);
+
+            // Transition cr0 back to 1 material -> single-draw caching resumes cleanly.
+            cr0.materialCount = 1;
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Equal(3, draws.Count);
+            Assert.Equal(3000, draws[0].Queue);
+            Assert.Equal(3001, draws[1].Queue);
+            Assert.Equal(3002, draws[2].Queue);
         }
     }
 }

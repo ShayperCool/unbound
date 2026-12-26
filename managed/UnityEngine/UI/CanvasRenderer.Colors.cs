@@ -248,7 +248,7 @@ namespace UnityEngine
             if (convertToLinear) tint = tint.linear;
 
             var source = srcMesh.m_Colors;
-            var colors = prepared.m_Colors ?? savedPreparedColors;
+            var colors = prepared.m_Colors != null && prepared.m_Colors.Length == count ? prepared.m_Colors : savedPreparedColors;
             bool colorsChanged = meshChanged || colors == null || colors.Length != count;
             if (colors == null || colors.Length != count) colors = count == 0 ? Array.Empty<Color32>() : new Color32[count];
 
