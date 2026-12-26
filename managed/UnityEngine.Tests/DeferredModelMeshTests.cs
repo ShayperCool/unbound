@@ -528,6 +528,42 @@ namespace UnityEngine.Tests
                     Assert.Equal(handle, mesh.Sync());
                     Assert.Equal(syncVersion, mesh.m_SyncVersion);
 
+                    // P1 regression guards: mutators and buffer/MeshData reads on a released standalone
+                    // mesh never segfault, throw IndexOutOfRangeException, or overwrite the GPU handle.
+                    mesh.MarkModified();
+                    mesh.subMeshCount = 1;
+                    mesh.indexFormat = IndexFormat.UInt32;
+                    mesh.boneWeights = new BoneWeight[4];
+                    mesh.SetIndexBufferParams(3, IndexFormat.UInt16);
+                    mesh.SetSubMesh(0, new SubMeshDescriptor(0, 3));
+                    Assert.Equal(handle, mesh.Sync());
+                    Assert.Equal(syncVersion, mesh.m_SyncVersion);
+                    Assert.Equal(expectedVertexCount, mesh.vertexCount);
+                    Assert.Equal(2, mesh.subMeshCount);
+                    Assert.Equal((0u, 3u, 0), mesh.UploadedIndexRange(0));
+                    Assert.Equal((3u, 3u, 0), mesh.UploadedIndexRange(1));
+                    Assert.Throws<InvalidOperationException>(() => mesh.GetVertexBuffer(0));
+                    Assert.Throws<InvalidOperationException>(() => mesh.GetIndexBuffer());
+                    Assert.Throws<InvalidOperationException>(() => Mesh.AllocateWritableMeshData(mesh));
+
+                    // Positive control 5: meshes configured with extra GraphicsBuffer targets retain
+                    // CPU arrays across UploadMeshData(true) so GetVertexBuffer/GetIndexBuffer work.
+                    var gfxTargetMesh = MakeProceduralMesh("StandaloneRawTarget");
+                    try
+                    {
+                        gfxTargetMesh.vertexBufferTarget |= GraphicsBuffer.Target.Raw;
+                        gfxTargetMesh.UploadMeshData(markNoLongerReadable: true);
+                        Assert.False(gfxTargetMesh.isReadable);
+                        Assert.False(gfxTargetMesh.m_CpuDataReleased);
+                        Assert.True(gfxTargetMesh.CpuGeometryBytes > 0);
+                        using var vb = gfxTargetMesh.GetVertexBuffer(0);
+                        Assert.NotNull(vb);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(gfxTargetMesh);
+                    }
+
                     // Clear(keepVertexLayout: true) resets released state while keeping the vertex layout.
                     mesh.Clear(true);
                     Assert.False(mesh.m_CpuDataReleased);
@@ -539,7 +575,7 @@ namespace UnityEngine.Tests
                     keepReadable.UploadMeshData(markNoLongerReadable: false);
                     Assert.True(keepReadable.isReadable);
                     Assert.False(keepReadable.m_CpuDataReleased);
-                    Assert.Equal(bytesBefore, keepReadable.CpuGeometryBytes);
+                    Assert.True(keepReadable.CpuGeometryBytes >= bytesBefore);
 
                     // Positive control 2: Skinned meshes retain CPU arrays for deformation.
                     skinned.boneWeights = new BoneWeight[4];

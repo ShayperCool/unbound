@@ -459,6 +459,8 @@ namespace UnityEngine
         internal void WriteVertices(ReadOnlySpan<byte> bytes, long offset, int stream)
         {
             EnsureModelLoaded();
+            if (m_CpuDataReleased)
+                throw new InvalidOperationException(NotReadable("vertices", name));
             Span<VertexAttributeDescriptor> descriptors = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
             var layout = descriptors.Slice(0, FillLayout(descriptors));
             Span<StreamAttribute> streamAttrs = stackalloc StreamAttribute[MaxVertexAttributes];
@@ -805,6 +807,7 @@ namespace UnityEngine
         public void SetIndexBufferParams(int indexCount, IndexFormat format)
         {
             if (indexCount < 0) throw new ArgumentException("Index count can not be negative", nameof(indexCount));
+            if (m_CpuDataReleased) return;
             var old = IndexBuffer();
             bool changed = indexCount != old.Length || format != m_IndexFormat;
             if (old.Length != indexCount)
@@ -944,6 +947,7 @@ namespace UnityEngine
         public void SetSubMesh(int index, SubMeshDescriptor desc, MeshUpdateFlags flags = MeshUpdateFlags.Default)
         {
             CheckSubmesh(index);
+            if (m_CpuDataReleased) return;
             var buffer = IndexBuffer();
             if (desc.indexStart < 0 || desc.indexCount < 0 || desc.indexStart + desc.indexCount > buffer.Length)
                 throw new ArgumentException($"Bad SubMesh index start/count (start:{desc.indexStart} count:{desc.indexCount} buffer:{buffer.Length})");

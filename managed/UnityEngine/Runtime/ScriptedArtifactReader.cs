@@ -1125,7 +1125,7 @@ namespace Unbound.Runtime
             mesh.m_Dirty = true;
             mesh.m_PositionsVersion++;
             mesh.m_IndicesVersion++;
-            if (!isReadable) mesh.UploadMeshData(true);
+            mesh.SetReadableQuietly(isReadable);
             return mesh;
         }
 

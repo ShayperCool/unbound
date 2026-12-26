@@ -276,7 +276,8 @@ namespace UnityEngine
             m_ReleasedChannels = 0;
         }
 
-        /// <summary>Total bytes currently held in managed CPU vertex and index arrays.</summary>
+        /// <summary>Total bytes currently held in managed CPU vertex, index, and cached render-color
+        /// upload arrays.</summary>
         internal long CpuGeometryBytes
         {
             get
@@ -291,9 +292,12 @@ namespace UnityEngine
                     total += (long)m_SubMeshes[i].Indices.Length * 4;
                 if (m_IndexBuffer != null) total += (long)m_IndexBuffer.Length * 4;
                 if (m_CachedFlatTriangles != null) total += (long)m_CachedFlatTriangles.Length * 4;
+                total += RenderColorsCacheBytes;
                 return total;
             }
         }
+
+        internal void SetReadableQuietly(bool readable) => m_IsReadable = readable;
 
         /// <summary>Whether scripts may read the data (the renderer and the engine's own systems
         /// always can).</summary>
@@ -564,7 +568,7 @@ namespace UnityEngine
             get => m_IndexFormat;
             set
             {
-                if (value == m_IndexFormat) return;
+                if (value == m_IndexFormat || m_CpuDataReleased) return;
                 EnsureModelLoaded();
                 m_IndexFormat = value;
                 m_SubMeshes.Clear();
@@ -591,6 +595,7 @@ namespace UnityEngine
                     Debug.LogError("subMeshCount can't be set to negative value");
                     return;
                 }
+                if (m_CpuDataReleased) return;
                 EnsureModelLoaded();
                 while (m_SubMeshes.Count < value) m_SubMeshes.Add(new SubMesh());
                 while (m_SubMeshes.Count > value) m_SubMeshes.RemoveAt(m_SubMeshes.Count - 1);
@@ -1688,6 +1693,7 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("SetBoneWeightsImpl");
+                if (m_CpuDataReleased) return;
                 EnsureModelLoaded();
                 SetLegacyBoneWeights(value);
             }
@@ -2114,7 +2120,11 @@ namespace UnityEngine
         [Unbound.EditorFaithful("no-op is equivalent: a buffer usage hint for frequent updates; the mesh draws the same")]
         public void MarkDynamic() { }
 
-        public void MarkModified() => Changed();
+        public void MarkModified()
+        {
+            if (m_CpuDataReleased) return;
+            Changed();
+        }
 
         [Unbound.EditorFaithful("no-op is equivalent for drawing: Unity only reorders indices/vertices for the GPU cache; the mesh draws the same")]
         public void Optimize() { }
@@ -2152,7 +2162,9 @@ namespace UnityEngine
             && m_BlendShapes.Count == 0
             && m_NativeSkinSourceId == 0
             && !m_NativeSkinReadbackPending
-            && !HasGraphicsBufferSync;
+            && !HasGraphicsBufferSync
+            && m_VertexBufferTarget == GraphicsBuffer.Target.Vertex
+            && m_IndexBufferTarget == GraphicsBuffer.Target.Index;
 
         int CurrentChannelMask()
         {
@@ -2216,6 +2228,7 @@ namespace UnityEngine
             m_SpareSubMeshes = null;
             m_CachedFloatColorBytes = null;
             m_CachedFloatColorChannel = null;
+            ClearRenderColorsCache();
             for (int i = 0; i < m_SubMeshes.Count; i++)
                 m_SubMeshes[i].CachedIndices = null;
         }
@@ -2486,6 +2499,14 @@ namespace UnityEngine
         {
             if (!m_Dirty && m_Handle != 0 && !HasGraphicsBufferSync)
                 return m_Handle;
+            if (m_CpuDataReleased)
+            {
+                // Geometry was already uploaded before CPU arrays were released; never overwrite
+                // the live GPU mesh with empty arrays or index into cleared submesh arrays.
+                m_Dirty = false;
+                m_DeformedOnlyDirty = false;
+                return m_Handle;
+            }
             bool reDehydrateDeferredAfterUpload = false;
             int savedDeferredVertexCount = 0;
             int savedDeferredChannels = 0;

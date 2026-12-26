@@ -126,6 +126,8 @@ namespace UnityEngine
             internal void Update(Mesh mesh, bool updateVertices = true, bool updateIndices = true)
             {
                 mesh.EnsureModelLoaded();
+                if (mesh.m_CpuDataReleased)
+                    throw new InvalidOperationException(Mesh.NotReadable("MeshData", mesh.name));
                 Span<VertexAttributeDescriptor> attributes = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
                 int count = mesh.FillLayout(attributes);
                 bool layoutChanged = !attributes.Slice(0, count).SequenceEqual(Layout);

@@ -248,6 +248,20 @@ namespace UnityEngine
         VertexAttributeDescriptor m_RenderColorsRawDescriptor;
         int m_RenderColorsRawCount = -1;
 
+        internal long RenderColorsCacheBytes =>
+            (m_RenderColors != null ? (long)m_RenderColors.Length * 16 : 0)
+            + (m_RenderColorsFrom != null ? (long)m_RenderColorsFrom.Length * 4 : 0)
+            + (m_RenderColorsRawFrom?.LongLength ?? 0);
+
+        void ClearRenderColorsCache()
+        {
+            m_RenderColors = null;
+            m_RenderColorsFrom = null;
+            m_RenderColorsCount = -1;
+            m_RenderColorsRawFrom = null;
+            m_RenderColorsRawCount = -1;
+        }
+
         // Keep floating-point and HDR vertex colors intact when uploading the draw layout.
         internal Vector4[] RenderColors()
         {
