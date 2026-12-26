@@ -867,6 +867,43 @@ mod android_impl {
         }
     }
 
+    pub(super) fn query_internet_reachability_impl() -> Option<i32> {
+        let env = current_env()?;
+        let activity = current_activity_ptr() as jobject;
+        if activity.is_null() {
+            return None;
+        }
+        unsafe {
+            let cls = env_fn!(env, GetObjectClass)(env, activity);
+            if cls.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                return None;
+            }
+            let mid = env_fn!(env, GetMethodID)(
+                env,
+                cls,
+                c"getInternetReachability".as_ptr(),
+                c"()I".as_ptr(),
+            );
+            if mid.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                env_fn!(env, DeleteLocalRef)(env, cls);
+                return None;
+            }
+            let code = env_fn!(env, CallIntMethod)(env, activity, mid);
+            let threw = env_fn!(env, ExceptionCheck)(env) != 0;
+            if threw {
+                env_fn!(env, ExceptionClear)(env);
+            }
+            env_fn!(env, DeleteLocalRef)(env, cls);
+            (!threw).then_some(code as i32)
+        }
+    }
+
     /// Prepares an `android.os.Looper` on the current thread if none is attached yet, matching
     /// Unity's main thread so Android Java plugins invoked from C# can construct `Handler`s.
     pub(super) fn ensure_looper_prepared_impl() -> bool {
@@ -2169,6 +2206,40 @@ pub fn load_native_library_via_java(_so_name: &str) -> bool {
     false
 }
 
+/// Unity `NetworkReachability.NotReachable` (0).
+pub const NETWORK_REACHABILITY_NOT_REACHABLE: i32 = 0;
+/// Unity `NetworkReachability.ReachableViaCarrierDataNetwork` (1).
+pub const NETWORK_REACHABILITY_CARRIER_DATA: i32 = 1;
+/// Unity `NetworkReachability.ReachableViaLocalAreaNetwork` (2).
+pub const NETWORK_REACHABILITY_LOCAL_AREA: i32 = 2;
+
+/// Maps the integer returned by `UnityPlayerActivity.getInternetReachability()` into a valid
+/// Unity `NetworkReachability` enum value (`0`, `1`, or `2`), falling back to
+/// `ReachableViaLocalAreaNetwork` (`2`) for out-of-range values.
+pub fn map_internet_reachability_code(code: i32) -> i32 {
+    match code {
+        NETWORK_REACHABILITY_NOT_REACHABLE => NETWORK_REACHABILITY_NOT_REACHABLE,
+        NETWORK_REACHABILITY_CARRIER_DATA => NETWORK_REACHABILITY_CARRIER_DATA,
+        NETWORK_REACHABILITY_LOCAL_AREA => NETWORK_REACHABILITY_LOCAL_AREA,
+        _ => NETWORK_REACHABILITY_LOCAL_AREA,
+    }
+}
+
+/// Queries Android `ConnectivityManager` via `UnityPlayerActivity.getInternetReachability()`
+/// without allocating managed JNI wrapper objects.
+#[cfg(target_os = "android")]
+pub fn get_internet_reachability() -> i32 {
+    android_impl::query_internet_reachability_impl().map_or(
+        NETWORK_REACHABILITY_LOCAL_AREA,
+        map_internet_reachability_code,
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn get_internet_reachability() -> i32 {
+    NETWORK_REACHABILITY_LOCAL_AREA
+}
+
 /// Triggers Android device vibration via `UnityPlayerActivity.vibrateDevice(long)` (for `Handheld.Vibrate()`).
 #[cfg(target_os = "android")]
 pub fn vibrate_device(duration_ms: i64) -> bool {
@@ -2340,5 +2411,34 @@ mod tests {
         );
         assert_eq!(system_library_name("lib.so"), None);
         assert_eq!(system_library_name("foo.so"), None);
+    }
+
+    #[test]
+    fn internet_reachability_code_mapping_covers_all_unity_states_and_fallback() {
+        assert_eq!(
+            map_internet_reachability_code(0),
+            NETWORK_REACHABILITY_NOT_REACHABLE
+        );
+        assert_eq!(
+            map_internet_reachability_code(1),
+            NETWORK_REACHABILITY_CARRIER_DATA
+        );
+        assert_eq!(
+            map_internet_reachability_code(2),
+            NETWORK_REACHABILITY_LOCAL_AREA
+        );
+        // Out-of-range / error codes fall back to ReachableViaLocalAreaNetwork (2).
+        assert_eq!(
+            map_internet_reachability_code(-1),
+            NETWORK_REACHABILITY_LOCAL_AREA
+        );
+        assert_eq!(
+            map_internet_reachability_code(99),
+            NETWORK_REACHABILITY_LOCAL_AREA
+        );
+        assert_eq!(
+            crate::managed_host::unbound_android_internet_reachability(),
+            NETWORK_REACHABILITY_LOCAL_AREA
+        );
     }
 }

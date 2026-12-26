@@ -135,6 +135,11 @@ pub extern "C" fn unbound_android_vibrate() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_internet_reachability() -> i32 {
+    crate::jni_bridge::get_internet_reachability()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_register_lifecycle_callback(
     callback: Option<AndroidLifecycleCallback>,
 ) {

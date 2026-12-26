@@ -298,6 +298,9 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_vibrate", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeVibrate();
 
+    [DllImport(Lib, EntryPoint = "unbound_android_internet_reachability", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeGetInternetReachability();
+
     [DllImport(Lib, EntryPoint = "unbound_android_register_lifecycle_callback", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeRegisterLifecycleCallback(delegate* unmanaged<int, int, IntPtr, void> cb);
 
@@ -1197,7 +1200,6 @@ public static unsafe class AndroidEntry
 
     static long s_CachedReachabilityTicks = long.MinValue;
     static int s_CachedReachability = (int)NetworkReachability.ReachableViaLocalAreaNetwork;
-    static AndroidJavaClass? s_UnityPlayerClass;
 
     static NetworkReachability QueryAndroidInternetReachability()
     {
@@ -1207,11 +1209,7 @@ public static unsafe class AndroidEntry
             return (NetworkReachability)System.Threading.Volatile.Read(ref s_CachedReachability);
         try
         {
-            s_UnityPlayerClass ??= new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-            using var activity = s_UnityPlayerClass.GetStatic<AndroidJavaObject>("currentActivity");
-            if (activity == null)
-                return (NetworkReachability)System.Threading.Volatile.Read(ref s_CachedReachability);
-            int code = activity.Call<int>("getInternetReachability");
+            int code = NativeGetInternetReachability();
             var reachability = code switch
             {
                 0 => NetworkReachability.NotReachable,
@@ -1237,8 +1235,6 @@ public static unsafe class AndroidEntry
         if (!s_Initialized) return;
         Application.TargetFrameRateChanged = null;
         Application.InternetReachabilityProvider = null;
-        s_UnityPlayerClass?.Dispose();
-        s_UnityPlayerClass = null;
         System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, long.MinValue);
         try
         {

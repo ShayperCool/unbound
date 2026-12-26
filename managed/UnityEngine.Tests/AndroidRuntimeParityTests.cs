@@ -883,10 +883,19 @@ public static class HashShimProbe
             var prev = Application.InternetReachabilityProvider;
             try
             {
+                // Unset provider falls back to ReachableViaLocalAreaNetwork (desktop/default).
+                Application.InternetReachabilityProvider = null;
+                Assert.Equal(NetworkReachability.ReachableViaLocalAreaNetwork, Application.internetReachability);
+
+                // All three Unity NetworkReachability states propagate from the Android provider.
                 Application.InternetReachabilityProvider = () => NetworkReachability.NotReachable;
                 Assert.Equal(NetworkReachability.NotReachable, Application.internetReachability);
+
                 Application.InternetReachabilityProvider = () => NetworkReachability.ReachableViaCarrierDataNetwork;
                 Assert.Equal(NetworkReachability.ReachableViaCarrierDataNetwork, Application.internetReachability);
+
+                Application.InternetReachabilityProvider = () => NetworkReachability.ReachableViaLocalAreaNetwork;
+                Assert.Equal(NetworkReachability.ReachableViaLocalAreaNetwork, Application.internetReachability);
             }
             finally
             {

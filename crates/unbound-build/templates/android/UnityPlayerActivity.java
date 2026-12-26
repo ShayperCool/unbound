@@ -13,6 +13,7 @@ import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -586,6 +587,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
      * Queries Android ConnectivityManager for Unity's Application.internetReachability enum:
      * 0 = NotReachable, 1 = ReachableViaCarrierDataNetwork, 2 = ReachableViaLocalAreaNetwork.
      */
+    @SuppressWarnings("deprecation")
     public int getInternetReachability() {
         try {
             ConnectivityManager cm =
@@ -611,6 +613,18 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                     return 1;
                 }
                 return 2;
+            }
+            NetworkInfo activeInfo = cm.getActiveNetworkInfo();
+            if (activeInfo == null || !activeInfo.isConnected()) {
+                return 0;
+            }
+            int type = activeInfo.getType();
+            if (type == ConnectivityManager.TYPE_WIFI
+                    || type == ConnectivityManager.TYPE_ETHERNET) {
+                return 2;
+            }
+            if (type == ConnectivityManager.TYPE_MOBILE) {
+                return 1;
             }
             return 2;
         } catch (SecurityException ignored) {

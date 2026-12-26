@@ -6057,6 +6057,14 @@ android {
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("PixelFormat.RGB_565"),
             "UnityPlayerActivity.java must read unity.use-32-bit-display-buffer and configure Window PixelFormat.RGBA_8888 / RGB_565"
         );
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA.contains("public int getInternetReachability()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("NET_CAPABILITY_INTERNET")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("TRANSPORT_CELLULAR")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("getActiveNetworkInfo()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("catch (SecurityException"),
+            "UnityPlayerActivity.java must implement getInternetReachability() for API 23+, legacy API < 23, and SecurityException"
+        );
     }
 
     #[test]
