@@ -188,15 +188,22 @@ namespace Unbound.Tests
             Assert.Equal(Sorted(expected), Differences("Vulkan", "unity-6000.0.71f1/caps-vulkan.jsonl", ColorSpace.Gamma));
         }
 
+        static readonly string[] s_GpuIdentity =
+        {
+            "graphicsDeviceVendor",
+            "graphicsDeviceVersion",
+            "graphicsDeviceVendorID",
+            "graphicsDeviceID",
+        };
+
         /// <summary>Every SystemInfo property a device's Editor recorded (`device-*.jsonl`: the ones
         /// the machine decides are not recorded) against Unbound's answers on that device, as the
-        /// differences "name: Editor -> Unbound". The GPU's own strings and ids are read from the
-        /// device and the OS family is the host's, so they are compared on the device's own OS
-        /// only.</summary>
-        List<string> SystemInfoDifferences(string device, string reference, bool hostOs)
+        /// differences "name: Editor -> Unbound". The OS family is compared on the device's own OS;
+        /// hardware-specific GPU vendor/version/PCI ids are compared only when requested (when the
+        /// host GPU matches the reference device, or under an explicit GPU override).</summary>
+        List<string> SystemInfoDifferences(string device, string reference, bool hostOs, bool compareGpuIdentity)
         {
             var editor = Read(Reference(reference));
-            var identity = new[] { "graphicsDeviceVendor", "graphicsDeviceVersion", "graphicsDeviceVendorID", "graphicsDeviceID", "operatingSystemFamily" };
             var previous = GraphicsDeviceProfile.Current;
             var differences = new List<string>();
             try
@@ -206,7 +213,8 @@ namespace Unbound.Tests
                 {
                     if (!key.StartsWith("SystemInfo.", StringComparison.Ordinal)) continue;
                     var name = key.Substring("SystemInfo.".Length);
-                    if (!hostOs && Array.IndexOf(identity, name) >= 0) continue;
+                    if (!hostOs && name == "operatingSystemFamily") continue;
+                    if (!compareGpuIdentity && Array.IndexOf(s_GpuIdentity, name) >= 0) continue;
                     var property = typeof(SystemInfo).GetProperty(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
                     string value;
                     try { value = Convert.ToString(property.GetValue(null), System.Globalization.CultureInfo.InvariantCulture); }
@@ -222,6 +230,67 @@ namespace Unbound.Tests
             return Sorted(differences);
         }
 
+        static void AssertLinuxGpuIdentity(string device, MachineIdentity.Gpu gpu)
+        {
+            var previous = GraphicsDeviceProfile.Current;
+            try
+            {
+                GraphicsDeviceProfile.Select(device);
+                if (gpu == null)
+                {
+                    Assert.Equal("Unbound", SystemInfo.graphicsDeviceVendor);
+                    Assert.Equal(device == "Vulkan" ? "Vulkan 1.1.0 (Unbound)" : "OpenGL 4.5.0 (Unbound)", SystemInfo.graphicsDeviceVersion);
+                    Assert.Equal(0, SystemInfo.graphicsDeviceVendorID);
+                    Assert.Equal(0, SystemInfo.graphicsDeviceID);
+                    Assert.Equal("Unbound wgpu", SystemInfo.graphicsDeviceName);
+                    Assert.Equal(0, SystemInfo.graphicsMemorySize);
+                    return;
+                }
+                Assert.False(string.IsNullOrWhiteSpace(gpu.Name));
+                Assert.False(string.IsNullOrWhiteSpace(gpu.Vendor));
+                Assert.NotEqual("Unbound", gpu.Vendor);
+                Assert.Equal(gpu.Name, SystemInfo.graphicsDeviceName);
+                Assert.Equal(gpu.Vendor, SystemInfo.graphicsDeviceVendor);
+                Assert.Equal(gpu.Version, SystemInfo.graphicsDeviceVersion);
+                Assert.Equal(gpu.VendorId, SystemInfo.graphicsDeviceVendorID);
+                Assert.Equal(gpu.DeviceId, SystemInfo.graphicsDeviceID);
+                Assert.Equal(gpu.MemoryMb, SystemInfo.graphicsMemorySize);
+                if (device == "Vulkan")
+                {
+                    Assert.StartsWith("Vulkan 1.1.0 [", SystemInfo.graphicsDeviceVersion, StringComparison.Ordinal);
+                    Assert.EndsWith(")]", SystemInfo.graphicsDeviceVersion, StringComparison.Ordinal);
+                    if (gpu.VendorId == 0x10de)
+                    {
+                        Assert.Equal("NVIDIA", SystemInfo.graphicsDeviceVendor);
+                        Assert.NotEqual(0, SystemInfo.graphicsDeviceID);
+                    }
+                }
+                else
+                {
+                    Assert.StartsWith("OpenGL ", SystemInfo.graphicsDeviceVersion, StringComparison.Ordinal);
+                    Assert.DoesNotContain("(Unbound)", SystemInfo.graphicsDeviceVersion, StringComparison.Ordinal);
+                    if (gpu.VendorId == 0x10de && gpu.Version.Contains("NVIDIA", StringComparison.Ordinal))
+                    {
+                        Assert.Equal("NVIDIA Corporation", SystemInfo.graphicsDeviceVendor);
+                        Assert.NotEqual(0, SystemInfo.graphicsDeviceID);
+                    }
+                }
+            }
+            finally
+            {
+                GraphicsDeviceProfile.Select(previous.Type.ToString());
+            }
+        }
+
+        void VerifyLinuxDeviceSystemInfo(string device, string reference)
+        {
+            var expected = LinuxSystemInfoResiduals(device);
+            bool hostLinux = OperatingSystem.IsLinux();
+            Assert.Equal(Sorted(expected), SystemInfoDifferences(device, reference, hostLinux, compareGpuIdentity: false));
+            if (hostLinux)
+                AssertLinuxGpuIdentity(device, GraphicsDeviceProfile.Named(device).Identity);
+        }
+
         [Fact]
         public void MetalSystemInfoAsTheMacEditor()
         {
@@ -233,19 +302,94 @@ namespace Unbound.Tests
             };
             expected.AddRange(s_NotDrawn);
             expected.AddRange(s_MetalNotDrawn);
-            Assert.Equal(Sorted(expected), SystemInfoDifferences("Metal", "unity-6000.0.71f1/device-metal.jsonl", OperatingSystem.IsMacOS()));
+            bool hostMac = OperatingSystem.IsMacOS();
+            bool hasMetalGpu = hostMac && GraphicsDeviceProfile.Metal.Identity != null;
+            Assert.Equal(Sorted(expected), SystemInfoDifferences("Metal", "unity-6000.0.71f1/device-metal.jsonl", hostMac, hasMetalGpu));
         }
 
         /// <summary>The Linux Editor's OpenGL Core and Vulkan devices (`device-opengl.jsonl`,
         /// `device-vulkan.jsonl`, NVIDIA RTX 4060): what differs is what Unbound's renderer does not
-        /// do, and Vulkan's dynamic resolution, whose scaling is unmeasured (a stub).</summary>
+        /// do. Hardware-specific GPU identity (vendor, driver version, PCI ids) is verified against
+        /// the live host GPU when present and against Unbound's placeholders on headless runners
+        /// without a GPU.</summary>
         [Fact]
         public void LinuxSystemInfoAsTheLinuxEditor()
         {
-            var expected = LinuxSystemInfoResiduals("OpenGLCore");
-            Assert.Equal(Sorted(expected), SystemInfoDifferences("OpenGLCore", "unity-6000.0.71f1/device-opengl.jsonl", OperatingSystem.IsLinux()));
-            expected = LinuxSystemInfoResiduals("Vulkan");
-            Assert.Equal(Sorted(expected), SystemInfoDifferences("Vulkan", "unity-6000.0.71f1/device-vulkan.jsonl", OperatingSystem.IsLinux()));
+            VerifyLinuxDeviceSystemInfo("OpenGLCore", "unity-6000.0.71f1/device-opengl.jsonl");
+            VerifyLinuxDeviceSystemInfo("Vulkan", "unity-6000.0.71f1/device-vulkan.jsonl");
+        }
+
+        /// <summary>Verifies both headless no-GPU fallback placeholders and live NVIDIA GPU
+        /// identity parity against the Linux Editor references on every host OS.</summary>
+        [Fact]
+        public void LinuxSystemInfoHandlesHeadlessFallbackAndLiveGpuIdentity()
+        {
+            var prev = MachineIdentity.s_GpuOverrideForTests;
+            try
+            {
+                // Headless runner with no EGL/Vulkan GPU: placeholders are returned, while all
+                // capability properties still match the Linux Editor references.
+                MachineIdentity.s_GpuOverrideForTests = _ => null;
+                foreach (var (device, reference) in new[]
+                {
+                    ("OpenGLCore", "unity-6000.0.71f1/device-opengl.jsonl"),
+                    ("Vulkan", "unity-6000.0.71f1/device-vulkan.jsonl"),
+                })
+                {
+                    AssertLinuxGpuIdentity(device, null);
+                    var expected = LinuxSystemInfoResiduals(device);
+                    Assert.Equal(Sorted(expected), SystemInfoDifferences(device, reference, OperatingSystem.IsLinux(), compareGpuIdentity: false));
+                    // Control: enabling GPU identity comparison against the RTX 4060 reference
+                    // catches all 4 placeholder mismatches.
+                    var withGpuDiffs = SystemInfoDifferences(device, reference, OperatingSystem.IsLinux(), compareGpuIdentity: true);
+                    Assert.Equal(expected.Count + s_GpuIdentity.Length, withGpuDiffs.Count);
+                }
+
+                // Live NVIDIA GPU matching the Linux Editor reference: zero GPU identity diffs.
+                var referenceGlGpu = new MachineIdentity.Gpu
+                {
+                    Name = "NVIDIA GeForce RTX 4060/PCIe/SSE2",
+                    Vendor = "NVIDIA Corporation",
+                    Version = "OpenGL 4.5.0 NVIDIA 580.178.04",
+                    VendorId = 4318,
+                    DeviceId = 10370,
+                    MemoryMb = 8192,
+                };
+                var referenceVkGpu = new MachineIdentity.Gpu
+                {
+                    Name = "NVIDIA GeForce RTX 4060",
+                    Vendor = "NVIDIA",
+                    Version = "Vulkan 1.1.0 [580.712.256 (0x912c8100)]",
+                    VendorId = 4318,
+                    DeviceId = 10370,
+                    MemoryMb = 8192,
+                };
+                MachineIdentity.s_GpuOverrideForTests = type => type == GraphicsDeviceType.Vulkan ? referenceVkGpu : referenceGlGpu;
+                AssertLinuxGpuIdentity("OpenGLCore", referenceGlGpu);
+                AssertLinuxGpuIdentity("Vulkan", referenceVkGpu);
+                Assert.Equal(Sorted(LinuxSystemInfoResiduals("OpenGLCore")),
+                    SystemInfoDifferences("OpenGLCore", "unity-6000.0.71f1/device-opengl.jsonl", OperatingSystem.IsLinux(), compareGpuIdentity: true));
+                Assert.Equal(Sorted(LinuxSystemInfoResiduals("Vulkan")),
+                    SystemInfoDifferences("Vulkan", "unity-6000.0.71f1/device-vulkan.jsonl", OperatingSystem.IsLinux(), compareGpuIdentity: true));
+
+                // Control: another real GPU / driver version passes live GPU identity checks without
+                // falling back to placeholders.
+                var otherVkGpu = new MachineIdentity.Gpu
+                {
+                    Name = "AMD Radeon RX 7900 XT",
+                    Vendor = "ATI",
+                    Version = "Vulkan 1.1.0 [24.2.1 (0x06002001)]",
+                    VendorId = 0x1002,
+                    DeviceId = 0x744c,
+                    MemoryMb = 20480,
+                };
+                MachineIdentity.s_GpuOverrideForTests = _ => otherVkGpu;
+                AssertLinuxGpuIdentity("Vulkan", otherVkGpu);
+            }
+            finally
+            {
+                MachineIdentity.s_GpuOverrideForTests = prev;
+            }
         }
 
         /// <summary>maxGraphicsBufferSize on Metal is the device's maxBufferLength (the macOS

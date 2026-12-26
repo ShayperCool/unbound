@@ -38,6 +38,7 @@ namespace Unbound.Runtime
         }
 
         internal static Func<string, string, string> s_MacHostCallForTests;
+        internal static Func<UnityEngine.Rendering.GraphicsDeviceType, Gpu> s_GpuOverrideForTests;
         static readonly object s_MacHostLock = new object();
         static bool s_MacHostLoaded;
         static MacHostInfo s_MacHost;
@@ -97,6 +98,7 @@ namespace Unbound.Runtime
         {
             get
             {
+                if (s_GpuOverrideForTests != null) return s_GpuOverrideForTests(GraphicsDeviceProfile.Current.Type);
                 if (s_AndroidGpu != null) return s_AndroidGpu;
                 if (Compat.MacSystemInfoMeasured && s_MacHostCallForTests != null)
                     return MacHost?.Metal;
