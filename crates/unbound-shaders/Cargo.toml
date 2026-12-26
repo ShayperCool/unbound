@@ -26,4 +26,5 @@ naga = { version = "30", features = ["spv-in", "wgsl-out", "wgsl-in"], optional 
 shaderc = { version = "0.10", optional = true }
 
 [dev-dependencies]
+naga = { version = "30", features = ["glsl-out", "wgsl-in"] }
 tracing-subscriber.workspace = true

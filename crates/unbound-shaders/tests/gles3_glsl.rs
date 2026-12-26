@@ -1,0 +1,331 @@
+use std::path::PathBuf;
+
+use unbound_shaders::compute::ComputeProgram;
+use unbound_shaders::{Program, Settings, ShaderCompiler};
+
+fn wgsl_to_gles300(
+    wgsl: &str,
+    stage: naga::ShaderStage,
+    entry_point: &str,
+) -> Result<String, String> {
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|e| format!("wgsl parse: {}", e.emit_to_string(wgsl)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| format!("naga validate: {e}"))?;
+
+    let options = naga::back::glsl::Options {
+        version: naga::back::glsl::Version::Embedded {
+            version: 300,
+            is_webgl: false,
+        },
+        writer_flags: naga::back::glsl::WriterFlags::ADJUST_COORDINATE_SPACE
+            | naga::back::glsl::WriterFlags::FORCE_POINT_SIZE,
+        ..Default::default()
+    };
+    let pipeline_options = naga::back::glsl::PipelineOptions {
+        shader_stage: stage,
+        entry_point: entry_point.to_string(),
+        multiview: None,
+    };
+    let policies = naga::proc::BoundsCheckPolicies {
+        index: naga::proc::BoundsCheckPolicy::Unchecked,
+        buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+        image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+        binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+    };
+    let mut output = String::new();
+    let mut writer = naga::back::glsl::Writer::new(
+        &mut output,
+        &module,
+        &info,
+        &options,
+        &pipeline_options,
+        policies,
+    )
+    .map_err(|e| format!("glsl writer new: {e}"))?;
+    writer
+        .write()
+        .map_err(|e| format!("glsl writer write: {e}"))?;
+    Ok(output)
+}
+
+/// Checks that no `mix(...)` call in GLSL ES 3.00 passes an integer or boolean vector
+/// (`mix(ivecN, ...)`, `mix(uvecN, ...)`, `mix(bvecN, ...)`), which GLSL ES 3.00 lacks.
+fn assert_no_nonfloat_vector_mix_in_gles300(glsl: &str) {
+    for (idx, line) in glsl.lines().enumerate() {
+        let mut rest = line;
+        while let Some(pos) = rest.find("mix(") {
+            let after = &rest[pos + 4..];
+            // Inspect the first argument prefix of this `mix(` call.
+            let trimmed = after.trim_start();
+            assert!(
+                !(trimmed.starts_with("ivec")
+                    || trimmed.starts_with("uvec")
+                    || trimmed.starts_with("bvec")),
+                "invalid GLSL ES 3.00 non-float vector mix on line {}: {line}\nfull GLSL:\n{glsl}",
+                idx + 1,
+            );
+            rest = after;
+        }
+    }
+}
+
+/// Checks that a compiled WGSL module has zero vector-condition `Expression::Select` on
+/// non-float (`Sint`, `Uint`, `Bool`) vector types.
+fn assert_no_nonfloat_vector_select_in_wgsl(wgsl: &str) {
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .unwrap_or_else(|e| panic!("wgsl parse failed: {}", e.emit_to_string(wgsl)));
+    let check_fn = |name: &str, f: &naga::Function| {
+        let mut typifier = naga::front::Typifier::new();
+        let ctx =
+            naga::proc::ResolveContext::with_locals(&module, &f.local_variables, &f.arguments);
+        if let Some((last, _)) = f.expressions.iter().next_back() {
+            typifier.grow(last, &f.expressions, &ctx).unwrap();
+        }
+        for (_, expr) in f.expressions.iter() {
+            if let naga::Expression::Select {
+                condition, accept, ..
+            } = *expr
+                && matches!(
+                    *typifier.get(condition, &module.types),
+                    naga::TypeInner::Vector { .. }
+                )
+                && let naga::TypeInner::Vector { scalar, .. } = *typifier.get(accept, &module.types)
+            {
+                assert_eq!(
+                    scalar.kind,
+                    naga::ScalarKind::Float,
+                    "function `{name}` still contains non-float vector select ({scalar:?}) in WGSL:\n{wgsl}"
+                );
+            }
+        }
+    };
+    for (_, f) in module.functions.iter() {
+        check_fn(f.name.as_deref().unwrap_or("<anon>"), f);
+    }
+    for ep in &module.entry_points {
+        check_fn(&ep.name, &ep.function);
+    }
+}
+
+fn compile_hlsl(source: &str) -> std::sync::Arc<unbound_shaders::Compiled> {
+    let mut compiler = ShaderCompiler::new(Settings {
+        device: unbound_graphics::GraphicsDevice::OpenGLCore,
+        opengl_shading_language: false,
+        ..Settings::default()
+    })
+    .unwrap();
+    let prog = Program {
+        file: PathBuf::from("synthetic.shader"),
+        source: source.to_string(),
+        cg: false,
+        light_mode: None,
+    };
+    compiler
+        .compile(&prog, &[], false)
+        .expect("synthetic HLSL must compile")
+}
+
+#[test]
+fn bool_vector_int_arithmetic_lowers_cleanly_for_gles300() {
+    // Reproduces HLSL `(1 - b) * v` with `bool4 b`, which glslang lowers to
+    // `OpSelect %v4int %b %v4int_1 %v4int_0` followed by `OpISub` and `OpConvertSToF`.
+    // Without vector-select lowering, Naga's GLSL backend emits
+    // `ivec4(1, 1, 1, 1) - mix(ivec4(0, 0, 0, 0), ivec4(1, 1, 1, 1), b)`,
+    // which fails compilation on GLSL ES 3.00.
+    let hlsl = r#"
+#pragma vertex vert
+#pragma fragment frag
+
+float4 _Radius;
+float2 _Size;
+
+struct v2f {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+v2f vert(float4 pos : POSITION, float2 uv : TEXCOORD0) {
+    v2f o;
+    o.pos = pos;
+    o.uv = uv;
+    return o;
+}
+
+float eval_mask(float2 pos, float4 r, float2 wh) {
+    float4 p = float4(pos, wh.x - pos.x, wh.y - pos.y);
+    float v = min(min(min(p.x, p.y), p.z), p.w);
+    bool4 b = bool4(all(p.xw < r.x), all(p.zw < r.y), all(p.zy < r.z), all(p.xy < r.w));
+    float4 vis = r - float4(length(p.xw - r.x), length(p.zw - r.y), length(p.zy - r.z), length(p.xy - r.w));
+    float4 foo = min(b * max(vis, 0.0), v) + (1 - b) * v;
+    return min(min(min(foo.x, foo.y), foo.z), foo.w);
+}
+
+float4 frag(v2f i) : SV_Target {
+    float v = eval_mask(i.uv * _Size, _Radius, _Size);
+    return float4(v, v, v, 1.0);
+}
+"#;
+    let compiled = compile_hlsl(hlsl);
+    assert_no_nonfloat_vector_select_in_wgsl(&compiled.fragment);
+    let glsl = wgsl_to_gles300(
+        &compiled.fragment,
+        naga::ShaderStage::Fragment,
+        &compiled.fragment_entry,
+    )
+    .expect("fragment WGSL must emit GLSL ES 3.00");
+    assert_no_nonfloat_vector_mix_in_gles300(&glsl);
+    assert!(
+        glsl.contains("ivec4(("),
+        "expected component-wise scalar ternary inside ivec4 constructor:\n{glsl}"
+    );
+}
+
+#[test]
+fn int_uint_bool_vector_ternary_all_widths_lower_for_gles300() {
+    // Covers int2/3/4, uint2/3/4, bool2/3/4 vector-condition selects and nested vector selects,
+    // in both a helper function and the fragment entry point.
+    let hlsl = r#"
+#pragma vertex vert
+#pragma fragment frag
+
+int4 _IA;
+int4 _IB;
+int4 _IC;
+uint4 _UA;
+uint4 _UB;
+float4 _Thresh;
+
+struct v2f {
+    float4 pos : SV_POSITION;
+    float4 uv  : TEXCOORD0;
+};
+
+v2f vert(float4 pos : POSITION, float4 uv : TEXCOORD0) {
+    v2f o;
+    o.pos = pos;
+    o.uv = uv;
+    return o;
+}
+
+int4 nested_int_select(bool4 c1, bool4 c2, int4 a, int4 b, int4 d) {
+    return c1 ? (c2 ? a : b) : d;
+}
+
+float4 frag(v2f i) : SV_Target {
+    bool2 c2 = i.uv.xy < _Thresh.xy;
+    bool3 c3 = i.uv.xyz < _Thresh.xyz;
+    bool4 c4 = i.uv < _Thresh;
+    bool4 c4b = i.uv > _Thresh * 0.5;
+
+    int2 i2 = c2 ? _IA.xy : _IB.xy;
+    int3 i3 = c3 ? _IA.xyz : _IB.xyz;
+    int4 i4 = nested_int_select(c4, c4b, _IA, _IB, _IC);
+
+    uint2 u2 = c2 ? _UA.xy : _UB.xy;
+    uint3 u3 = c3 ? _UA.xyz : _UB.xyz;
+    uint4 u4 = c4 ? _UA : _UB;
+
+    bool2 b2 = c2 ? (i2 > int2(0, 0)) : (i2 < int2(0, 0));
+    bool3 b3 = c3 ? (i3 > int3(0, 0, 0)) : (i3 < int3(0, 0, 0));
+    bool4 b4 = c4 ? (i4 > int4(0, 0, 0, 0)) : (i4 < int4(0, 0, 0, 0));
+
+    float4 acc = float4(i4) + float4(u4) + float4(b4);
+    acc.xy += float2(i2) + float2(u2) + float2(b2);
+    acc.xyz += float3(i3) + float3(u3) + float3(b3);
+    return acc;
+}
+"#;
+    let compiled = compile_hlsl(hlsl);
+    assert_no_nonfloat_vector_select_in_wgsl(&compiled.fragment);
+    let glsl = wgsl_to_gles300(
+        &compiled.fragment,
+        naga::ShaderStage::Fragment,
+        &compiled.fragment_entry,
+    )
+    .expect("fragment WGSL must emit GLSL ES 3.00");
+    assert_no_nonfloat_vector_mix_in_gles300(&glsl);
+}
+
+#[test]
+fn float_vector_select_and_scalar_int_select_remain_intact_in_gles300() {
+    // Control test: float vector selects (`mix(vec4, vec4, bvec4)`) and scalar-condition
+    // integer vector selects (`cond ? ivec4 : ivec4`) are already valid GLSL ES 3.00 and
+    // should remain clean without unnecessary expansion.
+    let hlsl = r#"
+#pragma vertex vert
+#pragma fragment frag
+
+float4 _FA;
+float4 _FB;
+int4 _IA;
+int4 _IB;
+float _Flag;
+
+struct v2f {
+    float4 pos : SV_POSITION;
+    float4 uv  : TEXCOORD0;
+};
+
+v2f vert(float4 pos : POSITION, float4 uv : TEXCOORD0) {
+    v2f o;
+    o.pos = pos;
+    o.uv = uv;
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target {
+    bool4 vc = i.uv > float4(0.5, 0.5, 0.5, 0.5);
+    float4 fv = vc ? _FA : _FB;
+    int4 iv = (_Flag > 0.5) ? _IA : _IB;
+    return fv + float4(iv);
+}
+"#;
+    let compiled = compile_hlsl(hlsl);
+    assert_no_nonfloat_vector_select_in_wgsl(&compiled.fragment);
+    let glsl = wgsl_to_gles300(
+        &compiled.fragment,
+        naga::ShaderStage::Fragment,
+        &compiled.fragment_entry,
+    )
+    .expect("fragment WGSL must emit GLSL ES 3.00");
+    assert_no_nonfloat_vector_mix_in_gles300(&glsl);
+    // Float vector select stays `mix(...)`, and scalar int4 select stays `(cond ? a : b)`.
+    assert!(
+        glsl.contains("mix("),
+        "expected float vector select to emit GLSL mix():\n{glsl}"
+    );
+    assert!(
+        !glsl.contains("ivec4(("),
+        "scalar-condition int4 select should not be split component-wise:\n{glsl}"
+    );
+}
+
+#[test]
+fn compute_shader_nonfloat_vector_select_lowers_cleanly() {
+    let hlsl = r#"
+#pragma kernel CSMain
+RWStructuredBuffer<int4> _Out;
+int4 _A;
+int4 _B;
+
+[numthreads(1, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    bool4 mask = bool4(id.x > 0u, id.y > 0u, id.z > 0u, (id.x + id.y) > 1u);
+    _Out[id.x] = mask ? _A : _B;
+}
+"#;
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let prog = ComputeProgram {
+        file: PathBuf::from("synthetic.compute"),
+        source: hlsl.to_string(),
+    };
+    let compiled = compiler
+        .compile_kernel(&prog, "CSMain", &[], &[])
+        .expect("compute shader must compile");
+    assert_no_nonfloat_vector_select_in_wgsl(&compiled.wgsl);
+}

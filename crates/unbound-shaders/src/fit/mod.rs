@@ -12,6 +12,7 @@ mod spirv_preprocess;
 mod spirv_storage;
 mod stages;
 mod uniform_layout;
+mod vector_select;
 mod wgsl;
 
 pub(crate) use bindings::{loads_no_compared_texture, texture_dim, texture_property, uniform};
@@ -23,6 +24,7 @@ pub(crate) use spirv_preprocess::{
 };
 pub use stages::FIRST_EXTRA_LOCATION;
 pub(crate) use stages::without_depth_output;
+pub(crate) use vector_select::lower_nonfloat_vector_selects;
 pub(crate) use wgsl::{order_types, wgsl_entry};
 
 use crate::{
@@ -500,12 +502,14 @@ pub(crate) fn fit(
     let (v_out, f_out) = rayon::join(
         || -> Result<(String, String)> {
             promote_readonly_const_locals(&mut vertex);
+            lower_nonfloat_vector_selects(&mut vertex);
             name_deep_expressions(&mut vertex);
             order_types(&mut vertex);
             to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")
         },
         || -> Result<(String, String)> {
             promote_readonly_const_locals(&mut fragment);
+            lower_nonfloat_vector_selects(&mut fragment);
             name_deep_expressions(&mut fragment);
             order_types(&mut fragment);
             to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program")

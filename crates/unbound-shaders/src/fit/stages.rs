@@ -608,6 +608,8 @@ pub(crate) fn without_depth_output(wgsl: &str) -> Result<Option<(String, String)
             false => Rewrap::Keep,
         }
     });
+    super::lower_nonfloat_vector_selects(&mut module);
+    super::order_types(&mut module);
     let (wgsl, entry) = to_wgsl_with_entry(&module, naga::ShaderStage::Fragment)?;
     Ok(Some((wgsl, entry)))
 }

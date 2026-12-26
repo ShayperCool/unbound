@@ -785,6 +785,8 @@ fn fit_kernel(
     reject_storage_texture_params(&module)?;
     // Promote read-only constant-array locals into named module constants before WGSL emission.
     crate::fit::promote_readonly_const_locals(&mut module);
+    // Lower vector-condition integer/bool `select` for GLSL ES 3.00 / desktop GLSL < 4.50 parity.
+    crate::fit::lower_nonfloat_vector_selects(&mut module);
     // A safeguard: the kernel fitting inserts no types after their users today.
     crate::fit::order_types(&mut module);
     let info = naga::valid::Validator::new(
