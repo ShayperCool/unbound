@@ -166,6 +166,8 @@ class ForgeBackendTests(unittest.TestCase):
         self.cache = base/'cache'
         self.root = base/'source'
         self.root.mkdir(parents=True, exist_ok=True)
+        self.home = base/'home'
+        self.home.mkdir(parents=True, exist_ok=True)
         self.forge_home = base/'forge'
 
     def write_toolchain(self, channel):
@@ -190,7 +192,7 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.100.1', '1.99.1'])
         env, backend = build.environment(
             self.root, self.cache, 'auto',
-            {'FORGE_HOME': str(self.forge_home), 'RUSTC_WRAPPER': 'sccache'},
+            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home), 'RUSTC_WRAPPER': 'sccache'},
             platform='darwin')
         self.assertEqual(backend, 'forge')
         self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.1')
@@ -205,7 +207,7 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.100.1'])
         env, backend = build.environment(
             self.root, self.cache, 'auto',
-            {'FORGE_HOME': str(self.forge_home)},
+            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)},
             platform='darwin')
         self.assertEqual(backend, 'none')
         self.assertEqual(env['RUSTC_WRAPPER'], '')
@@ -217,7 +219,7 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.99.1'])
         env, backend = build.environment(
             self.root, self.cache, 'auto',
-            {'FORGE_HOME': str(self.forge_home), 'CI': 'true'},
+            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home), 'CI': 'true'},
             platform='darwin')
         self.assertEqual(backend, 'none')
         self.assertEqual(env['RUSTC_WRAPPER'], '')
@@ -228,7 +230,7 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.99.1'], platform='linux')
         _, backend = build.environment(
             self.root, self.cache, 'auto',
-            {'FORGE_HOME': str(self.forge_home)},
+            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)},
             platform='linux')
         self.assertEqual(backend, 'sccache')
 
@@ -239,17 +241,17 @@ class ForgeBackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no Forge plugin matches rust-toolchain 1.99.0'):
             build.environment(
                 self.root, self.cache, 'forge',
-                {'FORGE_HOME': str(self.forge_home)},
+                {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)},
                 platform='darwin')
 
     def test_main_execs_forge_from_forge_home_and_honors_plus_toolchain(self):
         self.write_toolchain('1.99.0')
-        self.install_fake_forge(['1.99.1'])
+        self.install_fake_forge(['1.99.1'], platform=sys.platform)
         captured = []
         with patch.object(sys, 'argv', ['build.py', '--direct', '--cache', 'forge', '--', '+1.99.0', 'build']), \
              patch.object(build, 'build_root', return_value=self.cache), \
              patch.object(build.Path, 'cwd', return_value=self.root), \
-             patch.dict(build.os.environ, {'FORGE_HOME': str(self.forge_home)}, clear=True), \
+             patch.dict(build.os.environ, {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)}, clear=True), \
              patch.object(build.os, 'execvpe', side_effect=lambda exe, argv, env: captured.append((exe, argv, env))), \
              patch.object(build.sys, 'stderr'):
             build.main()

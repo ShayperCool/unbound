@@ -87,6 +87,8 @@ jobs:
               assert env2['RUSTC_WRAPPER'] == str(fake_sccache), env2['RUSTC_WRAPPER']
           print('tools/build.py Linux auto-cache fallback checks passed')
           PY
+      - name: Run Python validation unit tests
+        run: python3 -m unittest discover -s tools/validation -p 'test_*.py' -v
 
   build-and-test:
     name: Build & test (linux-x86_64)

@@ -50,6 +50,7 @@ class BenchmarkControlTests(unittest.TestCase):
         # A process awaiting its OS reaper owns no running payload or scope memory.
         return stat[stat.rindex(')')+2:].split()[0] not in ('Z', 'X')
 
+    @unittest.skipUnless(bench.LAUNCHER.is_file(), 'requires installed heavy-job launcher')
     def test_failed_serial_build_does_not_start_the_next(self):
         flag = self.root/'unexpected'
         process = self.start([self.job('first', 'raise SystemExit(7)'),
@@ -60,12 +61,14 @@ class BenchmarkControlTests(unittest.TestCase):
         self.assertEqual(len(report['jobs']), 1)
         self.assertEqual(report['jobs'][0]['launcher_exit'], 7)
 
+    @unittest.skipUnless(bench.LAUNCHER.is_file(), 'requires installed heavy-job launcher')
     def test_build_deadline(self):
         process = self.start([self.job('slow', 'import time;time.sleep(30)', timeout_s=.3)])
         self.assertEqual(process.wait(15), 1)
         report = json.loads((self.root/'out/case/result.json').read_text())
         self.assertEqual(report['jobs'][0]['launcher_exit'], 124)
 
+    @unittest.skipUnless(bench.LAUNCHER.is_file(), 'requires installed heavy-job launcher')
     def test_cancel_stops_the_owned_build_scope(self):
         pidfile = self.root/'payload.pid'
         process = self.start([self.job('slow', 'import os,time;from pathlib import Path;'
