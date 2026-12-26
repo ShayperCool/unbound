@@ -8,7 +8,7 @@
 //! the `com.unity3d.player.{UnityPlayer,UnityPlayerActivity}` compatibility shim into
 //! `classes.dex`, and packages, aligns, signs, and verifies the resulting `.apk`.
 #[path = "android_incremental.rs"]
-pub(crate) mod android_incremental;
+pub mod android_incremental;
 
 use crate::build_android_gradle::{
     self, AndroidDisplayManifestConfig, GradleProjectConfig, GradleSigningConfig,
@@ -778,69 +778,69 @@ fn is_zero_i64(v: &i64) -> bool {
 }
 
 #[derive(Debug, Serialize)]
-struct PackedAssetEntry {
-    guid: String,
-    unity_path: String,
-    pack_path: String,
-    kind: String,
+pub struct PackedAssetEntry {
+    pub guid: String,
+    pub unity_path: String,
+    pub pack_path: String,
+    pub kind: String,
     #[serde(skip_serializing_if = "is_zero_i64")]
-    main_file_id: i64,
+    pub main_file_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    main_name: Option<String>,
+    pub main_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    shader_name: Option<String>,
+    pub shader_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    texture: Option<PackedTextureMeta>,
+    pub texture: Option<PackedTextureMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct PackedSecondaryTexture {
-    name: String,
-    guid: String,
+pub struct PackedSecondaryTexture {
+    pub name: String,
+    pub guid: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct PackedTextureMeta {
-    srgb: bool,
-    filter_mode: i32,
-    wrap_u: i32,
-    wrap_v: i32,
-    wrap_w: i32,
-    aniso_level: i32,
-    readable: bool,
-    alpha_is_transparency: bool,
+pub struct PackedTextureMeta {
+    pub srgb: bool,
+    pub filter_mode: i32,
+    pub wrap_u: i32,
+    pub wrap_v: i32,
+    pub wrap_w: i32,
+    pub aniso_level: i32,
+    pub readable: bool,
+    pub alpha_is_transparency: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    is_cubemap: bool,
+    pub is_cubemap: bool,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
-    usage_mode: i32,
+    pub usage_mode: i32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    ignore_mipmap_limit: bool,
+    pub ignore_mipmap_limit: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    sprites: Vec<PackedSpriteMeta>,
+    pub sprites: Vec<PackedSpriteMeta>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    secondary_textures: Vec<PackedSecondaryTexture>,
+    pub secondary_textures: Vec<PackedSecondaryTexture>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct PackedSpriteMeta {
-    file_id: i64,
-    name: String,
+pub struct PackedSpriteMeta {
+    pub file_id: i64,
+    pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
-    sprite_id: String,
-    rect: [f32; 4],
-    pivot: [f32; 2],
-    border: [f32; 4],
-    pixels_per_unit: f32,
-    mesh_type: i32,
+    pub sprite_id: String,
+    pub rect: [f32; 4],
+    pub pivot: [f32; 2],
+    pub border: [f32; 4],
+    pub pixels_per_unit: f32,
+    pub mesh_type: i32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    polygon: bool,
+    pub polygon: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct PackedScene {
-    build_index: usize,
-    unity_path: String,
-    pack_path: String,
+pub struct PackedScene {
+    pub build_index: usize,
+    pub unity_path: String,
+    pub pack_path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -2632,16 +2632,16 @@ struct AndroidStripReadyToRunReport {
 }
 
 #[derive(Debug, Default)]
-struct AndroidIlDotnetCachePlan {
+pub struct AndroidIlDotnetCachePlan {
     /// `(index_in_kept_dlls, cached_stripped_path)` for assemblies already cached on disk.
-    hits: Vec<(usize, PathBuf)>,
+    pub hits: Vec<(usize, PathBuf)>,
     /// Assemblies that are already pure-IL (no R2R native header), excluded, or marked `.keep`.
-    skipped_pure_or_excluded: usize,
+    pub skipped_pure_or_excluded: usize,
     /// `(index_in_kept_dlls, file_name, blake3_hex, orig_len)` for R2R assemblies needing stripping.
-    misses: Vec<(usize, String, String, u64)>,
+    pub misses: Vec<(usize, String, String, u64)>,
 }
 
-fn plan_android_il_dotnet_cache_entries(
+pub fn plan_android_il_dotnet_cache_entries(
     per_dll_cache_dir: &Path,
     kept_dlls: &[(String, PathBuf)],
     precomputed_hashes: &std::collections::HashMap<String, String>,
@@ -4930,7 +4930,7 @@ fn android_tex_cache_key(
 /// single-pass APK ZIP DEFLATE) cached by content hash under
 /// `<project-data>/android-model-cache/`. Updates `staged_asset_sources` directly to point at
 /// cached `.umesh` files so no raw model file is copied and deleted during staging.
-fn bake_android_models_incremental(
+pub fn bake_android_models_incremental(
     project: &Project,
     db: &unbound_project::AssetDb,
     packed_assets: &mut Vec<String>,
@@ -5140,8 +5140,7 @@ struct AndroidDocValidateCtx<'a, 'rt> {
     editor_domain_prepared: &'a mut bool,
 }
 
-#[cfg(test)]
-fn bake_android_yaml_documents_incremental(
+pub fn bake_android_yaml_documents_incremental(
     asset_db: &unbound_project::AssetDb,
     cache_dir: &Path,
     packed_scenes: &mut [PackedScene],
@@ -5929,7 +5928,7 @@ fn prune_android_redundant_staged_assets(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AndroidTextureCompression {
+pub enum AndroidTextureCompression {
     Etc2,
     Astc4x4,
     Astc6x6,
@@ -6309,7 +6308,7 @@ fn encode_resized_jpeg_opaque(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 ///
 /// Results (including negative `.skip` markers) are cached by content hash under
 /// `<project-data>/android-tex-cache/`.
-fn compress_android_textures_incremental(
+pub fn compress_android_textures_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
     asset_index: &mut [PackedAssetEntry],
@@ -7175,7 +7174,7 @@ fn compress_android_textures_incremental(
 /// `<project-data>/android-audio-cache/`. Already-compressed formats (`.ogg`, `.mp3`, `.flac`),
 /// tracker modules, `StreamingAssets/`, and clips explicitly overridden to PCM/ADPCM are preserved
 /// unchanged.
-fn compress_android_audio_incremental(
+pub fn compress_android_audio_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
     asset_index: &mut [PackedAssetEntry],
@@ -7987,7 +7986,7 @@ fn bake_scripted_importer_assets_cached(
 
 /// Reads compact `TextureImporter` settings and sprite slices from `<asset>.meta` so Android can
 /// import textures and sprites without unpacking `.meta` files on device.
-fn parse_packed_texture_meta(
+pub fn parse_packed_texture_meta(
     asset_path: &Path,
     lighting: unbound_compat::LightingEncodings,
 ) -> Option<PackedTextureMeta> {
