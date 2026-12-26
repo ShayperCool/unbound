@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -29,9 +32,31 @@ namespace Unbound.Runtime
         {
             foreach (var attribute in a.GetCustomAttributes<AssemblyMetadataAttribute>())
                 if (attribute.Key == "Unbound.ReaderFields")
-                    return JsonSerializer.Deserialize<Dictionary<string, Declaration>>(attribute.Value);
+                    return JsonSerializer.Deserialize<Dictionary<string, Declaration>>(DecodePayload(attribute.Value));
             throw new NotSupportedException("the assembly has no generated reader field table");
         });
+
+        internal static string DecodePayload(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "{}";
+            if (raw.StartsWith("br:", StringComparison.Ordinal))
+            {
+                var compressed = Convert.FromBase64String(raw.Substring(3));
+                using var input = new MemoryStream(compressed, writable: false);
+                using var brotli = new BrotliStream(input, CompressionMode.Decompress);
+                using var reader = new StreamReader(brotli, Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            if (raw.StartsWith("deflate:", StringComparison.Ordinal))
+            {
+                var compressed = Convert.FromBase64String(raw.Substring(8));
+                using var input = new MemoryStream(compressed, writable: false);
+                using var deflate = new DeflateStream(input, CompressionMode.Decompress);
+                using var reader = new StreamReader(deflate, Encoding.UTF8);
+                return reader.ReadToEnd();
+            }
+            return raw;
+        }
 
         static readonly ConcurrentDictionary<(Type, string, int, int), string[]> s_Fields = new();
 

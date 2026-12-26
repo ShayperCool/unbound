@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace Unbound
 {
@@ -45,18 +49,139 @@ namespace Unbound.Runtime
     internal static class Stubs
     {
         static readonly ConcurrentDictionary<string, int> Hits = new(StringComparer.Ordinal);
+        static readonly ConcurrentDictionary<RuntimeMethodHandle, string> CallerNames = new();
+
+        /// <summary>Records a call of an unimplemented generated stub, resolving the caller's
+        /// <c>Namespace.Type.Member</c> name lazily from the stack frame so generated stubs do not
+        /// embed thousands of UTF-16 member-name string literals in the assembly's <c>#US</c> heap.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void NotImplemented()
+        {
+            var caller = new StackFrame(1, false).GetMethod();
+            string member = caller != null
+                ? CallerNames.GetOrAdd(caller.MethodHandle, static (_, m) => FormatMethodId(m), caller)
+                : "<unknown stub>";
+            RecordNotImplemented(member, skipFrames: 2);
+        }
 
         /// <summary>Records a call of an unimplemented member; the first call of each logs a
         /// warning.</summary>
-        public static void NotImplemented(string member)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void NotImplemented(string member) => RecordNotImplemented(member, skipFrames: 2);
+
+        static void RecordNotImplemented(string member, int skipFrames)
         {
             // Counted before logging, so a stub reached while logging does not log again.
             if (Hits.AddOrUpdate(member, 1, (_, n) => n + 1) == 1)
             {
                 UnityEngine.Debug.LogWarning(Trace.StubsOn
-                    ? "Unbound: " + member + " is not implemented yet, called\n" + new System.Diagnostics.StackTrace(1, true)
+                    ? "Unbound: " + member + " is not implemented yet, called\n" + new StackTrace(skipFrames, true)
                     : "Unbound: " + member + " is not implemented yet");
             }
+        }
+
+        internal static string FormatMethodId(MethodBase method)
+        {
+            var declaring = method.DeclaringType;
+            var sb = new StringBuilder(64);
+            if (declaring != null)
+            {
+                AppendTypeName(sb, declaring.IsGenericType ? declaring.GetGenericTypeDefinition() : declaring);
+                sb.Append('.');
+            }
+            AppendMemberName(sb, method);
+            return sb.ToString();
+        }
+
+        static void AppendTypeName(StringBuilder sb, Type type)
+        {
+            if (type.DeclaringType == null)
+            {
+                if (!string.IsNullOrEmpty(type.Namespace))
+                {
+                    sb.Append(type.Namespace);
+                    sb.Append('.');
+                }
+                AppendSimpleTypeName(sb, type.Name, type.IsGenericType ? type.GetGenericArguments() : Array.Empty<Type>(), 0, out _);
+                return;
+            }
+            var chain = new List<Type>(4);
+            for (var cur = type; cur != null; cur = cur.DeclaringType)
+                chain.Add(cur);
+            var root = chain[chain.Count - 1];
+            if (!string.IsNullOrEmpty(root.Namespace))
+            {
+                sb.Append(root.Namespace);
+                sb.Append('.');
+            }
+            var allArgs = type.IsGenericType ? type.GetGenericArguments() : Array.Empty<Type>();
+            int argOffset = 0;
+            for (int i = chain.Count - 1; i >= 0; i--)
+            {
+                if (i < chain.Count - 1) sb.Append('.');
+                AppendSimpleTypeName(sb, chain[i].Name, allArgs, argOffset, out argOffset);
+            }
+        }
+
+        static void AppendSimpleTypeName(StringBuilder sb, string rawName, Type[] allArgs, int offset, out int nextOffset)
+        {
+            int tick = rawName.IndexOf('`');
+            if (tick < 0)
+            {
+                sb.Append(rawName);
+                nextOffset = offset;
+                return;
+            }
+            sb.Append(rawName, 0, tick);
+            int arity = int.Parse(rawName.AsSpan(tick + 1), System.Globalization.CultureInfo.InvariantCulture);
+            sb.Append('<');
+            for (int i = 0; i < arity; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(offset + i < allArgs.Length ? allArgs[offset + i].Name : "T");
+            }
+            sb.Append('>');
+            nextOffset = offset + arity;
+        }
+
+        static void AppendMemberName(StringBuilder sb, MethodBase method)
+        {
+            if (method.IsConstructor || method.Name is ".ctor" or ".cctor")
+            {
+                sb.Append("ctor");
+                return;
+            }
+            string name = method.Name;
+            int lastDot = name.LastIndexOf('.');
+            string leaf = lastDot >= 0 ? name.Substring(lastDot + 1) : name;
+            if (method.IsSpecialName)
+            {
+                if (leaf.StartsWith("get_", StringComparison.Ordinal))
+                {
+                    string prop = leaf.Substring(4);
+                    if (prop == "Item" && method.GetParameters().Length > 0)
+                        prop = "this[]";
+                    if (lastDot >= 0) sb.Append(name, 0, lastDot + 1);
+                    sb.Append(prop);
+                    return;
+                }
+                if (leaf.StartsWith("set_", StringComparison.Ordinal))
+                {
+                    string prop = leaf.Substring(4);
+                    if (prop == "Item" && method.GetParameters().Length > 1)
+                        prop = "this[]";
+                    if (lastDot >= 0) sb.Append(name, 0, lastDot + 1);
+                    sb.Append(prop);
+                    return;
+                }
+                if (leaf.StartsWith("add_", StringComparison.Ordinal))
+                {
+                    if (lastDot >= 0) sb.Append(name, 0, lastDot + 1);
+                    sb.Append(leaf, 4, leaf.Length - 4);
+                    return;
+                }
+            }
+            sb.Append(name);
         }
 
         /// <summary>Records a use of a hand-written member that Unbound does not yet honour as Unity

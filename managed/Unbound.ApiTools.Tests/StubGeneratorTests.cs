@@ -114,6 +114,7 @@ public class StubGeneratorTests
             internal static class Stubs
             {
                 public static int Calls;
+                public static void NotImplemented() => Calls++;
                 public static void NotImplemented(string member) => Calls++;
                 static class Box<T> { public static T Value; }
                 public static ref T Ref<T>() => ref Box<T>.Value;
@@ -443,10 +444,11 @@ public class StubGeneratorTests
             returns["UnityEngine.Scale.Count"] = "1";
             var report = StubGenerator.Generate(unity, impl, output, sourceDir, returns: returns);
             var text = File.ReadAllText(Path.Combine(output, "UnityEngine.CoreModule.g.cs"));
-            // Still a stub that warns, now returning the table's value.
-            Assert.Contains("NotImplemented(\"UnityEngine.Scale.factor\"); return 1f; }", text);
-            Assert.Contains("NotImplemented(\"UnityEngine.Scale.Count\"); return 1; }", text);
-            Assert.Contains("NotImplemented(\"UnityEngine.Scale.other\"); return default; }", text);
+            // Still a stub that warns, now returning the table's value without per-member string literals.
+            Assert.Contains("NotImplemented(); return 1f; }", text);
+            Assert.Contains("NotImplemented(); return 1; }", text);
+            Assert.Contains("NotImplemented(); return default; }", text);
+            Assert.DoesNotContain("NotImplemented(\"", text);
             Assert.Empty(report.Errors);
             Assert.Empty(report.Conflicts);
             var (_, errors) = Compile("UnityEngine.CoreModule", Directory.GetFiles(output, "*.g.cs").Select(File.ReadAllText).Append(StubSupport));

@@ -19,6 +19,7 @@ sealed class UnresolvableException(string message) : Exception(message);
 sealed partial class StubBuilder
 {
     const string Stub = "[global::Unbound.Stub]";
+    const string NoInlining = "[global::System.Runtime.CompilerServices.MethodImpl(global::System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]";
     const string NotImplemented = "global::Unbound.Runtime.Stubs.NotImplemented";
 
     /// <summary>Unity type parameters of hand-written generic types, renamed to the hand-written
@@ -637,7 +638,7 @@ sealed partial class StubBuilder
             switch (implemented)
             {
                 case IMethodSymbol method:
-                    lines.Line($"{Stub} {ReturnType(method)} {face}.{Escape(method.Name)}{TypeParameterList(method.TypeParameters, variance: false)}({Parameters(method.Parameters, false, defaults: false)}) {MethodBody(method, id)}");
+                    lines.Line($"{Stub} {NoInlining} {ReturnType(method)} {face}.{Escape(method.Name)}{TypeParameterList(method.TypeParameters, variance: false)}({Parameters(method.Parameters, false, defaults: false)}) {MethodBody(method, id)}");
                     break;
                 case IPropertySymbol property:
                 {
@@ -649,15 +650,15 @@ sealed partial class StubBuilder
                         var ret = property.ReturnsByRef || property.ReturnsByRefReadonly
                             ? $"return ref global::Unbound.Runtime.Stubs.Ref<{Render(property.Type)}>();"
                             : ReturnDefault(property.Type, id);
-                        accessors.Add($"{Stub} get {{ {NotImplemented}({Quote(id)}); {ret} }}");
+                        accessors.Add($"{Stub} {NoInlining} get {{ {NotImplemented}(); {ret} }}");
                     }
                     if (property.SetMethod != null)
-                        accessors.Add($"{Stub} {(property.SetMethod.IsInitOnly ? "init" : "set")} {{ {NotImplemented}({Quote(id)}); }}");
+                        accessors.Add($"{Stub} {NoInlining} {(property.SetMethod.IsInitOnly ? "init" : "set")} {{ {NotImplemented}(); }}");
                     lines.Line($"{type} {face}.{name} {{ {string.Join(" ", accessors)} }}");
                     break;
                 }
                 case IEventSymbol @event:
-                    lines.Line($"event {Render(@event.Type)} {face}.{Escape(@event.Name)} {{ {Stub} add {{ {NotImplemented}({Quote(id)}); }} {Stub} remove {{ }} }}");
+                    lines.Line($"event {Render(@event.Type)} {face}.{Escape(@event.Name)} {{ {Stub} {NoInlining} add {{ {NotImplemented}(); }} {Stub} remove {{ }} }}");
                     break;
                 default:
                     return;
@@ -841,6 +842,7 @@ sealed partial class StubBuilder
             var importer = !property.IsStatic && HasImporterStateGuard(ctx.Unity);
             var importerGuard = importer
                 ? $"this.CheckImporterState({Quote(keyword + "_" + property.Name)}); " : "";
+            bool callsNotImplemented;
             if (keyword == "get")
             {
                 var fixedThrow = FixedGetterThrow(accessor);
@@ -848,17 +850,19 @@ sealed partial class StubBuilder
                     ? $"return ref global::Unbound.Runtime.Stubs.Ref<{Render(property.Type)}>();"
                     : stored ? $"return {backing};" : ReturnDefault(property.Type, id);
                 var literal = importer ? LiteralAccessor(accessor) : null;
+                callsNotImplemented = fixedThrow == null;
                 body = fixedThrow != null ? $"{{ {fixedThrow} }}"
-                    : literal != null ? $"{{ if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return {literal}; {NotImplemented}({Quote(id)}); {ret} }}"
-                    : $"{{ {importerGuard}{NotImplemented}({Quote(id)}); {ret} }}";
+                    : literal != null ? $"{{ if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return {literal}; {NotImplemented}(); {ret} }}"
+                    : $"{{ {importerGuard}{NotImplemented}(); {ret} }}";
             }
             else
             {
                 if (importer && EmptyAccessor(accessor))
                     importerGuard = "if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return; ";
-                body = $"{{ {importerGuard}{NotImplemented}({Quote(id)});{(stored ? $" {backing} = {configured!.SetExpression};" : "")} }}";
+                callsNotImplemented = true;
+                body = $"{{ {importerGuard}{NotImplemented}();{(stored ? $" {backing} = {configured!.SetExpression};" : "")} }}";
             }
-            accessors.Add($"{Stub} {accessorAccess}{keyword} {body}");
+            accessors.Add($"{Stub}{(callsNotImplemented ? " " + NoInlining : "")} {accessorAccess}{keyword} {body}");
         }
         var accessText = isExplicit ? "" : Access(propertyAccess) + " ";
         if (ctx.IsInterface && propertyAccess == Accessibility.Public)
@@ -889,8 +893,7 @@ sealed partial class StubBuilder
             return;
         }
         // Subscribing warns: the event is never raised.
-        var id = $"{ctx.Id}.{@event.Name}";
-        w.Line($"{obsolete}{accessText}{modifiers}event {Render(@event.Type)} {name} {{ {Stub} add {{ {NotImplemented}({Quote(id)}); }} {Stub} remove {{ }} }}");
+        w.Line($"{obsolete}{accessText}{modifiers}event {Render(@event.Type)} {name} {{ {Stub} {NoInlining} add {{ {NotImplemented}(); }} {Stub} remove {{ }} }}");
     }
 
     /// <summary>Whether Unity declares the event field-like: its type holds a private field of the
@@ -919,7 +922,10 @@ sealed partial class StubBuilder
         if (ObsoleteAttribute(method) is { } obsolete)
             attributes.Add(obsolete);
         if (hasBody)
+        {
             attributes.Add(Stub);
+            attributes.Add(NoInlining);
+        }
         var accessText = isExplicit || (ctx.IsInterface && access == Accessibility.Public) ? "" : Access(access) + " ";
         var parameters = Parameters(method.Parameters, method.IsExtensionMethod);
         var id = $"{ctx.Id}.{(method.MethodKind == MethodKind.Constructor ? "ctor" : method.Name)}";
@@ -961,7 +967,7 @@ sealed partial class StubBuilder
         foreach (var p in method.Parameters)
             if (p.RefKind == RefKind.Out)
                 statements.Add($"{ParameterName(p)} = default;");
-        statements.Add($"{NotImplemented}({Quote(id)});");
+        statements.Add($"{NotImplemented}();");
         if (method.ReturnsByRef || method.ReturnsByRefReadonly)
             statements.Add($"return ref global::Unbound.Runtime.Stubs.Ref<{Render(method.ReturnType)}>();");
         else if (!method.ReturnsVoid && method.MethodKind != MethodKind.Constructor)
