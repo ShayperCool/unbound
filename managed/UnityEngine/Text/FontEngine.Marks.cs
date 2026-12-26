@@ -187,11 +187,11 @@ namespace UnityEngine.TextCore.LowLevel
             baseMarkGlyphAnchorPoint = new GlyphAnchorPoint { xCoordinate = r.BaseAnchor[0], yCoordinate = r.BaseAnchor[1] },
             combiningMarkPositionAdjustment = new MarkPositionAdjustment(r.MarkAnchor[0], r.MarkAnchor[1]) };
         internal static MarkToBaseAdjustmentRecord[] GetAllMarkToBaseAdjustmentRecords() => Marks(null, null, false, false, true, ref s_MarkToBaseRecords, BaseRecord);
-        internal static MarkToBaseAdjustmentRecord[] GetMarkToBaseAdjustmentRecords(uint baseGlyphIndex) => Marks(new[] { baseGlyphIndex }, null, false, false, true, ref s_MarkToBaseRecords, BaseRecord);
+        internal static MarkToBaseAdjustmentRecord[] GetMarkToBaseAdjustmentRecords(uint baseGlyphIndex) => Marks(SingleGlyph(baseGlyphIndex), null, false, false, true, ref s_MarkToBaseRecords, BaseRecord);
         internal static MarkToBaseAdjustmentRecord[] GetMarkToBaseAdjustmentRecords(List<uint> glyphIndexes) => Marks(FeatureGlyphList(glyphIndexes), null, false, true, false, ref s_MarkToBaseRecords, BaseRecord);
         internal static MarkToBaseAdjustmentRecord[] GetMarkToBaseAdjustmentRecords(int lookupIndex, List<uint> glyphIndexes) => Marks(FeatureGlyphList(glyphIndexes), lookupIndex, false, true, false, ref s_MarkToBaseRecords, BaseRecord);
         internal static MarkToMarkAdjustmentRecord[] GetAllMarkToMarkAdjustmentRecords() => Marks(null, null, true, false, true, ref s_MarkToMarkRecords, MarkRecord);
-        internal static MarkToMarkAdjustmentRecord[] GetMarkToMarkAdjustmentRecords(uint baseMarkGlyphIndex) => Marks(new[] { baseMarkGlyphIndex }, null, true, false, true, ref s_MarkToMarkRecords, MarkRecord);
+        internal static MarkToMarkAdjustmentRecord[] GetMarkToMarkAdjustmentRecords(uint baseMarkGlyphIndex) => Marks(SingleGlyph(baseMarkGlyphIndex), null, true, false, true, ref s_MarkToMarkRecords, MarkRecord);
         internal static MarkToMarkAdjustmentRecord[] GetMarkToMarkAdjustmentRecords(List<uint> glyphIndexes) => Marks(FeatureGlyphList(glyphIndexes), null, true, true, false, ref s_MarkToMarkRecords, MarkRecord);
         internal static MarkToMarkAdjustmentRecord[] GetMarkToMarkAdjustmentRecords(int lookupIndex, List<uint> glyphIndexes) => Marks(FeatureGlyphList(glyphIndexes), lookupIndex, true, true, false, ref s_MarkToMarkRecords, MarkRecord);
         internal static GlyphAnchorPoint Scale(GlyphAnchorPoint a, float scale) => new GlyphAnchorPoint { xCoordinate = a.xCoordinate * scale, yCoordinate = a.yCoordinate * scale };

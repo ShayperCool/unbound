@@ -286,9 +286,19 @@ namespace UnityEngine.TextCore.Text
 
         public static Color MinAlpha(this Color c1, Color c2) => new Color(c1.r, c1.g, c1.b, c1.a < c2.a ? c1.a : c2.a);
 
-        internal static Color32 GammaToLinear(Color32 c) => new Color32(GammaToLinear(c.r), GammaToLinear(c.g), GammaToLinear(c.b), c.a);
+        static readonly byte[] s_GammaToLinearLut = BuildGammaToLinearLut();
 
-        static byte GammaToLinear(byte value)
+        static byte[] BuildGammaToLinearLut()
+        {
+            var lut = new byte[256];
+            for (int i = 0; i < 256; i++) lut[i] = ComputeGammaToLinear((byte)i);
+            return lut;
+        }
+
+        internal static Color32 GammaToLinear(Color32 c) =>
+            new Color32(s_GammaToLinearLut[c.r], s_GammaToLinearLut[c.g], s_GammaToLinearLut[c.b], c.a);
+
+        static byte ComputeGammaToLinear(byte value)
         {
             float v = value / 255f;
             if (v <= 0.04045f) return (byte)(v / 12.92f * 255f);

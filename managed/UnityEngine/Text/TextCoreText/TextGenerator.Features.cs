@@ -44,11 +44,17 @@ namespace UnityEngine.TextCore.Text
         readonly Dictionary<uint, OccurrenceRange> m_MarkOccurrenceRanges = new();
         uint[] m_MarkGlyphs = Array.Empty<uint>();
         int[] m_MarkOccurrences = Array.Empty<int>();
+        bool m_MarkOccurrencesPrepared;
 
-        // Group nominal glyph occurrences once per pass. Searching before the current character
-        // remains valid when wrapping rewinds the pass, and does not scan long mark chains.
-        void PrepareMarkOccurrences(TextInfo textInfo)
+        void ResetMarkOccurrences() => m_MarkOccurrencesPrepared = false;
+
+        // Group nominal glyph occurrences lazily on the first mark-to-mark attachment in a pass.
+        // Searching before the current character remains valid when wrapping rewinds the pass, and
+        // avoids scanning text that has no mark-to-mark attachments.
+        void EnsureMarkOccurrencesPrepared(TextInfo textInfo)
         {
+            if (m_MarkOccurrencesPrepared) return;
+            m_MarkOccurrencesPrepared = true;
             m_MarkOccurrenceRanges.Clear();
             if (m_MarkOccurrences.Length < m_TotalCharacterCount)
             {
@@ -105,6 +111,7 @@ namespace UnityEngine.TextCore.Text
             bool immediateBase = mark && m_LastBaseGlyphIndex == m_CharacterCount - 1;
             if (!immediateBase && markToMark && table.markCandidates.TryGetValue(combining, out var candidates))
             {
+                EnsureMarkOccurrencesPrepared(textInfo);
                 int nearest = -1;
                 MarkToMarkAdjustmentRecord selected = default;
                 foreach (var candidate in candidates)

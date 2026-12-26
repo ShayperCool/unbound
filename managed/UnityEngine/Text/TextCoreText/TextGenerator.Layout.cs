@@ -63,7 +63,7 @@ namespace UnityEngine.TextCore.Text
             float emScale = m_FontSize * 0.01f;
             charCode = 0;
             BeginLayout(generationSettings);
-            PrepareMarkOccurrences(textInfo);
+            ResetMarkOccurrences();
             float padding = 0f;
             m_FontColor32 = generationSettings.color;
             m_HtmlColor = m_FontColor32;
@@ -110,11 +110,14 @@ namespace UnityEngine.TextCore.Text
             var substitution = new CharacterSubstitution(-1, 0);
             bool isSoftHyphenIgnored = false;
             var wrapMode = generationSettings.textWrappingMode;
-            SaveWordWrappingState(ref m_SavedWordWrapState, -1, -1, textInfo);
-            SaveWordWrappingState(ref m_SavedLineState, -1, -1, textInfo);
-            SaveWordWrappingState(ref m_SavedEllipsisState, -1, -1, textInfo);
-            SaveWordWrappingState(ref m_SavedLastValidState, -1, -1, textInfo);
-            SaveWordWrappingState(ref m_SavedSoftLineBreakState, -1, -1, textInfo);
+            bool canWrap = wrapMode != TextWrappingMode.NoWrap && wrapMode != TextWrappingMode.PreserveWhitespaceNoWrap;
+            bool trackLastValidState = generationSettings.overflowMode == TextOverflowMode.Truncate || generationSettings.overflowMode == TextOverflowMode.Linked;
+            bool trackEllipsisState = generationSettings.overflowMode == TextOverflowMode.Ellipsis;
+            bool trackWordWrapState = canWrap || trackLastValidState;
+            if (trackWordWrapState) SaveWordWrappingState(ref m_SavedWordWrapState, -1, -1, textInfo);
+            if (trackEllipsisState) SaveWordWrappingState(ref m_SavedEllipsisState, -1, -1, textInfo);
+            if (trackLastValidState) SaveWordWrappingState(ref m_SavedLastValidState, -1, -1, textInfo);
+            if (canWrap) SaveWordWrappingState(ref m_SavedSoftLineBreakState, -1, -1, textInfo);
             m_EllipsisInsertionCandidateStack.Clear();
             m_IsTextTruncated = false;
             int ellipsisRestarts = 0;
@@ -678,7 +681,7 @@ namespace UnityEngine.TextCore.Text
                         TextGeneratorUtilities.AdjustLineOffset(m_FirstCharacterOfLine, m_CharacterCount, ascenderDelta, textInfo);
                         m_MaxDescender -= ascenderDelta;
                         m_LineOffset += ascenderDelta;
-                        if (m_SavedEllipsisState.lineNumber == m_LineNumber)
+                        if (trackEllipsisState && m_SavedEllipsisState.lineNumber == m_LineNumber)
                         {
                             m_SavedEllipsisState = m_EllipsisInsertionCandidateStack.Pop();
                             m_SavedEllipsisState.startOfLineAscender += ascenderDelta;
@@ -720,7 +723,6 @@ namespace UnityEngine.TextCore.Text
                     line.lineHeight = (float)((double)lineAscender - lineDescender + (double)lineGap * baseScale);
                     if (charCode == k_LineFeed || charCode == k_VerticalTab || charCode == k_HyphenMinus || charCode == k_LineSeparator || charCode == k_ParagraphSeparator)
                     {
-                        SaveWordWrappingState(ref m_SavedLineState, i, m_CharacterCount, textInfo);
                         m_LineNumber++;
                         isFirstVisibleOfLinePending = true;
                         isFirstWordOfLine = true;
@@ -745,8 +747,8 @@ namespace UnityEngine.TextCore.Text
                         m_MaxLineDescender = k_LargeFloat;
                         m_StartOfLineAscender = nextAscender;
                         m_XAdvance = (float)(0.0 + m_TagLineIndent + m_TagIndent);
-                        SaveWordWrappingState(ref m_SavedWordWrapState, i, m_CharacterCount, textInfo);
-                        SaveWordWrappingState(ref m_SavedLastValidState, i, m_CharacterCount, textInfo);
+                        if (trackWordWrapState) SaveWordWrappingState(ref m_SavedWordWrapState, i, m_CharacterCount, textInfo);
+                        if (trackLastValidState) SaveWordWrappingState(ref m_SavedLastValidState, i, m_CharacterCount, textInfo);
                         m_CharacterCount++;
                         continue;
                     }
@@ -762,8 +764,7 @@ namespace UnityEngine.TextCore.Text
                 }
 
                 // Where the line may break after this character.
-                if ((wrapMode != TextWrappingMode.NoWrap && wrapMode != TextWrappingMode.PreserveWhitespaceNoWrap) || generationSettings.overflowMode == TextOverflowMode.Truncate ||
-                    generationSettings.overflowMode == TextOverflowMode.Ellipsis || generationSettings.overflowMode == TextOverflowMode.Linked)
+                if (trackWordWrapState)
                 {
                     bool saveWordWrap = false;
                     bool saveSoftBreak = false;
@@ -811,9 +812,9 @@ namespace UnityEngine.TextCore.Text
                         saveWordWrap = true;
                     }
                     if (saveWordWrap) SaveWordWrappingState(ref m_SavedWordWrapState, i, m_CharacterCount, textInfo);
-                    if (saveSoftBreak) SaveWordWrappingState(ref m_SavedSoftLineBreakState, i, m_CharacterCount, textInfo);
+                    if (saveSoftBreak && canWrap) SaveWordWrappingState(ref m_SavedSoftLineBreakState, i, m_CharacterCount, textInfo);
                 }
-                SaveWordWrappingState(ref m_SavedLastValidState, i, m_CharacterCount, textInfo);
+                if (trackLastValidState) SaveWordWrappingState(ref m_SavedLastValidState, i, m_CharacterCount, textInfo);
                 m_CharacterCount++;
             }
             CloseAllLinkTags(textInfo);
@@ -889,7 +890,6 @@ namespace UnityEngine.TextCore.Text
             m_FirstCharacterOfLine = m_CharacterCount;
             m_LineVisibleCharacterCount = 0;
             m_LineVisibleSpaceCount = 0;
-            SaveWordWrappingState(ref m_SavedLineState, i, m_CharacterCount - 1, textInfo);
             m_LineNumber++;
             if (m_LineNumber >= textInfo.lineInfo.Length) TextGeneratorUtilities.ResizeLineExtents(m_LineNumber, textInfo);
             if (m_LineHeight == k_Unset)

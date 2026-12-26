@@ -284,8 +284,11 @@ namespace UnityEngine.TextCore.Text
                 material = new Material(sourceMaterial) { hideFlags = HideFlags.HideAndDontSave };
                 material.name = material.name + " + " + (texture != null ? texture.name : "");
                 material.SetTexture(TextShaderUtilities.ID_MainTex, texture);
-                foreach (var id in new[] { TextShaderUtilities.ID_GradientScale, TextShaderUtilities.ID_TextureWidth, TextShaderUtilities.ID_TextureHeight, TextShaderUtilities.ID_WeightNormal, TextShaderUtilities.ID_WeightBold })
-                    material.SetFloat(id, targetMaterial.GetFloat(id));
+                material.SetFloat(TextShaderUtilities.ID_GradientScale, targetMaterial.GetFloat(TextShaderUtilities.ID_GradientScale));
+                material.SetFloat(TextShaderUtilities.ID_TextureWidth, targetMaterial.GetFloat(TextShaderUtilities.ID_TextureWidth));
+                material.SetFloat(TextShaderUtilities.ID_TextureHeight, targetMaterial.GetFloat(TextShaderUtilities.ID_TextureHeight));
+                material.SetFloat(TextShaderUtilities.ID_WeightNormal, targetMaterial.GetFloat(TextShaderUtilities.ID_WeightNormal));
+                material.SetFloat(TextShaderUtilities.ID_WeightBold, targetMaterial.GetFloat(TextShaderUtilities.ID_WeightBold));
             }
             else
             {

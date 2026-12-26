@@ -601,6 +601,8 @@ namespace UnityEngine.TextCore.Text
                 AddSynthesizedCharacter(s_SynthesizedCharacters[i], faceLoaded, addImmediately: i < 2);
         }
 
+        static readonly TextFontWeight[] s_FontWeights = (TextFontWeight[])Enum.GetValues(typeof(TextFontWeight));
+
         /// <summary>A control character the face has is added (when <paramref name="addImmediately"/>)
         /// with its own metrics and no atlas space; one it lacks gets an empty glyph. Either answers
         /// for every weight, upright and italic.</summary>
@@ -621,8 +623,9 @@ namespace UnityEngine.TextCore.Text
                 glyph = new Glyph(0, new GlyphMetrics(0f, 0f, 0f, 0f, 0f), GlyphRect.zero, 1f, 0);
             }
             var character = new Character(unicode, this, glyph);
-            foreach (TextFontWeight weight in Enum.GetValues(typeof(TextFontWeight)))
+            for (int i = 0; i < s_FontWeights.Length; i++)
             {
+                var weight = s_FontWeights[i];
                 m_CharacterLookupDictionary.Add(CompositeKey(unicode, FontStyles.Normal, weight), character);
                 m_CharacterLookupDictionary.Add(CompositeKey(unicode, FontStyles.Italic, weight), character);
             }
@@ -687,12 +690,24 @@ namespace UnityEngine.TextCore.Text
 
         internal void SortCharacterTable()
         {
-            if (m_CharacterTable != null && m_CharacterTable.Count > 0) m_CharacterTable = m_CharacterTable.OrderBy(c => c.unicode).ToList();
+            if (m_CharacterTable == null || m_CharacterTable.Count <= 1) return;
+            bool sorted = true;
+            for (int i = 1; i < m_CharacterTable.Count; i++)
+            {
+                if (m_CharacterTable[i - 1].unicode > m_CharacterTable[i].unicode) { sorted = false; break; }
+            }
+            if (!sorted) m_CharacterTable = m_CharacterTable.OrderBy(c => c.unicode).ToList();
         }
 
         internal void SortGlyphTable()
         {
-            if (m_GlyphTable != null && m_GlyphTable.Count > 0) m_GlyphTable = m_GlyphTable.OrderBy(g => g.index).ToList();
+            if (m_GlyphTable == null || m_GlyphTable.Count <= 1) return;
+            bool sorted = true;
+            for (int i = 1; i < m_GlyphTable.Count; i++)
+            {
+                if (m_GlyphTable[i - 1].index > m_GlyphTable[i].index) { sorted = false; break; }
+            }
+            if (!sorted) m_GlyphTable = m_GlyphTable.OrderBy(g => g.index).ToList();
         }
 
         internal void SortFontFeatureTable() => m_FontFeatureTable.SortGlyphPairAdjustmentRecords();

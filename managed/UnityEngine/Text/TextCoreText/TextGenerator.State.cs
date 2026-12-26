@@ -69,7 +69,6 @@ namespace UnityEngine.TextCore.Text
         }
 
         LayoutState m_SavedWordWrapState;
-        LayoutState m_SavedLineState;
         LayoutState m_SavedEllipsisState;
         LayoutState m_SavedLastValidState;
         LayoutState m_SavedSoftLineBreakState;

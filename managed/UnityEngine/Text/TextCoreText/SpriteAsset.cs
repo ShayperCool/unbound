@@ -402,6 +402,16 @@ namespace UnityEngine.TextCore.Text
             return GetSpriteIndexFromHashcode(TextUtilities.GetHashCodeCaseInSensitive(name));
         }
 
+        [ThreadStatic] static HashSet<int> s_SearchedSpriteAssets;
+
+        static HashSet<int> BeginSpriteSearch(int firstId)
+        {
+            var searched = s_SearchedSpriteAssets ??= new HashSet<int>();
+            searched.Clear();
+            searched.Add(firstId);
+            return searched;
+        }
+
         [Unbound.ImplementedIn("6000.0")]
         public static SpriteAsset SearchForSpriteByUnicode(SpriteAsset spriteAsset, uint unicode, bool includeFallbacks, out int spriteIndex)
         {
@@ -417,9 +427,11 @@ namespace UnityEngine.TextCore.Text
             if (spriteIndex != -1)
                 return spriteAsset;
 
-            var searchedSpriteAssets = new HashSet<int> { spriteAsset.GetInstanceID() };
             if (includeFallbacks && spriteAsset.fallbackSpriteAssets != null && spriteAsset.fallbackSpriteAssets.Count > 0)
+            {
+                var searchedSpriteAssets = BeginSpriteSearch(spriteAsset.GetInstanceID());
                 return SearchForSpriteByUnicodeInternal(spriteAsset.fallbackSpriteAssets, unicode, true, searchedSpriteAssets, out spriteIndex);
+            }
 
             spriteIndex = -1;
             return null;
@@ -470,9 +482,8 @@ namespace UnityEngine.TextCore.Text
             if (spriteIndex != -1)
                 return spriteAsset;
 
-            var searchedSpriteAssets = new HashSet<int>();
             int id = spriteAsset.GetHashCode();
-            searchedSpriteAssets.Add(id);
+            var searchedSpriteAssets = BeginSpriteSearch(id);
 
             SpriteAsset tempSpriteAsset;
             if (includeFallbacks && spriteAsset.fallbackSpriteAssets != null && spriteAsset.fallbackSpriteAssets.Count > 0)

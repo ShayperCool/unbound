@@ -102,7 +102,7 @@ namespace UnityEngine.TextCore.LowLevel
             if (records != null) return records;
             s_LegacyPairQuery.Clear();
             PairRanks(glyphs);
-            if (s_PairRanks.Count == 0 || !LoadLegacyPairs()) return null;
+            if (s_PairRanks.Count == 0 || !LoadLegacyUnitPairs()) return null;
             // An empty GPOS selection visits KERN partners in glyph order, then the requested
             // list in its order. Incoming precedes outgoing; self pairs and repeats stay.
             foreach (uint partner in s_LegacyUnitPartners)
@@ -117,7 +117,7 @@ namespace UnityEngine.TextCore.LowLevel
         }
 
         internal static GlyphPairAdjustmentRecord[] GetPairAdjustmentRecords(int lookupIndex, uint glyphIndex) =>
-            IndexedPairRecords(lookupIndex, new[] { glyphIndex });
+            IndexedPairRecords(lookupIndex, SingleGlyph(glyphIndex));
         internal static GlyphPairAdjustmentRecord[] GetPairAdjustmentRecords(int lookupIndex, List<uint> glyphIndexes) =>
             IndexedPairRecords(lookupIndex, FeatureGlyphList(glyphIndexes));
         static GlyphPairAdjustmentRecord[] IndexedPairRecords(int lookup, IEnumerable<uint> glyphs)
@@ -132,7 +132,7 @@ namespace UnityEngine.TextCore.LowLevel
 
         static GlyphPairAdjustmentRecord ScaledPairRecord(uint first, uint second)
         {
-            foreach (var record in PairRecords(new[] { first }, null, true, second))
+            foreach (var record in PairRecords(SingleGlyph(first), null, true, second))
             {
                 if (record.secondAdjustmentRecord.glyphIndex != second) continue;
                 var adjustment = record.firstAdjustmentRecord;
@@ -153,6 +153,8 @@ namespace UnityEngine.TextCore.LowLevel
         // table is loaded once per handle/size; scalar lookups then need no transport or allocation.
         static ulong s_LegacyPairHandle;
         static int s_LegacyPairSize = int.MinValue;
+        static ulong s_LegacyUnitHandle;
+        static int s_LegacyUnitSize = int.MinValue;
         static readonly Dictionary<(uint, uint), GlyphPairAdjustmentRecord> s_LegacyPairLookup = new();
         static readonly Dictionary<uint, List<GlyphPairAdjustmentRecord>> s_LegacyOutgoing = new(), s_LegacyIncoming = new();
         static readonly Dictionary<uint, List<GlyphPairAdjustmentRecord>> s_LegacyUnitOutgoing = new(), s_LegacyUnitIncoming = new();
@@ -181,6 +183,15 @@ namespace UnityEngine.TextCore.LowLevel
                 AddPairEndpoint(s_LegacyOutgoing, first, record);
                 AddPairEndpoint(s_LegacyIncoming, second, record);
             }
+            s_LegacyPairHandle = s_Face.Handle;
+            s_LegacyPairSize = FaceSize;
+            return true;
+        }
+
+        static bool LoadLegacyUnitPairs()
+        {
+            if (s_Face == null) return false;
+            if (s_LegacyUnitHandle == s_Face.Handle && s_LegacyUnitSize == FaceSize) return true;
             s_LegacyUnitOutgoing.Clear(); s_LegacyUnitIncoming.Clear();
             s_LegacyUnitPartners.Clear(); s_LegacyUnitPartnerSet.Clear();
             foreach (var record in ReadLegacyPairs(true))
@@ -192,8 +203,8 @@ namespace UnityEngine.TextCore.LowLevel
                 AddPairEndpoint(s_LegacyUnitIncoming, second, record);
             }
             s_LegacyUnitPartners.Sort();
-            s_LegacyPairHandle = s_Face.Handle;
-            s_LegacyPairSize = FaceSize;
+            s_LegacyUnitHandle = s_Face.Handle;
+            s_LegacyUnitSize = FaceSize;
             return true;
         }
 

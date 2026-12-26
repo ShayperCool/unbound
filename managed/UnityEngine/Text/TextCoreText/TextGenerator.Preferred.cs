@@ -33,7 +33,7 @@ namespace UnityEngine.TextCore.Text
             float elementScale = baseScale;
             float emScale = fontSize * 0.01f;
             BeginLayout(generationSettings);
-            PrepareMarkOccurrences(textInfo);
+            ResetMarkOccurrences();
             m_CurrentFontSize = fontSize;
             m_SizeStack.SetDefault(m_CurrentFontSize);
             float lineGap = (float)((double)m_CurrentFontAsset.faceInfo.lineHeight - ((double)m_CurrentFontAsset.faceInfo.ascentLine - m_CurrentFontAsset.faceInfo.descentLine));
@@ -48,6 +48,7 @@ namespace UnityEngine.TextCore.Text
             m_Width = -1f;
             float lineWidth = LineWidth(areaWidth, m_MarginLeft, m_MarginRight);
             var wrapMode = generationSettings.textWrappingMode;
+            bool canWrap = wrapMode != TextWrappingMode.NoWrap && wrapMode != TextWrappingMode.PreserveWhitespaceNoWrap;
             float preferredWidth = 0f;
             float preferredHeight = 0f;
             m_IsCalculatingPreferredValues = true;
@@ -60,8 +61,6 @@ namespace UnityEngine.TextCore.Text
             var substitution = new CharacterSubstitution(-1, 0);
             bool isSoftHyphenIgnored = false;
             var wrapState = default(LayoutState);
-            var lineState = default(LayoutState);
-            var softBreakState = default(LayoutState);
             m_IsTextTruncated = false;
 
             for (int i = 0; i < m_TextProcessingArray.Length && m_TextProcessingArray[i].unicode != 0; i++)
@@ -301,7 +300,6 @@ namespace UnityEngine.TextCore.Text
                         m_MaxDescender = m_MaxDescender < lineDescender ? m_MaxDescender : lineDescender;
                         m_FirstCharacterOfLine = m_CharacterCount;
                         m_LineVisibleCharacterCount = 0;
-                        SaveWordWrappingState(ref lineState, i, m_CharacterCount - 1, textInfo);
                         m_LineNumber++;
                         float nextAscender = measured[m_CharacterCount].adjustedAscender;
                         if (m_LineHeight == k_Unset)
@@ -366,8 +364,7 @@ namespace UnityEngine.TextCore.Text
                     m_MaxDescender = m_MaxDescender < lineDescender ? m_MaxDescender : lineDescender;
                     if (charCode == k_LineFeed || charCode == k_VerticalTab || charCode == k_HyphenMinus || charCode == k_LineSeparator || charCode == k_ParagraphSeparator)
                     {
-                        SaveWordWrappingState(ref lineState, i, m_CharacterCount, textInfo);
-                        SaveWordWrappingState(ref wrapState, i, m_CharacterCount, textInfo);
+                        if (canWrap) SaveWordWrappingState(ref wrapState, i, m_CharacterCount, textInfo);
                         m_LineNumber++;
                         m_FirstCharacterOfLine = m_CharacterCount + 1;
                         float nextAscender = measured[m_CharacterCount].adjustedAscender;
@@ -392,11 +389,9 @@ namespace UnityEngine.TextCore.Text
                     }
                     if (charCode == k_EndOfText) i = m_TextProcessingArray.Length;
                 }
-                if ((wrapMode != TextWrappingMode.NoWrap && wrapMode != TextWrappingMode.PreserveWhitespaceNoWrap) || generationSettings.overflowMode == TextOverflowMode.Truncate ||
-                    generationSettings.overflowMode == TextOverflowMode.Ellipsis)
+                if (canWrap)
                 {
                     bool saveWordWrap = false;
-                    bool saveSoftBreak = false;
                     if ((isWhiteSpace || charCode == k_ZeroWidthSpace || charCode == k_HyphenMinus || charCode == k_SoftHyphen) && (!m_IsNonBreakingSpace | isLastBreakingChar) &&
                         charCode != k_NoBreakSpace && charCode != k_FigureSpace && charCode != k_NonBreakingHyphen && charCode != k_NarrowNoBreakSpace && charCode != k_WordJoiner)
                     {
@@ -404,7 +399,6 @@ namespace UnityEngine.TextCore.Text
                         {
                             isFirstWordOfLine = false;
                             saveWordWrap = true;
-                            softBreakState.previousWordBreak = -1;
                         }
                     }
                     else if (!m_IsNonBreakingSpace && ((TextGeneratorUtilities.IsHangul(charCode) && !textSettings.lineBreakingRules.useModernHangulLineBreakingRules) || TextGeneratorUtilities.IsCJK(charCode)))
@@ -419,14 +413,10 @@ namespace UnityEngine.TextCore.Text
                                 saveWordWrap = true;
                             }
                             if (isFirstWordOfLine)
-                            {
-                                if (isWhiteSpace) saveSoftBreak = true;
                                 saveWordWrap = true;
-                            }
                         }
                         else if (isFirstWordOfLine & isFirstOfLine)
                         {
-                            if (isWhiteSpace) saveSoftBreak = true;
                             saveWordWrap = true;
                         }
                     }
@@ -438,11 +428,9 @@ namespace UnityEngine.TextCore.Text
                     }
                     else if (isFirstWordOfLine)
                     {
-                        if ((isWhiteSpace && charCode != k_NoBreakSpace) || (charCode == k_SoftHyphen && !isSoftHyphenIgnored)) saveSoftBreak = true;
                         saveWordWrap = true;
                     }
                     if (saveWordWrap) SaveWordWrappingState(ref wrapState, i, m_CharacterCount, textInfo);
-                    if (saveSoftBreak) SaveWordWrappingState(ref softBreakState, i, m_CharacterCount, textInfo);
                 }
                 m_CharacterCount++;
             }

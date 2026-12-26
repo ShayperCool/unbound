@@ -146,6 +146,7 @@ namespace UnityEngine.TextCore.LowLevel
         public static FontEngineError DestroyFontEngine()
         {
             s_Face = null;
+            s_Strike = null;
             return FontEngineError.Success;
         }
 
@@ -206,6 +207,7 @@ namespace UnityEngine.TextCore.LowLevel
         {
             face.Info = Describe(face.Handle);
             if (face.Info == null) return FontEngineError.Invalid_Face;
+            if (face.Info.FaceCount <= 1) face.Data = null;
             s_Face = face;
             return SetFaceSize(WholePixels(pointSize));
         }
@@ -283,20 +285,41 @@ namespace UnityEngine.TextCore.LowLevel
             s_Strike = null;
             s_Descriptions.Clear();
             s_Strikes.Clear();
+            s_WarnedModes.Clear();
+            s_PairAdjustmentRecords = null;
+            s_LigatureRecords = null;
+            s_SingleAdjustmentRecords = null;
+            s_MarkToBaseRecords = null;
+            s_MarkToMarkRecords = null;
             s_LegacyPairHandle = 0;
             s_LegacyPairSize = int.MinValue;
+            s_LegacyUnitHandle = 0;
+            s_LegacyUnitSize = int.MinValue;
+            s_LegacyPairLookup.Clear();
+            s_LegacyOutgoing.Clear();
+            s_LegacyIncoming.Clear();
+            s_LegacyUnitOutgoing.Clear();
+            s_LegacyUnitIncoming.Clear();
+            s_LegacyUnitPartners.Clear();
+            s_LegacyUnitPartnerSet.Clear();
+            s_LegacyPairQuery.Clear();
+            s_PairRanks.Clear();
+            s_PairMatches.Clear();
+            s_LegacyPairSeen.Clear();
         }
 
         public static FontEngineError UnloadFontFace()
         {
             if (s_Face == null) return FontEngineError.Invalid_Face;
             s_Face = null;
+            s_Strike = null;
             return FontEngineError.Success;
         }
 
         public static FontEngineError UnloadAllFontFaces()
         {
             s_Face = null;
+            s_Strike = null;
             return FontEngineError.Success;
         }
 
@@ -598,9 +621,13 @@ namespace UnityEngine.TextCore.LowLevel
         {
             if (texture == null) return;
             texture.EnsurePixels();
-            texture.m_Pixels = new Color32[texture.width * texture.height];
+            int needed = texture.width * texture.height;
+            if (texture.m_Pixels == null || texture.m_Pixels.Length != needed)
+                texture.m_Pixels = new Color32[needed];
             if (texture.format == TextureFormat.Alpha8)
-                for (int i = 0; i < texture.m_Pixels.Length; i++) texture.m_Pixels[i] = new Color32(255, 255, 255, 0);
+                Array.Fill(texture.m_Pixels, new Color32(255, 255, 255, 0));
+            else
+                Array.Clear(texture.m_Pixels, 0, needed);
             texture.m_PixelsDirty = true;
         }
 
@@ -609,7 +636,7 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Face == null) return FontEngineError.Invalid_Face;
             if (texture == null) return FontEngineError.Invalid_File;
             var pixels = AtlasPixels(texture);
-            var error = Render(glyph, padding, renderMode, texture.width, texture.height, AtlasWriter(pixels, renderMode));
+            var error = RenderToColor32(glyph, padding, renderMode, texture.width, texture.height, pixels);
             texture.m_PixelsDirty = true;
             return error;
         }
@@ -631,7 +658,7 @@ namespace UnityEngine.TextCore.LowLevel
             if (texBuffer == null || texBuffer.Length < texWidth * texHeight) return FontEngineError.Invalid_File;
             foreach (var glyph in glyphs)
             {
-                var error = Render(glyph, padding, renderMode, texWidth, texHeight, (i, tile, at, bytes) => texBuffer[i] = tile[at + bytes - 1]);
+                var error = RenderToAlphaBytes(glyph, padding, renderMode, texWidth, texHeight, texBuffer);
                 if (error != FontEngineError.Success) return error;
             }
             return FontEngineError.Success;
@@ -652,7 +679,7 @@ namespace UnityEngine.TextCore.LowLevel
             if (loaded.glyphRect.width > 0)
             {
                 var atlas = AtlasPixels(texture);
-                Place(loaded.glyphRect, info, pixels, texture.width, texture.height, AtlasWriter(atlas, renderMode));
+                PlaceIntoColor32(loaded.glyphRect, info, pixels, texture.width, texture.height, atlas, ((int)renderMode & k_RasterModeColor) != 0);
                 texture.m_PixelsDirty = true;
             }
             glyph = loaded;
@@ -686,22 +713,6 @@ namespace UnityEngine.TextCore.LowLevel
             return added == glyphIndexes.Count;
         }
 
-        /// <summary>Writes one texel of a tile (<paramref name="bytes"/> per pixel at
-        /// <paramref name="at"/>) to texel <paramref name="index"/> of an atlas.</summary>
-        delegate void TexelWriter(int index, byte[] tile, int at, int bytes);
-
-        /// <summary>Writes a glyph's texels into atlas pixels: an Alpha8 atlas reads back white with
-        /// the coverage as alpha; a color mode's atlas takes a colour bitmap's premultiplied RGBA as
-        /// it is and gray coverage in every channel.</summary>
-        static TexelWriter AtlasWriter(Color32[] pixels, GlyphRenderMode renderMode)
-        {
-            if (((int)renderMode & k_RasterModeColor) != 0)
-                return (i, tile, at, bytes) => pixels[i] = bytes == 4
-                    ? new Color32(tile[at], tile[at + 1], tile[at + 2], tile[at + 3])
-                    : new Color32(tile[at], tile[at], tile[at], tile[at]);
-            return (i, tile, at, bytes) => pixels[i] = new Color32(255, 255, 255, tile[at + bytes - 1]);
-        }
-
         static Color32[] AtlasPixels(Texture2D texture)
         {
             texture.EnsurePixels();
@@ -722,7 +733,7 @@ namespace UnityEngine.TextCore.LowLevel
 
         /// <summary>Renders a glyph at its glyph rect's position (rows bottom first, as the rect
         /// counts them): the render mode's tile, the distance fields with the padding around them.</summary>
-        static FontEngineError Render(Glyph glyph, int padding, GlyphRenderMode renderMode, int width, int height, TexelWriter write)
+        static FontEngineError RenderToColor32(Glyph glyph, int padding, GlyphRenderMode renderMode, int width, int height, Color32[] atlas)
         {
             if (glyph == null) return FontEngineError.Invalid_Glyph_Index;
             var rect = glyph.glyphRect;
@@ -732,14 +743,29 @@ namespace UnityEngine.TextCore.LowLevel
                 WarnUnknownMode(renderMode);
                 return FontEngineError.Invalid_Glyph_Index;
             }
-            Place(rect, info, pixels, width, height, write);
+            PlaceIntoColor32(rect, info, pixels, width, height, atlas, ((int)renderMode & k_RasterModeColor) != 0);
+            return FontEngineError.Success;
+        }
+
+        static FontEngineError RenderToAlphaBytes(Glyph glyph, int padding, GlyphRenderMode renderMode, int width, int height, byte[] texBuffer)
+        {
+            if (glyph == null) return FontEngineError.Invalid_Glyph_Index;
+            var rect = glyph.glyphRect;
+            if (rect.width <= 0 || rect.height <= 0) return FontEngineError.Success;
+            if (!Native.FontRenderGlyph(s_Face.Handle, glyph.index, FaceSize, 0, (int)renderMode, padding, out var info, out var pixels))
+            {
+                WarnUnknownMode(renderMode);
+                return FontEngineError.Invalid_Glyph_Index;
+            }
+            PlaceIntoAlphaBytes(rect, info, pixels, width, height, texBuffer);
             return FontEngineError.Success;
         }
 
         /// <summary>Writes a rendered tile (rows top first; one coverage byte per pixel, or four for
-        /// a colour bitmap) with its bitmap's bottom-left corner at the rect's position: the tile's own
-        /// size places it, not the rect's.</summary>
-        static void Place(GlyphRect rect, in TextCoreGlyphInfo info, byte[] pixels, int width, int height, TexelWriter write)
+        /// a colour bitmap) with its bitmap's bottom-left corner at the rect's position into an atlas
+        /// pixel buffer: Alpha8 atlases read back white with the coverage as alpha; colour atlases
+        /// keep RGBA as-is and expand gray coverage into all four channels.</summary>
+        static void PlaceIntoColor32(GlyphRect rect, in TextCoreGlyphInfo info, byte[] pixels, int width, int height, Color32[] atlas, bool isColor)
         {
             if (pixels == null) return;
             int grow = info.Padding;
@@ -749,17 +775,93 @@ namespace UnityEngine.TextCore.LowLevel
             int bytes = pixels.Length == w * h * 4 ? 4 : 1;
             int left = rect.x - grow;
             int bottom = rect.y - grow;
+            int colStart = left < 0 ? -left : 0;
+            int colEnd = left + w > width ? width - left : w;
+            if (colStart >= colEnd) return;
             for (int row = 0; row < h; row++)
             {
                 int y = bottom + (h - 1 - row);
                 if (y < 0 || y >= height) continue;
-                for (int column = 0; column < w; column++)
+                int dstRow = y * width + left;
+                int srcRow = row * w;
+                if (isColor)
                 {
-                    int x = left + column;
-                    if (x < 0 || x >= width) continue;
-                    write(y * width + x, pixels, (row * w + column) * bytes, bytes);
+                    if (bytes == 4)
+                    {
+                        for (int column = colStart; column < colEnd; column++)
+                        {
+                            int at = (srcRow + column) * 4;
+                            atlas[dstRow + column] = new Color32(pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]);
+                        }
+                    }
+                    else
+                    {
+                        for (int column = colStart; column < colEnd; column++)
+                        {
+                            byte v = pixels[srcRow + column];
+                            atlas[dstRow + column] = new Color32(v, v, v, v);
+                        }
+                    }
+                }
+                else if (bytes == 4)
+                {
+                    for (int column = colStart; column < colEnd; column++)
+                        atlas[dstRow + column] = new Color32(255, 255, 255, pixels[(srcRow + column) * 4 + 3]);
+                }
+                else
+                {
+                    for (int column = colStart; column < colEnd; column++)
+                        atlas[dstRow + column] = new Color32(255, 255, 255, pixels[srcRow + column]);
                 }
             }
+        }
+
+        static void PlaceIntoAlphaBytes(GlyphRect rect, in TextCoreGlyphInfo info, byte[] pixels, int width, int height, byte[] texBuffer)
+        {
+            if (pixels == null) return;
+            int grow = info.Padding;
+            int w = info.RectWidth + grow * 2;
+            int h = info.RectHeight + grow * 2;
+            if (w <= 0 || h <= 0 || pixels.Length < w * h) return;
+            int bytes = pixels.Length == w * h * 4 ? 4 : 1;
+            int left = rect.x - grow;
+            int bottom = rect.y - grow;
+            int colStart = left < 0 ? -left : 0;
+            int colEnd = left + w > width ? width - left : w;
+            if (colStart >= colEnd) return;
+            for (int row = 0; row < h; row++)
+            {
+                int y = bottom + (h - 1 - row);
+                if (y < 0 || y >= height) continue;
+                int dstRow = y * width + left;
+                int srcRow = row * w;
+                if (bytes == 4)
+                {
+                    for (int column = colStart; column < colEnd; column++)
+                        texBuffer[dstRow + column] = pixels[(srcRow + column) * 4 + 3];
+                }
+                else
+                {
+                    Buffer.BlockCopy(pixels, srcRow + colStart, texBuffer, dstRow + colStart, colEnd - colStart);
+                }
+            }
+        }
+
+        [ThreadStatic] static uint[] s_SingleGlyph;
+        [ThreadStatic] static uint[] s_SingleGlyphSecond;
+
+        static uint[] SingleGlyph(uint glyph)
+        {
+            var arr = s_SingleGlyph ??= new uint[1];
+            arr[0] = glyph;
+            return arr;
+        }
+
+        static uint[] SingleGlyphSecond(uint glyph)
+        {
+            var arr = s_SingleGlyphSecond ??= new uint[1];
+            arr[0] = glyph;
+            return arr;
         }
 
         // ---- Kerning ----
@@ -890,7 +992,7 @@ namespace UnityEngine.TextCore.LowLevel
 
         internal static GlyphPairAdjustmentRecord[] GetGlyphPairAdjustmentRecords(uint glyphIndex, out int recordCount)
         {
-            var records = Compat.FontPairQueriesMeasured ? LegacyPairRecords(glyphIndex) : Records(Kerning(new[] { glyphIndex }, null), PixelScale);
+            var records = Compat.FontPairQueriesMeasured ? LegacyPairRecords(glyphIndex) : Records(Kerning(SingleGlyph(glyphIndex), null), PixelScale);
             recordCount = Compat.FontPairQueriesMeasured ? s_LegacyPairQuery.Count : records.Length;
             return records;
         }
@@ -909,17 +1011,17 @@ namespace UnityEngine.TextCore.LowLevel
         internal static GlyphPairAdjustmentRecord GetGlyphPairAdjustmentRecord(uint firstGlyphIndex, uint secondGlyphIndex)
         {
             if (Compat.FontPairQueriesMeasured) return LegacyPairRecord(firstGlyphIndex, secondGlyphIndex);
-            var records = Records(Kerning(new[] { firstGlyphIndex }, new[] { secondGlyphIndex }), PixelScale);
+            var records = Records(Kerning(SingleGlyph(firstGlyphIndex), SingleGlyphSecond(secondGlyphIndex)), PixelScale);
             return records.Length > 0 ? records[0] : default;
         }
 
         /// <summary>Every pair whose first glyph is <paramref name="glyphIndex"/>, in font units.</summary>
-        internal static GlyphPairAdjustmentRecord[] GetPairAdjustmentRecords(uint glyphIndex) => Compat.FontPairQueriesMeasured ? PairRecords(new[] { glyphIndex }, null, true) : Records(Kerning(new[] { glyphIndex }, null), 1f);
+        internal static GlyphPairAdjustmentRecord[] GetPairAdjustmentRecords(uint glyphIndex) => Compat.FontPairQueriesMeasured ? PairRecords(SingleGlyph(glyphIndex), null, true) : Records(Kerning(SingleGlyph(glyphIndex), null), 1f);
 
         internal static GlyphPairAdjustmentRecord GetPairAdjustmentRecord(uint firstGlyphIndex, uint secondGlyphIndex)
         {
             if (Compat.FontPairQueriesMeasured) return ScaledPairRecord(firstGlyphIndex, secondGlyphIndex);
-            var records = Records(Kerning(new[] { firstGlyphIndex }, new[] { secondGlyphIndex }), 1f);
+            var records = Records(Kerning(SingleGlyph(firstGlyphIndex), SingleGlyphSecond(secondGlyphIndex)), 1f);
             return records.Length > 0 ? records[0] : default;
         }
 
