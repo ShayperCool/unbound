@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
@@ -54,10 +55,18 @@ namespace Unbound.Runtime
             if (sourceGo == null) return Clone(original, null, false, null, null);
             var parent = WithoutPersistentParent(parameters.parent);
             var scene = TargetScene(parent, parameters.scene);
-            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null);
-            Place(clone, parent, scene, parameters.worldSpace, !parameters.worldSpace, position, rotation);
-            Activate(clone);
-            return clone.Result;
+            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null, pooled: true);
+            try
+            {
+                Place(clone, parent, scene, parameters.worldSpace, !parameters.worldSpace, position, rotation);
+                var result = clone.Result;
+                Activate(clone);
+                return result;
+            }
+            finally
+            {
+                clone.ReleasePooled();
+            }
         }
 
         /// <summary>A loaded prefab asset cannot parent a copy: the copy is made without a parent, in
@@ -74,10 +83,18 @@ namespace Unbound.Runtime
         {
             parent = WithoutPersistentParent(parent);
             var scene = TargetScene(parent, default);
-            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null);
-            Place(clone, parent, scene, instantiateInWorldSpace, false, position, rotation);
-            Activate(clone);
-            return clone.Result;
+            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null, pooled: true);
+            try
+            {
+                Place(clone, parent, scene, instantiateInWorldSpace, false, position, rotation);
+                var result = clone.Result;
+                Activate(clone);
+                return result;
+            }
+            finally
+            {
+                clone.ReleasePooled();
+            }
         }
 
         /// <summary>PrefabUtility.InstantiatePrefab: a copy named as the original, in the parent or
@@ -135,16 +152,21 @@ namespace Unbound.Runtime
             var pairs = new List<(Component Source, Component Clone)>();
             var entries = new List<(GameObject Source, Transform CloneRoot, Transform Parent, SceneHandle Scene)>(roots.Count);
 
+            bool hasRigidbody = false;
+            bool hasMonoBehaviour = false;
+            bool hasWheelCollider = false;
             for (int i = 0; i < roots.Count; i++)
             {
                 var src = roots[i];
                 var parent = src.m_Transform?.m_Parent;
                 var scene = parent != null ? parent.m_GameObject.m_Scene
                     : SceneRegistry.Get(src.m_Scene) != null ? src.m_Scene : TargetScene(null, default);
-                var rootClone = CloneTree(src.m_Transform, null, scene, map, pairs);
+                var rootClone = CloneTree(src.m_Transform, null, scene, map, pairs, ref hasRigidbody, ref hasMonoBehaviour, ref hasWheelCollider);
                 rootClone.InitializeHierarchyStorage(allocated: false);
                 entries.Add((src, rootClone, parent, scene));
             }
+            if (hasMonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+            if (hasWheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
 
             CopyComponentPairs(map, pairs);
 
@@ -198,7 +220,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            FinalizeClonedTransformsAndBodies(pairs);
+            FinalizeClonedTransformsAndBodies(pairs, hasRigidbody);
 
             var activeComponents = new List<Component>();
             for (int i = 0; i < pairs.Count; i++)
@@ -214,6 +236,35 @@ namespace Unbound.Runtime
             return result;
         }
 
+        const int MaxPooledCloneBuffers = 4;
+        const int MaxPooledBufferCapacity = 32768;
+        [ThreadStatic] static Stack<Dictionary<Object, Object>> t_MapPool;
+        [ThreadStatic] static Stack<List<(Component Source, Component Clone)>> t_PairsPool;
+
+        static Dictionary<Object, Object> RentMap(int minCapacity)
+        {
+            var pool = t_MapPool;
+            if (pool != null && pool.Count > 0)
+            {
+                var map = pool.Pop();
+                map.EnsureCapacity(minCapacity);
+                return map;
+            }
+            return new Dictionary<Object, Object>(minCapacity, ReferenceEqualityComparer.Instance);
+        }
+
+        static List<(Component Source, Component Clone)> RentPairs(int minCapacity)
+        {
+            var pool = t_PairsPool;
+            if (pool != null && pool.Count > 0)
+            {
+                var pairs = pool.Pop();
+                if (pairs.Capacity < minCapacity) pairs.Capacity = minCapacity;
+                return pairs;
+            }
+            return new List<(Component Source, Component Clone)>(minCapacity);
+        }
+
         /// <summary>A copied hierarchy that is in no scene and has not woken up yet: the first half of
         /// Instantiate, which InstantiateAsync does when it is called.</summary>
         internal sealed class Prepared
@@ -226,8 +277,40 @@ namespace Unbound.Runtime
             internal Vector3 SourcePosition, SourceLossyScale, SourceLocalScale;
             internal Quaternion SourceRotation;
             internal Transform Parent;
+            internal bool HasRigidbody;
+            internal bool Pooled;
 
             internal Object Result => Original is GameObject ? RootGo : Map[Original];
+
+            internal void ReleasePooled()
+            {
+                if (!Pooled) return;
+                Pooled = false;
+                var map = Map;
+                var pairs = Pairs;
+                Map = null;
+                Pairs = null;
+                if (map != null)
+                {
+                    bool keep = map.Count <= MaxPooledBufferCapacity;
+                    map.Clear();
+                    if (keep)
+                    {
+                        var pool = t_MapPool ??= new Stack<Dictionary<Object, Object>>(MaxPooledCloneBuffers);
+                        if (pool.Count < MaxPooledCloneBuffers) pool.Push(map);
+                    }
+                }
+                if (pairs != null)
+                {
+                    bool keep = pairs.Capacity <= MaxPooledBufferCapacity;
+                    pairs.Clear();
+                    if (keep)
+                    {
+                        var pool = t_PairsPool ??= new Stack<List<(Component Source, Component Clone)>>(MaxPooledCloneBuffers);
+                        if (pool.Count < MaxPooledCloneBuffers) pool.Push(pairs);
+                    }
+                }
+            }
         }
 
         /// <summary>The scene a clone goes to: its parent's, else the requested one if it is loaded,
@@ -245,14 +328,23 @@ namespace Unbound.Runtime
 
         /// <summary>Copies the hierarchy of <paramref name="sourceGo"/> and the serialized state of its
         /// components, references inside it remapped to the copies. Nothing is placed or woken.</summary>
-        internal static Prepared Prepare(Object original, GameObject sourceGo, SceneHandle scene, string suffix, bool initNativeHierarchy = true)
+        internal static Prepared Prepare(Object original, GameObject sourceGo, SceneHandle scene, string suffix, bool initNativeHierarchy = true, bool pooled = false)
         {
             sourceGo.EnsurePrefabHydrated();
             var source = sourceGo.m_Transform;
             int estimatedNodes = Math.Max(1, source.SubtreeNodeCount);
-            var map = new Dictionary<Object, Object>(estimatedNodes * 4, ReferenceEqualityComparer.Instance);
-            var pairs = new List<(Component Source, Component Clone)>(estimatedNodes * 3);
-            var rootClone = CloneTree(source, null, scene, map, pairs);
+            var map = pooled
+                ? RentMap(estimatedNodes * 5)
+                : new Dictionary<Object, Object>(estimatedNodes * 5, ReferenceEqualityComparer.Instance);
+            var pairs = pooled
+                ? RentPairs(estimatedNodes * 4)
+                : new List<(Component Source, Component Clone)>(estimatedNodes * 4);
+            bool hasRigidbody = false;
+            bool hasMonoBehaviour = false;
+            bool hasWheelCollider = false;
+            var rootClone = CloneTree(source, null, scene, map, pairs, ref hasRigidbody, ref hasMonoBehaviour, ref hasWheelCollider);
+            if (hasMonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
+            if (hasWheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
             if (initNativeHierarchy)
                 rootClone.InitializeHierarchyStorage(allocated: false);
             else
@@ -272,7 +364,7 @@ namespace Unbound.Runtime
             {
                 Original = original, RootGo = rootGo, Root = rootClone, Map = map, Pairs = pairs,
                 SourcePosition = source.position, SourceRotation = source.rotation, SourceLossyScale = source.lossyScale,
-                SourceLocalScale = source.m_LocalScale,
+                SourceLocalScale = source.m_LocalScale, HasRigidbody = hasRigidbody, Pooled = pooled,
             };
         }
 
@@ -304,15 +396,17 @@ namespace Unbound.Runtime
             }
         }
 
-        static void FinalizeClonedTransformsAndBodies(List<(Component Source, Component Clone)> pairs)
+        static void FinalizeClonedTransformsAndBodies(List<(Component Source, Component Clone)> pairs, bool hasRigidbody)
         {
-            for (int i = 0; i < pairs.Count; i++)
-                if (pairs[i].Clone is Transform t) t.OnHierarchyChanged();
+            var span = CollectionsMarshal.AsSpan(pairs);
+            for (int i = 0; i < span.Length; i++)
+                if (span[i].Clone is Transform t) t.OnHierarchyChanged();
 
             // Bodies are attached before placement. Their initial inactive physics pose must
             // reflect the completed hierarchy, before callers can edit its Transform again.
-            for (int i = 0; i < pairs.Count; i++)
-                if (pairs[i].Clone is Rigidbody rb) rb.CaptureInactivePose();
+            if (hasRigidbody)
+                for (int i = 0; i < span.Length; i++)
+                    if (span[i].Clone is Rigidbody rb) rb.CaptureInactivePose();
         }
 
         /// <summary>Puts a prepared copy into its scene or under its parent. With a parent, explicit
@@ -378,7 +472,7 @@ namespace Unbound.Runtime
                 rootClone.InitializePoseSnapshot();
                 rootClone.MarkChanged(deferDirty: false);
             }
-            FinalizeClonedTransformsAndBodies(clone.Pairs);
+            FinalizeClonedTransformsAndBodies(clone.Pairs, clone.HasRigidbody);
         }
 
         static void AttachCloneRoot(Transform root, Transform parent)
@@ -449,7 +543,8 @@ namespace Unbound.Runtime
                 if (dst is Transform t) t.m_GameObject.MarkDestroyed();
         }
 
-        static Transform CloneTree(Transform source, Transform parentClone, SceneHandle scene, Dictionary<Object, Object> map, List<(Component, Component)> pairs)
+        static Transform CloneTree(Transform source, Transform parentClone, SceneHandle scene, Dictionary<Object, Object> map, List<(Component, Component)> pairs,
+            ref bool hasRigidbody, ref bool hasMonoBehaviour, ref bool hasWheelCollider)
         {
             var sourceGo = source.m_GameObject;
             var go = new GameObject(sourceGo.m_Name, bare: true)
@@ -467,10 +562,16 @@ namespace Unbound.Runtime
             go.m_MissingScriptCount = sourceGo.m_MissingScriptCount;
             map[sourceGo] = go;
             Transform transformClone = null;
-            foreach (var c in sourceGo.m_Components)
+            var sourceComps = CollectionsMarshal.AsSpan(sourceGo.m_Components);
+            if (sourceComps.Length > 4) go.m_Components.EnsureCapacity(sourceComps.Length);
+            for (int i = 0; i < sourceComps.Length; i++)
             {
-                if (c.m_Destroyed || map.ContainsKey(c)) continue;
+                var c = sourceComps[i];
+                if (c.m_Destroyed) continue;
+                ref var mapSlot = ref CollectionsMarshal.GetValueRefOrAddDefault(map, c, out bool alreadyMapped);
+                if (alreadyMapped) continue;
                 var clone = ComponentFactory.Create(c.GetType(), go, deserializing: true);
+                mapSlot = clone;
                 if (clone is Transform t)
                 {
                     transformClone = t;
@@ -484,10 +585,10 @@ namespace Unbound.Runtime
                 else
                 {
                     go.m_Components.Add(clone);
-                    if (clone is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
-                    else if (clone is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
+                    if (clone is MonoBehaviour) hasMonoBehaviour = true;
+                    else if (clone is WheelCollider) hasWheelCollider = true;
+                    else if (clone is Rigidbody) hasRigidbody = true;
                 }
-                map[c] = clone;
                 pairs.Add((c, clone));
             }
             if (Compat.GameObjectComponentMemoryMeasured && sourceGo.m_ProfilerComponentCapacity != 0)
@@ -497,8 +598,13 @@ namespace Unbound.Runtime
                 transformClone.m_Parent = parentClone;
                 parentClone.m_Children.Add(transformClone);
             }
-            foreach (var child in source.m_Children)
-                CloneTree(child, transformClone, scene, map, pairs);
+            var sourceChildren = CollectionsMarshal.AsSpan(source.m_Children);
+            if (sourceChildren.Length > 0)
+            {
+                transformClone.m_Children.EnsureCapacity(sourceChildren.Length);
+                for (int i = 0; i < sourceChildren.Length; i++)
+                    CloneTree(sourceChildren[i], transformClone, scene, map, pairs, ref hasRigidbody, ref hasMonoBehaviour, ref hasWheelCollider);
+            }
             return transformClone;
         }
     }

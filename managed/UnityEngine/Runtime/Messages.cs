@@ -54,7 +54,28 @@ namespace Unbound.Runtime
         internal static void Validate(UnityEngine.Object target)
         {
             if (!Application.isEditor) return;
-            if (!(target is MonoBehaviour) && !(target is ScriptableObject)) return;
+            if (target is MonoBehaviour mb)
+            {
+                var onValidate = For(mb.GetType()).OnValidate;
+                if (onValidate == null) return;
+                Destruction.ImmediateForbiddenDepth++;
+                t_Validating++;
+                try
+                {
+                    onValidate(mb);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e, target);
+                }
+                finally
+                {
+                    t_Validating--;
+                    Destruction.ImmediateForbiddenDepth--;
+                }
+                return;
+            }
+            if (!(target is ScriptableObject)) return;
             var method = s_OnValidate.GetOrAdd(target.GetType(), t => Find(t, "OnValidate", Type.EmptyTypes));
             if (method == null) return;
             Destruction.ImmediateForbiddenDepth++;

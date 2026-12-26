@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -73,18 +74,19 @@ namespace Unbound.Runtime
                 Log.Engine(LogType.Warning, "AddComponent asking for invalid type", go);
                 return null;
             }
-            if (!typeof(Component).IsAssignableFrom(type))
+            var info = TypeInfoOf(type);
+            if (!info.IsComponent)
             {
                 if (!measured) throw new ArgumentException($"AddComponent asking for invalid type", nameof(type));
-                if (!typeof(UnityEngine.Object).IsAssignableFrom(type))
+                if (!info.IsUnityObject)
                     Log.Engine(LogType.Warning, $"AddComponent asking for \"{type.Name}\" which is not a Unity engine type.", go);
-                else if (!EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
+                else if (!info.IsEngineOrEditorAssembly)
                     Log.Engine(LogType.Warning, "AddComponent asking for invalid type using [ExtensionOfNativeClass] in its ancestor but cannot be found in the assembly", go);
                 else
                     Log.Engine(LogType.Log, $"Can't add component because '{type.Name}' is not derived from Component.", go);
                 return null;
             }
-            if (measured && type == typeof(MonoBehaviour))
+            if (measured && info.IsMonoBehaviourClass)
             {
                 Debug.LogError("AddComponent with MonoBehaviour is not allowed. Create a class that derives from MonoBehaviour and add it instead.", go);
                 return null;
@@ -92,20 +94,20 @@ namespace Unbound.Runtime
             // A base class the object already has a component of (measured for Component,
             // Behaviour and Transform), or a second engine component of a kind an object holds
             // one of (tests/projects/uniquecomponents); other classes keep their earlier diagnostics.
-            var duplicate = Duplicate(go, type, out var existing);
+            var duplicate = Duplicate(go, type, info, out var existing);
             if (duplicate == DuplicateKind.AlreadyAdded)
             {
                 Log.Engine(LogType.Log, DuplicateMessage(go, type, DuplicateKind.AlreadyAdded, existing), go);
                 return null;
             }
-            if (type.IsAbstract || type.IsInterface || type.ContainsGenericParameters || Compat.NativeComponentIsAbstract(type))
+            if (info.IsAbstractOrGeneric || (measured && info.IsNativeAbstractInMeasured))
             {
                 string message = $"Cannot add component of type '{type.Name}' because it is abstract. Add component of type that is derived from '{type.Name}' instead.";
                 if (measured) Log.Engine(LogType.Log, message, go);
                 else Debug.LogError(message, go);
                 return null;
             }
-            if (typeof(Transform).IsAssignableFrom(type))
+            if (info.IsTransform)
             {
                 if (go.m_Transform == null)
                 {
@@ -121,7 +123,7 @@ namespace Unbound.Runtime
                     beforeLifecycle?.Invoke(added);
                     return added;
                 }
-                if (type == typeof(RectTransform) && !(go.m_Transform is RectTransform))
+                if (info.IsRectTransform && !(go.m_Transform is RectTransform))
                 {
                     // A loaded prefab asset keeps its Transform (Unity 6000.0.71f1,
                     // tests/projects/gameinterop hier.rect_transform).
@@ -142,25 +144,28 @@ namespace Unbound.Runtime
                 string message = DuplicateMessage(go, type, duplicate, existing);
                 // Component rejection reaches Application callbacks independently of the public logger.
                 // Measured on 6000.0.71f1 by tests/projects/componentlogs.
-                if (Compat.ComponentFactoryEligibilityMeasured)
+                if (measured)
                     Log.Engine(LogType.Log, message, go);
                 else
                     Debug.LogError(message, go);
                 return null;
             }
-            foreach (var required in RequiredComponents(type))
+            var requiredList = info.RequiredComponents;
+            for (int i = 0; i < requiredList.Length; i++)
             {
-                if ((Compat.ComponentFactoryEligibilityMeasured && typeof(Component).IsAssignableFrom(required) && required.IsAssignableFrom(type))
+                var required = requiredList[i];
+                var reqInfo = TypeInfoOf(required);
+                if ((measured && reqInfo.IsComponent && required.IsAssignableFrom(type))
                     || go.FindComponent(required) != null) continue;
-                if (Compat.ComponentFactoryEligibilityMeasured
-                    && (required.IsAbstract || Compat.NativeComponentIsAbstract(required))) return null;
+                if (measured
+                    && (required.IsAbstract || reqInfo.IsNativeAbstractInMeasured)) return null;
                 if (required.IsAbstract)
                 {
                     if (required == typeof(Collider)) Add(go, typeof(BoxCollider), beforeLifecycle);
                     continue;
                 }
                 var dependency = Add(go, required, beforeLifecycle);
-                if (Compat.ComponentFactoryEligibilityMeasured && ReferenceEquals(dependency, null)) return null;
+                if (measured && ReferenceEquals(dependency, null)) return null;
             }
             var c = Create(type, go);
             go.AddComponentToList(c);
@@ -222,61 +227,125 @@ namespace Unbound.Runtime
         /// engine limit (ConstantForce, audio filters).</summary>
         internal enum DuplicateKind { None, AlreadyAdded, Effector, BodyTerrainConflict, DisallowMultiple, OtherLimit }
 
+        sealed class ComponentTypeInfo
+        {
+            internal readonly bool IsComponent;
+            internal readonly bool IsUnityObject;
+            internal readonly bool IsEngineOrEditorAssembly;
+            internal readonly bool IsMonoBehaviourClass;
+            internal readonly bool IsTransform;
+            internal readonly bool IsRectTransform;
+            internal readonly bool IsAbstractOrGeneric;
+            internal readonly bool IsNativeAbstractInMeasured;
+            internal readonly bool IsUniqueInMeasured;
+            internal readonly bool IsConstantForce;
+            internal readonly bool IsAudioDistortionFilter;
+            internal readonly bool IsAudioFilter;
+            internal readonly bool IsEffector2D;
+            internal readonly bool IsTerrainCollider;
+            internal readonly bool IsBody;
+            internal readonly Type[] DisallowMultipleAncestors;
+            internal readonly Type[] RequiredComponents;
+            internal readonly bool CanConflictUnmeasured;
+            internal readonly bool CanConflictMeasured;
+
+            internal ComponentTypeInfo(Type type)
+            {
+                IsComponent = typeof(Component).IsAssignableFrom(type);
+                IsUnityObject = IsComponent || typeof(UnityEngine.Object).IsAssignableFrom(type);
+                IsEngineOrEditorAssembly = EditorHooks.IsEngineOrEditorAssembly(type.Assembly);
+                IsMonoBehaviourClass = type == typeof(MonoBehaviour);
+                IsTransform = typeof(Transform).IsAssignableFrom(type);
+                IsRectTransform = type == typeof(RectTransform);
+                IsAbstractOrGeneric = type.IsAbstract || type.IsInterface || type.ContainsGenericParameters;
+                IsNativeAbstractInMeasured = Compat.NativeComponentIsAbstractInMeasuredFamily(type);
+                IsUniqueInMeasured = type == typeof(Component) || type == typeof(Behaviour)
+                    || type == typeof(Transform) || type == typeof(RectTransform)
+                    || Compat.NativeComponentIsUniqueInMeasuredFamily(type);
+                IsConstantForce = typeof(ConstantForce).IsAssignableFrom(type);
+                IsAudioDistortionFilter = type == typeof(AudioDistortionFilter);
+                IsAudioFilter = AudioFilterChain.IsFilterType(type);
+                IsEffector2D = typeof(Effector2D).IsAssignableFrom(type);
+                IsTerrainCollider = typeof(TerrainCollider).IsAssignableFrom(type);
+                IsBody = typeof(ArticulationBody).IsAssignableFrom(type) || typeof(Rigidbody).IsAssignableFrom(type);
+
+                List<Type> disallowList = null;
+                for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
+                    if (t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
+                        (disallowList ??= new List<Type>(2)).Add(t);
+                DisallowMultipleAncestors = disallowList == null ? Array.Empty<Type>() : disallowList.ToArray();
+
+                var attrs = type.GetCustomAttributes(typeof(RequireComponent), inherit: true);
+                if (attrs.Length == 0)
+                {
+                    RequiredComponents = Array.Empty<Type>();
+                }
+                else
+                {
+                    var reqList = new List<Type>(attrs.Length * 3);
+                    for (int i = 0; i < attrs.Length; i++)
+                    {
+                        var attribute = (RequireComponent)attrs[i];
+                        if (attribute.m_Type0 != null) reqList.Add(attribute.m_Type0);
+                        if (attribute.m_Type1 != null) reqList.Add(attribute.m_Type1);
+                        if (attribute.m_Type2 != null) reqList.Add(attribute.m_Type2);
+                    }
+                    RequiredComponents = reqList.Count == 0 ? Array.Empty<Type>() : reqList.ToArray();
+                }
+
+                CanConflictUnmeasured = IsConstantForce || IsAudioDistortionFilter || IsEffector2D || DisallowMultipleAncestors.Length != 0;
+                CanConflictMeasured = CanConflictUnmeasured || IsUniqueInMeasured || IsAudioFilter || IsTerrainCollider || IsBody;
+            }
+        }
+
+        // Ephemeron table so collectible game AssemblyLoadContexts unload cleanly without strong static roots.
+        static readonly ConditionalWeakTable<Type, ComponentTypeInfo> s_TypeInfo = new ConditionalWeakTable<Type, ComponentTypeInfo>();
+
+        static ComponentTypeInfo TypeInfoOf(Type type)
+        {
+            if (s_TypeInfo.TryGetValue(type, out var info)) return info;
+            info = new ComponentTypeInfo(type);
+            s_TypeInfo.AddOrUpdate(type, info);
+            return info;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool CanCandidateConflict(ComponentTypeInfo info, bool eligibilityMeasured, bool articulationMeasured) =>
+            eligibilityMeasured
+                ? (info.CanConflictMeasured && (articulationMeasured || info.CanConflictUnmeasured || info.IsUniqueInMeasured || info.IsAudioFilter))
+                : (info.CanConflictUnmeasured || (articulationMeasured && (info.IsTerrainCollider || info.IsBody)));
+
         /// <summary>Shared uniqueness check used by <see cref="Duplicate"/> (AddComponent /
         /// ObjectFactory) and <see cref="Conflicts"/> (PrefabInstance m_AddedComponents conflict
         /// resolution): unique engine types, ConstantForce, audio filters, Effector2D,
         /// TerrainCollider vs Rigidbody/ArticulationBody, and every ancestor declaring
         /// <see cref="DisallowMultipleComponent"/>.</summary>
-        static DuplicateKind ConflictKind(Type existing, Type candidate)
+        static DuplicateKind ConflictKind(Type existing, Type candidate, ComponentTypeInfo candidateInfo, bool eligibilityMeasured, bool articulationMeasured)
         {
             if (existing == null || candidate == null) return DuplicateKind.None;
-            if (Compat.ArticulationPhysicsMeasured && IsTerrainBodyConflict(existing, candidate))
-                return DuplicateKind.BodyTerrainConflict;
-            if (Compat.ComponentFactoryEligibilityMeasured
-                && (candidate == typeof(Component) || candidate == typeof(Behaviour) || candidate == typeof(Transform) || candidate == typeof(RectTransform)
-                    || Compat.NativeComponentIsUnique(candidate))
-                && candidate.IsAssignableFrom(existing))
+            if (articulationMeasured && (candidateInfo.IsTerrainCollider || candidateInfo.IsBody))
+            {
+                var existingInfo = TypeInfoOf(existing);
+                if ((candidateInfo.IsTerrainCollider && existingInfo.IsBody) || (candidateInfo.IsBody && existingInfo.IsTerrainCollider))
+                    return DuplicateKind.BodyTerrainConflict;
+            }
+            if (eligibilityMeasured && candidateInfo.IsUniqueInMeasured && candidate.IsAssignableFrom(existing))
                 return DuplicateKind.AlreadyAdded;
             // ConstantForce's native limit is independent of DisallowMultipleComponent metadata.
-            if (typeof(ConstantForce).IsAssignableFrom(candidate) && typeof(ConstantForce).IsAssignableFrom(existing))
+            if (candidateInfo.IsConstantForce && TypeInfoOf(existing).IsConstantForce)
                 return DuplicateKind.OtherLimit;
             // Unity 6000.0.71f1, audiopitch: AddComponent permits one of each audio filter type per object,
             // including a disabled instance. Removing it permits a replacement.
-            if ((candidate == typeof(AudioDistortionFilter)
-                    || Compat.ComponentFactoryEligibilityMeasured && AudioFilterChain.IsFilterType(candidate))
+            if ((candidateInfo.IsAudioDistortionFilter || (eligibilityMeasured && candidateInfo.IsAudioFilter))
                 && candidate.IsAssignableFrom(existing))
                 return DuplicateKind.OtherLimit;
-            if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
+            if (candidateInfo.IsEffector2D && TypeInfoOf(existing).IsEffector2D)
                 return DuplicateKind.Effector;
-            var disallowAncestors = DisallowMultipleAncestors(candidate);
+            var disallowAncestors = candidateInfo.DisallowMultipleAncestors;
             for (int i = 0; i < disallowAncestors.Length; i++)
                 if (disallowAncestors[i].IsAssignableFrom(existing))
                     return DuplicateKind.DisallowMultiple;
             return DuplicateKind.None;
-        }
-
-        static readonly ConditionalWeakTable<Type, Type[]> s_DisallowMultipleAncestors = new ConditionalWeakTable<Type, Type[]>();
-        static readonly ConditionalWeakTable<Type, Type[]> s_RequiredComponents = new ConditionalWeakTable<Type, Type[]>();
-
-        static Type[] DisallowMultipleAncestors(Type type)
-        {
-            if (s_DisallowMultipleAncestors.TryGetValue(type, out var cached)) return cached;
-            List<Type> list = null;
-            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-                if (t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
-                    (list ??= new List<Type>(2)).Add(t);
-            var result = list == null ? Array.Empty<Type>() : list.ToArray();
-            s_DisallowMultipleAncestors.AddOrUpdate(type, result);
-            return result;
-        }
-
-        static bool IsTerrainBodyConflict(Type a, Type b)
-        {
-            bool aTerrain = typeof(TerrainCollider).IsAssignableFrom(a);
-            bool bTerrain = typeof(TerrainCollider).IsAssignableFrom(b);
-            if (aTerrain == bTerrain) return false;
-            var other = aTerrain ? b : a;
-            return typeof(ArticulationBody).IsAssignableFrom(other) || typeof(Rigidbody).IsAssignableFrom(other);
         }
 
         /// <summary>Whether <paramref name="candidate"/> conflicts with an <paramref name="existing"/>
@@ -285,9 +354,14 @@ namespace Unbound.Runtime
         internal static bool Conflicts(Type existing, Type candidate)
         {
             if (existing == null || candidate == null) return false;
-            if (typeof(Transform).IsAssignableFrom(candidate) || typeof(Transform).IsAssignableFrom(existing))
+            var candidateInfo = TypeInfoOf(candidate);
+            if (candidateInfo.IsTransform || TypeInfoOf(existing).IsTransform)
                 return false;
-            return ConflictKind(existing, candidate) != DuplicateKind.None;
+            bool eligibilityMeasured = Compat.ComponentFactoryEligibilityMeasured;
+            bool articulationMeasured = Compat.ArticulationPhysicsMeasured;
+            if (!CanCandidateConflict(candidateInfo, eligibilityMeasured, articulationMeasured))
+                return false;
+            return ConflictKind(existing, candidate, candidateInfo, eligibilityMeasured, articulationMeasured) != DuplicateKind.None;
         }
 
         /// <summary>The one refusal rule GameObject.AddComponent and ObjectFactory share.</summary>
@@ -295,10 +369,22 @@ namespace Unbound.Runtime
         {
             existing = null;
             if (type == null) return DuplicateKind.None;
-            foreach (var c in go.m_Components)
+            return Duplicate(go, type, TypeInfoOf(type), out existing);
+        }
+
+        static DuplicateKind Duplicate(GameObject go, Type type, ComponentTypeInfo candidateInfo, out Component existing)
+        {
+            existing = null;
+            bool eligibilityMeasured = Compat.ComponentFactoryEligibilityMeasured;
+            bool articulationMeasured = Compat.ArticulationPhysicsMeasured;
+            if (!CanCandidateConflict(candidateInfo, eligibilityMeasured, articulationMeasured))
+                return DuplicateKind.None;
+            var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
+                var c = comps[i];
                 if (c == null || c.m_Destroyed) continue;
-                var kind = ConflictKind(c.GetType(), type);
+                var kind = ConflictKind(c.GetType(), type, candidateInfo, eligibilityMeasured, articulationMeasured);
                 if (kind != DuplicateKind.None)
                 {
                     existing = c;
@@ -320,30 +406,7 @@ namespace Unbound.Runtime
             _ => $"The component '{type.Name}' can't be added to '{go.name}' because it already contains the same component ({existing.GetType().Name}).",
         };
 
-        internal static Type[] RequiredComponents(Type type)
-        {
-            if (s_RequiredComponents.TryGetValue(type, out var cached)) return cached;
-            var attrs = type.GetCustomAttributes(typeof(RequireComponent), inherit: true);
-            Type[] result;
-            if (attrs.Length == 0)
-            {
-                result = Array.Empty<Type>();
-            }
-            else
-            {
-                var list = new List<Type>(attrs.Length * 3);
-                for (int i = 0; i < attrs.Length; i++)
-                {
-                    var attribute = (RequireComponent)attrs[i];
-                    if (attribute.m_Type0 != null) list.Add(attribute.m_Type0);
-                    if (attribute.m_Type1 != null) list.Add(attribute.m_Type1);
-                    if (attribute.m_Type2 != null) list.Add(attribute.m_Type2);
-                }
-                result = list.Count == 0 ? Array.Empty<Type>() : list.ToArray();
-            }
-            s_RequiredComponents.AddOrUpdate(type, result);
-            return result;
-        }
+        internal static Type[] RequiredComponents(Type type) => TypeInfoOf(type).RequiredComponents;
     }
 
     internal static class ComponentQueries
@@ -363,8 +426,8 @@ namespace Unbound.Runtime
 
         internal static void OnSelf(GameObject go, Type type, List<Component> results)
         {
-            var comps = go.m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
@@ -374,8 +437,8 @@ namespace Unbound.Runtime
 
         internal static void OnSelf<T>(GameObject go, List<T> results)
         {
-            var comps = go.m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && c is T typed)
@@ -388,15 +451,15 @@ namespace Unbound.Runtime
         /// inactive ones are included. So a deactivated root still finds what its active children have.</summary>
         internal static Component InChildren(GameObject go, Type type, bool includeInactive)
         {
-            var comps = go.m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
                     return c;
             }
-            var children = go.m_Transform.m_Children;
-            for (int i = 0; i < children.Count; i++)
+            var children = CollectionsMarshal.AsSpan(go.m_Transform.m_Children);
+            for (int i = 0; i < children.Length; i++)
             {
                 var g = children[i].m_GameObject;
                 if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
@@ -408,15 +471,15 @@ namespace Unbound.Runtime
 
         internal static T InChildren<T>(GameObject go, bool includeInactive)
         {
-            var comps = go.m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && c is T typed)
                     return typed;
             }
-            var children = go.m_Transform.m_Children;
-            for (int i = 0; i < children.Count; i++)
+            var children = CollectionsMarshal.AsSpan(go.m_Transform.m_Children);
+            for (int i = 0; i < children.Length; i++)
             {
                 var g = children[i].m_GameObject;
                 if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
@@ -429,8 +492,8 @@ namespace Unbound.Runtime
         internal static void AllInChildren(GameObject go, Type type, bool includeInactive, List<Component> results)
         {
             OnSelf(go, type, results);
-            var children = go.m_Transform.m_Children;
-            for (int i = 0; i < children.Count; i++)
+            var children = CollectionsMarshal.AsSpan(go.m_Transform.m_Children);
+            for (int i = 0; i < children.Length; i++)
             {
                 var g = children[i].m_GameObject;
                 if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
@@ -441,8 +504,8 @@ namespace Unbound.Runtime
         internal static void AllInChildren<T>(GameObject go, bool includeInactive, List<T> results)
         {
             OnSelf(go, results);
-            var children = go.m_Transform.m_Children;
-            for (int i = 0; i < children.Count; i++)
+            var children = CollectionsMarshal.AsSpan(go.m_Transform.m_Children);
+            for (int i = 0; i < children.Length; i++)
             {
                 var g = children[i].m_GameObject;
                 if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
@@ -456,8 +519,8 @@ namespace Unbound.Runtime
             {
                 var g = t.m_GameObject;
                 if (!includeInactive && !Counts(g)) continue;
-                var comps = g.m_Components;
-                for (int i = 0; i < comps.Count; i++)
+                var comps = CollectionsMarshal.AsSpan(g.m_Components);
+                for (int i = 0; i < comps.Length; i++)
                 {
                     var c = comps[i];
                     if (!c.m_Destroyed && type.IsInstanceOfType(c))
@@ -473,8 +536,8 @@ namespace Unbound.Runtime
             {
                 var g = t.m_GameObject;
                 if (!includeInactive && !Counts(g)) continue;
-                var comps = g.m_Components;
-                for (int i = 0; i < comps.Count; i++)
+                var comps = CollectionsMarshal.AsSpan(g.m_Components);
+                for (int i = 0; i < comps.Length; i++)
                 {
                     var c = comps[i];
                     if (!c.m_Destroyed && c is T typed)

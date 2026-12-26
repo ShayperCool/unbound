@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -246,12 +247,21 @@ namespace Unbound.Runtime
         /// <summary>A component was just attached to a GameObject.</summary>
         internal static void OnComponentAdded(Component c)
         {
-            if (c is MonoBehaviour gizmoScript) Gizmos.Track(gizmoScript);
             var go = c.m_GameObject;
-            if (go.m_IsPrefabAsset || !go.ActiveInHierarchyNoThrow) return;
-            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
-            list.Add(c);
-            Activate(list);
+            if (c is MonoBehaviour mb)
+            {
+                var msg = ScriptMessages.For(mb.GetType());
+                Gizmos.Track(mb, msg);
+                if (go.m_IsPrefabAsset || !go.ActiveInHierarchyNoThrow || mb.m_Destroyed) return;
+                if (!mb.m_EnabledState && EditorSession.Runs(mb))
+                    mb.m_ActiveAndEnabled = false;
+                ActivateScript(mb, msg);
+                return;
+            }
+            if (go.m_IsPrefabAsset || !go.ActiveInHierarchyNoThrow || c.m_Destroyed) return;
+            c.OnEngineHierarchyActivated();
+            if (!(c is Behaviour b) || b.m_Enabled) SafeEngineEnable(c);
+            if (c is Rigidbody or Collider or ArticulationBody) PhysicsWorld.Flush();
         }
 
         /// <summary>A GameObject became active or inactive in the hierarchy (SetActive, a new parent,
@@ -386,52 +396,72 @@ namespace Unbound.Runtime
         /// right before its OnEnable.</summary>
         internal static void Activate(List<Component> components, ScriptOrder order = ScriptOrder.Listed)
         {
-            using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var scripts);
+            using var lease = UnityEngine.Pool.ListPool<(MonoBehaviour Mb, ScriptMessages Msg)>.Get(out var scripts);
             // Clear stale active-and-enabled flags on scripts about to activate (e.g. plain
             // MonoBehaviours transitioning from Edit mode to Play mode on a kept scene) before any
             // engine component's OnEngineEnable (such as Canvas.OnEngineEnable) broadcasts messages.
-            for (int i = 0; i < components.Count; i++)
+            int count = components.Count;
+            for (int i = 0; i < count; i++)
             {
                 if (components[i] is MonoBehaviour mb && !mb.m_Destroyed && !mb.m_EnabledState && EditorSession.Runs(mb))
                     mb.m_ActiveAndEnabled = false;
             }
             bool physics = false;
-            foreach (var c in components)
+            bool sameOrder = true;
+            int firstOrder = 0;
+            for (int i = 0; i < count; i++)
             {
+                var c = components[i];
                 if (c.m_Destroyed) continue;
-                if (c is MonoBehaviour mb) { Gizmos.Track(mb); scripts.Add(mb); }
+                if (c is MonoBehaviour mb)
+                {
+                    var msg = ScriptMessages.For(mb.GetType());
+                    Gizmos.Track(mb, msg);
+                    if (scripts.Count == 0) firstOrder = msg.ExecutionOrder;
+                    else if (msg.ExecutionOrder != firstOrder) sameOrder = false;
+                    scripts.Add((mb, msg));
+                }
                 else
                 {
                     c.OnEngineHierarchyActivated();
                     if (!(c is Behaviour b) || b.m_Enabled) SafeEngineEnable(c);
+                    physics |= c is Rigidbody or Collider or ArticulationBody;
                 }
-                physics |= c is Rigidbody or Collider or ArticulationBody;
             }
             // Native Instantiate/activation realizes the physics components before script
             // Awake and before returning, including a clone destroyed before any simulation.
             if (physics) PhysicsWorld.Flush();
-            SortByOrder(scripts, Compat.ActivationOrderMeasured ? order : ScriptOrder.Listed);
-            foreach (var mb in scripts)
+            if (scripts.Count == 0) return;
+            var effectiveOrder = Compat.ActivationOrderMeasured ? order : ScriptOrder.Listed;
+            if (scripts.Count > 1 && !(effectiveOrder == ScriptOrder.Listed && sameOrder))
+                SortByOrder(scripts, effectiveOrder);
+            for (int i = 0; i < scripts.Count; i++)
             {
-                if (mb.m_Destroyed || !mb.m_GameObject.activeInHierarchy) continue;
-                if (!EditorSession.Runs(mb))
-                {
-                    mb.m_ActiveAndEnabled = mb.m_Enabled;
-                    continue;
-                }
-                bool wasAwake = mb.m_DidAwake;
-                if (mb.m_Enabled) mb.m_ActiveAndEnabled = true;
-                if (!wasAwake) CallAwake(mb);
-                using var transition = new ActivationTransition(mb.m_GameObject, wasAwake);
-                if (mb.m_Enabled && !mb.m_EnabledState && !mb.m_Destroyed && mb.m_GameObject.activeInHierarchy)
-                {
-                    mb.m_ActiveAndEnabled = true;
-                    Enable(mb);
-                }
-                else if (!mb.m_EnabledState)
-                {
-                    mb.m_ActiveAndEnabled = false;
-                }
+                var (mb, msg) = scripts[i];
+                ActivateScript(mb, msg);
+            }
+        }
+
+        static void ActivateScript(MonoBehaviour mb, ScriptMessages msg)
+        {
+            if (mb.m_Destroyed || !mb.m_GameObject.activeInHierarchy) return;
+            if (!EditorSession.Runs(mb))
+            {
+                mb.m_ActiveAndEnabled = mb.m_Enabled;
+                return;
+            }
+            bool wasAwake = mb.m_DidAwake;
+            if (mb.m_Enabled) mb.m_ActiveAndEnabled = true;
+            if (!wasAwake) CallAwake(mb, msg);
+            using var transition = new ActivationTransition(mb.m_GameObject, wasAwake);
+            if (mb.m_Enabled && !mb.m_EnabledState && !mb.m_Destroyed && mb.m_GameObject.activeInHierarchy)
+            {
+                mb.m_ActiveAndEnabled = true;
+                Enable(mb, msg);
+            }
+            else if (!mb.m_EnabledState)
+            {
+                mb.m_ActiveAndEnabled = false;
             }
         }
 
@@ -441,28 +471,28 @@ namespace Unbound.Runtime
             catch (Exception e) { Debug.LogException(e, c); }
         }
 
-        static readonly Comparison<(int Order, long Key, MonoBehaviour B)> s_ByOrderThenKey =
+        static readonly Comparison<(int Order, long Key, MonoBehaviour B, ScriptMessages Msg)> s_ByOrderThenKey =
             (a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : a.Key.CompareTo(b.Key);
 
         /// <summary>Sorts by execution order, then by <paramref name="order"/>'s key (the list index
         /// keeps the sort stable where the list decides; instance ids are unique).</summary>
-        static void SortByOrder(List<MonoBehaviour> scripts, ScriptOrder order)
+        static void SortByOrder(List<(MonoBehaviour Mb, ScriptMessages Msg)> scripts, ScriptOrder order)
         {
             if (scripts.Count < 2) return;
-            using var lease = UnityEngine.Pool.ListPool<(int Order, long Key, MonoBehaviour B)>.Get(out var keyed);
+            using var lease = UnityEngine.Pool.ListPool<(int Order, long Key, MonoBehaviour B, ScriptMessages Msg)>.Get(out var keyed);
             for (int i = 0; i < scripts.Count; i++)
             {
-                var b = scripts[i];
+                var (b, msg) = scripts[i];
                 long key = order switch
                 {
                     ScriptOrder.InstanceIdAscending => b.m_InstanceID,
                     ScriptOrder.InstanceIdDescending => -(long)b.m_InstanceID,
                     _ => i,
                 };
-                keyed.Add((ScriptMessages.For(b.GetType()).ExecutionOrder, key, b));
+                keyed.Add((msg.ExecutionOrder, key, b, msg));
             }
             keyed.Sort(s_ByOrderThenKey);
-            for (int i = 0; i < keyed.Count; i++) scripts[i] = keyed[i].B;
+            for (int i = 0; i < keyed.Count; i++) scripts[i] = (keyed[i].B, keyed[i].Msg);
         }
 
         // A hierarchy transition protects only the owner whose callbacks are running.
@@ -502,10 +532,12 @@ namespace Unbound.Runtime
             }
         }
 
-        static void CallAwake(MonoBehaviour mb)
+        static void CallAwake(MonoBehaviour mb) => CallAwake(mb, ScriptMessages.For(mb.GetType()));
+
+        static void CallAwake(MonoBehaviour mb, ScriptMessages m)
         {
             mb.m_DidAwake = true;
-            var call = ScriptMessages.For(mb.GetType()).Awake;
+            var call = m.Awake;
             if (call == null) return;
             Trace.Lifecycle("Awake", mb);
             try { call(mb); }
@@ -522,14 +554,15 @@ namespace Unbound.Runtime
                 bool notified = mb.m_EnabledState;
                 mb.enabled = false;
                 if (!notified && !mb.m_Destroyed && mb.m_GameObject.activeInHierarchy)
-                    CallOnDisable(mb, ScriptMessages.For(mb.GetType()));
+                    CallOnDisable(mb, m);
             }
         }
 
         /// <summary>The behaviour is enabled and active: OnEnable, and it joins the update lists.</summary>
-        static void Enable(MonoBehaviour mb)
+        static void Enable(MonoBehaviour mb) => Enable(mb, ScriptMessages.For(mb.GetType()));
+
+        static void Enable(MonoBehaviour mb, ScriptMessages m)
         {
-            var m = ScriptMessages.For(mb.GetType());
             var seq = ++s_Sequence;
             if (!mb.m_DidStart && s_PendingStartSet.Add(mb)) s_PendingStart.Add(mb);
             if (m.Update != null) s_Update.Add(mb, m.ExecutionOrder, seq, m.Update);
@@ -674,32 +707,41 @@ namespace Unbound.Runtime
         {
             while (s_PendingStart.Count > 0)
             {
-                using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var batch);
+                using var lease = UnityEngine.Pool.ListPool<(MonoBehaviour Mb, ScriptMessages Msg)>.Get(out var batch);
+                bool sameOrder = true;
+                int firstOrder = 0;
                 for (int i = 0; i < s_PendingStart.Count; i++)
                 {
                     var mb = s_PendingStart[i];
                     if (s_PendingStartSet.Remove(mb))
-                        batch.Add(mb);
+                    {
+                        var msg = ScriptMessages.For(mb.GetType());
+                        if (batch.Count == 0) firstOrder = msg.ExecutionOrder;
+                        else if (msg.ExecutionOrder != firstOrder) sameOrder = false;
+                        batch.Add((mb, msg));
+                    }
                 }
                 s_PendingStart.Clear();
                 s_PendingStartRemoved = 0;
-                SortByOrder(batch, ScriptOrder.Listed);
+                if (batch.Count > 1 && !sameOrder)
+                    SortByOrder(batch, ScriptOrder.Listed);
                 for (int i = 0; i < batch.Count; i++)
                 {
-                    var mb = batch[i];
+                    var (mb, msg) = batch[i];
                     if (mb.m_DidStart || mb.m_Destroyed) continue;
                     if (!mb.isActiveAndEnabled)
                         continue; // Start waits until it is enabled again
-                    StartNow(mb);
+                    StartNow(mb, msg);
                 }
             }
         }
 
-        static void StartNow(MonoBehaviour mb)
+        static void StartNow(MonoBehaviour mb) => StartNow(mb, ScriptMessages.For(mb.GetType()));
+
+        static void StartNow(MonoBehaviour mb, ScriptMessages m)
         {
             mb.m_DidStart = true;
             RemovePendingStart(mb);
-            var m = ScriptMessages.For(mb.GetType());
             if (m.Start != null || m.StartCoroutine != null) Trace.Lifecycle("Start", mb);
             try
             {

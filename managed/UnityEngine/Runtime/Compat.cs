@@ -486,20 +486,26 @@ namespace Unbound.Runtime
         /// <summary>Component factory eligibility measured by defaultstate on 6000.0.71f1.
         /// Other releases retain their previous, unmeasured creation rules.</summary>
         internal static bool ComponentFactoryEligibilityMeasured => Family == ReleaseFamily.Unity6000_0;
-        internal static bool NativeComponentIsAbstract(Type type) => ComponentFactoryEligibilityMeasured
-            && (type == typeof(UnityEngine.Behaviour) || type == typeof(UnityEngine.Renderer)
+        internal static bool NativeComponentIsAbstractInMeasuredFamily(Type type) =>
+            type == typeof(UnityEngine.Behaviour) || type == typeof(UnityEngine.Renderer)
                 || type == typeof(UnityEngine.Collider2D) || type == typeof(UnityEngine.Joint2D)
                 || type == typeof(UnityEngine.AnchoredJoint2D) || type == typeof(UnityEngine.Effector2D)
                 || type == typeof(UnityEngine.PhysicsUpdateBehaviour2D)
                 || type == typeof(UnityEngine.Collider) || type == typeof(UnityEngine.Joint)
-                || type == typeof(UnityEngine.AudioBehaviour) || type == typeof(UnityEngine.GridLayout));
+                || type == typeof(UnityEngine.AudioBehaviour) || type == typeof(UnityEngine.GridLayout);
+
+        internal static bool NativeComponentIsAbstract(Type type) => ComponentFactoryEligibilityMeasured
+            && NativeComponentIsAbstractInMeasuredFamily(type);
 
         /// <summary>The engine component types a GameObject holds only one of, refused on a second
         /// add with "such a component is already added" (Unity 6000.0.71f1,
         /// tests/projects/uniquecomponents); other releases keep the earlier rule (no such
         /// refusal, unmeasured).</summary>
+        internal static bool NativeComponentIsUniqueInMeasuredFamily(Type type) =>
+            UniqueNativeComponents.Contains(type);
+
         internal static bool NativeComponentIsUnique(Type type) => ComponentFactoryEligibilityMeasured
-            && UniqueNativeComponents.Contains(type);
+            && NativeComponentIsUniqueInMeasuredFamily(type);
 
         /// <summary>The table's engine types, resolved once.</summary>
         static System.Collections.Generic.HashSet<Type> s_UniqueNativeComponentTypes;

@@ -32,9 +32,11 @@ namespace UnityEngine
             s_LitMissing = s_WireMissing = false;
         }
 
-        internal static void Track(MonoBehaviour script)
+        internal static void Track(MonoBehaviour script) =>
+            Track(script, ScriptMessages.For(script.GetType()));
+
+        internal static void Track(MonoBehaviour script, ScriptMessages messages)
         {
-            var messages = ScriptMessages.For(script.GetType());
             if ((messages.OnDrawGizmos != null || messages.OnDrawGizmosSelected != null) && s_Tracked.Add(script))
                 s_Scripts.Add(script);
         }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.SceneManagement;
 
@@ -646,8 +647,8 @@ namespace UnityEngine
         {
             if (type == null) return null;
             EnsurePrefabHydrated();
-            var comps = m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
@@ -659,8 +660,8 @@ namespace UnityEngine
         internal T FindComponent<T>()
         {
             EnsurePrefabHydrated();
-            var comps = m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && c is T t)

@@ -620,8 +620,17 @@ namespace Unbound.Runtime
             // Attachment to an inactive GameObject (or a prefab asset) is unmeasured: it neither
             // reconnects listener units nor creates a script node, keeping the first-activation path.
             if (!owner.ActiveInHierarchyNoThrow) return;
-            var source = owner.FindComponent(typeof(AudioSource)) as AudioSource;
-            var listener = owner.FindComponent(typeof(AudioListener)) as AudioListener;
+            AudioSource source = null;
+            AudioListener listener = null;
+            var comps = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(owner.m_Components);
+            for (int i = 0; i < comps.Length; i++)
+            {
+                var c = comps[i];
+                if (c.m_Destroyed) continue;
+                if (source == null && c is AudioSource s) source = s;
+                else if (listener == null && c is AudioListener l) listener = l;
+                if (source != null && listener != null) break;
+            }
             if (source == null && listener == null) return;
             // Remember an attached script's node. Disabling it immediately afterwards
             // bypasses that existing node rather than undoing creation.
