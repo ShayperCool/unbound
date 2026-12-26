@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -145,9 +146,17 @@ namespace Unbound.Runtime
         static bool TryUnwrapPayload(byte[] payload, out byte[] raw, out string error) =>
             TryUnwrapPayload(payload, MaxDecompressedSiczBytes, out raw, out error);
 
-        internal static bool TryUnwrapPayload(byte[] payload, int maxDecompressedBytes, out byte[] raw, out string error)
+        static bool TryUnwrapPayloadSegment(
+            byte[] payload,
+            int maxDecompressedBytes,
+            out byte[] buffer,
+            out int length,
+            out bool rented,
+            out string error)
         {
-            raw = null;
+            buffer = null;
+            length = 0;
+            rented = false;
             error = null;
             if (payload == null || payload.Length < 16)
             {
@@ -157,7 +166,8 @@ namespace Unbound.Runtime
             uint magic = BitConverter.ToUInt32(payload, 0);
             if (magic == PayloadMagic)
             {
-                raw = payload;
+                buffer = payload;
+                length = payload.Length;
                 return true;
             }
             if (magic != CompressedPayloadMagic)
@@ -165,36 +175,78 @@ namespace Unbound.Runtime
                 error = "bad payload magic";
                 return false;
             }
+            byte[] chunk = ArrayPool<byte>.Shared.Rent(65536);
+            // Estimate initial capacity at 4x compressed size (capped at 4 MiB) to minimize growth copies.
+            int initialCap = (int)Math.Min(Math.Max((long)payload.Length * 4, 65536), Math.Min(maxDecompressedBytes, 4 * 1024 * 1024));
+            byte[] dst = ArrayPool<byte>.Shared.Rent(initialCap);
             try
             {
                 using var src = new MemoryStream(payload, 4, payload.Length - 4, writable: false);
                 using var deflate = new DeflateStream(src, CompressionMode.Decompress);
-                using var dst = new MemoryStream();
-                var buffer = new byte[65536];
                 int total = 0;
                 int read;
-                while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
+                while ((read = deflate.Read(chunk, 0, chunk.Length)) > 0)
                 {
                     if (read > maxDecompressedBytes - total)
                     {
                         error = $"SICZ decompressed payload exceeds limit ({maxDecompressedBytes} bytes)";
+                        ArrayPool<byte>.Shared.Return(dst);
                         return false;
                     }
-                    dst.Write(buffer, 0, read);
-                    total += read;
+                    int needed = total + read;
+                    if (needed > dst.Length)
+                    {
+                        int nextCap = (int)Math.Min(Math.Max((long)dst.Length * 2, needed), maxDecompressedBytes);
+                        byte[] grown = ArrayPool<byte>.Shared.Rent(nextCap);
+                        Buffer.BlockCopy(dst, 0, grown, 0, total);
+                        ArrayPool<byte>.Shared.Return(dst);
+                        dst = grown;
+                    }
+                    Buffer.BlockCopy(chunk, 0, dst, total, read);
+                    total = needed;
                 }
-                raw = dst.ToArray();
-                if (raw.Length < 16)
+                if (total < 16)
                 {
                     error = "truncated decompressed payload";
+                    ArrayPool<byte>.Shared.Return(dst);
                     return false;
                 }
+                buffer = dst;
+                length = total;
+                rented = true;
                 return true;
             }
             catch (Exception e)
             {
+                ArrayPool<byte>.Shared.Return(dst);
                 error = $"decompressing SICZ payload failed: {e.Message}";
                 return false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
+        }
+
+        internal static bool TryUnwrapPayload(byte[] payload, int maxDecompressedBytes, out byte[] raw, out string error)
+        {
+            raw = null;
+            if (!TryUnwrapPayloadSegment(payload, maxDecompressedBytes, out var buf, out int len, out bool rented, out error))
+                return false;
+            if (!rented)
+            {
+                raw = buf;
+                return true;
+            }
+            try
+            {
+                raw = new byte[len];
+                Buffer.BlockCopy(buf, 0, raw, 0, len);
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
             }
         }
 
@@ -245,13 +297,13 @@ namespace Unbound.Runtime
         {
             file = null;
             error = null;
-            if (!TryUnwrapPayload(payload, out var rawPayload, out error))
+            if (!TryUnwrapPayloadSegment(payload, MaxDecompressedSiczBytes, out var rawPayload, out int rawLen, out bool rawRented, out error))
                 return false;
 
             var createdObjects = new List<Object>();
             try
             {
-                using var outer = new MemoryStream(rawPayload, writable: false);
+                using var outer = new MemoryStream(rawPayload, 0, rawLen, writable: false);
                 using var fr = new BinaryReader(outer, Encoding.UTF8);
                 if (fr.ReadUInt32() != PayloadMagic) { error = "bad payload magic"; return false; }
                 if (fr.ReadInt32() != PayloadVersion) { error = "payload version mismatch"; return false; }
@@ -259,7 +311,7 @@ namespace Unbound.Runtime
                 string mainObjectName = fr.ReadString();
                 int builtinCount = fr.ReadInt32();
                 if (builtinCount < 0 || builtinCount > 10000) { error = "invalid builtin count"; return false; }
-                var builtins = new Dictionary<long, Object>(builtinCount);
+                Dictionary<long, Object> builtins = builtinCount > 0 ? new Dictionary<long, Object>(builtinCount) : null;
                 for (int i = 0; i < builtinCount; i++)
                 {
                     long sid = fr.ReadInt64();
@@ -275,25 +327,30 @@ namespace Unbound.Runtime
                 }
                 int bodyLen = fr.ReadInt32();
                 if (bodyLen < 0 || bodyLen > outer.Length - outer.Position) { error = "invalid body length"; return false; }
-                var bodyBytes = fr.ReadBytes(bodyLen);
+                int bodyOffset = (int)outer.Position;
 
                 var result = new LoadedFile { Guid = guid, Path = assetPath, UnknownFileIds = true };
-                var pendingSprites = new List<PendingSprite>();
-                var pendingShaders = new List<PendingShader>();
-                var pendingCustomResolvers = new List<Action<Dictionary<long, Object>>>();
-                var pendingMaterials = new List<PendingMaterial>();
-                var pendingScriptableObjects = new List<PendingScriptableObject>();
-                var pendingVisualEffects = new List<PendingVisualEffect>();
-                var objectMeta = new List<(long FileId, HideFlags Flags)>();
+                List<PendingSprite> pendingSprites = null;
+                List<PendingShader> pendingShaders = null;
+                List<Action<Dictionary<long, Object>>> pendingCustomResolvers = null;
+                List<PendingMaterial> pendingMaterials = null;
+                List<PendingScriptableObject> pendingScriptableObjects = null;
+                List<PendingVisualEffect> pendingVisualEffects = null;
+                List<(long FileId, HideFlags Flags)> objectMeta = null;
 
                 string hierarchyYaml;
-                var hierarchyFlags = new List<(long FileId, HideFlags Flags)>();
+                List<(long FileId, HideFlags Flags)> hierarchyFlags = null;
 
-                using (var bodyStream = new MemoryStream(bodyBytes, writable: false))
+                using (var bodyStream = new MemoryStream(rawPayload, bodyOffset, bodyLen, writable: false))
                 using (var br = new BinaryReader(bodyStream, Encoding.UTF8))
                 {
                     int standaloneCount = br.ReadInt32();
                     if (standaloneCount < 0 || standaloneCount > 100000) { error = "invalid standalone count"; return false; }
+                    if (standaloneCount > 0)
+                    {
+                        result.Objects.EnsureCapacity(standaloneCount);
+                        objectMeta = new List<(long, HideFlags)>(standaloneCount);
+                    }
                     for (int i = 0; i < standaloneCount; i++)
                     {
                         var kind = (ObjectKind)br.ReadByte();
@@ -306,7 +363,7 @@ namespace Unbound.Runtime
                         switch (kind)
                         {
                             case ObjectKind.Shader:
-                                obj = ReadShader(br, name, flags, pendingShaders);
+                                obj = ReadShader(br, name, flags, pendingShaders ??= new List<PendingShader>());
                                 break;
                             case ObjectKind.ComputeShader:
                                 obj = ReadComputeShader(br, name, flags);
@@ -324,7 +381,7 @@ namespace Unbound.Runtime
                                 obj = ReadTexture2D(br, name, flags);
                                 break;
                             case ObjectKind.Sprite:
-                                obj = ReadSpriteShell(br, name, flags, pendingSprites);
+                                obj = ReadSpriteShell(br, name, flags, pendingSprites ??= new List<PendingSprite>());
                                 break;
                             case ObjectKind.Mesh:
                                 obj = ReadMesh(br, name, flags);
@@ -335,7 +392,7 @@ namespace Unbound.Runtime
                             case ObjectKind.SpeedTreeOutputData:
                                 if (ReadSpeedTreeOutput != null)
                                 {
-                                    obj = ReadSpeedTreeOutput(br, name, flags, pendingCustomResolvers.Add);
+                                    obj = ReadSpeedTreeOutput(br, name, flags, (pendingCustomResolvers ??= new List<Action<Dictionary<long, Object>>>()).Add);
                                 }
                                 else
                                 {
@@ -347,15 +404,15 @@ namespace Unbound.Runtime
                             {
                                 string yaml = br.ReadString();
                                 var mat = Material.CreateShellForArtifactCache(name, flags);
-                                pendingMaterials.Add(new PendingMaterial { Target = mat, Yaml = yaml });
+                                (pendingMaterials ??= new List<PendingMaterial>()).Add(new PendingMaterial { Target = mat, Yaml = yaml });
                                 obj = mat;
                                 break;
                             }
                             case ObjectKind.TextAsset:
                             {
                                 int len = ReadCheckedCount(br, 1, int.MaxValue);
-                                var bytes = br.ReadBytes(len);
-                                if (bytes.Length != len) throw new EndOfStreamException();
+                                var bytes = len == 0 ? Array.Empty<byte>() : new byte[len];
+                                if (len > 0) ReadSpanExactly(br, bytes);
                                 using (ObjectRegistry.AsAssets())
                                 {
                                     var ta = new TextAsset { m_Name = name, IsPersistentAsset = true, m_Bytes = bytes };
@@ -391,19 +448,19 @@ namespace Unbound.Runtime
                                     so.hideFlags = flags;
                                     so.IsPersistentAsset = true;
                                 }
-                                pendingScriptableObjects.Add(new PendingScriptableObject { Target = so, Yaml = yaml });
+                                (pendingScriptableObjects ??= new List<PendingScriptableObject>()).Add(new PendingScriptableObject { Target = so, Yaml = yaml });
                                 obj = so;
                                 break;
                             }
                             case ObjectKind.VisualEffectAsset:
                             {
                                 int impCount = ReadCheckedCount(br, 8, 50000);
-                                var impIds = new long[impCount];
+                                var impIds = impCount == 0 ? Array.Empty<long>() : new long[impCount];
                                 for (int k = 0; k < impCount; k++) impIds[k] = br.ReadInt64();
                                 var settings = VisualEffectBinaryCodec.ReadSettings(br);
                                 int dataLen = ReadCheckedCount(br, 1, int.MaxValue);
-                                var dataBytes = br.ReadBytes(dataLen);
-                                if (dataBytes.Length != dataLen) throw new EndOfStreamException();
+                                var dataBytes = dataLen == 0 ? Array.Empty<byte>() : new byte[dataLen];
+                                if (dataLen > 0) ReadSpanExactly(br, dataBytes);
                                 VisualEffectAsset vfx;
                                 using (ObjectRegistry.AsAssets())
                                 {
@@ -412,7 +469,7 @@ namespace Unbound.Runtime
                                     vfx.SetHideFlagsQuietly(flags);
                                     vfx.IsPersistentAsset = true;
                                 }
-                                pendingVisualEffects.Add(new PendingVisualEffect
+                                (pendingVisualEffects ??= new List<PendingVisualEffect>()).Add(new PendingVisualEffect
                                 {
                                     Target = vfx,
                                     ImportedIds = impIds,
@@ -440,26 +497,41 @@ namespace Unbound.Runtime
                     hierarchyYaml = br.ReadString();
                     int hCount = br.ReadInt32();
                     if (hCount < 0 || hCount > 100000) { error = "invalid hierarchy count"; DestroyAll(createdObjects); return false; }
-                    for (int i = 0; i < hCount; i++)
+                    if (hCount > 0)
                     {
-                        long hid = br.ReadInt64();
-                        var hf = (HideFlags)br.ReadUInt32();
-                        hierarchyFlags.Add((hid, hf));
+                        hierarchyFlags = new List<(long, HideFlags)>(hCount);
+                        for (int i = 0; i < hCount; i++)
+                        {
+                            long hid = br.ReadInt64();
+                            var hf = (HideFlags)br.ReadUInt32();
+                            hierarchyFlags.Add((hid, hf));
+                        }
                     }
+                }
+
+                // Return the rented decompressed buffer as soon as stream reading finishes,
+                // before Pass 2/3 YAML parsing and callbacks allocate further memory.
+                if (rawRented)
+                {
+                    ArrayPool<byte>.Shared.Return(rawPayload);
+                    rawPayload = null;
+                    rawRented = false;
                 }
 
                 // Pass 2: Build GameObject hierarchies with all Pass-1 objects + builtins visible in file.Objects.
                 if (!string.IsNullOrEmpty(hierarchyYaml))
                 {
                     var docs = ParseYamlDocuments(hierarchyYaml);
+                    hierarchyYaml = null;
                     var built = ObjectGraphBuilder.Build(docs, assetPath, guid, ObjectGraphBuilder.Kind.PrefabAsset, null, f =>
                     {
                         foreach (var kv in result.Objects) f.Objects[kv.Key] = kv.Value;
-                        foreach (var kv in builtins) f.Objects[kv.Key] = kv.Value;
+                        if (builtins != null)
+                            foreach (var kv in builtins) f.Objects[kv.Key] = kv.Value;
                     });
                     foreach (var kv in built.Objects)
                     {
-                        if (builtins.ContainsKey(kv.Key)) continue;
+                        if (builtins != null && builtins.ContainsKey(kv.Key)) continue;
                         if (!result.Objects.ContainsKey(kv.Key))
                         {
                             result.Objects[kv.Key] = kv.Value;
@@ -486,123 +558,144 @@ namespace Unbound.Runtime
                 publish?.Invoke(result);
 
                 // Temporarily expose synthetic builtins in result.Objects during Pass 3 reference resolution.
-                foreach (var kv in builtins) result.Objects[kv.Key] = kv.Value;
+                if (builtins != null)
+                    foreach (var kv in builtins) result.Objects[kv.Key] = kv.Value;
                 try
                 {
                     // Pass 3a: Sprites
-                    foreach (var ps in pendingSprites)
+                    if (pendingSprites != null)
                     {
-                        ps.Data.Texture = ps.TextureRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D;
-                        if (ps.SecondaryTextures != null)
+                        foreach (var ps in pendingSprites)
                         {
-                            ps.Data.SecondaryTextures = new SecondarySpriteTexture[ps.SecondaryTextures.Length];
-                            for (int i = 0; i < ps.SecondaryTextures.Length; i++)
-                                ps.Data.SecondaryTextures[i] = new SecondarySpriteTexture
-                                {
-                                    name = ps.SecondaryTextures[i].Name,
-                                    texture = ps.SecondaryTextures[i].TexRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D,
-                                };
+                            ps.Data.Texture = ps.TextureRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D;
+                            if (ps.SecondaryTextures != null)
+                            {
+                                ps.Data.SecondaryTextures = new SecondarySpriteTexture[ps.SecondaryTextures.Length];
+                                for (int i = 0; i < ps.SecondaryTextures.Length; i++)
+                                    ps.Data.SecondaryTextures[i] = new SecondarySpriteTexture
+                                    {
+                                        name = ps.SecondaryTextures[i].Name,
+                                        texture = ps.SecondaryTextures[i].TexRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D,
+                                    };
+                            }
+                            if (ps.OwnSecondaryTextures != null)
+                            {
+                                ps.Data.OwnSecondaryTextures = new SecondarySpriteTexture[ps.OwnSecondaryTextures.Length];
+                                for (int i = 0; i < ps.OwnSecondaryTextures.Length; i++)
+                                    ps.Data.OwnSecondaryTextures[i] = new SecondarySpriteTexture
+                                    {
+                                        name = ps.OwnSecondaryTextures[i].Name,
+                                        texture = ps.OwnSecondaryTextures[i].TexRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D,
+                                    };
+                            }
+                            if (ps.ScriptableObjectRefs != null)
+                            {
+                                ps.Data.ScriptableObjects = new List<ScriptableObject>(ps.ScriptableObjectRefs.Length);
+                                foreach (var sr in ps.ScriptableObjectRefs)
+                                    ps.Data.ScriptableObjects.Add(sr.Resolve(result.Objects, typeof(ScriptableObject)) as ScriptableObject);
+                            }
+                            ps.Target.PopulateFromArtifactCache(ps.Data);
                         }
-                        if (ps.OwnSecondaryTextures != null)
-                        {
-                            ps.Data.OwnSecondaryTextures = new SecondarySpriteTexture[ps.OwnSecondaryTextures.Length];
-                            for (int i = 0; i < ps.OwnSecondaryTextures.Length; i++)
-                                ps.Data.OwnSecondaryTextures[i] = new SecondarySpriteTexture
-                                {
-                                    name = ps.OwnSecondaryTextures[i].Name,
-                                    texture = ps.OwnSecondaryTextures[i].TexRef.Resolve(result.Objects, typeof(Texture2D)) as Texture2D,
-                                };
-                        }
-                        if (ps.ScriptableObjectRefs != null)
-                        {
-                            ps.Data.ScriptableObjects = new List<ScriptableObject>(ps.ScriptableObjectRefs.Length);
-                            foreach (var sr in ps.ScriptableObjectRefs)
-                                ps.Data.ScriptableObjects.Add(sr.Resolve(result.Objects, typeof(ScriptableObject)) as ScriptableObject);
-                        }
-                        ps.Target.PopulateFromArtifactCache(ps.Data);
                     }
 
                     // Pass 3b: Shader textures
-                    foreach (var psh in pendingShaders)
+                    if (pendingShaders != null)
                     {
-                        foreach (var (name, texRef) in psh.DefaultTextures)
-                            if (texRef.Resolve(result.Objects, typeof(Texture)) is Texture t)
-                                psh.Target.m_DefaultTextures[name] = t;
-                        foreach (var (name, texRef) in psh.NonModifiableTextures)
-                            if (texRef.Resolve(result.Objects, typeof(Texture)) is Texture t)
-                                psh.Target.m_NonModifiableTextures[name] = t;
+                        foreach (var psh in pendingShaders)
+                        {
+                            foreach (var (name, texRef) in psh.DefaultTextures)
+                                if (texRef.Resolve(result.Objects, typeof(Texture)) is Texture t)
+                                    psh.Target.m_DefaultTextures[name] = t;
+                            foreach (var (name, texRef) in psh.NonModifiableTextures)
+                                if (texRef.Resolve(result.Objects, typeof(Texture)) is Texture t)
+                                    psh.Target.m_NonModifiableTextures[name] = t;
+                        }
                     }
 
                     // Pass 3c: Custom Editor-registered resolvers (e.g. SpeedTreeImporterOutputData)
-                    foreach (var resolve in pendingCustomResolvers)
-                        resolve(result.Objects);
+                    if (pendingCustomResolvers != null)
+                        foreach (var resolve in pendingCustomResolvers)
+                            resolve(result.Objects);
 
                     // Pass 3d: Materials
-                    foreach (var pm in pendingMaterials)
+                    if (pendingMaterials != null)
                     {
-                        var docs = ParseYamlDocuments(pm.Yaml);
-                        if (docs.Count != 1)
+                        foreach (var pm in pendingMaterials)
                         {
-                            error = $"invalid material document count ({docs.Count})";
-                            DestroyAll(createdObjects);
-                            return false;
-                        }
-                        pm.Target.ReadFromArtifactCache(docs[0].Body, result);
-                    }
-
-                    // Pass 3e: ScriptableObjects
-                    var reader = new YamlReader(result);
-                    foreach (var pso in pendingScriptableObjects)
-                    {
-                        var docs = ParseYamlDocuments(pso.Yaml);
-                        if (docs.Count != 1)
-                        {
-                            error = $"invalid ScriptableObject document count ({docs.Count})";
-                            DestroyAll(createdObjects);
-                            return false;
-                        }
-                        reader.ReadScriptObject(pso.Target, docs[0].Body);
-                    }
-
-                    // Pass 3f: VisualEffectAssets (after Materials/Shaders/ComputeShaders/ScriptableObjects are populated)
-                    foreach (var pvfx in pendingVisualEffects)
-                    {
-                        var imported = new Object[pvfx.ImportedIds.Length];
-                        for (int k = 0; k < pvfx.ImportedIds.Length; k++)
-                        {
-                            if (!result.Objects.TryGetValue(pvfx.ImportedIds[k], out var impObj) || impObj == null)
+                            var docs = ParseYamlDocuments(pm.Yaml);
+                            pm.Yaml = null;
+                            if (docs.Count != 1)
                             {
-                                error = $"VisualEffectAsset imported object fileId {pvfx.ImportedIds[k]} missing";
+                                error = $"invalid material document count ({docs.Count})";
                                 DestroyAll(createdObjects);
                                 return false;
                             }
-                            imported[k] = impObj;
+                            pm.Target.ReadFromArtifactCache(docs[0].Body, result);
                         }
-                        using var dms = new MemoryStream(pvfx.CompiledDataBytes, writable: false);
-                        using var dbr = new BinaryReader(dms, Encoding.UTF8);
-                        var compiledData = VisualEffectBinaryCodec.ReadCompiledData(dbr, result.Objects, out var sourceIndices, out bool dataOk);
-                        if (!dataOk || compiledData == null || dms.Position != dms.Length)
+                    }
+
+                    // Pass 3e: ScriptableObjects
+                    if (pendingScriptableObjects != null)
+                    {
+                        var reader = new YamlReader(result);
+                        foreach (var pso in pendingScriptableObjects)
                         {
-                            error = $"VisualEffectAsset compiled data corrupt for '{pvfx.Target.m_Name}'";
-                            DestroyAll(createdObjects);
-                            return false;
+                            var docs = ParseYamlDocuments(pso.Yaml);
+                            pso.Yaml = null;
+                            if (docs.Count != 1)
+                            {
+                                error = $"invalid ScriptableObject document count ({docs.Count})";
+                                DestroyAll(createdObjects);
+                                return false;
+                            }
+                            reader.ReadScriptObject(pso.Target, docs[0].Body);
                         }
-                        compiledData.Seal();
-                        pvfx.Target.m_Settings = pvfx.Settings;
-                        pvfx.Target.m_Data = compiledData;
-                        pvfx.Target.m_ShaderSourceIndices = sourceIndices;
-                        pvfx.Target.m_Imported = imported;
+                    }
+
+                    // Pass 3f: VisualEffectAssets (after Materials/Shaders/ComputeShaders/ScriptableObjects are populated)
+                    if (pendingVisualEffects != null)
+                    {
+                        foreach (var pvfx in pendingVisualEffects)
+                        {
+                            var imported = new Object[pvfx.ImportedIds.Length];
+                            for (int k = 0; k < pvfx.ImportedIds.Length; k++)
+                            {
+                                if (!result.Objects.TryGetValue(pvfx.ImportedIds[k], out var impObj) || impObj == null)
+                                {
+                                    error = $"VisualEffectAsset imported object fileId {pvfx.ImportedIds[k]} missing";
+                                    DestroyAll(createdObjects);
+                                    return false;
+                                }
+                                imported[k] = impObj;
+                            }
+                            using var dms = new MemoryStream(pvfx.CompiledDataBytes, writable: false);
+                            using var dbr = new BinaryReader(dms, Encoding.UTF8);
+                            var compiledData = VisualEffectBinaryCodec.ReadCompiledData(dbr, result.Objects, out var sourceIndices, out bool dataOk);
+                            pvfx.CompiledDataBytes = null;
+                            if (!dataOk || compiledData == null || dms.Position != dms.Length)
+                            {
+                                error = $"VisualEffectAsset compiled data corrupt for '{pvfx.Target.m_Name}'";
+                                DestroyAll(createdObjects);
+                                return false;
+                            }
+                            compiledData.Seal();
+                            pvfx.Target.m_Settings = pvfx.Settings;
+                            pvfx.Target.m_Data = compiledData;
+                            pvfx.Target.m_ShaderSourceIndices = sourceIndices;
+                            pvfx.Target.m_Imported = imported;
+                        }
                     }
                 }
                 finally
                 {
-                    foreach (var sid in builtins.Keys) result.Objects.Remove(sid);
+                    if (builtins != null)
+                        foreach (var sid in builtins.Keys) result.Objects.Remove(sid);
                 }
 
                 // Invoke Awake/OnEnable on restored ScriptableObjects inside RunAssetLoadCallbacks so
                 // runtime tables (e.g. StyleSheet.SetupReferences) initialize faithfully without
                 // marking loaded assets dirty.
-                if (pendingScriptableObjects.Count > 0)
+                if (pendingScriptableObjects != null && pendingScriptableObjects.Count > 0)
                 {
                     EditorHooks.Current.RunAssetLoadCallbacks(result.Objects.Values, () =>
                     {
@@ -612,20 +705,26 @@ namespace Unbound.Runtime
                 }
 
                 // Restore exact hideFlags quietly (without GameObject propagation) and clear dirty flags.
-                foreach (var (fid, fl) in objectMeta)
+                if (objectMeta != null)
                 {
-                    if (result.Objects.TryGetValue(fid, out var o) && o != null)
+                    foreach (var (fid, fl) in objectMeta)
                     {
-                        o.SetHideFlagsQuietly(fl);
-                        EditorHooks.Current.ClearDirty(o);
+                        if (result.Objects.TryGetValue(fid, out var o) && o != null)
+                        {
+                            o.SetHideFlagsQuietly(fl);
+                            EditorHooks.Current.ClearDirty(o);
+                        }
                     }
                 }
-                foreach (var (fid, fl) in hierarchyFlags)
+                if (hierarchyFlags != null)
                 {
-                    if (result.Objects.TryGetValue(fid, out var o) && o != null)
+                    foreach (var (fid, fl) in hierarchyFlags)
                     {
-                        o.SetHideFlagsQuietly(fl);
-                        EditorHooks.Current.ClearDirty(o);
+                        if (result.Objects.TryGetValue(fid, out var o) && o != null)
+                        {
+                            o.SetHideFlagsQuietly(fl);
+                            EditorHooks.Current.ClearDirty(o);
+                        }
                     }
                 }
 
@@ -637,6 +736,11 @@ namespace Unbound.Runtime
                 DestroyAll(createdObjects);
                 error = $"{e.GetType().Name}: {e.Message}";
                 return false;
+            }
+            finally
+            {
+                if (rawRented && rawPayload != null)
+                    ArrayPool<byte>.Shared.Return(rawPayload);
             }
         }
 
@@ -892,21 +996,17 @@ namespace Unbound.Runtime
                 for (int m = 0; m < mipLevels; m++)
                 {
                     int count = ReadCheckedCount(r, 16, int.MaxValue / 16);
-                    var arr = new Color[count];
+                    var arr = count == 0 ? Array.Empty<Color>() : new Color[count];
                     if (count > 0)
-                    {
-                        var bytes = r.ReadBytes(count * 16);
-                        if (bytes.Length != count * 16) return null;
-                        MemoryMarshal.Cast<byte, Color>(bytes).CopyTo(arr);
-                    }
+                        ReadSpanExactly(r, MemoryMarshal.AsBytes(arr.AsSpan()));
                     d.HdrMips[m] = arr;
                 }
             }
             else
             {
                 int byteLen = ReadCheckedCount(r, 1, int.MaxValue);
-                var bytes = r.ReadBytes(byteLen);
-                if (bytes.Length != byteLen) return null;
+                var bytes = byteLen == 0 ? Array.Empty<byte>() : new byte[byteLen];
+                if (byteLen > 0) ReadSpanExactly(r, bytes);
                 d.Bytes = bytes;
             }
             return Texture2D.RestoreFromArtifactCache(name, flags, d);
@@ -1160,7 +1260,32 @@ namespace Unbound.Runtime
             int idCount = ReadCheckedCount(r, 2);
             for (int i = 0; i < idCount; i++) { _ = r.ReadString(); _ = r.ReadString(); }
             int cfgLen = ReadCheckedCount(r, 1);
-            if (r.ReadBytes(cfgLen).Length != cfgLen) throw new EndOfStreamException();
+            if (cfgLen > 0)
+            {
+                if (r.BaseStream.CanSeek)
+                {
+                    if (r.BaseStream.Position + cfgLen > r.BaseStream.Length) throw new EndOfStreamException();
+                    r.BaseStream.Seek(cfgLen, SeekOrigin.Current);
+                }
+                else
+                {
+                    var scratch = ArrayPool<byte>.Shared.Rent(Math.Min(cfgLen, 65536));
+                    try
+                    {
+                        int left = cfgLen;
+                        while (left > 0)
+                        {
+                            int n = r.Read(scratch, 0, Math.Min(left, scratch.Length));
+                            if (n == 0) throw new EndOfStreamException();
+                            left -= n;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(scratch);
+                    }
+                }
+            }
             _ = r.ReadBoolean();
             _ = r.ReadBoolean();
             _ = r.ReadBoolean();
@@ -1207,6 +1332,17 @@ namespace Unbound.Runtime
             if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
         }
 
+        static void ReadSpanExactly(BinaryReader r, Span<byte> destination)
+        {
+            int offset = 0;
+            while (offset < destination.Length)
+            {
+                int n = r.Read(destination.Slice(offset));
+                if (n == 0) throw new EndOfStreamException();
+                offset += n;
+            }
+        }
+
         internal static unsafe T[] ReadBlittableArray<T>(BinaryReader r) where T : unmanaged
         {
             int n = r.ReadInt32();
@@ -1215,10 +1351,8 @@ namespace Unbound.Runtime
             long byteLen = (long)n * sizeof(T);
             if (byteLen > int.MaxValue || byteLen > r.BaseStream.Length - r.BaseStream.Position)
                 throw new InvalidDataException($"Invalid array length {n}");
-            var bytes = r.ReadBytes((int)byteLen);
-            if (bytes.Length != byteLen) throw new EndOfStreamException();
             var arr = new T[n];
-            MemoryMarshal.Cast<byte, T>(bytes).CopyTo(arr);
+            ReadSpanExactly(r, MemoryMarshal.AsBytes(arr.AsSpan()));
             return arr;
         }
 
