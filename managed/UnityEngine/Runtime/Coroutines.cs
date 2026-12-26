@@ -634,22 +634,45 @@ namespace Unbound.Runtime
             Invokes.ClearDomainState(oldContext);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void ExitRunDepth()
+        {
+            s_RunDepth--;
+            if (s_RunDepth == 0 && s_DeferredPool.Count > 0)
+            {
+                for (int i = 0; i < s_DeferredPool.Count; i++)
+                {
+                    if (s_StatePool.Count < MaxStatePoolSize)
+                        s_StatePool.Push(s_DeferredPool[i]);
+                }
+                s_DeferredPool.Clear();
+            }
+        }
+
         internal static Coroutine Start(MonoBehaviour owner, IEnumerator routine, string methodName)
         {
             var state = RentState(owner, routine, methodName);
             s_Running.AppendTail(state);
-            Step(state);
-            if (state.Done)
-                return null;
-            IntPtr handle;
-            lock (s_HandleLock)
+            s_RunDepth++;
+            try
             {
-                handle = new IntPtr(s_NextHandle++);
-                state.Handle = handle;
-                state.ManagedAlive = true;
-                s_ByPtr[handle] = state;
+                Step(state);
+                if (state.Done)
+                    return null;
+                IntPtr handle;
+                lock (s_HandleLock)
+                {
+                    handle = new IntPtr(s_NextHandle++);
+                    state.Handle = handle;
+                    state.ManagedAlive = true;
+                    s_ByPtr[handle] = state;
+                }
+                return Coroutine.Create(handle);
             }
-            return Coroutine.Create(handle);
+            finally
+            {
+                ExitRunDepth();
+            }
         }
 
         internal static void Stop(MonoBehaviour owner, IEnumerator routine)
@@ -928,16 +951,7 @@ namespace Unbound.Runtime
             {
                 s_Scan.Clear();
                 due.Clear();
-                s_RunDepth--;
-                if (s_RunDepth == 0 && s_DeferredPool.Count > 0)
-                {
-                    for (int i = 0; i < s_DeferredPool.Count; i++)
-                    {
-                        if (s_StatePool.Count < MaxStatePoolSize)
-                            s_StatePool.Push(s_DeferredPool[i]);
-                    }
-                    s_DeferredPool.Clear();
-                }
+                ExitRunDepth();
             }
         }
 
@@ -946,8 +960,16 @@ namespace Unbound.Runtime
         internal static void Resume(CoroutineState c, object operation)
         {
             if (c.Done || !c.IsWaitingFor(operation)) return;
-            Step(c);
-            if (!c.Done) s_Running.MoveToTail(c);
+            s_RunDepth++;
+            try
+            {
+                Step(c);
+                if (!c.Done) s_Running.MoveToTail(c);
+            }
+            finally
+            {
+                ExitRunDepth();
+            }
         }
 
         internal static void Reset()
@@ -1065,6 +1087,7 @@ namespace Unbound.Runtime
             internal int EntryIndex = -1;
             internal bool InQueue;
             internal bool Deferred;
+            internal bool Executing;
             internal Entry OwnerPrev;
             internal Entry OwnerNext;
             internal bool InOwnerList;
@@ -1265,7 +1288,7 @@ namespace Unbound.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void TryRecycle(Entry e)
         {
-            if (e.InQueue || e.Deferred || e.EntryIndex >= 0 || e.InOwnerList) return;
+            if (e.Executing || e.InQueue || e.Deferred || e.EntryIndex >= 0 || e.InOwnerList) return;
             e.Target = null;
             e.Method = null;
             e.Invoker = default;
@@ -1308,6 +1331,7 @@ namespace Unbound.Runtime
             entry.CreatedCheck = s_Check;
             entry.Sequence = ++s_Sequence;
             entry.Deferred = false;
+            entry.Executing = false;
             entry.Invoker = target != null ? ResolveInvoker(target.GetType(), method) : default;
             s_Entries.AddInternal(entry);
             // Reserve when scheduling, so repeat delivery and rebuilding the queue do not allocate.
@@ -1473,7 +1497,11 @@ namespace Unbound.Runtime
                     }
                 }
                 if (e.Target.m_GameObject.ActiveInHierarchyNoThrow)
-                    InvokeTarget(e);
+                {
+                    e.Executing = true;
+                    try { InvokeTarget(e); }
+                    finally { e.Executing = false; }
+                }
                 if (!measured)
                 {
                     if (e.Repeat > 0f && !e.Cancelled)

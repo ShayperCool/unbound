@@ -398,7 +398,6 @@ namespace Unbound.Runtime
                     }
                     if (write < m_PendingAdds.Count) m_PendingAdds.RemoveRange(write, m_PendingAdds.Count - write);
                 }
-                m_Removed = 0;
             }
         }
 

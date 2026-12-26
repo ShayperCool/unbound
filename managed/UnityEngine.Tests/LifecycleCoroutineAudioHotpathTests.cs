@@ -842,5 +842,190 @@ namespace UnityEngine.Tests
             Time.s_FixedTime = 10.10;
             Assert.Throws<NotSupportedException>(() => Invokes.Run());
         }
+
+        sealed class SelfStopCoroutineHost : MonoBehaviour
+        {
+            public readonly List<string> Log = new List<string>();
+            public SelfStopCoroutineHost Companion;
+
+            public IEnumerator Inner(string label)
+            {
+                Log.Add(label + ":start");
+                yield return null;
+                Log.Add(label + ":end");
+            }
+
+            public IEnumerator SelfStopThenStartAndBreak()
+            {
+                Log.Add("outerBreak:start");
+                StopAllCoroutines();
+                StartCoroutine(Inner("innerA"));
+                yield break;
+            }
+
+            public IEnumerator SelfStopThenStartAndYield()
+            {
+                Log.Add("outerYield:start");
+                StopAllCoroutines();
+                StartCoroutine(Inner("innerB"));
+                yield return null;
+                Log.Add("outerYield:should_not_run");
+            }
+
+            public IEnumerator SelfDeactivateAndYield()
+            {
+                Log.Add("outerDeactivate:start");
+                gameObject.SetActive(false);
+                yield return null;
+                Log.Add("outerDeactivate:should_not_run");
+            }
+
+            void OnDisable()
+            {
+                if (Companion != null)
+                    Companion.StartCoroutine(Companion.Inner("innerC"));
+            }
+        }
+
+        [Fact]
+        public void CoroutineSelfStopAndRestartOutsideRunDoesNotRecycleActiveState()
+        {
+            var byPtrField = typeof(Coroutines).GetField("s_ByPtr", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(byPtrField);
+            var byPtr = (System.Collections.IDictionary)byPtrField.GetValue(null);
+
+            int frame = 1100;
+            Time.s_FrameCount = frame;
+            Time.s_Time = 20.0;
+
+            var go = Own(new GameObject("self_stop_coro_host"));
+            var host = go.AddComponent<SelfStopCoroutineHost>();
+
+            int handlesBefore = byPtr.Count;
+
+            // Case 1: self-stop + StartCoroutine(Inner) + yield break from s_RunDepth == 0.
+            var handleBreak = host.StartCoroutine(host.SelfStopThenStartAndBreak());
+            Assert.Null(handleBreak);
+            Assert.Equal(new[] { "outerBreak:start", "innerA:start" }, host.Log);
+
+            Time.s_FrameCount = ++frame;
+            Coroutines.Run(Coroutines.Phase.Update);
+            Assert.Equal(new[] { "outerBreak:start", "innerA:start", "innerA:end" }, host.Log);
+            Assert.Equal(handlesBefore, byPtr.Count);
+
+            // Case 2: self-stop + StartCoroutine(Inner) + yield return null from s_RunDepth == 0.
+            host.Log.Clear();
+            var handleYield = host.StartCoroutine(host.SelfStopThenStartAndYield());
+            Assert.Null(handleYield);
+            Assert.Equal(new[] { "outerYield:start", "innerB:start" }, host.Log);
+
+            Time.s_FrameCount = ++frame;
+            Coroutines.Run(Coroutines.Phase.Update);
+            Assert.Equal(new[] { "outerYield:start", "innerB:start", "innerB:end" }, host.Log);
+            Assert.Equal(handlesBefore, byPtr.Count);
+
+            // Case 3: self-deactivation triggers OnDisable on active companion which starts Inner.
+            var companionGo = Own(new GameObject("self_stop_coro_companion"));
+            var companion = companionGo.AddComponent<SelfStopCoroutineHost>();
+            host.Companion = companion;
+            host.Log.Clear();
+            var handleDeactivate = host.StartCoroutine(host.SelfDeactivateAndYield());
+            Assert.Null(handleDeactivate);
+            Assert.Equal(new[] { "outerDeactivate:start" }, host.Log);
+            Assert.Equal(new[] { "innerC:start" }, companion.Log);
+
+            Time.s_FrameCount = ++frame;
+            Coroutines.Run(Coroutines.Phase.Update);
+            Assert.Equal(new[] { "outerDeactivate:start" }, host.Log);
+            Assert.Equal(new[] { "innerC:start", "innerC:end" }, companion.Log);
+            Assert.Equal(handlesBefore, byPtr.Count);
+        }
+
+        sealed class UnmeasuredInvokeRescheduleHost : MonoBehaviour
+        {
+            public readonly List<string> Log = new List<string>();
+            public int RepeatHits;
+
+            void CancelAndScheduleOneShot()
+            {
+                Log.Add("first_oneshot");
+                CancelInvoke();
+                Invoke(nameof(NextOneShot), 0.01f);
+            }
+
+            void NextOneShot()
+            {
+                Log.Add("next_oneshot");
+            }
+
+            void CancelAndScheduleRepeating()
+            {
+                Log.Add("first_repeat");
+                CancelInvoke();
+                InvokeRepeating(nameof(NextRepeating), 0.01f, 0.05f);
+            }
+
+            void NextRepeating()
+            {
+                RepeatHits++;
+                Log.Add($"next_repeat:{RepeatHits}");
+            }
+        }
+
+        [Fact]
+        public void InvokeSelfCancelAndRescheduleOnUnmeasuredReleaseDoesNotRecycleExecutingEntry()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            Assert.False(Compat.InvokeTimingMeasured);
+
+            Time.s_FrameCount = 1200;
+            Time.s_Time = 30.0;
+            Time.s_FixedTime = 30.0;
+
+            var go = Own(new GameObject("unmeasured_invoke_host"));
+            var host = go.AddComponent<UnmeasuredInvokeRescheduleHost>();
+
+            // Case 1: CancelInvoke + one-shot Invoke inside callback must not cancel the new one-shot.
+            host.Invoke("CancelAndScheduleOneShot", 0.01f);
+            Time.s_Time = 30.02;
+            Time.s_FixedTime = 30.02;
+            Invokes.Run();
+            Assert.Equal(new[] { "first_oneshot" }, host.Log);
+            Assert.True(host.IsInvoking("NextOneShot"));
+
+            Time.s_Time = 30.04;
+            Time.s_FixedTime = 30.04;
+            Invokes.Run();
+            Assert.Equal(new[] { "first_oneshot", "next_oneshot" }, host.Log);
+            Assert.False(host.IsInvoking("NextOneShot"));
+
+            // Case 2: CancelInvoke + InvokeRepeating inside callback must fire once per interval (no double-fire).
+            host.Log.Clear();
+            host.RepeatHits = 0;
+            host.Invoke("CancelAndScheduleRepeating", 0.01f);
+
+            Time.s_Time = 30.06;
+            Time.s_FixedTime = 30.06;
+            Invokes.Run();
+            Assert.Equal(new[] { "first_repeat" }, host.Log);
+            Assert.True(host.IsInvoking("NextRepeating"));
+
+            Time.s_Time = 30.08;
+            Time.s_FixedTime = 30.08;
+            Invokes.Run();
+            Assert.Equal(1, host.RepeatHits);
+
+            Time.s_Time = 30.13;
+            Time.s_FixedTime = 30.13;
+            Invokes.Run();
+            Assert.Equal(2, host.RepeatHits);
+
+            Time.s_Time = 30.18;
+            Time.s_FixedTime = 30.18;
+            Invokes.Run();
+            Assert.Equal(3, host.RepeatHits);
+
+            host.CancelInvoke();
+        }
     }
 }
