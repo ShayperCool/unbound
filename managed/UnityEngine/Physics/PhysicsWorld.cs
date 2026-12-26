@@ -1830,6 +1830,14 @@ namespace Unbound.Runtime
             selected.Clear();
             headerIndices.Clear();
             starts.Clear();
+            if (headerIndices.Capacity < count)
+                headerIndices.EnsureCapacity(GrowContactEventCapacity(16, count));
+            if (starts.Capacity < count)
+                starts.EnsureCapacity(GrowContactEventCapacity(16, count));
+            int expectedSelected = count <= (1 << 29) ? count * 2 : count;
+            if (selected.Capacity < expectedSelected)
+                selected.EnsureCapacity(GrowContactEventCapacity(32, expectedSelected));
+            s_PublicContactPairs.EnsureCapacity(GrowContactEventCapacity(32, expectedSelected));
             for (int i=0; i<count; i++)
             {
                 var h=reports[i]; int first=selected.Count;
@@ -2342,6 +2350,14 @@ namespace Unbound.Runtime
             s_BufferedContacts.Clear();
             if (s_PairOrder.Count == 0) return deliveries;
             var pairs = CheckoutPairSnapshot();
+            int expectedCollisions = pairs.Count <= (1 << 28) ? pairs.Count * 2 : pairs.Count;
+            if (s_BufferedCollisions.Capacity < expectedCollisions)
+                s_BufferedCollisions.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
+            if (deliveries.Capacity < expectedCollisions)
+                deliveries.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
+            int expectedContacts = pairs.Count <= (1 << 27) ? pairs.Count * 4 : pairs.Count;
+            if (s_BufferedContacts.Capacity < expectedContacts)
+                s_BufferedContacts.EnsureCapacity(GrowContactEventCapacity(256, expectedContacts));
             bool anyRemoved = false;
             try
             {

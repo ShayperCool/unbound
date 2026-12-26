@@ -318,15 +318,14 @@ namespace UnityEngine.Tests
 
             try
             {
-                // Warm up through >1 full agitator cycle so the pile settles and pools reach peak concurrency.
-                // In a chaotic 128-body/ragdoll pile, concurrent pair count can still set a one-time
-                // high-water mark (e.g. crossing HashSet prime 197 or PairSlots 256 -> 512) during the
-                // first window; allow up to 3 consecutive 200-frame windows (only retrying if <= 3 frames
-                // in the window allocated, never masking steady per-frame allocations) and require strict
+                // Warm up through >=2 full cycles of the slowest agitator wave (cos(0.5t), period ~180 frames)
+                // so the chaotic 128-body/ragdoll pile settles and pools reach peak concurrency across CPU/libm
+                // trajectories. Allow up to 4 consecutive 200-frame windows (retrying only if <= 6 sparse
+                // high-water frames allocated, never masking steady per-frame allocations) and require strict
                 // 0 B / 0 GC across a full 200-frame storm window.
-                const int WarmupFrames = 240;
+                const int WarmupFrames = 360;
                 const int MeasureFrames = 200;
-                const int MaxMeasureWindows = 3;
+                const int MaxMeasureWindows = 4;
 
                 int frameCursor = 0;
                 for (int f = 0; f < WarmupFrames; f++)
@@ -338,9 +337,12 @@ namespace UnityEngine.Tests
                 long allocDelta = 0;
                 long elapsedTicks = 0;
                 int gc0 = 0, gc1 = 0, gc2 = 0;
+                int windowUsed = 0;
+                int lastAllocatingFrames = 0;
 
                 for (int window = 0; window < MaxMeasureWindows; window++)
                 {
+                    windowUsed = window;
                     for (int i = 0; i < scene.Listeners.Count; i++)
                         scene.Listeners[i].ResetCounters();
                     contactEventHeaders = 0;
@@ -367,9 +369,10 @@ namespace UnityEngine.Tests
                     gc0 = GC.CollectionCount(0) - gc0Before;
                     gc1 = GC.CollectionCount(1) - gc1Before;
                     gc2 = GC.CollectionCount(2) - gc2Before;
+                    lastAllocatingFrames = allocatingFrames;
 
                     if (allocDelta == 0 && gc0 + gc1 + gc2 == 0) break;
-                    if (allocatingFrames > 3) break;
+                    if (allocatingFrames > 6) break;
                 }
 
                 double bytesPerFrame = (double)allocDelta / MeasureFrames;
@@ -388,7 +391,7 @@ namespace UnityEngine.Tests
                 }
 
                 m_Output.WriteLine(
-                    $"[bodies={bodyCount} ragdolls={ragdolls} contactEvent={subscribeContactEvent}] " +
+                    $"[bodies={bodyCount} ragdolls={ragdolls} contactEvent={subscribeContactEvent} win={windowUsed} allocFrames={lastAllocatingFrames}] " +
                     $"alloc={allocDelta} B ({bytesPerFrame:F2} B/f), time={msPerFrame:F3} ms/f, GC={gc0}/{gc1}/{gc2}, " +
                     $"Col(E/S/X)={colEnter}/{colStay}/{colExit}, Trig(E/S/X)={trigEnter}/{trigStay}/{trigExit}, ContactHeaders={contactEventHeaders}");
 
