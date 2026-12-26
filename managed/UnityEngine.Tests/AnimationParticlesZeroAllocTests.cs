@@ -73,6 +73,97 @@ namespace UnityEngine.Tests
 
         enum SampleIntEnum { Zero = 0, Two = 2, Five = 5 }
         enum SampleByteEnum : byte { None = 0, Alpha = 3, Beta = 7 }
+        enum SampleSByteEnum : sbyte { Neg = -2, Pos = 4 }
+        enum SampleShortEnum : short { Neg = -12, Pos = 12 }
+        enum SampleUShortEnum : ushort { Low = 1, High = 500 }
+        enum SampleUIntEnum : uint { One = 1, Max = uint.MaxValue }
+        enum SampleLongEnum : long { Neg = -3, Big = 99 }
+        enum SampleULongEnum : ulong { Two = 2, NegBits = unchecked((ulong)-1L) }
+
+        abstract class BaseEventReceiver : MonoBehaviour
+        {
+            internal int BaseHits;
+            internal int VirtualHits;
+
+            public void OnBaseMethod(int v) => BaseHits += v;
+            public virtual void OnVirtualMethod(int v) => VirtualHits += v;
+        }
+
+        sealed class EdgeCaseEventReceiver : BaseEventReceiver
+        {
+            internal int PrivateHits;
+            internal int ObjectCoroutineStarts;
+            internal bool ReceivedRealNullForClip;
+            internal bool ReceivedRealNullForObject;
+            internal SampleSByteEnum LastSByte;
+            internal SampleShortEnum LastShort;
+            internal SampleUShortEnum LastUShort;
+            internal SampleUIntEnum LastUInt;
+            internal SampleLongEnum LastLong;
+            internal SampleULongEnum LastULong;
+
+            void OnPrivateMethod(int v) => PrivateHits += v;
+
+            public override void OnVirtualMethod(int v) => VirtualHits += v * 10;
+
+            public object OnObjectCoroutine()
+            {
+                return RunObjectCoroutine();
+            }
+
+            IEnumerator RunObjectCoroutine()
+            {
+                ObjectCoroutineStarts++;
+                yield return null;
+            }
+
+            public void OnDestroyedClip(AnimationClip clip) => ReceivedRealNullForClip = ReferenceEquals(clip, null);
+            public void OnDestroyedObject(object obj) => ReceivedRealNullForObject = ReferenceEquals(obj, null);
+
+            public void OnSByte(SampleSByteEnum e) => LastSByte = e;
+            public void OnShort(SampleShortEnum e) => LastShort = e;
+            public void OnUShort(SampleUShortEnum e) => LastUShort = e;
+            public void OnUInt(SampleUIntEnum e) => LastUInt = e;
+            public void OnLong(SampleLongEnum e) => LastLong = e;
+            public void OnULong(SampleULongEnum e) => LastULong = e;
+        }
+
+        sealed class ReentrantGraphEventReceiver : MonoBehaviour
+        {
+            internal PlayableGraph Graph;
+            internal AnimatorControllerPlayable ControllerPlayable;
+            internal int FirstHits;
+            internal int SecondHits;
+            internal bool DidReenter;
+
+            public void OnFirst()
+            {
+                FirstHits++;
+                if (!DidReenter)
+                {
+                    DidReenter = true;
+                    // Re-entrantly advance states multiple times via Graph.Evaluate while outer
+                    // FireEvents is still iterating `contributions` (whose next entry is StateB).
+                    // Without m_ActiveDispatchDepth, RecycleRetiredRuns() would null StateB's run.Def.
+                    ControllerPlayable.Play("StateC", 0, 0f);
+                    Graph.Evaluate(0.05f);
+                    ControllerPlayable.Play("StateA", 0, 0.5f);
+                    Graph.Evaluate(0.05f);
+                    ControllerPlayable.Play("StateC", 0, 0f);
+                    Graph.Evaluate(0.05f);
+                }
+            }
+
+            public void OnSecond() => SecondHits++;
+        }
+
+        sealed class PauseTrackingBehaviour : PlayableBehaviour
+        {
+            internal int PauseCount;
+            internal int PlayCount;
+            public override void OnBehaviourPlay(Playable playable, FrameData info) => PlayCount++;
+            public override void OnBehaviourPause(Playable playable, FrameData info) => PauseCount++;
+        }
 
         sealed class FullEventReceiver : MonoBehaviour
         {
@@ -1440,6 +1531,262 @@ namespace UnityEngine.Tests
                 Assert.False(mainGeom.Build(trailRenderer, trailPs, view));
             }
             Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - bIdle);
+
+            // 6. Stop(false, StopEmittingAndClear) and Clear(false) with an enabled NON-CHILD sub-emitter:
+            // Must still clear the non-child sub-emitter (validating the !HasEnabledSubEmitters guard).
+            var extParentGo = Track(new GameObject("PS_NonChildSubParent"));
+            var extSubGo = Track(new GameObject("PS_NonChildSubTarget"));
+            var extParentPs = extParentGo.AddComponent<ParticleSystem>();
+            var extSubPs = extSubGo.AddComponent<ParticleSystem>();
+            extParentPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            extSubPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var extSubMain = extSubPs.main;
+            extSubMain.playOnAwake = false;
+            extSubMain.startLifetime = 2f;
+            var extSubs = extParentPs.subEmitters;
+            extSubs.enabled = true;
+            extSubs.AddSubEmitter(extSubPs, ParticleSystemSubEmitterType.Birth, ParticleSystemSubEmitterProperties.InheritNothing);
+
+            extSubPs.Emit(5);
+            Assert.Equal(5, extSubPs.particleCount);
+            extParentPs.Clear(false);
+            Assert.Equal(0, extSubPs.particleCount);
+
+            extSubPs.Emit(5);
+            Assert.Equal(5, extSubPs.particleCount);
+            extParentPs.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+            Assert.Equal(0, extSubPs.particleCount);
+        }
+
+        // =========================================================================
+        // Parity Control 6: Reviewer edge cases (object coroutine, fake-null, private/base/virtual,
+        // all enum underlying types, MatchTarget pool safety, re-entrant PlayableGraph.Evaluate,
+        // PlayableEngine pending-stop & pending-notification counter invariants)
+        // =========================================================================
+
+        [Fact]
+        public void AnimationEvents_EdgeCases_ObjectCoroutine_DestroyedObject_InheritanceAndAllEnums()
+        {
+            var doomedClip = new AnimationClip { name = "DoomedClip" };
+            Object.DestroyImmediate(doomedClip, true);
+            // Verify Unity fake-null is active (ReferenceEquals is false, == null is true).
+            Assert.False(ReferenceEquals(doomedClip, null));
+            Assert.True(doomedClip == null);
+
+            var clip = Track(new AnimationClip { name = "EdgeEventClip", m_LoopTime = false });
+            clip.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            clip.AddEvent(new AnimationEvent { time = 0.05f, functionName = "OnPrivateMethod", intParameter = 5 });
+            clip.AddEvent(new AnimationEvent { time = 0.10f, functionName = nameof(BaseEventReceiver.OnBaseMethod), intParameter = 7 });
+            clip.AddEvent(new AnimationEvent { time = 0.15f, functionName = nameof(BaseEventReceiver.OnVirtualMethod), intParameter = 3 });
+            clip.AddEvent(new AnimationEvent { time = 0.20f, functionName = nameof(EdgeCaseEventReceiver.OnObjectCoroutine) });
+            clip.AddEvent(new AnimationEvent { time = 0.25f, functionName = nameof(EdgeCaseEventReceiver.OnDestroyedClip), objectReferenceParameter = doomedClip });
+            clip.AddEvent(new AnimationEvent { time = 0.30f, functionName = nameof(EdgeCaseEventReceiver.OnDestroyedObject), objectReferenceParameter = doomedClip });
+            clip.AddEvent(new AnimationEvent { time = 0.40f, functionName = nameof(EdgeCaseEventReceiver.OnSByte), intParameter = -2 });
+            clip.AddEvent(new AnimationEvent { time = 0.45f, functionName = nameof(EdgeCaseEventReceiver.OnShort), intParameter = -12 });
+            clip.AddEvent(new AnimationEvent { time = 0.50f, functionName = nameof(EdgeCaseEventReceiver.OnUShort), intParameter = 500 });
+            clip.AddEvent(new AnimationEvent { time = 0.55f, functionName = nameof(EdgeCaseEventReceiver.OnUInt), intParameter = -1 });
+            clip.AddEvent(new AnimationEvent { time = 0.60f, functionName = nameof(EdgeCaseEventReceiver.OnLong), intParameter = -3 });
+            clip.AddEvent(new AnimationEvent { time = 0.65f, functionName = nameof(EdgeCaseEventReceiver.OnULong), intParameter = -1 });
+
+            var ctrl = Track(new AnimatorController { name = "EdgeEventCtrl" });
+            ctrl.AddLayer("Base");
+            ctrl.layers[0].stateMachine.AddState("Run").motion = clip;
+
+            var root = Track(new GameObject("EdgeEventHost"));
+            var bone = new GameObject("Bone");
+            bone.transform.SetParent(root.transform, false);
+            var recv = root.AddComponent<EdgeCaseEventReceiver>();
+            var anim = root.AddComponent<Animator>();
+            anim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            anim.runtimeAnimatorController = ctrl;
+
+            for (int f = 0; f < 50; f++) anim.Update(1f / 60f);
+
+            Assert.Equal(5, recv.PrivateHits);
+            Assert.Equal(7, recv.BaseHits);
+            Assert.Equal(30, recv.VirtualHits); // Derived override multiplies by 10.
+            Assert.Equal(1, recv.ObjectCoroutineStarts);
+            Assert.True(recv.ReceivedRealNullForClip);
+            Assert.True(recv.ReceivedRealNullForObject);
+            Assert.Equal(SampleSByteEnum.Neg, recv.LastSByte);
+            Assert.Equal(SampleShortEnum.Neg, recv.LastShort);
+            Assert.Equal(SampleUShortEnum.High, recv.LastUShort);
+            Assert.Equal(SampleUIntEnum.Max, recv.LastUInt);
+            Assert.Equal(SampleLongEnum.Neg, recv.LastLong);
+            Assert.Equal(SampleULongEnum.NegBits, recv.LastULong);
+        }
+
+        [Fact]
+        public void AnimatorPlayer_MatchTargetPoolSafety_AndReentrantPlayableEvaluate()
+        {
+            // 1. MatchTarget interruption across StateRun pool reuse (applyRootMotion = false).
+            var clipA = Track(new AnimationClip { name = "MT_A", m_LoopTime = true });
+            clipA.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var clipB = Track(new AnimationClip { name = "MT_B", m_LoopTime = true });
+            clipB.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 2f, 1f, 3f));
+            var clipC = Track(new AnimationClip { name = "MT_C", m_LoopTime = true });
+            clipC.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 4f, 1f, 5f));
+
+            var ctrl = Track(new AnimatorController { name = "MTCtrl" });
+            ctrl.AddLayer("Base");
+            var sm = ctrl.layers[0].stateMachine;
+            sm.AddState("StateA").motion = clipA;
+            sm.AddState("StateB").motion = clipB;
+            sm.AddState("StateC").motion = clipC;
+
+            var root = Track(new GameObject("MTHost"));
+            var bone = new GameObject("Bone");
+            bone.transform.SetParent(root.transform, false);
+            var anim = root.AddComponent<Animator>();
+            anim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            anim.applyRootMotion = false;
+            anim.runtimeAnimatorController = ctrl;
+
+            anim.Update(0.05f);
+            anim.MatchTarget(new Vector3(5f, 0f, 0f), Quaternion.identity, AvatarTarget.Root,
+                new MatchTargetWeightMask(Vector3.one, 0f), 0.1f, 0.9f);
+            Assert.True(anim.isMatchingTarget);
+            var matchRun = anim.m_Match.Run;
+            Assert.NotNull(matchRun);
+
+            // Transition StateA -> StateB -> StateC while applyRootMotion == false so m_Match remains alive.
+            anim.Play("StateB", 0, 0f);
+            anim.Update(0.05f);
+            anim.Play("StateC", 0, 0f);
+            anim.Update(0.05f);
+
+            // m_Match.Run must NOT have been recycled into StateC's active StateRun!
+            Assert.Same(matchRun, anim.m_Match.Run);
+            Assert.NotSame(matchRun, anim.m_Player.Layers[0].Current);
+            Assert.NotNull(matchRun.Def);
+
+            // 2. Re-entrant PlayableGraph.Evaluate during AnimatorControllerPlayable event dispatch.
+            // StateA and StateB both contribute during a CrossFade; StateA's OnFirst re-entrantly
+            // calls Play+Graph.Evaluate enough times to push StateB out of Current/PreviousCurrent.
+            // m_ActiveDispatchDepth must defer RecycleRetiredRuns so StateB's run.Def is not nulled
+            // before outer FireEvents processes StateB's looping clip entry.
+            var reClipA = Track(new AnimationClip { name = "Re_A", m_LoopTime = true });
+            reClipA.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            reClipA.AddEvent(new AnimationEvent { time = 0.05f, functionName = nameof(ReentrantGraphEventReceiver.OnFirst) });
+
+            var reClipB = Track(new AnimationClip { name = "Re_B", m_LoopTime = true });
+            reClipB.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 10f, 1f, 11f));
+            reClipB.AddEvent(new AnimationEvent { time = 0.03f, functionName = nameof(ReentrantGraphEventReceiver.OnSecond) });
+
+            var reClipC = Track(new AnimationClip { name = "Re_C", m_LoopTime = true });
+            reClipC.SetCurve("Bone", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 20f, 1f, 21f));
+
+            var reCtrl = Track(new AnimatorController { name = "ReCtrl" });
+            reCtrl.AddLayer("Base");
+            var reSm = reCtrl.layers[0].stateMachine;
+            reSm.AddState("StateA").motion = reClipA;
+            reSm.AddState("StateB").motion = reClipB;
+            reSm.AddState("StateC").motion = reClipC;
+
+            var reRoot = Track(new GameObject("ReGraphHost"));
+            var reBone = new GameObject("Bone");
+            reBone.transform.SetParent(reRoot.transform, false);
+            var reAnim = reRoot.AddComponent<Animator>();
+            reAnim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            var reRecv = reRoot.AddComponent<ReentrantGraphEventReceiver>();
+
+            var g = PlayableGraph.Create("ReentrantEval");
+            try
+            {
+                var ctrlPlayable = AnimatorControllerPlayable.Create(g, reCtrl);
+                var animOut = AnimationPlayableOutput.Create(g, "Anim", reAnim);
+                animOut.SetSourcePlayable(ctrlPlayable);
+                reRecv.Graph = g;
+                reRecv.ControllerPlayable = ctrlPlayable;
+
+                // Prime StateA, begin CrossFade to StateB (so StateB enters on the second Evaluate),
+                // then step across both StateA's OnFirst (0.05) and StateB's OnSecond (0.03) in one frame.
+                g.Evaluate(0.01f);
+                ctrlPlayable.CrossFade("StateB", 0.5f, 0, 0f);
+                g.Evaluate(0.02f);
+                g.Evaluate(0.04f);
+
+                Assert.True(reRecv.DidReenter);
+                Assert.True(reRecv.FirstHits >= 1);
+                Assert.True(reRecv.SecondHits >= 1);
+            }
+            finally
+            {
+                if (g.IsValid()) g.Destroy();
+                PlayableGraphData.FlushDestroyed();
+            }
+        }
+
+        [Fact]
+        public void PlayableEngine_PendingStopsAndNotifications_CounterInvariants()
+        {
+            var g1 = PlayableGraph.Create("StopPlay");
+            var g2 = PlayableGraph.Create("StopDestroy");
+            var g3 = PlayableGraph.Create("NotifyDestroy");
+            var g4 = PlayableGraph.Create("NotifyAfterDestroy");
+            try
+            {
+                // 1. Stop() -> Play() cancels pending stop without corrupting counter.
+                var p1 = ScriptPlayable<PauseTrackingBehaviour>.Create(g1);
+                var o1 = ScriptPlayableOutput.Create(g1, "S1");
+                o1.SetSourcePlayable(p1);
+                g1.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+                g1.Play();
+                PlayableGraphData.UpdateAll();
+                g1.Stop();
+                g1.Play();
+                PlayableGraphData.UpdateAll();
+                Assert.Equal(0, p1.GetBehaviour().PauseCount);
+
+                // 2. Stop() -> UpdateAll() when s_Playing.Count == 0 still delivers OnBehaviourPause!
+                g1.Stop();
+                PlayableGraphData.UpdateAll();
+                Assert.Equal(1, p1.GetBehaviour().PauseCount);
+
+                // 3. Stop() -> Destroy() decrements pending-stop counter cleanly.
+                var p2 = ScriptPlayable<PauseTrackingBehaviour>.Create(g2);
+                var o2 = ScriptPlayableOutput.Create(g2, "S2");
+                o2.SetSourcePlayable(p2);
+                g2.Play();
+                PlayableGraphData.UpdateAll();
+                g2.Stop();
+                g2.Destroy();
+                PlayableGraphData.FlushDestroyed();
+                PlayableGraphData.UpdateAll();
+
+                // 4. PushNotification() -> DestroyOutput() and Graph.Destroy() keep s_PendingNotifications exact
+                // so a subsequent graph's notification still delivers cleanly!
+                var p3 = ScriptPlayable<PauseTrackingBehaviour>.Create(g3);
+                var o3a = ScriptPlayableOutput.Create(g3, "S3a");
+                var o3b = ScriptPlayableOutput.Create(g3, "S3b");
+                o3a.SetSourcePlayable(p3);
+                o3b.SetSourcePlayable(p3);
+                o3a.PushNotification(p3, new TestNotification { Payload = 1 }, null);
+                o3a.PushNotification(p3, new TestNotification { Payload = 2 }, null);
+                g3.DestroyOutput(o3a);
+                o3b.PushNotification(p3, new TestNotification { Payload = 3 }, null);
+                g3.Destroy();
+                PlayableGraphData.FlushDestroyed();
+                PlayableGraphData.DeliverAllNotifications();
+
+                var p4 = ScriptPlayable<PauseTrackingBehaviour>.Create(g4);
+                var o4 = ScriptPlayableOutput.Create(g4, "S4");
+                o4.SetSourcePlayable(p4);
+                var recv4 = new TestNotificationReceiver();
+                o4.AddNotificationReceiver(recv4);
+                o4.PushNotification(p4, new TestNotification { Payload = 42 }, "ok");
+                PlayableGraphData.DeliverAllNotifications();
+                Assert.Equal(1, recv4.Count);
+                Assert.Equal(42, recv4.PayloadSum);
+            }
+            finally
+            {
+                if (g1.IsValid()) g1.Destroy();
+                if (g2.IsValid()) g2.Destroy();
+                if (g3.IsValid()) g3.Destroy();
+                if (g4.IsValid()) g4.Destroy();
+                PlayableGraphData.FlushDestroyed();
+            }
         }
     }
 }
