@@ -104,8 +104,11 @@ impl Read for ChunkSourceReader<'_> {
             #[cfg(unix)]
             ChunkSource::File { file, base_offset } => {
                 use std::os::unix::fs::FileExt;
+                let file_offset = base_offset.checked_add(self.cursor).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "bundle offset overflow")
+                })?;
                 let n = loop {
-                    match file.read_at(&mut buf[..to_read], *base_offset + self.cursor) {
+                    match file.read_at(&mut buf[..to_read], file_offset) {
                         Ok(n) => break n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(e),
@@ -647,10 +650,12 @@ impl Read for CrcSourceReader<'_> {
         let to_read = buf.len().min(self.remaining);
         match self.source {
             CrcSpanSource::Memory { data, base } => {
-                let start = *base
-                    + usize::try_from(self.cursor).map_err(|_| {
-                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
-                    })?;
+                let cursor_usize = usize::try_from(self.cursor).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                let start = base.checked_add(cursor_usize).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
                 let end = start.checked_add(to_read).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
                 })?;
@@ -665,8 +670,11 @@ impl Read for CrcSourceReader<'_> {
             #[cfg(unix)]
             CrcSpanSource::File { file, blocks_base } => {
                 use std::os::unix::fs::FileExt;
+                let file_offset = blocks_base.checked_add(self.cursor).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "bundle offset overflow")
+                })?;
                 let n = loop {
-                    match file.read_at(&mut buf[..to_read], *blocks_base + self.cursor) {
+                    match file.read_at(&mut buf[..to_read], file_offset) {
                         Ok(n) => break n,
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(e),

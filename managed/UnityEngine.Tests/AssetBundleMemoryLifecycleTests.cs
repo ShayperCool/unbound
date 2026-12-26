@@ -566,5 +566,115 @@ namespace UnityEngine.Tests
             Assert.NotNull(unused);
             unused.m_NativeHandle = unusedTexHandle;
         }
+
+        [Fact]
+        public void UnloadUnusedAssetsRetainsDontUnloadUnusedAssetForOpenBundleLeafAndUnloadedOrphan()
+        {
+            // Control 1: Open-bundle leaf marked HideFlags.DontUnloadUnusedAsset must survive
+            // UnloadUnusedAssets while an unflagged sibling in the same bundle is evicted.
+            var openHeader = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: dont_unload_open_pkg
+  m_PreloadTable:
+  - {fileID: 401}
+  - {fileID: 402}
+  m_Container:
+  - first: assets/protected.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 401}
+  - first: assets/evictable.png
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 402}
+"));
+            var openDocs = new[] { openHeader, TextureDoc(401, "protected"), TextureDoc(402, "evictable") };
+            s_OpenFiles = new[] { "CAB-dont-unload-open" };
+            s_LoadDocuments = MakeBundleDocProvider(openHeader, openDocs);
+
+            var openBundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(openBundle);
+            try
+            {
+                LoadProtectedAndEvictableLeavesAndDrop(openBundle, protectedHandle: 7401, evictableHandle: 7402);
+
+                UnloadUnused();
+
+                Assert.Contains(7402UL, s_ReleasedTextures);
+                Assert.DoesNotContain(7401UL, s_ReleasedTextures);
+                var stillAlive = openBundle.LoadAsset<Texture2D>("assets/protected.png");
+                Assert.NotNull(stillAlive);
+                Assert.Equal(7401UL, stillAlive.m_NativeHandle);
+            }
+            finally
+            {
+                openBundle.Unload(true);
+            }
+
+            // Control 2: Unload(false) orphan marked HideFlags.DontUnloadUnusedAsset must survive
+            // UnloadUnusedAssets while an unflagged orphan from the same bundle is reclaimed.
+            s_ReleasedTextures.Clear();
+            var orphanHeader = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: dont_unload_orphan_pkg
+  m_PreloadTable:
+  - {fileID: 501}
+  - {fileID: 502}
+  m_Container:
+  - first: assets/orphan_protected.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 501}
+  - first: assets/orphan_evictable.png
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 502}
+"));
+            var orphanDocs = new[] { orphanHeader, TextureDoc(501, "orphan_protected"), TextureDoc(502, "orphan_evictable") };
+            s_OpenFiles = new[] { "CAB-dont-unload-orphan" };
+            s_LoadDocuments = MakeBundleDocProvider(orphanHeader, orphanDocs);
+
+            var protectedWeak = LoadOrphansAndUnloadFalse(protectedHandle: 7501, evictableHandle: 7502);
+
+            UnloadUnused();
+
+            Assert.Contains(7502UL, s_ReleasedTextures);
+            Assert.DoesNotContain(7501UL, s_ReleasedTextures);
+            Assert.True(protectedWeak.TryGetTarget(out var protectedOrphan));
+            Assert.NotNull(protectedOrphan);
+            Assert.Equal(7501UL, protectedOrphan.m_NativeHandle);
+            Object.DestroyImmediate(protectedOrphan, true);
+            Assert.Contains(7501UL, s_ReleasedTextures);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void LoadProtectedAndEvictableLeavesAndDrop(AssetBundle bundle, ulong protectedHandle, ulong evictableHandle)
+        {
+            var kept = bundle.LoadAsset<Texture2D>("assets/protected.png");
+            var dropped = bundle.LoadAsset<Texture2D>("assets/evictable.png");
+            Assert.NotNull(kept);
+            Assert.NotNull(dropped);
+            kept.m_NativeHandle = protectedHandle;
+            kept.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            dropped.m_NativeHandle = evictableHandle;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        WeakReference<Texture2D> LoadOrphansAndUnloadFalse(ulong protectedHandle, ulong evictableHandle)
+        {
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            var kept = bundle.LoadAsset<Texture2D>("assets/orphan_protected.png");
+            var dropped = bundle.LoadAsset<Texture2D>("assets/orphan_evictable.png");
+            Assert.NotNull(kept);
+            Assert.NotNull(dropped);
+            kept.m_NativeHandle = protectedHandle;
+            kept.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            dropped.m_NativeHandle = evictableHandle;
+            bundle.Unload(false);
+            return new WeakReference<Texture2D>(kept);
+        }
     }
 }

@@ -271,6 +271,9 @@ fn cache_form_reference_lz4hc_uses_lz4hc_info_flags_and_preserves_content() {
 
 #[test]
 fn lzma_truncated_blocks_fail_cleanly_and_editor_lzma_archive_opens() {
+    let _lock = super::tests_storage::CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut dst = [0u8; 16];
     assert!(decompress_into(&[0u8; 4], 1, &mut dst).is_err());
     assert!(decompress_into(&[0x5d, 0, 0, 0x10, 0, 0, 1, 2], 1, &mut dst).is_err());
@@ -366,6 +369,9 @@ fn header_documents_and_documents_for_ids_decode_only_requested_objects() {
 
 #[test]
 fn documents_for_closure_follows_local_refs_and_respects_skip_and_crc() {
+    let _lock = super::tests_storage::CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/projects/assetbundles/Reference/bundles");
     for kind in ["lz4", "lzma"] {

@@ -246,8 +246,9 @@ pub(super) fn inline_cubemap(bundle: &impl StreamSource, body: &mut Value) -> Re
             );
             let mut face_rgba_bytes = 0usize;
             for mip in 0..mips {
-                let w = (width >> mip).max(1);
-                let h = (height >> mip).max(1);
+                let shift = u32::try_from(mip).unwrap_or(u32::MAX);
+                let w = width.checked_shr(shift).unwrap_or(0).max(1);
+                let h = height.checked_shr(shift).unwrap_or(0).max(1);
                 face_rgba_bytes =
                     face_rgba_bytes.saturating_add(w.saturating_mul(h).saturating_mul(4));
             }

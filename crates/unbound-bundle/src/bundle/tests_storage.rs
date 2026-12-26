@@ -14,8 +14,9 @@ use super::layout::{Block, CrcMismatch, Layout, MAX_BUNDLE_INFO_BYTES};
 use super::tests_archive::{archive, pattern};
 use super::{Bundle, BundleFile, NODE_SERIALIZED};
 
-/// Serializes tests that temporarily adjust or inspect the process-wide `GlobalBlockCache`.
-static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes tests that temporarily adjust or inspect the process-wide `GlobalBlockCache`,
+/// or read from lazy (`> 256 KiB`) archives that populate it.
+pub(super) static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct BudgetGuard {
     previous: usize,
@@ -39,6 +40,7 @@ impl Drop for BudgetGuard {
 
 #[test]
 fn archive_lazy_chunked_file_and_memory_match_eager_across_block_boundaries() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 6 mixed blocks (LZ4, uncompressed, LZ4, 0-size, LZ4, LZ4) > LAZY_ARCHIVE_THRESHOLD.
     let b0 = pattern(11, 128 * 1024);
     let b1 = pattern(29, 128 * 1024);

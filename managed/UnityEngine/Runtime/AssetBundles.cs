@@ -1184,6 +1184,7 @@ namespace Unbound.Runtime
                 // script's callback can run an effect.
                 ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
             }
+            entry.UnloadedIds = null;
             s_Documents.Remove((entry.Bundle, entry.File));
         }
 
