@@ -1,0 +1,570 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using Unbound.Runtime;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>Regression tests for AssetBundle memory eviction, <c>Unload(false)</c> vs
+    /// <c>Unload(true)</c> semantics (Unity 6000.0 contract), <see cref="Resources.UnloadUnusedAssets"/>
+    /// reclamation of open-bundle leaf assets (with <c>bundle:ids:</c> reload) and
+    /// <c>Unload(false)</c>-orphaned assets, and zero-copy <see cref="MemoryStream"/> loading.</summary>
+    [Collection("Frames")]
+    public unsafe class AssetBundleMemoryLifecycleTests : IDisposable
+    {
+        static readonly FieldInfo Api = typeof(Native).GetField("s_Api", BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly FieldInfo Ready = typeof(Native).GetField("s_Ready", BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly List<string> s_Opens = new List<string>();
+        static readonly List<ulong> s_Closes = new List<ulong>();
+        static readonly List<ulong> s_ReleasedTextures = new List<ulong>();
+        static readonly List<string> s_LoadKeys = new List<string>();
+        static ulong s_NextId;
+        static string[] s_OpenFiles;
+        static Func<string, byte[]> s_LoadDocuments;
+
+        readonly object previousApi, previousReady;
+        readonly byte[] bundleHeader = { 0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00, 4, 5, 6 };
+
+        public AssetBundleMemoryLifecycleTests()
+        {
+            previousApi = Api.GetValue(null);
+            previousReady = Ready.GetValue(null);
+            try
+            {
+                var api = new NativeApi
+                {
+                    Version = NativeApi.CurrentVersion,
+                    Call = &Call,
+                    LoadDocuments = &LoadDocuments,
+                    FreeBuffer = &Free,
+                    ReleaseTexture = &ReleaseTexture,
+                };
+                Native.Initialize(&api);
+                s_Opens.Clear();
+                s_Closes.Clear();
+                s_ReleasedTextures.Clear();
+                s_LoadKeys.Clear();
+                s_NextId = 9800;
+                s_OpenFiles = null;
+                s_LoadDocuments = null;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        static AsyncOperation UnloadUnused()
+        {
+            AsyncOperation operation;
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                operation = Resources.UnloadUnusedAssets();
+            Assert.True(operation.isDone);
+            return operation;
+        }
+
+        public void Dispose()
+        {
+            foreach (var bundle in AssetBundle.GetAllLoadedAssetBundles_Native())
+                if (bundle.m_NativeId >= 9800) bundle.Unload(true);
+            s_OpenFiles = null;
+            s_LoadDocuments = null;
+            UnloadUnused();
+            Ready.SetValue(null, previousReady);
+            Api.SetValue(null, previousApi);
+        }
+
+        [UnmanagedCallersOnly]
+        static int Call(byte* method, int methodLength, byte* request, int requestLength, NativeBuffer* response)
+        {
+            string operation = Encoding.UTF8.GetString(method, methodLength);
+            string text = Encoding.UTF8.GetString(request, requestLength);
+            string result = "{}";
+            if (operation == "bundle-open")
+            {
+                s_Opens.Add(text);
+                var files = (s_OpenFiles ?? Array.Empty<string>())
+                    .Select(p => new { path = p, serialized = true })
+                    .ToArray();
+                result = JsonSerializer.Serialize(new { id = ++s_NextId, files, unityVersion = "6000.0.71f1" });
+            }
+            else if (operation == "bundle-close")
+            {
+                using var json = JsonDocument.Parse(text);
+                s_Closes.Add(json.RootElement.GetProperty("id").GetUInt64());
+            }
+            var outBytes = Encoding.UTF8.GetBytes(result);
+            response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(outBytes.Length, 1));
+            response->Length = outBytes.Length;
+            outBytes.CopyTo(new Span<byte>(response->Data, outBytes.Length));
+            return 0;
+        }
+
+        [UnmanagedCallersOnly]
+        static int LoadDocuments(byte* path, int pathLength, NativeBuffer* response)
+        {
+            string key = Encoding.UTF8.GetString(path, pathLength);
+            s_LoadKeys.Add(key);
+            var data = s_LoadDocuments?.Invoke(key);
+            if (data != null)
+            {
+                response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(data.Length, 1));
+                response->Length = data.Length;
+                data.CopyTo(new Span<byte>(response->Data, data.Length));
+                return 0;
+            }
+            var err = Encoding.UTF8.GetBytes("missing bundle documents");
+            response->Data = (byte*)NativeMemory.Alloc((nuint)err.Length);
+            response->Length = err.Length;
+            err.CopyTo(new Span<byte>(response->Data, err.Length));
+            return 1;
+        }
+
+        [UnmanagedCallersOnly]
+        static void Free(NativeBuffer buffer) => NativeMemory.Free(buffer.Data);
+
+        [UnmanagedCallersOnly]
+        static void ReleaseTexture(ulong handle) => s_ReleasedTextures.Add(handle);
+
+        static byte[] EncodeUyb1(params (int ClassId, long FileId, string TypeName, YNode Body)[] docs)
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v)
+            {
+                Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var b = Encoding.UTF8.GetBytes(s ?? "");
+                WriteU32(ms, (uint)b.Length);
+                ms.Write(b);
+            }
+            static void WriteNode(MemoryStream ms, YNode node)
+            {
+                if (node == null || node.Kind == YKind.Null) { ms.WriteByte(0); return; }
+                if (node.Kind == YKind.Scalar) { ms.WriteByte(1); WriteStr(ms, node.Scalar); return; }
+                if (node.Kind == YKind.Seq)
+                {
+                    ms.WriteByte(2);
+                    WriteU32(ms, (uint)node.Items.Length);
+                    foreach (var item in node.Items) WriteNode(ms, item);
+                    return;
+                }
+                ms.WriteByte(3);
+                WriteU32(ms, (uint)node.Keys.Length);
+                for (int i = 0; i < node.Keys.Length; i++) { WriteStr(ms, node.Keys[i]); WriteNode(ms, node.Values[i]); }
+            }
+
+            using var ms = new MemoryStream();
+            ms.Write("UYB1"u8);
+            WriteU32(ms, (uint)docs.Length);
+            foreach (var (classId, fileId, typeName, body) in docs)
+            {
+                WriteI32(ms, classId);
+                WriteI64(ms, fileId);
+                ms.WriteByte(0);
+                WriteStr(ms, typeName);
+                WriteNode(ms, body);
+            }
+            return ms.ToArray();
+        }
+
+        static (int, long, string, YNode) TextureDoc(long fileId, string name) =>
+            (28, fileId, "Texture2D", TestYaml.DocumentBody($@"Texture2D:
+  m_ObjectHideFlags: 0
+  m_Name: {name}
+  m_Width: 2
+  m_Height: 2
+  m_CompleteImageSize: 16
+  m_TextureFormat: 4
+  m_MipCount: 1
+  m_IsReadable: 1
+  image data: ffffffff000000ffffffff000000ffff
+"));
+
+        static (int, long, string, YNode) TextDoc(long fileId, string name, string text) =>
+            (49, fileId, "TextAsset", TestYaml.DocumentBody($@"TextAsset:
+  m_Name: {name}
+  m_Script: {text}
+"));
+
+        static Func<string, byte[]> MakeBundleDocProvider(
+            (int, long, string, YNode) headerDoc,
+            (int, long, string, YNode)[] allDocs,
+            HashSet<long> closureDecoded = null)
+        {
+            return key =>
+            {
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(headerDoc);
+                if (key.StartsWith("bundle:closure:", StringComparison.Ordinal))
+                {
+                    int hash = key.LastIndexOf('#');
+                    var seeds = key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse);
+                    var selected = new List<(int, long, string, YNode)>();
+                    foreach (var id in seeds)
+                    {
+                        // Simulate native OpenBundle::closure_decoded skipping already-decoded IDs.
+                        if (closureDecoded != null && !closureDecoded.Add(id)) continue;
+                        var match = allDocs.FirstOrDefault(d => d.Item2 == id);
+                        if (match.Item2 != 0) selected.Add(match);
+                    }
+                    return EncodeUyb1(selected.ToArray());
+                }
+                if (key.StartsWith("bundle:ids:", StringComparison.Ordinal))
+                {
+                    int hash = key.LastIndexOf('#');
+                    var wanted = new HashSet<long>(key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    return EncodeUyb1(allDocs.Where(d => wanted.Contains(d.Item2)).ToArray());
+                }
+                return EncodeUyb1(allDocs);
+            };
+        }
+
+        [Fact]
+        public void UnloadFalseReleasesBundleMetadataWhileKeepingLoadedAssetsUsableAndUnloadTrueDestroysThem()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: lifecycle_pkg
+  m_PreloadTable:
+  - {fileID: 100}
+  - {fileID: 200}
+  m_Container:
+  - first: assets/hero.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 100}
+  - first: assets/info.txt
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 200}
+"));
+            var texDoc = TextureDoc(100, "hero");
+            var txtDoc = TextDoc(200, "info", "bundle-payload");
+            var allDocs = new[] { headerDoc, texDoc, txtDoc };
+
+            s_OpenFiles = new[] { "CAB-unload-false" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs);
+
+            // Control 1: Unload(false) closes the native archive and clears bundle metadata,
+            // while loaded Texture2D and TextAsset remain non-null and usable.
+            var bundleFalse = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundleFalse);
+            ulong falseId = bundleFalse.m_NativeId;
+            var texFalse = bundleFalse.LoadAsset<Texture2D>("assets/hero.png");
+            var txtFalse = bundleFalse.LoadAsset<TextAsset>("assets/info.txt");
+            Assert.NotNull(texFalse);
+            Assert.NotNull(txtFalse);
+            texFalse.m_NativeHandle = 7001;
+            Assert.NotEmpty(bundleFalse.m_Container);
+            Assert.NotEmpty(bundleFalse.m_PreloadTable);
+
+            bundleFalse.Unload(false);
+
+            Assert.Contains(falseId, s_Closes);
+            Assert.Equal(0UL, bundleFalse.m_NativeId);
+            Assert.Empty(bundleFalse.m_Files);
+            Assert.Empty(bundleFalse.m_Container);
+            Assert.Empty(bundleFalse.m_PreloadTable);
+            Assert.Empty(bundleFalse.m_PreloadIsLocal);
+            Assert.Null(bundleFalse.m_AssetFile);
+            Assert.True(bundleFalse == null);
+            Assert.True(texFalse != null, "Unload(false) must keep loaded Texture2D alive");
+            Assert.True(txtFalse != null, "Unload(false) must keep loaded TextAsset alive");
+            Assert.Equal("bundle-payload", txtFalse.text);
+            Assert.Equal(2, texFalse.width);
+            Assert.DoesNotContain(7001UL, s_ReleasedTextures);
+
+            // Clean up texFalse/txtFalse explicitly.
+            Object.DestroyImmediate(texFalse, true);
+            Object.DestroyImmediate(txtFalse, true);
+            Assert.Contains(7001UL, s_ReleasedTextures);
+
+            // Control 2: Unload(true) closes the native archive, clears metadata, AND destroys
+            // loaded assets (releasing their native texture handles immediately).
+            s_OpenFiles = new[] { "CAB-unload-true" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs);
+            var bundleTrue = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundleTrue);
+            ulong trueId = bundleTrue.m_NativeId;
+            var texTrue = bundleTrue.LoadAsset<Texture2D>("assets/hero.png");
+            var txtTrue = bundleTrue.LoadAsset<TextAsset>("assets/info.txt");
+            Assert.NotNull(texTrue);
+            Assert.NotNull(txtTrue);
+            texTrue.m_NativeHandle = 7002;
+
+            bundleTrue.Unload(true);
+
+            Assert.Contains(trueId, s_Closes);
+            Assert.Equal(0UL, bundleTrue.m_NativeId);
+            Assert.Empty(bundleTrue.m_Container);
+            Assert.True(texTrue == null, "Unload(true) must destroy loaded Texture2D");
+            Assert.True(txtTrue == null, "Unload(true) must destroy loaded TextAsset");
+            Assert.Contains(7002UL, s_ReleasedTextures);
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsEvictsUnreferencedOpenBundleLeafAndReloadsViaBundleIds()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: open_evict
+  m_PreloadTable:
+  - {fileID: 101}
+  - {fileID: 102}
+  m_Container:
+  - first: assets/ephemeral.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 101}
+  - first: assets/pinned.png
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 102}
+"));
+            var ephemeralDoc = TextureDoc(101, "ephemeral");
+            var pinnedDoc = TextureDoc(102, "pinned");
+            var allDocs = new[] { headerDoc, ephemeralDoc, pinnedDoc };
+            var closureDecoded = new HashSet<long>();
+
+            s_OpenFiles = new[] { "CAB-open-evict" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs, closureDecoded);
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                var pinned = LoadAndPinTexture(bundle, "assets/pinned.png", 7102);
+                LoadAndDropTexture(bundle, "assets/ephemeral.png", 7101);
+
+                s_LoadKeys.Clear();
+                UnloadUnused();
+
+                Assert.Contains(7101UL, s_ReleasedTextures);
+                Assert.DoesNotContain(7102UL, s_ReleasedTextures);
+                Assert.True(pinned != null);
+                Assert.Same(pinned, bundle.LoadAsset<Texture2D>("assets/pinned.png"));
+
+                // Reloading the evicted texture from the still-open bundle must use bundle:ids:
+                // (bypassing native closure_decoded which already saw id 101) and succeed cleanly.
+                var reloaded = bundle.LoadAsset<Texture2D>("assets/ephemeral.png");
+                Assert.NotNull(reloaded);
+                Assert.Equal("ephemeral", reloaded.name);
+                Assert.Contains(s_LoadKeys, k => k.StartsWith($"bundle:ids:{bundle.m_NativeId}/CAB-open-evict#101", StringComparison.Ordinal));
+                GC.KeepAlive(pinned);
+            }
+            finally
+            {
+                bundle.Unload(true);
+            }
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsReclaimsUnreferencedUnloadFalseOrphansWithoutDoubleFree()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: orphan_pkg
+  m_PreloadTable:
+  - {fileID: 201}
+  - {fileID: 202}
+  - {fileID: 203}
+  m_Container:
+  - first: assets/drop.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 201}
+  - first: assets/keep.png
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 202}
+  - first: assets/manual.png
+    second:
+      preloadIndex: 2
+      preloadSize: 1
+      asset: {fileID: 203}
+"));
+            var dropDoc = TextureDoc(201, "drop");
+            var keepDoc = TextureDoc(202, "keep");
+            var manualDoc = TextureDoc(203, "manual");
+            var allDocs = new[] { headerDoc, dropDoc, keepDoc, manualDoc };
+
+            s_OpenFiles = new[] { "CAB-orphan" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs);
+
+            var keeper = LoadThreeTexturesAndUnloadFalse(out var manual);
+            Assert.NotNull(keeper);
+            Assert.NotNull(manual);
+            Assert.Empty(s_ReleasedTextures);
+
+            // Manually destroying one orphan releases its handle once and must NOT double-free
+            // when Resources.UnloadUnusedAssets runs next.
+            Object.DestroyImmediate(manual, true);
+            Assert.Single(s_ReleasedTextures, h => h == 7203UL);
+
+            UnloadUnused();
+
+            Assert.Contains(7201UL, s_ReleasedTextures);
+            Assert.DoesNotContain(7202UL, s_ReleasedTextures);
+            Assert.Single(s_ReleasedTextures, h => h == 7203UL);
+            Assert.True(keeper != null);
+            Object.DestroyImmediate(keeper, true);
+            Assert.Contains(7202UL, s_ReleasedTextures);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Texture2D LoadAndPinTexture(AssetBundle bundle, string path, ulong handle)
+        {
+            var tex = bundle.LoadAsset<Texture2D>(path);
+            Assert.NotNull(tex);
+            tex.m_NativeHandle = handle;
+            return tex;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void LoadAndDropTexture(AssetBundle bundle, string path, ulong handle)
+        {
+            var tex = bundle.LoadAsset<Texture2D>(path);
+            Assert.NotNull(tex);
+            tex.m_NativeHandle = handle;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        Texture2D LoadThreeTexturesAndUnloadFalse(out Texture2D manual)
+        {
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            var drop = bundle.LoadAsset<Texture2D>("assets/drop.png");
+            var keep = bundle.LoadAsset<Texture2D>("assets/keep.png");
+            manual = bundle.LoadAsset<Texture2D>("assets/manual.png");
+            Assert.NotNull(drop);
+            Assert.NotNull(keep);
+            Assert.NotNull(manual);
+            drop.m_NativeHandle = 7201;
+            keep.m_NativeHandle = 7202;
+            manual.m_NativeHandle = 7203;
+            bundle.Unload(false);
+            return keep;
+        }
+
+        [Fact]
+        public void LoadFromStreamExposableMemoryStreamZeroCopyRespectsPositionAndAdvancesToEnd()
+        {
+            var payload = new byte[] { 9, 9, 9 }.Concat(bundleHeader).ToArray();
+            using var ms = new MemoryStream(payload, 0, payload.Length, writable: false, publiclyVisible: true);
+            ms.Position = 3;
+            var bundle = AssetBundle.LoadFromStream(ms, 42u);
+            Assert.NotNull(bundle);
+            try
+            {
+                Assert.Equal(ms.Length, ms.Position);
+                var open = JsonDocument.Parse(s_Opens[^1]).RootElement;
+                Assert.Equal(Convert.ToBase64String(bundleHeader), open.GetProperty("data").GetString());
+                Assert.Equal(42U, open.GetProperty("crc").GetUInt32());
+            }
+            finally
+            {
+                bundle.Unload(false);
+            }
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsKeepsOpenBundleLeafReferencedOnlyByIntraBundleMaterial()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: mat_ref_pkg
+  m_PreloadTable:
+  - {fileID: 301}
+  - {fileID: 302}
+  - {fileID: 303}
+  m_Container:
+  - first: assets/mat.mat
+    second:
+      preloadIndex: 0
+      preloadSize: 2
+      asset: {fileID: 301}
+  - first: assets/unreferenced.png
+    second:
+      preloadIndex: 2
+      preloadSize: 1
+      asset: {fileID: 303}
+"));
+            var matDoc = (21, 301L, "Material", TestYaml.DocumentBody(@"Material:
+  m_ObjectHideFlags: 0
+  m_Name: mat
+  m_SavedProperties:
+    m_TexEnvs:
+    - _MainTex:
+        m_Texture: {fileID: 302}
+"));
+            var matTexDoc = TextureDoc(302, "mat_tex");
+            var unusedTexDoc = TextureDoc(303, "unused_tex");
+            var allDocs = new[] { headerDoc, matDoc, matTexDoc, unusedTexDoc };
+
+            s_OpenFiles = new[] { "CAB-mat-ref" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs);
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                // Load Material (which pulls in Texture2D 302 into bundle.Loaded) and an unrelated
+                // Texture2D 303, then drop ALL managed stack references to both.
+                LoadMaterialAndUnusedTextureAndDrop(bundle, matTexHandle: 7302, unusedTexHandle: 7303);
+
+                UnloadUnused();
+
+                // Texture 303 (unreferenced anywhere) is evicted and its native handle released.
+                Assert.Contains(7303UL, s_ReleasedTextures);
+                // Texture 302 is still referenced by the open bundle's Material 301, so the weak-ref
+                // GC probe must restore it untouched without releasing its native handle.
+                Assert.DoesNotContain(7302UL, s_ReleasedTextures);
+                var mat = bundle.LoadAsset<Material>("assets/mat.mat");
+                Assert.NotNull(mat);
+                var mainTex = Assert.IsType<Texture2D>(mat.SlotTexture(Shader.PropertyToID("_MainTex")));
+                Assert.Equal(7302UL, mainTex.m_NativeHandle);
+            }
+            finally
+            {
+                bundle.Unload(true);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void LoadMaterialAndUnusedTextureAndDrop(AssetBundle bundle, ulong matTexHandle, ulong unusedTexHandle)
+        {
+            var mat = bundle.LoadAsset<Material>("assets/mat.mat");
+            Assert.NotNull(mat);
+            var matTex = Assert.IsType<Texture2D>(mat.SlotTexture(Shader.PropertyToID("_MainTex")));
+            matTex.m_NativeHandle = matTexHandle;
+            var unused = bundle.LoadAsset<Texture2D>("assets/unreferenced.png");
+            Assert.NotNull(unused);
+            unused.m_NativeHandle = unusedTexHandle;
+        }
+    }
+}

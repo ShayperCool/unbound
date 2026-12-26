@@ -166,7 +166,19 @@ namespace UnityEngine.Networking
             try
             {
                 m_Opened = OpenNative(json, out _);
-                if (m_Opened != null && download != null) m_Version = Keep(download);
+                if (m_Opened is { } opened && download != null)
+                {
+                    m_Version = Keep(download, out bool rewritten);
+                    // When the cache rewrote the archive (for example LZMA -> chunked LZ4), switch
+                    // the open handle to the cached file and close the temporary download so we do
+                    // not keep an unlinked LZMA archive open in RAM/disk.
+                    if (rewritten && m_Version != null && TryReopenCached(m_Version.DataPath) is { } cached)
+                    {
+                        m_Opened = cached;
+                        try { Native.Call("bundle-close", $"{{\"id\":{opened.GetProperty("id").GetUInt64()}}}"); }
+                        catch (Exception) { }
+                    }
+                }
             }
             finally
             {
@@ -250,9 +262,26 @@ namespace UnityEngine.Networking
             return null;
         }
 
-        /// <summary>Keeps the download in the current cache when it has room for it.</summary>
-        BundleCaches.Version Keep(string download)
+        /// <summary>Reopens a cached archive path whose CRC was already verified; returns null
+        /// without disturbing handler error state if opening fails.</summary>
+        static JsonElement? TryReopenCached(string dataPath)
         {
+            try
+            {
+                string escaped = JsonEncodedText.Encode(dataPath).ToString();
+                var info = JsonDocument.Parse(Native.Call("bundle-open", $"{{\"path\":\"{escaped}\",\"crc\":0,\"reportCrc\":true}}")).RootElement;
+                return info.TryGetProperty("crcMismatch", out _) ? null : info;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Keeps the download in the current cache when it has room for it.</summary>
+        BundleCaches.Version Keep(string download, out bool rewritten)
+        {
+            rewritten = false;
             var store = BundleCaches.Current;
             var name = BundleCaches.NameOf(m_Url, m_Name);
             var form = download + BundleCaches.FormSuffix;
@@ -260,6 +289,7 @@ namespace UnityEngine.Networking
             {
                 string cacheReq = $"{{\"source\":\"{JsonEncodedText.Encode(download)}\",\"dest\":\"{JsonEncodedText.Encode(form)}\",\"compress\":{(BundleCaches.CompressionEnabled ? "true" : "false")}}}";
                 var answer = JsonDocument.Parse(Native.Call("bundle-cache-form", cacheReq)).RootElement;
+                rewritten = answer.TryGetProperty("rewritten", out var rw) && rw.ValueKind == JsonValueKind.True;
                 if (!store.Reserve(answer.GetProperty("required").GetInt64()))
                 {
                     ConsoleLog.Append($"Not enough space in cache to write file '{Path.Combine(store.Path, name, m_Hash.ToString())}'.");
@@ -306,6 +336,11 @@ namespace UnityEngine.Networking
         public override void Dispose()
         {
             base.Dispose();
+            if (m_Stream.CanWrite)
+            {
+                m_Stream.SetLength(0);
+                m_Stream.Capacity = 0;
+            }
             m_Stream.Dispose();
             // An archive opened for a bundle nobody asked for is closed.
             if (m_Opened is { } opened)

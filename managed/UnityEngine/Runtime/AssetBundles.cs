@@ -153,6 +153,23 @@ namespace UnityEngine
             long stageStart = StageProfile.BeginTimestamp();
             try
             {
+                if (stream.GetType() == typeof(MemoryStream) && stream is MemoryStream ms && ms.TryGetBuffer(out var msSeg))
+                {
+                    long pos = ms.Position;
+                    long remaining = ms.Length - pos;
+                    if (pos >= 0 && pos <= ms.Length && remaining <= int.MaxValue && msSeg.Offset + pos + remaining <= msSeg.Array.Length)
+                    {
+                        var direct = new ReadOnlySpan<byte>(msSeg.Array, msSeg.Offset + (int)pos, (int)remaining);
+                        ms.Position = ms.Length;
+                        if (!LoadErrors.IsArchive(direct))
+                        {
+                            // A stream is read as an archive file without a path.
+                            LoadErrors.Unreadable("Unable to read header from archive file: ", LoadErrors.Stream);
+                            return null;
+                        }
+                        return OpenBytes(direct, crc, LoadErrors.Stream);
+                    }
+                }
                 int initialCapacity = 0;
                 if (stream.CanSeek)
                 {
@@ -649,7 +666,20 @@ namespace UnityEngine
             s_Loaded.Remove(this);
             if (m_CacheVersion != null) BundleCaches.Release(m_CacheVersion);
             m_CacheVersion = null;
-            foreach (var file in m_Files) BundleFiles.Unregister(file, unloadAllLoadedObjects);
+            for (int i = 0; i < m_Files.Count; i++) BundleFiles.Unregister(m_Files[i], unloadAllLoadedObjects);
+            m_Files.Clear();
+            m_Files.TrimExcess();
+            m_Container.Clear();
+            m_Container.TrimExcess();
+            m_PreloadTable.Clear();
+            m_PreloadTable.TrimExcess();
+            m_PreloadIsLocal.Clear();
+            m_PreloadIsLocal.TrimExcess();
+            m_Scenes.Clear();
+            m_Scenes.TrimExcess();
+            m_SceneHashes.Clear();
+            m_SceneHashes.TrimExcess();
+            m_AssetFile = null;
             try { Native.Call("bundle-close", $"{{\"id\":{m_NativeId}}}"); }
             catch (Exception) { }
             m_NativeId = 0;
@@ -880,20 +910,34 @@ namespace Unbound.Runtime
         {
             internal UnityEngine.AssetBundle Bundle;
             internal string File;
-            internal List<YDocument> Documents;
             internal LoadedFile Loaded;
             internal HashSet<long> NonObjectIds;
+            internal HashSet<long> UnloadedIds;
             internal bool FullyLoaded;
             internal bool ClosureUnsupported;
         }
 
         static readonly Dictionary<string, Entry> s_Files = new Dictionary<string, Entry>(StringComparer.Ordinal);
         static readonly Dictionary<(string File, long Id), Type> s_Scripts = new Dictionary<(string, long), Type>();
+        /// <summary>Live assets orphaned by <see cref="UnityEngine.AssetBundle.Unload(bool)"/> with
+        /// <c>unloadAllLoadedObjects: false</c>, kept until explicitly destroyed or reclaimed by
+        /// <see cref="UnityEngine.Resources.UnloadUnusedAssets"/> so their native GPU/audio handles
+        /// are released rather than leaked once unreferenced.</summary>
+        static readonly List<UnityEngine.Object> s_OrphanedAssets = new List<UnityEngine.Object>();
         /// <summary>The parsed documents of bundle files, held weakly: a bundle's whole tree is
         /// needed to read its header and to build its objects, not afterwards (thousands of loaded
         /// bundles would otherwise keep their YAML alive, hundreds of MB); a collected tree is
         /// parsed again when asked for.</summary>
         static readonly Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>> s_Documents = new Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>>();
+
+        internal static int TrackedOrphanCount
+        {
+            get
+            {
+                PruneDestroyedOrphans();
+                return s_OrphanedAssets.Count;
+            }
+        }
 
         internal static List<YDocument> Documents(UnityEngine.AssetBundle bundle, string file)
         {
@@ -1140,6 +1184,67 @@ namespace Unbound.Runtime
                 // script's callback can run an effect.
                 ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
             }
+            s_Documents.Remove((entry.Bundle, entry.File));
+        }
+
+        /// <summary>Reloads leaf assets previously evicted from a still-open bundle by
+        /// <see cref="UnityEngine.Resources.UnloadUnusedAssets"/> via <c>bundle:ids:</c> (bypassing
+        /// native closure deduplication), falling back to full documents if the host does not
+        /// support <c>bundle:ids:</c>.</summary>
+        static void ReloadUnloadedIds(Entry entry, string guid, IReadOnlyList<long> ids)
+        {
+            if (entry.UnloadedIds == null || entry.UnloadedIds.Count == 0 || ids == null || ids.Count == 0)
+                return;
+            List<long> toReload = null;
+            for (int i = 0; i < ids.Count; i++)
+            {
+                long id = ids[i];
+                if (id != 0
+                    && entry.UnloadedIds.Contains(id)
+                    && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id)))
+                    (toReload ??= new List<long>()).Add(id);
+            }
+            if (toReload == null) return;
+            List<YDocument> docs = null;
+            bool hasPrepopulatedDocs = s_Documents.TryGetValue((entry.Bundle, entry.File), out var cachedWeak)
+                && cachedWeak.TryGetTarget(out _);
+            if (!hasPrepopulatedDocs && !entry.ClosureUnsupported && entry.Bundle != null && entry.Bundle.m_NativeId != 0)
+            {
+                try
+                {
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    var sb = new System.Text.StringBuilder("bundle:ids:");
+                    sb.Append(entry.Bundle.m_NativeId.ToString(inv));
+                    sb.Append('/');
+                    sb.Append(entry.File);
+                    sb.Append('#');
+                    for (int i = 0; i < toReload.Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append(toReload[i].ToString(inv));
+                    }
+                    docs = Native.LoadDocuments(sb.ToString());
+                }
+                catch (InvalidOperationException)
+                {
+                    docs = null;
+                }
+            }
+            if (docs == null)
+            {
+                var allDocs = Documents(entry.Bundle, entry.File);
+                var want = new HashSet<long>(toReload);
+                docs = new List<YDocument>(toReload.Count);
+                for (int i = 0; i < allDocs.Count; i++)
+                    if (want.Contains(allDocs[i].FileId))
+                        docs.Add(allDocs[i]);
+            }
+            if (docs.Count > 0)
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            for (int i = 0; i < toReload.Count; i++)
+                entry.UnloadedIds.Remove(toReload[i]);
+            if (entry.UnloadedIds.Count == 0)
+                entry.UnloadedIds = null;
         }
 
         /// <summary>Selectively decodes and builds only the requested local object IDs and their
@@ -1147,7 +1252,10 @@ namespace Unbound.Runtime
         /// decoding every unrelated asset in a large bundle.</summary>
         internal static void LoadSubset(string guid, List<long> ids)
         {
-            if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry) || entry.FullyLoaded) return;
+            if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry)) return;
+            if (entry.UnloadedIds != null)
+                ReloadUnloadedIds(entry, guid, ids);
+            if (entry.FullyLoaded) return;
             if (!LoadClosure(entry, guid, ids))
                 LoadFull(entry, guid);
         }
@@ -1159,6 +1267,12 @@ namespace Unbound.Runtime
         {
             if (!s_Files.TryGetValue(guid, out var entry)) return null;
             if (entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var existing)) return existing;
+            if (entry.UnloadedIds != null && entry.UnloadedIds.Contains(fileId))
+            {
+                ReloadUnloadedIds(entry, guid, new[] { fileId });
+                if (entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var reloaded))
+                    return reloaded;
+            }
             if (entry.NonObjectIds != null && entry.NonObjectIds.Contains(fileId)) return null;
             if (!entry.FullyLoaded)
             {
@@ -1180,17 +1294,242 @@ namespace Unbound.Runtime
                 if (entry.Loaded.Objects.TryGetValue(asset, out var obj) && obj is UnityEngine.VFX.VisualEffectAsset graph) graph.NameBuiltPath(name);
         }
 
+        static bool IsEvictableOpenBundleLeaf(UnityEngine.Object obj)
+        {
+            if (obj is null || obj.m_Destroyed) return false;
+            if ((obj.HideFlagsNoThrow & UnityEngine.HideFlags.DontUnloadUnusedAsset) != 0) return false;
+            return obj is UnityEngine.Texture2D
+                || obj is UnityEngine.Cubemap
+                || obj is UnityEngine.Texture2DArray
+                || obj is UnityEngine.Texture3D
+                || obj is UnityEngine.CubemapArray
+                || obj is UnityEngine.Mesh
+                || obj is UnityEngine.AudioClip
+                || (obj is UnityEngine.TextAsset && obj.GetType() == typeof(UnityEngine.TextAsset));
+        }
+
+        static bool IsTrackableOrphan(UnityEngine.Object obj)
+        {
+            if (obj is null || obj.m_Destroyed) return false;
+            return !(obj is UnityEngine.Shader
+                || obj is UnityEngine.Component
+                || obj is UnityEngine.GameObject
+                || obj is UnityEngine.AssetBundle);
+        }
+
+        static void PruneDestroyedOrphans()
+        {
+            int write = 0;
+            for (int read = 0; read < s_OrphanedAssets.Count; read++)
+            {
+                var obj = s_OrphanedAssets[read];
+                if (obj is not null && !obj.m_Destroyed)
+                    s_OrphanedAssets[write++] = obj;
+            }
+            if (write < s_OrphanedAssets.Count)
+                s_OrphanedAssets.RemoveRange(write, s_OrphanedAssets.Count - write);
+        }
+
+        /// <summary>Drops expired weak YAML document caches and destroyed orphan entries without
+        /// forcing a GC pass.</summary>
+        internal static void TrimCaches()
+        {
+            if (s_Documents.Count > 0)
+            {
+                List<(UnityEngine.AssetBundle, string)> deadDocs = null;
+                foreach (var pair in s_Documents)
+                {
+                    bool live = pair.Value.TryGetTarget(out _);
+                    if (!live || (s_Files.TryGetValue("bundle:" + pair.Key.Item2, out var entry) && entry.FullyLoaded))
+                        (deadDocs ??= new List<(UnityEngine.AssetBundle, string)>()).Add(pair.Key);
+                }
+                if (deadDocs != null)
+                    for (int i = 0; i < deadDocs.Count; i++) s_Documents.Remove(deadDocs[i]);
+            }
+            PruneDestroyedOrphans();
+        }
+
+        sealed class DetachedBundleAsset
+        {
+            internal Entry Entry;
+            internal long FileId;
+            internal string Name;
+            internal Type Type;
+            internal bool WasMain;
+            internal bool WasInSourceObjects;
+            internal WeakReference<UnityEngine.Object> Weak;
+            internal Action ReleaseNative;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static List<DetachedBundleAsset> DetachUnreachedCandidates()
+        {
+            PruneDestroyedOrphans();
+            bool hasOpenCandidates = false;
+            foreach (var entry in s_Files.Values)
+            {
+                if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
+                {
+                    hasOpenCandidates = true;
+                    break;
+                }
+            }
+            if (!hasOpenCandidates && s_OrphanedAssets.Count == 0)
+                return null;
+
+            var reached = AssetDatabaseRuntime.Reachability.Walk();
+            List<DetachedBundleAsset> detached = null;
+
+            foreach (var entry in s_Files.Values)
+            {
+                if (entry.Loaded == null || entry.Loaded.Objects.Count == 0) continue;
+                List<(long FileId, UnityEngine.Object Asset)> toDetach = null;
+                foreach (var pair in entry.Loaded.Objects)
+                {
+                    var obj = pair.Value;
+                    if (!IsEvictableOpenBundleLeaf(obj) || reached.Contains(obj)) continue;
+                    (toDetach ??= new List<(long, UnityEngine.Object)>()).Add((pair.Key, obj));
+                }
+                if (toDetach == null) continue;
+                for (int i = 0; i < toDetach.Count; i++)
+                {
+                    var (fileId, asset) = toDetach[i];
+                    bool wasMain = ReferenceEquals(entry.Loaded.MainObject, asset);
+                    bool wasInSource = entry.Loaded.SourceObjects != null && entry.Loaded.SourceObjects.Remove(asset);
+                    if (wasMain)
+                    {
+                        entry.Loaded.MainFileId = fileId;
+                        entry.Loaded.MainObject = null;
+                    }
+                    entry.Loaded.Objects.Remove(fileId);
+                    (detached ??= new List<DetachedBundleAsset>()).Add(new DetachedBundleAsset
+                    {
+                        Entry = entry,
+                        FileId = fileId,
+                        Name = asset.m_Name ?? "",
+                        Type = asset.GetType(),
+                        WasMain = wasMain,
+                        WasInSourceObjects = wasInSource,
+                        Weak = new WeakReference<UnityEngine.Object>(asset),
+                        ReleaseNative = asset.CreateDetachedNativeReleaser(),
+                    });
+                }
+            }
+
+            if (s_OrphanedAssets.Count > 0)
+            {
+                int keep = 0;
+                for (int i = 0; i < s_OrphanedAssets.Count; i++)
+                {
+                    var obj = s_OrphanedAssets[i];
+                    if (obj is null || obj.m_Destroyed) continue;
+                    if ((obj.HideFlagsNoThrow & UnityEngine.HideFlags.DontUnloadUnusedAsset) != 0 || reached.Contains(obj))
+                    {
+                        s_OrphanedAssets[keep++] = obj;
+                        continue;
+                    }
+                    (detached ??= new List<DetachedBundleAsset>()).Add(new DetachedBundleAsset
+                    {
+                        Entry = null,
+                        FileId = 0,
+                        Name = obj.m_Name ?? "",
+                        Type = obj.GetType(),
+                        Weak = new WeakReference<UnityEngine.Object>(obj),
+                        ReleaseNative = obj.CreateDetachedNativeReleaser(),
+                    });
+                }
+                if (keep < s_OrphanedAssets.Count)
+                    s_OrphanedAssets.RemoveRange(keep, s_OrphanedAssets.Count - keep);
+            }
+
+            return detached;
+        }
+
+        /// <summary>Reclaims unreferenced leaf assets from still-open bundles (recording their file
+        /// IDs so a subsequent <see cref="UnityEngine.AssetBundle.LoadAsset"/> reloads them) and
+        /// unreferenced assets orphaned by <see cref="UnityEngine.AssetBundle.Unload(bool)"/> with
+        /// <c>unloadAllLoadedObjects: false</c>, verifying heap unreachability via a weak-reference
+        /// GC probe before releasing native GPU/audio handles.</summary>
+        internal static int UnloadUnused()
+        {
+            if (s_Files.Count == 0 && s_OrphanedAssets.Count == 0) return 0;
+            var detached = DetachUnreachedCandidates();
+            if (detached == null || detached.Count == 0) return 0;
+
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+
+            int unloaded = 0;
+            for (int i = 0; i < detached.Count; i++)
+            {
+                var item = detached[i];
+                if (item.Weak.TryGetTarget(out var stillHeld))
+                {
+                    if (item.Entry != null && item.Entry.Loaded != null)
+                    {
+                        item.Entry.Loaded.Objects[item.FileId] = stillHeld;
+                        if (item.WasMain) item.Entry.Loaded.MainObject = stillHeld;
+                        if (item.WasInSourceObjects)
+                            (item.Entry.Loaded.SourceObjects ??= new HashSet<UnityEngine.Object>(ReferenceEqualityComparer.Instance)).Add(stillHeld);
+                    }
+                    else if (!stillHeld.m_Destroyed)
+                    {
+                        s_OrphanedAssets.Add(stillHeld);
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    item.ReleaseNative?.Invoke();
+                }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets releasing native resources for bundle asset '{item.Name}' ({item.Type.Name}): {e.Message}");
+                }
+
+                if (item.Entry != null)
+                    (item.Entry.UnloadedIds ??= new HashSet<long>()).Add(item.FileId);
+                unloaded++;
+            }
+
+            if (unloaded > 0)
+                ObjectRegistry.Compact();
+            return unloaded;
+        }
+
         internal static void Unregister(string file, bool destroyObjects)
         {
             var guid = "bundle:" + file;
             if (!s_Files.TryGetValue(guid, out var entry)) return;
             s_Files.Remove(guid);
             s_Documents.Remove((entry.Bundle, file));
-            var keys = s_Scripts.Keys.Where(k => k.File == guid).ToList();
-            foreach (var k in keys) s_Scripts.Remove(k);
-            if (destroyObjects && entry.Loaded != null)
-                foreach (var obj in entry.Loaded.Objects.Values)
-                    if (obj != null && !(obj is UnityEngine.Shader) && !(obj is UnityEngine.Component)) UnityEngine.Object.DestroyImmediate(obj, true);
+            List<(string File, long Id)> scriptKeys = null;
+            foreach (var key in s_Scripts.Keys)
+                if (key.File == guid) (scriptKeys ??= new List<(string, long)>()).Add(key);
+            if (scriptKeys != null)
+                for (int i = 0; i < scriptKeys.Count; i++) s_Scripts.Remove(scriptKeys[i]);
+            PruneDestroyedOrphans();
+            if (entry.Loaded != null)
+            {
+                if (destroyObjects)
+                {
+                    foreach (var obj in entry.Loaded.Objects.Values)
+                        if (obj != null && !(obj is UnityEngine.Shader) && !(obj is UnityEngine.Component))
+                            UnityEngine.Object.DestroyImmediate(obj, true);
+                    entry.Loaded.Objects.Clear();
+                    entry.Loaded.MainObject = null;
+                    entry.Loaded.SourceObjects?.Clear();
+                }
+                else
+                {
+                    foreach (var obj in entry.Loaded.Objects.Values)
+                        if (IsTrackableOrphan(obj))
+                            s_OrphanedAssets.Add(obj);
+                }
+                entry.Loaded = null;
+            }
+            entry.NonObjectIds = null;
+            entry.UnloadedIds = null;
         }
     }
 }

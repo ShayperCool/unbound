@@ -249,6 +249,7 @@ namespace UnityEngine
         {
             UnloadUnusedAssetsInternal();
             AssetDatabaseRuntime.UnloadUnused();
+            BundleFiles.UnloadUnused();
         }
 
         /// <summary>The forced unload after a Single load (Scripting API 6000.0,
@@ -270,6 +271,7 @@ namespace UnityEngine
             Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
             Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();
             StaticBatchingUtility.PruneUnusedCombinedMeshes();
+            BundleFiles.TrimCaches();
             ObjectRegistry.Compact();
         }
 

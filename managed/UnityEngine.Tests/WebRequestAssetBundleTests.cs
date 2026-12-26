@@ -33,6 +33,7 @@ namespace UnityEngine.Tests
         readonly WebRequestTestLoop loop = new WebRequestTestLoop();
         static readonly List<string> s_Calls = new List<string>();
         static ulong s_NextId;
+        static bool s_RewriteCacheForm;
         static readonly byte[] Signature = Encoding.ASCII.GetBytes("UnityFS\0");
         readonly object previousApi, previousReady;
         readonly string previousProject;
@@ -51,6 +52,7 @@ namespace UnityEngine.Tests
                 Native.Initialize(&api);
                 lock (s_Calls) s_Calls.Clear();
                 s_NextId = 9500;
+                s_RewriteCacheForm = false;
                 directory = Path.Combine(Path.GetTempPath(), $"unbound-uwrab-{Guid.NewGuid():N}");
                 Directory.CreateDirectory(directory);
                 ProjectInfo.ProjectPath = directory;
@@ -70,6 +72,7 @@ namespace UnityEngine.Tests
             Application.logMessageReceivedThreaded -= Capture;
             foreach (var bundle in AssetBundle.GetAllLoadedAssetBundles_Native())
                 if (bundle.m_NativeId > 9500) bundle.Unload(false);
+            s_RewriteCacheForm = false;
             BundleCaches.Reset();
             ProjectInfo.ProjectPath = previousProject;
             Ready.SetValue(null, previousReady);
@@ -138,7 +141,7 @@ namespace UnityEngine.Tests
             {
                 var source = root.GetProperty("source").GetString();
                 File.Copy(source, root.GetProperty("dest").GetString(), true);
-                result = JsonSerializer.Serialize(new { required = new FileInfo(source).Length, rewritten = false });
+                result = JsonSerializer.Serialize(new { required = new FileInfo(source).Length, rewritten = s_RewriteCacheForm });
             }
             var bytes = Encoding.UTF8.GetBytes(result);
             response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(bytes.Length, 1));
@@ -429,6 +432,53 @@ namespace UnityEngine.Tests
             versions.Clear();
             Caching.GetCachedVersions("delta", versions);
             Assert.Equal(new[] { new Hash128(3, 0, 0, 0), new Hash128(4, 0, 0, 0) }, versions);
+        }
+
+        [Fact]
+        public void RewrittenCacheFormReopensCachedDataAndClosesTempDownload()
+        {
+            var cache = FreshCache("cache");
+            var url = Write("lzma_pkg.bundle", bundleBytes);
+            var hash = Hash128.Parse("abcdef0123456789abcdef0123456789");
+            s_RewriteCacheForm = true;
+            AssetBundle bundle;
+            using (var request = Send(UnityWebRequestAssetBundle.GetAssetBundle(url, hash, Good)))
+            {
+                Assert.Equal(UnityWebRequest.Result.Success, request.result);
+                bundle = DownloadHandlerAssetBundle.GetContent(request);
+                Assert.NotNull(bundle);
+            }
+            var expectedDataPath = Path.Combine(cache.path, "lzma_pkg", hash.ToString(), "__data");
+            var opens = Calls("bundle-open");
+            Assert.Equal(2, opens.Count);
+            var firstOpen = JsonDocument.Parse(opens[0]).RootElement;
+            var secondOpen = JsonDocument.Parse(opens[1]).RootElement;
+            Assert.NotEqual(expectedDataPath, firstOpen.GetProperty("path").GetString());
+            Assert.Equal(expectedDataPath, secondOpen.GetProperty("path").GetString());
+            Assert.Equal(0U, secondOpen.GetProperty("crc").GetUInt32());
+
+            // The temporary download archive handle must be closed before the bundle itself unloads.
+            var closesBeforeUnload = Calls("bundle-close");
+            Assert.Single(closesBeforeUnload);
+            var closedId = JsonDocument.Parse(closesBeforeUnload[0]).RootElement.GetProperty("id").GetUInt64();
+            Assert.NotEqual(bundle.m_NativeId, closedId);
+
+            bundle.Unload(false);
+            var closesAfterUnload = Calls("bundle-close");
+            Assert.Equal(2, closesAfterUnload.Count);
+            Assert.Empty(TakeLogs());
+        }
+
+        [Fact]
+        public void DownloadHandlerAssetBundleDisposeIsIdempotent()
+        {
+            var url = Write("dispose_twice.bundle", bundleBytes);
+            var handler = new DownloadHandlerAssetBundle(url, 0);
+            handler.Accept(bundleBytes, bundleBytes.Length);
+            handler.Dispose();
+            // A second Dispose() (standard IDisposable contract, e.g. user + UnityWebRequest.Dispose)
+            // must not throw ObjectDisposedException when shrinking m_Stream.
+            handler.Dispose();
         }
     }
 }
