@@ -609,7 +609,11 @@ namespace Unbound.Runtime
                         continue;
                     }
                 }
-                else if (s_Files.TryGetValue(c.Guid, out var singleFile) && singleFile != null && singleFile.Objects.Count == 1)
+                else if (s_Files.TryGetValue(c.Guid, out var singleFile)
+                    && singleFile != null
+                    && singleFile.Objects.Count == 1
+                    && singleFile.Objects.TryGetValue(c.FileId, out var sole)
+                    && ReferenceEquals(sole, c.Asset))
                 {
                     bool wasMain = ReferenceEquals(singleFile.MainObject, c.Asset);
                     bool wasInSource = singleFile.SourceObjects != null && singleFile.SourceObjects.Remove(c.Asset);

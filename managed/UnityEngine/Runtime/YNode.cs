@@ -125,7 +125,13 @@ namespace Unbound.Runtime
             }
             set
             {
-                var table = s_ReadKeys ??= new ConditionalWeakTable<YNode, StrongBox<ulong>>();
+                var table = System.Threading.Volatile.Read(ref s_ReadKeys);
+                if (table == null)
+                {
+                    if (value == 0) return;
+                    var created = new ConditionalWeakTable<YNode, StrongBox<ulong>>();
+                    table = System.Threading.Interlocked.CompareExchange(ref s_ReadKeys, created, null) ?? created;
+                }
                 if (table.TryGetValue(this, out var box)) box.Value = value;
                 else if (value != 0) table.AddOrUpdate(this, new StrongBox<ulong>(value));
             }

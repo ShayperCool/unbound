@@ -175,12 +175,18 @@ namespace Unbound.Runtime
                 error = "bad payload magic";
                 return false;
             }
+            if (maxDecompressedBytes < 16)
+            {
+                error = $"invalid maxDecompressedBytes ({maxDecompressedBytes})";
+                return false;
+            }
             byte[] chunk = ArrayPool<byte>.Shared.Rent(65536);
-            // Estimate initial capacity at 4x compressed size (capped at 4 MiB) to minimize growth copies.
-            int initialCap = (int)Math.Min(Math.Max((long)payload.Length * 4, 65536), Math.Min(maxDecompressedBytes, 4 * 1024 * 1024));
-            byte[] dst = ArrayPool<byte>.Shared.Rent(initialCap);
+            byte[] dst = null;
             try
             {
+                // Estimate initial capacity at 4x compressed size (capped at 4 MiB) to minimize growth copies.
+                int initialCap = (int)Math.Min(Math.Max((long)payload.Length * 4, 65536), Math.Min(maxDecompressedBytes, 4 * 1024 * 1024));
+                dst = ArrayPool<byte>.Shared.Rent(initialCap);
                 using var src = new MemoryStream(payload, 4, payload.Length - 4, writable: false);
                 using var deflate = new DeflateStream(src, CompressionMode.Decompress);
                 int total = 0;
@@ -191,6 +197,7 @@ namespace Unbound.Runtime
                     {
                         error = $"SICZ decompressed payload exceeds limit ({maxDecompressedBytes} bytes)";
                         ArrayPool<byte>.Shared.Return(dst);
+                        dst = null;
                         return false;
                     }
                     int needed = total + read;
@@ -209,6 +216,7 @@ namespace Unbound.Runtime
                 {
                     error = "truncated decompressed payload";
                     ArrayPool<byte>.Shared.Return(dst);
+                    dst = null;
                     return false;
                 }
                 buffer = dst;
@@ -218,7 +226,7 @@ namespace Unbound.Runtime
             }
             catch (Exception e)
             {
-                ArrayPool<byte>.Shared.Return(dst);
+                if (dst != null) ArrayPool<byte>.Shared.Return(dst);
                 error = $"decompressing SICZ payload failed: {e.Message}";
                 return false;
             }
@@ -303,31 +311,38 @@ namespace Unbound.Runtime
             var createdObjects = new List<Object>();
             try
             {
-                using var outer = new MemoryStream(rawPayload, 0, rawLen, writable: false);
-                using var fr = new BinaryReader(outer, Encoding.UTF8);
-                if (fr.ReadUInt32() != PayloadMagic) { error = "bad payload magic"; return false; }
-                if (fr.ReadInt32() != PayloadVersion) { error = "payload version mismatch"; return false; }
-                long mainFileId = fr.ReadInt64();
-                string mainObjectName = fr.ReadString();
-                int builtinCount = fr.ReadInt32();
-                if (builtinCount < 0 || builtinCount > 10000) { error = "invalid builtin count"; return false; }
-                Dictionary<long, Object> builtins = builtinCount > 0 ? new Dictionary<long, Object>(builtinCount) : null;
-                for (int i = 0; i < builtinCount; i++)
+                long mainFileId;
+                string mainObjectName;
+                Dictionary<long, Object> builtins = null;
+                int bodyOffset;
+                int bodyLen;
+                using (var outer = new MemoryStream(rawPayload, 0, rawLen, writable: false))
+                using (var fr = new BinaryReader(outer, Encoding.UTF8))
                 {
-                    long sid = fr.ReadInt64();
-                    var kind = (BuiltinRefKind)fr.ReadByte();
-                    string key = fr.ReadString();
-                    var resolved = ResolveBuiltin(kind, key);
-                    if (resolved == null)
+                    if (fr.ReadUInt32() != PayloadMagic) { error = "bad payload magic"; return false; }
+                    if (fr.ReadInt32() != PayloadVersion) { error = "payload version mismatch"; return false; }
+                    mainFileId = fr.ReadInt64();
+                    mainObjectName = fr.ReadString();
+                    int builtinCount = fr.ReadInt32();
+                    if (builtinCount < 0 || builtinCount > 10000) { error = "invalid builtin count"; return false; }
+                    if (builtinCount > 0) builtins = new Dictionary<long, Object>(builtinCount);
+                    for (int i = 0; i < builtinCount; i++)
                     {
-                        error = $"unresolved builtin {kind} '{key}'";
-                        return false;
+                        long sid = fr.ReadInt64();
+                        var kind = (BuiltinRefKind)fr.ReadByte();
+                        string key = fr.ReadString();
+                        var resolved = ResolveBuiltin(kind, key);
+                        if (resolved == null)
+                        {
+                            error = $"unresolved builtin {kind} '{key}'";
+                            return false;
+                        }
+                        builtins[sid] = resolved;
                     }
-                    builtins[sid] = resolved;
+                    bodyLen = fr.ReadInt32();
+                    if (bodyLen < 0 || bodyLen > outer.Length - outer.Position) { error = "invalid body length"; return false; }
+                    bodyOffset = (int)outer.Position;
                 }
-                int bodyLen = fr.ReadInt32();
-                if (bodyLen < 0 || bodyLen > outer.Length - outer.Position) { error = "invalid body length"; return false; }
-                int bodyOffset = (int)outer.Position;
 
                 var result = new LoadedFile { Guid = guid, Path = assetPath, UnknownFileIds = true };
                 List<PendingSprite> pendingSprites = null;

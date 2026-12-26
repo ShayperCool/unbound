@@ -1566,6 +1566,7 @@ namespace Unbound.Runtime
         static readonly MethodInfo s_ReadUnityObjectFieldMethod = typeof(YamlReader).GetMethod(nameof(ReadUnityObjectField), BindingFlags.Instance | BindingFlags.NonPublic);
         static readonly MethodInfo s_ReadMemberValueFallbackMethod = typeof(YamlReader).GetMethod(nameof(ReadMemberValueFallback), BindingFlags.Instance | BindingFlags.NonPublic);
         static readonly MethodInfo s_LogFieldReadWarningMethod = typeof(YamlReader).GetMethod(nameof(LogFieldReadWarning), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_LogFieldInitWarningMethod = typeof(YamlReader).GetMethod(nameof(LogFieldInitWarning), BindingFlags.Static | BindingFlags.NonPublic);
         static readonly MethodInfo s_GetTypeFromHandleMethod = typeof(Type).GetMethod(nameof(Type.GetTypeFromHandle), BindingFlags.Static | BindingFlags.Public);
         static readonly MethodInfo s_ReadStructInPlaceGenericDef = typeof(YamlReader).GetMethod(nameof(ReadStructInPlace), BindingFlags.Instance | BindingFlags.NonPublic);
         static readonly MethodInfo s_ReadNestedStructFieldGenericDef = typeof(YamlReader).GetMethod(nameof(ReadNestedStructField), BindingFlags.Instance | BindingFlags.NonPublic);
@@ -1608,6 +1609,9 @@ namespace Unbound.Runtime
 
         static void LogFieldReadWarning(Type ownerType, string memberName, Exception e) =>
             Debug.LogWarning($"Unbound: could not read field {ownerType.Name}.{memberName}: {e.Message}");
+
+        static void LogFieldInitWarning(Type ownerType, string memberName, Exception e) =>
+            Debug.LogWarning($"Unbound: could not initialize field {ownerType.Name}.{memberName}: {e.Message}");
 
         object ReadMemberValueFallback(object existing, YNode node, SerializedMember member, int depth, YNode memberLayers)
         {
@@ -1780,12 +1784,14 @@ namespace Unbound.Runtime
                 }
                 else if (NeedsFillMissing(m.Shape))
                 {
+                    var skipInit = il.DefineLabel();
+                    il.BeginExceptionBlock();
                     switch (m.Shape)
                     {
                         case Shape.String:
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldfld, field);
-                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Brtrue, skipInit);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldstr, "");
                             il.Emit(OpCodes.Stfld, field);
@@ -1793,7 +1799,7 @@ namespace Unbound.Runtime
                         case Shape.Array:
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldfld, field);
-                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Brtrue, skipInit);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldtoken, m.ElementType);
                             il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
@@ -1804,7 +1810,7 @@ namespace Unbound.Runtime
                         case Shape.List:
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldfld, field);
-                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Brtrue, skipInit);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldtoken, fieldType);
                             il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
@@ -1818,31 +1824,17 @@ namespace Unbound.Runtime
                         case Shape.RectOffset:
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldfld, field);
-                            il.Emit(OpCodes.Brtrue, nextMember);
+                            il.Emit(OpCodes.Brtrue, skipInit);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldc_I4, (int)m.Shape);
                             il.Emit(OpCodes.Call, s_EmptyBuiltinMethod);
                             il.Emit(OpCodes.Castclass, fieldType);
                             il.Emit(OpCodes.Stfld, field);
                             break;
-                        case Shape.Composite when CanFastReadStructInline(fieldType):
-                            il.Emit(OpCodes.Ldarg_S, (byte)4);
-                            il.Emit(OpCodes.Ldc_I4, 10);
-                            il.Emit(OpCodes.Bge, nextMember);
-                            il.Emit(OpCodes.Ldarg_2);
-                            il.Emit(OpCodes.Ldarg_0);
-                            il.Emit(OpCodes.Ldflda, field);
-                            il.Emit(OpCodes.Ldsfld, s_YNodeNullField);
-                            il.Emit(OpCodes.Ldarg_S, (byte)4);
-                            il.Emit(OpCodes.Ldc_I4_1);
-                            il.Emit(OpCodes.Add);
-                            il.Emit(OpCodes.Ldnull);
-                            il.Emit(OpCodes.Call, s_ReadStructInPlaceGenericDef.MakeGenericMethod(fieldType));
-                            break;
                         default:
                             il.Emit(OpCodes.Ldarg_S, (byte)4);
                             il.Emit(OpCodes.Ldc_I4, 10);
-                            il.Emit(OpCodes.Bge, nextMember);
+                            il.Emit(OpCodes.Bge, skipInit);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldarg_0);
                             il.Emit(OpCodes.Ldfld, field);
@@ -1857,6 +1849,15 @@ namespace Unbound.Runtime
                             il.Emit(OpCodes.Stfld, field);
                             break;
                     }
+                    il.MarkLabel(skipInit);
+                    il.BeginCatchBlock(typeof(Exception));
+                    il.Emit(OpCodes.Stloc, exLoc);
+                    il.Emit(OpCodes.Ldtoken, type);
+                    il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                    il.Emit(OpCodes.Ldstr, m.Name);
+                    il.Emit(OpCodes.Ldloc, exLoc);
+                    il.Emit(OpCodes.Call, s_LogFieldInitWarningMethod);
+                    il.EndExceptionBlock();
                 }
                 il.Emit(OpCodes.Br, nextMember);
 
@@ -2148,7 +2149,7 @@ namespace Unbound.Runtime
             reader.m_Nested = true;
             reader.m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
             bool trackElementPath = reader.m_MissingOwner != null;
-            int nextDepth = depth + 1;
+            int nextDepth = depth + 2;
             var layerItems = modLayers?.Kind == YKind.Seq ? modLayers.Items : null;
             try
             {
@@ -2183,7 +2184,7 @@ namespace Unbound.Runtime
             reader.m_Nested = true;
             reader.m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
             bool trackElementPath = reader.m_MissingOwner != null;
-            int nextDepth = depth + 1;
+            int nextDepth = depth + 2;
             var layerItems = modLayers?.Kind == YKind.Seq ? modLayers.Items : null;
             try
             {
