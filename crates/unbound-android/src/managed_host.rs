@@ -3570,25 +3570,17 @@ const DEFAULT_ANDROID_DOTNET_ENV_VARS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &
     (c"DOTNET_TieredPGO", c"0"),
 ];
 
-/// Resolves effective Android `DOTNET_*` process environment values with no-overwrite semantics
-/// (matching `libc::setenv(key, value, 0)`): unset keys receive their mobile default from
-/// [`DEFAULT_ANDROID_DOTNET_ENV_VARS`], while any explicit user override already present in the
-/// environment is preserved verbatim.
+/// Applies [`DEFAULT_ANDROID_DOTNET_ENV_VARS`] with `overwrite = false` (matching
+/// `libc::setenv(key, value, 0)` no-overwrite semantics) so unset mobile keys receive their
+/// defaults while any explicit user override already present in the environment is preserved.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn resolve_android_dotnet_process_env<'a, F>(existing_env: F) -> Vec<(&'static str, String)>
+fn apply_default_android_dotnet_env<F>(mut set_env: F)
 where
-    F: Fn(&str) -> Option<&'a str>,
+    F: FnMut(&std::ffi::CStr, &std::ffi::CStr, bool),
 {
-    DEFAULT_ANDROID_DOTNET_ENV_VARS
-        .iter()
-        .map(|(k, default_v)| {
-            let key = k.to_str().expect("ASCII DOTNET env key");
-            let val = existing_env(key)
-                .unwrap_or_else(|| default_v.to_str().expect("ASCII DOTNET env default"))
-                .to_string();
-            (key, val)
-        })
-        .collect()
+    for &(key, value) in DEFAULT_ANDROID_DOTNET_ENV_VARS {
+        set_env(key, value, false);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -4054,11 +4046,9 @@ mod android_coreclr {
     /// `getenv` calls.
     pub fn configure_android_process_env(app: &AndroidApp) {
         configure_android_tls_certs();
-        unsafe {
-            for (key, value) in DEFAULT_ANDROID_DOTNET_ENV_VARS {
-                libc::setenv(key.as_ptr(), value.as_ptr(), 0);
-            }
-        }
+        apply_default_android_dotnet_env(|key, value, overwrite| unsafe {
+            libc::setenv(key.as_ptr(), value.as_ptr(), libc::c_int::from(overwrite));
+        });
         let native_dir = detect_native_lib_dir()
             .map(|p| {
                 let _ = NATIVE_LIB_DIR.set(p.clone());
@@ -6626,10 +6616,36 @@ InputManager:
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| v.clone())
         };
+        let simulate_android_env =
+            |initial: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+                let mut env_map: std::collections::BTreeMap<&'static str, String> =
+                    initial.iter().map(|&(k, v)| (k, v.to_string())).collect();
+                apply_default_android_dotnet_env(|key, value, overwrite| {
+                    let key_str = key.to_str().expect("ASCII DOTNET env key");
+                    let val_str = value.to_str().expect("ASCII DOTNET env default");
+                    assert!(
+                        !overwrite,
+                        "Android default {key_str} must use overwrite=false so user overrides win"
+                    );
+                    if overwrite || !env_map.contains_key(key_str) {
+                        env_map.insert(
+                            DEFAULT_ANDROID_DOTNET_ENV_VARS
+                                .iter()
+                                .find(|(k, _)| *k == key)
+                                .expect("key in DEFAULT_ANDROID_DOTNET_ENV_VARS")
+                                .0
+                                .to_str()
+                                .unwrap(),
+                            val_str.to_string(),
+                        );
+                    }
+                });
+                env_map.into_iter().collect()
+            };
 
         // 1. Defaults (no explicit overrides): DOTNET_TieredPGO=0, DOTNET_TC_QuickJitForLoops=0,
         //    DOTNET_EnableDiagnostics=0, System.GC.ConserveMemory=9, System.GC.HeapHardLimitPercent=25.
-        let default_env = resolve_android_dotnet_process_env(|_| None);
+        let default_env = simulate_android_env(&[]);
         assert_eq!(
             find(&default_env, "DOTNET_TieredPGO").as_deref(),
             Some("0"),
@@ -6662,12 +6678,11 @@ InputManager:
 
         // 2. Explicit user overrides must be preserved verbatim (matching setenv overwrite=0
         //    and explicit UNBOUND_GC_* overrides).
-        let overridden_env = resolve_android_dotnet_process_env(|key| match key {
-            "DOTNET_TieredPGO" => Some("1"),
-            "DOTNET_TC_QuickJitForLoops" => Some("1"),
-            "DOTNET_EnableDiagnostics" => Some("1"),
-            _ => None,
-        });
+        let overridden_env = simulate_android_env(&[
+            ("DOTNET_TieredPGO", "1"),
+            ("DOTNET_TC_QuickJitForLoops", "1"),
+            ("DOTNET_EnableDiagnostics", "1"),
+        ]);
         assert_eq!(
             find(&overridden_env, "DOTNET_TieredPGO").as_deref(),
             Some("1"),
@@ -6683,10 +6698,7 @@ InputManager:
         );
 
         // Partial override: overriding only DOTNET_TieredPGO leaves sibling defaults intact.
-        let partial_env = resolve_android_dotnet_process_env(|key| match key {
-            "DOTNET_TieredPGO" => Some("1"),
-            _ => None,
-        });
+        let partial_env = simulate_android_env(&[("DOTNET_TieredPGO", "1")]);
         assert_eq!(find(&partial_env, "DOTNET_TieredPGO").as_deref(), Some("1"));
         assert_eq!(
             find(&partial_env, "DOTNET_TC_QuickJitForLoops").as_deref(),

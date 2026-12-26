@@ -337,18 +337,11 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
         ("app/build.gradle", &app_gradle),
         (".androidlib/build.gradle", &androidlib_gradle),
     ] {
+        let lower_all = content.to_ascii_lowercase();
         assert!(
-            !content.contains("noCompress += ['ushader']")
-                && !content.contains("noCompress += [\"ushader\"]"),
-            "{label} must never add ushader to noCompress"
+            !lower_all.contains("ushader"),
+            "{label} must never reference ushader (including single- or multi-line noCompress rules)"
         );
-        for line in content.lines() {
-            let lower = line.to_ascii_lowercase();
-            assert!(
-                !(lower.contains("nocompress") && lower.contains("ushader")),
-                "{label} must never leave ushader uncompressed via noCompress line: {line}"
-            );
-        }
     }
 
     // Verify direct APK ZIP packaging also DEFLATE-compresses `assets/unbound/shaders.ushader`.
@@ -441,7 +434,15 @@ fn managed_trim_default_release_prunes_bcl_and_strips_r2r_within_budget() {
         .filter_map(|e| {
             let p = e.ok()?.path();
             let name = p.file_name()?.to_str()?.to_string();
-            (p.is_file() && name.to_ascii_lowercase().ends_with(".dll")).then_some((name, p))
+            if !p.is_file() || !name.to_ascii_lowercase().ends_with(".dll") {
+                return None;
+            }
+            // Filter out native runtime DLLs (e.g. coreclr.dll / clrjit.dll on Windows) so
+            // pruning metrics measure managed BCL assemblies consistently across OSes.
+            let bytes = fs::read(&p).ok()?;
+            unbound_build::managed_trim::parse_assembly_metadata(&bytes)
+                .is_some()
+                .then_some((name, p))
         })
         .collect();
     bcl_dlls.sort_by(|a, b| a.0.cmp(&b.0));
