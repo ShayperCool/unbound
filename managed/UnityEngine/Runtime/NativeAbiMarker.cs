@@ -13,7 +13,7 @@ namespace Unbound.Runtime
     internal static class NativeAbiMarker
     {
         internal const string Value =
-            "UNBOUND_PLAYBACK_ABI_V1:jobs=1;world=4;render_world=11;particle=5;particle_mesh=2;skinning=2;END";
+            "UNBOUND_PLAYBACK_ABI_V1:jobs=1;world=4;render_world=11;particle=5;particle_mesh=2;skinning=3;END";
 
         internal static string ExpectedFromConstants() =>
             $"UNBOUND_PLAYBACK_ABI_V1:jobs={Unbound.Runtime.Jobs.JobsApi.CurrentVersion};world={WorldApi.CurrentVersion};render_world={RenderWorldApi.CurrentVersion};particle={ParticleApi.CurrentVersion};particle_mesh={ParticleMeshApi.CurrentVersion};skinning={SkinningApi.CurrentVersion};END";
