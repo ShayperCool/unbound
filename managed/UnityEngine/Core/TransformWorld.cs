@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -633,46 +634,56 @@ namespace Unbound.Runtime
                     for (int i = 0; i < oldCount; i++) outSlotMap[i] = i;
                 return;
             }
-            var map = new int[oldCount];
-            Array.Fill(map, -1);
-            var fresh = *header;
-            fresh.Count = 0;
-            fresh.LiveCount = 0;
-            fresh.Flags = header->Flags & ~TransformHierarchyHeader.HierarchyFlagHasRect;
-            fresh.HierarchyVersion++;
-            AllocFallbackSlab(&fresh, target);
-            int write = 0;
-            for (int read = 0; read < oldCount; read++)
+            int[] rented = null;
+            try
             {
-                uint nf = header->NodeFlags[read];
-                if ((nf & TransformHierarchyHeader.NodeFlagAlive) == 0) continue;
-                int oldP = header->ParentIdx[read];
-                int newP = oldP >= 0 && oldP < oldCount ? map[oldP] : -1;
-                map[read] = write;
-                fresh.LocalPos[write] = header->LocalPos[read];
-                fresh.LocalRot[write] = header->LocalRot[read];
-                fresh.LocalScale[write] = header->LocalScale[read];
-                fresh.ParentIdx[write] = newP;
-                fresh.WorldPos[write] = header->WorldPos[read];
-                fresh.WorldRot[write] = header->WorldRot[read];
-                fresh.WorldLossyScale[write] = header->WorldLossyScale[read];
-                fresh.LocalToWorld[write] = header->LocalToWorld[read];
-                fresh.Versions[write] = header->Versions[read];
-                fresh.PoseVersions[write] = header->PoseVersions[read];
-                uint cleaned = nf & ~TransformHierarchyHeader.NodeFlagHasChildren;
-                fresh.NodeFlags[write] = cleaned;
-                fresh.InstanceIds[write] = header->InstanceIds[read];
-                if (newP >= 0) fresh.NodeFlags[newP] |= TransformHierarchyHeader.NodeFlagHasChildren;
-                if ((cleaned & TransformHierarchyHeader.NodeFlagIsRect) != 0)
-                    fresh.Flags |= TransformHierarchyHeader.HierarchyFlagHasRect;
-                write++;
+                Span<int> map = oldCount <= 256
+                    ? stackalloc int[oldCount]
+                    : (rented = ArrayPool<int>.Shared.Rent(oldCount)).AsSpan(0, oldCount);
+                map.Fill(-1);
+                var fresh = *header;
+                fresh.Count = 0;
+                fresh.LiveCount = 0;
+                fresh.Flags = header->Flags & ~TransformHierarchyHeader.HierarchyFlagHasRect;
+                fresh.HierarchyVersion++;
+                AllocFallbackSlab(&fresh, target);
+                int write = 0;
+                for (int read = 0; read < oldCount; read++)
+                {
+                    uint nf = header->NodeFlags[read];
+                    if ((nf & TransformHierarchyHeader.NodeFlagAlive) == 0) continue;
+                    int oldP = header->ParentIdx[read];
+                    int newP = oldP >= 0 && oldP < oldCount ? map[oldP] : -1;
+                    map[read] = write;
+                    fresh.LocalPos[write] = header->LocalPos[read];
+                    fresh.LocalRot[write] = header->LocalRot[read];
+                    fresh.LocalScale[write] = header->LocalScale[read];
+                    fresh.ParentIdx[write] = newP;
+                    fresh.WorldPos[write] = header->WorldPos[read];
+                    fresh.WorldRot[write] = header->WorldRot[read];
+                    fresh.WorldLossyScale[write] = header->WorldLossyScale[read];
+                    fresh.LocalToWorld[write] = header->LocalToWorld[read];
+                    fresh.Versions[write] = header->Versions[read];
+                    fresh.PoseVersions[write] = header->PoseVersions[read];
+                    uint cleaned = nf & ~TransformHierarchyHeader.NodeFlagHasChildren;
+                    fresh.NodeFlags[write] = cleaned;
+                    fresh.InstanceIds[write] = header->InstanceIds[read];
+                    if (newP >= 0) fresh.NodeFlags[newP] |= TransformHierarchyHeader.NodeFlagHasChildren;
+                    if ((cleaned & TransformHierarchyHeader.NodeFlagIsRect) != 0)
+                        fresh.Flags |= TransformHierarchyHeader.HierarchyFlagHasRect;
+                    write++;
+                }
+                fresh.Count = (uint)write;
+                fresh.LiveCount = (uint)write;
+                if (outSlotMap != null)
+                    for (int i = 0; i < oldCount; i++) outSlotMap[i] = map[i];
+                FreeFallbackSlab(header);
+                *header = fresh;
             }
-            fresh.Count = (uint)write;
-            fresh.LiveCount = (uint)write;
-            if (outSlotMap != null)
-                for (int i = 0; i < oldCount; i++) outSlotMap[i] = map[i];
-            FreeFallbackSlab(header);
-            *header = fresh;
+            finally
+            {
+                if (rented != null) ArrayPool<int>.Shared.Return(rented);
+            }
         }
 
         static void FallbackResetForRebuild(TransformHierarchyHeader* header, uint capacity)

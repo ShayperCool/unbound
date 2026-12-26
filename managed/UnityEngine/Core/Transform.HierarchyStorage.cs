@@ -225,8 +225,26 @@ namespace UnityEngine
                 rootHeader = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, targetCap);
                 m_Header = rootHeader;
                 m_Slot = 0;
-                SyncRenderWorldLink();
                 GC.ReRegisterForFinalize(this);
+                if (m_Children.Count == 0 && unkeptCandidates == null)
+                {
+                    // CreateRoot already initialized slot 0 (Count=1, LiveCount=1, ParentIdx[0]=-1, InstanceIds[0]);
+                    // write the root's copied local pose directly to avoid redundant ResetForRebuild + AppendNode FFI.
+                    rootHeader->LocalPos[0] = rootPos;
+                    rootHeader->LocalRot[0] = rootRot;
+                    rootHeader->LocalScale[0] = rootScale;
+                    rootHeader->Versions[0] = rootVer;
+                    rootHeader->PoseVersions[0] = rootPoseVer;
+                    rootHeader->NodeFlags[0] = rootFlags | TransformHierarchyHeader.NodeFlagAlive | TransformHierarchyHeader.NodeFlagWorldDirty;
+                    SyncRenderWorldLink();
+                    if ((rootHeader->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                    {
+                        m_RectHeaderPosDirty = false;
+                        SyncRectLocalPositionToHeader();
+                    }
+                    return;
+                }
+                SyncRenderWorldLink();
             }
 
             // Two-pass detachment: snapshot every child's local fields (and any unkept transforms from

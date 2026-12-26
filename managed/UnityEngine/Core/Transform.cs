@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using Unbound.Runtime;
@@ -412,7 +413,8 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("set_rotation");
                 SyncJobs();
-                localRotation = m_Parent == null ? value : m_Parent.InverseHierarchyRotation(value);
+                m_LocalRotation = NormalizeParentingRotation(m_Parent == null ? value : m_Parent.InverseHierarchyRotation(value));
+                MarkChanged(rectLayoutAffected: false);
             }
         }
 
@@ -551,8 +553,15 @@ namespace UnityEngine
         public void SetPositionAndRotation(Vector3 position, Quaternion rotation)
         {
             MainThreadCheck.Check("SetPositionAndRotation");
-            this.rotation = rotation;
-            this.position = position;
+            SyncJobs();
+            m_LocalRotation = NormalizeParentingRotation(m_Parent == null ? rotation : m_Parent.InverseHierarchyRotation(rotation));
+            if (!IsFinite(position))
+            {
+                MarkChanged(rectLayoutAffected: false);
+                InvalidValue("position", position);
+                return;
+            }
+            SetLocalPosition(m_Parent == null ? position : m_Parent.InverseHierarchyPoint(position));
         }
 
         public void SetLocalPositionAndRotation(Vector3 localPosition, Quaternion localRotation)
@@ -568,14 +577,29 @@ namespace UnityEngine
         public void GetPositionAndRotation(out Vector3 position, out Quaternion rotation)
         {
             MainThreadCheck.Check("GetPositionAndRotation");
-            position = this.position;
-            rotation = this.rotation;
+            SyncJobs();
+            var h = m_Header;
+            if (h != null)
+            {
+                if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) != 0)
+                    EnsureWorld();
+                h = m_Header;
+                position = h->WorldPos[m_Slot];
+                rotation = h->WorldRot[m_Slot];
+                return;
+            }
+            var point = GetLocalPosition();
+            for (var ancestor = m_Parent; ancestor != null; ancestor = ancestor.m_Parent)
+                point = ancestor.TransformLocalPoint(point);
+            position = point;
+            rotation = ComputeDetachedWorldRotation();
         }
 
         public void GetLocalPositionAndRotation(out Vector3 localPosition, out Quaternion localRotation)
         {
             MainThreadCheck.Check("GetLocalPositionAndRotation");
-            localPosition = this.localPosition;
+            SyncJobs();
+            localPosition = GetLocalPosition();
             localRotation = m_LocalRotation;
         }
 
@@ -704,7 +728,7 @@ namespace UnityEngine
 
         internal void QueuePendingDirty()
         {
-            if (m_PendingDirty || m_Destroyed) return;
+            if (!EditorHooks.IsEditorLoaded || m_PendingDirty || m_Destroyed) return;
             if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || EditorHooks.SuppressSetterDirtyDepth > 0 || EditorHooks.Current.IsScriptedImporting) return;
             lock (s_PendingDirtyLock)
             {
@@ -1801,14 +1825,30 @@ namespace UnityEngine
         {
             if (n == null) throw new ArgumentNullException("Name cannot be null");
             MainThreadCheck.Check("FindRelativeTransformWithPath");
+            var remaining = n.AsSpan();
             var current = this;
-            foreach (var part in n.Split('/'))
+            while (remaining.Length > 0)
             {
+                int slash = remaining.IndexOf('/');
+                ReadOnlySpan<char> part;
+                if (slash >= 0)
+                {
+                    part = remaining.Slice(0, slash);
+                    remaining = remaining.Slice(slash + 1);
+                }
+                else
+                {
+                    part = remaining;
+                    remaining = ReadOnlySpan<char>.Empty;
+                }
                 if (part.Length == 0) continue;
                 Transform next = null;
-                foreach (var child in current.m_Children)
+                var children = CollectionsMarshal.AsSpan(current.m_Children);
+                for (int i = 0; i < children.Length; i++)
                 {
-                    if (child.m_GameObject.m_Name == part)
+                    var child = children[i];
+                    var childName = child.m_GameObject.m_Name;
+                    if (childName != null && childName.Length == part.Length && childName.AsSpan().SequenceEqual(part))
                     {
                         next = child;
                         break;
