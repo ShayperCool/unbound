@@ -1,10 +1,12 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 using Unity.Collections;
+using UnityEngine.SceneManagement;
 using PL = UnityEngine.PlayerLoop;
 using Xunit;
 using Xunit.Abstractions;
@@ -856,7 +858,7 @@ namespace UnityEngine.Tests
         // ------------------------------------------------------------------ domain reload cleanup
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static (WeakReference GoRef, WeakReference ColRef, WeakReference BodyRef) RunShortLivedCollisionAndDestroy()
+        static void RunShortLivedCollisionAndDestroy()
         {
             var floor = new GameObject("ReloadFloor");
             floor.transform.position = new Vector3(0f, -0.5f, 0f);
@@ -865,7 +867,7 @@ namespace UnityEngine.Tests
 
             var box = new GameObject("ReloadBox");
             box.transform.position = new Vector3(0f, 0.55f, 0f);
-            var col = box.AddComponent<BoxCollider>();
+            box.AddComponent<BoxCollider>();
             var rb = box.AddComponent<Rigidbody>();
             rb.sleepThreshold = 0f;
             box.AddComponent<StormListener>();
@@ -883,20 +885,24 @@ namespace UnityEngine.Tests
                 Physics.ContactEvent -= handler;
             }
 
-            var refs = (new WeakReference(box), new WeakReference(col), new WeakReference(rb));
             Object.DestroyImmediate(box);
             Object.DestroyImmediate(floor);
             Physics.Simulate(Dt);
-            return refs;
         }
 
         [Fact]
         public void DomainReload_ClearDomainCachesReleasesPooledCollisionAndPairReferences()
         {
-            var (goRef, colRef, bodyRef) = RunShortLivedCollisionAndDestroy();
+            RunShortLivedCollisionAndDestroy();
+
+            var topoField = typeof(PhysicsWorld).GetField("s_ContactTopologyVersion", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(topoField);
+            long topoBefore = (long)topoField.GetValue(null);
 
             // Clear all 3D physics domain caches & pools (as triggered by GameDomain / EditStartupDomainReload).
             PhysicsWorld.ClearDomainCaches();
+
+            Assert.True((long)topoField.GetValue(null) > topoBefore);
 
             var reusedField = typeof(PhysicsWorld).GetField("s_ReusedCollision", BindingFlags.NonPublic | BindingFlags.Static);
             Assert.NotNull(reusedField);
@@ -905,29 +911,21 @@ namespace UnityEngine.Tests
             Assert.Null(reused.m_Body);
             Assert.Null(reused.m_Self);
             Assert.Equal(0, reused.contactCount);
+            Assert.Empty(reused.m_Contacts);
 
             var defaultSpace = PhysicsWorld.DefaultSpace;
             Assert.Empty(defaultSpace.PairSlots);
             Assert.Equal(0, defaultSpace.PairSlotCount);
             Assert.Empty(defaultSpace.FreePairSlots);
+            Assert.Empty(defaultSpace.RetiredPairSlots);
             var callbackTablesField = typeof(PhysicsWorld).GetField("s_CallbackTables", BindingFlags.NonPublic | BindingFlags.Static);
             var deliverPoolField = typeof(PhysicsWorld).GetField("s_DeliverBatchPool", BindingFlags.NonPublic | BindingFlags.Static);
+            var headersField = typeof(PhysicsWorld).GetField("s_ContactEventHeaders", BindingFlags.NonPublic | BindingFlags.Static);
+            var pairsField = typeof(PhysicsWorld).GetField("s_ContactEventPairs", BindingFlags.NonPublic | BindingFlags.Static);
             Assert.Empty((System.Collections.ICollection)callbackTablesField.GetValue(null));
             Assert.Empty((System.Collections.ICollection)deliverPoolField.GetValue(null));
-
-            for (int i = 0; i < 3; i++)
-            {
-                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-                GC.WaitForPendingFinalizers();
-            }
-
-            // Confirm no stale references remain rooted in PhysicsWorld pools (ObjectRegistry/Scene aside, check reused/pools).
-            Assert.Null(reused.m_Collider);
-            Assert.Null(reused.m_Body);
-            Assert.Null(reused.m_Self);
-            GC.KeepAlive(goRef);
-            GC.KeepAlive(colRef);
-            GC.KeepAlive(bodyRef);
+            Assert.Empty((Array)headersField.GetValue(null));
+            Assert.Empty((Array)pairsField.GetValue(null));
 
             // Confirm simulation resumes cleanly at 0 B/f after domain cache clear.
             var scene = BuildStormScene(32, includeRagdolls: false);
@@ -945,6 +943,307 @@ namespace UnityEngine.Tests
                 Physics.Simulate(Dt);
             }
             Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        // ------------------------------------------------------------------ local physics scene unload during callbacks
+
+        sealed class UnloadSceneCallbackReceiver : MonoBehaviour
+        {
+            public int SceneHandle;
+            public string TargetPhase;
+            public int Fired;
+
+            void MaybeUnload(string phase)
+            {
+                if (phase != TargetPhase || Fired > 0) return;
+                Fired++;
+                PhysicsWorld.ReleaseLocal(SceneHandle);
+            }
+
+            void OnCollisionEnter(Collision c) => MaybeUnload("CollisionEnter");
+            void OnCollisionExit(Collision c) => MaybeUnload("CollisionExit");
+            void OnTriggerEnter(Collider other) => MaybeUnload("TriggerEnter");
+        }
+
+        [Theory]
+        [InlineData("CollisionEnter", false)]
+        [InlineData("CollisionEnter", true)]
+        [InlineData("CollisionExit", false)]
+        [InlineData("CollisionExit", true)]
+        [InlineData("TriggerEnter", false)]
+        [InlineData("TriggerEnter", true)]
+        public void ReleaseLocalDuringStepCallbacks_NeverThrowsOrLeaksPairSlots(string phase, bool subscribeContactEvent)
+        {
+            var prevActive = SceneManager.GetActiveScene();
+            var localScene = SceneManager.CreateScene(
+                $"ZeroAllocLocal_{phase}_{subscribeContactEvent}_{Guid.NewGuid():N}",
+                new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            SceneManager.SetActiveScene(localScene);
+            var physics = localScene.GetPhysicsScene();
+            var space = PhysicsWorld.LocalOf(localScene.handle);
+            Assert.NotNull(space);
+
+            bool contactEventRan = false;
+            Physics.ContactEventDelegate handler = (_, __) => contactEventRan = true;
+            if (subscribeContactEvent) Physics.ContactEvent += handler;
+
+            try
+            {
+                // Add two pairs in the local scene so unloading during the first pair's callback
+                // still exercises subsequent snapshot entries and deferred PairSlots cleanup.
+                var floor = new GameObject("LocalFloor");
+                floor.transform.position = new Vector3(0f, -0.5f, 0f);
+                var floorCol = floor.AddComponent<BoxCollider>();
+                floorCol.size = new Vector3(20f, 1f, 20f);
+                floorCol.providesContacts = subscribeContactEvent;
+
+                var boxA = new GameObject("LocalBoxA");
+                boxA.transform.position = new Vector3(0f, 0.5f, 0f);
+                var colA = boxA.AddComponent<BoxCollider>();
+                colA.isTrigger = phase == "TriggerEnter";
+                colA.providesContacts = subscribeContactEvent;
+                var rbA = boxA.AddComponent<Rigidbody>();
+                rbA.sleepThreshold = 0f;
+                var recA = boxA.AddComponent<UnloadSceneCallbackReceiver>();
+                recA.SceneHandle = localScene.handle;
+                recA.TargetPhase = phase;
+
+                var boxB = new GameObject("LocalBoxB");
+                boxB.transform.position = new Vector3(3f, 0.5f, 0f);
+                var colB = boxB.AddComponent<BoxCollider>();
+                colB.providesContacts = subscribeContactEvent;
+                var rbB = boxB.AddComponent<Rigidbody>();
+                rbB.sleepThreshold = 0f;
+                boxB.AddComponent<StormListener>();
+
+                SceneManager.SetActiveScene(prevActive);
+                Physics.reuseCollisionCallbacks = true;
+
+                if (phase == "CollisionExit")
+                {
+                    // Establish contact first, then lift boxA to trigger OnCollisionExit.
+                    for (int i = 0; i < 4; i++) physics.Simulate(Dt);
+                    boxA.transform.position = new Vector3(0f, 10f, 0f);
+                    rbA.position = new Vector3(0f, 10f, 0f);
+                    rbA.linearVelocity = Vector3.zero;
+                    physics.Simulate(Dt);
+                }
+                else
+                {
+                    for (int i = 0; i < 4 && recA.Fired == 0; i++) physics.Simulate(Dt);
+                }
+
+                Assert.Equal(1, recA.Fired);
+                Assert.True(space.Released);
+                Assert.Equal(0, space.ActivePairSnapshots);
+                Assert.Empty(space.PairSlots);
+                Assert.Equal(0, space.PairSlotCount);
+                Assert.Empty(space.RetiredPairSlots);
+                if (subscribeContactEvent && phase != "TriggerEnter")
+                    Assert.True(contactEventRan);
+            }
+            finally
+            {
+                if (subscribeContactEvent) Physics.ContactEvent -= handler;
+                SceneManager.SetActiveScene(prevActive);
+                if (localScene.IsValid()) SceneManager.UnloadSceneAsync(localScene);
+            }
+        }
+
+        // ------------------------------------------------------------------ callback edge cases
+
+        abstract class BasePrivateCollisionReceiver : MonoBehaviour
+        {
+            public int BaseCollisionCalls;
+            public int BaseTriggerCalls;
+            void OnCollisionEnter(Collision c) => BaseCollisionCalls++;
+            void OnTriggerEnter(Collider other) => BaseTriggerCalls++;
+        }
+
+        sealed class DerivedPrivateCollisionReceiver : BasePrivateCollisionReceiver { }
+
+        sealed class ZeroArgCallbackReceiver : MonoBehaviour
+        {
+            public int CollisionCalls;
+            public int TriggerCalls;
+            void OnCollisionEnter() => CollisionCalls++;
+            void OnTriggerEnter() => TriggerCalls++;
+        }
+
+        sealed class DisabledVoidCallbackReceiver : MonoBehaviour
+        {
+            public int CollisionCalls;
+            public int TriggerCalls;
+            void OnCollisionEnter(Collision c) => CollisionCalls++;
+            void OnTriggerEnter(Collider other) => TriggerCalls++;
+        }
+
+        sealed class DisabledCoroutineCallbackReceiver : MonoBehaviour
+        {
+            public int CoroutineSteps;
+
+            IEnumerator OnCollisionEnter(Collision c)
+            {
+                CoroutineSteps++;
+                yield return null;
+                CoroutineSteps++;
+            }
+        }
+
+        sealed class ReuseTogglingCoroutineReceiver : MonoBehaviour
+        {
+            public Collision Captured;
+            public int ContactCountAtCapture;
+            public Collider ColliderAtCapture;
+            public bool CoroutineEntered;
+
+            IEnumerator OnCollisionEnter(Collision c)
+            {
+                CoroutineEntered = true;
+                Captured = c;
+                ContactCountAtCapture = c.contactCount;
+                ColliderAtCapture = c.collider;
+                Physics.reuseCollisionCallbacks = false;
+                yield return null;
+            }
+        }
+
+        [Fact]
+        public void CallbackDispatch_DisabledZeroArgInheritedPrivateAndCoroutineToggle()
+        {
+            var floor = new GameObject("EdgeFloor"); m_Made.Add(floor);
+            floor.transform.position = new Vector3(0f, -0.5f, 0f);
+            floor.AddComponent<BoxCollider>().size = new Vector3(10f, 1f, 10f);
+
+            var box = new GameObject("EdgeBox"); m_Made.Add(box);
+            box.transform.position = new Vector3(0f, 0.5f, 0f);
+            box.AddComponent<BoxCollider>();
+            box.AddComponent<Rigidbody>().sleepThreshold = 0f;
+
+            var disabledVoid = box.AddComponent<DisabledVoidCallbackReceiver>();
+            disabledVoid.enabled = false;
+            var disabledCoroutine = box.AddComponent<DisabledCoroutineCallbackReceiver>();
+            disabledCoroutine.enabled = false;
+            var zeroArgRec = box.AddComponent<ZeroArgCallbackReceiver>();
+            var derivedRec = box.AddComponent<DerivedPrivateCollisionReceiver>();
+            var coroutineRec = box.AddComponent<ReuseTogglingCoroutineReceiver>();
+
+            var zone = new GameObject("EdgeTrigger"); m_Made.Add(zone);
+            zone.transform.position = new Vector3(0f, 0.5f, 0f);
+            zone.AddComponent<BoxCollider>().isTrigger = true;
+
+            Physics.reuseCollisionCallbacks = true;
+            for (int i = 0; i < 4; i++) Physics.Simulate(Dt);
+
+            // Unity delivers collision/trigger callbacks to disabled MonoBehaviours on active GameObjects,
+            // but does not start returned IEnumerator coroutines on disabled behaviours.
+            Assert.True(disabledVoid.CollisionCalls >= 1);
+            Assert.True(disabledVoid.TriggerCalls >= 1);
+            Assert.Equal(0, disabledCoroutine.CoroutineSteps);
+
+            Assert.True(zeroArgRec.CollisionCalls >= 1);
+            Assert.True(zeroArgRec.TriggerCalls >= 1);
+            Assert.True(derivedRec.BaseCollisionCalls >= 1);
+            Assert.True(derivedRec.BaseTriggerCalls >= 1);
+            Assert.True(coroutineRec.CoroutineEntered);
+            Assert.NotNull(coroutineRec.Captured);
+
+            // Subsequent steps with reuse re-enabled must not overwrite the collision captured by the coroutine
+            // right before it toggled reuseCollisionCallbacks = false.
+            Physics.reuseCollisionCallbacks = true;
+            var secondFloor = new GameObject("EdgeSecondFloor"); m_Made.Add(secondFloor);
+            secondFloor.transform.position = new Vector3(0f, 2.0f, 0f);
+            secondFloor.AddComponent<BoxCollider>().size = new Vector3(10f, 1f, 10f);
+            var secondBox = new GameObject("EdgeSecondBox"); m_Made.Add(secondBox);
+            secondBox.transform.position = new Vector3(0f, 3.0f, 0f);
+            secondBox.AddComponent<BoxCollider>();
+            secondBox.AddComponent<Rigidbody>().sleepThreshold = 0f;
+            secondBox.AddComponent<StormListener>();
+
+            for (int i = 0; i < 4; i++) Physics.Simulate(Dt);
+
+            Assert.Equal(coroutineRec.ContactCountAtCapture, coroutineRec.Captured.contactCount);
+            Assert.Same(coroutineRec.ColliderAtCapture, coroutineRec.Captured.collider);
+        }
+
+        sealed class MutatingFirstReceiver : MonoBehaviour
+        {
+            public GameObject DeactivateTarget;
+            public Collider DisableLaterCollider;
+            public int Calls;
+
+            void OnCollisionEnter(Collision c)
+            {
+                Calls++;
+                if (DeactivateTarget != null) DeactivateTarget.SetActive(false);
+                if (DisableLaterCollider != null) DisableLaterCollider.enabled = false;
+            }
+        }
+
+        sealed class CountingCollisionReceiver : MonoBehaviour
+        {
+            public int Calls;
+            void OnCollisionEnter(Collision c) => Calls++;
+        }
+
+        [Fact]
+        public void CallbackMutations_DeactivateParentAndDisableLaterPairCollider()
+        {
+            var prevActive = SceneManager.GetActiveScene();
+            Scene localScene;
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                localScene = SceneManager.CreateScene(
+                    $"ZeroAllocMut_{Guid.NewGuid():N}",
+                    new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+                SceneManager.SetActiveScene(localScene);
+                var floor = new GameObject("MutFloor");
+                floor.transform.position = new Vector3(0f, -0.5f, 0f);
+                floor.AddComponent<BoxCollider>().size = new Vector3(20f, 1f, 20f);
+            }
+            var physics = localScene.GetPhysicsScene();
+            var space = PhysicsWorld.LocalOf(localScene.handle);
+            try
+            {
+                // Pair 1: compound root + child collider where child's script deactivates the
+                // parent Rigidbody GO and disables Pair 2's collider synchronously during OnCollisionEnter
+                // (calling ForgetPairs while ActivePairSnapshots > 0).
+                var parentRoot = new GameObject("MutParent");
+                parentRoot.transform.position = new Vector3(0f, 0.5f, 0f);
+                parentRoot.AddComponent<Rigidbody>().sleepThreshold = 0f;
+                var parentCounter = parentRoot.AddComponent<CountingCollisionReceiver>();
+
+                var child = new GameObject("MutChild");
+                child.transform.SetParent(parentRoot.transform, false);
+                child.AddComponent<BoxCollider>();
+
+                var first = child.AddComponent<MutatingFirstReceiver>();
+
+                // Pair 2: separate box touching the floor in the same step.
+                var laterBox = new GameObject("MutLaterBox");
+                laterBox.transform.position = new Vector3(4f, 0.5f, 0f);
+                var laterCol = laterBox.AddComponent<BoxCollider>();
+                laterBox.AddComponent<Rigidbody>().sleepThreshold = 0f;
+                laterBox.AddComponent<CountingCollisionReceiver>();
+
+                first.DeactivateTarget = parentRoot;
+                first.DisableLaterCollider = laterCol;
+
+                SceneManager.SetActiveScene(prevActive);
+                Physics.reuseCollisionCallbacks = true;
+                for (int i = 0; i < 4 && first.Calls == 0; i++) physics.Simulate(Dt);
+
+                Assert.Equal(1, first.Calls);
+                Assert.Equal(0, parentCounter.Calls);
+                Assert.Equal(0, space.ActivePairSnapshots);
+                Assert.Empty(space.RetiredPairSlots);
+                Assert.False(laterCol.enabled);
+            }
+            finally
+            {
+                SceneManager.SetActiveScene(prevActive);
+                if (localScene.IsValid()) SceneManager.UnloadSceneAsync(localScene);
+            }
         }
     }
 }

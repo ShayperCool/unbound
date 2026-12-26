@@ -375,6 +375,7 @@ namespace UnityEngine
         {
             if (contacts == null) throw new NullReferenceException("Cannot get contacts as the provided list is NULL.");
             contacts.Clear();
+            if (contacts.Capacity < m_ContactCount) contacts.Capacity = m_ContactCount;
             for (int i = 0; i < m_ContactCount; i++) contacts.Add(m_Contacts[i]);
             return m_ContactCount;
         }

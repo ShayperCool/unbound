@@ -379,7 +379,10 @@ namespace Unbound.Runtime
                 if (Retiring(pair.A) || Retiring(pair.B))
                 {
                     if (s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger)))
+                    {
+                        s_Space.PairSlots[slotIdx].Removed = true;
                         ReleasePair(slotIdx);
+                    }
                 }
                 else s_PairOrder[survivors++] = slotIdx;
             }

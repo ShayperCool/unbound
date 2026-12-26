@@ -441,6 +441,45 @@ namespace Unbound.Runtime
             }
             throw new NotSupportedException($"Unsupported AOT script message delegate {typeof(T)} ({argumentTypes.Length} args)");
         }
+
+        internal static Func<MonoBehaviour, object, object> CompileOptionalArgumentCallback(
+            Type type, string name, Type argumentType, Type[] argumentTypes)
+        {
+            var method = Find(type, name, argumentTypes) ?? Find(type, name, Type.EmptyTypes);
+            if (method == null) return null;
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                var invoker = MethodInvoker.Create(method);
+                return method.GetParameters().Length == 1
+                    ? (mb, arg) => invoker.Invoke(mb, arg)
+                    : (mb, _) => invoker.Invoke(mb);
+            }
+            var target = Expression.Parameter(typeof(MonoBehaviour));
+            var argument = Expression.Parameter(typeof(object));
+            var instance = Expression.Convert(target, method.DeclaringType);
+            Expression call = method.GetParameters().Length == 1
+                ? Expression.Call(instance, method, Expression.Convert(argument, argumentType))
+                : Expression.Call(instance, method);
+            Expression body = call.Type == typeof(void)
+                ? Expression.Block(call, Expression.Constant(null, typeof(object)))
+                : Expression.Convert(call, typeof(object));
+            return Expression.Lambda<Func<MonoBehaviour, object, object>>(body, target, argument).Compile();
+        }
+
+        internal static void InvokeCompiledCallback(
+            MonoBehaviour target, Func<MonoBehaviour, object, object> call, string name, object argument)
+        {
+            try
+            {
+                var result = call(target, argument);
+                if (result is IEnumerator routine && target.IsActiveAndEnabledNoThrow)
+                    Coroutines.Start(target, routine, name);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e, target);
+            }
+        }
     }
 
     /// <summary>SendMessage, BroadcastMessage and string-named calls (Invoke, StartCoroutine(string)).</summary>

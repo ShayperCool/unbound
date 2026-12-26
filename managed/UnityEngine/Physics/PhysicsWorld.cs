@@ -1,7 +1,5 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Linq.Expressions;
 using System.Runtime.InteropServices;
 using Unbound.Box3D;
 using UnityEngine;
@@ -528,6 +526,7 @@ namespace Unbound.Runtime
         static void ClearCallbackAndPoolCaches()
         {
             s_CallbackTables.Clear();
+            s_ContactTopologyVersion++;
             s_DeliverBatchPool.Clear();
             s_ContactDeliveries.Clear();
             s_BufferedCollisions.Clear();
@@ -1731,11 +1730,18 @@ namespace Unbound.Runtime
             list.Clear();
             s_PairSnapshotPool.Push(list);
             var space = s_Space;
-            if (space.ActivePairSnapshots > 0 && --space.ActivePairSnapshots == 0 && space.RetiredPairSlots.Count > 0)
+            if (space.ActivePairSnapshots > 0 && --space.ActivePairSnapshots == 0)
             {
-                for (int i = 0; i < space.RetiredPairSlots.Count; i++)
-                    RecyclePair(space, space.RetiredPairSlots[i]);
-                space.RetiredPairSlots.Clear();
+                if (space.Released || space.Orphaned)
+                {
+                    ClearSpacePairs(space);
+                }
+                else if (space.RetiredPairSlots.Count > 0)
+                {
+                    for (int i = 0; i < space.RetiredPairSlots.Count; i++)
+                        RecyclePair(space, space.RetiredPairSlots[i]);
+                    space.RetiredPairSlots.Clear();
+                }
             }
         }
 
@@ -1778,7 +1784,24 @@ namespace Unbound.Runtime
 
         static void ReleaseAllSpacePairs()
         {
-            ClearSpacePairs(s_Space);
+            var space = s_Space;
+            if (space.ActivePairSnapshots > 0)
+            {
+                for (int i = 0; i < space.PairOrder.Count; i++)
+                {
+                    int idx = space.PairOrder[i];
+                    ref var pair = ref space.PairSlots[idx];
+                    if (space.Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger)))
+                    {
+                        pair.Removed = true;
+                        space.RetiredPairSlots.Add(idx);
+                    }
+                }
+                space.Pairs.Clear();
+                space.PairOrder.Clear();
+                return;
+            }
+            ClearSpacePairs(space);
         }
 
         // The arrays borrow SDK reports, never overlaps or the legacy contact map.
@@ -1855,16 +1878,16 @@ namespace Unbound.Runtime
                         (CollisionPairFlags)p.Flags, (CollisionPairEventFlags)p.Events, p.ImpulseSum);
                 }
                 var safety = Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Create();
-                var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headerCount, ref safety);
-                if (s_PairOrder.Count > 0)
-                {
-                    var triggerSnapshot = CheckoutPairSnapshot();
-                    try { Dispatch(triggerSnapshot, triggers: true); }
-                    finally { ReturnPairSnapshot(triggerSnapshot); }
-                }
-                var deliveries = PrepareCollisionMessages();
                 try
                 {
+                    var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headerCount, ref safety);
+                    if (s_PairOrder.Count > 0)
+                    {
+                        var triggerSnapshot = CheckoutPairSnapshot();
+                        try { Dispatch(triggerSnapshot, triggers: true); }
+                        finally { ReturnPairSnapshot(triggerSnapshot); }
+                    }
+                    var deliveries = PrepareCollisionMessages();
                     s_Stepping = true;
                     Physics.SendContactEvent(SceneOf(s_Space), view);
                     for (int i = 0; i < deliveries.Count; i++)
@@ -1876,7 +1899,7 @@ namespace Unbound.Runtime
                 }
                 finally
                 {
-                    deliveries.Clear();
+                    s_ContactDeliveries.Clear();
                     s_BufferedCollisions.Clear();
                     s_BufferedContacts.Clear();
                     s_Stepping = false;
@@ -1917,7 +1940,7 @@ namespace Unbound.Runtime
             CallbackTable table = null;
             for (int m = 0; m < 3; m++)
             {
-                var call = CompileCallback(type, s_CollisionMessages[m], typeof(Collision), s_CollisionArguments);
+                var call = ScriptMessages.CompileOptionalArgumentCallback(type, s_CollisionMessages[m], typeof(Collision), s_CollisionArguments);
                 if (call == null) continue;
                 table ??= new CallbackTable();
                 table.Calls[m] = call;
@@ -1926,36 +1949,13 @@ namespace Unbound.Runtime
             }
             for (int m = 0; m < 3; m++)
             {
-                var call = CompileCallback(type, s_TriggerMessages[m], typeof(Collider), s_TriggerArguments);
+                var call = ScriptMessages.CompileOptionalArgumentCallback(type, s_TriggerMessages[m], typeof(Collider), s_TriggerArguments);
                 if (call == null) continue;
                 table ??= new CallbackTable();
                 table.Calls[3 + m] = call;
                 table.PhaseMask |= 1 << (3 + m);
             }
             return table ?? CallbackTable.Empty;
-        }
-
-        static Func<MonoBehaviour, object, object> CompileCallback(Type type, string name, Type argumentType, Type[] argumentTypes)
-        {
-            var method = ScriptMessages.Find(type, name, argumentTypes) ?? ScriptMessages.Find(type, name, Type.EmptyTypes);
-            if (method == null) return null;
-            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
-            {
-                var invoker = System.Reflection.MethodInvoker.Create(method);
-                return method.GetParameters().Length == 1
-                    ? (mb, arg) => invoker.Invoke(mb, arg)
-                    : (mb, _) => invoker.Invoke(mb);
-            }
-            var target = Expression.Parameter(typeof(MonoBehaviour));
-            var argument = Expression.Parameter(typeof(object));
-            var instance = Expression.Convert(target, method.DeclaringType);
-            Expression call = method.GetParameters().Length == 1
-                ? Expression.Call(instance, method, Expression.Convert(argument, argumentType))
-                : Expression.Call(instance, method);
-            Expression body = call.Type == typeof(void)
-                ? Expression.Block(call, Expression.Constant(null, typeof(object)))
-                : Expression.Convert(call, typeof(object));
-            return Expression.Lambda<Func<MonoBehaviour, object, object>>(body, target, argument).Compile();
         }
 
         static void UpdateContactRequests()
@@ -2106,18 +2106,8 @@ namespace Unbound.Runtime
         static Collision s_ReusedCollision = new Collision();
         static readonly List<ContactPoint> s_CollisionPoints = new List<ContactPoint>(16);
 
-        static void InvokePhysicsReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, object argument)
-        {
-            try
-            {
-                var result = call(mb, argument);
-                if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow) Coroutines.Start(mb, routine, name);
-            }
-            catch (Exception e)
-            {
-                Debug.LogException(e, mb);
-            }
-        }
+        static void InvokePhysicsReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, object argument) =>
+            ScriptMessages.InvokeCompiledCallback(mb, call, name, argument);
 
         static bool CollectReceivers(
             GameObject receiver,
@@ -2346,10 +2336,12 @@ namespace Unbound.Runtime
             s_BufferedContacts.Clear();
             if (s_PairOrder.Count == 0) return deliveries;
             var pairs = CheckoutPairSnapshot();
+            bool anyRemoved = false;
             try
             {
                 for (int i = 0; i < pairs.Count; i++)
                 {
+                    if (s_Space.Released || s_Space.Orphaned) break;
                     int idx = pairs[i];
                     ref var slot = ref s_Space.PairSlots[idx];
                     if (slot.IsTrigger) continue;
@@ -2367,11 +2359,15 @@ namespace Unbound.Runtime
                         Prepare(in pair, Phase.Exit);
                         ref var after = ref s_Space.PairSlots[idx];
                         if (after.Touching == 0 && !after.EnterPending)
-                            RemoveExitedPair(idx);
+                            anyRemoved |= RemoveExitedPair(idx);
                     }
                 }
             }
-            finally { ReturnPairSnapshot(pairs); }
+            finally
+            {
+                if (anyRemoved) CompactPairOrder();
+                ReturnPairSnapshot(pairs);
+            }
             return deliveries;
             void Prepare(in Pair pair, Phase phase)
             {
@@ -2379,9 +2375,11 @@ namespace Unbound.Runtime
                 Side(in pair, pair.B, pair.A, true);
                 void Side(in Pair p, Collider self, Collider other, bool flip)
                 {
+                    if (self.m_Destroyed && phase != Phase.Exit) return;
                     var go = self.m_GameObject;
                     if (go == null || go.m_Destroyed || !go.activeInHierarchy) return;
-                    var bodyGo = self.AttachedBody?.m_GameObject;
+                    var body = self.AttachedBody;
+                    var bodyGo = body != null && !body.m_Destroyed ? body.m_GameObject : null;
                     bool ownReceiver = ReceivesColliderMessages(self) && HasCollisionPhaseReceiver(go, phase);
                     bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && HasCollisionPhaseReceiver(bodyGo, phase);
                     if (!ownReceiver && !bodyReceiver) return;
@@ -2652,6 +2650,7 @@ namespace Unbound.Runtime
             internal bool IsTrigger;
             internal bool EnterPending, ExitPending;
             internal bool ContactStayReported;
+            internal bool Removed;
             /// <summary>B's velocity relative to A's before the step that made them touch.</summary>
             internal Vector3 EnterRelativeVelocity;
         }
@@ -2678,27 +2677,54 @@ namespace Unbound.Runtime
 
         static EventPairKey EventKey(Collider a, Collider b, bool trigger) => new EventPairKey(a, b, trigger);
 
-        static void RemoveExitedPair(int idx)
+        static bool RemoveExitedPair(int idx)
         {
-            var pair = s_Space.PairSlots[idx];
-            if (s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger)))
+            ref var pair = ref s_Space.PairSlots[idx];
+            if (!s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger))) return false;
+            pair.Removed = true;
+            ReleasePair(idx);
+            return true;
+        }
+
+        static void CompactPairOrder()
+        {
+            var order = s_PairOrder;
+            if (order.Count == 0) return;
+            var slots = s_Space.PairSlots;
+            int survivors = 0;
+            for (int i = 0; i < order.Count; i++)
             {
-                s_PairOrder.Remove(idx);
-                ReleasePair(idx);
+                int idx = order[i];
+                if (!slots[idx].Removed) order[survivors++] = idx;
             }
+            if (survivors < order.Count)
+                order.RemoveRange(survivors, order.Count - survivors);
         }
 
         static void ForgetPairs(Collider c)
         {
-            for (int i = s_PairOrder.Count - 1; i >= 0; i--)
+            var order = s_PairOrder;
+            var slots = s_Space.PairSlots;
+            int survivors = 0;
+            for (int i = 0; i < order.Count; i++)
             {
-                int idx = s_PairOrder[i];
-                var p = s_Space.PairSlots[idx];
-                if (!ReferenceEquals(p.A, c) && !ReferenceEquals(p.B, c)) continue;
-                bool removed = s_Pairs.Remove(EventKey(p.A, p.B, p.IsTrigger));
-                s_PairOrder.RemoveAt(i);
-                if (removed) ReleasePair(idx);
+                int idx = order[i];
+                ref var p = ref slots[idx];
+                if (ReferenceEquals(p.A, c) || ReferenceEquals(p.B, c))
+                {
+                    if (s_Pairs.Remove(EventKey(p.A, p.B, p.IsTrigger)))
+                    {
+                        p.Removed = true;
+                        ReleasePair(idx);
+                    }
+                }
+                else
+                {
+                    order[survivors++] = idx;
+                }
             }
+            if (survivors < order.Count)
+                order.RemoveRange(survivors, order.Count - survivors);
         }
 
         static int ReadEvents(B3.Events kind)
@@ -2823,31 +2849,40 @@ namespace Unbound.Runtime
 
         static void Dispatch(List<int> pairs, bool triggers)
         {
-            for (int i = 0; i < pairs.Count; i++)
+            bool anyRemoved = false;
+            try
             {
-                int idx = pairs[i];
-                ref var slot = ref s_Space.PairSlots[idx];
-                if (slot.IsTrigger != triggers) continue;
-                bool enter = slot.EnterPending, exit = slot.ExitPending;
-                // Unity sends trigger Stay for every overlapping simulation, including Enter
-                // and sleeping pairs. Snapshot before callbacks: disabling a collider during
-                // Enter does not retract this simulation's already recorded Stay.
-                bool stay = !exit && slot.Touching > 0 && (slot.IsTrigger || (!enter &&
-                    (IsAwake(slot.A) || IsAwake(slot.B) ||
-                     (!IsDynamic(slot.A) && !IsDynamic(slot.B) && slot.ContactStayReported))));
-                slot.EnterPending = false;
-                slot.ExitPending = false;
-                if (!enter && !stay && !exit) continue;
-                var pair = slot;
-                if (enter) Send(in pair, Phase.Enter);
-                if (stay) Send(in pair, Phase.Stay);
-                if (exit)
+                for (int i = 0; i < pairs.Count; i++)
                 {
-                    Send(in pair, Phase.Exit);
-                    ref var after = ref s_Space.PairSlots[idx];
-                    if (after.Touching == 0 && !after.EnterPending)
-                        RemoveExitedPair(idx);
+                    if (s_Space.Released || s_Space.Orphaned) break;
+                    int idx = pairs[i];
+                    ref var slot = ref s_Space.PairSlots[idx];
+                    if (slot.IsTrigger != triggers) continue;
+                    bool enter = slot.EnterPending, exit = slot.ExitPending;
+                    // Unity sends trigger Stay for every overlapping simulation, including Enter
+                    // and sleeping pairs. Snapshot before callbacks: disabling a collider during
+                    // Enter does not retract this simulation's already recorded Stay.
+                    bool stay = !exit && slot.Touching > 0 && (slot.IsTrigger || (!enter &&
+                        (IsAwake(slot.A) || IsAwake(slot.B) ||
+                         (!IsDynamic(slot.A) && !IsDynamic(slot.B) && slot.ContactStayReported))));
+                    slot.EnterPending = false;
+                    slot.ExitPending = false;
+                    if (!enter && !stay && !exit) continue;
+                    var pair = slot;
+                    if (enter) Send(in pair, Phase.Enter);
+                    if (stay && !s_Space.Released && !s_Space.Orphaned) Send(in pair, Phase.Stay);
+                    if (exit)
+                    {
+                        if (!s_Space.Released && !s_Space.Orphaned) Send(in pair, Phase.Exit);
+                        ref var after = ref s_Space.PairSlots[idx];
+                        if (after.Touching == 0 && !after.EnterPending)
+                            anyRemoved |= RemoveExitedPair(idx);
+                    }
                 }
+            }
+            finally
+            {
+                if (anyRemoved) CompactPairOrder();
             }
         }
 
@@ -2880,7 +2915,8 @@ namespace Unbound.Runtime
                 bool reusable = Physics.s_ReuseCollisionCallbacks;
                 var collision = MakeCollision(in pair, self, other, phase, flip);
                 if (ownReceiver) DeliverCollision(go, phase, collision, reusable);
-                if (bodyReceiver) DeliverCollision(bodyGo, phase, collision, reusable);
+                if (bodyReceiver && Physics.s_InvokeCollisionCallbacks && !bodyGo.m_Destroyed && bodyGo.activeInHierarchy)
+                    DeliverCollision(bodyGo, phase, collision, reusable);
             }
         }
 
