@@ -338,7 +338,7 @@ impl ShaderCompiler {
         self.preprocess_runs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let includes = &self.settings.includes;
-        let include_cache = &self.include_cache;
+        let include_cache = self.shared.includes();
         let root = program.file.parent();
         let replay = defines.iter().any(|(k, _)| k == MESH_INSTANCE_REPLAY);
         let tracked = std::cell::RefCell::new(deps);

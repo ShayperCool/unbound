@@ -6149,3 +6149,218 @@ float4 frag(v2f i) : SV_Target {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn unused_keywords_and_shared_vertex_stage_deduplicate_glslang_and_fit() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_shader_stage_dedup_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let prog = Program {
+        file: dir.join("DedupTest.shader"),
+        source: r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ UNUSED_A UNUSED_B
+#pragma multi_compile _ FRAG_ALT
+
+struct appdata { float4 pos : POSITION; };
+struct v2f { float4 pos : SV_POSITION; };
+
+v2f vert(appdata v) {
+    v2f o;
+    o.pos = v.pos;
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target {
+#if defined(SHADER_STAGE_FRAGMENT) && defined(FRAG_ALT)
+    return float4(0.25, 0.5, 0.75, 1.0);
+#else
+    return float4(1.0, 0.0, 0.0, 1.0);
+#endif
+}
+"#
+        .into(),
+        cg: false,
+        light_mode: None,
+    };
+
+    let make_settings = || Settings {
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let combos: &[(&[&str], &[&str])] = &[
+        (&[], &[]),
+        (&["UNUSED_A"], &["UNUSED_A"]),
+        (&["UNUSED_B"], &["UNUSED_B"]),
+        (&["FRAG_ALT"], &["FRAG_ALT"]),
+        (&["FRAG_ALT", "UNUSED_A"], &["FRAG_ALT", "UNUSED_A"]),
+        (&["FRAG_ALT", "UNUSED_B"], &["FRAG_ALT", "UNUSED_B"]),
+    ];
+
+    let mut compiler = ShaderCompiler::new(make_settings()).unwrap();
+    let mut results = Vec::new();
+    for &(input, expected_kw) in combos {
+        let kws: Vec<String> = input.iter().map(|s| (*s).into()).collect();
+        let compiled = compiler.compile(&prog, &kws, true).unwrap();
+        let expected: Vec<String> = expected_kw.iter().map(|s| (*s).into()).collect();
+        assert_eq!(
+            compiled.keywords, expected,
+            "compiled.keywords must preserve exact selected keywords even on content-cache hit"
+        );
+        results.push(compiled);
+    }
+
+    // 6 keyword combinations -> only 2 distinct preprocessed fragment shaders and 1 shared vertex:
+    // glslang must run 3 times (1 vertex + 2 fragments), and naga fit must run 2 times.
+    assert_eq!(
+        compiler.fit_runs(),
+        2,
+        "expected 2 naga fit runs across 6 variants"
+    );
+    assert_eq!(
+        compiler.glslang_runs(),
+        3,
+        "expected 3 glslang stage runs (1 shared vertex + 2 distinct fragments)"
+    );
+
+    // Unused keyword variants emit identical WGSL, while the referenced keyword control differs.
+    assert_eq!(results[0].vertex, results[3].vertex);
+    assert_eq!(results[0].fragment, results[1].fragment);
+    assert_eq!(results[0].fragment, results[2].fragment);
+    assert_ne!(results[0].fragment, results[3].fragment);
+    assert_eq!(results[3].fragment, results[4].fragment);
+    assert_eq!(results[3].fragment, results[5].fragment);
+
+    // Warm disk cache hit on a brand-new compiler must still restore exact `compiled.keywords`
+    // for every unused-keyword variant without re-running glslang or fit.
+    let mut warm = ShaderCompiler::new(make_settings()).unwrap();
+    for &(input, expected_kw) in combos {
+        let kws: Vec<String> = input.iter().map(|s| (*s).into()).collect();
+        let compiled = warm.compile(&prog, &kws, true).unwrap();
+        let expected: Vec<String> = expected_kw.iter().map(|s| (*s).into()).collect();
+        assert_eq!(compiled.keywords, expected);
+    }
+    assert_eq!(warm.glslang_runs(), 0);
+    assert_eq!(warm.fit_runs(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_shader_cache_deduplicates_across_compilers_and_compute_with_include_control() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_shared_cache_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Keyword `INC_ACTIVE` is referenced ONLY inside this `#include`d file (never in the main
+    // shader body) so content-addressed post-preprocess caching MUST distinguish it.
+    std::fs::write(
+        dir.join("ColorBranch.hlsl"),
+        "#ifdef INC_ACTIVE\n#define BRANCH_COL float4(0.0, 1.0, 0.0, 1.0)\n#else\n#define BRANCH_COL float4(0.0, 0.0, 1.0, 1.0)\n#endif\n",
+    )
+    .unwrap();
+
+    let prog = Program {
+        file: dir.join("IncControl.shader"),
+        source: r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ INC_ACTIVE
+#pragma multi_compile _ INC_UNUSED_1 INC_UNUSED_2
+#include "ColorBranch.hlsl"
+float4 vert(float4 pos : POSITION) : SV_POSITION { return pos; }
+float4 frag() : SV_Target { return BRANCH_COL; }
+"#
+        .into(),
+        cg: false,
+        light_mode: None,
+    };
+
+    let settings = Settings {
+        includes: Includes {
+            project: dir.clone(),
+            packages: Vec::new(),
+            cg_includes: None,
+        },
+        ..Default::default()
+    };
+
+    let shared = SharedShaderCache::new();
+    let mut c1 = ShaderCompiler::with_shared_cache(settings.clone(), shared.clone()).unwrap();
+    let mut c2 = ShaderCompiler::with_shared_cache(settings.clone(), shared.clone()).unwrap();
+
+    let v_base = c1.compile(&prog, &[], true).unwrap();
+    let v_unused = c2.compile(&prog, &["INC_UNUSED_1".into()], true).unwrap();
+    let v_active = c2.compile(&prog, &["INC_ACTIVE".into()], true).unwrap();
+    let v_active_unused = c1
+        .compile(&prog, &["INC_ACTIVE".into(), "INC_UNUSED_2".into()], true)
+        .unwrap();
+
+    assert_eq!(v_base.keywords, Vec::<String>::new());
+    assert_eq!(v_unused.keywords, vec!["INC_UNUSED_1"]);
+    assert_eq!(v_active.keywords, vec!["INC_ACTIVE"]);
+    assert_eq!(v_active_unused.keywords, vec!["INC_ACTIVE", "INC_UNUSED_2"]);
+
+    assert_eq!(v_base.fragment, v_unused.fragment);
+    assert_ne!(
+        v_base.fragment, v_active.fragment,
+        "keyword referenced only inside #include must produce distinct fragment WGSL"
+    );
+    assert_eq!(v_base.vertex, v_active.vertex);
+    assert_eq!(v_active.fragment, v_active_unused.fragment);
+    assert_eq!(shared.fit_runs(), 2);
+    assert_eq!(shared.glslang_runs(), 4);
+
+    // Compute kernels also deduplicate unused keywords via SharedShaderCache while preserving
+    // distinct `compiled.keywords`.
+    let compute_prog = compute::ComputeProgram {
+        file: dir.join("Dedup.compute"),
+        source: r#"
+#pragma kernel CSMain
+#pragma multi_compile _ CK_UNUSED_A CK_UNUSED_B
+RWStructuredBuffer<float> _Out;
+[numthreads(4, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    _Out[id.x] = 1.0;
+}
+"#
+        .into(),
+    };
+    let k0 = c1
+        .compile_kernel(&compute_prog, "CSMain", &[], &[])
+        .unwrap();
+    let k1 = c2
+        .compile_kernel(&compute_prog, "CSMain", &["CK_UNUSED_A".into()], &[])
+        .unwrap();
+    let k2 = c1
+        .compile_kernel(&compute_prog, "CSMain", &["CK_UNUSED_B".into()], &[])
+        .unwrap();
+    assert_eq!(k0.keywords, Vec::<String>::new());
+    assert_eq!(k1.keywords, vec!["CK_UNUSED_A"]);
+    assert_eq!(k2.keywords, vec!["CK_UNUSED_B"]);
+    assert_eq!(k0.wgsl, k1.wgsl);
+    assert_eq!(k0.wgsl, k2.wgsl);
+    assert_eq!(shared.fit_runs(), 3, "compute kernel should fit only once");
+    assert_eq!(
+        shared.glslang_runs(),
+        5,
+        "compute kernel should invoke glslang only once"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

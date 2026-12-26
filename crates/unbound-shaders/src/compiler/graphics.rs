@@ -34,6 +34,18 @@ fn graphics_memory_key(
     out
 }
 
+/// Materializes a [`Compiled`] handle with `selected` stamped into `compiled.keywords`, reusing
+/// the `Arc` directly when the keywords already match.
+fn with_selected_keywords(compiled: Arc<Compiled>, selected: Vec<String>) -> Arc<Compiled> {
+    if compiled.keywords == selected {
+        compiled
+    } else {
+        let mut cloned = (*compiled).clone();
+        cloned.keywords = selected;
+        Arc::new(cloned)
+    }
+}
+
 impl ShaderCompiler {
     /// The variant of `program` a material with `keywords` enabled draws with.
     pub fn compile(
@@ -168,10 +180,11 @@ impl ShaderCompiler {
                         .filter(|idx| self.file_hashes.deps_valid(&idx.deps))
                 });
             if let Some(index) = hit
-                && let Some(compiled) = precache::read_json::<Compiled>(
+                && let Some(mut compiled) = precache::read_json::<Compiled>(
                     &dir.join(format!("{}.json", index.compiled_hash)),
                 )
             {
+                compiled.keywords = selected.clone();
                 if compiled.framebuffer_fetch != 0
                     && self
                         .warned
@@ -423,12 +436,13 @@ impl ShaderCompiler {
             None
         };
 
-        let hash = {
+        let content_hash = {
             let mut h = cache_key_hasher();
-            h.update(b"native-sampler-lod-bias-v1");
+            h.update(b"native-sampler-lod-bias-v2");
             // The device's clip space is fitted after compiling.
             h.update(self.settings.device.name().as_bytes());
             h.update(&[self.settings.opengl_shading_language as u8]);
+            h.update(&framebuffer_fetch.to_le_bytes());
             for part in [
                 vertex_source.as_str(),
                 hull_pp.as_ref().map_or("", |p| p.text.as_str()),
@@ -444,8 +458,15 @@ impl ShaderCompiler {
                 h.update(&(part.len() as u64).to_le_bytes());
                 h.update(part.as_bytes());
             }
-            h.update(selected.join(" ").as_bytes());
-            h.update(instanced_properties.join(" ").as_bytes());
+            // Note: `selected` keywords are intentionally omitted from the content hash because
+            // preprocessing has already expanded every `#if`/`defined(...)` branch; `keywords` is
+            // stamped onto the returned `Compiled` after cache lookup so unused keyword variants
+            // share one glslang + naga compile.
+            h.update(&(instanced_properties.len() as u64).to_le_bytes());
+            for prop in &instanced_properties {
+                h.update(&(prop.len() as u64).to_le_bytes());
+                h.update(prop.as_bytes());
+            }
             h.update(format!("{mesh_instance_stride:?}/{mesh_instance_uniform_scaling}/{mesh_instance_max_count:?}").as_bytes());
             h.update(&(effective_uav_formats.len() as u64).to_le_bytes());
             for (reg, fmt) in &effective_uav_formats {
@@ -453,18 +474,44 @@ impl ShaderCompiler {
                 h.update(&(fmt.len() as u64).to_le_bytes());
                 h.update(fmt.as_bytes());
             }
-            h.finalize().to_hex().to_string()
+            h.finalize()
         };
+        let content_hash_bytes = *content_hash.as_bytes();
+        let hash = content_hash.to_hex().to_string();
         let index_path = if has_rw_texture && !uav_formats.is_empty() {
             uav_pre_path.as_deref()
         } else {
             empty_pre_path.as_deref()
         };
         let cached = cache_dir.as_ref().map(|d| d.join(format!("{hash}.json")));
+        if let Some(shared_hit) = self.shared.get_graphics(&content_hash_bytes) {
+            let compiled = with_selected_keywords(shared_hit, selected);
+            if let Some(path) = &cached
+                && let Some(pre) = index_path
+            {
+                let disk_ready = path.exists() || precache::write_json(path, compiled.as_ref());
+                if disk_ready {
+                    precache::write_json(
+                        pre,
+                        &precache::CachedGraphicsIndex {
+                            deps: deps.into_deps(),
+                            compiled_hash: hash,
+                            has_rw_texture,
+                        },
+                    );
+                }
+            }
+            if let Some(ek) = effective_key {
+                self.memory.insert(ek, compiled.clone());
+            }
+            self.memory.insert(key, compiled.clone());
+            return Ok(compiled);
+        }
         if let Some(path) = &cached
             && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(compiled) = serde_json::from_str::<Compiled>(&text)
+            && let Ok(mut compiled) = serde_json::from_str::<Compiled>(&text)
         {
+            compiled.keywords = selected;
             if let Some(pre) = index_path {
                 precache::write_json(
                     pre,
@@ -476,6 +523,8 @@ impl ShaderCompiler {
                 );
             }
             let compiled = Arc::new(compiled);
+            self.shared
+                .insert_graphics(content_hash_bytes, compiled.clone());
             if let Some(ek) = effective_key {
                 self.memory.insert(ek, compiled.clone());
             }
@@ -547,12 +596,13 @@ impl ShaderCompiler {
                 all_uav_regs.extend(uav_registers(&pp.text));
             }
             all_uav_regs.extend(uav_registers(&fragment_source));
+            self.shared.record_fit_run();
             stages::fit_stages(
-                (&vertex_spv, &vertex_entry),
+                (vertex_spv.as_slice(), &vertex_entry),
                 hull_spv.as_ref().map(|(w, e, s)| (w.as_slice(), *e, *s)),
                 domain_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
                 geometry_spv.as_ref().map(|(w, e)| (w.as_slice(), *e)),
-                (&fragment_spv, &fragment_entry),
+                (fragment_spv.as_slice(), &fragment_entry),
                 &all_uav_regs,
                 &effective_uav_formats,
                 self.settings.device.named_samplers(),
@@ -579,9 +629,10 @@ impl ShaderCompiler {
             );
             let vertex_spv = vertex_spv?;
             let fragment_spv = fragment_spv?;
+            self.shared.record_fit_run();
             fit::fit(
-                &vertex_spv,
-                &fragment_spv,
+                vertex_spv.as_slice(),
+                fragment_spv.as_slice(),
                 &uav_registers(&fragment_source),
                 &effective_uav_formats,
                 fit::ClipSpace::of(self.settings.device.conventions()),
@@ -609,6 +660,8 @@ impl ShaderCompiler {
             );
         }
         let compiled = Arc::new(compiled);
+        self.shared
+            .insert_graphics(content_hash_bytes, compiled.clone());
         if let Some(ek) = effective_key {
             self.memory.insert(ek, compiled.clone());
         }

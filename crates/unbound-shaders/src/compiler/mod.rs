@@ -8,12 +8,15 @@ mod glslang;
 mod graphics;
 mod pragmas;
 mod preprocess;
+mod shared_cache;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use fxc_decls::is_ident_byte;
 pub(crate) use fxc_globals::{function_bodies, identifier_uses};
+pub use shared_cache::SharedShaderCache;
+pub(crate) use shared_cache::{StageSpvKey, settings_fingerprint};
 
 #[cfg(test)]
 pub(crate) use fxc_decls::{

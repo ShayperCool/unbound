@@ -9,35 +9,16 @@ fn kernel_cache_key_separates_its_fields() {
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect()
     };
-    let keys = |words: &[&str]| -> Vec<String> { words.iter().map(|w| w.to_string()).collect() };
     // Field boundaries move without the bytes changing: every key must differ.
-    let a = kernel_cache_key(
-        "s",
-        "CSMain",
-        &keys(&[]),
-        &rw(&[("ab", "Rgba8Unorm")]),
-        false,
-    );
-    let b = kernel_cache_key(
-        "s",
-        "CSMain",
-        &keys(&[]),
-        &rw(&[("a", "bRgba8Unorm")]),
-        false,
-    );
-    let c = kernel_cache_key(
-        "s",
-        "CSMai",
-        &keys(&[]),
-        &rw(&[("nab", "Rgba8Unorm")]),
-        false,
-    );
-    let d = kernel_cache_key("s", "CSMain", &keys(&["A B"]), &rw(&[]), false);
-    let e = kernel_cache_key("s", "CSMain", &keys(&["A", "B"]), &rw(&[]), false);
+    let a = kernel_cache_key("s", "CSMain", &rw(&[("ab", "Rgba8Unorm")]), false);
+    let b = kernel_cache_key("s", "CSMain", &rw(&[("a", "bRgba8Unorm")]), false);
+    let c = kernel_cache_key("s", "CSMai", &rw(&[("nab", "Rgba8Unorm")]), false);
+    let d = kernel_cache_key("sCS", "Main", &rw(&[]), false);
+    let e = kernel_cache_key("s", "CSMain", &rw(&[]), false);
     // A kernel compiled for OpenGL's shading language is cached apart.
     assert_ne!(
-        kernel_cache_key("s", "CSMain", &keys(&[]), &rw(&[]), false),
-        kernel_cache_key("s", "CSMain", &keys(&[]), &rw(&[]), true)
+        kernel_cache_key("s", "CSMain", &rw(&[]), false),
+        kernel_cache_key("s", "CSMain", &rw(&[]), true)
     );
     let all = [&a, &b, &c, &d, &e];
     for (i, x) in all.iter().enumerate() {
@@ -47,13 +28,7 @@ fn kernel_cache_key_separates_its_fields() {
     }
     assert_eq!(
         a,
-        kernel_cache_key(
-            "s",
-            "CSMain",
-            &keys(&[]),
-            &rw(&[("ab", "Rgba8Unorm")]),
-            false
-        )
+        kernel_cache_key("s", "CSMain", &rw(&[("ab", "Rgba8Unorm")]), false)
     );
 }
 

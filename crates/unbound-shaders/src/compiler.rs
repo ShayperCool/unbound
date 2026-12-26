@@ -3,8 +3,11 @@
 #[path = "compiler/mod.rs"]
 mod compiler;
 
+pub use compiler::SharedShaderCache;
+
 pub struct ShaderCompiler {
     settings: Settings,
+    settings_fp: [u8; 16],
     compiler: shaderc::Compiler,
     /// Compiled variants keyed by 128-bit BLAKE3 hash of
     /// `(program.content_hash(), selected_keywords, linear, sorted_uav_formats)`.
@@ -27,7 +30,7 @@ pub struct ShaderCompiler {
         Arc<compute::CompiledKernel>,
     >,
     file_hashes: precache::FileHashCache,
-    include_cache: precache::IncludeCache,
+    shared: SharedShaderCache,
     /// Number of HLSL preprocessing runs performed by this compiler instance.
     preprocess_runs: std::sync::atomic::AtomicUsize,
     /// The shader files and requirement names warned of ([`ShaderCompiler::pragmas`]): each
@@ -40,12 +43,23 @@ pub struct ShaderCompiler {
 impl ShaderCompiler {
     /// A compiler; its cache entries go to the directory of this compiler's format and
     /// identity below `settings.cache_dir` ([`unbound_source_identity::keyed_dir`]).
-    pub fn new(mut settings: Settings) -> Result<ShaderCompiler> {
+    pub fn new(settings: Settings) -> Result<ShaderCompiler> {
+        Self::with_shared_cache(settings, SharedShaderCache::new())
+    }
+
+    /// Like [`Self::new`], sharing parsed `#include` files, discovered pragmas, stage SPIR-V
+    /// binaries, and content-addressed compiled variants with other worker compilers via `shared`.
+    pub fn with_shared_cache(
+        mut settings: Settings,
+        shared: SharedShaderCache,
+    ) -> Result<ShaderCompiler> {
+        let settings_fp = compiler::settings_fingerprint(&settings);
         settings.cache_dir = settings
             .cache_dir
             .map(|dir| unbound_source_identity::keyed_dir(&dir, FORMAT_VERSION, COMPILER));
         Ok(ShaderCompiler {
             settings,
+            settings_fp,
             compiler: shaderc::Compiler::new().context("starting glslang (shaderc)")?,
             memory: HashMap::new(),
             pragmas: HashMap::new(),
@@ -55,17 +69,32 @@ impl ShaderCompiler {
             compute_workgroup_sizes: HashMap::new(),
             compute_memory: HashMap::new(),
             file_hashes: precache::FileHashCache::default(),
-            include_cache: precache::IncludeCache::default(),
+            shared,
             preprocess_runs: std::sync::atomic::AtomicUsize::new(0),
             warned: HashSet::new(),
             claimed: false,
         })
     }
 
+    /// Returns the shared cache backing this compiler.
+    pub fn shared_cache(&self) -> &SharedShaderCache {
+        &self.shared
+    }
+
     /// Number of HLSL preprocessing runs performed by this compiler instance.
     pub fn preprocess_runs(&self) -> usize {
         self.preprocess_runs
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of `shaderc` (glslang) stage compilations performed on stage-cache misses.
+    pub fn glslang_runs(&self) -> usize {
+        self.shared.glslang_runs()
+    }
+
+    /// Number of `naga` fit passes performed on content-cache misses.
+    pub fn fit_runs(&self) -> usize {
+        self.shared.fit_runs()
     }
 
     /// Clears all in-memory compiled program, pragma, include, and file-hash caches so modified
@@ -79,7 +108,7 @@ impl ShaderCompiler {
         self.compute_workgroup_sizes.clear();
         self.compute_memory.clear();
         self.file_hashes.clear();
-        self.include_cache.clear();
+        self.shared.clear();
         self.warned.clear();
     }
 

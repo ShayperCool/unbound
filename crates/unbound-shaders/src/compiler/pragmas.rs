@@ -28,6 +28,11 @@ impl ShaderCompiler {
         if self.pragmas.contains_key(&key) {
             return Ok(());
         }
+        if let Some(shared_pragmas) = self.shared.get_pragmas(self.settings_fp, prog_hash, linear) {
+            self.warn_left_out(&program.file, &shared_pragmas.requirements.unknown);
+            self.pragmas.insert(key, shared_pragmas);
+            return Ok(());
+        }
         let pre_path = self.cache_dir().map(|dir| {
             let pre_key = precache::pragmas_key(&self.settings, program, linear);
             dir.join(format!("p-{pre_key}.json"))
@@ -37,6 +42,8 @@ impl ShaderCompiler {
             && self.file_hashes.deps_valid(&cached.deps)
         {
             self.warn_left_out(&program.file, &cached.pragmas.requirements.unknown);
+            self.shared
+                .insert_pragmas(self.settings_fp, prog_hash, linear, cached.pragmas.clone());
             self.pragmas.insert(key, cached.pragmas);
             return Ok(());
         }
@@ -81,6 +88,8 @@ impl ShaderCompiler {
             pragmas.surface = Some(words);
         }
         self.warn_left_out(&program.file, &pragmas.requirements.unknown);
+        self.shared
+            .insert_pragmas(self.settings_fp, key.0, key.1, pragmas.clone());
         self.pragmas.insert(key, pragmas.clone());
         Ok(pragmas)
     }

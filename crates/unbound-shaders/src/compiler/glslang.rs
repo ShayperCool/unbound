@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use super::StageSpvKey;
 use super::fxc_decls::{fxc_compatible_detail, is_ident_byte};
 use crate::{
     Context, Path, Result, ShaderCompiler, anyhow, inout_parameters, matrix_casts,
@@ -14,7 +16,7 @@ impl ShaderCompiler {
         kind: shaderc::ShaderKind,
         entry: &str,
         file: &Path,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Arc<Vec<u32>>> {
         self.glslang_stage(source, kind, entry, file, false)
     }
 
@@ -25,7 +27,12 @@ impl ShaderCompiler {
         entry: &str,
         file: &Path,
         opengl_spv: bool,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<Arc<Vec<u32>>> {
+        let stage_key = StageSpvKey::new(kind, opengl_spv, entry, source);
+        if let Some(cached) = self.shared.get_stage_spv(&stage_key) {
+            return Ok(cached);
+        }
+        self.shared.record_glslang_run();
         let mut o = shaderc::CompileOptions::new().context("glslang options")?;
         o.set_source_language(shaderc::SourceLanguage::HLSL);
         o.set_auto_bind_uniforms(true);
@@ -147,7 +154,9 @@ impl ShaderCompiler {
                     .or_else(|e| handle_fixed_error(&fixed_bools.text, e))?,
             }
         };
-        Ok(artifact.as_binary().to_vec())
+        let spv = Arc::new(artifact.as_binary().to_vec());
+        self.shared.insert_stage_spv(stage_key, spv.clone());
+        Ok(spv)
     }
 }
 

@@ -105,6 +105,10 @@ impl ShaderCompiler {
         if let Some(hit) = self.compute_pragmas.get(program) {
             return Ok(hit.clone());
         }
+        if let Some(entry) = self.shared.get_compute_pragmas(self.settings_fp, program) {
+            self.compute_pragmas.insert(program.clone(), entry.clone());
+            return Ok(entry);
+        }
         let pre_path = self.cache_dir().map(|dir| {
             let pre_key = crate::precache::compute_pragmas_key(&self.settings, program);
             dir.join(format!("cp-{pre_key}.json"))
@@ -115,6 +119,8 @@ impl ShaderCompiler {
             && self.file_hashes.deps_valid(&cached.deps)
         {
             let entry = (cached.pragmas, cached.deps);
+            self.shared
+                .insert_compute_pragmas(self.settings_fp, program.clone(), entry.clone());
             self.compute_pragmas.insert(program.clone(), entry.clone());
             return Ok(entry);
         }
@@ -141,6 +147,8 @@ impl ShaderCompiler {
             );
         }
         let entry = (pragmas, deps);
+        self.shared
+            .insert_compute_pragmas(self.settings_fp, program.clone(), entry.clone());
         self.compute_pragmas.insert(program.clone(), entry.clone());
         Ok(entry)
     }
@@ -308,10 +316,11 @@ impl ShaderCompiler {
             && let Some(index) =
                 crate::precache::read_json::<crate::precache::CachedComputeIndex>(path)
             && self.file_hashes.deps_valid(&index.deps)
-            && let Some(compiled) = crate::precache::read_json::<CompiledKernel>(
+            && let Some(mut compiled) = crate::precache::read_json::<CompiledKernel>(
                 &dir.join(format!("k-{}.json", index.compiled_hash)),
             )
         {
+            compiled.keywords = selected.clone();
             if storage_formats.is_empty() {
                 let mut merged = crate::precache::DepRecorder::default();
                 merged.merge(&pragma_deps);
@@ -340,12 +349,52 @@ impl ShaderCompiler {
             &self.preprocess_tracked(&p, &defines, Some(&mut deps))?.text,
         );
         let opengl = self.settings.opengl_shading_language;
-        let hash = kernel_cache_key(&source, kernel, &selected, storage_formats, opengl);
+        let content_hash = kernel_cache_key_digest(&source, kernel, storage_formats, opengl);
+        let content_hash_bytes = *content_hash.as_bytes();
+        let hash = content_hash.to_hex().to_string();
         let cached = cache_dir.as_ref().map(|d| d.join(format!("k-{hash}.json")));
+        if let Some(shared_hit) = self.shared.get_compute(&content_hash_bytes) {
+            let compiled = if shared_hit.keywords == selected {
+                shared_hit
+            } else {
+                let mut cloned = (*shared_hit).clone();
+                cloned.keywords = selected.clone();
+                Arc::new(cloned)
+            };
+            let kernel_deps = deps.into_deps();
+            if let Some(path) = &cached
+                && let Some(pre) = &pre_path
+            {
+                let disk_ready =
+                    path.exists() || crate::precache::write_json(path, compiled.as_ref());
+                if disk_ready {
+                    crate::precache::write_json(
+                        pre,
+                        &crate::precache::CachedComputeIndex {
+                            deps: kernel_deps.clone(),
+                            compiled_hash: hash,
+                            workgroup_size: compiled.workgroup_size,
+                        },
+                    );
+                }
+            }
+            if storage_formats.is_empty() {
+                let mut merged = crate::precache::DepRecorder::default();
+                merged.merge(&pragma_deps);
+                merged.merge(&kernel_deps);
+                self.compute_workgroup_sizes.insert(
+                    (program.clone(), kernel.to_string(), selected.clone()),
+                    (compiled.workgroup_size, merged.into_deps()),
+                );
+            }
+            self.compute_memory.insert(mem_key, compiled.clone());
+            return Ok(compiled);
+        }
         if let Some(path) = &cached
             && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(compiled) = serde_json::from_str::<CompiledKernel>(&text)
+            && let Ok(mut compiled) = serde_json::from_str::<CompiledKernel>(&text)
         {
+            compiled.keywords = selected.clone();
             let kernel_deps = deps.into_deps();
             if let Some(pre) = &pre_path {
                 crate::precache::write_json(
@@ -367,11 +416,14 @@ impl ShaderCompiler {
                 );
             }
             let compiled = Arc::new(compiled);
+            self.shared
+                .insert_compute(content_hash_bytes, compiled.clone());
             self.compute_memory.insert(mem_key, compiled.clone());
             return Ok(compiled);
         }
         let spv = self.glslang(&source, shaderc::ShaderKind::Compute, kernel, &program.file)?;
-        let mut compiled = fit_kernel(&spv, storage_formats, opengl)
+        self.shared.record_fit_run();
+        let mut compiled = fit_kernel(spv.as_slice(), storage_formats, opengl)
             .with_context(|| format!("kernel `{kernel}` of {}", program.file.display()))?;
         compiled.keywords = selected.clone();
         let kernel_deps = deps.into_deps();
@@ -398,6 +450,8 @@ impl ShaderCompiler {
             );
         }
         let compiled = Arc::new(compiled);
+        self.shared
+            .insert_compute(content_hash_bytes, compiled.clone());
         self.compute_memory.insert(mem_key, compiled.clone());
         Ok(compiled)
     }
@@ -773,34 +827,42 @@ pub(crate) fn reject_storage_texture_params(module: &naga::Module) -> Result<()>
 }
 
 /// The kernel cache key: every input is length-prefixed, so two different inputs cannot join
-/// into the same bytes ("ab"+"c" vs "a"+"bc"); the `kernel-v2` tag keeps keys of the earlier
-/// unprefixed layout from ever matching.
-fn kernel_cache_key(
+/// into the same bytes ("ab"+"c" vs "a"+"bc"); the `kernel-v3` tag reflects that `keywords` are
+/// omitted from the content hash (already expanded in `source` and stamped on lookup) so variants
+/// whose unused keywords produce identical preprocessed HLSL share one glslang + naga compile.
+fn kernel_cache_key_digest(
     source: &str,
     kernel: &str,
-    keywords: &[String],
     storage_formats: &[(String, String)],
     opengl_shading_language: bool,
-) -> String {
+) -> blake3::Hash {
     fn field(h: &mut blake3::Hasher, bytes: &[u8]) {
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     }
     let mut h = crate::cache_key_hasher();
-    h.update(b"kernel-v2");
+    h.update(b"kernel-v3");
     h.update(&[opengl_shading_language as u8]);
     field(&mut h, source.as_bytes());
     field(&mut h, kernel.as_bytes());
-    h.update(&(keywords.len() as u64).to_le_bytes());
-    for keyword in keywords {
-        field(&mut h, keyword.as_bytes());
-    }
     h.update(&(storage_formats.len() as u64).to_le_bytes());
     for (name, format) in storage_formats {
         field(&mut h, name.as_bytes());
         field(&mut h, format.as_bytes());
     }
-    h.finalize().to_hex().to_string()
+    h.finalize()
+}
+
+#[cfg(test)]
+fn kernel_cache_key(
+    source: &str,
+    kernel: &str,
+    storage_formats: &[(String, String)],
+    opengl_shading_language: bool,
+) -> String {
+    kernel_cache_key_digest(source, kernel, storage_formats, opengl_shading_language)
+        .to_hex()
+        .to_string()
 }
 
 #[cfg(test)]
