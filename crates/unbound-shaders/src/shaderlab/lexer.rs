@@ -271,10 +271,73 @@ pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
     if blocks.is_empty() {
         return stripped;
     }
-    let mut out = String::with_capacity(stripped.len());
-    let mut active_includes: Vec<(u32, usize)> = Vec::new();
-    let mut depth = 0u32;
     let bytes = stripped.as_bytes();
+
+    // Pass 1: collect all `CGINCLUDE`/`HLSLINCLUDE` block indices per brace-delimited scope so
+    // trailing include blocks are hoisted in exact parity with `shaderlab::parser::Parser`.
+    let mut scope_includes: Vec<Vec<usize>> = vec![Vec::new()];
+    {
+        let mut scope_stack: Vec<usize> = vec![0];
+        let mut next_scope_id = 1usize;
+        let mut i = 0usize;
+        let mut in_string = false;
+        while i < bytes.len() {
+            if in_string {
+                let ch = stripped[i..].chars().next().unwrap();
+                if ch == '"' {
+                    in_string = false;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                let id = next_scope_id;
+                next_scope_id += 1;
+                scope_includes.push(Vec::new());
+                scope_stack.push(id);
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'}' {
+                if scope_stack.len() > 1 {
+                    scope_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            if stripped[i..].starts_with(BLOCK_WORD) {
+                let num_start = i + BLOCK_WORD.len();
+                let mut num_end = num_start;
+                while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                    num_end += 1;
+                }
+                if let Ok(idx) = stripped[num_start..num_end].parse::<usize>()
+                    && let Some(block) = blocks.get(idx)
+                    && block.include
+                    && !block.glsl
+                    && let Some(&scope_id) = scope_stack.last()
+                    && scope_id > 0
+                {
+                    scope_includes[scope_id].push(idx);
+                }
+                i = num_end;
+                continue;
+            }
+            let ch = stripped[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+
+    // Pass 2: emit stripped ShaderLab using the exact same brace-scope stack so every pass's
+    // `program_key` combines outer-to-inner hoisted includes identically to `ShaderLab::parse`.
+    let mut out = String::with_capacity(stripped.len());
+    let mut scope_stack: Vec<usize> = vec![0];
+    let mut next_scope_id = 1usize;
     let mut i = 0usize;
     let mut in_string = false;
 
@@ -295,14 +358,17 @@ pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
             continue;
         }
         if bytes[i] == b'{' {
-            depth = depth.saturating_add(1);
+            let id = next_scope_id;
+            next_scope_id += 1;
+            scope_stack.push(id);
             out.push('{');
             i += 1;
             continue;
         }
         if bytes[i] == b'}' {
-            active_includes.retain(|(d, _)| *d < depth);
-            depth = depth.saturating_sub(1);
+            if scope_stack.len() > 1 {
+                scope_stack.pop();
+            }
             out.push('}');
             i += 1;
             continue;
@@ -319,7 +385,6 @@ pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
                 if block.glsl {
                     out.push_str("\nGLSLPROGRAM\nENDGLSL\n");
                 } else if block.include {
-                    active_includes.push((depth, idx));
                     let (open, close) = if block.cg {
                         ("CGINCLUDE", "ENDCG")
                     } else {
@@ -333,9 +398,11 @@ pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
                     out.push('\n');
                 } else {
                     let mut combined = String::new();
-                    for &(_, inc_idx) in &active_includes {
-                        if blocks[inc_idx].cg == block.cg {
-                            combined.push_str(&blocks[inc_idx].code);
+                    for &scope_id in &scope_stack {
+                        for &inc_idx in &scope_includes[scope_id] {
+                            if blocks[inc_idx].cg == block.cg {
+                                combined.push_str(&blocks[inc_idx].code);
+                            }
                         }
                     }
                     combined.push_str(&block.code);

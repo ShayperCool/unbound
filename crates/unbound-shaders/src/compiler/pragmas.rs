@@ -171,6 +171,7 @@ impl ShaderCompiler {
         let out = self.preprocess_with_options_tracked(
             program,
             &defines,
+            &[],
             true,
             false,
             false,
@@ -214,6 +215,7 @@ impl ShaderCompiler {
             self.preprocess_with_options_tracked(
                 program,
                 &defines,
+                &[],
                 true,
                 false,
                 true,

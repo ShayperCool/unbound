@@ -223,7 +223,12 @@ impl ShaderCompiler {
                     "SHADER_STAGE_FRAGMENT",
                 );
                 let text = self
-                    .preprocess_tracked(&probe, &defines, Some(&mut deps))?
+                    .preprocess_with_dynamic_branch_tracked(
+                        &probe,
+                        &defines,
+                        &pragmas.dynamic_branch_keywords,
+                        Some(&mut deps),
+                    )?
                     .text;
                 let analysis = surface
                     .analyse(&text)
@@ -257,6 +262,7 @@ impl ShaderCompiler {
                     let r = self.preprocess_stage_tracked(
                         program,
                         &vertex_defines,
+                        &pragmas.dynamic_branch_keywords,
                         opengl_tex_macros,
                         Some(&mut d),
                     );
@@ -267,6 +273,7 @@ impl ShaderCompiler {
                     let r = self.preprocess_stage_tracked(
                         program,
                         &fragment_defines,
+                        &pragmas.dynamic_branch_keywords,
                         opengl_tex_macros,
                         Some(&mut d),
                     );
@@ -282,6 +289,7 @@ impl ShaderCompiler {
             let vertex = self.preprocess_stage_tracked(
                 program,
                 &vertex_defines,
+                &pragmas.dynamic_branch_keywords,
                 opengl_tex_macros,
                 Some(&mut deps),
             )?;
@@ -298,6 +306,7 @@ impl ShaderCompiler {
                     Some(self.preprocess_stage_tracked(
                         program,
                         &d,
+                        &pragmas.dynamic_branch_keywords,
                         opengl_tex_macros,
                         Some(&mut deps),
                     )?)
@@ -317,6 +326,7 @@ impl ShaderCompiler {
                     Some(self.preprocess_stage_tracked(
                         program,
                         &d,
+                        &pragmas.dynamic_branch_keywords,
                         opengl_tex_macros,
                         Some(&mut deps),
                     )?)
@@ -336,6 +346,7 @@ impl ShaderCompiler {
                     Some(self.preprocess_stage_tracked(
                         program,
                         &d,
+                        &pragmas.dynamic_branch_keywords,
                         opengl_tex_macros,
                         Some(&mut deps),
                     )?)
@@ -345,6 +356,7 @@ impl ShaderCompiler {
             let fragment = self.preprocess_stage_tracked(
                 program,
                 &fragment_defines,
+                &pragmas.dynamic_branch_keywords,
                 opengl_tex_macros,
                 Some(&mut deps),
             )?;

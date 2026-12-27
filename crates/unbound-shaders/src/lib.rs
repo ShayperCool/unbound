@@ -69,7 +69,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 114;
+pub const FORMAT_VERSION: u32 = 115;
 
 /// Returns `true` for Unicode whitespace or UTF-8 BOM (`\u{FEFF}`).
 ///
@@ -557,8 +557,19 @@ pub struct Pragmas {
     pub domain: Option<String>,
     pub geometry: Option<String>,
     pub fragment: Option<String>,
-    /// `multi_compile` / `shader_feature` sets: (keywords, whether "none" is an option).
+    /// `multi_compile` / `shader_feature` / `dynamic_branch` sets: (keywords, whether "none" is an
+    /// option).
     pub keyword_sets: Vec<(Vec<String>, bool)>,
+    /// Keywords declared by `#pragma dynamic_branch*` directives: exposed as HLSL boolean
+    /// constants when disabled so both `if (KW)` / `UNITY_BRANCH if (KW)` and `#if KW` compile
+    /// and evaluate accurately.
+    #[serde(default)]
+    pub dynamic_branch_keywords: Vec<String>,
+    /// Custom explicit `#pragma multi_compile*` and `#pragma dynamic_branch*` keyword sets
+    /// (excluding built-in light/fog/instancing/particle shorthands and `#pragma shader_feature*`),
+    /// preserved so host precompilation can ensure runtime-toggled custom variants are compiled.
+    #[serde(default)]
+    pub custom_multi_compile_sets: Vec<(Vec<String>, bool)>,
     /// Keywords excluded from global preparation by `skip_variants`.
     pub skipped_keywords: Vec<String>,
     /// `#pragma target` and `#pragma require` lines: each variant's `SHADER_TARGET` and GPU
@@ -735,20 +746,42 @@ impl Pragmas {
                     }
                 }
                 other => {
-                    let shader_feature = other.starts_with("shader_feature");
-                    if !(other.starts_with("multi_compile") || shader_feature)
-                        || other.contains("multi_compile_fwd")
-                    {
+                    let shader_feature =
+                        other == "shader_feature" || other.starts_with("shader_feature_");
+                    let dynamic_branch =
+                        other == "dynamic_branch" || other.starts_with("dynamic_branch_");
+                    let multi_compile = (other == "multi_compile"
+                        || other.starts_with("multi_compile_"))
+                        && !other.contains("multi_compile_fwd");
+                    if !(multi_compile || shader_feature || dynamic_branch) {
                         continue;
                     }
-                    let none = shader_feature || rest.iter().any(|k| k.chars().all(|c| c == '_'));
+                    let has_placeholder = rest.iter().any(|k| k.chars().all(|c| c == '_'));
                     let keywords: Vec<String> = rest
                         .iter()
                         .filter(|k| !k.chars().all(|c| c == '_'))
                         .cloned()
                         .collect();
                     if !keywords.is_empty() {
-                        // A single keyword in a shader_feature line is optional too.
+                        // A single keyword in `shader_feature` or `dynamic_branch` is implicitly
+                        // optional (OFF by default); multi-keyword `dynamic_branch` without `_`
+                        // selects its first keyword by default just like `multi_compile`.
+                        let none = shader_feature
+                            || has_placeholder
+                            || (dynamic_branch && keywords.len() == 1);
+                        if dynamic_branch {
+                            for kw in &keywords {
+                                if !p.dynamic_branch_keywords.contains(kw) {
+                                    p.dynamic_branch_keywords.push(kw.clone());
+                                }
+                            }
+                        }
+                        if multi_compile || dynamic_branch {
+                            let set = (keywords.clone(), none);
+                            if !p.custom_multi_compile_sets.contains(&set) {
+                                p.custom_multi_compile_sets.push(set);
+                            }
+                        }
                         p.keyword_sets.push((keywords, none));
                     }
                 }

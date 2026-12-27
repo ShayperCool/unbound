@@ -213,18 +213,52 @@ impl Parser<'_> {
         }
     }
 
+    /// Collects direct-child `CGINCLUDE`/`HLSLINCLUDE` block indices of the current `{ ... }`
+    /// scope (starting right after its opening `{`), preserving declaration order.
+    ///
+    /// Unity ShaderLab hoists `Shader`-, `Category`-, `SubShader`-, and `Pass`-level include
+    /// blocks into every matching `CGPROGRAM`/`HLSLPROGRAM` in their scope regardless of whether
+    /// the include block appears before or after the `SubShader`, `Pass`, or program block.
+    fn collect_scope_includes(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut depth = 0usize;
+        for token in &self.t[self.i..] {
+            match token {
+                Token::Open => depth += 1,
+                Token::Close => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Token::Word(w) if depth == 0 => {
+                    if let Some(b) = self.block(w)
+                        && self.blocks[b].include
+                    {
+                        found.push(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// The shader's (or a Category's) body up to its closing brace.
     fn body(&mut self, shader: &mut ShaderLab, outer: &States) {
         let mut states = outer.clone();
+        let scope = self.includes.len();
+        let hoisted = self.collect_scope_includes();
+        self.includes.extend(hoisted);
         while let Some(t) = self.next() {
             match t {
-                Token::Close => return,
+                Token::Close => break,
                 Token::Open => {
                     self.i -= 1;
                     self.skip_block();
                 }
                 Token::Word(w) if self.block(&w).is_some_and(|b| self.blocks[b].include) => {
-                    self.includes.push(self.block(&w).unwrap());
+                    // Already hoisted into `self.includes` for this scope.
                 }
                 Token::Word(w) => match command(&w) {
                     "Properties" => self.properties(shader),
@@ -262,6 +296,7 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        self.includes.truncate(scope);
     }
 
     fn properties(&mut self, shader: &mut ShaderLab) {
@@ -377,6 +412,8 @@ impl Parser<'_> {
         }
         let mut states = outer.clone();
         let scope = self.includes.len();
+        let hoisted = self.collect_scope_includes();
+        self.includes.extend(hoisted);
         let mut passes: Vec<PassInfo> = Vec::new();
         let mut invalid_subshader = false;
         while let Some(t) = self.next() {
@@ -389,7 +426,7 @@ impl Parser<'_> {
                 Token::Word(w) if self.block(&w).is_some() => {
                     let b = self.block(&w).unwrap();
                     if self.blocks[b].include {
-                        self.includes.push(b);
+                        // Already hoisted into `self.includes` for this SubShader scope.
                     } else if let Some(mut program) = self.program(b) {
                         if let Some(surface_words) = surface_pragma_words(&program.code) {
                             let model = surface_words.get(1).map(String::as_str).unwrap_or("");
@@ -571,6 +608,8 @@ impl Parser<'_> {
             return pass;
         }
         let scope = self.includes.len();
+        let hoisted = self.collect_scope_includes();
+        self.includes.extend(hoisted);
         while let Some(t) = self.next() {
             match t {
                 Token::Close => break,
@@ -587,7 +626,7 @@ impl Parser<'_> {
                 Token::Word(w) if self.block(&w).is_some() => {
                     let b = self.block(&w).unwrap();
                     if self.blocks[b].include {
-                        self.includes.push(b);
+                        // Already hoisted into `self.includes` for this Pass scope.
                     } else if self.blocks[b].glsl {
                         pass.glsl = true;
                     } else {

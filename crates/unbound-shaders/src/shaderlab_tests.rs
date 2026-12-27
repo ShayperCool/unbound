@@ -1943,3 +1943,216 @@ fn shader_index_and_resolver_reload_pick_up_added_modified_and_deleted_shaders()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trailing_cginclude_and_hlslinclude_hoist_into_earlier_passes_and_match_bundle_keys() {
+    let source = r#"Shader "Tests/TrailingIncludes" {
+    Properties {
+        _Color ("Color", Color) = (1, 1, 1, 1)
+    }
+    SubShader {
+        Tags { "RenderType" = "Opaque" }
+        CGPROGRAM
+        #pragma surface outlineSurf CustomFlat noforwardadd
+        void outlineSurf(Input IN, inout SurfaceOutputCustom o) {
+            o.Albedo = IN.uv_MainTex.xxx;
+        }
+        ENDCG
+        CGINCLUDE
+        struct Input {
+            float2 uv_MainTex;
+        };
+        ENDCG
+        Pass {
+            Name "HLSL_PASS"
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return hlslHelper(); }
+            ENDHLSL
+            HLSLINCLUDE
+            float4 hlslHelper() { return float4(1, 0, 0, 1); }
+            ENDHLSL
+        }
+    }
+    Category {
+        SubShader {
+            Pass {
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                float4 frag() : SV_Target { return float4(catHelper(), 1); }
+                ENDCG
+            }
+        }
+        CGINCLUDE
+        float3 catHelper() { return float3(0, 1, 0); }
+        ENDCG
+    }
+    SubShader {
+        Pass {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+            ENDCG
+        }
+    }
+    CGINCLUDE
+    struct SurfaceOutputCustom {
+        fixed3 Albedo;
+        fixed3 Normal;
+        fixed3 Emission;
+        fixed Alpha;
+    };
+    half4 LightingCustomFlat(SurfaceOutputCustom s, half3 lightDir, half atten) {
+        return half4(s.Albedo, s.Alpha);
+    }
+    ENDCG
+}"#;
+
+    let lab = ShaderLab::parse(source).expect("shader with trailing includes must parse");
+    assert_eq!(lab.subshaders.len(), 3);
+
+    // SubShader 0: surface pass receives BOTH trailing Shader-level CGINCLUDE (first) AND
+    // trailing SubShader-level CGINCLUDE (second), before the CGPROGRAM body.
+    let sub0_surface = lab.subshaders[0]
+        .passes
+        .iter()
+        .find(|p| p.program.as_ref().is_some_and(|pr| pr.surface))
+        .expect("surface pass");
+    let surf_prog = sub0_surface.program.as_ref().unwrap();
+    let idx_shader_inc = surf_prog
+        .code
+        .find("struct SurfaceOutputCustom")
+        .expect("trailing Shader-level CGINCLUDE must be hoisted");
+    let idx_sub_inc = surf_prog
+        .code
+        .find("struct Input")
+        .expect("trailing SubShader-level CGINCLUDE must be hoisted");
+    let idx_body = surf_prog
+        .code
+        .find("void outlineSurf")
+        .expect("CGPROGRAM body");
+    assert!(
+        idx_shader_inc < idx_sub_inc && idx_sub_inc < idx_body,
+        "include order must be Shader CGINCLUDE -> SubShader CGINCLUDE -> CGPROGRAM"
+    );
+    assert!(
+        !surf_prog.code.contains("hlslHelper"),
+        "HLSLINCLUDE must not leak into CGPROGRAM"
+    );
+    assert!(
+        !surf_prog.code.contains("catHelper"),
+        "Category CGINCLUDE must not leak into sibling SubShader"
+    );
+
+    // SubShader 0 HLSL pass receives trailing Pass-level HLSLINCLUDE and NOT CGINCLUDE.
+    let hlsl_pass = lab.subshaders[0]
+        .passes
+        .iter()
+        .find(|p| p.name == "HLSL_PASS")
+        .expect("HLSL pass");
+    let hlsl_prog = hlsl_pass.program.as_ref().unwrap();
+    assert!(!hlsl_prog.cg);
+    assert!(hlsl_prog.code.contains("hlslHelper"));
+    assert!(!hlsl_prog.code.contains("SurfaceOutputCustom"));
+
+    // SubShader 1 (inside Category) receives trailing Shader CGINCLUDE + trailing Category CGINCLUDE.
+    let cat_prog = lab.subshaders[1].passes[0].program.as_ref().unwrap();
+    assert!(cat_prog.code.contains("SurfaceOutputCustom"));
+    assert!(cat_prog.code.contains("catHelper"));
+
+    // SubShader 2 (after Category) receives trailing Shader CGINCLUDE but NOT Category's CGINCLUDE.
+    let after_cat_prog = lab.subshaders[2].passes[0].program.as_ref().unwrap();
+    assert!(after_cat_prog.code.contains("SurfaceOutputCustom"));
+    assert!(
+        !after_cat_prog.code.contains("catHelper"),
+        "Category CGINCLUDE must be truncated when leaving Category scope"
+    );
+
+    // Parity check: strip_shaderlab_for_bundle must emit exact matching program_keys for every pass.
+    let stripped = strip_shaderlab_for_bundle(source);
+    let stripped_lab = ShaderLab::parse(&stripped).expect("stripped shaderlab must parse");
+    let expected_surf_key = crate::bundle::program_key(surf_prog.cg, &surf_prog.code);
+    let expected_hlsl_key = crate::bundle::program_key(hlsl_prog.cg, &hlsl_prog.code);
+    let expected_cat_key = crate::bundle::program_key(cat_prog.cg, &cat_prog.code);
+    let expected_after_key = crate::bundle::program_key(after_cat_prog.cg, &after_cat_prog.code);
+
+    let stripped_surf = stripped_lab.subshaders[0]
+        .passes
+        .iter()
+        .find(|p| p.program.as_ref().is_some_and(|pr| pr.surface))
+        .unwrap()
+        .program
+        .as_ref()
+        .unwrap();
+    let stripped_hlsl = stripped_lab.subshaders[0]
+        .passes
+        .iter()
+        .find(|p| p.name == "HLSL_PASS")
+        .unwrap()
+        .program
+        .as_ref()
+        .unwrap();
+    let stripped_cat = stripped_lab.subshaders[1].passes[0]
+        .program
+        .as_ref()
+        .unwrap();
+    let stripped_after = stripped_lab.subshaders[2].passes[0]
+        .program
+        .as_ref()
+        .unwrap();
+
+    assert!(stripped_surf.code.contains(&expected_surf_key));
+    assert!(stripped_hlsl.code.contains(&expected_hlsl_key));
+    assert!(stripped_cat.code.contains(&expected_cat_key));
+    assert!(stripped_after.code.contains(&expected_after_key));
+
+    // Control: top-level CGINCLUDE outside `Shader "Name" { ... }` (scope 0) is ignored by
+    // ShaderLab::parse and must also be ignored by strip_shaderlab_for_bundle so program_keys match.
+    let leading_outer = r#"CGINCLUDE
+float outsideShader() { return 1.0; }
+ENDCG
+Shader "Tests/LeadingOuterInclude" {
+    SubShader {
+        Pass {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return 1; }
+            ENDCG
+        }
+    }
+}"#;
+    let outer_lab = ShaderLab::parse(leading_outer).expect("leading outer include shader");
+    let outer_prog = outer_lab.passes[0].program.as_ref().unwrap();
+    assert!(!outer_prog.code.contains("outsideShader"));
+    let outer_key = crate::bundle::program_key(outer_prog.cg, &outer_prog.code);
+    let outer_stripped = strip_shaderlab_for_bundle(leading_outer);
+    assert!(
+        outer_stripped.contains(&outer_key),
+        "strip_shaderlab_for_bundle must ignore scope-0 CGINCLUDE outside Shader block"
+    );
+
+    // Control: ShaderLab::syntax_errors accepts `#pragma surface` hoisted from a trailing CGINCLUDE.
+    let trailing_surface_pragma = r#"Shader "Tests/TrailingSurfacePragma" {
+    SubShader {
+        CGPROGRAM
+        void surf(Input IN, inout SurfaceOutput o) { o.Albedo = 1; }
+        ENDCG
+        CGINCLUDE
+        #pragma surface surf Lambert noforwardadd
+        struct Input { float2 uv_MainTex; };
+        ENDCG
+    }
+}"#;
+    assert!(
+        ShaderLab::syntax_errors(trailing_surface_pragma).is_empty(),
+        "syntax_errors must hoist trailing CGINCLUDE before checking #pragma surface"
+    );
+}

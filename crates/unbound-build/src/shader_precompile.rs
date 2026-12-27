@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 35;
+const PRECOMPILE_CACHE_VERSION: u32 = 36;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -478,6 +478,7 @@ enum ScanRootKind<'a> {
 struct ProjectShaderScan {
     guid_to_shader_name: HashMap<String, String>,
     material_files: Vec<PathBuf>,
+    shader_variant_files: Vec<PathBuf>,
     urp_asset_guids: HashMap<String, PathBuf>,
     urp_fallback_assets: Vec<PathBuf>,
     wanted_shader_names: BTreeSet<String>,
@@ -532,6 +533,7 @@ impl ProjectShaderScan {
     ) -> Self {
         let mut guid_to_shader_name = HashMap::new();
         let mut material_files = Vec::new();
+        let mut shader_variant_files = Vec::new();
         let mut urp_asset_guids = HashMap::new();
         let mut urp_fallback_assets = Vec::new();
         let mut wanted_shader_names = BTreeSet::new();
@@ -631,6 +633,12 @@ impl ProjectShaderScan {
                 if ext.eq_ignore_ascii_case("mat") {
                     if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
                         material_files.push(path.to_path_buf());
+                    }
+                    continue;
+                }
+                if ext.eq_ignore_ascii_case("shadervariants") {
+                    if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
+                        shader_variant_files.push(path.to_path_buf());
                     }
                     continue;
                 }
@@ -748,6 +756,7 @@ impl ProjectShaderScan {
         Self {
             guid_to_shader_name,
             material_files,
+            shader_variant_files,
             urp_asset_guids,
             urp_fallback_assets,
             wanted_shader_names,
@@ -843,10 +852,16 @@ pub fn precompile_project_shaders(
     );
     add_compat_shader_guid_aliases(project, &mut scan.guid_to_shader_name);
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
-    let (material_usage, instanced_shaders) = harvest_material_keywords_from_paths(
+    let (mut material_usage, instanced_shaders) = harvest_material_keywords_from_paths(
         &scan.material_files,
         &scan.guid_to_shader_name,
         &builtin_file_ids,
+    );
+    harvest_shader_variant_collection_keywords(
+        &scan.shader_variant_files,
+        &scan.guid_to_shader_name,
+        &builtin_file_ids,
+        &mut material_usage,
     );
     let urp_profile = detect_urp_precompile_profile_from_assets(
         project,
@@ -1296,17 +1311,19 @@ fn build_candidate_keyword_sets_with_profile(
     let mut base_sets: Vec<Vec<String>> = vec![Vec::new()];
     let mut base_seen: HashSet<Vec<String>> = HashSet::new();
     base_seen.insert(Vec::new());
-    for m in material_sets.iter().take(24) {
+    let mut subset_bases = 0usize;
+    for m in material_sets {
         let mut norm = m.clone();
         norm.sort();
         norm.dedup();
         if !norm.is_empty() && base_seen.insert(norm.clone()) {
             base_sets.push(norm.clone());
         }
-        // Single-keyword subsets for small material keyword sets (2..=6 keywords) so runtime
-        // `DisableKeyword` on a material with 2+ keywords still matches an exact precompiled
-        // variant instead of falling back to an unrelated variant.
-        if norm.len() >= 2 && norm.len() <= 6 {
+        // Single-keyword subsets for up to the first 12 small material keyword sets (2..=6
+        // keywords) so runtime `DisableKeyword` on a material with 2+ keywords still matches an
+        // exact precompiled variant instead of falling back to an unrelated variant.
+        if subset_bases < 12 && norm.len() >= 2 && norm.len() <= 6 {
+            subset_bases += 1;
             for skip in 0..norm.len() {
                 let mut sub = Vec::with_capacity(norm.len() - 1);
                 for (i, kw) in norm.iter().enumerate() {
@@ -2252,10 +2269,17 @@ fn build_candidate_keyword_sets_with_profile(
 
     // Hardware GPU instancing batches (`Material.enableInstancing` -> `INSTANCING_ON` +
     // `UNBOUND_GPU_INSTANCING_BATCH`): precompile instanced variants for materials that opt in
-    // across their base sets and active lighting extras.
+    // across their base sets and active lighting extras (skipping only engine-internal `Hidden/`
+    // utility shaders, not custom/asset-pack `Hidden/` variant shaders referenced by `.mat`s).
+    let is_engine_hidden = shader_name.starts_with("Hidden/Internal")
+        || shader_name.starts_with("Hidden/Universal")
+        || shader_name.starts_with("Hidden/Core")
+        || shader_name.starts_with("Hidden/PostProcessing")
+        || shader_name.starts_with("Hidden/Blit")
+        || shader_name.starts_with("Hidden/Cube");
     if material_instancing
         && !is_ui
-        && !shader_name.starts_with("Hidden/")
+        && !is_engine_hidden
         && matches!(
             mode_lower.as_str(),
             "forwardbase"
@@ -2528,7 +2552,9 @@ fn resolve_job_selected_variants(
     // `INSTANCING_ON` (matching `ShaderCompiler::compile`).
     let mut unique_selected: Vec<Vec<String>> = Vec::new();
     let mut seen: HashSet<Vec<String>> = HashSet::new();
-    for cand in &job.candidate_keyword_sets {
+    let select_and_push = |cand: &[String],
+                           unique_selected: &mut Vec<Vec<String>>,
+                           seen: &mut HashSet<Vec<String>>| {
         let mut selected = pragmas.select(cand);
         let has_instancing = selected.iter().any(|k| k == "INSTANCING_ON");
         if has_instancing {
@@ -2550,8 +2576,194 @@ fn resolve_job_selected_variants(
         if seen.insert(selected.clone()) {
             unique_selected.push(selected);
         }
+    };
+    for cand in &job.candidate_keyword_sets {
+        select_and_push(cand, &mut unique_selected, &mut seen);
     }
+
+    // For project shaders declaring custom `#pragma multi_compile*` or `#pragma dynamic_branch*`
+    // keywords (beyond engine-managed lighting/fog/shadow/instancing/RP keywords), ensure their
+    // runtime-toggleable variants are included within a strict per-pass expansion budget even if
+    // no `.mat` file enables them statically.
+    if is_project_shader && !pragmas.custom_multi_compile_sets.is_empty() {
+        // Keep the full source set (`orig_set`) alongside the filtered custom choices so
+        // non-default keywords in multi-keyword sets (e.g., `#pragma multi_compile A B` where
+        // every base in `existing_snapshot` already contains `A`) replace the earlier keyword
+        // cleanly instead of being shadowed by `Pragmas::select`.
+        let custom_sets: Vec<(&[String], Vec<String>, bool)> = pragmas
+            .custom_multi_compile_sets
+            .iter()
+            .filter_map(|(set, allow_none)| {
+                let filtered: Vec<String> = set
+                    .iter()
+                    .filter(|k| {
+                        !pragmas.skipped_keywords.contains(k) && !is_engine_managed_keyword(k)
+                    })
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    None
+                } else {
+                    Some((set.as_slice(), filtered, *allow_none))
+                }
+            })
+            .collect();
+        if !custom_sets.is_empty() {
+            const MAX_CUSTOM_PRODUCT: usize = 16;
+            const MAX_ADDED_VARIANTS: usize = 64;
+            let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+            let mut product_ok = true;
+            for (_, filtered, allow_none) in &custom_sets {
+                let mut choices: Vec<Option<&String>> = Vec::new();
+                if *allow_none {
+                    choices.push(None);
+                }
+                for kw in filtered {
+                    choices.push(Some(kw));
+                }
+                if choices.is_empty() {
+                    continue;
+                }
+                if combos.len().saturating_mul(choices.len()) > MAX_CUSTOM_PRODUCT {
+                    product_ok = false;
+                    break;
+                }
+                let mut next = Vec::with_capacity(combos.len() * choices.len());
+                for base in &combos {
+                    for choice in &choices {
+                        let mut v = base.clone();
+                        if let Some(kw) = choice {
+                            v.push((*kw).clone());
+                        }
+                        next.push(v);
+                    }
+                }
+                combos = next;
+            }
+            let existing_snapshot = unique_selected.clone();
+            let before = unique_selected.len();
+            if product_ok {
+                let all_custom_orig: HashSet<&str> = custom_sets
+                    .iter()
+                    .flat_map(|(orig, _, _)| orig.iter().map(String::as_str))
+                    .collect();
+                // Iterate `base` outer / `combo` inner so primary bases (base `[]`,
+                // `[DIRECTIONAL, SHADOWS_SCREEN]`, primary material sets) receive all custom
+                // keyword combinations before budget is spent on secondary fog/lightmap bases.
+                'outer: for base in &existing_snapshot {
+                    let stripped_base: Vec<String> = base
+                        .iter()
+                        .filter(|k| !all_custom_orig.contains(k.as_str()))
+                        .cloned()
+                        .collect();
+                    for extra in &combos {
+                        if unique_selected.len().saturating_sub(before) >= MAX_ADDED_VARIANTS {
+                            break 'outer;
+                        }
+                        let mut combined = stripped_base.clone();
+                        combined.extend(extra.iter().cloned());
+                        select_and_push(&combined, &mut unique_selected, &mut seen);
+                    }
+                }
+            } else {
+                // Single-keyword fallback when Cartesian product exceeds `MAX_CUSTOM_PRODUCT`:
+                // pair each keyword with its own `orig_set` so replacing a non-first keyword in a
+                // multi-keyword set strips only its own group from `base`.
+                let singles: Vec<(&[String], &String)> = custom_sets
+                    .iter()
+                    .flat_map(|(orig, filtered, _)| filtered.iter().map(move |k| (*orig, k)))
+                    .collect();
+                'outer: for base in &existing_snapshot {
+                    for &(orig_set, kw) in &singles {
+                        if unique_selected.len().saturating_sub(before) >= MAX_ADDED_VARIANTS {
+                            break 'outer;
+                        }
+                        let mut combined: Vec<String> = base
+                            .iter()
+                            .filter(|k| !orig_set.contains(k))
+                            .cloned()
+                            .collect();
+                        combined.push(kw.clone());
+                        select_and_push(&combined, &mut unique_selected, &mut seen);
+                    }
+                }
+            }
+        }
+    }
+
     unique_selected
+}
+
+/// Returns `true` for engine-, render-pipeline-, or platform-managed keywords that are already
+/// driven by `dynamic_extras` / `active_profile_extras` rather than user/material shader toggles.
+fn is_engine_managed_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "DIRECTIONAL"
+            | "DIRECTIONAL_COOKIE"
+            | "POINT"
+            | "POINT_COOKIE"
+            | "SPOT"
+            | "LIGHTPROBE_SH"
+            | "LIGHTMAP_ON"
+            | "DIRLIGHTMAP_COMBINED"
+            | "DYNAMICLIGHTMAP_ON"
+            | "LIGHTMAP_SHADOW_MIXING"
+            | "SHADOWS_SHADOWMASK"
+            | "SHADOWS_SCREEN"
+            | "SHADOWS_DEPTH"
+            | "SHADOWS_CUBE"
+            | "SHADOWS_SOFT"
+            | "SHADOWS_SPLIT_SPHERES"
+            | "SHADOWS_SINGLE_CASCADE"
+            | "VERTEXLIGHT_ON"
+            | "FOG_LINEAR"
+            | "FOG_EXP"
+            | "FOG_EXP2"
+            | "INSTANCING_ON"
+            | "PROCEDURAL_INSTANCING_ON"
+            | "DOTS_INSTANCING_ON"
+            | "SOFTPARTICLES_ON"
+            | "UNITY_HDR_ON"
+            | "EDITOR_VISUALIZATION"
+            | "STEREO_INSTANCING_ON"
+            | "UNITY_SINGLE_PASS_STEREO"
+            | "STEREO_MULTIVIEW_ON"
+            | "STEREO_CUBEMAP_RENDER_ON"
+            | "UNITY_UI_CLIP_RECT"
+            | "UNITY_UI_ALPHACLIP"
+            | "PIXELSNAP_ON"
+            | "ETC1_EXTERNAL_ALPHA"
+            | "PROBE_VOLUMES_L1"
+            | "PROBE_VOLUMES_L2"
+            | "USE_LEGACY_LIGHTMAPS"
+            | "DEBUG_DISPLAY"
+            | "_MAIN_LIGHT_SHADOWS"
+            | "_MAIN_LIGHT_SHADOWS_CASCADE"
+            | "_MAIN_LIGHT_SHADOWS_SCREEN"
+            | "_ADDITIONAL_LIGHTS"
+            | "_ADDITIONAL_LIGHTS_VERTEX"
+            | "_ADDITIONAL_LIGHT_SHADOWS"
+            | "_SHADOWS_SOFT"
+            | "_SHADOWS_SOFT_LOW"
+            | "_SHADOWS_SOFT_MEDIUM"
+            | "_SHADOWS_SOFT_HIGH"
+            | "_FORWARD_PLUS"
+            | "_CLUSTER_LIGHT_LOOP"
+            | "_SCREEN_SPACE_OCCLUSION"
+            | "_REFLECTION_PROBE_BLENDING"
+            | "_REFLECTION_PROBE_BOX_PROJECTION"
+            | "_RENDER_PASS_ENABLED"
+            | "_CASTING_PUNCTUAL_LIGHT_SHADOW"
+            | "_WRITE_RENDERING_LAYERS"
+            | "_LIGHT_LAYERS"
+            | "_LIGHT_COOKIES"
+            | "_DBUFFER_MRT1"
+            | "_DBUFFER_MRT2"
+            | "_DBUFFER_MRT3"
+            | "EVALUATE_SH_MIXED"
+            | "EVALUATE_SH_VERTEX"
+    )
 }
 
 fn compile_single_job_variant(
@@ -3214,6 +3426,14 @@ fn collect_builtin_shader_file_ids(unity_data: &Path) -> HashMap<(String, i64), 
     map
 }
 
+struct ParsedMaterialRecord {
+    shader_name: Option<String>,
+    parent_guid: Option<String>,
+    own_kws: Vec<String>,
+    has_own_kws: bool,
+    instancing: bool,
+}
+
 fn harvest_material_keywords_from_paths(
     material_files: &[PathBuf],
     guid_to_shader_name: &HashMap<String, String>,
@@ -3221,6 +3441,8 @@ fn harvest_material_keywords_from_paths(
 ) -> (BTreeMap<String, BTreeSet<Vec<String>>>, BTreeSet<String>) {
     let mut out: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
     let mut instanced_shaders: BTreeSet<String> = BTreeSet::new();
+    let mut records: Vec<ParsedMaterialRecord> = Vec::new();
+    let mut by_guid: HashMap<String, usize> = HashMap::new();
 
     for path in material_files {
         let Ok(text) = fs::read_to_string(path) else {
@@ -3229,26 +3451,39 @@ fn harvest_material_keywords_from_paths(
         let Ok(docs) = unbound_yaml::parse_documents(&text) else {
             continue;
         };
+        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+        let mat_guid = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| extract_meta_guid(&t))
+            .map(|g| g.to_ascii_lowercase());
+
         for doc in docs {
             if doc.type_name != "Material" {
                 continue;
             }
             let mat = &doc.body;
-            let Some(shader_ref) = mat.get("m_Shader") else {
-                continue;
-            };
-            let shader_name =
-                resolve_material_shader_name(shader_ref, guid_to_shader_name, builtin_file_ids);
-            let Some(shader_name) = shader_name else {
-                continue;
-            };
+            let shader_name = mat.get("m_Shader").and_then(|shader_ref| {
+                resolve_material_shader_name(shader_ref, guid_to_shader_name, builtin_file_ids)
+            });
+            let parent_guid = mat
+                .get("m_Parent")
+                .and_then(|p| p.get("guid"))
+                .and_then(|v| v.as_str())
+                .filter(|g| !g.is_empty())
+                .map(|g| g.to_ascii_lowercase());
+
             let mut kws = Vec::new();
-            if let Some(arr) = mat.get("m_ValidKeywords").and_then(|v| v.as_seq()) {
-                for item in arr {
-                    if let Some(s) = item.as_str()
-                        && !s.is_empty()
-                    {
-                        kws.push(s.to_string());
+            // Match runtime `Material.ReadSerialized`, which loads `m_ValidKeywords`,
+            // `m_InvalidKeywords`, and legacy `m_ShaderKeywords` (`pragmas.select` drops any
+            // keyword not actually declared by the shader at zero compile cost).
+            for list_name in ["m_ValidKeywords", "m_InvalidKeywords"] {
+                if let Some(arr) = mat.get(list_name).and_then(|v| v.as_seq()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str()
+                            && !s.is_empty()
+                        {
+                            kws.push(s.to_string());
+                        }
                     }
                 }
             }
@@ -3259,19 +3494,126 @@ fn harvest_material_keywords_from_paths(
                     }
                 }
             }
-            if mat
-                .get("m_EnableInstancingVariants")
-                .and_then(|v| v.as_i64())
-                == Some(1)
-            {
-                instanced_shaders.insert(shader_name.clone());
-            }
             kws.sort();
             kws.dedup();
-            out.entry(shader_name).or_default().insert(kws);
+            let has_own_kws = !kws.is_empty();
+            let instancing = mat
+                .get("m_EnableInstancingVariants")
+                .and_then(|v| v.as_i64())
+                == Some(1);
+
+            let idx = records.len();
+            records.push(ParsedMaterialRecord {
+                shader_name,
+                parent_guid,
+                own_kws: kws,
+                has_own_kws,
+                instancing,
+            });
+            if let Some(ref g) = mat_guid {
+                by_guid.entry(g.clone()).or_insert(idx);
+            }
         }
     }
+
+    for i in 0..records.len() {
+        let mut shader_name = records[i].shader_name.clone();
+        let mut kws = records[i].own_kws.clone();
+        let mut has_kws = records[i].has_own_kws;
+        let mut instancing = records[i].instancing;
+        let mut cur_parent = records[i].parent_guid.clone();
+        let mut hops = 0usize;
+        while let Some(pg) = cur_parent.take() {
+            if hops >= 16 || (shader_name.is_some() && has_kws && instancing) {
+                break;
+            }
+            hops += 1;
+            let Some(&pidx) = by_guid.get(&pg) else {
+                break;
+            };
+            if pidx == i {
+                break;
+            }
+            let parent = &records[pidx];
+            if shader_name.is_none() {
+                shader_name = parent.shader_name.clone();
+            }
+            if !has_kws && parent.has_own_kws {
+                kws = parent.own_kws.clone();
+                has_kws = true;
+            }
+            if !instancing && parent.instancing {
+                instancing = true;
+            }
+            cur_parent = parent.parent_guid.clone();
+        }
+        let Some(shader_name) = shader_name else {
+            continue;
+        };
+        if instancing {
+            instanced_shaders.insert(shader_name.clone());
+        }
+        out.entry(shader_name).or_default().insert(kws);
+    }
     (out, instanced_shaders)
+}
+
+/// Harvests shader variant keyword sets declared in `.shadervariants` (`ShaderVariantCollection`)
+/// YAML assets and merges them into `material_usage` so every authored collection variant is
+/// precompiled into the bundle.
+fn harvest_shader_variant_collection_keywords(
+    variant_files: &[PathBuf],
+    guid_to_shader_name: &HashMap<String, String>,
+    builtin_file_ids: &HashMap<(String, i64), String>,
+    material_usage: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
+) {
+    for path in variant_files {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+            continue;
+        };
+        for doc in docs {
+            if doc.type_name != "ShaderVariantCollection" {
+                continue;
+            }
+            let Some(entries) = doc.body.get("m_Shaders").and_then(|v| v.as_seq()) else {
+                continue;
+            };
+            for entry in entries {
+                let Some(shader_ref) = entry.get("first") else {
+                    continue;
+                };
+                let Some(shader_name) =
+                    resolve_material_shader_name(shader_ref, guid_to_shader_name, builtin_file_ids)
+                else {
+                    continue;
+                };
+                let Some(variants) = entry
+                    .get("second")
+                    .and_then(|s| s.get("variants"))
+                    .and_then(|v| v.as_seq())
+                else {
+                    continue;
+                };
+                let set = material_usage.entry(shader_name).or_default();
+                for variant in variants {
+                    let mut kws: Vec<String> = variant
+                        .get("keywords")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect();
+                    kws.sort();
+                    kws.dedup();
+                    set.insert(kws);
+                }
+            }
+        }
+    }
 }
 
 fn resolve_material_shader_name(
@@ -6460,6 +6802,357 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
         for k in &kernels {
             assert!(k.compiled.wgsl.contains("atomicAdd"));
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn precompile_preserves_custom_keywords_across_many_material_sets_invalid_keywords_variants_collections_and_multi_compile()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_custom_kw_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Regression: >24 distinct material keyword sets must NOT drop set #25+ (`CUSTOM_SPEC`)
+        //    from `base_sets`, so `["CUSTOM_SPEC", "SHADOWS_SCREEN"]` is generated.
+        let mut many_sets: Vec<Vec<String>> =
+            (0..30).map(|i| vec![format!("AAA_FEAT_{i:02}")]).collect();
+        many_sets.push(vec!["CUSTOM_SPEC".to_string()]);
+        let cands = build_candidate_keyword_sets(
+            "Hidden/Stylized/Variants/Mobile Specular",
+            Some("ForwardBase"),
+            &many_sets,
+            false,
+        );
+        assert!(
+            cands.contains(&vec![
+                "CUSTOM_SPEC".to_string(),
+                "SHADOWS_SCREEN".to_string()
+            ]),
+            "expected material keyword set past index 24 to be crossed with SHADOWS_SCREEN"
+        );
+
+        // 2. Regression: `harvest_material_keywords_from_paths` reads `m_InvalidKeywords` (matching
+        //    runtime `Material.ReadSerialized`) and resolves `m_Parent` Material Variant chains.
+        let shader_guid = "11111111111111111111111111111111";
+        let parent_mat_guid = "22222222222222222222222222222222";
+        let parent_mat = tmp.join("Parent.mat");
+        let child_mat = tmp.join("ChildVariant.mat");
+        let invalid_kw_mat = tmp.join("InvalidKw.mat");
+        fs::write(
+            &parent_mat,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: Parent\n  m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n  m_ValidKeywords: [PARENT_KW]\n  m_EnableInstancingVariants: 1\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Parent.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {parent_mat_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            &child_mat,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: ChildVariant\n  m_Shader: {{fileID: 0}}\n  m_Parent: {{fileID: 2100000, guid: {parent_mat_guid}, type: 2}}\n  m_ValidKeywords: [VARIANT_SPEC]\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &invalid_kw_mat,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: InvalidKw\n  m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n  m_ValidKeywords: []\n  m_InvalidKeywords: [CUSTOM_SPEC]\n"
+            ),
+        )
+        .unwrap();
+
+        let mut guid_to_name = HashMap::new();
+        guid_to_name.insert(
+            shader_guid.to_string(),
+            "Hidden/Stylized/Variants/Mobile Specular".to_string(),
+        );
+        let (mut mat_usage, instanced) = harvest_material_keywords_from_paths(
+            &[parent_mat, child_mat, invalid_kw_mat],
+            &guid_to_name,
+            &HashMap::new(),
+        );
+        let harvested = mat_usage
+            .get("Hidden/Stylized/Variants/Mobile Specular")
+            .expect("harvested material sets");
+        assert!(harvested.contains(&vec!["PARENT_KW".to_string()]));
+        assert!(
+            harvested.contains(&vec!["VARIANT_SPEC".to_string()]),
+            "Material Variant inheriting m_Shader via m_Parent must keep its keywords"
+        );
+        assert!(
+            harvested.contains(&vec!["CUSTOM_SPEC".to_string()]),
+            "m_InvalidKeywords must be harvested to match runtime Material.ReadSerialized"
+        );
+        assert!(instanced.contains("Hidden/Stylized/Variants/Mobile Specular"));
+
+        // 3. Regression: `.shadervariants` (`ShaderVariantCollection`) keywords are harvested.
+        let svc_path = tmp.join("Warmup.shadervariants");
+        fs::write(
+            &svc_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!200 &20000000\nShaderVariantCollection:\n  m_Name: Warmup\n  m_Shaders:\n  - first: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n    second:\n      variants:\n      - keywords: SVC_RIM_ON\n        passType: 4\n"
+            ),
+        )
+        .unwrap();
+        harvest_shader_variant_collection_keywords(
+            &[svc_path],
+            &guid_to_name,
+            &HashMap::new(),
+            &mut mat_usage,
+        );
+        assert!(
+            mat_usage["Hidden/Stylized/Variants/Mobile Specular"]
+                .contains(&vec!["SVC_RIM_ON".to_string()])
+        );
+
+        // 4. Regression: project `Hidden/` shader declaring custom `#pragma multi_compile` and
+        //    `#pragma dynamic_branch` compiles and resolves `[SHADOWS_SCREEN, CUSTOM_SPEC]` and
+        //    `[SHADOWS_SCREEN, _USE_OFFSET_ON]` in the precompiled bundle even with empty `.mat`
+        //    keyword usage (runtime script toggles).
+        let assets_dir = tmp.join("Assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+        let shader_path = assets_dir.join("MobileSpecular.shader");
+        let shader_src = r#"Shader "Hidden/Stylized/Variants/Mobile Specular" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode" = "ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_fwdbase
+                    #pragma multi_compile _ CUSTOM_SPEC
+                    #pragma dynamic_branch _USE_OFFSET_ON
+                    float4 vert(float4 p : POSITION) : SV_POSITION {
+                        if (_USE_OFFSET_ON) {
+                            p.y += 0.25;
+                        }
+                        return p;
+                    }
+                    float4 frag() : SV_Target {
+                        float4 c = float4(0.2, 0.2, 0.2, 1.0);
+                        #ifdef CUSTOM_SPEC
+                        c.rgb += float3(0.5, 0.5, 0.5);
+                        #endif
+                        #ifdef SHADOWS_SCREEN
+                        c.rgb *= 0.8;
+                        #endif
+                        return c;
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        fs::write(&shader_path, shader_src).unwrap();
+
+        let sources = vec![(
+            "Hidden/Stylized/Variants/Mobile Specular".to_string(),
+            shader_path.clone(),
+            Some(shader_guid.to_string()),
+            shader_src.to_string(),
+        )];
+        let (entries, jobs) = build_compile_jobs(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            None,
+        );
+        let settings = Settings {
+            includes: unbound_shaders::Includes {
+                project: tmp.clone(),
+                packages: Vec::new(),
+                cg_includes: None,
+            },
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        };
+        let shared = SharedShaderCache::new();
+        let variants = compile_jobs_parallel(&jobs, &settings, &shared, &assets_dir, Path::new(""));
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: entries,
+            variants,
+            compute_kernels: Vec::new(),
+        };
+        let index = unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle);
+        let prog = &jobs[0].program;
+
+        let spec_hit = index
+            .lookup_graphics(
+                "Hidden/Stylized/Variants/Mobile Specular",
+                prog,
+                &["SHADOWS_SCREEN".into(), "CUSTOM_SPEC".into()],
+                false,
+                &[],
+            )
+            .expect("specular variant must resolve");
+        assert!(
+            spec_hit.keywords.contains(&"CUSTOM_SPEC".to_string())
+                && spec_hit.keywords.contains(&"SHADOWS_SCREEN".to_string()),
+            "expected bundle to resolve CUSTOM_SPEC + SHADOWS_SCREEN without dropping CUSTOM_SPEC, got {:?}",
+            spec_hit.keywords
+        );
+
+        let dyn_hit = index
+            .lookup_graphics(
+                "Hidden/Stylized/Variants/Mobile Specular",
+                prog,
+                &["SHADOWS_SCREEN".into(), "_USE_OFFSET_ON".into()],
+                false,
+                &[],
+            )
+            .expect("dynamic_branch variant must resolve");
+        assert!(
+            dyn_hit.keywords.contains(&"_USE_OFFSET_ON".to_string())
+                && dyn_hit.keywords.contains(&"SHADOWS_SCREEN".to_string()),
+            "expected bundle to resolve _USE_OFFSET_ON + SHADOWS_SCREEN, got {:?}",
+            dyn_hit.keywords
+        );
+
+        // 5. Regression (P1 #1 + P2 #2): non-default keywords in multi-keyword sets without `_`
+        //    (`#pragma multi_compile MODE_A MODE_B`, `#pragma dynamic_branch ALT_X ALT_Y`) must
+        //    NOT be shadowed by the default first keyword (`MODE_A` / `ALT_X`), AND when
+        //    `existing_snapshot` exceeds `MAX_ADDED_VARIANTS` (64), every custom keyword must
+        //    still compile on the primary base without starvation.
+        let multi_kw_path = assets_dir.join("MultiModeAndBudget.shader");
+        let multi_kw_src = r#"Shader "Hidden/Stylized/MultiMode" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode" = "ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile MODE_A MODE_B
+                    #pragma dynamic_branch ALT_X ALT_Y
+                    #pragma shader_feature _ S0
+                    #pragma shader_feature _ S1
+                    #pragma shader_feature _ S2
+                    #pragma shader_feature _ S3
+                    #pragma shader_feature _ S4
+                    #pragma shader_feature _ S5
+                    #pragma shader_feature _ S6
+                    float4 vert(float4 p : POSITION) : SV_POSITION {
+                        if (ALT_Y) { p.x += 1.0; }
+                        return p;
+                    }
+                    float4 frag() : SV_Target {
+                        #ifdef MODE_B
+                        return float4(0, 1, 0, 1);
+                        #else
+                        return float4(1, 0, 0, 1);
+                        #endif
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        fs::write(&multi_kw_path, multi_kw_src).unwrap();
+
+        // Generate 80 distinct material combinations (> 64 budget) across S0..S6.
+        let mut many_mat_usage = BTreeMap::new();
+        let mut mat_set = BTreeSet::new();
+        for mask in 0u32..80 {
+            let mut kws = Vec::new();
+            for bit in 0..7 {
+                if (mask & (1 << bit)) != 0 {
+                    kws.push(format!("S{bit}"));
+                }
+            }
+            mat_set.insert(kws);
+        }
+        many_mat_usage.insert("Hidden/Stylized/MultiMode".to_string(), mat_set);
+
+        let multi_sources = vec![(
+            "Hidden/Stylized/MultiMode".to_string(),
+            multi_kw_path.clone(),
+            Some("33333333333333333333333333333333".to_string()),
+            multi_kw_src.to_string(),
+        )];
+        let (multi_entries, multi_jobs) = build_compile_jobs(
+            &multi_sources,
+            &many_mat_usage,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            None,
+        );
+        let multi_variants =
+            compile_jobs_parallel(&multi_jobs, &settings, &shared, &assets_dir, Path::new(""));
+        let multi_bundle = PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: multi_entries,
+            variants: multi_variants,
+            compute_kernels: Vec::new(),
+        };
+        let multi_index =
+            unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(multi_bundle);
+        let multi_prog = &multi_jobs[0].program;
+
+        let mode_b_hit = multi_index
+            .lookup_graphics(
+                "Hidden/Stylized/MultiMode",
+                multi_prog,
+                &["MODE_B".into(), "ALT_X".into()],
+                false,
+                &[],
+            )
+            .expect("MODE_B + ALT_X must resolve");
+        assert_eq!(
+            mode_b_hit.keywords,
+            vec!["ALT_X".to_string(), "MODE_B".to_string()],
+            "non-first multi_compile keyword MODE_B must not be shadowed by MODE_A"
+        );
+
+        let alt_y_hit = multi_index
+            .lookup_graphics(
+                "Hidden/Stylized/MultiMode",
+                multi_prog,
+                &["MODE_A".into(), "ALT_Y".into()],
+                false,
+                &[],
+            )
+            .expect("MODE_A + ALT_Y must resolve");
+        assert_eq!(
+            alt_y_hit.keywords,
+            vec!["ALT_Y".to_string(), "MODE_A".to_string()],
+            "non-first dynamic_branch keyword ALT_Y must not be shadowed or starved"
+        );
+
+        let both_non_default = multi_index
+            .lookup_graphics(
+                "Hidden/Stylized/MultiMode",
+                multi_prog,
+                &["MODE_B".into(), "ALT_Y".into()],
+                false,
+                &[],
+            )
+            .expect("MODE_B + ALT_Y must resolve");
+        assert_eq!(
+            both_non_default.keywords,
+            vec!["ALT_Y".to_string(), "MODE_B".to_string()],
+            "combined non-default MODE_B + ALT_Y must compile on primary base even with >64 material sets"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

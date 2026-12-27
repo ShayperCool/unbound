@@ -316,6 +316,31 @@ impl ShaderLab {
                 };
                 let open_line = *open_line;
                 let include_scope = self.includes.len();
+                {
+                    let mut depth = 0usize;
+                    for (tok, _) in &self.t[self.i..] {
+                        match tok {
+                            Token::Open => depth += 1,
+                            Token::Close => {
+                                if depth == 0 {
+                                    break;
+                                }
+                                depth -= 1;
+                            }
+                            Token::Word(w) if depth == 0 && w.starts_with(BLOCK_WORD) => {
+                                if let Some(idx) = w
+                                    .strip_prefix(BLOCK_WORD)
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                    && let Some(block) = self.blocks.get(idx)
+                                    && block.include
+                                {
+                                    self.includes.push(idx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 while let Some((tok, line)) = self.next() {
                     let line = *line;
                     match tok {
@@ -330,7 +355,7 @@ impl ShaderLab {
                                 && let Some(block) = self.blocks.get(idx)
                             {
                                 if block.include {
-                                    self.includes.push(idx);
+                                    // Already hoisted into `self.includes` for this block scope.
                                 } else if scope == 1 && !block.glsl {
                                     let mut combined = String::new();
                                     for &inc in &self.includes {

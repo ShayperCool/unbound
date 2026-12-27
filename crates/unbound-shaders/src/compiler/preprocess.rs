@@ -297,7 +297,25 @@ impl ShaderCompiler {
         defines: &[(String, String)],
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options_tracked(program, defines, false, false, false, deps)
+        self.preprocess_with_options_tracked(program, defines, &[], false, false, false, deps)
+    }
+
+    pub(crate) fn preprocess_with_dynamic_branch_tracked(
+        &self,
+        program: &Program,
+        defines: &[(String, String)],
+        dynamic_branch_keywords: &[String],
+        deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<preprocess::Output> {
+        self.preprocess_with_options_tracked(
+            program,
+            defines,
+            dynamic_branch_keywords,
+            false,
+            false,
+            false,
+            deps,
+        )
     }
 
     pub(crate) fn preprocess_pragmas_only_tracked(
@@ -306,19 +324,21 @@ impl ShaderCompiler {
         defines: &[(String, String)],
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options_tracked(program, defines, false, false, true, deps)
+        self.preprocess_with_options_tracked(program, defines, &[], false, false, true, deps)
     }
 
     pub(super) fn preprocess_stage_tracked(
         &self,
         program: &Program,
         defines: &[(String, String)],
+        dynamic_branch_keywords: &[String],
         opengl_tex_macros: bool,
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
         self.preprocess_with_options_tracked(
             program,
             defines,
+            dynamic_branch_keywords,
             false,
             opengl_tex_macros,
             false,
@@ -326,10 +346,12 @@ impl ShaderCompiler {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn preprocess_with_options_tracked(
         &self,
         program: &Program,
         defines: &[(String, String)],
+        dynamic_branch_keywords: &[String],
         defer_errors: bool,
         opengl_tex_macros: bool,
         pragmas_only: bool,
@@ -416,6 +438,19 @@ impl ShaderCompiler {
                  #include \"UnityShaderUtilities.cginc\"\n",
             );
         }
+        // `#pragma dynamic_branch` keywords may be evaluated as runtime HLSL booleans
+        // (`UNITY_BRANCH if (_KW)`) as well as preprocessor conditionals (`#if _KW`). When a
+        // dynamic_branch keyword is enabled in `defines` it expands to `1` (true for both `#if`
+        // and `if`); when disabled, `#ifndef` leaves preprocessor checks false while declaring a
+        // `static const bool` false value so HLSL `if (_KW)` compiles and folds accurately.
+        if !pragmas_only {
+            use std::fmt::Write as _;
+            for kw in dynamic_branch_keywords {
+                if is_valid_hlsl_ident(kw) {
+                    let _ = writeln!(source, "#ifndef {kw}\nstatic const bool {kw} = false;\n#endif");
+                }
+            }
+        }
         // The program's own lines start after a marker, so errors can name them.
         // Strip any leading UTF-8 BOM from the program source so a directive on line 1 (such as
         // `#pragma kernel` or `#include`) is never glued to a leading `\u{FEFF}` after the preamble.
@@ -436,6 +471,23 @@ impl ShaderCompiler {
         }
         Ok(out)
     }
+}
+
+pub(super) fn dynamic_branch_preamble_lines(keywords: &[String]) -> u32 {
+    keywords
+        .iter()
+        .filter(|kw| is_valid_hlsl_ident(kw))
+        .count() as u32
+        * 3
+}
+
+fn is_valid_hlsl_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Joins `name` onto a local directory (`dir` or `root`), lexically normalizing `..` and keeping

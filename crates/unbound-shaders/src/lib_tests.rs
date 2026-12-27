@@ -6364,3 +6364,345 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn surface_shader_with_trailing_cginclude_custom_output_and_input_compiles() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_trailing_cginclude_surface_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cg_dir = dir.join("CGIncludes");
+    std::fs::create_dir_all(&cg_dir).unwrap();
+
+    // Self-contained minimal CGIncludes stubs so this test runs reliably without Unity installed.
+    std::fs::write(
+        cg_dir.join("HLSLSupport.cginc"),
+        r#"
+#define fixed float
+#define fixed2 float2
+#define fixed3 float3
+#define fixed4 float4
+#define half float
+#define half2 float2
+#define half3 float3
+#define half4 float4
+#define UNITY_BRANCH [branch]
+#define UNITY_POSITION(pos) float4 pos : SV_POSITION
+#define UNITY_INITIALIZE_OUTPUT(type, name) name = (type)0;
+#define UNITY_TRANSFER_FOG(o, outpos)
+#define UNITY_EXTRACT_FOG(IN)
+#define UNITY_APPLY_FOG(coord, col)
+#define UNITY_FOG_COORDS(idx)
+#define UNITY_SHADOW_COORDS(idx)
+#define UNITY_LIGHTING_COORDS(a, b)
+#define UNITY_TRANSFER_LIGHTING(o, uv)
+#define UNITY_TRANSFER_SHADOW(a, uv)
+#define UNITY_LIGHT_ATTENUATION(destName, input, worldPos) fixed destName = 1.0;
+#define UNITY_OPAQUE_ALPHA(outputAlpha) outputAlpha = 1.0
+#define UNITY_VERTEX_INPUT_INSTANCE_ID
+#define UNITY_VERTEX_OUTPUT_STEREO
+#define UNITY_SETUP_INSTANCE_ID(v)
+#define UNITY_TRANSFER_INSTANCE_ID(v, o)
+#define UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o)
+#define UNITY_SHOULD_SAMPLE_SH 0
+#define UNITY_LIGHT_ATTENUATION_NO_SHADOW 1
+#define INTERNAL_DATA
+#define WorldNormalVector(data, normal) normal
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("UnityShaderVariables.cginc"),
+        r#"
+float4x4 unity_ObjectToWorld;
+float4x4 unity_WorldToObject;
+float4x4 UNITY_MATRIX_MVP;
+float4 _WorldSpaceLightPos0;
+float3 _WorldSpaceCameraPos;
+float4 _LightColor0;
+float4 unity_AmbientSky;
+float4 unity_WorldTransformParams;
+float4 _Time;
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("UnityShaderUtilities.cginc"),
+        r#"
+float4 UnityObjectToClipPos(float3 pos) { return mul(UNITY_MATRIX_MVP, float4(pos, 1.0)); }
+float4 UnityObjectToClipPos(float4 pos) { return mul(UNITY_MATRIX_MVP, float4(pos.xyz, 1.0)); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("UnityCG.cginc"),
+        r#"
+#include "HLSLSupport.cginc"
+#include "UnityShaderVariables.cginc"
+#include "UnityShaderUtilities.cginc"
+struct appdata_full {
+    float4 vertex : POSITION;
+    float4 tangent : TANGENT;
+    float3 normal : NORMAL;
+    float4 texcoord : TEXCOORD0;
+    float4 texcoord1 : TEXCOORD1;
+    float4 texcoord2 : TEXCOORD2;
+    float4 texcoord3 : TEXCOORD3;
+    fixed4 color : COLOR;
+};
+float3 UnityObjectToWorldNormal(float3 norm) { return normalize(mul((float3x3)unity_ObjectToWorld, norm)); }
+float3 UnityWorldSpaceViewDir(float3 worldPos) { return _WorldSpaceCameraPos.xyz - worldPos; }
+float3 UnityWorldSpaceLightDir(float3 worldPos) { return _WorldSpaceLightPos0.xyz - worldPos * _WorldSpaceLightPos0.w; }
+float3 ShadeSH9(float4 normal) { return unity_AmbientSky.rgb; }
+#define TRANSFORM_TEX(tex, name) (tex.xy * name##_ST.xy + name##_ST.zw)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cg_dir.join("Lighting.cginc"),
+        r#"
+struct SurfaceOutput {
+    fixed3 Albedo;
+    fixed3 Normal;
+    fixed3 Emission;
+    half Specular;
+    fixed Gloss;
+    fixed Alpha;
+};
+struct UnityLight {
+    half3 color;
+    half3 dir;
+    half ndotl;
+};
+struct UnityIndirect {
+    half3 diffuse;
+    half3 specular;
+};
+struct UnityGI {
+    UnityLight light;
+    UnityIndirect indirect;
+};
+struct UnityGIInput {
+    UnityLight light;
+    float3 worldPos;
+    half3 worldViewDir;
+    half atten;
+    half3 ambient;
+    float4 lightmapUV;
+};
+#define UNITY_INITIALIZE_OUTPUT_GI(gi) gi = (UnityGI)0;
+inline fixed4 LightingLambert(SurfaceOutput s, half3 lightDir, half atten) {
+    fixed diff = max(0, dot(s.Normal, lightDir));
+    return fixed4(s.Albedo * _LightColor0.rgb * (diff * atten), s.Alpha);
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(cg_dir.join("AutoLight.cginc"), "\n").unwrap();
+
+    // Trailing Shader-level CGINCLUDE after SubShader declaring custom SurfaceOutput* struct +
+    // custom lighting function, plus trailing SubShader-level CGINCLUDE after Pass 1 declaring
+    // `struct Input` and `#pragma dynamic_branch`.
+    let shader_src = r#"Shader "Tests/CustomTrailingSurface" {
+        SubShader {
+            Tags { "RenderType"="Opaque" }
+            CGPROGRAM
+            #pragma surface surf CustomStylized vertex:vert noforwardadd nolightmap nodynlightmap nodirlightmap noshadow
+            sampler2D _MainTex;
+            float4 _MainTex_ST;
+            float _OffsetAmount;
+            void vert(inout appdata_full v) {
+                UNITY_BRANCH if (_USE_OFFSET_ON) {
+                    v.vertex.xyz += v.normal * _OffsetAmount;
+                }
+            }
+            void surf(Input IN, inout SurfaceOutputCustomStylized o) {
+                fixed4 c = tex2D(_MainTex, IN.uv_MainTex);
+                o.Albedo = c.rgb;
+                o.Alpha = c.a;
+                UNITY_BRANCH if (_BOOST_ALBEDO_ON) {
+                    o.Albedo *= 2.0;
+                }
+            }
+            ENDCG
+            CGINCLUDE
+            #pragma dynamic_branch _USE_OFFSET_ON
+            #pragma dynamic_branch_local _BOOST_ALBEDO_ON
+            struct Input {
+                float2 uv_MainTex;
+            };
+            ENDCG
+        }
+        CGINCLUDE
+        struct SurfaceOutputCustomStylized {
+            fixed3 Albedo;
+            fixed3 Normal;
+            fixed3 Emission;
+            fixed Alpha;
+        };
+        half4 LightingCustomStylized(SurfaceOutputCustomStylized s, half3 lightDir, half atten) {
+            half ndl = max(0.0, dot(s.Normal, lightDir));
+            return half4(s.Albedo * _LightColor0.rgb * (ndl * atten), s.Alpha);
+        }
+        ENDCG
+    }"#;
+
+    let shader_path = dir.join("CustomTrailingSurface.shader");
+    std::fs::write(&shader_path, shader_src).unwrap();
+    let lab = shaderlab::ShaderLab::parse_file(shader_src, &shader_path)
+        .expect("trailing CGINCLUDE surface shader must parse");
+    let fwd_pass = lab
+        .passes
+        .iter()
+        .find(|p| p.states.tags.get("LightMode").map(String::as_str) == Some("ForwardBase"))
+        .expect("ForwardBase pass");
+    let pass_prog = fwd_pass.program.as_ref().unwrap();
+    let prog = Program {
+        file: shader_path.clone(),
+        source: pass_prog.code.clone(),
+        cg: pass_prog.cg,
+        light_mode: Some("ForwardBase".into()),
+    };
+
+    let settings = Settings {
+        includes: Includes {
+            project: dir.clone(),
+            packages: Vec::new(),
+            cg_includes: Some(cg_dir),
+        },
+        ..Default::default()
+    };
+    let mut compiler = ShaderCompiler::new(settings).unwrap();
+
+    let pragmas = compiler.pragmas(&prog, false).unwrap();
+    assert!(
+        pragmas
+            .dynamic_branch_keywords
+            .contains(&"_USE_OFFSET_ON".to_string()),
+        "expected _USE_OFFSET_ON in dynamic_branch_keywords: {:?}",
+        pragmas.dynamic_branch_keywords
+    );
+    assert!(
+        pragmas
+            .dynamic_branch_keywords
+            .contains(&"_BOOST_ALBEDO_ON".to_string()),
+        "expected _BOOST_ALBEDO_ON in dynamic_branch_keywords: {:?}",
+        pragmas.dynamic_branch_keywords
+    );
+
+    let off = compiler
+        .compile(&prog, &[], false)
+        .expect("surface shader with trailing CGINCLUDE and dynamic_branch OFF must compile");
+    let on = compiler
+        .compile(
+            &prog,
+            &["_USE_OFFSET_ON".into(), "_BOOST_ALBEDO_ON".into()],
+            false,
+        )
+        .expect("surface shader with trailing CGINCLUDE and dynamic_branch ON must compile");
+
+    assert!(!off.vertex.is_empty() && !off.fragment.is_empty());
+    assert!(!on.vertex.is_empty() && !on.fragment.is_empty());
+    assert!(on.keywords.contains(&"_USE_OFFSET_ON".to_string()));
+    assert!(on.keywords.contains(&"_BOOST_ALBEDO_ON".to_string()));
+    assert!(!off.keywords.contains(&"_USE_OFFSET_ON".to_string()));
+    assert_ne!(
+        off.vertex, on.vertex,
+        "enabling vertex dynamic_branch keyword must change compiled vertex WGSL"
+    );
+    assert_ne!(
+        off.fragment, on.fragment,
+        "enabling fragment dynamic_branch keyword must change compiled fragment WGSL"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pragma_dynamic_branch_supports_hlsl_branch_and_preprocessor_checks() {
+    // Verify Pragmas::read semantics across single-keyword, placeholder, and multi-keyword forms.
+    let lines: Vec<preprocess::Pragma> = [
+        "dynamic_branch _USE_OFFSET_ON",
+        "dynamic_branch_local _ _MODE_A _MODE_B",
+        "dynamic_branch_fragment _OPT_X _OPT_Y",
+    ]
+    .into_iter()
+    .map(|line| preprocess::Pragma {
+        words: line.split_whitespace().map(String::from).collect(),
+    })
+    .collect();
+    let p = Pragmas::read(&lines);
+    assert_eq!(
+        p.dynamic_branch_keywords,
+        words(&["_USE_OFFSET_ON", "_MODE_A", "_MODE_B", "_OPT_X", "_OPT_Y"])
+    );
+    assert_eq!(p.select(&[]), words(&["_OPT_X"]));
+    assert_eq!(
+        p.select(&["_USE_OFFSET_ON".into(), "_MODE_B".into(), "_OPT_Y".into()]),
+        words(&["_MODE_B", "_OPT_Y", "_USE_OFFSET_ON"])
+    );
+
+    // Full HLSL -> SPIR-V -> WGSL compilation verifying BOTH `if (_KW)` (`[branch] if (_KW)`)
+    // and `#if _KW` / `#ifdef _KW` compile and evaluate accurately when OFF and when ON.
+    let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma dynamic_branch _USE_OFFSET_ON
+#pragma dynamic_branch_local _ _TINT_RED _TINT_BLUE
+float _Offset;
+float4 vert(float4 position : POSITION) : SV_POSITION {
+    [branch] if (_USE_OFFSET_ON) {
+        position.y += _Offset;
+    }
+    return position;
+}
+float4 frag() : SV_Target {
+    float4 c = float4(0.1, 0.2, 0.3, 1.0);
+    [branch] if (_TINT_RED) {
+        c.r += 0.5;
+    } else if (_TINT_BLUE) {
+        c.b += 0.5;
+    }
+    #if _USE_OFFSET_ON
+    c.g += 0.25;
+    #endif
+    return c;
+}
+"#;
+    let prog = program(source, false);
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+
+    // Diagnostics check must report 0 errors.
+    let diags = compiler.check_program(&prog, true);
+    assert!(
+        diags.is_empty(),
+        "expected no diagnostics for dynamic_branch shader, got: {diags:?}"
+    );
+
+    let v_off = compiler
+        .compile(&prog, &[], true)
+        .expect("dynamic_branch OFF must compile");
+    let v_on = compiler
+        .compile(&prog, &["_USE_OFFSET_ON".into(), "_TINT_RED".into()], true)
+        .expect("dynamic_branch ON must compile");
+
+    assert!(v_off.keywords.is_empty());
+    assert_eq!(v_on.keywords, words(&["_TINT_RED", "_USE_OFFSET_ON"]));
+    assert_ne!(v_off.vertex, v_on.vertex);
+    assert_ne!(v_off.fragment, v_on.fragment);
+
+    // Control: preprocess diagnostic line number is not shifted by dynamic_branch preamble lines.
+    let err_source = "#pragma vertex vert\n#pragma fragment frag\n#pragma dynamic_branch _KW_ONE\n#pragma dynamic_branch _KW_TWO\n#error dynamic_branch_line_check\nfloat4 vert(float4 p : POSITION) : SV_POSITION { return p; }\nfloat4 frag() : SV_Target { return 1; }\n";
+    let err_diags = compiler.check_program(&program(err_source, false), true);
+    assert!(
+        !err_diags.is_empty(),
+        "expected preprocess error diagnostic for #error"
+    );
+    assert_eq!(
+        err_diags[0].line, 5,
+        "expected #error on line 5 without dynamic_branch preamble shift, got {:?}",
+        err_diags
+    );
+}

@@ -1,4 +1,4 @@
-use super::preprocess::{PRECISION_TYPES, SAMPLERS};
+use super::preprocess::{PRECISION_TYPES, SAMPLERS, dynamic_branch_preamble_lines};
 use crate::{Diagnostic, Program, ShaderCompiler, compute, targets};
 
 impl ShaderCompiler {
@@ -10,7 +10,7 @@ impl ShaderCompiler {
             Ok(pp) => pp,
             Err(e) => {
                 let text = format!("{e:#}");
-                let line = self.extract_preprocess_line(&text, &program.source, program.cg);
+                let line = self.extract_preprocess_line(&text, &program.source, program.cg, 0);
                 out.push(Diagnostic {
                     message: first_line(&text),
                     details: text,
@@ -42,7 +42,7 @@ impl ShaderCompiler {
                 Ok(p) => p,
                 Err(e) => {
                     let text = format!("{e:#}");
-                    let line = self.extract_preprocess_line(&text, &program.source, program.cg);
+                    let line = self.extract_preprocess_line(&text, &program.source, program.cg, 0);
                     out.push(Diagnostic {
                         message: first_line(&text),
                         details: text,
@@ -102,11 +102,23 @@ impl ShaderCompiler {
                 linear,
                 stage_define,
             );
-            let preprocessed = match self.preprocess(program, &defines) {
+            let preprocessed = match self.preprocess_with_dynamic_branch_tracked(
+                program,
+                &defines,
+                &pragmas.dynamic_branch_keywords,
+                None,
+            ) {
                 Ok(pp) => pp,
                 Err(e) => {
                     let text = format!("{e:#}");
-                    let line = self.extract_preprocess_line(&text, &program.source, program.cg);
+                    let extra_lines =
+                        dynamic_branch_preamble_lines(&pragmas.dynamic_branch_keywords);
+                    let line = self.extract_preprocess_line(
+                        &text,
+                        &program.source,
+                        program.cg,
+                        extra_lines,
+                    );
                     out.push(Diagnostic {
                         message: first_line(&text),
                         details: text,
@@ -141,7 +153,7 @@ impl ShaderCompiler {
             Ok(p) => p,
             Err(e) => {
                 let text = format!("{e:#}");
-                let line = self.extract_preprocess_line(&text, &program.source, false);
+                let line = self.extract_preprocess_line(&text, &program.source, false, 0);
                 out.push(Diagnostic {
                     message: first_line(&text),
                     details: text,
@@ -172,7 +184,7 @@ impl ShaderCompiler {
                 Ok(pp) => pp,
                 Err(e) => {
                     let text = format!("{e:#}");
-                    let line = self.extract_preprocess_line(&text, &program.source, false);
+                    let line = self.extract_preprocess_line(&text, &program.source, false, 0);
                     out.push(Diagnostic {
                         message: first_line(&text),
                         details: text,
@@ -222,8 +234,14 @@ impl ShaderCompiler {
         count as u32
     }
 
-    fn extract_preprocess_line(&self, err_text: &str, source: &str, cg: bool) -> u32 {
-        let preamble = self.source_preamble_lines(cg);
+    fn extract_preprocess_line(
+        &self,
+        err_text: &str,
+        source: &str,
+        cg: bool,
+        extra_preamble_lines: u32,
+    ) -> u32 {
+        let preamble = self.source_preamble_lines(cg) + extra_preamble_lines;
         if let Some(raw) = extract_glslang_line(err_text) {
             return raw.saturating_sub(preamble).max(1);
         }

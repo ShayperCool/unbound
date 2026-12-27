@@ -639,6 +639,10 @@ pub(crate) fn graphics_key(
     for opt in &pragmas.instancing_options {
         hash_str(&mut h, opt);
     }
+    h.update(&(pragmas.dynamic_branch_keywords.len() as u64).to_le_bytes());
+    for kw in &pragmas.dynamic_branch_keywords {
+        hash_str(&mut h, kw);
+    }
     h.update(&variant.target.to_le_bytes());
     h.update(&variant.available.bits().to_le_bytes());
     h.finalize().to_hex().to_string()
