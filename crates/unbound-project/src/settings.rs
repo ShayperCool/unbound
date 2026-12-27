@@ -32,6 +32,10 @@ pub struct BuildScene {
     pub enabled: bool,
 }
 
+/// Unity's default `PlayerSettings.vertexChannelCompressionMask` (`0xFD6` = `4054`:
+/// Normal, Tangent, TexCoord0, TexCoord2..TexCoord7 enabled; Position, Color, TexCoord1 off).
+pub const DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK: u32 = 4054;
+
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub product_name: String,
@@ -82,6 +86,11 @@ pub struct Settings {
     pub status_bar_hidden: bool,
     /// `PlayerSettings.use32BitDisplayBuffer` (`use32BitDisplayBuffer`, default `true`).
     pub use_32_bit_display_buffer: bool,
+    /// `PlayerSettings.vertexChannelCompressionMask` (`VertexChannelCompressionMask`, default
+    /// `4054` / `0xFD6`).
+    pub vertex_channel_compression_mask: u32,
+    /// `PlayerSettings.stripUnusedMeshComponents` (`StripUnusedMeshComponents`, default `false`).
+    pub strip_unused_mesh_components: bool,
     /// Default app icon texture GUID from `m_BuildTargetIcons` (`""`) or `defaultIcon`.
     pub default_icon_guid: Option<String>,
     /// Best Android app icon texture GUID from `m_BuildTargetPlatformIcons` / `m_BuildTargetIcons`.
@@ -578,6 +587,8 @@ impl Settings {
         settings.android_fullscreen_mode = 1;
         settings.status_bar_hidden = true;
         settings.use_32_bit_display_buffer = true;
+        settings.vertex_channel_compression_mask = DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK;
+        settings.strip_unused_mesh_components = false;
         settings.default_screen = (1024, 768);
         settings.fullscreen_mode = 1;
         settings.resizable_window = false;
@@ -739,6 +750,12 @@ impl Settings {
             settings.android_fullscreen_mode = int("androidFullscreenMode", 1).clamp(0, 3) as u8;
             settings.status_bar_hidden = flag("uIStatusBarHidden");
             settings.use_32_bit_display_buffer = flag("use32BitDisplayBuffer");
+            settings.vertex_channel_compression_mask = int(
+                "VertexChannelCompressionMask",
+                i64::from(DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK),
+            ) as u32;
+            settings.strip_unused_mesh_components =
+                flag_default("StripUnusedMeshComponents", false);
             parse_app_icon_guids(&body, &mut settings);
             for (key, map) in [
                 (
@@ -1729,5 +1746,47 @@ mod tests {
         assert!(custom.android_minify_release);
         assert!(custom.android_minify_debug);
         assert!(custom.android_use_custom_proguard_file);
+    }
+
+    #[test]
+    fn mesh_compression_and_strip_settings_parse_with_unity_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-mesh-player-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        // Missing ProjectSettings.asset falls back to Unity 6000.0 defaults (4054 / false).
+        let defaults = Settings::read(&dir).unwrap();
+        assert_eq!(
+            defaults.vertex_channel_compression_mask,
+            super::DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK
+        );
+        assert!(!defaults.strip_unused_mesh_components);
+
+        // Omitted keys keep Unity defaults.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n",
+        )
+        .unwrap();
+        let omitted = Settings::read(&dir).unwrap();
+        assert_eq!(omitted.vertex_channel_compression_mask, 4054);
+        assert!(!omitted.strip_unused_mesh_components);
+
+        // Explicit mask=0 and strip=1.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n  VertexChannelCompressionMask: 0\n  \
+             StripUnusedMeshComponents: 1\n",
+        )
+        .unwrap();
+        let custom = Settings::read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(custom.vertex_channel_compression_mask, 0);
+        assert!(custom.strip_unused_mesh_components);
     }
 }

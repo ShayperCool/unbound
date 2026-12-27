@@ -6,6 +6,7 @@
 //! site so no target silently changes cache keys or output formats.
 
 pub(crate) mod docs;
+pub(crate) mod mesh_strip;
 pub(crate) mod models;
 pub(crate) mod shaders;
 pub(crate) mod streaming;

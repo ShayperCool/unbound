@@ -74,7 +74,8 @@ impl Importer for ModelImporter {
     // 80: support partial-take humanoid FBX clips via full-take muscle conversion and clip-range slicing.
     // 81: honor meshes.optimizeBones (shared FBX skeleton bone list, identity bind poses for unclustered bones, remapped boneWeights) and match Unity 6000.0.71f1 SkinnedMeshRenderer.rootBone selection.
     // 82: treat missing humanDescription.globalScale (serializedVersion < 3) as unset rather than 1.0 when normalizing skeleton positions.
-    const VERSION: u32 = 82;
+    // 83: expose ModelImporter meshes.meshCompression (0=Off, 1=Low, 2=Medium, 3=High) on ModelSettings.
+    const VERSION: u32 = 83;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source

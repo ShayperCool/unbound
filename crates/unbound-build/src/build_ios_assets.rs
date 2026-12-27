@@ -9,7 +9,10 @@ use crate::ios_incremental::{
     write_str_if_changed,
 };
 use crate::pack::docs::{extract_prefab_root_info, is_lighting_or_probes_doc};
-use crate::pack::models::{collect_scoped_model_db_entries, encode_imported_model_umesh};
+use crate::pack::mesh_strip::{MeshChannelStripPlan, ModelStripDecision};
+use crate::pack::models::{
+    ModelPackOptions, collect_scoped_model_db_entries, encode_imported_model_umesh_with_options,
+};
 use crate::pack::shaders::{
     compact_shaderlab_header, merge_precompiled_shader_headers, synthesize_shadergraph_header,
 };
@@ -27,7 +30,7 @@ use unbound_project::Project;
 use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 8;
-const IOS_UMESH_CACHE_VERSION: u32 = 6;
+const IOS_UMESH_CACHE_VERSION: u32 = 7;
 const IOS_UDOC_CACHE_VERSION: u32 = 5;
 
 fn asset_importers_source_identity() -> &'static str {
@@ -682,6 +685,8 @@ pub(crate) fn pack_ios_assets_incremental(
 
     let asset_db = project.asset_db();
     let db_fingerprint = compute_model_db_fingerprint(&asset_db);
+    let vertex_channel_compression_mask = project.settings.vertex_channel_compression_mask;
+    let mesh_strip_plan = MeshChannelStripPlan::analyze_from_db(project, &asset_db);
     let tex_ctx = IosTexturePackContext::for_project(project);
 
     let mut index = PackedIosAssetIndex::default();
@@ -1261,6 +1266,9 @@ pub(crate) fn pack_ios_assets_incremental(
             wave_models,
             |job| job.guid.clone(),
             |job| {
+                let strip_decision = unbound_yaml::Guid::parse(&job.guid)
+                    .map(|g| mesh_strip_plan.decision_for(g, &job.rel_str))
+                    .unwrap_or_else(ModelStripDecision::keep_all);
                 let res = pack_single_model_output(
                     &job.path,
                     &job.guid,
@@ -1271,6 +1279,8 @@ pub(crate) fn pack_ios_assets_incremental(
                     &db_fingerprint,
                     &models_out,
                     Some(&model_cache_dir),
+                    vertex_channel_compression_mask,
+                    strip_decision,
                 );
                 (job, res)
             },
@@ -3406,6 +3416,8 @@ fn pack_single_model(
         db_fingerprint,
         models_out,
         cache_dir,
+        unbound_bundle::umesh::DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+        ModelStripDecision::keep_all(),
     )? {
         Some(out) => {
             summary.model_count += 1;
@@ -3435,6 +3447,8 @@ fn pack_single_model_output(
     db_fingerprint: &[u8; 32],
     models_out: &Path,
     cache_dir: Option<&Path>,
+    vertex_channel_compression_mask: u32,
+    strip_decision: ModelStripDecision,
 ) -> Result<Option<PackedModelOutput>> {
     use unbound_assets::Importer as _;
 
@@ -3458,6 +3472,8 @@ fn pack_single_model_output(
         h.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
         h.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
         h.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+        h.update(&vertex_channel_compression_mask.to_le_bytes());
+        h.update(&strip_decision.cache_key_bytes());
         h.update(asset_importers_source_identity().as_bytes());
         h.update(b"\0");
         h.update(unity_version.to_string().as_bytes());
@@ -3528,8 +3544,19 @@ fn pack_single_model_output(
 
     let mtl = unbound_compat::MtlRules::of(unity_version);
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
-    let Some(encoded_model) =
-        encode_imported_model_umesh(parsed_guid, unity_rel_path, &imported, asset_db, true)?
+    let pack_options = ModelPackOptions {
+        vertex_channel_compression_mask,
+        required_channels: strip_decision.resolve_for_imported(&imported),
+    };
+    let Some(encoded_model) = encode_imported_model_umesh_with_options(
+        parsed_guid,
+        unity_rel_path,
+        &imported,
+        asset_db,
+        true,
+        false,
+        pack_options,
+    )?
     else {
         return Ok(None);
     };

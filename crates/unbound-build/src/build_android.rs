@@ -18,8 +18,9 @@ use crate::pack::docs::{
     DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
     is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
 };
+use crate::pack::mesh_strip::MeshChannelStripPlan;
 use crate::pack::models::{
-    collect_scoped_model_db_entries, encode_imported_model_umesh_for_zip_archive,
+    ModelPackOptions, collect_scoped_model_db_entries, encode_imported_model_umesh_with_options,
 };
 use crate::pack::shaders::{
     extract_compute_kernel_pragmas, extract_packed_shader_metadata,
@@ -4934,7 +4935,7 @@ fn android_tex_cache_key(
 }
 
 /// Imports reachable `.fbx`/`.obj`/`.dae` models on the host into compact `.umesh` binary blobs
-/// (binary-encoded Unity documents + `UMB3` mesh geometry with `CHUNK_CODEC_RAW` framing for
+/// (binary-encoded Unity documents + `UMB3`/`UMB4` mesh geometry with `CHUNK_CODEC_RAW` framing for
 /// single-pass APK ZIP DEFLATE) cached by content hash under
 /// `<project-data>/android-model-cache/`. Updates `staged_asset_sources` directly to point at
 /// cached `.umesh` files so no raw model file is copied and deleted during staging.
@@ -4949,7 +4950,7 @@ pub fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 7;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 8;
 
     struct ModelJob {
         index: usize,
@@ -4960,6 +4961,7 @@ pub fn bake_android_models_incremental(
     }
 
     let mut jobs = Vec::new();
+    let mut model_guids = std::collections::HashSet::new();
     for (idx, entry) in asset_index.iter().enumerate() {
         if entry.kind != "model" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
             continue;
@@ -4979,6 +4981,7 @@ pub fn bake_android_models_incremental(
         if !source_path.is_file() {
             continue;
         }
+        model_guids.insert(guid);
         jobs.push(ModelJob {
             index: idx,
             guid,
@@ -4990,6 +4993,28 @@ pub fn bake_android_models_incremental(
     if jobs.is_empty() {
         return Ok(());
     }
+
+    let vertex_channel_compression_mask = project.settings.vertex_channel_compression_mask;
+    let strip_plan = if project.settings.strip_unused_mesh_components {
+        let mut yaml_files: Vec<PathBuf> = staged_asset_sources
+            .iter()
+            .filter(|(k, _)| k.starts_with("scenes/"))
+            .map(|(_, p)| p.clone())
+            .collect();
+        for scene in &project.settings.build_scenes {
+            if scene.enabled && !scene.path.is_empty() {
+                yaml_files.push(resolve_unity_source_path(project, &scene.path));
+            }
+        }
+        for entry in asset_index.iter() {
+            if matches!(entry.kind.as_str(), "prefab" | "scene" | "yaml") {
+                yaml_files.push(resolve_unity_source_path(project, &entry.unity_path));
+            }
+        }
+        MeshChannelStripPlan::analyze(project, db, &yaml_files, &model_guids)
+    } else {
+        MeshChannelStripPlan::disabled()
+    };
 
     let cache_dir = project.unbound_dir().join("android-model-cache");
     fs::create_dir_all(&cache_dir)?;
@@ -5009,12 +5034,15 @@ pub fn bake_android_models_incremental(
                 .with_context(|| format!("hashing model {}", job.source_path.display()))?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+            let strip_decision = strip_plan.decision_for(job.guid, &job.unity_path);
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&ANDROID_UMESH_CACHE_VERSION.to_le_bytes());
             hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
             hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
             hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+            hasher.update(&vertex_channel_compression_mask.to_le_bytes());
+            hasher.update(&strip_decision.cache_key_bytes());
             hash_len_prefixed(
                 &mut hasher,
                 unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY.as_bytes(),
@@ -5041,12 +5069,18 @@ pub fn bake_android_models_incremental(
                     let imported = importer
                         .import(&job.source_path, &source_bytes, &meta_val)
                         .with_context(|| format!("importing model {}", job.unity_path))?;
-                    let encoded = encode_imported_model_umesh_for_zip_archive(
+                    let pack_options = ModelPackOptions {
+                        vertex_channel_compression_mask,
+                        required_channels: strip_decision.resolve_for_imported(&imported),
+                    };
+                    let encoded = encode_imported_model_umesh_with_options(
                         job.guid,
                         &job.unity_path,
                         &imported,
                         db,
                         false,
+                        true,
+                        pack_options,
                     )?
                     .expect("skip_if_empty_docs=false always returns Some");
                     android_incremental::atomic_write_bytes(&cache_file, &encoded.bytes)?;

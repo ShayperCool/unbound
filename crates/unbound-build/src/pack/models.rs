@@ -4,9 +4,33 @@ use anyhow::Result;
 use std::path::Path;
 use unbound_yaml::Guid;
 
+use crate::pack::mesh_strip::{REQ_COLOR, REQ_TANGENT, req_uv_bit};
+
 /// Default root `fileID` used when an imported model produces no documents with `class_id == 1`
 /// or any document at all (matches Unity's `ModelImporter` prefab root fallback).
 pub(crate) const DEFAULT_MODEL_MAIN_FILE_ID: i64 = 919132149155446097;
+
+/// Per-model `.umesh` packing policy controlling `UMB4` channel compression and conservative
+/// `StripUnusedMeshComponents` channel stripping on non-readable meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ModelPackOptions {
+    /// `PlayerSettings.vertexChannelCompressionMask` (0 disables `UMB4` channel compression).
+    pub(crate) vertex_channel_compression_mask: u32,
+    /// Optional required-channel bitmask (`REQ_*`) from [`crate::pack::mesh_strip`]. When `Some`
+    /// and the model has `isReadable == false`, optional channels absent from this bitmask
+    /// (`Tangent`, `Color`, `UV1..UV7`) are stripped before packing.
+    pub(crate) required_channels: Option<u32>,
+}
+
+#[cfg(test)]
+impl ModelPackOptions {
+    pub(crate) const fn lossless() -> Self {
+        Self {
+            vertex_channel_compression_mask: 0,
+            required_channels: None,
+        }
+    }
+}
 
 /// Encoded `.umesh` payload alongside its resolved `main_file_id` and synthesized Unity documents.
 pub(crate) struct EncodedUmesh {
@@ -20,6 +44,7 @@ pub(crate) struct EncodedUmesh {
 ///
 /// When `skip_if_empty_docs` is true (used by iOS), returns `Ok(None)` if
 /// `unbound_runtime::models::documents` yields an empty document list.
+#[cfg(test)]
 pub(crate) fn encode_imported_model_umesh(
     guid: Guid,
     unity_path: &str,
@@ -27,13 +52,22 @@ pub(crate) fn encode_imported_model_umesh(
     db: &unbound_project::AssetDb,
     skip_if_empty_docs: bool,
 ) -> Result<Option<EncodedUmesh>> {
-    encode_imported_model_umesh_with_mode(guid, unity_path, imported, db, skip_if_empty_docs, false)
+    encode_imported_model_umesh_with_options(
+        guid,
+        unity_path,
+        imported,
+        db,
+        skip_if_empty_docs,
+        false,
+        ModelPackOptions::lossless(),
+    )
 }
 
-/// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v6 container
-/// (`CHUNK_CODEC_RAW` + lossless `UMB3` + `UMC2` deferred clips with unreferenced preview clips
+/// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v7 container
+/// (`CHUNK_CODEC_RAW` + `UMB3`/`UMB4` + `UMC2` deferred clips with unreferenced preview clips
 /// stripped) so enclosing APK ZIP DEFLATE compresses once without `DEFLATE(LZ4HC)`
 /// double-compression or extra runtime decompression passes.
+#[cfg(test)]
 pub(crate) fn encode_imported_model_umesh_for_zip_archive(
     guid: Guid,
     unity_path: &str,
@@ -41,16 +75,28 @@ pub(crate) fn encode_imported_model_umesh_for_zip_archive(
     db: &unbound_project::AssetDb,
     skip_if_empty_docs: bool,
 ) -> Result<Option<EncodedUmesh>> {
-    encode_imported_model_umesh_with_mode(guid, unity_path, imported, db, skip_if_empty_docs, true)
+    encode_imported_model_umesh_with_options(
+        guid,
+        unity_path,
+        imported,
+        db,
+        skip_if_empty_docs,
+        true,
+        ModelPackOptions::lossless(),
+    )
 }
 
-fn encode_imported_model_umesh_with_mode(
+/// Encodes an already-imported 3D model into a `.umesh` v7 container honoring
+/// `VertexChannelCompressionMask`, `ModelImporter.meshCompression`, and conservative
+/// `StripUnusedMeshComponents` channel stripping on non-readable (`isReadable == false`) models.
+pub(crate) fn encode_imported_model_umesh_with_options(
     guid: Guid,
     unity_path: &str,
     imported: &unbound_assets::model::ImportedModel,
     db: &unbound_project::AssetDb,
     skip_if_empty_docs: bool,
     for_zip_archive: bool,
+    options: ModelPackOptions,
 ) -> Result<Option<EncodedUmesh>> {
     let (docs, clip_payloads) =
         unbound_runtime::models::documents_and_clips_for_umesh(guid, unity_path, imported, db);
@@ -64,37 +110,83 @@ fn encode_imported_model_umesh_with_mode(
         .map(|d| d.file_id)
         .unwrap_or(DEFAULT_MODEL_MAIN_FILE_ID);
     let docs_blob = unbound_scene::encode_documents(&docs);
+    let strip_req = if imported.settings.is_readable {
+        None
+    } else {
+        options.required_channels
+    };
     let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
     for mesh in &imported.meshes {
         let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
             mesh,
             imported.settings.is_readable,
         ))?;
+        let tangents: &[[f32; 4]] = match strip_req {
+            Some(req) if req & REQ_TANGENT == 0 => &[],
+            _ => &mesh.tangents,
+        };
+        let colors: &[[f32; 4]] = match strip_req {
+            Some(req) if req & REQ_COLOR == 0 => &[],
+            _ => &mesh.colors,
+        };
+        let filtered_uvs;
+        let uvs: &[Vec<[f32; 2]>] = if let Some(req) = strip_req {
+            let mut v: Vec<Vec<[f32; 2]>> = mesh
+                .uvs
+                .iter()
+                .enumerate()
+                .map(|(ch, ch_uvs)| {
+                    if ch == 0 || (req & req_uv_bit(ch)) != 0 {
+                        ch_uvs.clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            while v.last().is_some_and(Vec::is_empty) {
+                v.pop();
+            }
+            filtered_uvs = v;
+            &filtered_uvs
+        } else {
+            &mesh.uvs
+        };
         let payload =
             unbound_bundle::umesh::encode_binary_mesh(&unbound_bundle::umesh::BinaryMeshInput {
                 positions: &mesh.positions,
                 normals: &mesh.normals,
-                tangents: &mesh.tangents,
-                colors: &mesh.colors,
-                uvs: &mesh.uvs,
+                tangents,
+                colors,
+                uvs,
                 submeshes: &mesh.submeshes,
                 meta_json: &meta_json,
             })?;
         mesh_payloads.push(payload);
     }
+    let mesh_opts = if imported.settings.is_readable {
+        unbound_bundle::umesh::MeshEncodeOptions::lossless()
+    } else {
+        unbound_bundle::umesh::MeshEncodeOptions {
+            is_readable: false,
+            vertex_channel_compression_mask: options.vertex_channel_compression_mask,
+            mesh_compression: imported.settings.mesh_compression,
+        }
+    };
     let bytes = if for_zip_archive {
-        unbound_bundle::umesh::encode_for_zip_archive_with_clips(
+        unbound_bundle::umesh::encode_for_zip_archive_with_clips_and_options(
             main_file_id,
             &docs_blob,
             &mesh_payloads,
             &clip_payloads,
+            mesh_opts,
         )?
     } else {
-        unbound_bundle::umesh::encode_with_clips(
+        unbound_bundle::umesh::encode_with_clips_and_options(
             main_file_id,
             &docs_blob,
             &mesh_payloads,
             &clip_payloads,
+            mesh_opts,
         )?
     };
     Ok(Some(EncodedUmesh {

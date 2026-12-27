@@ -49,7 +49,8 @@ use crate::pack::docs::{
     is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
     scan_yaml_guid_references,
 };
-use crate::pack::models::encode_imported_model_umesh;
+use crate::pack::mesh_strip::MeshChannelStripPlan;
+use crate::pack::models::{ModelPackOptions, encode_imported_model_umesh_with_options};
 use crate::pack::shaders::{
     extract_compute_kernel_pragmas, extract_packed_shader_metadata,
     merge_precompiled_shader_headers,
@@ -97,7 +98,7 @@ pub const DESKTOP_STANDALONE_FORMAT: &str = "unbound-desktop-standalone-v2";
 const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 
 /// Cache format version for host-baked desktop `.umesh` blobs.
-const DESKTOP_UMESH_CACHE_VERSION: u32 = 5;
+const DESKTOP_UMESH_CACHE_VERSION: u32 = 6;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
 const DESKTOP_UTEX_CACHE_VERSION: u32 = 5;
@@ -2989,6 +2990,7 @@ fn bake_desktop_models_inner(
     }
 
     let mut jobs = Vec::new();
+    let mut model_guids = std::collections::HashSet::new();
     for (idx, entry) in assets.iter().enumerate() {
         if entry.kind != "model" {
             continue;
@@ -3000,6 +3002,7 @@ fn bake_desktop_models_inner(
         if !source_path.is_file() {
             continue;
         }
+        model_guids.insert(guid);
         jobs.push(ModelJob {
             index: idx,
             guid,
@@ -3011,6 +3014,24 @@ fn bake_desktop_models_inner(
     if jobs.is_empty() {
         return Ok(());
     }
+
+    let vertex_channel_compression_mask = project.settings.vertex_channel_compression_mask;
+    let strip_plan = if project.settings.strip_unused_mesh_components {
+        let mut yaml_files = Vec::new();
+        for scene in &project.settings.build_scenes {
+            if scene.enabled && !scene.path.is_empty() {
+                yaml_files.push(resolve_unity_source_path(project, &scene.path));
+            }
+        }
+        for entry in assets.iter() {
+            if matches!(entry.kind.as_str(), "prefab" | "scene" | "yaml") {
+                yaml_files.push(resolve_unity_source_path(project, &entry.unity_path));
+            }
+        }
+        MeshChannelStripPlan::analyze(project, db, &yaml_files, &model_guids)
+    } else {
+        MeshChannelStripPlan::disabled()
+    };
 
     fs::create_dir_all(cache_dir)?;
     let project_version = project.version.to_string();
@@ -3040,6 +3061,7 @@ fn bake_desktop_models_inner(
                 .with_context(|| format!("hashing model {}", job.source_path.display()))?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+            let strip_decision = strip_plan.decision_for(job.guid, &job.unity_path);
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&DESKTOP_UMESH_CACHE_VERSION.to_le_bytes());
@@ -3048,6 +3070,8 @@ fn bake_desktop_models_inner(
             hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
             hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
             hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+            hasher.update(&vertex_channel_compression_mask.to_le_bytes());
+            hasher.update(&strip_decision.cache_key_bytes());
             hasher.update(project_version.as_bytes());
             hasher.update(&db_fingerprint);
             hasher.update(job.unity_path.as_bytes());
@@ -3058,27 +3082,37 @@ fn bake_desktop_models_inner(
             let input_key = hasher.finalize().to_hex().to_string();
             let cache_file = cache_dir.join(format!("{input_key}.umesh"));
 
-            let main_file_id = if let Ok(fid) =
-                unbound_bundle::umesh::read_main_file_id_from_file(&cache_file)
-            {
-                cached_hits.fetch_add(1, Ordering::Relaxed);
-                fid
-            } else {
-                let source_bytes = fs::read(&job.source_path)
-                    .with_context(|| format!("reading model {}", job.source_path.display()))?;
-                let meta_val = std::str::from_utf8(&meta_bytes)
-                    .ok()
-                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
-                    .unwrap_or(unbound_yaml::Value::Null);
-                let imported = importer
-                    .import(&job.source_path, &source_bytes, &meta_val)
-                    .with_context(|| format!("importing model {}", job.unity_path))?;
-                let encoded =
-                    encode_imported_model_umesh(job.guid, &job.unity_path, &imported, db, false)?
-                        .expect("skip_if_empty_docs=false always returns Some");
-                write_cache_bytes_atomic(&cache_file, &encoded.bytes)?;
-                encoded.main_file_id
-            };
+            let main_file_id =
+                if let Ok(fid) = unbound_bundle::umesh::read_main_file_id_from_file(&cache_file) {
+                    cached_hits.fetch_add(1, Ordering::Relaxed);
+                    fid
+                } else {
+                    let source_bytes = fs::read(&job.source_path)
+                        .with_context(|| format!("reading model {}", job.source_path.display()))?;
+                    let meta_val = std::str::from_utf8(&meta_bytes)
+                        .ok()
+                        .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
+                        .unwrap_or(unbound_yaml::Value::Null);
+                    let imported = importer
+                        .import(&job.source_path, &source_bytes, &meta_val)
+                        .with_context(|| format!("importing model {}", job.unity_path))?;
+                    let pack_options = ModelPackOptions {
+                        vertex_channel_compression_mask,
+                        required_channels: strip_decision.resolve_for_imported(&imported),
+                    };
+                    let encoded = encode_imported_model_umesh_with_options(
+                        job.guid,
+                        &job.unity_path,
+                        &imported,
+                        db,
+                        false,
+                        false,
+                        pack_options,
+                    )?
+                    .expect("skip_if_empty_docs=false always returns Some");
+                    write_cache_bytes_atomic(&cache_file, &encoded.bytes)?;
+                    encoded.main_file_id
+                };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
             Ok(BakedModelResult {
                 index: job.index,

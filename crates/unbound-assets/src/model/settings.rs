@@ -101,6 +101,9 @@ pub struct ModelSettings {
     pub preserve_hierarchy: bool,
     /// `Mesh.isReadable`.
     pub is_readable: bool,
+    /// `meshes.meshCompression` (`ModelImporterMeshCompression`: 0 Off, 1 Low, 2 Medium, 3 High).
+    #[serde(default)]
+    pub mesh_compression: u8,
     /// `meshes.fileIdsGeneration`: how the IDs of objects the meta does not list are derived.
     pub file_ids_generation: i64,
     /// `meshes.nodeNameCollisionStrategy`: 0 resolves duplicate node names globally across the
@@ -320,6 +323,7 @@ impl ModelSettings {
             is_readable: boolean(imp, "meshes.isReadable")
                 .or_else(|| boolean(imp, "animations.isReadable"))
                 .unwrap_or(int(imp, "serializedVersion").is_none()),
+            mesh_compression: int(imp, "meshes.meshCompression").unwrap_or(0).clamp(0, 3) as u8,
             // A meta without `fileIdsGeneration` hashes names (generation 1) when its importer
             // version is 20100 or older, else paths (measured: tests/projects/modelfileids OldMeta,
             // OldMetaGen2); a model without a meta is imported as new.

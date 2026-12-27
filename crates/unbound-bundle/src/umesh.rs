@@ -13,19 +13,77 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-/// Current `.umesh` container version. Version 6 adds an optional O(1)-seekable, deduplicated
-/// binary animation clip section (`HEADER_FLAG_HAS_CLIPS`) with lossless `UMC2` clip curve
-/// compaction (deduplicated string & time tables, bit-exact constant/zero-slope/symmetric-slope
-/// curve modes, and component-deinterleaved ZigZag-delta byte-plane shuffling) plus 3-component
-/// `UMB3` blendshape delta packing. Readers remain 100% backwards-compatible with versions 2
-/// (JSON), 3 (`UMB1` LZ4), 4 (`UMB2` LZ4/Deflate), and 5 (`UMB3` LZ4/Deflate/Raw).
-pub const UMESH_FORMAT_VERSION: u16 = 6;
+/// Current `.umesh` container version. Version 7 adds compact `UMB4` channel-compressed geometry
+/// chunks honoring Unity's `VertexChannelCompressionMask` (octahedral SNorm16 normals/tangents,
+/// UNorm8/FP16 vertex colors, UNorm16-AABB/FP16 UVs with lossless `f32` fallback for out-of-range
+/// or non-finite values) and `ModelImporter.meshCompression` on non-readable meshes while keeping
+/// `isReadable == true` meshes lossless `UMB3`. Version 6 added the O(1)-seekable deduplicated
+/// binary animation clip section (`HEADER_FLAG_HAS_CLIPS`, `UMC2`). Readers remain 100%
+/// backwards-compatible with versions 2 (JSON), 3 (`UMB1` LZ4), 4 (`UMB2` LZ4/Deflate), 5
+/// (`UMB3` LZ4/Deflate/Raw), and 6 (`UMB3` + `UMC2` clips).
+pub const UMESH_FORMAT_VERSION: u16 = 7;
 /// Magic prefix for a binary mesh chunk inside a `.umesh` container (`UMB1`).
 pub const UMB1_MAGIC: &[u8; 4] = b"UMB1";
 /// Legacy v4 wire magic for byte-plane-shuffled + `u16`-index-compacted binary mesh chunks.
 const UMB2_MAGIC: &[u8; 4] = b"UMB2";
-/// Current v5+ wire magic for adaptive component-delta + triangle-varint + Base64-compacted chunks.
+/// Wire magic for lossless adaptive component-delta + triangle-varint + Base64-compacted chunks.
 pub const UMB3_MAGIC: &[u8; 4] = b"UMB3";
+/// Wire magic for v7+ channel-compressed geometry chunks (`VertexChannelCompressionMask` /
+/// `ModelImporter.meshCompression` on non-readable meshes).
+pub const UMB4_MAGIC: &[u8; 4] = b"UMB4";
+
+/// Unity's default `PlayerSettings.vertexChannelCompressionMask` (`4054` / `0xFD6`: Normal,
+/// Tangent, TexCoord0, and TexCoord2..TexCoord7 enabled; Position, Color, and TexCoord1 off).
+pub const DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK: u32 = 4054;
+/// `VertexAttribute.Position` bit in `PlayerSettings.vertexChannelCompressionMask`.
+pub const VERTEX_CHANNEL_POSITION: u32 = 1 << 0;
+/// `VertexAttribute.Normal` bit in `PlayerSettings.vertexChannelCompressionMask`.
+pub const VERTEX_CHANNEL_NORMAL: u32 = 1 << 1;
+/// `VertexAttribute.Tangent` bit in `PlayerSettings.vertexChannelCompressionMask`.
+pub const VERTEX_CHANNEL_TANGENT: u32 = 1 << 2;
+/// `VertexAttribute.Color` bit in `PlayerSettings.vertexChannelCompressionMask`.
+pub const VERTEX_CHANNEL_COLOR: u32 = 1 << 3;
+
+/// Returns the `PlayerSettings.vertexChannelCompressionMask` bit for UV channel `ch` (`0..8`).
+#[inline]
+pub const fn vertex_channel_texcoord(ch: usize) -> u32 {
+    if ch < 8 { 1u32 << (4 + ch) } else { 0 }
+}
+
+/// Per-model encoding policy controlling `UMB4` vertex channel compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshEncodeOptions {
+    /// `ModelImporter.isReadable`: readable meshes always remain lossless `f32` (`UMB3`).
+    pub is_readable: bool,
+    /// `PlayerSettings.vertexChannelCompressionMask` (Unity default `4054` / `0xFD6`).
+    pub vertex_channel_compression_mask: u32,
+    /// `ModelImporter.meshCompression` (`0 = Off, 1 = Low, 2 = Medium, 3 = High`).
+    pub mesh_compression: u8,
+}
+
+impl MeshEncodeOptions {
+    /// Lossless `UMB3` encoding (`is_readable = true`, no channel compression).
+    pub const fn lossless() -> Self {
+        Self {
+            is_readable: true,
+            vertex_channel_compression_mask: 0,
+            mesh_compression: 0,
+        }
+    }
+
+    /// Returns true when compact `UMB4` channel encoding may be applied.
+    #[inline]
+    pub const fn should_compress(&self) -> bool {
+        !self.is_readable
+            && (self.vertex_channel_compression_mask != 0 || self.mesh_compression > 0)
+    }
+}
+
+impl Default for MeshEncodeOptions {
+    fn default() -> Self {
+        Self::lossless()
+    }
+}
 /// Wire magic for canonical binary model animation clip curve payloads (`UMC1`).
 pub const UMC1_MAGIC: &[u8; 4] = b"UMC1";
 /// Wire magic for compact lossless `.umesh` v6 animation clip curve payloads (`UMC2`).
@@ -71,6 +129,25 @@ const DEFLATE_PREALLOC_MIN: usize = 4096;
 const ATTR_MODE_STRIDE4: u8 = 0;
 const ATTR_MODE_COMP_SHUF: u8 = 1;
 const ATTR_MODE_COMP_ZZSUB: u8 = 2;
+/// `UMB4` compact channel modes.
+const ATTR_MODE_OCT16_NORMAL: u8 = 10;
+const ATTR_MODE_OCT16_TANGENT: u8 = 11;
+const ATTR_MODE_SNORM16: u8 = 12;
+const ATTR_MODE_FP16: u8 = 13;
+const ATTR_MODE_UNORM8: u8 = 14;
+const ATTR_MODE_UNORM16_AABB: u8 = 15;
+
+const PACKED_SUBMODE_SHUF: u8 = 0;
+const PACKED_SUBMODE_ZZSUB: u8 = 1;
+
+/// Maximum absolute UV/position magnitude eligible for 16-bit half-float / AABB UV compression
+/// before falling back to lossless `f32`.
+const MAX_COMPACT_UV_ABS: f32 = 2048.0;
+/// Maximum per-axis UV span for 16-bit AABB UNorm16 quantization (`128 / 65535 / 2 < 1e-3` max
+/// error everywhere in the range, e.g. `2.44e-4` across `[-16, 16]`).
+const MAX_UNORM16_UV_SPAN: f32 = 128.0;
+/// Maximum finite IEEE-754 binary16 magnitude (`65504.0`).
+const MAX_FP16_ABS: f32 = 65504.0;
 
 const SUBMESH_MODE_U32_SHUF: u8 = 0;
 const SUBMESH_MODE_TRI_ZZ_VARINT: u8 = 2;
@@ -593,6 +670,1018 @@ fn extract_meta_b64_blobs(meta_json: &[u8]) -> (Vec<u8>, Vec<MetaB64Blob>) {
     (template, blobs)
 }
 
+#[inline]
+fn zz_encode_i16(d: i16) -> u16 {
+    ((d << 1) ^ (d >> 15)) as u16
+}
+
+#[inline]
+fn zz_decode_i16(z: u16) -> i16 {
+    ((z >> 1) as i16) ^ -((z & 1) as i16)
+}
+
+#[inline]
+fn zz_encode_i8(d: i8) -> u8 {
+    ((d << 1) ^ (d >> 7)) as u8
+}
+
+#[inline]
+fn zz_decode_i8(z: u8) -> i8 {
+    ((z >> 1) as i8) ^ -((z & 1) as i8)
+}
+
+#[inline]
+fn sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0 { 1.0 } else { -1.0 }
+}
+
+/// Encodes a unit 3D vector (or `[0, 0, 0]` sentinel) into octahedral SNorm16 (`[u16; 2]`).
+#[inline]
+fn encode_oct16(n: [f32; 3]) -> [u16; 2] {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len < 1e-6 {
+        return [i16::MIN as u16, i16::MIN as u16];
+    }
+    let inv = 1.0 / len;
+    let nx = n[0] * inv;
+    let ny = n[1] * inv;
+    let nz = n[2] * inv;
+    let l1 = nx.abs() + ny.abs() + nz.abs();
+    let mut ox = nx / l1;
+    let mut oy = ny / l1;
+    if nz < 0.0 {
+        let rx = (1.0 - oy.abs()) * sign_not_zero(ox);
+        let ry = (1.0 - ox.abs()) * sign_not_zero(oy);
+        ox = rx;
+        oy = ry;
+    }
+    let qx = (ox.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let qy = (oy.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    [qx as u16, qy as u16]
+}
+
+/// Decodes octahedral SNorm16 (`[u16; 2]`) back into a unit 3D vector (or `[0, 0, 0]` sentinel).
+#[inline]
+fn decode_oct16(q: [u16; 2]) -> [f32; 3] {
+    let qx = q[0] as i16;
+    let qy = q[1] as i16;
+    if qx == i16::MIN && qy == i16::MIN {
+        return [0.0, 0.0, 0.0];
+    }
+    let ox = (f32::from(qx) / 32767.0).clamp(-1.0, 1.0);
+    let oy = (f32::from(qy) / 32767.0).clamp(-1.0, 1.0);
+    let nz = 1.0 - ox.abs() - oy.abs();
+    let (nx, ny) = if nz < 0.0 {
+        (
+            (1.0 - oy.abs()) * sign_not_zero(ox),
+            (1.0 - ox.abs()) * sign_not_zero(oy),
+        )
+    } else {
+        (ox, oy)
+    };
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if len > 0.0 {
+        let inv = 1.0 / len;
+        [nx * inv, ny * inv, nz * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn pack_u16_comp(vals: &[u16], comps: usize, zzsub: bool, out: &mut Vec<u8>) {
+    let verts = vals.len() / comps;
+    let base = out.len();
+    out.resize(base + vals.len() * 2, 0);
+    for c in 0..comps {
+        let comp_base = base + c * verts * 2;
+        let (p0, p1) = out[comp_base..comp_base + verts * 2].split_at_mut(verts);
+        let mut prev = 0u16;
+        for v in 0..verts {
+            let val = vals[v * comps + c];
+            let enc = if zzsub {
+                let d = val.wrapping_sub(prev) as i16;
+                prev = val;
+                zz_encode_i16(d)
+            } else {
+                val
+            };
+            let b = enc.to_le_bytes();
+            p0[v] = b[0];
+            p1[v] = b[1];
+        }
+    }
+}
+
+fn unpack_u16_comp(src: &[u8], comps: usize, zzsub: bool, out: &mut Vec<u16>) -> Result<()> {
+    let stride = comps
+        .checked_mul(2)
+        .context("UMB4 u16 component stride overflow")?;
+    if stride == 0 || !src.len().is_multiple_of(stride) {
+        bail!(
+            "UMB4 u16 payload length {} is not a multiple of stride {stride}",
+            src.len()
+        );
+    }
+    let verts = src.len() / stride;
+    let count = verts
+        .checked_mul(comps)
+        .context("UMB4 u16 element count overflow")?;
+    out.clear();
+    out.resize(count, 0);
+    for c in 0..comps {
+        let comp_base = c * verts * 2;
+        let p0 = &src[comp_base..comp_base + verts];
+        let p1 = &src[comp_base + verts..comp_base + verts * 2];
+        let mut prev = 0u16;
+        for v in 0..verts {
+            let word = u16::from_le_bytes([p0[v], p1[v]]);
+            let val = if zzsub {
+                prev = prev.wrapping_add(zz_decode_i16(word) as u16);
+                prev
+            } else {
+                word
+            };
+            out[v * comps + c] = val;
+        }
+    }
+    Ok(())
+}
+
+fn write_u16_comp_stream(
+    vals: &[u16],
+    comps: usize,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let verts = vals.len() / comps;
+    if verts < 2 {
+        out.push(PACKED_SUBMODE_SHUF);
+        pack_u16_comp(vals, comps, false, out);
+        return;
+    }
+    scratch_a.clear();
+    pack_u16_comp(vals, comps, false, scratch_a);
+    scratch_b.clear();
+    pack_u16_comp(vals, comps, true, scratch_b);
+    let max_lz4 = lz4_flex::block::get_maximum_output_size(scratch_a.len());
+    if lz4_scratch.len() < max_lz4 {
+        lz4_scratch.resize(max_lz4, 0);
+    }
+    let lz4_a = lz4_flex::block::compress_into(scratch_a, lz4_scratch).unwrap_or(usize::MAX);
+    let lz4_b = lz4_flex::block::compress_into(scratch_b, lz4_scratch).unwrap_or(usize::MAX);
+    if lz4_b < lz4_a {
+        out.push(PACKED_SUBMODE_ZZSUB);
+        out.extend_from_slice(scratch_b);
+    } else {
+        out.push(PACKED_SUBMODE_SHUF);
+        out.extend_from_slice(scratch_a);
+    }
+}
+
+fn pack_u8_comp(vals: &[u8], comps: usize, zzsub: bool, out: &mut Vec<u8>) {
+    let verts = vals.len() / comps;
+    let base = out.len();
+    out.resize(base + vals.len(), 0);
+    for c in 0..comps {
+        let dst = &mut out[base + c * verts..base + (c + 1) * verts];
+        let mut prev = 0u8;
+        for v in 0..verts {
+            let val = vals[v * comps + c];
+            dst[v] = if zzsub {
+                let d = val.wrapping_sub(prev) as i8;
+                prev = val;
+                zz_encode_i8(d)
+            } else {
+                val
+            };
+        }
+    }
+}
+
+fn unpack_u8_comp(src: &[u8], comps: usize, zzsub: bool, out: &mut Vec<u8>) -> Result<()> {
+    if comps == 0 || !src.len().is_multiple_of(comps) {
+        bail!(
+            "UMB4 u8 payload length {} is not a multiple of comps {comps}",
+            src.len()
+        );
+    }
+    let verts = src.len() / comps;
+    out.clear();
+    out.resize(src.len(), 0);
+    for c in 0..comps {
+        let plane = &src[c * verts..(c + 1) * verts];
+        let mut prev = 0u8;
+        for v in 0..verts {
+            let b = plane[v];
+            let val = if zzsub {
+                prev = prev.wrapping_add(zz_decode_i8(b) as u8);
+                prev
+            } else {
+                b
+            };
+            out[v * comps + c] = val;
+        }
+    }
+    Ok(())
+}
+
+fn write_u8_comp_stream(
+    vals: &[u8],
+    comps: usize,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let verts = vals.len() / comps;
+    if verts < 2 {
+        out.push(PACKED_SUBMODE_SHUF);
+        pack_u8_comp(vals, comps, false, out);
+        return;
+    }
+    scratch_a.clear();
+    pack_u8_comp(vals, comps, false, scratch_a);
+    scratch_b.clear();
+    pack_u8_comp(vals, comps, true, scratch_b);
+    let max_lz4 = lz4_flex::block::get_maximum_output_size(scratch_a.len());
+    if lz4_scratch.len() < max_lz4 {
+        lz4_scratch.resize(max_lz4, 0);
+    }
+    let lz4_a = lz4_flex::block::compress_into(scratch_a, lz4_scratch).unwrap_or(usize::MAX);
+    let lz4_b = lz4_flex::block::compress_into(scratch_b, lz4_scratch).unwrap_or(usize::MAX);
+    if lz4_b < lz4_a {
+        out.push(PACKED_SUBMODE_ZZSUB);
+        out.extend_from_slice(scratch_b);
+    } else {
+        out.push(PACKED_SUBMODE_SHUF);
+        out.extend_from_slice(scratch_a);
+    }
+}
+
+#[inline]
+fn read_le_f32(bytes: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn write_umb4_mode_payload(mode: u8, payload: &[u8], out: &mut Vec<u8>) {
+    out.push(mode);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn write_umb4_snorm16(
+    src: &[u8],
+    comps: usize,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let count = src.len() / 4;
+    let mut q = Vec::with_capacity(count);
+    for i in 0..count {
+        let v = read_le_f32(src, i * 4);
+        let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        q.push(s as u16);
+    }
+    let mut payload = Vec::with_capacity(1 + q.len() * 2);
+    write_u16_comp_stream(&q, comps, &mut payload, scratch_a, scratch_b, lz4_scratch);
+    write_umb4_mode_payload(ATTR_MODE_SNORM16, &payload, out);
+}
+
+fn write_umb4_fp16(
+    src: &[u8],
+    comps: usize,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let count = src.len() / 4;
+    let mut q = Vec::with_capacity(count);
+    for i in 0..count {
+        q.push(crate::astc_hdr::f32_to_f16(read_le_f32(src, i * 4)));
+    }
+    let mut payload = Vec::with_capacity(1 + q.len() * 2);
+    write_u16_comp_stream(&q, comps, &mut payload, scratch_a, scratch_b, lz4_scratch);
+    write_umb4_mode_payload(ATTR_MODE_FP16, &payload, out);
+}
+
+fn write_umb4_unorm8(
+    src: &[u8],
+    comps: usize,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let count = src.len() / 4;
+    let mut q = Vec::with_capacity(count);
+    for i in 0..count {
+        let v = read_le_f32(src, i * 4);
+        let b = if v >= 0.0 {
+            (v.min(1.0) * 255.0 + 0.5) as u8
+        } else {
+            0u8
+        };
+        q.push(b);
+    }
+    let mut payload = Vec::with_capacity(1 + q.len());
+    write_u8_comp_stream(&q, comps, &mut payload, scratch_a, scratch_b, lz4_scratch);
+    write_umb4_mode_payload(ATTR_MODE_UNORM8, &payload, out);
+}
+
+fn write_umb4_unorm16_aabb(
+    src: &[u8],
+    comps: usize,
+    bits: u8,
+    mins: &[f32],
+    maxs: &[f32],
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    let verts = src.len() / (comps * 4);
+    let max_q = ((1u32 << bits) - 1) as f64;
+    let mut spans = [0.0f64; 4];
+    for c in 0..comps {
+        spans[c] = f64::from(maxs[c]) - f64::from(mins[c]);
+    }
+    let mut q = Vec::with_capacity(verts * comps);
+    for v in 0..verts {
+        for c in 0..comps {
+            let val = read_le_f32(src, (v * comps + c) * 4);
+            let encoded = if spans[c] <= 0.0 {
+                0u16
+            } else {
+                (((f64::from(val) - f64::from(mins[c])) / spans[c]) * max_q)
+                    .round()
+                    .clamp(0.0, max_q) as u16
+            };
+            q.push(encoded);
+        }
+    }
+    let mut payload = Vec::with_capacity(1 + comps * 8 + 1 + q.len() * 2);
+    payload.push(bits);
+    for c in 0..comps {
+        payload.extend_from_slice(&mins[c].to_le_bytes());
+    }
+    for c in 0..comps {
+        payload.extend_from_slice(&maxs[c].to_le_bytes());
+    }
+    write_u16_comp_stream(&q, comps, &mut payload, scratch_a, scratch_b, lz4_scratch);
+    write_umb4_mode_payload(ATTR_MODE_UNORM16_AABB, &payload, out);
+}
+
+/// Compresses the Position channel (`comps = 3`) when enabled by `mesh_compression` or
+/// `VERTEX_CHANNEL_POSITION`, returning `true` iff a compact mode was emitted.
+fn write_umb4_positions(
+    src: &[u8],
+    opts: MeshEncodeOptions,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
+    if !src.is_empty() && src.len().is_multiple_of(12) {
+        let verts = src.len() / 12;
+        if opts.mesh_compression > 0 {
+            let mut mins = [f32::INFINITY; 3];
+            let mut maxs = [f32::NEG_INFINITY; 3];
+            let mut all_ok = true;
+            for v in 0..verts {
+                for c in 0..3 {
+                    let val = read_le_f32(src, v * 12 + c * 4);
+                    if !val.is_finite() {
+                        all_ok = false;
+                        break;
+                    }
+                    mins[c] = mins[c].min(val);
+                    maxs[c] = maxs[c].max(val);
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if all_ok
+                && (0..3).all(|c| {
+                    let span = f64::from(maxs[c]) - f64::from(mins[c]);
+                    span.is_finite() && span >= 0.0
+                })
+            {
+                let bits = match opts.mesh_compression {
+                    1 => 16,
+                    2 => 14,
+                    _ => 12,
+                };
+                write_umb4_unorm16_aabb(
+                    src,
+                    3,
+                    bits,
+                    &mins,
+                    &maxs,
+                    out,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+                return true;
+            }
+        } else if opts.vertex_channel_compression_mask & VERTEX_CHANNEL_POSITION != 0 {
+            let count = src.len() / 4;
+            let all_ok = (0..count).all(|i| {
+                let v = read_le_f32(src, i * 4);
+                v.is_finite() && v.abs() <= MAX_COMPACT_UV_ABS
+            });
+            if all_ok {
+                write_umb4_fp16(src, 3, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+        }
+    }
+    write_umb3_attr_channel(src, 3, out, scratch_a, scratch_b, lz4_scratch);
+    false
+}
+
+/// Compresses the Normal channel (`comps = 3`) using octahedral SNorm16 (`4 B/vertex`) for
+/// unit/zero normals, falling back to `SNorm16x3` / `FP16x3` / lossless `f32`.
+fn write_umb4_normals(
+    src: &[u8],
+    opts: MeshEncodeOptions,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
+    if (opts.vertex_channel_compression_mask & VERTEX_CHANNEL_NORMAL != 0
+        || opts.mesh_compression > 0)
+        && !src.is_empty()
+        && src.len().is_multiple_of(12)
+    {
+        let verts = src.len() / 12;
+        let mut all_finite = true;
+        let mut all_unit_or_zero = true;
+        let mut all_in_snorm = true;
+        let mut all_in_fp16 = true;
+        for v in 0..verts {
+            let x = read_le_f32(src, v * 12);
+            let y = read_le_f32(src, v * 12 + 4);
+            let z = read_le_f32(src, v * 12 + 8);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                all_finite = false;
+                break;
+            }
+            let max_c = x.abs().max(y.abs()).max(z.abs());
+            if max_c > 1.0 {
+                all_in_snorm = false;
+            }
+            if max_c > MAX_FP16_ABS {
+                all_in_fp16 = false;
+            }
+            let len = (x * x + y * y + z * z).sqrt();
+            if len >= 1e-6 && (len - 1.0).abs() > 5e-4 {
+                all_unit_or_zero = false;
+            }
+        }
+        if all_finite {
+            if all_unit_or_zero {
+                let mut oct = Vec::with_capacity(verts * 2);
+                for v in 0..verts {
+                    let q = encode_oct16([
+                        read_le_f32(src, v * 12),
+                        read_le_f32(src, v * 12 + 4),
+                        read_le_f32(src, v * 12 + 8),
+                    ]);
+                    oct.push(q[0]);
+                    oct.push(q[1]);
+                }
+                let mut payload = Vec::with_capacity(1 + oct.len() * 2);
+                write_u16_comp_stream(&oct, 2, &mut payload, scratch_a, scratch_b, lz4_scratch);
+                write_umb4_mode_payload(ATTR_MODE_OCT16_NORMAL, &payload, out);
+                return true;
+            }
+            if all_in_snorm {
+                write_umb4_snorm16(src, 3, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+            if all_in_fp16 {
+                write_umb4_fp16(src, 3, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+        }
+    }
+    write_umb3_attr_channel(src, 3, out, scratch_a, scratch_b, lz4_scratch);
+    false
+}
+
+/// Compresses the Tangent channel (`comps = 4`) using octahedral SNorm16 + packed handedness sign
+/// bitset (`4.125 B/vertex`), falling back to `SNorm16x4` / `FP16x4` / lossless `f32`.
+fn write_umb4_tangents(
+    src: &[u8],
+    opts: MeshEncodeOptions,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
+    if (opts.vertex_channel_compression_mask & VERTEX_CHANNEL_TANGENT != 0
+        || opts.mesh_compression > 0)
+        && !src.is_empty()
+        && src.len().is_multiple_of(16)
+    {
+        let verts = src.len() / 16;
+        let mut all_finite = true;
+        let mut all_oct_compatible = true;
+        let mut all_in_snorm = true;
+        let mut all_in_fp16 = true;
+        for v in 0..verts {
+            let x = read_le_f32(src, v * 16);
+            let y = read_le_f32(src, v * 16 + 4);
+            let z = read_le_f32(src, v * 16 + 8);
+            let w = read_le_f32(src, v * 16 + 12);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !w.is_finite() {
+                all_finite = false;
+                break;
+            }
+            let max_c = x.abs().max(y.abs()).max(z.abs()).max(w.abs());
+            if max_c > 1.0 {
+                all_in_snorm = false;
+            }
+            if max_c > MAX_FP16_ABS {
+                all_in_fp16 = false;
+            }
+            let len = (x * x + y * y + z * z).sqrt();
+            if len < 1e-6 {
+                if w != 0.0 && w != 1.0 && w != -1.0 {
+                    all_oct_compatible = false;
+                }
+            } else if (len - 1.0).abs() > 5e-4 || (w != 1.0 && w != -1.0) {
+                all_oct_compatible = false;
+            }
+        }
+        if all_finite {
+            if all_oct_compatible {
+                let mut oct = Vec::with_capacity(verts * 2);
+                let mut sign_bitset = vec![0u8; verts.div_ceil(8)];
+                for v in 0..verts {
+                    let x = read_le_f32(src, v * 16);
+                    let y = read_le_f32(src, v * 16 + 4);
+                    let z = read_le_f32(src, v * 16 + 8);
+                    let w = read_le_f32(src, v * 16 + 12);
+                    let len = (x * x + y * y + z * z).sqrt();
+                    if len < 1e-6 {
+                        let sentinel_y: i16 = if w > 0.0 {
+                            1
+                        } else if w < 0.0 {
+                            -1
+                        } else {
+                            0
+                        };
+                        oct.push(i16::MIN as u16);
+                        oct.push(sentinel_y as u16);
+                    } else {
+                        let q = encode_oct16([x, y, z]);
+                        oct.push(q[0]);
+                        oct.push(q[1]);
+                        if w < 0.0 {
+                            sign_bitset[v >> 3] |= 1u8 << (v & 7);
+                        }
+                    }
+                }
+                let mut payload = Vec::with_capacity(5 + oct.len() * 2 + sign_bitset.len());
+                payload.extend_from_slice(&(verts as u32).to_le_bytes());
+                write_u16_comp_stream(&oct, 2, &mut payload, scratch_a, scratch_b, lz4_scratch);
+                payload.extend_from_slice(&sign_bitset);
+                write_umb4_mode_payload(ATTR_MODE_OCT16_TANGENT, &payload, out);
+                return true;
+            }
+            if all_in_snorm {
+                write_umb4_snorm16(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+            if all_in_fp16 {
+                write_umb4_fp16(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+        }
+    }
+    write_umb3_attr_channel(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+    false
+}
+
+/// Compresses the Vertex Color channel (`comps = 4`) as `UNorm8` (`4 B/vertex`) when enabled by
+/// `VERTEX_CHANNEL_COLOR` / `mesh_compression` (or bit-exact when imported colors are already
+/// exact `u8 / 255.0`), falling back to `FP16` for HDR colors or lossless `f32`.
+fn write_umb4_colors(
+    src: &[u8],
+    opts: MeshEncodeOptions,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
+    if !src.is_empty() && src.len().is_multiple_of(16) {
+        let count = src.len() / 4;
+        let explicit = opts.vertex_channel_compression_mask & VERTEX_CHANNEL_COLOR != 0
+            || opts.mesh_compression > 0;
+        let mut all_finite = true;
+        let mut all_in_unit = true;
+        let mut all_exact_u8 = true;
+        let mut all_in_fp16 = true;
+        for i in 0..count {
+            let v = read_le_f32(src, i * 4);
+            if !v.is_finite() {
+                all_finite = false;
+                break;
+            }
+            if !(0.0..=1.0).contains(&v) {
+                all_in_unit = false;
+                all_exact_u8 = false;
+            } else if all_exact_u8 {
+                let b = (v * 255.0 + 0.5) as u8;
+                if (f32::from(b) / 255.0).to_bits() != v.to_bits() {
+                    all_exact_u8 = false;
+                }
+            }
+            if v.abs() > MAX_FP16_ABS {
+                all_in_fp16 = false;
+            }
+        }
+        if all_finite {
+            if all_exact_u8 || (explicit && all_in_unit) {
+                write_umb4_unorm8(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+            if explicit && all_in_fp16 {
+                write_umb4_fp16(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+                return true;
+            }
+        }
+    }
+    write_umb3_attr_channel(src, 4, out, scratch_a, scratch_b, lz4_scratch);
+    false
+}
+
+/// Compresses UV channel `ch` (`comps = 2`) using 16-bit UNorm16-AABB (`4 B/vertex`, `< 1e-3`
+/// error across spans up to `128.0`, e.g. `2.44e-4` across `[-16, 16]`) or `FP16` for larger
+/// finite UVs `<= 2048.0`, falling back to lossless `f32` for out-of-range or non-finite UVs.
+fn write_umb4_uv(
+    src: &[u8],
+    ch: usize,
+    opts: MeshEncodeOptions,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
+    let enabled = (opts.vertex_channel_compression_mask & vertex_channel_texcoord(ch) != 0)
+        || (opts.mesh_compression > 0 && ch != 1);
+    if enabled && !src.is_empty() && src.len().is_multiple_of(8) {
+        let verts = src.len() / 8;
+        let mut mins = [f32::INFINITY; 2];
+        let mut maxs = [f32::NEG_INFINITY; 2];
+        let mut all_ok = true;
+        for v in 0..verts {
+            let u = read_le_f32(src, v * 8);
+            let t = read_le_f32(src, v * 8 + 4);
+            if !u.is_finite()
+                || !t.is_finite()
+                || u.abs() > MAX_COMPACT_UV_ABS
+                || t.abs() > MAX_COMPACT_UV_ABS
+            {
+                all_ok = false;
+                break;
+            }
+            mins[0] = mins[0].min(u);
+            maxs[0] = maxs[0].max(u);
+            mins[1] = mins[1].min(t);
+            maxs[1] = maxs[1].max(t);
+        }
+        if all_ok {
+            let span_u = maxs[0] - mins[0];
+            let span_v = maxs[1] - mins[1];
+            if span_u <= MAX_UNORM16_UV_SPAN && span_v <= MAX_UNORM16_UV_SPAN {
+                write_umb4_unorm16_aabb(
+                    src,
+                    2,
+                    16,
+                    &mins,
+                    &maxs,
+                    out,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            } else {
+                write_umb4_fp16(src, 2, out, scratch_a, scratch_b, lz4_scratch);
+            }
+            return true;
+        }
+    }
+    write_umb3_attr_channel(src, 2, out, scratch_a, scratch_b, lz4_scratch);
+    false
+}
+
+/// Decodes one `UMB3`/`UMB4` attribute channel, writing its canonical `UMB1` `[u32 len][f32...]`
+/// representation into `out`.
+fn read_umb_attr_channel_into_umb1(
+    mode: u8,
+    payload: &[u8],
+    comps: usize,
+    allow_compact: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let check_out_budget = |out_len: usize, add_bytes: usize| -> Result<u32> {
+        let with_hdr = out_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(add_bytes))
+            .context("UMB4 attribute output overflow")?;
+        if with_hdr > MAX_DECOMPRESSED_MESH_BYTES {
+            bail!("UMB4 unpacked mesh size {with_hdr} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}");
+        }
+        u32::try_from(add_bytes).context("UMB4 channel length exceeds 4 GiB")
+    };
+
+    if matches!(
+        mode,
+        ATTR_MODE_STRIDE4 | ATTR_MODE_COMP_SHUF | ATTR_MODE_COMP_ZZSUB
+    ) {
+        let len_u32 = check_out_budget(out.len(), payload.len())?;
+        out.extend_from_slice(&len_u32.to_le_bytes());
+        return read_umb3_attr_channel(mode, payload, comps, out);
+    }
+
+    if !allow_compact {
+        bail!("unsupported UMB3 attribute mode {mode}");
+    }
+
+    let parse_submode = |b: u8| -> Result<bool> {
+        match b {
+            PACKED_SUBMODE_SHUF => Ok(false),
+            PACKED_SUBMODE_ZZSUB => Ok(true),
+            other => bail!("unsupported UMB4 packed submode {other}"),
+        }
+    };
+
+    match mode {
+        ATTR_MODE_OCT16_NORMAL => {
+            if comps != 3 {
+                bail!("UMB4 OCT16_NORMAL requires comps=3, got {comps}");
+            }
+            let submode = *payload.first().context("truncated UMB4 OCT16_NORMAL")?;
+            let zzsub = parse_submode(submode)?;
+            let mut oct = Vec::new();
+            unpack_u16_comp(&payload[1..], 2, zzsub, &mut oct)?;
+            let verts = oct.len() / 2;
+            let out_bytes = verts
+                .checked_mul(12)
+                .context("UMB4 OCT16_NORMAL output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            for v in 0..verts {
+                let n = decode_oct16([oct[v * 2], oct[v * 2 + 1]]);
+                out.extend_from_slice(&n[0].to_le_bytes());
+                out.extend_from_slice(&n[1].to_le_bytes());
+                out.extend_from_slice(&n[2].to_le_bytes());
+            }
+            Ok(())
+        }
+        ATTR_MODE_OCT16_TANGENT => {
+            if comps != 4 {
+                bail!("UMB4 OCT16_TANGENT requires comps=4, got {comps}");
+            }
+            if payload.len() < 5 {
+                bail!("truncated UMB4 OCT16_TANGENT header");
+            }
+            let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let zzsub = parse_submode(payload[4])?;
+            let oct_bytes = verts
+                .checked_mul(4)
+                .context("UMB4 OCT16_TANGENT oct length overflow")?;
+            let bitset_len = verts.div_ceil(8);
+            let expected_len = 5usize
+                .checked_add(oct_bytes)
+                .and_then(|n| n.checked_add(bitset_len))
+                .context("UMB4 OCT16_TANGENT length overflow")?;
+            if payload.len() != expected_len {
+                bail!(
+                    "UMB4 OCT16_TANGENT length mismatch (expected {expected_len}, got {})",
+                    payload.len()
+                );
+            }
+            let out_bytes = verts
+                .checked_mul(16)
+                .context("UMB4 OCT16_TANGENT output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            let mut oct = Vec::new();
+            unpack_u16_comp(&payload[5..5 + oct_bytes], 2, zzsub, &mut oct)?;
+            let bitset = &payload[5 + oct_bytes..];
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            for v in 0..verts {
+                let qx = oct[v * 2] as i16;
+                let qy = oct[v * 2 + 1] as i16;
+                let t = if qx == i16::MIN {
+                    let w = if qy > 0 {
+                        1.0f32
+                    } else if qy < 0 {
+                        -1.0f32
+                    } else {
+                        0.0f32
+                    };
+                    [0.0, 0.0, 0.0, w]
+                } else {
+                    let d = decode_oct16([oct[v * 2], oct[v * 2 + 1]]);
+                    let w = if (bitset[v >> 3] >> (v & 7)) & 1 != 0 {
+                        -1.0f32
+                    } else {
+                        1.0f32
+                    };
+                    [d[0], d[1], d[2], w]
+                };
+                for f in t {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+        ATTR_MODE_SNORM16 => {
+            if comps == 0 || comps > 4 {
+                bail!("UMB4 SNORM16 invalid comps {comps}");
+            }
+            let submode = *payload.first().context("truncated UMB4 SNORM16")?;
+            let zzsub = parse_submode(submode)?;
+            let mut vals = Vec::new();
+            unpack_u16_comp(&payload[1..], comps, zzsub, &mut vals)?;
+            let out_bytes = vals
+                .len()
+                .checked_mul(4)
+                .context("UMB4 SNORM16 output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            for q in vals {
+                let v = (f32::from(q as i16) / 32767.0).clamp(-1.0, 1.0);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        ATTR_MODE_FP16 => {
+            if comps == 0 || comps > 4 {
+                bail!("UMB4 FP16 invalid comps {comps}");
+            }
+            let submode = *payload.first().context("truncated UMB4 FP16")?;
+            let zzsub = parse_submode(submode)?;
+            let mut vals = Vec::new();
+            unpack_u16_comp(&payload[1..], comps, zzsub, &mut vals)?;
+            let out_bytes = vals
+                .len()
+                .checked_mul(4)
+                .context("UMB4 FP16 output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            for q in vals {
+                let v = crate::astc_hdr::f16_to_f32(q);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        ATTR_MODE_UNORM8 => {
+            if comps == 0 || comps > 4 {
+                bail!("UMB4 UNORM8 invalid comps {comps}");
+            }
+            let submode = *payload.first().context("truncated UMB4 UNORM8")?;
+            let zzsub = parse_submode(submode)?;
+            let mut vals = Vec::new();
+            unpack_u8_comp(&payload[1..], comps, zzsub, &mut vals)?;
+            let out_bytes = vals
+                .len()
+                .checked_mul(4)
+                .context("UMB4 UNORM8 output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            for b in vals {
+                let v = f32::from(b) / 255.0;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(())
+        }
+        ATTR_MODE_UNORM16_AABB => {
+            if comps == 0 || comps > 4 {
+                bail!("UMB4 UNORM16_AABB invalid comps {comps}");
+            }
+            let hdr_len = 1 + comps * 8 + 1;
+            if payload.len() < hdr_len {
+                bail!("truncated UMB4 UNORM16_AABB header");
+            }
+            let bits = payload[0];
+            if !(1..=16).contains(&bits) {
+                bail!("invalid UMB4 UNORM16_AABB bit depth {bits}");
+            }
+            let mut mins = [0.0f32; 4];
+            let mut maxs = [0.0f32; 4];
+            for c in 0..comps {
+                mins[c] = read_le_f32(payload, 1 + c * 4);
+                maxs[c] = read_le_f32(payload, 1 + comps * 4 + c * 4);
+                if !mins[c].is_finite() || !maxs[c].is_finite() || maxs[c] < mins[c] {
+                    bail!("invalid UMB4 UNORM16_AABB bounds on component {c}");
+                }
+            }
+            let zzsub = parse_submode(payload[1 + comps * 8])?;
+            let mut vals = Vec::new();
+            unpack_u16_comp(&payload[hdr_len..], comps, zzsub, &mut vals)?;
+            let out_bytes = vals
+                .len()
+                .checked_mul(4)
+                .context("UMB4 UNORM16_AABB output overflow")?;
+            let len_u32 = check_out_budget(out.len(), out_bytes)?;
+            let max_q = (1u32 << bits) - 1;
+            let inv_max_q = 1.0 / f64::from(max_q);
+            let mut spans = [0.0f64; 4];
+            for c in 0..comps {
+                spans[c] = f64::from(maxs[c]) - f64::from(mins[c]);
+            }
+            out.extend_from_slice(&len_u32.to_le_bytes());
+            out.reserve(out_bytes);
+            let verts = vals.len() / comps;
+            for v in 0..verts {
+                for c in 0..comps {
+                    let q = u32::from(vals[v * comps + c]);
+                    if q > max_q {
+                        bail!("UMB4 UNORM16_AABB quantized value {q} exceeds max {max_q}");
+                    }
+                    let decoded = if spans[c] == 0.0 {
+                        mins[c]
+                    } else {
+                        (f64::from(mins[c]) + f64::from(q) * (spans[c] * inv_max_q)) as f32
+                    };
+                    out.extend_from_slice(&decoded.to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+        other => bail!("unsupported UMB4 attribute mode {other}"),
+    }
+}
+
+fn write_umb_submeshes_and_meta(
+    dec: &DecodedBinaryMesh<'_>,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) {
+    out.extend_from_slice(&(dec.submeshes.len() as u32).to_le_bytes());
+    let mut varint_scratch = Vec::new();
+    for sm in &dec.submeshes {
+        if sm.len().is_multiple_of(4) {
+            varint_scratch.clear();
+            varint_scratch.reserve(sm.len() / 2 + 16);
+            pack_submesh_tri_zz_varint(sm, &mut varint_scratch);
+            if varint_scratch.len() <= sm.len() {
+                let idx_count = (sm.len() / 4) as u32;
+                out.push(SUBMESH_MODE_TRI_ZZ_VARINT);
+                out.extend_from_slice(&idx_count.to_le_bytes());
+                out.extend_from_slice(&(varint_scratch.len() as u32).to_le_bytes());
+                out.extend_from_slice(&varint_scratch);
+                continue;
+            }
+        }
+        out.push(SUBMESH_MODE_U32_SHUF);
+        out.extend_from_slice(&(sm.len() as u32).to_le_bytes());
+        shuffle_stride4(sm, out);
+    }
+
+    let (template, meta_blobs) = extract_meta_b64_blobs(dec.meta_json);
+    if meta_blobs.is_empty() {
+        out.extend_from_slice(&(dec.meta_json.len() as u32).to_le_bytes());
+        out.extend_from_slice(dec.meta_json);
+        out.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        out.extend_from_slice(&(template.len() as u32).to_le_bytes());
+        out.extend_from_slice(&template);
+        out.extend_from_slice(&(meta_blobs.len() as u32).to_le_bytes());
+        for blob in &meta_blobs {
+            out.extend_from_slice(&blob.template_offset.to_le_bytes());
+            out.push(blob.comps);
+            write_umb3_attr_channel(
+                &blob.raw,
+                blob.comps as usize,
+                out,
+                scratch_a,
+                scratch_b,
+                lz4_scratch,
+            );
+        }
+    }
+}
+
 /// Losslessly transforms a `UMB1` binary mesh payload into `UMB3` (adaptive component-deinterleaved
 /// byte-plane shuffle / ZigZag-delta vertex attributes, triangle-aware ZigZag-varint submesh
 /// indices, and lossless Base64 metadata blob compaction) while expanding back bit-for-bit
@@ -633,49 +1722,90 @@ fn pack_umb1_to_umb3(umb1: &[u8]) -> Option<Vec<u8>> {
         );
     }
 
-    out.extend_from_slice(&(dec.submeshes.len() as u32).to_le_bytes());
-    let mut varint_scratch = Vec::new();
-    for sm in &dec.submeshes {
-        if sm.len().is_multiple_of(4) {
-            varint_scratch.clear();
-            varint_scratch.reserve(sm.len() / 2 + 16);
-            pack_submesh_tri_zz_varint(sm, &mut varint_scratch);
-            if varint_scratch.len() <= sm.len() {
-                let idx_count = (sm.len() / 4) as u32;
-                out.push(SUBMESH_MODE_TRI_ZZ_VARINT);
-                out.extend_from_slice(&idx_count.to_le_bytes());
-                out.extend_from_slice(&(varint_scratch.len() as u32).to_le_bytes());
-                out.extend_from_slice(&varint_scratch);
-                continue;
-            }
-        }
-        out.push(SUBMESH_MODE_U32_SHUF);
-        out.extend_from_slice(&(sm.len() as u32).to_le_bytes());
-        shuffle_stride4(sm, &mut out);
+    write_umb_submeshes_and_meta(
+        &dec,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
+    Some(out)
+}
+
+/// Transforms a `UMB1` binary mesh payload into a compact `UMB4` payload honoring
+/// `VertexChannelCompressionMask` and `ModelImporter.meshCompression` on non-readable meshes.
+/// Returns `None` when `opts` disables compression or no channel qualifies for compact encoding
+/// (caller falls back to lossless `UMB3`).
+fn pack_umb1_to_umb4(umb1: &[u8], opts: MeshEncodeOptions) -> Option<Vec<u8>> {
+    if !opts.should_compress() {
+        return None;
+    }
+    let dec = decode_binary_mesh(umb1).ok()?;
+    let mut out = Vec::with_capacity(umb1.len() / 2 + 64);
+    out.extend_from_slice(UMB4_MAGIC);
+
+    let mut scratch_a = Vec::new();
+    let mut scratch_b = Vec::new();
+    let mut lz4_scratch = Vec::new();
+    let mut any_compact = false;
+
+    any_compact |= write_umb4_positions(
+        dec.positions,
+        opts,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
+    any_compact |= write_umb4_normals(
+        dec.normals,
+        opts,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
+    any_compact |= write_umb4_tangents(
+        dec.tangents,
+        opts,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
+    any_compact |= write_umb4_colors(
+        dec.colors,
+        opts,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
+
+    out.extend_from_slice(&(dec.uvs.len() as u32).to_le_bytes());
+    for (ch, uv) in dec.uvs.iter().enumerate() {
+        any_compact |= write_umb4_uv(
+            uv,
+            ch,
+            opts,
+            &mut out,
+            &mut scratch_a,
+            &mut scratch_b,
+            &mut lz4_scratch,
+        );
     }
 
-    let (template, meta_blobs) = extract_meta_b64_blobs(dec.meta_json);
-    if meta_blobs.is_empty() {
-        out.extend_from_slice(&(dec.meta_json.len() as u32).to_le_bytes());
-        out.extend_from_slice(dec.meta_json);
-        out.extend_from_slice(&0u32.to_le_bytes());
-    } else {
-        out.extend_from_slice(&(template.len() as u32).to_le_bytes());
-        out.extend_from_slice(&template);
-        out.extend_from_slice(&(meta_blobs.len() as u32).to_le_bytes());
-        for blob in &meta_blobs {
-            out.extend_from_slice(&blob.template_offset.to_le_bytes());
-            out.push(blob.comps);
-            write_umb3_attr_channel(
-                &blob.raw,
-                blob.comps as usize,
-                &mut out,
-                &mut scratch_a,
-                &mut scratch_b,
-                &mut lz4_scratch,
-            );
-        }
+    if !any_compact {
+        return None;
     }
+
+    write_umb_submeshes_and_meta(
+        &dec,
+        &mut out,
+        &mut scratch_a,
+        &mut scratch_b,
+        &mut lz4_scratch,
+    );
     Some(out)
 }
 
@@ -684,6 +1814,18 @@ fn unpack_umb3_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.len() < 4 || &bytes[..4] != UMB3_MAGIC {
         bail!("invalid UMB3 magic");
     }
+    unpack_umb3_or_umb4_to_umb1(bytes, false)
+}
+
+/// Expands a compact `UMB4` payload back into canonical `UMB1` (`f32`) bytes.
+fn unpack_umb4_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() < 4 || &bytes[..4] != UMB4_MAGIC {
+        bail!("invalid UMB4 magic");
+    }
+    unpack_umb3_or_umb4_to_umb1(bytes, true)
+}
+
+fn unpack_umb3_or_umb4_to_umb1(bytes: &[u8], allow_compact: bool) -> Result<Vec<u8>> {
     let mut pos = 4usize;
     let read_u8 = |pos: &mut usize| -> Result<u8> {
         let b = *bytes.get(*pos).context("truncated UMB3 u8")?;
@@ -706,6 +1848,7 @@ fn unpack_umb3_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(
         bytes
             .len()
+            .saturating_mul(if allow_compact { 2 } else { 1 })
             .saturating_add(bytes.len() / 2)
             .min(MAX_DECOMPRESSED_MESH_BYTES),
     );
@@ -715,8 +1858,7 @@ fn unpack_umb3_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
         let mode = read_u8(&mut pos)?;
         let len = read_u32(&mut pos)? as usize;
         let ch = read_slice(&mut pos, len)?;
-        out.extend_from_slice(&(len as u32).to_le_bytes());
-        read_umb3_attr_channel(mode, ch, comps, &mut out)?;
+        read_umb_attr_channel_into_umb1(mode, ch, comps, allow_compact, &mut out)?;
     }
 
     let uv_count = read_u32(&mut pos)? as usize;
@@ -728,8 +1870,7 @@ fn unpack_umb3_to_umb1(bytes: &[u8]) -> Result<Vec<u8>> {
         let mode = read_u8(&mut pos)?;
         let len = read_u32(&mut pos)? as usize;
         let ch = read_slice(&mut pos, len)?;
-        out.extend_from_slice(&(len as u32).to_le_bytes());
-        read_umb3_attr_channel(mode, ch, 2, &mut out)?;
+        read_umb_attr_channel_into_umb1(mode, ch, 2, allow_compact, &mut out)?;
     }
 
     let sm_count = read_u32(&mut pos)? as usize;
@@ -1742,6 +2883,7 @@ fn encode_container(
     docs_blob: &[u8],
     mesh_jsons: &[Vec<u8>],
     clip_payloads: &[Vec<u8>],
+    mesh_options: MeshEncodeOptions,
     for_zip_archive: bool,
 ) -> Result<Vec<u8>> {
     let compressed_docs = if for_zip_archive {
@@ -1765,18 +2907,18 @@ fn encode_container(
     let mut compressed_meshes = Vec::with_capacity(mesh_jsons.len());
     for raw in mesh_jsons {
         let prepared = if is_binary_mesh(raw) {
-            pack_umb1_to_umb3(raw)
+            pack_umb1_to_umb4(raw, mesh_options).or_else(|| pack_umb1_to_umb3(raw))
         } else {
             None
         };
         let chunk = if for_zip_archive {
             match prepared.as_deref() {
-                Some(umb3) => frame_raw_chunk(umb3)?,
+                Some(umb) => frame_raw_chunk(umb)?,
                 None => frame_raw_chunk(raw)?,
             }
         } else {
             match prepared.as_deref() {
-                Some(umb3) => compress_v4_chunk(umb3, false)?,
+                Some(umb) => compress_v4_chunk(umb, false)?,
                 None => compress_v4_chunk(raw, true)?,
             }
         };
@@ -1910,24 +3052,58 @@ fn encode_container(
 }
 
 /// Encodes a model's binary document blob and per-mesh payloads (`UMB1` binary or JSON) into a
-/// `.umesh` v6 buffer for standalone disk/bundle storage (Deflate/LZ4HC docs + LZ4HC `UMB3`
-/// geometry chunks for multi-GB/s runtime decode).
+/// `.umesh` v7 buffer for standalone disk/bundle storage (Deflate/LZ4HC docs + LZ4HC `UMB3`
+/// lossless geometry chunks for multi-GB/s runtime decode).
 pub fn encode(main_file_id: i64, docs_blob: &[u8], mesh_jsons: &[Vec<u8>]) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, &[], false)
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        &[],
+        MeshEncodeOptions::lossless(),
+        false,
+    )
 }
 
 /// Encodes a model's binary document blob, per-mesh payloads (`UMB1` binary or JSON), and
-/// per-clip `UMC1` binary payloads into a `.umesh` v6 buffer for standalone disk/bundle storage.
+/// per-clip `UMC1` binary payloads into a `.umesh` v7 buffer for standalone disk/bundle storage.
 pub fn encode_with_clips(
     main_file_id: i64,
     docs_blob: &[u8],
     mesh_jsons: &[Vec<u8>],
     clip_payloads: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, clip_payloads, false)
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        clip_payloads,
+        MeshEncodeOptions::lossless(),
+        false,
+    )
 }
 
-/// Encodes a model's binary document blob and per-mesh payloads into a `.umesh` v6 buffer for
+/// Encodes a model's binary document blob, per-mesh payloads, and per-clip `UMC1` payloads into a
+/// `.umesh` v7 buffer for standalone disk/bundle storage, applying `UMB4` channel compression when
+/// permitted by `mesh_options`.
+pub fn encode_with_clips_and_options(
+    main_file_id: i64,
+    docs_blob: &[u8],
+    mesh_jsons: &[Vec<u8>],
+    clip_payloads: &[Vec<u8>],
+    mesh_options: MeshEncodeOptions,
+) -> Result<Vec<u8>> {
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        clip_payloads,
+        mesh_options,
+        false,
+    )
+}
+
+/// Encodes a model's binary document blob and per-mesh payloads into a `.umesh` v7 buffer for
 /// storage inside a DEFLATE-compressed archive (such as an Android APK): uses `UMB3` lossless
 /// geometry transforms with `CHUNK_CODEC_RAW` framing so APK ZIP DEFLATE compresses once without
 /// `DEFLATE(LZ4HC)` / `DEFLATE(DEFLATE)` double-compression or inner runtime decompression.
@@ -1936,11 +3112,18 @@ pub fn encode_for_zip_archive(
     docs_blob: &[u8],
     mesh_jsons: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, &[], true)
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        &[],
+        MeshEncodeOptions::lossless(),
+        true,
+    )
 }
 
 /// Encodes a model's binary document blob, per-mesh payloads, and per-clip `UMC1` payloads into
-/// a `.umesh` v6 buffer for storage inside a DEFLATE-compressed archive (such as an Android APK):
+/// a `.umesh` v7 buffer for storage inside a DEFLATE-compressed archive (such as an Android APK):
 /// uses `UMB3` + `UMC2` lossless transforms with `CHUNK_CODEC_RAW` framing so outer ZIP DEFLATE
 /// compresses once without double-compression.
 pub fn encode_for_zip_archive_with_clips(
@@ -1949,7 +3132,34 @@ pub fn encode_for_zip_archive_with_clips(
     mesh_jsons: &[Vec<u8>],
     clip_payloads: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    encode_container(main_file_id, docs_blob, mesh_jsons, clip_payloads, true)
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        clip_payloads,
+        MeshEncodeOptions::lossless(),
+        true,
+    )
+}
+
+/// Encodes a model's binary document blob, per-mesh payloads, and per-clip `UMC1` payloads into
+/// a `.umesh` v7 buffer for storage inside a DEFLATE-compressed archive (such as an Android APK),
+/// applying `UMB4` channel compression when permitted by `mesh_options`.
+pub fn encode_for_zip_archive_with_clips_and_options(
+    main_file_id: i64,
+    docs_blob: &[u8],
+    mesh_jsons: &[Vec<u8>],
+    clip_payloads: &[Vec<u8>],
+    mesh_options: MeshEncodeOptions,
+) -> Result<Vec<u8>> {
+    encode_container(
+        main_file_id,
+        docs_blob,
+        mesh_jsons,
+        clip_payloads,
+        mesh_options,
+        true,
+    )
 }
 
 /// Returns true when `bytes` begins with the `.umesh` magic header.
@@ -1969,7 +3179,7 @@ fn parse_header_bytes(header: &[u8; HEADER_LEN], total_len: u64) -> Result<Heade
         bail!("invalid .umesh magic");
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if !matches!(version, 2 | 3 | 4 | 5 | UMESH_FORMAT_VERSION) {
+    if !matches!(version, 2 | 3 | 4 | 5 | 6 | UMESH_FORMAT_VERSION) {
         bail!("unsupported .umesh format version {version}");
     }
     let flags = u16::from_le_bytes([header[6], header[7]]);
@@ -2011,7 +3221,9 @@ fn parse_header(bytes: &[u8]) -> Result<Header> {
 }
 
 fn unpack_mesh_payload(raw: &[u8]) -> Result<Option<Vec<u8>>> {
-    if raw.len() >= 4 && &raw[..4] == UMB3_MAGIC {
+    if raw.len() >= 4 && &raw[..4] == UMB4_MAGIC {
+        Ok(Some(unpack_umb4_to_umb1(raw)?))
+    } else if raw.len() >= 4 && &raw[..4] == UMB3_MAGIC {
         Ok(Some(unpack_umb3_to_umb1(raw)?))
     } else if raw.len() >= 4 && &raw[..4] == UMB2_MAGIC {
         Ok(Some(unpack_umb2_to_umb1(raw)?))
@@ -3715,5 +4927,545 @@ mod tests {
         .unwrap();
         let container = encode_for_zip_archive(4300000, b"UYB2", &[umb1.clone()]).unwrap();
         assert_eq!(read_mesh_payload(&container, 0).unwrap(), umb1);
+    }
+
+    fn deflate_bytes(data: &[u8]) -> usize {
+        use std::io::Write as _;
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap().len()
+    }
+
+    fn read_f32_vec(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn umb4_vertex_channel_compression_roundtrip_and_accuracy() {
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut tangents = Vec::new();
+        let mut colors = Vec::new();
+        let mut uv0 = Vec::new();
+        let mut uv1 = Vec::new();
+        let mut uv2 = Vec::new();
+
+        // Cover all 8 octants, axis-aligned poles, octahedral seams, and degenerate zero vectors.
+        let special_normals: [[f32; 3]; 11] = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [0.57735026, 0.57735026, -0.57735026],
+            [-0.57735026, -0.57735026, -0.57735026],
+            [0.70710677, -0.70710677, 0.0],
+            [0.0, 0.70710677, -0.70710677],
+        ];
+        let total = 256usize;
+        for i in 0..total {
+            let fi = i as f32;
+            positions.push([fi * 0.125 - 16.0, (fi * 0.07).sin() * 4.5, fi * 0.05]);
+            let n = if i < special_normals.len() {
+                special_normals[i]
+            } else {
+                let theta = fi * 0.37;
+                let phi = (fi * 0.19).sin() * 1.4;
+                let nx = phi.cos() * theta.cos();
+                let ny = phi.sin();
+                let nz = phi.cos() * theta.sin();
+                let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+                [nx * inv, ny * inv, nz * inv]
+            };
+            normals.push(n);
+
+            let t = if i == 6 {
+                [0.0, 0.0, 0.0, 0.0]
+            } else if i == 7 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else if i == 8 {
+                [0.0, 0.0, 0.0, -1.0]
+            } else {
+                let a = fi * 0.51;
+                let b = (fi * 0.23).cos();
+                let tx = a.cos();
+                let ty = b;
+                let tz = a.sin();
+                let inv = 1.0 / (tx * tx + ty * ty + tz * tz).sqrt();
+                let w = if i % 2 == 0 { 1.0 } else { -1.0 };
+                [tx * inv, ty * inv, tz * inv, w]
+            };
+            tangents.push(t);
+
+            // Exact UNorm8 colors (matching imported FBX/OBJ vertex colors).
+            colors.push([
+                ((i * 3) % 256) as f32 / 255.0,
+                ((i * 5) % 256) as f32 / 255.0,
+                ((i * 7) % 256) as f32 / 255.0,
+                255.0 / 255.0,
+            ]);
+
+            // UV0 in [-16, 16] (compressed by default mask 4054).
+            uv0.push([
+                -16.0 + 32.0 * (fi / (total - 1) as f32),
+                16.0 - 32.0 * (((i * 13) % total) as f32 / (total - 1) as f32),
+            ]);
+            // UV1 (bit 5 = 0 in default mask 4054 -> must stay bit-exact f32).
+            uv1.push([fi * 0.003_123_7, 1.0 - fi * 0.001_987_3]);
+            // UV2 with huge coordinates > 2048 -> must fall back to bit-exact f32.
+            uv2.push([5000.25 + fi * 0.125, -4096.75 - fi * 0.25]);
+        }
+
+        let mut indices = Vec::with_capacity((total - 2) * 3);
+        for i in 0..(total - 2) as u32 {
+            indices.extend_from_slice(&[0, i + 1, i + 2]);
+        }
+        let umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &positions,
+            normals: &normals,
+            tangents: &tangents,
+            colors: &colors,
+            uvs: &[uv0.clone(), uv1.clone(), uv2.clone()],
+            submeshes: &[indices],
+            meta_json: br#"{"name":"AccuracyFixture","vertexCount":256}"#,
+        })
+        .unwrap();
+
+        // 1. Non-readable with default Unity mask (4054) emits UMB4 with bounded error.
+        let opts_4054 = MeshEncodeOptions {
+            is_readable: false,
+            vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+            mesh_compression: 0,
+        };
+        let packed_4054 = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            b"UYB2",
+            &[umb1.clone()],
+            &[],
+            opts_4054,
+        )
+        .unwrap();
+        let docs_len = u32::from_le_bytes(packed_4054[16..20].try_into().unwrap()) as usize;
+        let mesh_off = u32::from_le_bytes(
+            packed_4054[24 + docs_len..28 + docs_len]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(&packed_4054[mesh_off + 5..mesh_off + 9], UMB4_MAGIC);
+
+        let decoded_umb1 = read_mesh_payload(&packed_4054, 0).unwrap();
+        let dec = decode_binary_mesh(&decoded_umb1).unwrap();
+        let orig = decode_binary_mesh(&umb1).unwrap();
+
+        // Positions (bit 0 = 0), UV1 (bit 5 = 0), UV2 (> 2048 fallback), Colors (exact u8/255):
+        // all bit-exact!
+        assert_eq!(dec.positions, orig.positions);
+        assert_eq!(dec.colors, orig.colors);
+        assert_eq!(dec.uvs[1], orig.uvs[1]);
+        assert_eq!(dec.uvs[2], orig.uvs[2]);
+        assert_eq!(dec.submeshes, orig.submeshes);
+        assert_eq!(dec.meta_json, orig.meta_json);
+
+        // Normals: max component error < 1e-3, degenerate [0,0,0] exact.
+        let dec_n = read_f32_vec(dec.normals);
+        let mut max_n_err = 0.0f32;
+        for (i, exp) in normals.iter().enumerate() {
+            let got = [dec_n[i * 3], dec_n[i * 3 + 1], dec_n[i * 3 + 2]];
+            if *exp == [0.0, 0.0, 0.0] {
+                assert_eq!(got, [0.0, 0.0, 0.0], "zero normal must stay exact");
+            } else {
+                let len = (got[0] * got[0] + got[1] * got[1] + got[2] * got[2]).sqrt();
+                assert!((len - 1.0).abs() < 1e-4, "normal[{i}] len={len}");
+                for c in 0..3 {
+                    max_n_err = max_n_err.max((got[c] - exp[c]).abs());
+                }
+            }
+        }
+        assert!(max_n_err < 1e-3, "normal max error {max_n_err} >= 1e-3");
+
+        // Tangents: max xyz error < 1e-3 and exact handedness sign w.
+        let dec_t = read_f32_vec(dec.tangents);
+        let mut max_t_err = 0.0f32;
+        for (i, exp) in tangents.iter().enumerate() {
+            let got = [
+                dec_t[i * 4],
+                dec_t[i * 4 + 1],
+                dec_t[i * 4 + 2],
+                dec_t[i * 4 + 3],
+            ];
+            assert_eq!(got[3], exp[3], "tangent[{i}] handedness sign must be exact");
+            if exp[0] == 0.0 && exp[1] == 0.0 && exp[2] == 0.0 {
+                assert_eq!(&got[..3], &[0.0, 0.0, 0.0]);
+            } else {
+                for c in 0..3 {
+                    max_t_err = max_t_err.max((got[c] - exp[c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_t_err < 1e-3,
+            "tangent xyz max error {max_t_err} >= 1e-3"
+        );
+
+        // UV0 in [-16, 16]: max error < 1e-3.
+        let dec_uv0 = read_f32_vec(dec.uvs[0]);
+        let mut max_uv0_err = 0.0f32;
+        for (i, exp) in uv0.iter().enumerate() {
+            max_uv0_err = max_uv0_err
+                .max((dec_uv0[i * 2] - exp[0]).abs())
+                .max((dec_uv0[i * 2 + 1] - exp[1]).abs());
+        }
+        assert!(max_uv0_err < 1e-3, "uv0 max error {max_uv0_err} >= 1e-3");
+
+        // 2. isReadable == true MUST stay bit-exact lossless UMB3.
+        let opts_readable = MeshEncodeOptions {
+            is_readable: true,
+            vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+            mesh_compression: 3,
+        };
+        let packed_readable = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            b"UYB2",
+            &[umb1.clone()],
+            &[],
+            opts_readable,
+        )
+        .unwrap();
+        let r_docs_len = u32::from_le_bytes(packed_readable[16..20].try_into().unwrap()) as usize;
+        let r_off = u32::from_le_bytes(
+            packed_readable[24 + r_docs_len..28 + r_docs_len]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(&packed_readable[r_off + 5..r_off + 9], UMB3_MAGIC);
+        assert_eq!(read_mesh_payload(&packed_readable, 0).unwrap(), umb1);
+
+        // 3. Explicit color compression (UNorm8 on [0,1] + HDR FP16 on > 1.0) & NaN/Inf fallback.
+        let hdr_colors = [
+            [0.1234, 0.5678, 2.5, 1.0],
+            [0.0, 3.75, 0.25, 0.5],
+            [1.25, 0.0, 0.0, 1.0],
+        ];
+        let hdr_umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: &[
+                [f32::NAN, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, f32::INFINITY],
+            ],
+            tangents: &[],
+            colors: &hdr_colors,
+            uvs: &[vec![[0.5, f32::NAN], [0.0, 1.0], [1.0, 0.0]]],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: br#"{"name":"HdrAndNan"}"#,
+        })
+        .unwrap();
+        let hdr_packed = encode_with_clips_and_options(
+            4300000,
+            b"UYB2",
+            &[hdr_umb1.clone()],
+            &[],
+            MeshEncodeOptions {
+                is_readable: false,
+                vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK
+                    | VERTEX_CHANNEL_COLOR,
+                mesh_compression: 0,
+            },
+        )
+        .unwrap();
+        let hdr_dec_bytes = read_mesh_payload(&hdr_packed, 0).unwrap();
+        let hdr_dec = decode_binary_mesh(&hdr_dec_bytes).unwrap();
+        let hdr_orig = decode_binary_mesh(&hdr_umb1).unwrap();
+        // NaN/Inf channels fell back to bit-exact f32; HDR colors used FP16.
+        assert_eq!(hdr_dec.normals, hdr_orig.normals);
+        assert_eq!(hdr_dec.uvs[0], hdr_orig.uvs[0]);
+        let dec_hdr_c = read_f32_vec(hdr_dec.colors);
+        for (i, exp) in hdr_colors.iter().enumerate() {
+            for c in 0..4 {
+                assert!(
+                    (dec_hdr_c[i * 4 + c] - exp[c]).abs() < 2e-3,
+                    "hdr color[{i}][{c}] mismatch: got {} vs {}",
+                    dec_hdr_c[i * 4 + c],
+                    exp[c]
+                );
+            }
+        }
+
+        // 4. ModelImporter.meshCompression levels 1 (Low=16b), 2 (Medium=14b), 3 (High=12b).
+        for (level, max_pos_err) in [(1u8, 1e-3f32), (2u8, 4e-3f32), (3u8, 1.5e-2f32)] {
+            let packed = encode_for_zip_archive_with_clips_and_options(
+                4300000,
+                b"UYB2",
+                &[umb1.clone()],
+                &[],
+                MeshEncodeOptions {
+                    is_readable: false,
+                    vertex_channel_compression_mask: 0,
+                    mesh_compression: level,
+                },
+            )
+            .unwrap();
+            assert!(
+                packed.len() < packed_readable.len(),
+                "meshCompression={level} should shrink .umesh ({} vs {})",
+                packed.len(),
+                packed_readable.len()
+            );
+            let dec_bytes = read_mesh_payload(&packed, 0).unwrap();
+            let dec_m = decode_binary_mesh(&dec_bytes).unwrap();
+            let dec_p = read_f32_vec(dec_m.positions);
+            let mut worst = 0.0f32;
+            for (i, exp) in positions.iter().enumerate() {
+                for c in 0..3 {
+                    worst = worst.max((dec_p[i * 3 + c] - exp[c]).abs());
+                }
+            }
+            assert!(
+                worst <= max_pos_err,
+                "meshCompression={level} pos max error {worst} > {max_pos_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn umesh_v7_decodes_legacy_v6_umb3_and_rejects_corrupt_umb4() {
+        let mesh = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: &[[0.0, 0.0, 1.0]; 3],
+            tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
+            colors: &[],
+            uvs: &[vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: br#"{"name":"LegacyV6","vertexCount":3}"#,
+        })
+        .unwrap();
+        let clip = [UMC1_MAGIC.as_slice(), &0u32.to_le_bytes()].concat();
+
+        // Synthetic UMSH v6 container (UMB3 + UMC2 clip) must decode bit-exact.
+        let mut v6 =
+            encode_with_clips(4300000, b"UYB2_v6", &[mesh.clone()], &[clip.clone()]).unwrap();
+        v6[4..6].copy_from_slice(&6u16.to_le_bytes());
+        assert_eq!(read_docs_blob(&v6).unwrap(), b"UYB2_v6");
+        assert_eq!(read_mesh_payload(&v6, 0).unwrap(), mesh);
+        assert_eq!(read_clip_count(&v6).unwrap(), 1);
+        assert_eq!(read_clip_payload(&v6, 0).unwrap(), clip);
+
+        // Corrupt UMB4 inputs must fail cleanly without panic or OOM.
+        assert!(unpack_umb4_to_umb1(b"BAD!").is_err());
+        assert!(unpack_umb4_to_umb1(b"UMB4").is_err());
+
+        // Helper to wrap a single attribute mode+payload on the Position channel (comps=3).
+        let make_pos_umb4 = |mode: u8, payload: &[u8]| -> Vec<u8> {
+            let mut b = UMB4_MAGIC.to_vec();
+            b.push(mode);
+            b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            b.extend_from_slice(payload);
+            b
+        };
+        // Unsupported attribute mode.
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(99, &[0])).is_err());
+        // OCT16_NORMAL with invalid submode.
+        assert!(
+            unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_OCT16_NORMAL, &[77, 0, 0, 0, 0])).is_err()
+        );
+        // OCT16_TANGENT on comps=3 position channel.
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_OCT16_TANGENT, &[0; 8])).is_err());
+        // UNORM16_AABB invalid bit depths 0 and 17.
+        let mut bad_aabb = vec![0u8; 1 + 3 * 8 + 1];
+        bad_aabb[0] = 0;
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_UNORM16_AABB, &bad_aabb)).is_err());
+        bad_aabb[0] = 17;
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_UNORM16_AABB, &bad_aabb)).is_err());
+        // UNORM16_AABB min > max.
+        bad_aabb[0] = 16;
+        bad_aabb[1..5].copy_from_slice(&5.0f32.to_le_bytes());
+        bad_aabb[13..17].copy_from_slice(&1.0f32.to_le_bytes());
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_UNORM16_AABB, &bad_aabb)).is_err());
+        // UNORM16_AABB NaN bound.
+        bad_aabb[1..5].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_UNORM16_AABB, &bad_aabb)).is_err());
+        // UNORM16_AABB quantized value > max_q (bits=12 -> max_q=4095, pass q=5000).
+        let mut bad_q = vec![0u8; 1 + 3 * 8 + 1 + 6];
+        bad_q[0] = 12;
+        for c in 0..3 {
+            bad_q[1 + c * 4..5 + c * 4].copy_from_slice(&0.0f32.to_le_bytes());
+            bad_q[13 + c * 4..17 + c * 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        bad_q[25] = PACKED_SUBMODE_SHUF;
+        // 1 vertex, 3 components: lo bytes [0x88, 0, 0], hi bytes [0x13, 0, 0] -> q0 = 0x1388 = 5000.
+        bad_q[26] = 0x88;
+        bad_q[29] = 0x13;
+        assert!(unpack_umb4_to_umb1(&make_pos_umb4(ATTR_MODE_UNORM16_AABB, &bad_q)).is_err());
+
+        // UMB3 container must reject UMB4 compact modes.
+        let mut umb3_with_compact = UMB3_MAGIC.to_vec();
+        umb3_with_compact.push(ATTR_MODE_FP16);
+        umb3_with_compact.extend_from_slice(&1u32.to_le_bytes());
+        umb3_with_compact.push(PACKED_SUBMODE_SHUF);
+        assert!(unpack_umb3_to_umb1(&umb3_with_compact).is_err());
+    }
+
+    #[test]
+    fn umb4_50k_vertex_scene_compression_benchmark() {
+        // Synthetic 50,000-vertex static scene (5 curved 100x100 grid meshes) with pos+norm+tan+uv0.
+        let grid_w = 100usize;
+        let grid_h = 100usize;
+        let mesh_count = 5usize;
+        let mut full_meshes = Vec::with_capacity(mesh_count);
+        let mut stripped_meshes = Vec::with_capacity(mesh_count);
+
+        for m in 0..mesh_count {
+            let mut positions = Vec::with_capacity(grid_w * grid_h);
+            let mut normals = Vec::with_capacity(grid_w * grid_h);
+            let mut tangents = Vec::with_capacity(grid_w * grid_h);
+            let mut uv0 = Vec::with_capacity(grid_w * grid_h);
+            let m_off = m as f32 * 17.0;
+            for y in 0..grid_h {
+                for x in 0..grid_w {
+                    let fx = x as f32 / (grid_w - 1) as f32;
+                    let fy = y as f32 / (grid_h - 1) as f32;
+                    let px = fx * 20.0 + m_off;
+                    let pz = fy * 20.0;
+                    let py = (px * 0.35).sin() * 1.2 + (pz * 0.41 + m as f32).cos() * 0.9;
+                    positions.push([px, py, pz]);
+
+                    let dpx = 0.35 * 1.2 * (px * 0.35).cos();
+                    let dpz = -0.41 * 0.9 * (pz * 0.41 + m as f32).sin();
+                    let n_len = (dpx * dpx + 1.0 + dpz * dpz).sqrt();
+                    let n = [-dpx / n_len, 1.0 / n_len, -dpz / n_len];
+                    normals.push(n);
+
+                    // Realistic spatially varying tangent rotated around normal with mirrored UV seams.
+                    let angle = (px * 0.73 + pz * 0.59).sin() * 1.1;
+                    let raw_t = [angle.cos(), 0.0, angle.sin()];
+                    let dot = raw_t[0] * n[0] + raw_t[1] * n[1] + raw_t[2] * n[2];
+                    let ortho = [
+                        raw_t[0] - n[0] * dot,
+                        raw_t[1] - n[1] * dot,
+                        raw_t[2] - n[2] * dot,
+                    ];
+                    let t_len =
+                        (ortho[0] * ortho[0] + ortho[1] * ortho[1] + ortho[2] * ortho[2]).sqrt();
+                    let w = if x < grid_w / 2 { 1.0 } else { -1.0 };
+                    tangents.push([ortho[0] / t_len, ortho[1] / t_len, ortho[2] / t_len, w]);
+                    uv0.push([
+                        fx * 4.0 + (fy * 3.1).sin() * 0.08,
+                        fy * 4.0 + (fx * 2.7).cos() * 0.08,
+                    ]);
+                }
+            }
+            let mut indices = Vec::with_capacity((grid_w - 1) * (grid_h - 1) * 6);
+            for y in 0..(grid_h - 1) {
+                for x in 0..(grid_w - 1) {
+                    let i0 = (y * grid_w + x) as u32;
+                    let i1 = i0 + 1;
+                    let i2 = i0 + grid_w as u32;
+                    let i3 = i2 + 1;
+                    indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+                }
+            }
+            let meta = format!(
+                r#"{{"name":"StaticChunk_{m}","vertexCount":{}}}"#,
+                grid_w * grid_h
+            );
+            full_meshes.push(
+                encode_binary_mesh(&BinaryMeshInput {
+                    positions: &positions,
+                    normals: &normals,
+                    tangents: &tangents,
+                    colors: &[],
+                    uvs: &[uv0.clone()],
+                    submeshes: &[indices.clone()],
+                    meta_json: meta.as_bytes(),
+                })
+                .unwrap(),
+            );
+            stripped_meshes.push(
+                encode_binary_mesh(&BinaryMeshInput {
+                    positions: &positions,
+                    normals: &normals,
+                    tangents: &[],
+                    colors: &[],
+                    uvs: &[uv0],
+                    submeshes: &[indices],
+                    meta_json: meta.as_bytes(),
+                })
+                .unwrap(),
+            );
+        }
+
+        let docs = b"UYB2_benchmark_docs_placeholder";
+        let umb3_bytes = encode_for_zip_archive(4300000, docs, &full_meshes).unwrap();
+        let opts_4054 = MeshEncodeOptions {
+            is_readable: false,
+            vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+            mesh_compression: 0,
+        };
+        let umb4_bytes = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            docs,
+            &full_meshes,
+            &[],
+            opts_4054,
+        )
+        .unwrap();
+        let umb4_stripped_bytes = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            docs,
+            &stripped_meshes,
+            &[],
+            opts_4054,
+        )
+        .unwrap();
+
+        let umb3_deflate = deflate_bytes(&umb3_bytes);
+        let umb4_deflate = deflate_bytes(&umb4_bytes);
+        let umb4_stripped_deflate = deflate_bytes(&umb4_stripped_bytes);
+
+        let raw_save_umb4 = 1.0 - (umb4_bytes.len() as f64 / umb3_bytes.len() as f64);
+        let deflate_save_umb4 = 1.0 - (umb4_deflate as f64 / umb3_deflate as f64);
+        let raw_save_stripped = 1.0 - (umb4_stripped_bytes.len() as f64 / umb3_bytes.len() as f64);
+        let deflate_save_stripped = 1.0 - (umb4_stripped_deflate as f64 / umb3_deflate as f64);
+
+        eprintln!(
+            "50k-vert benchmark: UMB3 raw={} deflate={} | UMB4(4054) raw={} (-{:.1}%) deflate={} (-{:.1}%) | UMB4(4054)+stripTan raw={} (-{:.1}%) deflate={} (-{:.1}%)",
+            umb3_bytes.len(),
+            umb3_deflate,
+            umb4_bytes.len(),
+            raw_save_umb4 * 100.0,
+            umb4_deflate,
+            deflate_save_umb4 * 100.0,
+            umb4_stripped_bytes.len(),
+            raw_save_stripped * 100.0,
+            umb4_stripped_deflate,
+            deflate_save_stripped * 100.0,
+        );
+
+        assert!(
+            raw_save_umb4 >= 0.40,
+            "expected >= 40% raw savings from UMB4(4054), got {:.1}%",
+            raw_save_umb4 * 100.0
+        );
+        assert!(
+            deflate_save_umb4 >= 0.40,
+            "expected >= 40% ZIP-DEFLATE savings from UMB4(4054), got {:.1}%",
+            deflate_save_umb4 * 100.0
+        );
+        assert!(
+            raw_save_stripped >= 0.48,
+            "expected >= 48% raw savings from UMB4(4054)+stripTan, got {:.1}%",
+            raw_save_stripped * 100.0
+        );
+        assert!(
+            deflate_save_stripped >= 0.50,
+            "expected >= 50% ZIP-DEFLATE savings from UMB4(4054)+stripTan, got {:.1}%",
+            deflate_save_stripped * 100.0
+        );
     }
 }
