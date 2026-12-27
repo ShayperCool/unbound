@@ -94,6 +94,7 @@ pub unsafe fn cull_and_emit_shadow_split(
         let renderers = &rw.renderers;
         let sorting_groups = &rw.sorting_groups;
         let dt = &mut rw.draw_tables[t_idx];
+        dt.sort_keys.reserve(vis_count);
 
         for idx in 0..vis_count {
             let slot = dt.vis_scratch[idx] as usize;
@@ -252,10 +253,14 @@ pub unsafe fn collect_and_emit_visible(
         dt.uncached_scratch.clear();
         dt.fallback_scratch.clear();
         dt.sort_keys.clear();
+        dt.sort_keys.reserve(visible_slots.len());
         dt.fallback_group_levels.clear();
 
         let r_len = renderers.flags.len();
         let has_groups = !sorting_groups.is_empty();
+        let check_shadows_only = renderers.has_shadows_only;
+        let check_layer = layer_mask != u32::MAX;
+        let check_rlm = rlm_mask != u32::MAX || renderers.has_zero_rendering_layer;
 
         for (vis_idx, &raw) in visible_slots.iter().enumerate() {
             let raw_slot = if strip_bits {
@@ -271,14 +276,13 @@ pub unsafe fn collect_and_emit_visible(
             if (flags & RENDERER_FLAG_ALIVE) == 0 {
                 continue;
             }
-            if renderers.shadow_modes[slot] == SHADOW_CASTING_SHADOWS_ONLY {
+            if check_shadows_only && renderers.shadow_modes[slot] == SHADOW_CASTING_SHADOWS_ONLY {
                 continue;
             }
-            let layer = renderers.layers[slot];
-            if (layer_mask & (1u32 << (layer & 31))) == 0 {
+            if check_layer && (layer_mask & (1u32 << (renderers.layers[slot] & 31))) == 0 {
                 continue;
             }
-            if (rlm_mask & renderers.rendering_layer_masks[slot]) == 0 {
+            if check_rlm && (rlm_mask & renderers.rendering_layer_masks[slot]) == 0 {
                 continue;
             }
             if exclude_motion && (flags & RENDERER_FLAG_MOTION_OBJECT) != 0 {
@@ -312,7 +316,7 @@ pub unsafe fn collect_and_emit_visible(
                         continue;
                     }
                     let (exact_dist, dist_key) = if need_distance {
-                        let center = if (renderers.flags[slot] & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        let center = if (flags & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
                             renderers
                                 .get_world_bounds(raw_slot, transform_measured, bounds_measured)
                                 .map_or(

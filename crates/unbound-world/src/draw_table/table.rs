@@ -34,8 +34,10 @@ pub struct DrawTable {
     pub used_materials: Vec<u64>,
     pub used_meshes: Vec<u64>,
     pub used_mat_slots: Vec<u32>,
-    used_mat_slot_marks: Vec<u32>,
-    used_mat_slot_gen: u32,
+    pub(super) used_mat_slot_marks: Vec<u32>,
+    pub(super) used_mat_slot_gen: u32,
+    /// True iff any cached `slot_lighting` entry carries a nonzero `wind_profile_id`.
+    pub(super) has_any_wind_profile: bool,
     /// Scratch buffer for lightmap STs when emitting lightmapped auto-instanced batches.
     pub(super) instanced_lm_st_scratch: Vec<[f32; 4]>,
     /// Scratch buffer for coalescing contiguous & non-contiguous static-batched index ranges.
@@ -54,6 +56,7 @@ impl DrawTable {
         self.stamp = stamp;
         self.entries.clear();
         self.slot_lighting.clear();
+        self.has_any_wind_profile = false;
         self.tagged_blocks.clear();
         if stamp == 0 {
             self.slots.clear();
@@ -126,6 +129,7 @@ impl DrawTable {
         self.used_mat_slot_marks.clear();
         self.used_mat_slot_marks.shrink_to_fit();
         self.used_mat_slot_gen = 0;
+        self.has_any_wind_profile = false;
         self.instanced_lm_st_scratch.clear();
         self.instanced_lm_st_scratch.shrink_to_fit();
         self.sb_ranges_scratch.clear();
@@ -200,6 +204,9 @@ impl DrawTable {
             && let Some(l) = lighting
             && (l.flags != 0 || l.wind_profile_id != 0)
         {
+            if l.wind_profile_id != 0 {
+                self.has_any_wind_profile = true;
+            }
             let idx = self.slot_lighting.len() as i32;
             self.slot_lighting.push(*l);
             idx
@@ -264,18 +271,6 @@ impl DrawTable {
         if self.used_mat_slot_gen == 0 {
             self.used_mat_slot_marks.fill(0);
             self.used_mat_slot_gen = 1;
-        }
-    }
-
-    #[inline]
-    pub(super) fn mark_used_mat_slot(&mut self, mat_slot: u32) {
-        let idx = mat_slot as usize;
-        if idx >= self.used_mat_slot_marks.len() {
-            self.used_mat_slot_marks.resize(idx + 1, 0);
-        }
-        if self.used_mat_slot_marks[idx] != self.used_mat_slot_gen {
-            self.used_mat_slot_marks[idx] = self.used_mat_slot_gen;
-            self.used_mat_slots.push(mat_slot);
         }
     }
 

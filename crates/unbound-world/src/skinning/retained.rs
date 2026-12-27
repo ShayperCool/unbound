@@ -1,7 +1,7 @@
 use crate::fast_hash::{FastU64Map, FastU64Set};
 use std::sync::{Mutex, OnceLock};
 
-use super::dispatch::{skin_batch, skin_mesh};
+use super::dispatch::{shrink_dispatch_scratch, skin_batch, skin_mesh};
 use super::types::{
     NativeBlendShapeTerm, NativeBoneWeight, NativeBoneWeight1, NativeRetainedSkinJob,
     NativeSkinBounds, NativeSkinJob, NativeSkinSourceDesc, SKIN_FLAG_CLAMP_BLEND_WEIGHTS,
@@ -666,6 +666,8 @@ pub fn reset_retained_store() {
     store.scratch_output_seen.shrink_to_fit();
     store.scratch_out_ptrs.clear();
     store.scratch_out_ptrs.shrink_to_fit();
+    drop(store);
+    shrink_dispatch_scratch();
 }
 
 #[cfg(test)]

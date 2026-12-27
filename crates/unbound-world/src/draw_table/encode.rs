@@ -433,6 +433,93 @@ pub(super) fn write_draw_header(
     }
 }
 
+/// Fast-path `op::DRAW` encoder when zero per-draw shader properties apply.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_draw_no_props(
+    buf: &mut Vec<u8>,
+    mesh: u64,
+    submesh: i32,
+    material: u64,
+    pass: i32,
+    model: &[f32; 16],
+    clip: Option<[f32; 4]>,
+    prev_props: &mut Option<(usize, usize)>,
+) {
+    let _ = write_draw_header(buf, mesh, submesh, material, pass, model, clip);
+    *prev_props = None;
+}
+
+/// Fast-path `op::DRAW` encoder when the previous draw already emitted identical non-empty
+/// properties (`prev_props.is_some()`), writing the 130-byte header with
+/// `GFX_DRAW_FLAG_REUSE_PROPERTIES` directly and skipping property encoding + comparison.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_draw_reuse_props(
+    buf: &mut Vec<u8>,
+    mesh: u64,
+    submesh: i32,
+    material: u64,
+    pass: i32,
+    model: &[f32; 16],
+    clip: Option<[f32; 4]>,
+) {
+    #[cfg(target_endian = "little")]
+    {
+        const ONE_VEC4: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+        buf.reserve(130);
+        let old_len = buf.len();
+        // SAFETY: `buf.reserve(130)` guarantees 130 writable bytes at `old_len`.
+        unsafe {
+            let p = buf.as_mut_ptr().add(old_len);
+            *p = GFX_OP_DRAW;
+            std::ptr::write_unaligned(p.add(1).cast::<u64>(), mesh);
+            std::ptr::write_unaligned(p.add(9).cast::<i32>(), submesh);
+            std::ptr::write_unaligned(p.add(13).cast::<u64>(), material);
+            std::ptr::write_unaligned(p.add(21).cast::<i32>(), pass);
+            std::ptr::copy_nonoverlapping(model.as_ptr().cast::<u8>(), p.add(25), 64);
+            std::ptr::copy_nonoverlapping(ONE_VEC4.as_ptr().cast::<u8>(), p.add(89), 16);
+            std::ptr::write_unaligned(p.add(105).cast::<u64>(), 0u64);
+            if let Some(c) = clip {
+                *p.add(113) = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES;
+                std::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), p.add(114), 16);
+            } else {
+                *p.add(113) = GFX_DRAW_FLAG_REUSE_PROPERTIES;
+                std::ptr::write_bytes(p.add(114), 0, 16);
+            }
+            buf.set_len(old_len + 130);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut raw = [0u8; 130];
+        raw[0] = GFX_OP_DRAW;
+        raw[1..9].copy_from_slice(&mesh.to_le_bytes());
+        raw[9..13].copy_from_slice(&submesh.to_le_bytes());
+        raw[13..21].copy_from_slice(&material.to_le_bytes());
+        raw[21..25].copy_from_slice(&pass.to_le_bytes());
+        for (i, &f) in model.iter().enumerate() {
+            let off = 25 + i * 4;
+            raw[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        let one = 1.0f32.to_le_bytes();
+        raw[89..93].copy_from_slice(&one);
+        raw[93..97].copy_from_slice(&one);
+        raw[97..101].copy_from_slice(&one);
+        raw[101..105].copy_from_slice(&one);
+        if let Some(c) = clip {
+            raw[113] = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES;
+            raw[114..118].copy_from_slice(&c[0].to_le_bytes());
+            raw[118..122].copy_from_slice(&c[1].to_le_bytes());
+            raw[122..126].copy_from_slice(&c[2].to_le_bytes());
+            raw[126..130].copy_from_slice(&c[3].to_le_bytes());
+        } else {
+            raw[113] = GFX_DRAW_FLAG_REUSE_PROPERTIES;
+        }
+        buf.extend_from_slice(&raw);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_draw_ex(
     buf: &mut Vec<u8>,

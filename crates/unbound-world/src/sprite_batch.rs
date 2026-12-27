@@ -593,6 +593,7 @@ struct CachedBatchItemKey {
     mirrored: u8,
 }
 
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 fn pack_f32_pair(a: f32, b: f32) -> u64 {
     (a.to_bits() as u64) | ((b.to_bits() as u64) << 32)
@@ -600,21 +601,38 @@ fn pack_f32_pair(a: f32, b: f32) -> u64 {
 
 #[inline(always)]
 fn pack_model_u64(m: &[f32; 16]) -> [u64; 8] {
-    [
-        pack_f32_pair(m[0], m[1]),
-        pack_f32_pair(m[2], m[3]),
-        pack_f32_pair(m[4], m[5]),
-        pack_f32_pair(m[6], m[7]),
-        pack_f32_pair(m[8], m[9]),
-        pack_f32_pair(m[10], m[11]),
-        pack_f32_pair(m[12], m[13]),
-        pack_f32_pair(m[14], m[15]),
-    ]
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `[f32; 16]` is 64 contiguous bytes with no padding; reading as `[u64; 8]`
+        // via unaligned load preserves exact IEEE bit patterns on little-endian hosts.
+        unsafe { std::ptr::read_unaligned(m.as_ptr().cast::<[u64; 8]>()) }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        [
+            pack_f32_pair(m[0], m[1]),
+            pack_f32_pair(m[2], m[3]),
+            pack_f32_pair(m[4], m[5]),
+            pack_f32_pair(m[6], m[7]),
+            pack_f32_pair(m[8], m[9]),
+            pack_f32_pair(m[10], m[11]),
+            pack_f32_pair(m[12], m[13]),
+            pack_f32_pair(m[14], m[15]),
+        ]
+    }
 }
 
 #[inline(always)]
 fn pack_color_u64(c: &[f32; 4]) -> [u64; 2] {
-    [pack_f32_pair(c[0], c[1]), pack_f32_pair(c[2], c[3])]
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `[f32; 4]` is 16 contiguous bytes with no padding.
+        unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<[u64; 2]>()) }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        [pack_f32_pair(c[0], c[1]), pack_f32_pair(c[2], c[3])]
+    }
 }
 
 impl CachedBatchItemKey {
@@ -651,23 +669,28 @@ fn mix_u64(acc: u64, v: u64) -> u64 {
 fn hash_batch_slice_resolved(items: &[NativeSpriteBatchItem], meshes: &[&CachedSpriteMesh]) -> u64 {
     let mut h0 = mix_u64(0x9e37_79b9_7f4a_7c15, items.len() as u64);
     let mut h1 = 0xbf58_476d_1ce4_e5b9u64;
+    let mut h2 = 0x94d0_49bb_1331_11ebu64;
+    let mut h3 = 0x2545_f491_4f6c_dd1du64;
     for (item, mesh) in items.iter().zip(meshes.iter()) {
         let meta = ((item.bake_color as u64) << 8) | (item.mirrored as u64);
+        let c = pack_color_u64(&item.color);
+        let m = pack_model_u64(&item.model);
         h0 = mix_u64(h0, item.mesh_handle ^ (meta << 48));
         h1 = mix_u64(h1, mesh.version);
-        h0 = mix_u64(h0, pack_f32_pair(item.color[0], item.color[1]));
-        h1 = mix_u64(h1, pack_f32_pair(item.color[2], item.color[3]));
-        let m = &item.model;
-        h0 = mix_u64(h0, pack_f32_pair(m[0], m[1]));
-        h1 = mix_u64(h1, pack_f32_pair(m[2], m[3]));
-        h0 = mix_u64(h0, pack_f32_pair(m[4], m[5]));
-        h1 = mix_u64(h1, pack_f32_pair(m[6], m[7]));
-        h0 = mix_u64(h0, pack_f32_pair(m[8], m[9]));
-        h1 = mix_u64(h1, pack_f32_pair(m[10], m[11]));
-        h0 = mix_u64(h0, pack_f32_pair(m[12], m[13]));
-        h1 = mix_u64(h1, pack_f32_pair(m[14], m[15]));
+        h2 = mix_u64(h2, c[0]);
+        h3 = mix_u64(h3, c[1]);
+        h0 = mix_u64(h0, m[0]);
+        h1 = mix_u64(h1, m[1]);
+        h2 = mix_u64(h2, m[2]);
+        h3 = mix_u64(h3, m[3]);
+        h0 = mix_u64(h0, m[4]);
+        h1 = mix_u64(h1, m[5]);
+        h2 = mix_u64(h2, m[6]);
+        h3 = mix_u64(h3, m[7]);
     }
-    mix_u64(h0, h1 ^ (h1 >> 32))
+    let a = mix_u64(h0, h1 ^ (h1 >> 32));
+    let b = mix_u64(h2, h3 ^ (h3 >> 32));
+    mix_u64(a, b ^ (b >> 29))
 }
 
 struct CachedBatchEntry {
@@ -858,6 +881,10 @@ impl SpriteBatchPool {
                         self.retained_slots[evicted.slot] = false;
                         self.cached_count = self.cached_count.saturating_sub(1);
                         evicted.items.clear();
+                        // Cap recycled entry capacity so transient giant batches don't pin peak RAM.
+                        if evicted.items.capacity() > 4096 {
+                            evicted.items.shrink_to(4096);
+                        }
                         if self.free_entries.len() < MAX_CACHED_BATCHES {
                             self.free_entries.push(evicted);
                         }
@@ -1013,6 +1040,79 @@ fn write_f32s<const N: usize>(dst: &mut [u8], vals: [f32; N]) {
 }
 
 #[inline(always)]
+fn fill_f32_tuple<const N: usize>(dst: &mut [u8], count: usize, vals: [f32; N]) {
+    let stride = N * 4;
+    debug_assert!(dst.len() >= count * stride);
+    // SAFETY: `[f32; N]` has no padding and `dst` has at least `count * N * 4` writable bytes.
+    unsafe {
+        let mut p = dst.as_mut_ptr();
+        let src = vals.as_ptr().cast::<u8>();
+        for _ in 0..count {
+            std::ptr::copy_nonoverlapping(src, p, stride);
+            p = p.add(stride);
+        }
+    }
+}
+
+#[inline(always)]
+fn transform_positions_into(positions: &[[f32; 3]], m: &[f32; 16], dst: &mut [u8]) -> u32 {
+    debug_assert!(dst.len() >= positions.len() * POS_BYTES);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_f32, vandq_u32, vdupq_n_u32, vget_low_f32, vgetq_lane_f32, vgetq_lane_u32,
+            vld1q_f32, vmulq_n_f32, vorrq_u32, vreinterpretq_u32_f32, vst1_f32,
+        };
+        // SAFETY: NEON is mandatory on aarch64; `dst` has `positions.len() * 12` writable bytes.
+        // Uses `vmulq_n_f32` + `vaddq_f32` (non-FMA) in exact left-to-right order so IEEE 754
+        // rounding is bit-for-bit identical to scalar `m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12]`.
+        unsafe {
+            let col0 = [m[0], m[1], m[2], 0.0];
+            let col1 = [m[4], m[5], m[6], 0.0];
+            let col2 = [m[8], m[9], m[10], 0.0];
+            let col3 = [m[12], m[13], m[14], 0.0];
+            let c0 = vld1q_f32(col0.as_ptr());
+            let c1 = vld1q_f32(col1.as_ptr());
+            let c2 = vld1q_f32(col2.as_ptr());
+            let c3 = vld1q_f32(col3.as_ptr());
+            let abs_mask = vdupq_n_u32(0x7FFF_FFFF);
+            let mut nonzero = vdupq_n_u32(0);
+            let mut out = dst.as_mut_ptr();
+            for p in positions {
+                let r = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vmulq_n_f32(c0, p[0]), vmulq_n_f32(c1, p[1])),
+                        vmulq_n_f32(c2, p[2]),
+                    ),
+                    c3,
+                );
+                nonzero = vorrq_u32(nonzero, vandq_u32(vreinterpretq_u32_f32(r), abs_mask));
+                vst1_f32(out.cast::<f32>(), vget_low_f32(r));
+                std::ptr::write_unaligned(out.add(8).cast::<f32>(), vgetq_lane_f32::<2>(r));
+                out = out.add(POS_BYTES);
+            }
+            vgetq_lane_u32::<0>(nonzero)
+                | vgetq_lane_u32::<1>(nonzero)
+                | vgetq_lane_u32::<2>(nonzero)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut nonzero_bits = 0u32;
+        let mut p_off = 0usize;
+        for p in positions {
+            let wx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            let wy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            let wz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+            nonzero_bits |= (wx.to_bits() | wy.to_bits() | wz.to_bits()) & 0x7FFF_FFFF;
+            write_f32s(&mut dst[p_off..p_off + POS_BYTES], [wx, wy, wz]);
+            p_off += POS_BYTES;
+        }
+        nonzero_bits
+    }
+}
+
+#[inline(always)]
 fn copy_f32_arrays<const N: usize>(dst: &mut [u8], src: &[[f32; N]]) {
     let bytes = src.len() * N * 4;
     debug_assert!(dst.len() >= bytes);
@@ -1124,7 +1224,7 @@ fn pack_sprite_chunk_soa_resolved(
     let idx_ptr = indices_out.as_mut_ptr();
 
     let mut base_v: usize = 0;
-    let mut all_positions_zero = true;
+    let mut pos_nonzero_bits: u32 = 0;
 
     for (item, &mesh) in items.iter().zip(meshes.iter()) {
         let vcount = mesh.positions.len();
@@ -1179,11 +1279,12 @@ fn pack_sprite_chunk_soa_resolved(
             } else {
                 uc
             };
-            let mut off = base_v * COLOR_BYTES;
-            for _ in 0..vcount {
-                write_f32s(&mut color_sec[off..off + COLOR_BYTES], c);
-                off += COLOR_BYTES;
-            }
+            let c_start = base_v * COLOR_BYTES;
+            fill_f32_tuple(
+                &mut color_sec[c_start..c_start + vcount * COLOR_BYTES],
+                vcount,
+                c,
+            );
         } else if !bake_color {
             let c_start = base_v * COLOR_BYTES;
             copy_f32_arrays(
@@ -1225,17 +1326,18 @@ fn pack_sprite_chunk_soa_resolved(
                 &mesh.positions,
             );
             if !mesh.all_positions_zero {
-                all_positions_zero = false;
+                pos_nonzero_bits |= 1;
             }
 
             // Section 2: Normal + Tangent
             if let (Some(wn), Some(wt)) = (mesh.uniform_normal, mesh.uniform_tangent) {
                 let nt = [wn[0], wn[1], wn[2], wt[0], wt[1], wt[2], wt[3]];
-                let mut off = base_v * NT_BYTES;
-                for _ in 0..vcount {
-                    write_f32s(&mut nt_sec[off..off + NT_BYTES], nt);
-                    off += NT_BYTES;
-                }
+                let nt_start = base_v * NT_BYTES;
+                fill_f32_tuple(
+                    &mut nt_sec[nt_start..nt_start + vcount * NT_BYTES],
+                    vcount,
+                    nt,
+                );
             } else {
                 let has_normals = !mesh.normals.is_empty();
                 let has_tangents = !mesh.tangents.is_empty();
@@ -1269,17 +1371,12 @@ fn pack_sprite_chunk_soa_resolved(
             let cof2 = cross(col0, col1);
 
             // Section 0: Transform positions tightly.
-            let mut p_off = base_v * POS_BYTES;
-            for p in mesh.positions.iter() {
-                let wx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
-                let wy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
-                let wz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
-                if wx != 0.0 || wy != 0.0 || wz != 0.0 {
-                    all_positions_zero = false;
-                }
-                write_f32s(&mut pos_sec[p_off..p_off + POS_BYTES], [wx, wy, wz]);
-                p_off += POS_BYTES;
-            }
+            let p_start = base_v * POS_BYTES;
+            pos_nonzero_bits |= transform_positions_into(
+                &mesh.positions,
+                &m,
+                &mut pos_sec[p_start..p_start + vcount * POS_BYTES],
+            );
 
             // Section 2: Normal + Tangent (compute once per sprite when uniform!).
             if let (Some(n0), Some(t0)) = (mesh.uniform_normal, mesh.uniform_tangent) {
@@ -1300,11 +1397,12 @@ fn pack_sprite_chunk_soa_resolved(
                     [t0[0], t0[1], t0[2]],
                 );
                 let nt = [wn[0], wn[1], wn[2], txyz[0], txyz[1], txyz[2], t0[3]];
-                let mut nt_off = base_v * NT_BYTES;
-                for _ in 0..vcount {
-                    write_f32s(&mut nt_sec[nt_off..nt_off + NT_BYTES], nt);
-                    nt_off += NT_BYTES;
-                }
+                let nt_start = base_v * NT_BYTES;
+                fill_f32_tuple(
+                    &mut nt_sec[nt_start..nt_start + vcount * NT_BYTES],
+                    vcount,
+                    nt,
+                );
             } else {
                 let uni_wn = mesh.uniform_normal.map(|n0| {
                     normalize_or_fallback(
@@ -1392,7 +1490,7 @@ fn pack_sprite_chunk_soa_resolved(
         uv3_sec[..uv_bytes].copy_from_slice(src);
     }
 
-    all_positions_zero
+    pos_nonzero_bits == 0
 }
 
 /// Plans and builds merged SoA chunks for a contiguous run of compatible sprite draws.

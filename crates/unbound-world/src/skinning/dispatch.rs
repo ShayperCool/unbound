@@ -16,9 +16,83 @@ use super::types::{
     SKIN_FLAG_IS_SKINNED, SKIN_FLAG_SAME_NORMAL_MAT, SKIN_FLAG_VARIABLE_WEIGHTS,
 };
 
+use std::cell::RefCell;
+
 // ---------------------------------------------------------------------------
 // Dispatch Helpers
 // ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Reusable per-thread chunk-bounds scratch for huge meshes (`num_chunks > 128`, >32k verts)
+    /// so steady-state parallel skinning/transform never allocates on the heap.
+    static CHUNK_BOUNDS_SCRATCH: RefCell<Vec<NativeSkinBounds>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn shrink_dispatch_scratch() {
+    CHUNK_BOUNDS_SCRATCH.with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut() {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    });
+}
+
+#[inline]
+fn parallel_reduce_chunk_bounds(
+    num_chunks: usize,
+    run_chunk: impl Fn(usize) -> NativeSkinBounds + Sync,
+) -> NativeSkinBounds {
+    const STACK_CHUNKS: usize = 128;
+    #[derive(Clone, Copy)]
+    struct BoundsPtr(*mut NativeSkinBounds);
+    impl BoundsPtr {
+        #[inline(always)]
+        fn get(self) -> *mut NativeSkinBounds {
+            self.0
+        }
+    }
+    unsafe impl Send for BoundsPtr {}
+    unsafe impl Sync for BoundsPtr {}
+
+    if num_chunks <= STACK_CHUNKS {
+        let mut stack_bounds = [NativeSkinBounds::default(); STACK_CHUNKS];
+        let ptr = BoundsPtr(stack_bounds.as_mut_ptr());
+        unbound_jobs::parallel_for(num_chunks, |c| {
+            let b = run_chunk(c);
+            unsafe { *ptr.get().add(c) = b };
+        });
+        let mut acc = stack_bounds[0];
+        for b in &stack_bounds[1..num_chunks] {
+            acc = merge_bounds(acc, *b);
+        }
+        acc
+    } else {
+        let mut chunk_bounds = CHUNK_BOUNDS_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        });
+        chunk_bounds.clear();
+        chunk_bounds.resize(num_chunks, NativeSkinBounds::default());
+        let ptr = BoundsPtr(chunk_bounds.as_mut_ptr());
+        unbound_jobs::parallel_for(num_chunks, |c| {
+            let b = run_chunk(c);
+            unsafe { *ptr.get().add(c) = b };
+        });
+        let mut acc = chunk_bounds[0];
+        for b in &chunk_bounds[1..num_chunks] {
+            acc = merge_bounds(acc, *b);
+        }
+        CHUNK_BOUNDS_SCRATCH.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && chunk_bounds.capacity() > slot.capacity()
+            {
+                *slot = chunk_bounds;
+            }
+        });
+        acc
+    }
+}
 
 #[inline]
 pub(super) fn cpu_has_avx2() -> bool {
@@ -405,46 +479,11 @@ unsafe fn execute_job(job: &NativeSkinJob, in_pool: bool, use_avx2: bool) {
             }
             acc
         } else {
-            const STACK_CHUNKS: usize = 128;
-            #[derive(Clone, Copy)]
-            struct BoundsPtr(*mut NativeSkinBounds);
-            impl BoundsPtr {
-                #[inline(always)]
-                fn get(self) -> *mut NativeSkinBounds {
-                    self.0
-                }
-            }
-            unsafe impl Send for BoundsPtr {}
-            unsafe impl Sync for BoundsPtr {}
-            if num_chunks <= STACK_CHUNKS {
-                let mut stack_bounds = [NativeSkinBounds::default(); STACK_CHUNKS];
-                let ptr = BoundsPtr(stack_bounds.as_mut_ptr());
-                unbound_jobs::parallel_for(num_chunks, |c| {
-                    let start = c * CHUNK_VERTS;
-                    let end = (start + CHUNK_VERTS).min(count);
-                    let b = unsafe { execute_chunk(job, start, end, use_avx2) };
-                    unsafe { *ptr.get().add(c) = b };
-                });
-                let mut acc = stack_bounds[0];
-                for b in &stack_bounds[1..num_chunks] {
-                    acc = merge_bounds(acc, *b);
-                }
-                acc
-            } else {
-                let mut chunk_bounds = vec![NativeSkinBounds::default(); num_chunks];
-                let ptr = BoundsPtr(chunk_bounds.as_mut_ptr());
-                unbound_jobs::parallel_for(num_chunks, |c| {
-                    let start = c * CHUNK_VERTS;
-                    let end = (start + CHUNK_VERTS).min(count);
-                    let b = unsafe { execute_chunk(job, start, end, use_avx2) };
-                    unsafe { *ptr.get().add(c) = b };
-                });
-                let mut acc = chunk_bounds[0];
-                for b in &chunk_bounds[1..] {
-                    acc = merge_bounds(acc, *b);
-                }
-                acc
-            }
+            parallel_reduce_chunk_bounds(num_chunks, |c| {
+                let start = c * CHUNK_VERTS;
+                let end = (start + CHUNK_VERTS).min(count);
+                unsafe { execute_chunk(job, start, end, use_avx2) }
+            })
         };
 
     if !job.out_bounds.is_null() && (job.flags & SKIN_FLAG_COMPUTE_BOUNDS) != 0 {
@@ -653,46 +692,11 @@ pub unsafe fn transform_vertices(
         }
         acc
     } else {
-        const STACK_CHUNKS: usize = 128;
-        #[derive(Clone, Copy)]
-        struct BoundsPtr(*mut NativeSkinBounds);
-        impl BoundsPtr {
-            #[inline(always)]
-            fn get(self) -> *mut NativeSkinBounds {
-                self.0
-            }
-        }
-        unsafe impl Send for BoundsPtr {}
-        unsafe impl Sync for BoundsPtr {}
-        if num_chunks <= STACK_CHUNKS {
-            let mut stack_bounds = [NativeSkinBounds::default(); STACK_CHUNKS];
-            let ptr = BoundsPtr(stack_bounds.as_mut_ptr());
-            unbound_jobs::parallel_for(num_chunks, |c| {
-                let start = c * CHUNK_VERTS;
-                let end = (start + CHUNK_VERTS).min(count);
-                let b = run_range(start, end);
-                unsafe { *ptr.get().add(c) = b };
-            });
-            let mut acc = stack_bounds[0];
-            for b in &stack_bounds[1..num_chunks] {
-                acc = merge_bounds(acc, *b);
-            }
-            acc
-        } else {
-            let mut chunk_bounds = vec![NativeSkinBounds::default(); num_chunks];
-            let ptr = BoundsPtr(chunk_bounds.as_mut_ptr());
-            unbound_jobs::parallel_for(num_chunks, |c| {
-                let start = c * CHUNK_VERTS;
-                let end = (start + CHUNK_VERTS).min(count);
-                let b = run_range(start, end);
-                unsafe { *ptr.get().add(c) = b };
-            });
-            let mut acc = chunk_bounds[0];
-            for b in &chunk_bounds[1..] {
-                acc = merge_bounds(acc, *b);
-            }
-            acc
-        }
+        parallel_reduce_chunk_bounds(num_chunks, |c| {
+            let start = c * CHUNK_VERTS;
+            let end = (start + CHUNK_VERTS).min(count);
+            run_range(start, end)
+        })
     };
 
     if !out_bounds.is_null() {

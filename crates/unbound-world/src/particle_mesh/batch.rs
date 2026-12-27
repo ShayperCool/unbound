@@ -6,9 +6,9 @@ use super::staging::{
     single_source_mesh_index_pattern_tag,
 };
 use super::types::*;
+use crate::fast_hash::{FastU64Map, FastU64Set};
 use crate::particles::{NativeCurve, NativeKeyframe, NativeParticle};
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Parallel Batched Particle Geometry Build (cross-system fan-out across cores)
@@ -97,6 +97,28 @@ pub struct NativeParticleMeshBatchRequest {
 thread_local! {
     static WORKER_MESH_BUF: RefCell<NativeParticleMeshBuffer> = RefCell::new(NativeParticleMeshBuffer::new());
     static BATCH_DISPATCH_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static BATCH_DUP_SEEN: RefCell<FastU64Set> = RefCell::new(FastU64Set::default());
+}
+
+/// Releases retained thread-local batch staging/dispatch scratch buffers on the calling thread.
+pub(super) fn shrink_batch_thread_scratch() {
+    WORKER_MESH_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            *buf = NativeParticleMeshBuffer::new();
+        }
+    });
+    BATCH_DISPATCH_ORDER.with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut() {
+            v.clear();
+            v.shrink_to_fit();
+        }
+    });
+    BATCH_DUP_SEEN.with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            s.clear();
+            s.shrink_to_fit();
+        }
+    });
 }
 
 /// Builds every job in `req` into thread-local native staging buffers in parallel across
@@ -120,7 +142,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
 /// uploads / releases invalidate individual handles immediately.
 #[derive(Default, Debug)]
 pub struct ParticleGpuIndexCache {
-    entries: HashMap<u64, GpuIndexCacheEntry>,
+    entries: FastU64Map<GpuIndexCacheEntry>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +161,7 @@ impl ParticleGpuIndexCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -229,14 +252,27 @@ pub unsafe fn build_batch_parallel_cached<T: Send>(
         && job_count > 1
         && !cache.entries.is_empty()
     {
-        for i in 0..job_count {
-            let h = jobs[i].mesh_handle;
-            if h == 0 || !cache.entries.contains_key(&h) {
-                continue;
+        if job_count <= 8 {
+            for i in 0..job_count {
+                let h = jobs[i].mesh_handle;
+                if h == 0 || !cache.entries.contains_key(&h) {
+                    continue;
+                }
+                if jobs[i + 1..].iter().any(|other| other.mesh_handle == h) {
+                    cache.entries.remove(&h);
+                }
             }
-            if jobs[i + 1..].iter().any(|other| other.mesh_handle == h) {
-                cache.entries.remove(&h);
-            }
+        } else {
+            BATCH_DUP_SEEN.with(|cell| {
+                let mut seen = cell.borrow_mut();
+                seen.clear();
+                for job in jobs {
+                    let h = job.mesh_handle;
+                    if h != 0 && !seen.insert(h) {
+                        cache.entries.remove(&h);
+                    }
+                }
+            });
         }
     }
     let gpu_cache_read: Option<&ParticleGpuIndexCache> = gpu_index_cache.as_deref();

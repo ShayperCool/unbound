@@ -2,9 +2,9 @@
 
 use super::ffi::{build_meshes_raw, build_quads_raw, ffi_build_trails};
 use super::types::*;
+use crate::fast_hash::FastU64Map;
 use crate::ffi::ffi_guard;
 use crate::particles::{NativeCurve, NativeKeyframe, NativeParticle};
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
@@ -223,7 +223,7 @@ impl NativeParticleMeshBuffer {
 
 struct ParticleMeshStore {
     next_id: u64,
-    buffers: HashMap<u64, NativeParticleMeshBuffer>,
+    buffers: FastU64Map<NativeParticleMeshBuffer>,
 }
 
 static PARTICLE_MESH_STORE: OnceLock<Mutex<ParticleMeshStore>> = OnceLock::new();
@@ -232,7 +232,7 @@ fn particle_mesh_store() -> &'static Mutex<ParticleMeshStore> {
     PARTICLE_MESH_STORE.get_or_init(|| {
         Mutex::new(ParticleMeshStore {
             next_id: 1,
-            buffers: HashMap::new(),
+            buffers: FastU64Map::default(),
         })
     })
 }
@@ -563,6 +563,7 @@ pub(crate) extern "C" fn ffi_reset_buffers() {
         store.buffers.clear();
         store.buffers.shrink_to_fit();
         super::scratch::shrink_thread_scratch();
+        super::batch::shrink_batch_thread_scratch();
     })
 }
 

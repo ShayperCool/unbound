@@ -717,6 +717,30 @@ fn bench_draw_table() {
         &format!("bytes_out={}", res_a.stream_bytes_len),
     );
 
+    // Opaque 2,000 lit draws with SH probes (exercises property-reuse fast path)
+    let mut lit_params = vis_params;
+    lit_params.per_object_data = draw_table::PER_OBJECT_LIGHT_PROBE;
+    rw.draw_string_ids.sh = [10, 11, 12, 13, 14, 15, 16];
+    for _ in 0..5 {
+        unsafe { draw_table::collect_and_emit_visible(&mut rw, 0, &visible_slots, &lit_params) };
+    }
+    let (res_l, alloc_lit) = test_alloc::measure(|| unsafe {
+        draw_table::collect_and_emit_visible(&mut rw, 0, &visible_slots, &lit_params)
+    });
+    let t_lit = Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(unsafe {
+            draw_table::collect_and_emit_visible(&mut rw, 0, &visible_slots, &lit_params)
+        });
+    }
+    print_row(
+        "draw_table_lit_2k_sh_emit",
+        t_lit.elapsed().as_secs_f64() * 1e6 / (iters as f64),
+        alloc_lit.allocs,
+        alloc_lit.bytes,
+        &format!("bytes_out={}", res_l.stream_bytes_len),
+    );
+
     // Transparent 1,000 draws
     let trans_criteria = SORT_CRITERIA_SORTING_LAYER
         | SORT_CRITERIA_RENDER_QUEUE
@@ -1541,6 +1565,145 @@ fn bench_hierarchy_lighting_skinning_particles() {
     );
 }
 
+fn bench_terrain_trees() {
+    use crate::terrain_trees::{
+        self, NativeTerrainLegacyBillboard, NativeTerrainTreeCullCounts,
+        NativeTerrainTreeCullParams, NativeTerrainTreeInstance, NativeTerrainTreePartDesc,
+        NativeTerrainTreeVisibleDraw, TREE_PART_FLAG_BILLBOARD, TREE_PART_FLAG_HAS_LOD,
+    };
+
+    let _guard = terrain_trees::test_global_lock();
+    let mut rng = Rng(0x7EE_BE4C_0001);
+    let mut parts = Vec::new();
+    for p in 0..4u32 {
+        parts.push(NativeTerrainTreePartDesc {
+            proto_index: p,
+            part_index: p * 2,
+            flags: TREE_PART_FLAG_HAS_LOD,
+            lod_levels_mask: 1 << 0,
+            lod_count: 2,
+            lod_forced: -1,
+            lod_size: 4.0,
+            lod_local_ref: [0.0, 2.0, 0.0],
+            root_rot: [0.0, 0.0, 0.0, 1.0],
+            root_scale: [1.0; 3],
+            part_to_root: identity_mat(),
+            mesh_bounds_center: [0.0, 2.0, 0.0],
+            mesh_bounds_extents: [1.5, 2.0, 1.5],
+            bb_width: 0.0,
+            bb_height: 0.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.18, 0.015, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        });
+        parts.push(NativeTerrainTreePartDesc {
+            proto_index: p,
+            part_index: p * 2 + 1,
+            flags: TREE_PART_FLAG_HAS_LOD | TREE_PART_FLAG_BILLBOARD,
+            lod_levels_mask: 1 << 1,
+            lod_count: 2,
+            lod_forced: -1,
+            lod_size: 4.0,
+            lod_local_ref: [0.0, 2.0, 0.0],
+            root_rot: [0.0, 0.0, 0.0, 1.0],
+            root_scale: [1.0; 3],
+            part_to_root: identity_mat(),
+            mesh_bounds_center: [0.0; 3],
+            mesh_bounds_extents: [0.0; 3],
+            bb_width: 4.0,
+            bb_height: 7.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.18, 0.015, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        });
+    }
+    let n = 4_000usize;
+    let mut instances = Vec::with_capacity(n);
+    for i in 0..n {
+        instances.push(NativeTerrainTreeInstance {
+            position: [rng.range(0.0, 1.0), 0.0, rng.range(0.0, 1.0)],
+            width_scale: rng.range(0.8, 1.4),
+            height_scale: rng.range(0.8, 1.5),
+            rotation: rng.range(0.0, std::f32::consts::TAU),
+            prototype_index: (i % 4) as i32,
+        });
+    }
+    let origin = [0.0f32; 3];
+    let size = [200.0f32, 20.0, 200.0];
+    let handle = terrain_trees::rw_terrain_trees_upsert(
+        0,
+        origin.as_ptr(),
+        size.as_ptr(),
+        parts.as_ptr(),
+        parts.len() as u32,
+        instances.as_ptr(),
+        instances.len() as u32,
+    );
+    let params = NativeTerrainTreeCullParams {
+        cam_pos: [100.0, 5.0, 100.0],
+        tree_distance: 110.0,
+        mesh_cutoff_sq: 40.0 * 40.0,
+        has_atlas: 1,
+        lod: NativeLodParams {
+            cam_pos: [100.0, 5.0, 100.0],
+            dist_or_scale_sq: 4.0,
+            min_level: 0,
+            orthographic: 0,
+            has_camera: 1,
+            _pad: 0,
+        },
+    };
+    let mut draws = vec![NativeTerrainTreeVisibleDraw::default(); n * 2];
+    let mut bbs = vec![NativeTerrainLegacyBillboard::default(); n];
+    let mut counts = NativeTerrainTreeCullCounts::default();
+    for _ in 0..5 {
+        terrain_trees::rw_terrain_trees_cull(
+            handle,
+            &params,
+            draws.as_mut_ptr(),
+            draws.len() as u32,
+            bbs.as_mut_ptr(),
+            bbs.len() as u32,
+            &mut counts,
+        );
+    }
+    let (_, alloc_tt) = test_alloc::measure(|| {
+        terrain_trees::rw_terrain_trees_cull(
+            handle,
+            &params,
+            draws.as_mut_ptr(),
+            draws.len() as u32,
+            bbs.as_mut_ptr(),
+            bbs.len() as u32,
+            &mut counts,
+        );
+    });
+    let iters = 200;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        terrain_trees::rw_terrain_trees_cull(
+            handle,
+            &params,
+            draws.as_mut_ptr(),
+            draws.len() as u32,
+            bbs.as_mut_ptr(),
+            bbs.len() as u32,
+            &mut counts,
+        );
+    }
+    print_row(
+        "terrain_trees_4k_cull_lod",
+        t0.elapsed().as_secs_f64() * 1e6 / (iters as f64),
+        alloc_tt.allocs,
+        alloc_tt.bytes,
+        &format!("draws={}", counts.draw_count),
+    );
+    let tt_before = terrain_trees::terrain_trees_retained_bytes();
+    terrain_trees::reset_all();
+    let tt_after = terrain_trees::terrain_trees_retained_bytes();
+    println!(
+        "RETAINED | terrain_trees_reset                | before={tt_before} B -> after={tt_after} B"
+    );
+}
+
 #[test]
 #[ignore]
 fn bench_world_hot_paths() {
@@ -1558,5 +1721,6 @@ fn bench_world_hot_paths() {
     bench_draw_table();
     bench_sprite_batch();
     bench_hierarchy_lighting_skinning_particles();
+    bench_terrain_trees();
     println!("=== done ===");
 }

@@ -2578,3 +2578,1466 @@ fn steady_state_hot_paths_zero_heap_allocations() {
         "particle_mesh parallel chunk_bounds scratch grew on steady frame"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. Terrain trees precomputed affine/trig, O(N+P) bucket scatter, zero-alloc & reset shrink
+// ---------------------------------------------------------------------------
+
+#[test]
+fn terrain_trees_cull_parity_zero_alloc_and_reset_shrink() {
+    use crate::terrain_trees::{
+        self, NativeTerrainLegacyBillboard, NativeTerrainTreeCullCounts,
+        NativeTerrainTreeCullParams, NativeTerrainTreeInstance, NativeTerrainTreePartDesc,
+        NativeTerrainTreeVisibleDraw, TREE_PART_FLAG_BILLBOARD, TREE_PART_FLAG_HAS_LOD,
+        TREE_PART_FLAG_LEGACY,
+    };
+
+    let _guard = terrain_trees::test_global_lock();
+    terrain_trees::reset_all();
+
+    fn mat_mul_ref(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            for row in 0..4 {
+                out[col * 4 + row] = a[row] * b[col * 4]
+                    + a[4 + row] * b[col * 4 + 1]
+                    + a[8 + row] * b[col * 4 + 2]
+                    + a[12 + row] * b[col * 4 + 3];
+            }
+        }
+        out
+    }
+
+    fn trs_ref(pos: [f32; 3], q: [f32; 4], scale: [f32; 3]) -> [f32; 16] {
+        let [qx, qy, qz, qw] = q;
+        let xx = qx * qx;
+        let yy = qy * qy;
+        let zz = qz * qz;
+        let xy = qx * qy;
+        let xz = qx * qz;
+        let yz = qy * qz;
+        let wx = qw * qx;
+        let wy = qw * qy;
+        let wz = qw * qz;
+        [
+            (1.0 - 2.0 * (yy + zz)) * scale[0],
+            (2.0 * (xy + wz)) * scale[0],
+            (2.0 * (xz - wy)) * scale[0],
+            0.0,
+            (2.0 * (xy - wz)) * scale[1],
+            (1.0 - 2.0 * (xx + zz)) * scale[1],
+            (2.0 * (yz + wx)) * scale[1],
+            0.0,
+            (2.0 * (xz + wy)) * scale[2],
+            (2.0 * (yz - wx)) * scale[2],
+            (1.0 - 2.0 * (xx + yy)) * scale[2],
+            0.0,
+            pos[0],
+            pos[1],
+            pos[2],
+            1.0,
+        ]
+    }
+
+    fn trs_y_ref(pos: [f32; 3], rot: f32, ws: f32, hs: f32) -> [f32; 16] {
+        let (s, c) = rot.sin_cos();
+        [
+            c * ws,
+            0.0,
+            -s * ws,
+            0.0,
+            0.0,
+            hs,
+            0.0,
+            0.0,
+            s * ws,
+            0.0,
+            c * ws,
+            0.0,
+            pos[0],
+            pos[1],
+            pos[2],
+            1.0,
+        ]
+    }
+
+    let q_root = math::normalize_parenting_rotation([0.1, 0.25, -0.15, 0.94]);
+    let root_scale = [1.25f32, 0.9, 1.1];
+    let mut part_to_root_1 = identity_mat();
+    part_to_root_1[0] = 0.8;
+    part_to_root_1[5] = 1.2;
+    part_to_root_1[10] = 0.9;
+    part_to_root_1[12] = 0.5;
+    part_to_root_1[13] = 2.0;
+    part_to_root_1[14] = -0.3;
+
+    // Prototype 0: 3 parts (2 LOD0 meshes + 1 LOD1 billboard); Prototype 1: legacy tree.
+    let parts = [
+        NativeTerrainTreePartDesc {
+            proto_index: 0,
+            part_index: 10,
+            flags: TREE_PART_FLAG_HAS_LOD,
+            lod_levels_mask: 1 << 0,
+            lod_count: 2,
+            lod_forced: -1,
+            lod_size: 4.0,
+            lod_local_ref: [0.2, 2.5, -0.1],
+            root_rot: q_root,
+            root_scale,
+            part_to_root: identity_mat(),
+            mesh_bounds_center: [0.0, 2.0, 0.0],
+            mesh_bounds_extents: [1.5, 2.0, 1.5],
+            bb_width: 0.0,
+            bb_height: 0.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.2, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        NativeTerrainTreePartDesc {
+            proto_index: 0,
+            part_index: 11,
+            flags: TREE_PART_FLAG_HAS_LOD,
+            lod_levels_mask: 1 << 0,
+            lod_count: 2,
+            lod_forced: -1,
+            lod_size: 4.0,
+            lod_local_ref: [0.2, 2.5, -0.1],
+            root_rot: q_root,
+            root_scale,
+            part_to_root: part_to_root_1,
+            mesh_bounds_center: [0.1, 1.0, 0.2],
+            mesh_bounds_extents: [1.0, 1.2, 1.0],
+            bb_width: 0.0,
+            bb_height: 0.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.2, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        NativeTerrainTreePartDesc {
+            proto_index: 0,
+            part_index: 12,
+            flags: TREE_PART_FLAG_HAS_LOD | TREE_PART_FLAG_BILLBOARD,
+            lod_levels_mask: 1 << 1,
+            lod_count: 2,
+            lod_forced: -1,
+            lod_size: 4.0,
+            lod_local_ref: [0.2, 2.5, -0.1],
+            root_rot: q_root,
+            root_scale,
+            part_to_root: identity_mat(),
+            mesh_bounds_center: [0.0; 3],
+            mesh_bounds_extents: [0.0; 3],
+            bb_width: 4.0,
+            bb_height: 6.0,
+            bb_bottom: -0.5,
+            lod_thresholds: [0.2, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        NativeTerrainTreePartDesc {
+            proto_index: 1,
+            part_index: 20,
+            flags: TREE_PART_FLAG_LEGACY,
+            lod_levels_mask: 0,
+            lod_count: 0,
+            lod_forced: -1,
+            lod_size: 0.0,
+            lod_local_ref: [0.0; 3],
+            root_rot: q_root,
+            root_scale,
+            part_to_root: part_to_root_1,
+            mesh_bounds_center: [0.0, 1.5, 0.0],
+            mesh_bounds_extents: [1.0, 1.5, 1.0],
+            bb_width: 0.0,
+            bb_height: 0.0,
+            bb_bottom: 0.0,
+            lod_thresholds: [0.0; 8],
+        },
+    ];
+
+    let mut rng = Rng(0x7EE_5EED_1234);
+    let mut instances = Vec::with_capacity(600);
+    for i in 0..600usize {
+        instances.push(NativeTerrainTreeInstance {
+            position: [
+                rng.range(0.0, 1.0),
+                rng.range(0.0, 0.2),
+                rng.range(0.0, 1.0),
+            ],
+            width_scale: rng.range(0.6, 1.8),
+            height_scale: rng.range(0.7, 1.9),
+            rotation: rng.range(0.0, std::f32::consts::TAU),
+            prototype_index: if i % 4 == 0 { 1 } else { 0 },
+        });
+    }
+
+    let origin = [10.0f32, -2.0, 5.0];
+    let terrain_size = [120.0f32, 20.0, 120.0];
+    let handle = terrain_trees::rw_terrain_trees_upsert(
+        0,
+        origin.as_ptr(),
+        terrain_size.as_ptr(),
+        parts.as_ptr(),
+        parts.len() as u32,
+        instances.as_ptr(),
+        instances.len() as u32,
+    );
+    assert_ne!(handle, 0);
+
+    let params = NativeTerrainTreeCullParams {
+        cam_pos: [65.0, 5.0, 65.0],
+        tree_distance: 90.0,
+        mesh_cutoff_sq: 30.0 * 30.0,
+        has_atlas: 1,
+        lod: NativeLodParams {
+            cam_pos: [65.0, 5.0, 65.0],
+            dist_or_scale_sq: 4.0,
+            min_level: 0,
+            orthographic: 0,
+            has_camera: 1,
+            _pad: 0,
+        },
+    };
+
+    let mut draws = vec![NativeTerrainTreeVisibleDraw::default(); 2_000];
+    let mut bbs = vec![NativeTerrainLegacyBillboard::default(); 1_000];
+    let mut counts = NativeTerrainTreeCullCounts::default();
+
+    // Warmup + parity check
+    terrain_trees::rw_terrain_trees_cull(
+        handle,
+        &params,
+        draws.as_mut_ptr(),
+        draws.len() as u32,
+        bbs.as_mut_ptr(),
+        bbs.len() as u32,
+        &mut counts,
+    );
+    assert!(counts.draw_count > 100);
+    assert_eq!(counts.written_draws, counts.draw_count);
+
+    // Verify strict (proto_index, part_index, tree_index) sort order AND exact matrix math.
+    let root_mat_ref = trs_ref([0.0; 3], q_root, root_scale);
+    let n_draws = counts.written_draws as usize;
+    for k in 1..n_draws {
+        let prev = (
+            draws[k - 1].proto_index,
+            draws[k - 1].part_index,
+            draws[k - 1].tree_index,
+        );
+        let curr = (
+            draws[k].proto_index,
+            draws[k].part_index,
+            draws[k].tree_index,
+        );
+        assert!(
+            prev < curr,
+            "terrain tree draws out of order at {k}: {prev:?} >= {curr:?}"
+        );
+    }
+    for d in &draws[..n_draws] {
+        let inst = instances[d.tree_index as usize];
+        let wp = [
+            origin[0] + inst.position[0] * terrain_size[0],
+            origin[1] + inst.position[1] * terrain_size[1],
+            origin[2] + inst.position[2] * terrain_size[2],
+        ];
+        if (d.flags & (TREE_PART_FLAG_BILLBOARD | TREE_PART_FLAG_LEGACY)) != 0 {
+            let mut expected_t = identity_mat();
+            expected_t[12] = wp[0];
+            expected_t[13] = wp[1];
+            expected_t[14] = wp[2];
+            for m in 0..16 {
+                assert!(
+                    (d.model[m] - expected_t[m]).abs() < 1e-4,
+                    "legacy/billboard tree {} part {} model[{m}] mismatch: {} vs {}",
+                    d.tree_index,
+                    d.part_index,
+                    d.model[m],
+                    expected_t[m]
+                );
+            }
+            continue;
+        }
+        let p2r = if d.part_index == 10 {
+            identity_mat()
+        } else {
+            part_to_root_1
+        };
+        let expected = mat_mul_ref(
+            &mat_mul_ref(
+                &trs_y_ref(wp, inst.rotation, inst.width_scale, inst.height_scale),
+                &root_mat_ref,
+            ),
+            &p2r,
+        );
+        for m in 0..16 {
+            assert!(
+                (d.model[m] - expected[m]).abs() < 1e-4,
+                "tree {} part {} model[{m}] mismatch: {} vs {}",
+                d.tree_index,
+                d.part_index,
+                d.model[m],
+                expected[m]
+            );
+        }
+    }
+
+    // Small draw_cap truncation must return the exact sorted prefix!
+    let small_cap = 17usize;
+    let mut small_draws = vec![NativeTerrainTreeVisibleDraw::default(); small_cap];
+    let mut small_counts = NativeTerrainTreeCullCounts::default();
+    terrain_trees::rw_terrain_trees_cull(
+        handle,
+        &params,
+        small_draws.as_mut_ptr(),
+        small_cap as u32,
+        bbs.as_mut_ptr(),
+        bbs.len() as u32,
+        &mut small_counts,
+    );
+    assert_eq!(small_counts.draw_count, counts.draw_count);
+    assert_eq!(small_counts.written_draws, small_cap as u32);
+    for k in 0..small_cap {
+        assert_eq!(
+            (
+                small_draws[k].proto_index,
+                small_draws[k].part_index,
+                small_draws[k].tree_index
+            ),
+            (
+                draws[k].proto_index,
+                draws[k].part_index,
+                draws[k].tree_index
+            ),
+            "truncated terrain tree prefix mismatch at {k}"
+        );
+    }
+
+    // Steady-state zero heap allocations!
+    let (_, alloc_cull) = test_alloc::measure(|| {
+        terrain_trees::rw_terrain_trees_cull(
+            handle,
+            &params,
+            draws.as_mut_ptr(),
+            draws.len() as u32,
+            bbs.as_mut_ptr(),
+            bbs.len() as u32,
+            &mut counts,
+        );
+    });
+    assert_eq!(
+        (alloc_cull.allocs, alloc_cull.bytes),
+        (0, 0),
+        "terrain_trees_cull allocated in steady state"
+    );
+
+    // Duplicate part_index fallback must still sort cleanly by (proto_index, part_index, tree_index).
+    let mut dup_parts = parts;
+    dup_parts[1].part_index = dup_parts[0].part_index;
+    let dup_handle = terrain_trees::rw_terrain_trees_upsert(
+        0,
+        origin.as_ptr(),
+        terrain_size.as_ptr(),
+        dup_parts.as_ptr(),
+        dup_parts.len() as u32,
+        instances.as_ptr(),
+        64,
+    );
+    let mut dup_counts = NativeTerrainTreeCullCounts::default();
+    terrain_trees::rw_terrain_trees_cull(
+        dup_handle,
+        &params,
+        draws.as_mut_ptr(),
+        draws.len() as u32,
+        bbs.as_mut_ptr(),
+        bbs.len() as u32,
+        &mut dup_counts,
+    );
+    for k in 1..dup_counts.written_draws as usize {
+        let prev = (
+            draws[k - 1].proto_index,
+            draws[k - 1].part_index,
+            draws[k - 1].tree_index,
+        );
+        let curr = (
+            draws[k].proto_index,
+            draws[k].part_index,
+            draws[k].tree_index,
+        );
+        assert!(
+            prev <= curr,
+            "duplicate-part terrain tree sort failed at {k}"
+        );
+    }
+
+    // Reset must shrink all retained storage & scratch back to 0 bytes.
+    assert!(terrain_trees::terrain_trees_retained_bytes() > 0);
+    terrain_trees::reset_all();
+    assert_eq!(
+        terrain_trees::terrain_trees_retained_bytes(),
+        0,
+        "terrain_trees::reset_all leaked retained capacity"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. DrawTable property-reuse fast path, wind profile gating & 32-bit exact opaque sort
+// ---------------------------------------------------------------------------
+
+#[test]
+fn draw_table_property_reuse_wind_gate_and_32bit_opaque_sort_parity() {
+    use crate::draw_table::{
+        NativeDrawStringIds, NativeWindProfileRange, NativeWindProp, PER_OBJECT_LIGHT_PROBE,
+    };
+
+    // (a) Verify exact 32-bit opaque sort (both multi-field 32-bit and single-field 32-bit span)
+    // and fused Key64Idx 22/33/44-bit paths match introsort reference.
+    let opaque_criteria = SORT_CRITERIA_SORTING_LAYER
+        | SORT_CRITERIA_RENDER_QUEUE
+        | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK
+        | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+    let mut rng = Rng(0x32B1_7507_CAFE_BABE);
+
+    for case in 0..4usize {
+        let n = 700usize;
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut k = NativeSortKey {
+                high_key: 0x8000_0000_8000_0000,
+                queue_dist: ((2000u32 ^ 0x8000_0000) as u64) << 32,
+                variant_key: 1,
+                state_mat: 1,
+                mesh: 1,
+                sequence: (n - i) as i64, // reversed sequence to test `!seq_strict` too
+                shader_id: 1,
+                submesh_or_index_start: 0,
+                index: i as i32,
+                queue: 2000,
+                ..Default::default()
+            };
+            match case {
+                0 => {
+                    // Exactly 32 bits in a single field (`submesh_or_index_start` spans 0..=u32::MAX).
+                    k.submesh_or_index_start = if i == 0 {
+                        0
+                    } else if i == 1 {
+                        u32::MAX
+                    } else {
+                        rng.next_u32()
+                    };
+                }
+                1 => {
+                    // Multi-field totaling exactly 32 bits: dk(8) + sh(4) + var(4) + mat(6) + mesh(8) + sub(2) = 32.
+                    k.queue_dist |= (rng.next_u32() % 256) as u64;
+                    k.shader_id = 1 + (rng.next_u32() % 16);
+                    k.variant_key =
+                        ((rng.next_u32() % 16) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    k.state_mat = 1 + (rng.next_u32() % 64) as u64;
+                    k.mesh = 1 + (rng.next_u32() % 256) as u64;
+                    k.submesh_or_index_start = rng.next_u32() % 4;
+                    k.sequence = i as i64; // strict sequence path
+                }
+                2 => {
+                    // 33 bits -> enters fused 3x11-bit Key64Idx path.
+                    k.queue_dist |= (rng.next_u32() % 512) as u64; // 9 bits
+                    k.shader_id = 1 + (rng.next_u32() % 16); // 4 bits
+                    k.state_mat = 1 + (rng.next_u32() % 256) as u64; // 8 bits
+                    k.mesh = 1 + (rng.next_u32() % 4096) as u64; // 12 bits -> total 33
+                    k.sequence = i as i64;
+                }
+                _ => {
+                    // 40 bits -> enters fused 4x11-bit Key64Idx path.
+                    k.queue_dist |= (rng.next_u32() % 1024) as u64; // 10 bits
+                    k.mesh = 1 + (rng.next_u64() & 0x3FFF_FFFF); // 30 bits -> total 40
+                }
+            }
+            keys.push(k);
+        }
+
+        let mut expected = keys.clone();
+        expected.sort_by(|a, b| {
+            a.high_key
+                .cmp(&b.high_key)
+                .then_with(|| a.queue_dist.cmp(&b.queue_dist))
+                .then_with(|| a.shader_id.cmp(&b.shader_id))
+                .then_with(|| a.variant_key.cmp(&b.variant_key))
+                .then_with(|| a.state_mat.cmp(&b.state_mat))
+                .then_with(|| a.mesh.cmp(&b.mesh))
+                .then_with(|| a.submesh_or_index_start.cmp(&b.submesh_or_index_start))
+                .then_with(|| a.sequence.cmp(&b.sequence))
+        });
+
+        let mut actual = keys;
+        draw_table::sort_keys_in_place(&mut actual, &[], opaque_criteria);
+        for idx in 0..n {
+            assert_eq!(
+                actual[idx].index, expected[idx].index,
+                "opaque radix sort case {case} diverged at {idx}"
+            );
+        }
+    }
+
+    // (b) Verify DrawTable property-reuse fast path + no-props reset + wind_profile gating.
+    let mut rw = RenderWorld::default();
+    rw.draw_string_ids = NativeDrawStringIds {
+        rendering_layer: 101,
+        sh: [200, 201, 202, 203, 204, 205, 206],
+        ..Default::default()
+    };
+    rw.wind_profiles.set(
+        &[
+            NativeWindProfileRange { offset: 0, len: 0 },
+            NativeWindProfileRange { offset: 0, len: 1 },
+            NativeWindProfileRange { offset: 1, len: 1 },
+        ],
+        &[
+            NativeWindProp {
+                str_id: 300,
+                value: [1.0, 2.0, 3.0, 4.0],
+            },
+            NativeWindProp {
+                str_id: 300,
+                value: [5.0, 6.0, 7.0, 8.0],
+            },
+        ],
+    );
+
+    // 4 renderers:
+    // 0: SH lighting (2 submeshes sharing the exact same `lighting_index` -> second submesh MUST hit reuse fast path!)
+    // 1: No lighting, default RLM (no-props fast path -> MUST reset prev_props!)
+    // 2: Same SH lighting as 0 (different slot_lighting entry, identical bytes -> byte-compare reuse)
+    // 3: Wind profile 1 and slot 4: Wind profile 2 with `per_object_data == 0` -> MUST NOT merge auto-instance!
+    let mut vis = Vec::new();
+    let mut seq = 1i64;
+    let make_entry = |slot: u32, submesh: i32, auto_inst: bool| NativeDrawEntry {
+        mesh_handle: 10,
+        material_handle: 20,
+        variant_key: 1,
+        high_key: 0x8000_0000_8000_0000,
+        state_mat: 20 ^ 0x8000_0000,
+        triangles: 12,
+        vertices: 24,
+        queue_key: 2000u32 ^ 0x8000_0000,
+        shader_id_key: 1,
+        submesh_or_index_start: submesh as u32,
+        submesh,
+        static_batch_root_id: -1,
+        rendering_layer_mask: 1,
+        queue: 2000,
+        pass_count: 1,
+        flags: ENTRY_FLAG_HAS_MODEL
+            | if auto_inst {
+                ENTRY_FLAG_AUTO_INSTANCING
+            } else {
+                0
+            },
+        material_slot: 1,
+        renderer_slot: slot,
+        model: identity_mat(),
+        tagged_block_idx: 0,
+        ..Default::default()
+    };
+
+    let mut sh_light = NativeSlotLighting::default();
+    sh_light.flags = SLOT_LIGHT_HAS_SH;
+    sh_light.sh[0] = [0.25, 0.5, 0.75, 1.0];
+
+    for i in 0..5usize {
+        let s = rw.renderers.add(
+            RENDERER_FLAG_ACTIVE | RENDERER_FLAG_TRUSTS_BOUNDS,
+            0,
+            SHADOW_CASTING_ON,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+            [0.0; 3],
+            [1.0; 3],
+            [i as f32, 0.0, 5.0],
+            [1.0; 3],
+        );
+        vis.push(s);
+    }
+
+    // Slot 0: 2 submeshes sharing `sh_light`
+    let e0_a = make_entry(vis[0], 0, false);
+    let e0_b = make_entry(vis[0], 1, false);
+    rw.draw_table_mut(0).set_slot(
+        vis[0],
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e0_a, e0_b],
+        Some(&sh_light),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+    // Slot 1: no lighting (breaks property reuse)
+    let e1 = make_entry(vis[1], 0, false);
+    rw.draw_table_mut(0).set_slot(
+        vis[1],
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e1],
+        None,
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+    // Slot 2: identical SH lighting (must NOT reuse after no-props slot 1, so re-emits full SH!)
+    let e2 = make_entry(vis[2], 0, false);
+    rw.draw_table_mut(0).set_slot(
+        vis[2],
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e2],
+        Some(&sh_light),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    let emit_params = NativeVisibleEmitParams {
+        sequence_start: 1,
+        stamp: 1,
+        layer_mask: u32::MAX,
+        rendering_layer_mask: u32::MAX,
+        range_low: 0,
+        range_high: 5000,
+        sorting_criteria: SORT_CRITERIA_NONE,
+        per_object_data: PER_OBJECT_LIGHT_PROBE,
+        global_keyword_bits: 0,
+        default_rendering_layer_mask: 1,
+        rendering_layer_str_id: 101,
+        cam_pos: [0.0; 3],
+        cam_axis: [0.0, 0.0, 1.0],
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        use_queue: 1,
+        use_front_to_back: 0,
+        optimize_state: 0,
+        allow_auto_instancing: 0,
+        srp_batcher_set_pass: 0,
+        can_direct_emit: 1,
+        distance_axis_mode: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        pass_mode: 0,
+        direct_submit: 0,
+        strip_slot_bits: 0,
+        has_scissor: 0,
+        _pad0: [0; 5],
+        scissor: [0.0; 4],
+    };
+
+    let res = unsafe { draw_table::collect_and_emit_visible(&mut rw, 0, &vis[..3], &emit_params) };
+    assert_eq!(res.emitted_direct, 1);
+    let stream =
+        unsafe { std::slice::from_raw_parts(res.stream_bytes_ptr, res.stream_bytes_len as usize) };
+    // Draw 0: 134 header + 7 * 21 (SH vec4s) = 281 bytes
+    // Draw 1 (reuse fast path): 130 bytes with flag 32 (`GFX_DRAW_FLAG_REUSE_PROPERTIES`)
+    // Draw 2 (no-props fast path): 134 bytes with prop_count == 0
+    // Draw 3 (re-emits full SH since Draw 2 cleared prev_props!): 281 bytes
+    assert_eq!(stream.len(), 281 + 130 + 134 + 281);
+    assert_eq!(stream[113], 0, "draw 0 must not set REUSE_PROPERTIES");
+    assert_eq!(
+        stream[281 + 113],
+        32,
+        "draw 1 must set REUSE_PROPERTIES via fast path"
+    );
+    assert_eq!(
+        stream[281 + 130 + 113],
+        0,
+        "draw 2 (no-props) must not set REUSE_PROPERTIES"
+    );
+    assert_eq!(
+        stream[281 + 130 + 134 + 113],
+        0,
+        "draw 3 after no-props must emit full properties"
+    );
+
+    // Now test wind-profile gating with `per_object_data == 0` and auto-instancing enabled!
+    let mut wind1 = NativeSlotLighting::default();
+    wind1.wind_profile_id = 1;
+    let mut wind2 = NativeSlotLighting::default();
+    wind2.wind_profile_id = 2;
+    let e3 = make_entry(vis[3], 0, true);
+    let e4 = make_entry(vis[4], 0, true);
+    rw.draw_table_mut(1).set_slot(
+        vis[3],
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e3],
+        Some(&wind1),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+    rw.draw_table_mut(1).set_slot(
+        vis[4],
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e4],
+        Some(&wind2),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+    let mut wind_params = emit_params;
+    wind_params.per_object_data = 0;
+    wind_params.allow_auto_instancing = 1;
+    let wres =
+        unsafe { draw_table::collect_and_emit_visible(&mut rw, 1, &vis[3..5], &wind_params) };
+    let segs =
+        unsafe { std::slice::from_raw_parts(wres.segments_ptr, wres.segment_count as usize) };
+    assert_eq!(segs.len(), 1);
+    // Distinct wind profiles MUST NOT coalesce into 1 auto-instanced draw!
+    assert_eq!(
+        segs[0].draw_commands, 2,
+        "distinct wind profiles must split auto-instancing even when per_object_data == 0"
+    );
+    // Each draw must carry 1 wind vec4 property (134 + 21 = 155 bytes each -> 310 total).
+    assert_eq!(wres.stream_bytes_len, 310);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Shadow split BVH fast paths (no hull planes, all-caster vs mixed, mark_visible 0/1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shadow_split_bvh_fast_path_vs_brute_force_parity() {
+    let mut rng = Rng(0x54AD_0000_9876);
+    let mut rw = RenderWorld::default();
+    let n = 1_200usize;
+    for i in 0..n {
+        let smode = match i % 4 {
+            0 => SHADOW_CASTING_OFF,
+            1 => SHADOW_CASTING_ON,
+            2 => SHADOW_CASTING_TWO_SIDED,
+            _ => SHADOW_CASTING_SHADOWS_ONLY,
+        };
+        rw.renderers.add(
+            RENDERER_FLAG_ACTIVE | RENDERER_FLAG_TRUSTS_BOUNDS | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS,
+            (i % 4) as u8,
+            smode,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+            [0.0; 3],
+            [1.0; 3],
+            [
+                rng.range(-50.0, 50.0),
+                rng.range(-10.0, 10.0),
+                rng.range(-50.0, 50.0),
+            ],
+            [rng.range(0.5, 2.5); 3],
+        );
+    }
+
+    let split_planes = make_box_planes(0.0, 0.0, 0.0, 25.0, 15.0, 25.0);
+    let hull_planes_src = make_box_planes(5.0, 0.0, -5.0, 30.0, 20.0, 30.0);
+    let mut hull_planes = [NativePlane::default(); 18];
+    hull_planes[..6].copy_from_slice(&hull_planes_src[..6]);
+
+    let base = ShadowSplitCullParams {
+        camera_culling_mask: u32::MAX,
+        filter_layer_mask: u32::MAX,
+        filter_rendering_layer_mask: u32::MAX,
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        lod: NativeLodParams::default(),
+        rendering_measured: 1,
+        split_excluded: 0,
+        plane_count: 6,
+        planes: split_planes,
+        check_cascade: 0,
+        cascade_split: 0,
+        cascade_exclusion_mask: 0,
+        cascade_right: [1.0, 0.0, 0.0],
+        cascade_up: [0.0, 1.0, 0.0],
+        cascade_along: [0.0, 0.0, 1.0],
+        shadow_frustum: [
+            split_planes[0],
+            split_planes[1],
+            split_planes[2],
+            split_planes[3],
+            split_planes[4],
+            split_planes[5],
+        ],
+        cascade_spheres: [[0.0; 4]; 4],
+        cascade_projected: [[0.0; 3]; 4],
+        cascade_blend: [0.9; 4],
+        effective_layer_distances: [0.0; 32],
+        has_layer_distances: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0, 5.0, -40.0],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 10,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+        hull_plane_count: 0,
+        hull_planes,
+        is_point: 0,
+        is_spot: 0,
+        light_pos: [0.0; 3],
+        range_sq: 0.0,
+        exclude_lightmapped: 0,
+        scene_culling_mask: u64::MAX,
+    };
+
+    let mut vis_bvh = vec![0u32; n];
+    let mut new_bvh = vec![0u32; n];
+    let mut vis_ref = vec![0u32; n];
+    let mut new_ref = vec![0u32; n];
+
+    for &(hull_cnt, mark_vis, layer_mask) in &[
+        (0u32, 0i32, u32::MAX),
+        (0u32, 1i32, u32::MAX),
+        (6u32, 0i32, u32::MAX),
+        (0u32, 0i32, 0b0101u32),
+    ] {
+        let mut pb = base;
+        pb.hull_plane_count = hull_cnt;
+        pb.mark_visible = mark_vis;
+        pb.filter_layer_mask = layer_mask;
+        let mut pr = pb;
+        pr.force_brute_force = 1;
+        pr.mark_visible = 0;
+
+        let cb = culling::cull_shadow_split(&mut rw, &pb, &mut vis_bvh, &mut new_bvh);
+        let cr = culling::cull_shadow_split(&mut rw, &pr, &mut vis_ref, &mut new_ref);
+        assert_eq!(cb.visible_count, cr.visible_count);
+        assert_eq!(
+            &vis_bvh[..cb.visible_count as usize],
+            &vis_ref[..cr.visible_count as usize],
+            "shadow split BVH fast-path mismatch for hull={hull_cnt} mark={mark_vis} mask={layer_mask:#x}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. SpriteBatch NEON position parity (-0.0 / NaN) & evicted entry capacity cap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sprite_batch_neon_signed_zero_nan_and_eviction_cap() {
+    let mut cache = SpriteMeshCache::new();
+    let idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    // Mesh 1: all -0.0 positions -> must report `all_positions_zero == true` even after affine scale.
+    let neg_zero_pos = [[-0.0f32, -0.0, -0.0]; 4];
+    cache.cache_mesh(
+        1,
+        &neg_zero_pos,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        false,
+        &idx,
+        true,
+    );
+
+    // Mesh 2: arbitrary non-zero quad -> verify exact IEEE non-FMA bit parity vs scalar.
+    let quad_pos = [
+        [-0.37f32, -0.53, 0.19],
+        [0.41, -0.29, -0.11],
+        [0.67, 0.73, 0.31],
+        [-0.83, 0.47, -0.23],
+    ];
+    cache.cache_mesh(
+        2,
+        &quad_pos,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        false,
+        &idx,
+        true,
+    );
+
+    // Mesh 3: contains a NaN coordinate -> must report `all_positions_zero == false`.
+    let nan_pos = [[0.0f32, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0; 3], [0.0; 3]];
+    cache.cache_mesh(
+        3,
+        &nan_pos,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        false,
+        &idx,
+        true,
+    );
+
+    let rot_mat = [
+        0.8660254f32,
+        0.5,
+        0.0,
+        0.0,
+        -0.5,
+        0.8660254,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.5,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
+    let item_nz = NativeSpriteBatchItem {
+        mesh_handle: 1,
+        model: rot_mat,
+        color: [1.0; 4],
+        bake_color: 0,
+        mirrored: 0,
+        _pad: [0; 2],
+    };
+    let mut vb = vec![0u8; SoaSections::of(8).total_bytes as usize];
+    let mut ib = Vec::new();
+    let all_zero =
+        sprite_batch::pack_sprite_chunk_soa(&cache, &[item_nz, item_nz], 8, 12, &mut vb, &mut ib);
+    assert!(
+        all_zero,
+        "transformed -0.0 positions must report all_positions_zero == true"
+    );
+
+    let item_nan = NativeSpriteBatchItem {
+        mesh_handle: 3,
+        model: rot_mat,
+        color: [1.0; 4],
+        bake_color: 0,
+        mirrored: 0,
+        _pad: [0; 2],
+    };
+    let nan_zero =
+        sprite_batch::pack_sprite_chunk_soa(&cache, &[item_nan, item_nz], 8, 12, &mut vb, &mut ib);
+    assert!(
+        !nan_zero,
+        "NaN vertex must report all_positions_zero == false"
+    );
+
+    let mut xform = rot_mat;
+    xform[12] = 12.345;
+    xform[13] = -6.789;
+    xform[14] = 3.21;
+    let item_q = NativeSpriteBatchItem {
+        mesh_handle: 2,
+        model: xform,
+        color: [1.0; 4],
+        bake_color: 0,
+        mirrored: 0,
+        _pad: [0; 2],
+    };
+    let q_zero =
+        sprite_batch::pack_sprite_chunk_soa(&cache, &[item_q, item_q], 8, 12, &mut vb, &mut ib);
+    assert!(!q_zero);
+    for (vi, p) in quad_pos.iter().enumerate() {
+        let ex = xform[0] * p[0] + xform[4] * p[1] + xform[8] * p[2] + xform[12];
+        let ey = xform[1] * p[0] + xform[5] * p[1] + xform[9] * p[2] + xform[13];
+        let ez = xform[2] * p[0] + xform[6] * p[1] + xform[10] * p[2] + xform[14];
+        let off = vi * 12;
+        let gx = f32::from_le_bytes(vb[off..off + 4].try_into().unwrap());
+        let gy = f32::from_le_bytes(vb[off + 4..off + 8].try_into().unwrap());
+        let gz = f32::from_le_bytes(vb[off + 8..off + 12].try_into().unwrap());
+        assert_eq!(gx.to_bits(), ex.to_bits(), "NEON x mismatch at v{vi}");
+        assert_eq!(gy.to_bits(), ey.to_bits(), "NEON y mismatch at v{vi}");
+        assert_eq!(gz.to_bits(), ez.to_bits(), "NEON z mismatch at v{vi}");
+    }
+
+    // Evicting a giant batch (>4096 items) must cap retained free-entry capacity cleanly.
+    let mut pool = SpriteBatchPool::default();
+    let giant_items = vec![item_q; 5_000];
+    let mut chunks = vec![NativeSpriteBatchChunk::default(); 8];
+    let mut giant_vb = vec![0u8; SoaSections::of(20_000).total_bytes as usize];
+    let mut giant_ib = Vec::new();
+    let c = sprite_batch::build_sprite_batch(
+        &cache,
+        &mut pool,
+        &giant_items,
+        &mut chunks,
+        |_h, v, _i, pack| {
+            let bytes = SoaSections::of(v).total_bytes as usize;
+            let _ = pack(&mut giant_vb[..bytes], &mut giant_ib);
+        },
+    );
+    assert_eq!(c, 1);
+    let mut retired = Vec::new();
+    for _ in 0..10 {
+        pool.end_frame(&mut retired);
+    }
+    pool.release_all(&mut retired);
+    assert_eq!(pool.pool_retained_bytes(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Huge skinning (>128 chunks) TLS chunk-bounds reuse & NEON NaN/Inf bounds parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn skinning_huge_mesh_chunk_bounds_and_neon_nan_bounds_parity() {
+    // (a) Verify NEON bounds initialization (+inf / -inf) matches exact `(min < p) ? min : p`
+    // scalar semantics on NaN at vertex 0, single `-0.0` vertex, and Inf/NaN combinations across
+    // skinned and unskinned paths.
+    let edge_pos = [
+        [f32::NAN, 10.0, -0.0f32],
+        [-3.0, 2.0, -5.0],
+        [4.0, -2.0, 1.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let weights = [NativeBoneWeight {
+        weight0: 1.0,
+        weight1: 0.0,
+        weight2: 0.0,
+        weight3: 0.0,
+        bone_index0: 0,
+        bone_index1: 0,
+        bone_index2: 0,
+        bone_index3: 0,
+    }; 4];
+    let mats = [identity_mat()];
+    let ref_bounds = |pts: &[[f32; 3]]| -> NativeSkinBounds {
+        let mut min = pts[0];
+        let mut max = pts[0];
+        for p in &pts[1..] {
+            for a in 0..3 {
+                if !(min[a] < p[a]) {
+                    min[a] = p[a];
+                }
+                if !(max[a] > p[a]) {
+                    max[a] = p[a];
+                }
+            }
+        }
+        NativeSkinBounds { min, max }
+    };
+    for &(max_bones, extra_flags) in &[
+        (1u32, SKIN_FLAG_IS_SKINNED),
+        (2u32, SKIN_FLAG_IS_SKINNED),
+        (4u32, SKIN_FLAG_IS_SKINNED),
+        (4u32, 0u32), // unskinned blend-shape-only copy
+    ] {
+        let mut dst_p = [[0.0f32; 3]; 4];
+        let mut bounds = NativeSkinBounds::default();
+        let job = NativeSkinJob {
+            vertex_count: 4,
+            flags: extra_flags
+                | SKIN_FLAG_COMPUTE_BOUNDS
+                | SKIN_FLAG_SAME_NORMAL_MAT
+                | SKIN_FLAG_FORCE_SINGLE_THREAD,
+            max_bones,
+            bone_count: 1,
+            src_positions: edge_pos.as_ptr(),
+            dst_positions: dst_p.as_mut_ptr(),
+            src_normals: ptr::null(),
+            dst_normals: ptr::null_mut(),
+            src_tangents: ptr::null(),
+            dst_tangents: ptr::null_mut(),
+            fixed_weights: weights.as_ptr(),
+            var_counts: ptr::null(),
+            var_counts_len: 0,
+            var_influences_len: 0,
+            var_offsets: ptr::null(),
+            var_influences: ptr::null(),
+            matrices: mats.as_ptr(),
+            normal_matrices: mats.as_ptr(),
+            fallback: identity_mat(),
+            normal_fallback: identity_mat(),
+            blend_terms: ptr::null(),
+            blend_term_count: 0,
+            _pad: 0,
+            out_bounds: &mut bounds,
+        };
+        unsafe { skinning::skin_mesh(&job) };
+        let expected = ref_bounds(&dst_p);
+        for a in 0..3 {
+            assert!(
+                f32_bit_eq(bounds.min[a], expected.min[a]),
+                "max_bones={max_bones} extra={extra_flags} min[{a}]: {} vs {}",
+                bounds.min[a],
+                expected.min[a]
+            );
+            assert!(
+                f32_bit_eq(bounds.max[a], expected.max[a]),
+                "max_bones={max_bones} extra={extra_flags} max[{a}]: {} vs {}",
+                bounds.max[a],
+                expected.max[a]
+            );
+        }
+        assert!(f32_bit_eq(bounds.min[0], -3.0));
+        assert!(f32_bit_eq(bounds.max[0], 4.0));
+    }
+
+    // Also verify `transform_vertices` (NEON `transform_range`) on NaN at vertex 0.
+    {
+        let mut dst_t = [[0.0f32; 3]; 4];
+        let mut t_bounds = NativeSkinBounds::default();
+        unsafe {
+            skinning::transform_vertices(
+                4,
+                &mats[0],
+                edge_pos.as_ptr(),
+                dst_t.as_mut_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                &mut t_bounds,
+                true,
+            );
+        }
+        let expected = ref_bounds(&dst_t);
+        for a in 0..3 {
+            assert!(f32_bit_eq(t_bounds.min[a], expected.min[a]));
+            assert!(f32_bit_eq(t_bounds.max[a], expected.max[a]));
+        }
+    }
+
+    // Single `-0.0` vertex must preserve `-0.0` sign bit in both min and max (verifying +inf/-inf init).
+    let neg_zero_pos = [[-0.0f32, -0.0f32, -0.0f32]];
+    let mut dst_nz = [[0.0f32; 3]; 1];
+    let mut nz_bounds = NativeSkinBounds::default();
+    let nz_job = NativeSkinJob {
+        vertex_count: 1,
+        flags: SKIN_FLAG_IS_SKINNED
+            | SKIN_FLAG_COMPUTE_BOUNDS
+            | SKIN_FLAG_SAME_NORMAL_MAT
+            | SKIN_FLAG_FORCE_SINGLE_THREAD,
+        max_bones: 4,
+        bone_count: 1,
+        src_positions: neg_zero_pos.as_ptr(),
+        dst_positions: dst_nz.as_mut_ptr(),
+        src_normals: ptr::null(),
+        dst_normals: ptr::null_mut(),
+        src_tangents: ptr::null(),
+        dst_tangents: ptr::null_mut(),
+        fixed_weights: weights.as_ptr(),
+        var_counts: ptr::null(),
+        var_counts_len: 0,
+        var_influences_len: 0,
+        var_offsets: ptr::null(),
+        var_influences: ptr::null(),
+        matrices: mats.as_ptr(),
+        normal_matrices: mats.as_ptr(),
+        fallback: identity_mat(),
+        normal_fallback: identity_mat(),
+        blend_terms: ptr::null(),
+        blend_term_count: 0,
+        _pad: 0,
+        out_bounds: &mut nz_bounds,
+    };
+    unsafe { skinning::skin_mesh(&nz_job) };
+    for axis in 0..3 {
+        assert!(f32_bit_eq(nz_bounds.min[axis], dst_nz[0][axis]));
+        assert!(f32_bit_eq(nz_bounds.max[axis], dst_nz[0][axis]));
+    }
+
+    // (b) Huge mesh (> 32,768 verts -> > 128 chunks of 256) exercises parallel_reduce_chunk_bounds
+    // TLS `CHUNK_BOUNDS_SCRATCH` reuse without per-call heap Vec allocation.
+    let nv = 34_000usize;
+    let src_big: Vec<[f32; 3]> = (0..nv)
+        .map(|i| [(i as f32) * 0.01, -((i % 97) as f32), (i % 53) as f32])
+        .collect();
+    let weights_big = vec![
+        NativeBoneWeight {
+            weight0: 0.6,
+            weight1: 0.4,
+            weight2: 0.0,
+            weight3: 0.0,
+            bone_index0: 0,
+            bone_index1: 0,
+            bone_index2: 0,
+            bone_index3: 0,
+        };
+        nv
+    ];
+    let mut dst_big = vec![[0.0f32; 3]; nv];
+    let mut big_bounds = NativeSkinBounds::default();
+    let big_job = NativeSkinJob {
+        vertex_count: nv as u32,
+        flags: SKIN_FLAG_IS_SKINNED | SKIN_FLAG_COMPUTE_BOUNDS | SKIN_FLAG_SAME_NORMAL_MAT,
+        max_bones: 2,
+        bone_count: 1,
+        src_positions: src_big.as_ptr(),
+        dst_positions: dst_big.as_mut_ptr(),
+        src_normals: ptr::null(),
+        dst_normals: ptr::null_mut(),
+        src_tangents: ptr::null(),
+        dst_tangents: ptr::null_mut(),
+        fixed_weights: weights_big.as_ptr(),
+        var_counts: ptr::null(),
+        var_counts_len: 0,
+        var_influences_len: 0,
+        var_offsets: ptr::null(),
+        var_influences: ptr::null(),
+        matrices: mats.as_ptr(),
+        normal_matrices: mats.as_ptr(),
+        fallback: identity_mat(),
+        normal_fallback: identity_mat(),
+        blend_terms: ptr::null(),
+        blend_term_count: 0,
+        _pad: 0,
+        out_bounds: &mut big_bounds,
+    };
+    unsafe { skinning::skin_mesh(&big_job) };
+    assert!((big_bounds.min[0] - 0.0).abs() < 1e-4);
+    assert!((big_bounds.max[0] - ((nv - 1) as f32) * 0.01).abs() < 1e-2);
+    assert!((big_bounds.min[1] - (-96.0)).abs() < 1e-4);
+    assert!((big_bounds.max[2] - 52.0).abs() < 1e-4);
+    // Calling again reuses the TLS scratch cleanly.
+    unsafe { skinning::skin_mesh(&big_job) };
+    skinning::reset_retained_store();
+}
+
+// ---------------------------------------------------------------------------
+// 14. Particle batch O(N) duplicate mesh_handle detection (> 8 jobs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn particle_mesh_batch_duplicate_mesh_handle_many_jobs() {
+    use crate::particle_mesh::{
+        BATCH_JOB_QUADS, NativeParticleMeshBatchJob, NativeParticleMeshBatchRequest,
+        ParticleGpuIndexCache, build_batch_parallel_cached,
+    };
+
+    let _pm_guard = particle_mesh::staging::test_global_lock();
+    particle_mesh::staging::ffi_reset_buffers();
+
+    let parts = [NativeParticle {
+        position: [0.0, 1.0, 2.0],
+        start_size: [0.5; 3],
+        start_color: [255; 4],
+        start_lifetime: 5.0,
+        lifetime: 2.5,
+        inv_start_lifetime: 0.2,
+        age_percent: 50.0,
+        random_seed: 1,
+        ..Default::default()
+    }; 4];
+    let cfg = NativeParticleBuildConfig {
+        render_mode: RENDER_MODE_BILLBOARD,
+        sort_mode: SORT_MODE_NONE,
+        flags: BUILD_FLAG_STREAM_COLORS | BUILD_FLAG_FAST_DEFAULT_UV,
+        stream_count: 3,
+        uv_channel_count: 1,
+        to_world: identity_mat(),
+        local_frame: identity_mat(),
+        emitter_scale: [1.0; 3],
+        system_rotation: math::QUAT_IDENTITY,
+        output_rotation: math::QUAT_IDENTITY,
+        view: NativeParticleView {
+            position: [0.0, 0.0, -10.0],
+            forward: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let quad_cfgs = [cfg];
+    let curves = vec![
+        NativeCurve {
+            mode: CURVE_MODE_CONSTANT,
+            scalar: 1.0,
+            ..Default::default()
+        };
+        particle_mesh::MESH_CURVE_SLOTS
+    ];
+    let grads = vec![particle_mesh::NativeGradient::default(); particle_mesh::MESH_GRADIENT_SLOTS];
+    // Position (0), Color (3), UV (4)
+    let streams: [u8; 3] = [0, 3, 4];
+
+    // 12 jobs (> 8 threshold -> exercises O(N) FastU64Set duplicate detection!).
+    // Pass 1: unique handles to populate `gpu_cache`.
+    let make_jobs = |dup_job9: bool| -> Vec<NativeParticleMeshBatchJob> {
+        (0..12u64)
+            .map(|i| {
+                let mh = if dup_job9 && i == 9 { 1002 } else { 1000 + i };
+                NativeParticleMeshBatchJob {
+                    mesh_handle: mh,
+                    material_handle: 0,
+                    particles: parts.as_ptr(),
+                    custom1: ptr::null(),
+                    custom2: ptr::null(),
+                    particle_count: parts.len() as u32,
+                    custom1_len: 0,
+                    custom2_len: 0,
+                    needed_verts: 16,
+                    needed_indices: 24,
+                    cfg_index: 0,
+                    curve_offset: 0,
+                    curve_count: curves.len() as u32,
+                    gradient_offset: 0,
+                    gradient_count: grads.len() as u32,
+                    sprite_rect_offset: 0,
+                    sprite_rect_count: 0,
+                    stream_offset: 0,
+                    source_mesh_offset: 0,
+                    source_mesh_count: 0,
+                    trail_input_offset: 0,
+                    trail_input_count: 0,
+                    kind: BATCH_JOB_QUADS,
+                    uv_channel_mask: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                }
+            })
+            .collect()
+    };
+
+    let make_req = |jobs: &[NativeParticleMeshBatchJob],
+                    results: &mut [NativeParticleMeshResult],
+                    status: &mut [u8]| NativeParticleMeshBatchRequest {
+        struct_size: std::mem::size_of::<NativeParticleMeshBatchRequest>() as u32,
+        job_size: std::mem::size_of::<NativeParticleMeshBatchJob>() as u32,
+        jobs: jobs.as_ptr(),
+        job_count: jobs.len() as u32,
+        quad_cfg_count: quad_cfgs.len() as u32,
+        quad_cfgs: quad_cfgs.as_ptr(),
+        trail_cfgs: ptr::null(),
+        trail_cfg_count: 0,
+        curve_count: curves.len() as u32,
+        curves: curves.as_ptr(),
+        keys: ptr::null(),
+        key_count: 0,
+        gradient_count: grads.len() as u32,
+        gradients: grads.as_ptr(),
+        color_keys: ptr::null(),
+        color_key_count: 0,
+        alpha_key_count: 0,
+        alpha_keys: ptr::null(),
+        sprite_rects: ptr::null(),
+        sprite_rect_count: 0,
+        stream_count: streams.len() as u32,
+        streams: streams.as_ptr(),
+        source_meshes: ptr::null(),
+        source_mesh_count: 0,
+        trail_input_count: 0,
+        trail_inputs: ptr::null(),
+        trail_points: ptr::null(),
+        trail_point_count: 0,
+        trail_time_count: 0,
+        trail_times: ptr::null(),
+        ribbon_widths: ptr::null(),
+        ribbon_colors: ptr::null(),
+        ribbon_elem_count: 0,
+        _pad: 0,
+        out_results: results.as_mut_ptr(),
+        out_status: status.as_mut_ptr(),
+    };
+
+    let mut gpu_cache = ParticleGpuIndexCache::default();
+    let jobs_unique = make_jobs(false);
+    let mut results = vec![NativeParticleMeshResult::default(); jobs_unique.len()];
+    let mut status = vec![0u8; jobs_unique.len()];
+    let req1 = make_req(&jobs_unique, &mut results, &mut status);
+    let out1 = unsafe {
+        build_batch_parallel_cached(
+            &req1,
+            |_| false,
+            Some(&mut gpu_cache),
+            |_job_idx, _mh, snap| Some((snap.positions.len(), snap.indices_unchanged)),
+        )
+    }
+    .expect("pass 1 batch must succeed");
+    assert_eq!(out1.len(), 12);
+
+    // Pass 2: jobs 2 and 9 share `mesh_handle == 1002` (> 8 jobs -> FastU64Set duplicate guard).
+    // Handle 1002 MUST be invalidated (`indices_unchanged == false`), while unique handles stay cached (`true`).
+    let jobs_dup = make_jobs(true);
+    let req2 = make_req(&jobs_dup, &mut results, &mut status);
+    let out2 = unsafe {
+        build_batch_parallel_cached(
+            &req2,
+            |_| false,
+            Some(&mut gpu_cache),
+            |_job_idx, _mh, snap| Some((snap.positions.len(), snap.indices_unchanged)),
+        )
+    }
+    .expect("pass 2 batch with duplicate handle must succeed");
+    assert_eq!(out2.len(), 12);
+    for (i, &(mh, (vlen, unchanged))) in out2.iter().enumerate() {
+        assert_eq!(status[i], 1, "batch job {i} failed");
+        assert_eq!(vlen, 16, "batch job {i} vertex count mismatch");
+        if mh == 1002 {
+            assert!(
+                !unchanged,
+                "duplicate mesh_handle 1002 must invalidate GPU index cache in O(N) >8-job path"
+            );
+        } else {
+            assert!(
+                unchanged,
+                "unique mesh_handle {mh} must preserve GPU index cache hit"
+            );
+        }
+    }
+    gpu_cache.clear();
+    particle_mesh::staging::ffi_reset_buffers();
+}

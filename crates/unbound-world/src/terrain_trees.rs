@@ -2,9 +2,9 @@
 //! for Terrain trees. Replaces per-tree managed `TreeRenderer` components with a compact per-terrain
 //! native store updated only when `TerrainData.treeInstances` or terrain origin changes.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::fast_hash::FastU32Map;
 use crate::render_world::NativeLodParams;
 
 pub const TREE_PART_FLAG_LEGACY: u32 = 1 << 0;
@@ -100,10 +100,12 @@ struct PrototypePartData {
     lod_count: u32,
     lod_forced: i32,
     lod_size: f32,
-    lod_local_ref: [f32; 3],
-    root_matrix: [f32; 16],
+    /// `first_part.root_matrix * lod_local_ref` precomputed once at upsert.
+    lod_root_ref: [f32; 3],
     root_scale: [f32; 3],
-    part_to_root: [f32; 16],
+    /// `first_part.root_matrix * part_to_root` precomputed once at upsert.
+    root_to_part: [f32; 16],
+    root_to_part_affine: bool,
     mesh_bounds_center: [f32; 3],
     mesh_bounds_extents: [f32; 3],
     bb_width: f32,
@@ -115,6 +117,8 @@ struct PrototypePartData {
 /// Compact SoA tree store for a single Terrain.
 struct TerrainTreeSet {
     parts: Vec<PrototypePartData>,
+    /// True when every entry in `parts` has a strictly distinct `(proto_index, part_index)`.
+    parts_strictly_unique: bool,
     /// Maps `prototype_index -> (start_part, end_part)` in `parts`.
     proto_ranges: Vec<(u32, u32)>,
     // SoA tree columns (only valid instances whose prototype has >= 1 part).
@@ -125,13 +129,19 @@ struct TerrainTreeSet {
     world_z: Vec<f32>,
     width_scale: Vec<f32>,
     height_scale: Vec<f32>,
-    rotation: Vec<f32>,
+    /// Precomputed `cos(rotation) * width_scale` per tree instance.
+    cos_ws: Vec<f32>,
+    /// Precomputed `sin(rotation) * width_scale` per tree instance.
+    sin_ws: Vec<f32>,
 }
 
 struct TerrainTreeStore {
     next_id: u32,
-    sets: HashMap<u32, TerrainTreeSet>,
+    sets: FastU32Map<TerrainTreeSet>,
     scratch_draws: Vec<NativeTerrainTreeVisibleDraw>,
+    scratch_draws_sorted: Vec<NativeTerrainTreeVisibleDraw>,
+    scratch_draw_part_slots: Vec<u32>,
+    scratch_part_counts: Vec<u32>,
     scratch_billboards: Vec<NativeTerrainLegacyBillboard>,
 }
 
@@ -139,8 +149,11 @@ impl TerrainTreeStore {
     fn new() -> Self {
         Self {
             next_id: 1,
-            sets: HashMap::new(),
+            sets: FastU32Map::default(),
             scratch_draws: Vec::new(),
+            scratch_draws_sorted: Vec::new(),
+            scratch_draw_part_slots: Vec::new(),
+            scratch_part_counts: Vec::new(),
             scratch_billboards: Vec::new(),
         }
     }
@@ -169,10 +182,39 @@ fn with_store<R>(f: impl FnOnce(&mut TerrainTreeStore) -> R) -> R {
 pub(crate) fn reset_all() {
     with_store(|store| {
         store.sets.clear();
+        store.sets.shrink_to_fit();
         store.scratch_draws.clear();
+        store.scratch_draws.shrink_to_fit();
+        store.scratch_draws_sorted.clear();
+        store.scratch_draws_sorted.shrink_to_fit();
+        store.scratch_draw_part_slots.clear();
+        store.scratch_draw_part_slots.shrink_to_fit();
+        store.scratch_part_counts.clear();
+        store.scratch_part_counts.shrink_to_fit();
         store.scratch_billboards.clear();
+        store.scratch_billboards.shrink_to_fit();
         store.next_id = 1;
     });
+}
+
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn terrain_trees_retained_bytes() -> usize {
+    with_store(|store| {
+        store.sets.capacity() * std::mem::size_of::<(u32, TerrainTreeSet)>()
+            + store.scratch_draws.capacity() * std::mem::size_of::<NativeTerrainTreeVisibleDraw>()
+            + store.scratch_draws_sorted.capacity()
+                * std::mem::size_of::<NativeTerrainTreeVisibleDraw>()
+            + store.scratch_draw_part_slots.capacity() * std::mem::size_of::<u32>()
+            + store.scratch_part_counts.capacity() * std::mem::size_of::<u32>()
+            + store.scratch_billboards.capacity()
+                * std::mem::size_of::<NativeTerrainLegacyBillboard>()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -228,32 +270,57 @@ fn trs_quat_scale_zero_pos(q: [f32; 4], s: [f32; 3]) -> [f32; 16] {
     ]
 }
 
-/// Builds `Matrix4x4.TRS(pos, AngleAxis(rotRad * Rad2Deg, Vector3.up), (w, h, w))`.
+/// Builds `Matrix4x4.TRS(pos, AngleAxis(rotRad * Rad2Deg, Vector3.up), (w, h, w))` from
+/// precomputed `(cos * w, sin * w, h)` for the non-affine fallback path.
 #[inline(always)]
-fn trs_y_rot_scale(pos: [f32; 3], rot_rad: f32, width_scale: f32, height_scale: f32) -> [f32; 16] {
-    let (s, c) = rot_rad.sin_cos();
-    // Unity left-handed rotation around +Y by theta:
-    // col0 = ( c, 0, -s) * w
-    // col1 = ( 0, 1,  0) * h
-    // col2 = ( s, 0,  c) * w
+fn trs_y_rot_scale_precomputed(pos: [f32; 3], cw: f32, sw: f32, height_scale: f32) -> [f32; 16] {
     [
-        c * width_scale,
+        cw,
         0.0,
-        -s * width_scale,
+        -sw,
         0.0,
         0.0,
         height_scale,
         0.0,
         0.0,
-        s * width_scale,
+        sw,
         0.0,
-        c * width_scale,
+        cw,
         0.0,
         pos[0],
         pos[1],
         pos[2],
         1.0,
     ]
+}
+
+/// Sparse multiplication `TRS_Y(pos, cw, sw, hs) * b` where `b` is affine (`row3 == [0,0,0,1]`).
+/// Uses 18 multiplies + 12 adds instead of two generic 4x4 matrix multiplies (128 muls + 96 adds).
+#[inline(always)]
+fn trs_y_mul_affine(pos: [f32; 3], cw: f32, sw: f32, hs: f32, b: &[f32; 16]) -> [f32; 16] {
+    [
+        cw * b[0] + sw * b[2],
+        hs * b[1],
+        -sw * b[0] + cw * b[2],
+        0.0,
+        cw * b[4] + sw * b[6],
+        hs * b[5],
+        -sw * b[4] + cw * b[6],
+        0.0,
+        cw * b[8] + sw * b[10],
+        hs * b[9],
+        -sw * b[8] + cw * b[10],
+        0.0,
+        cw * b[12] + sw * b[14] + pos[0],
+        hs * b[13] + pos[1],
+        -sw * b[12] + cw * b[14] + pos[2],
+        1.0,
+    ]
+}
+
+#[inline(always)]
+fn is_affine_matrix(m: &[f32; 16]) -> bool {
+    m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0
 }
 
 #[inline(always)]
@@ -380,38 +447,49 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
             max_proto = max_proto.max(p.proto_index as usize + 1);
         }
 
-        // Convert and sort parts in O(P log P), then compute per-prototype ranges in one O(P) pass.
-        let mut sorted_parts: Vec<PrototypePartData> = Vec::with_capacity(in_parts.len());
-        for p in in_parts {
-            sorted_parts.push(PrototypePartData {
-                proto_index: p.proto_index,
-                part_index: p.part_index,
-                flags: p.flags,
-                lod_levels_mask: p.lod_levels_mask,
-                lod_count: p.lod_count,
-                lod_forced: p.lod_forced,
-                lod_size: p.lod_size,
-                lod_local_ref: p.lod_local_ref,
-                root_matrix: trs_quat_scale_zero_pos(p.root_rot, p.root_scale),
-                root_scale: p.root_scale,
-                part_to_root: p.part_to_root,
-                mesh_bounds_center: p.mesh_bounds_center,
-                mesh_bounds_extents: p.mesh_bounds_extents,
-                bb_width: p.bb_width,
-                bb_height: p.bb_height,
-                bb_bottom: p.bb_bottom,
-                lod_thresholds: p.lod_thresholds,
-            });
-        }
-        sorted_parts.sort_unstable_by_key(|p| (p.proto_index, p.part_index));
+        // Convert and sort parts in O(P log P), then compute per-prototype ranges and
+        // pre-multiplied `first_part.root_matrix * part_to_root` in one O(P) pass.
+        let mut raw_parts: Vec<&NativeTerrainTreePartDesc> = in_parts.iter().collect();
+        raw_parts.sort_unstable_by_key(|p| (p.proto_index, p.part_index));
 
+        let mut sorted_parts: Vec<PrototypePartData> = Vec::with_capacity(raw_parts.len());
         let mut proto_ranges = vec![(0u32, 0u32); max_proto];
+        let mut parts_strictly_unique = true;
         let mut cursor = 0usize;
-        while cursor < sorted_parts.len() {
-            let proto = sorted_parts[cursor].proto_index as usize;
+        while cursor < raw_parts.len() {
+            let proto = raw_parts[cursor].proto_index as usize;
             let start = cursor as u32;
-            while cursor < sorted_parts.len() && sorted_parts[cursor].proto_index as usize == proto
-            {
+            let first = raw_parts[cursor];
+            let first_root_mat = trs_quat_scale_zero_pos(first.root_rot, first.root_scale);
+            let lod_root_ref = mat_mul_point3x4(&first_root_mat, first.lod_local_ref);
+            let mut prev_part_index = None;
+            while cursor < raw_parts.len() && raw_parts[cursor].proto_index as usize == proto {
+                let p = raw_parts[cursor];
+                if prev_part_index == Some(p.part_index) {
+                    parts_strictly_unique = false;
+                }
+                prev_part_index = Some(p.part_index);
+                let root_to_part = mat_mul_4x4(&first_root_mat, &p.part_to_root);
+                let root_to_part_affine = is_affine_matrix(&root_to_part);
+                sorted_parts.push(PrototypePartData {
+                    proto_index: p.proto_index,
+                    part_index: p.part_index,
+                    flags: p.flags,
+                    lod_levels_mask: p.lod_levels_mask,
+                    lod_count: p.lod_count,
+                    lod_forced: p.lod_forced,
+                    lod_size: p.lod_size,
+                    lod_root_ref,
+                    root_scale: p.root_scale,
+                    root_to_part,
+                    root_to_part_affine,
+                    mesh_bounds_center: p.mesh_bounds_center,
+                    mesh_bounds_extents: p.mesh_bounds_extents,
+                    bb_width: p.bb_width,
+                    bb_height: p.bb_height,
+                    bb_bottom: p.bb_bottom,
+                    lod_thresholds: p.lod_thresholds,
+                });
                 cursor += 1;
             }
             proto_ranges[proto] = (start, cursor as u32);
@@ -426,7 +504,8 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
         let mut world_z = Vec::with_capacity(cap);
         let mut width_scale = Vec::with_capacity(cap);
         let mut height_scale = Vec::with_capacity(cap);
-        let mut rotation = Vec::with_capacity(cap);
+        let mut cos_ws = Vec::with_capacity(cap);
+        let mut sin_ws = Vec::with_capacity(cap);
 
         for (idx, inst) in in_instances.iter().enumerate() {
             if inst.prototype_index < 0 {
@@ -440,6 +519,7 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
             if ps == pe {
                 continue;
             }
+            let (s, c) = inst.rotation.sin_cos();
             tree_index.push(idx as u32);
             proto_index.push(p_idx as u32);
             world_x.push(orig[0] + inst.position[0] * tsize[0]);
@@ -447,11 +527,13 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
             world_z.push(orig[2] + inst.position[2] * tsize[2]);
             width_scale.push(inst.width_scale);
             height_scale.push(inst.height_scale);
-            rotation.push(inst.rotation);
+            cos_ws.push(c * inst.width_scale);
+            sin_ws.push(s * inst.width_scale);
         }
 
         let set = TerrainTreeSet {
             parts: sorted_parts,
+            parts_strictly_unique,
             proto_ranges,
             tree_index,
             proto_index,
@@ -460,7 +542,8 @@ pub(crate) extern "C" fn rw_terrain_trees_upsert(
             world_z,
             width_scale,
             height_scale,
-            rotation,
+            cos_ws,
+            sin_ws,
         };
 
         with_store(|store| {
@@ -517,7 +600,14 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                 return;
             };
             store.scratch_draws.clear();
+            store.scratch_draw_part_slots.clear();
             store.scratch_billboards.clear();
+            let part_len = set.parts.len();
+            let use_bucket_scatter = set.parts_strictly_unique && part_len > 0;
+            if use_bucket_scatter {
+                store.scratch_part_counts.clear();
+                store.scratch_part_counts.resize(part_len, 0);
+            }
 
             let n = set.tree_index.len();
             for i in 0..n {
@@ -570,6 +660,10 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                             be[2].abs() * sz.abs(),
                         ],
                     });
+                    if use_bucket_scatter {
+                        store.scratch_draw_part_slots.push(ps);
+                        store.scratch_part_counts[ps as usize] += 1;
+                    }
                     continue;
                 }
 
@@ -583,17 +677,20 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
 
                 let ws = set.width_scale[i];
                 let hs = set.height_scale[i];
-                let rot = set.rotation[i];
+                let cw = set.cos_ws[i];
+                let sw = set.sin_ws[i];
                 let t_idx = set.tree_index[i];
 
-                // Compute placement matrix once for all parts of this visible tree.
-                let trs = trs_y_rot_scale([wx, wy, wz], rot, ws, hs);
-                let placement = mat_mul_4x4(&trs, &first_part.root_matrix);
-
-                // Evaluate LOD level once per tree (shared across all parts of this prototype).
+                // Evaluate LOD level BEFORE computing any 4x4 matrix so LOD-culled trees and
+                // billboard-only LOD levels perform zero 4x4 matrix multiplications.
                 let has_lod = (first_part.flags & TREE_PART_FLAG_HAS_LOD) != 0;
                 let active_lod = if has_lod {
-                    let reference = mat_mul_point3x4(&placement, first_part.lod_local_ref);
+                    let lr = first_part.lod_root_ref;
+                    let reference = [
+                        cw * lr[0] + sw * lr[2] + wx,
+                        hs * lr[1] + wy,
+                        -sw * lr[0] + cw * lr[2] + wz,
+                    ];
                     let group_size = first_part.lod_size
                         * (first_part.root_scale[0] * ws)
                             .abs()
@@ -614,7 +711,8 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                     0
                 };
 
-                for part in &set.parts[ps as usize..pe as usize] {
+                for part_slot in ps as usize..pe as usize {
+                    let part = &set.parts[part_slot];
                     if has_lod && (part.lod_levels_mask & (1u32 << active_lod)) == 0 {
                         continue;
                     }
@@ -635,7 +733,12 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                             bounds_extents: [half_w, half_h, half_w],
                         });
                     } else {
-                        let model = mat_mul_4x4(&placement, &part.part_to_root);
+                        let model = if part.root_to_part_affine {
+                            trs_y_mul_affine([wx, wy, wz], cw, sw, hs, &part.root_to_part)
+                        } else {
+                            let trs = trs_y_rot_scale_precomputed([wx, wy, wz], cw, sw, hs);
+                            mat_mul_4x4(&trs, &part.root_to_part)
+                        };
                         let (bc, be) = transform_aabb(
                             &model,
                             part.mesh_bounds_center,
@@ -652,13 +755,12 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                             bounds_extents: be,
                         });
                     }
+                    if use_bucket_scatter {
+                        store.scratch_draw_part_slots.push(part_slot as u32);
+                        store.scratch_part_counts[part_slot] += 1;
+                    }
                 }
             }
-
-            // Batch visible draws by (proto_index, part_index, tree_index) for material/mesh coherence.
-            store
-                .scratch_draws
-                .sort_unstable_by_key(|d| (d.proto_index, d.part_index, d.tree_index));
 
             // Sort legacy billboards far-to-near, tie-breaking by tree_index ascending.
             store.scratch_billboards.sort_unstable_by(|a, b| {
@@ -669,16 +771,77 @@ pub(crate) extern "C" fn rw_terrain_trees_cull(
                 }
             });
 
-            counts.draw_count = store.scratch_draws.len() as u32;
+            let total_draws = store.scratch_draws.len();
+            counts.draw_count = total_draws as u32;
             counts.billboard_count = store.scratch_billboards.len() as u32;
 
-            if !out_draws.is_null() && draw_cap > 0 {
-                let n_copy = (store.scratch_draws.len()).min(draw_cap as usize);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(store.scratch_draws.as_ptr(), out_draws, n_copy);
+            // Batch visible draws by (proto_index, part_index, tree_index) for material/mesh coherence.
+            // Because `set.parts` is pre-sorted by `(proto_index, part_index)` and tree instances
+            // are visited in strictly ascending `tree_index` order, an O(N + P) counting scatter
+            // produces the exact sorted order without O(N log N) sorting of 108-byte structs.
+            if use_bucket_scatter && total_draws > 1 {
+                let mut offset = 0u32;
+                for c in &mut store.scratch_part_counts {
+                    let cnt = *c;
+                    *c = offset;
+                    offset += cnt;
                 }
-                counts.written_draws = n_copy as u32;
+                if !out_draws.is_null() && draw_cap as usize >= total_draws {
+                    for (draw, &part_slot) in store
+                        .scratch_draws
+                        .iter()
+                        .zip(store.scratch_draw_part_slots.iter())
+                    {
+                        let dst = store.scratch_part_counts[part_slot as usize] as usize;
+                        store.scratch_part_counts[part_slot as usize] = (dst + 1) as u32;
+                        unsafe {
+                            *out_draws.add(dst) = *draw;
+                        }
+                    }
+                    counts.written_draws = total_draws as u32;
+                } else if !out_draws.is_null() && draw_cap > 0 {
+                    store.scratch_draws_sorted.clear();
+                    store
+                        .scratch_draws_sorted
+                        .resize(total_draws, NativeTerrainTreeVisibleDraw::default());
+                    for (draw, &part_slot) in store
+                        .scratch_draws
+                        .iter()
+                        .zip(store.scratch_draw_part_slots.iter())
+                    {
+                        let dst = store.scratch_part_counts[part_slot as usize] as usize;
+                        store.scratch_part_counts[part_slot as usize] = (dst + 1) as u32;
+                        store.scratch_draws_sorted[dst] = *draw;
+                    }
+                    let n_copy = total_draws.min(draw_cap as usize);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            store.scratch_draws_sorted.as_ptr(),
+                            out_draws,
+                            n_copy,
+                        );
+                    }
+                    counts.written_draws = n_copy as u32;
+                }
+            } else {
+                if total_draws > 1 {
+                    store
+                        .scratch_draws
+                        .sort_unstable_by_key(|d| (d.proto_index, d.part_index, d.tree_index));
+                }
+                if !out_draws.is_null() && draw_cap > 0 {
+                    let n_copy = total_draws.min(draw_cap as usize);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            store.scratch_draws.as_ptr(),
+                            out_draws,
+                            n_copy,
+                        );
+                    }
+                    counts.written_draws = n_copy as u32;
+                }
             }
+
             if !out_billboards.is_null() && billboard_cap > 0 {
                 let n_copy = (store.scratch_billboards.len()).min(billboard_cap as usize);
                 unsafe {
@@ -711,6 +874,7 @@ mod tests {
 
     #[test]
     fn terrain_trees_cull_batches_by_prototype_and_evaluates_lod_and_legacy_billboards() {
+        let _guard = test_global_lock();
         let mut parts = Vec::new();
         // Prototype 0: LOD0 mesh + LOD1 billboard
         parts.push(NativeTerrainTreePartDesc {

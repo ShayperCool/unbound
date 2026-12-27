@@ -39,17 +39,12 @@ unsafe fn extract_bounds(min_v: float32x4_t, max_v: float32x4_t) -> NativeSkinBo
 }
 
 #[inline(always)]
-fn expand_bounds(first: bool, p: float32x4_t, min_v: &mut float32x4_t, max_v: &mut float32x4_t) {
-    if first {
-        *min_v = p;
-        *max_v = p;
-    } else {
-        // Exact `(a < b) ? a : b` and `(a > b) ? a : b` matching C# Mathf / SSE MINPS/MAXPS
-        // NaN order (`vminq_f32` and `vminnmq_f32` differ on asymmetric NaN operands).
-        unsafe {
-            *min_v = vbslq_f32(vcltq_f32(*min_v, p), *min_v, p);
-            *max_v = vbslq_f32(vcgtq_f32(*max_v, p), *max_v, p);
-        }
+fn expand_bounds_next(p: float32x4_t, min_v: &mut float32x4_t, max_v: &mut float32x4_t) {
+    // Exact `(a < b) ? a : b` and `(a > b) ? a : b` matching C# Mathf / SSE MINPS/MAXPS
+    // NaN order (`vminq_f32` and `vminnmq_f32` differ on asymmetric NaN operands).
+    unsafe {
+        *min_v = vbslq_f32(vcltq_f32(*min_v, p), *min_v, p);
+        *max_v = vbslq_f32(vcgtq_f32(*max_v, p), *max_v, p);
     }
 }
 
@@ -202,10 +197,11 @@ pub unsafe fn skin_fixed1<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
     let dst_norm = job.dst_normals;
     let dst_tan = job.dst_tangents;
 
-    let zero = unsafe { vdupq_n_f32(0.0) };
-    let mut min_v = zero;
-    let mut max_v = zero;
-
+    if start >= end {
+        return NativeSkinBounds::default();
+    }
+    let mut min_v = unsafe { vdupq_n_f32(f32::INFINITY) };
+    let mut max_v = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
     for i in start..end {
         let v = unsafe { *in_pos.add(i) };
         let w = unsafe { *weights.add(i) };
@@ -231,7 +227,7 @@ pub unsafe fn skin_fixed1<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
             }
         };
         unsafe { store_vec3(dst_pos.add(i), p) };
-        expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        expand_bounds_next(p, &mut min_v, &mut max_v);
     }
     unsafe { extract_bounds(min_v, max_v) }
 }
@@ -262,10 +258,12 @@ pub unsafe fn skin_fixed2<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
     let dst_norm = job.dst_normals;
     let dst_tan = job.dst_tangents;
 
+    if start >= end {
+        return NativeSkinBounds::default();
+    }
     let zero = unsafe { vdupq_n_f32(0.0) };
-    let mut min_v = zero;
-    let mut max_v = zero;
-
+    let mut min_v = unsafe { vdupq_n_f32(f32::INFINITY) };
+    let mut max_v = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
     for i in start..end {
         let v = unsafe { *in_pos.add(i) };
         let w = unsafe { *weights.add(i) };
@@ -352,7 +350,7 @@ pub unsafe fn skin_fixed2<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
             }
         };
         unsafe { store_vec3(dst_pos.add(i), p) };
-        expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        expand_bounds_next(p, &mut min_v, &mut max_v);
     }
     unsafe { extract_bounds(min_v, max_v) }
 }
@@ -383,10 +381,12 @@ pub unsafe fn skin_fixed4<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
     let dst_norm = job.dst_normals;
     let dst_tan = job.dst_tangents;
 
+    if start >= end {
+        return NativeSkinBounds::default();
+    }
     let zero = unsafe { vdupq_n_f32(0.0) };
-    let mut min_v = zero;
-    let mut max_v = zero;
-
+    let mut min_v = unsafe { vdupq_n_f32(f32::INFINITY) };
+    let mut max_v = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
     for i in start..end {
         let v = unsafe { *in_pos.add(i) };
         let w = unsafe { *weights.add(i) };
@@ -519,7 +519,7 @@ pub unsafe fn skin_fixed4<const HAS_N: bool, const HAS_T: bool, const SAME_NM: b
             }
         };
         unsafe { store_vec3(dst_pos.add(i), p) };
-        expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        expand_bounds_next(p, &mut min_v, &mut max_v);
     }
     unsafe { extract_bounds(min_v, max_v) }
 }
@@ -559,10 +559,12 @@ pub unsafe fn skin_variable<const HAS_N: bool, const HAS_T: bool, const SAME_NM:
     let dst_norm = job.dst_normals;
     let dst_tan = job.dst_tangents;
 
+    if start >= end {
+        return NativeSkinBounds::default();
+    }
     let zero = unsafe { vdupq_n_f32(0.0) };
-    let mut min_v = zero;
-    let mut max_v = zero;
-
+    let mut min_v = unsafe { vdupq_n_f32(f32::INFINITY) };
+    let mut max_v = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
     for i in start..end {
         let v = unsafe { *in_pos.add(i) };
         let inf_count = if i < counts_len && !counts.is_null() {
@@ -643,7 +645,7 @@ pub unsafe fn skin_variable<const HAS_N: bool, const HAS_T: bool, const SAME_NM:
             }
         };
         unsafe { store_vec3(dst_pos.add(i), p) };
-        expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        expand_bounds_next(p, &mut min_v, &mut max_v);
     }
     unsafe { extract_bounds(min_v, max_v) }
 }
@@ -670,10 +672,11 @@ pub unsafe fn transform_range<const HAS_N: bool, const HAS_T: bool>(
         )
     };
 
-    let zero = unsafe { vdupq_n_f32(0.0) };
-    let mut min_v = zero;
-    let mut max_v = zero;
-
+    if start >= end {
+        return NativeSkinBounds::default();
+    }
+    let mut min_v = unsafe { vdupq_n_f32(f32::INFINITY) };
+    let mut max_v = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
     for i in start..end {
         let v = unsafe { *src_pos.add(i) };
         let p = unsafe {
@@ -682,7 +685,7 @@ pub unsafe fn transform_range<const HAS_N: bool, const HAS_T: bool>(
             )
         };
         unsafe { store_vec3(dst_pos.add(i), p) };
-        expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        expand_bounds_next(p, &mut min_v, &mut max_v);
     }
     unsafe { extract_bounds(min_v, max_v) }
 }

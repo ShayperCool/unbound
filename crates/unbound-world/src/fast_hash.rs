@@ -25,6 +25,12 @@ impl Hasher for FastU64Hasher {
     }
 
     #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        let x = (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 = x ^ (x >> 32);
+    }
+
+    #[inline(always)]
     fn write_u64(&mut self, i: u64) {
         let x = i.wrapping_mul(0x517c_c1b7_2722_0a95);
         self.0 = x ^ (x >> 32);
@@ -40,5 +46,6 @@ impl BuildHasher for FastU64BuildHasher {
     }
 }
 
+pub(crate) type FastU32Map<V> = HashMap<u32, V, FastU64BuildHasher>;
 pub(crate) type FastU64Map<V> = HashMap<u64, V, FastU64BuildHasher>;
 pub(crate) type FastU64Set = HashSet<u64, FastU64BuildHasher>;

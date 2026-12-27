@@ -1956,6 +1956,16 @@ pub fn cull_shadow_split(
     let need_flags_in_leaf =
         exclude_lightmapped || exclude_motion || has_untrusted_shadow || is_spot;
 
+    let has_hull_planes = hull_planes_mask != 0;
+    let need_bounds = has_dist || is_point || check_cascade || is_spot;
+    let simple_leaf_filters = !check_scene_mask
+        && !check_rendering_layer
+        && !exclude_lightmapped
+        && !exclude_motion
+        && all_sorting
+        && !need_bounds
+        && !has_lods;
+
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
     r.bvh_stack.clear();
@@ -1987,25 +1997,36 @@ pub fn cull_shadow_split(
         {
             continue;
         }
-        let active_split = active_planes & split_planes_mask;
-        let active_hull = active_planes & hull_planes_mask;
-        let next_split = if active_split != 0 {
-            let Some(ns) = planes.test_bvh_node(&node, active_split) else {
-                continue;
-            };
-            ns
+        let next_planes = if !has_hull_planes {
+            if active_planes != 0 {
+                let Some(ns) = planes.test_bvh_node(&node, active_planes) else {
+                    continue;
+                };
+                ns
+            } else {
+                0
+            }
         } else {
-            0
-        };
-        let next_hull = if active_hull != 0 {
-            let Some(nh) = planes.test_bvh_node(&node, active_hull) else {
-                continue;
+            let active_split = active_planes & split_planes_mask;
+            let active_hull = active_planes & hull_planes_mask;
+            let next_split = if active_split != 0 {
+                let Some(ns) = planes.test_bvh_node(&node, active_split) else {
+                    continue;
+                };
+                ns
+            } else {
+                0
             };
-            nh
-        } else {
-            0
+            let next_hull = if active_hull != 0 {
+                let Some(nh) = planes.test_bvh_node(&node, active_hull) else {
+                    continue;
+                };
+                nh
+            } else {
+                0
+            };
+            next_split | next_hull
         };
-        let next_planes = next_split | next_hull;
         if node.count == 0 {
             let left = node.first;
             r.bvh_stack.push((left + 1, next_planes));
@@ -2013,35 +2034,7 @@ pub fn cull_shadow_split(
         } else {
             let start = node.first as usize;
             let end = start + node.count as usize;
-            let split_active = next_planes & split_planes_mask;
-            let hull_active = next_planes & hull_planes_mask;
-            let mut hit_mask = if split_active != 0 && hull_active != 0 {
-                let first = planes.test_leaf_simd(
-                    &r.bvh.leaf_cx[start..end],
-                    &r.bvh.leaf_cy[start..end],
-                    &r.bvh.leaf_cz[start..end],
-                    &r.bvh.leaf_ex[start..end],
-                    &r.bvh.leaf_ey[start..end],
-                    &r.bvh.leaf_ez[start..end],
-                    split_active,
-                    true,
-                );
-                if first == 0 {
-                    0
-                } else {
-                    first
-                        & planes.test_leaf_simd(
-                            &r.bvh.leaf_cx[start..end],
-                            &r.bvh.leaf_cy[start..end],
-                            &r.bvh.leaf_cz[start..end],
-                            &r.bvh.leaf_ex[start..end],
-                            &r.bvh.leaf_ey[start..end],
-                            &r.bvh.leaf_ez[start..end],
-                            hull_active,
-                            true,
-                        )
-                }
-            } else {
+            let mut hit_mask = if !has_hull_planes {
                 planes.test_leaf_simd(
                     &r.bvh.leaf_cx[start..end],
                     &r.bvh.leaf_cy[start..end],
@@ -2052,10 +2045,84 @@ pub fn cull_shadow_split(
                     next_planes,
                     true,
                 )
+            } else {
+                let split_active = next_planes & split_planes_mask;
+                let hull_active = next_planes & hull_planes_mask;
+                if split_active != 0 && hull_active != 0 {
+                    let first = planes.test_leaf_simd(
+                        &r.bvh.leaf_cx[start..end],
+                        &r.bvh.leaf_cy[start..end],
+                        &r.bvh.leaf_cz[start..end],
+                        &r.bvh.leaf_ex[start..end],
+                        &r.bvh.leaf_ey[start..end],
+                        &r.bvh.leaf_ez[start..end],
+                        split_active,
+                        true,
+                    );
+                    if first == 0 {
+                        0
+                    } else {
+                        first
+                            & planes.test_leaf_simd(
+                                &r.bvh.leaf_cx[start..end],
+                                &r.bvh.leaf_cy[start..end],
+                                &r.bvh.leaf_cz[start..end],
+                                &r.bvh.leaf_ex[start..end],
+                                &r.bvh.leaf_ey[start..end],
+                                &r.bvh.leaf_ez[start..end],
+                                hull_active,
+                                true,
+                            )
+                    }
+                } else {
+                    planes.test_leaf_simd(
+                        &r.bvh.leaf_cx[start..end],
+                        &r.bvh.leaf_cy[start..end],
+                        &r.bvh.leaf_cz[start..end],
+                        &r.bvh.leaf_ex[start..end],
+                        &r.bvh.leaf_ey[start..end],
+                        &r.bvh.leaf_ez[start..end],
+                        next_planes,
+                        true,
+                    )
+                }
             };
+            if hit_mask == 0 {
+                continue;
+            }
             let check_shadow_off = (shadow_mask & (1u8 << SHADOW_CASTING_OFF)) != 0;
             let check_layer = (node.layer_mask & !combined_layer_mask) != 0;
-            let need_bounds = has_dist || is_point || check_cascade || is_spot;
+            if simple_leaf_filters && !check_layer {
+                if !check_shadow_off {
+                    while hit_mask != 0 {
+                        let lane = hit_mask.trailing_zeros() as usize;
+                        hit_mask &= hit_mask - 1;
+                        let s = r.bvh.leaf_slots[start + lane] as usize;
+                        let w = s >> 6;
+                        let mask_bit = 1u64 << (s & 63);
+                        if r.shadow_vis_bits[w] == 0 {
+                            r.shadow_vis_words.push(w as u32);
+                        }
+                        r.shadow_vis_bits[w] |= mask_bit;
+                    }
+                } else {
+                    while hit_mask != 0 {
+                        let lane = hit_mask.trailing_zeros() as usize;
+                        hit_mask &= hit_mask - 1;
+                        let s = r.bvh.leaf_slots[start + lane] as usize;
+                        if r.shadow_modes[s] == SHADOW_CASTING_OFF {
+                            continue;
+                        }
+                        let w = s >> 6;
+                        let mask_bit = 1u64 << (s & 63);
+                        if r.shadow_vis_bits[w] == 0 {
+                            r.shadow_vis_words.push(w as u32);
+                        }
+                        r.shadow_vis_bits[w] |= mask_bit;
+                    }
+                }
+                continue;
+            }
             while hit_mask != 0 {
                 let lane = hit_mask.trailing_zeros() as usize;
                 hit_mask &= hit_mask - 1;
@@ -2258,22 +2325,22 @@ pub fn cull_shadow_split(
     let new_cap = out_newly_visible.len();
     if r.shadow_vis_words.len() * 4 >= words {
         // Dense shadow split (e.g. directional cascades): scan words linearly without sorting.
-        for w in 0..words {
-            let mut word = r.shadow_vis_bits[w];
-            if word == 0 {
-                continue;
-            }
-            r.shadow_vis_bits[w] = 0;
-            let base = w * 64;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let s = base + bit;
-                if (counts.visible_count as usize) < vis_cap {
-                    out_visible[counts.visible_count as usize] = s as u32;
+        if mark_visible {
+            for w in 0..words {
+                let mut word = r.shadow_vis_bits[w];
+                if word == 0 {
+                    continue;
                 }
-                counts.visible_count += 1;
-                if mark_visible {
+                r.shadow_vis_bits[w] = 0;
+                let base = w * 64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let s = base + bit;
+                    if (counts.visible_count as usize) < vis_cap {
+                        out_visible[counts.visible_count as usize] = s as u32;
+                    }
+                    counts.visible_count += 1;
                     r.rendered_frames[s] = frame_count;
                     let f = r.flags[s];
                     if (f & RENDERER_FLAG_VISIBLE) == 0 {
@@ -2283,6 +2350,24 @@ pub fn cull_shadow_split(
                         }
                         counts.newly_visible_count += 1;
                     }
+                }
+            }
+        } else {
+            for w in 0..words {
+                let mut word = r.shadow_vis_bits[w];
+                if word == 0 {
+                    continue;
+                }
+                r.shadow_vis_bits[w] = 0;
+                let base = w * 64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let s = base + bit;
+                    if (counts.visible_count as usize) < vis_cap {
+                        out_visible[counts.visible_count as usize] = s as u32;
+                    }
+                    counts.visible_count += 1;
                 }
             }
         }
@@ -2290,20 +2375,20 @@ pub fn cull_shadow_split(
         if r.shadow_vis_words.len() > 1 {
             r.shadow_vis_words.sort_unstable();
         }
-        for i in 0..r.shadow_vis_words.len() {
-            let w = r.shadow_vis_words[i] as usize;
-            let mut word = r.shadow_vis_bits[w];
-            r.shadow_vis_bits[w] = 0;
-            let base = w * 64;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                let s = base + bit;
-                if (counts.visible_count as usize) < vis_cap {
-                    out_visible[counts.visible_count as usize] = s as u32;
-                }
-                counts.visible_count += 1;
-                if mark_visible {
+        if mark_visible {
+            for i in 0..r.shadow_vis_words.len() {
+                let w = r.shadow_vis_words[i] as usize;
+                let mut word = r.shadow_vis_bits[w];
+                r.shadow_vis_bits[w] = 0;
+                let base = w * 64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let s = base + bit;
+                    if (counts.visible_count as usize) < vis_cap {
+                        out_visible[counts.visible_count as usize] = s as u32;
+                    }
+                    counts.visible_count += 1;
                     r.rendered_frames[s] = frame_count;
                     let f = r.flags[s];
                     if (f & RENDERER_FLAG_VISIBLE) == 0 {
@@ -2313,6 +2398,22 @@ pub fn cull_shadow_split(
                         }
                         counts.newly_visible_count += 1;
                     }
+                }
+            }
+        } else {
+            for i in 0..r.shadow_vis_words.len() {
+                let w = r.shadow_vis_words[i] as usize;
+                let mut word = r.shadow_vis_bits[w];
+                r.shadow_vis_bits[w] = 0;
+                let base = w * 64;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let s = base + bit;
+                    if (counts.visible_count as usize) < vis_cap {
+                        out_visible[counts.visible_count as usize] = s as u32;
+                    }
+                    counts.visible_count += 1;
                 }
             }
         }

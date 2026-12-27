@@ -150,9 +150,31 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
         return SortOutcome::FallbackIntrosort;
     }
 
-    // Fast Path A: active subfields fit in <= 31 bits -> 8-byte `Key32Idx` fused 11-11-10 LSD!
-    // (`<= 31` guarantees every `u32` shift amount is strictly `< 32`.)
-    if total_bits <= 31 {
+    // Precompute independent right-to-left bit offsets for all subfields.
+    // Whenever a subfield has `b_x > 0`, `raw_s_x + b_x <= total_bits`, so clamping to `31` (or
+    // `63`) never alters any active field's shift and guarantees shift-safe `0 << shift == 0`
+    // for zero-width fields while eliminating serial shift dependencies and `checked_shl`.
+    let raw_s_mesh = b_sub;
+    let raw_s_mat = raw_s_mesh + b_mesh;
+    let raw_s_st = raw_s_mat + b_mat;
+    let raw_s_var = raw_s_st + b_st;
+    let raw_s_sh = raw_s_var + b_var;
+    let raw_s_dk = raw_s_sh + b_sh;
+    let raw_s_qk = raw_s_dk + b_dk;
+    let raw_s_hlo = raw_s_qk + b_qk;
+    let raw_s_hhi = raw_s_hlo + b_hlo;
+
+    // Fast Path A: active subfields fit in <= 32 bits -> 8-byte `Key32Idx` fused 11-11-10 LSD!
+    if total_bits <= 32 {
+        let s_mesh = raw_s_mesh.min(31);
+        let s_mat = raw_s_mat.min(31);
+        let s_st = raw_s_st.min(31);
+        let s_var = raw_s_var.min(31);
+        let s_sh = raw_s_sh.min(31);
+        let s_dk = raw_s_dk.min(31);
+        let s_qk = raw_s_qk.min(31);
+        let s_hlo = raw_s_hlo.min(31);
+        let s_hhi = raw_s_hhi.min(31);
         let mut cache_v = f.variant_key;
         let mut cache_r = if use_var_rank {
             var_table.lookup(cache_v) as u32
@@ -171,17 +193,16 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             } else {
                 (k.variant_key - min_var) as u32
             };
-            let mut acc = (k.high_key >> 32) as u32 - min_hhi;
-            acc = (acc << b_hlo) | (k.high_key as u32 - min_hlo);
-            acc = (acc << b_qk) | ((k.queue_dist >> 32) as u32 - min_qk);
-            acc = (acc << b_dk) | (k.queue_dist as u32 - min_dk);
-            acc = (acc << b_sh) | (k.shader_id - min_sh);
-            acc = (acc << b_var) | var_part;
-            acc = (acc << b_st) | ((k.state_mat >> 32) as u32 - min_st);
-            acc = (acc << b_mat) | (k.state_mat as u32 - min_mat);
-            acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u32);
-            acc = (acc << b_sub) | (k.submesh_or_index_start - min_sub);
-            acc
+            let t0 = (((k.high_key >> 32) as u32 - min_hhi) << s_hhi)
+                | ((k.high_key as u32 - min_hlo) << s_hlo);
+            let t1 = ((((k.queue_dist >> 32) as u32) - min_qk) << s_qk)
+                | ((k.queue_dist as u32 - min_dk) << s_dk);
+            let t2 = ((k.shader_id - min_sh) << s_sh) | (var_part << s_var);
+            let t3 = ((((k.state_mat >> 32) as u32) - min_st) << s_st)
+                | ((k.state_mat as u32 - min_mat) << s_mat);
+            let t4 =
+                (((k.mesh - min_mesh) as u32) << s_mesh) | (k.submesh_or_index_start - min_sub);
+            (t0 | t1) | (t2 | t3) | t4
         };
         scratch.keys_out.clear();
         if !seq_strict {
@@ -199,6 +220,15 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
 
     // Fast Path B: active subfields fit in <= 64 bits -> 16-byte `Key64Idx` fused LSD radix sort!
     if total_bits <= 64 {
+        let s_mesh = raw_s_mesh.min(63);
+        let s_mat = raw_s_mat.min(63);
+        let s_st = raw_s_st.min(63);
+        let s_var = raw_s_var.min(63);
+        let s_sh = raw_s_sh.min(63);
+        let s_dk = raw_s_dk.min(63);
+        let s_qk = raw_s_qk.min(63);
+        let s_hlo = raw_s_hlo.min(63);
+        let s_hhi = raw_s_hhi.min(63);
         let mut cache_v = f.variant_key;
         let mut cache_r = if use_var_rank {
             var_table.lookup(cache_v)
@@ -217,17 +247,16 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             } else {
                 k.variant_key - min_var
             };
-            let mut acc = ((k.high_key >> 32) as u32 - min_hhi) as u64;
-            acc = (acc << b_hlo) | ((k.high_key as u32 - min_hlo) as u64);
-            acc = (acc << b_qk) | (((k.queue_dist >> 32) as u32 - min_qk) as u64);
-            acc = (acc << b_dk) | ((k.queue_dist as u32 - min_dk) as u64);
-            acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
-            acc = acc.checked_shl(b_var).unwrap_or(0) | var_part;
-            acc = (acc << b_st) | (((k.state_mat >> 32) as u32 - min_st) as u64);
-            acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u64);
-            acc = acc.checked_shl(b_mesh).unwrap_or(0) | (k.mesh - min_mesh);
-            acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u64);
-            acc
+            let t0 = ((((k.high_key >> 32) as u32 - min_hhi) as u64) << s_hhi)
+                | (((k.high_key as u32 - min_hlo) as u64) << s_hlo);
+            let t1 = ((((k.queue_dist >> 32) as u32 - min_qk) as u64) << s_qk)
+                | (((k.queue_dist as u32 - min_dk) as u64) << s_dk);
+            let t2 = (((k.shader_id - min_sh) as u64) << s_sh) | (var_part << s_var);
+            let t3 = ((((k.state_mat >> 32) as u32 - min_st) as u64) << s_st)
+                | (((k.state_mat as u32 - min_mat) as u64) << s_mat);
+            let t4 =
+                ((k.mesh - min_mesh) << s_mesh) | ((k.submesh_or_index_start - min_sub) as u64);
+            (t0 | t1) | (t2 | t3) | t4
         };
         scratch.keys_out.clear();
         if !seq_strict {

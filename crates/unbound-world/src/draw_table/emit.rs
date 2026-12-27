@@ -1,12 +1,13 @@
 use super::encode::{
     emit_keyword_diff, emit_tagged_state_diff, encode_builtin_forward_add_draw, encode_draw_ex,
-    encode_draw_index_ranges, encode_instanced_batch_models, encode_keyword, encode_state_override,
-    mix_srp_set_pass_key,
+    encode_draw_index_ranges, encode_draw_no_props, encode_draw_reuse_props,
+    encode_instanced_batch_models, encode_keyword, encode_state_override, mix_srp_set_pass_key,
 };
 use super::lighting::{
     ResolvedObjectLights, compute_builtin_spherical_sh, lighting_compatible_for_batch,
 };
 use super::sort_dispatch::{sort_by_sequence_vec, sort_keys_vec_with_scratch};
+use super::table::DrawTable;
 use super::types::{
     DEFAULT_TEX_ST, ENTRY_FLAG_AUTO_INSTANCING, ENTRY_FLAG_HAS_MODEL, ENTRY_FLAG_IS_LIT,
     ENTRY_FLAG_IS_STATIC_BATCHED, ENTRY_FLAG_RECEIVES_SHADOWS, GFX_FORWARD_PASSES,
@@ -123,12 +124,14 @@ pub(super) fn emit_sorted_segments(
     let mut current_tagged_block: u32 = 0;
     let mut last_used_mat = 0u64;
     let mut last_used_mesh = 0u64;
+    let mut last_used_mat_slot = u32::MAX;
     let mut seg_open = false;
     let mut seg = NativeEmitSegment::default();
     let mut seg_prev_mat = 0u64;
     let mut seg_prev_pass = i32::MIN;
     let mut seg_prev_srp = 0u64;
     let mut seg_prev_props: Option<(usize, usize)> = None;
+    let mut seg_prev_prop_key: Option<(u32, i32, ResolvedObjectLights)> = None;
 
     // Cache last resolved per-object lights for multi-submesh renderers.
     let mut cached_light_slot = u32::MAX;
@@ -143,30 +146,170 @@ pub(super) fn emit_sorted_segments(
         ..
     } = rw;
     let dt = &mut draw_tables[table_id];
+    dt.stream_bytes.reserve(key_count.saturating_mul(134));
+    let DrawTable {
+        slots,
+        entries,
+        slot_lighting,
+        sort_keys,
+        stream_bytes,
+        segments,
+        used_materials,
+        used_meshes,
+        used_mat_slots,
+        used_mat_slot_marks,
+        used_mat_slot_gen,
+        has_any_wind_profile,
+        instanced_lm_st_scratch,
+        sb_ranges_scratch,
+        tagged_blocks,
+        ..
+    } = dt;
+    let sort_keys = sort_keys.as_slice();
+    let entries = entries.as_slice();
+    let slots = slots.as_slice();
+    let slot_lighting = slot_lighting.as_slice();
+    let tagged_blocks = tagged_blocks.as_slice();
+    let used_mat_slot_gen = *used_mat_slot_gen;
+    let need_any_slot_lighting = !slot_lighting.is_empty()
+        && (need_lightmaps || need_probes || need_reflections || *has_any_wind_profile);
+
+    #[inline(always)]
+    fn mark_used_mat_slot_inline(
+        used_mat_slots: &mut Vec<u32>,
+        marks: &mut Vec<u32>,
+        mark_gen: u32,
+        mat_slot: u32,
+    ) {
+        let idx = mat_slot as usize;
+        if idx >= marks.len() {
+            marks.resize(idx + 1, 0);
+        }
+        if marks[idx] != mark_gen {
+            marks[idx] = mark_gen;
+            used_mat_slots.push(mat_slot);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_draw_with_prop_reuse(
+        stream_bytes: &mut Vec<u8>,
+        mesh: u64,
+        submesh: i32,
+        mat: u64,
+        draw_pass: i32,
+        model: &[f32; 16],
+        string_ids: &super::types::NativeDrawStringIds,
+        head_rlm: u32,
+        default_rlm: u32,
+        rlm_str_id: u32,
+        need_per_obj_lights: bool,
+        head_obj_lights: ResolvedObjectLights,
+        head_lighting_idx: i32,
+        head_lighting: Option<&super::types::NativeSlotLighting>,
+        need_lightmaps: bool,
+        need_probes: bool,
+        need_reflections: bool,
+        head_wind_profile_id: u32,
+        wind_profiles: &super::NativeWindProfileStore,
+        clip_rect: Option<[f32; 4]>,
+        seg_prev_props: &mut Option<(usize, usize)>,
+        seg_prev_prop_key: &mut Option<(u32, i32, ResolvedObjectLights)>,
+    ) {
+        if head_rlm == default_rlm
+            && !need_per_obj_lights
+            && head_lighting.is_none()
+            && head_wind_profile_id == 0
+        {
+            encode_draw_no_props(
+                stream_bytes,
+                mesh,
+                submesh,
+                mat,
+                draw_pass,
+                model,
+                clip_rect,
+                seg_prev_props,
+            );
+            *seg_prev_prop_key = None;
+        } else if seg_prev_props.is_some()
+            && seg_prev_prop_key.is_some_and(|(prlm, pli, pol)| {
+                prlm == head_rlm
+                    && pli == head_lighting_idx
+                    && (!need_per_obj_lights || pol.same_bits(&head_obj_lights))
+            })
+        {
+            encode_draw_reuse_props(
+                stream_bytes,
+                mesh,
+                submesh,
+                mat,
+                draw_pass,
+                model,
+                clip_rect,
+            );
+        } else {
+            let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
+            encode_draw_ex(
+                stream_bytes,
+                mesh,
+                submesh,
+                mat,
+                draw_pass,
+                model,
+                string_ids,
+                head_rlm,
+                default_rlm,
+                rlm_str_id,
+                if need_per_obj_lights {
+                    Some(&head_obj_lights)
+                } else {
+                    None
+                },
+                head_lighting,
+                need_lightmaps,
+                need_probes,
+                need_reflections,
+                false,
+                None,
+                None,
+                head_wind_props,
+                clip_rect,
+                seg_prev_props,
+            );
+            *seg_prev_prop_key = if seg_prev_props.is_some() {
+                Some((head_rlm, head_lighting_idx, head_obj_lights))
+            } else {
+                None
+            };
+        }
+    }
 
     let mut i = 0usize;
     while i < key_count {
-        let key = dt.sort_keys[i];
+        let key = &sort_keys[i];
         if key.index < 0 {
             if seg_open {
                 // Restore global keywords and clear any active tagged state override before handing
                 // control to a fallback draw.
                 emit_keyword_diff(
-                    &mut dt.stream_bytes,
+                    stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     global_kw_bits,
                 );
                 if current_tagged_block != 0 {
-                    encode_state_override(&mut dt.stream_bytes, None);
+                    encode_state_override(stream_bytes, None);
                     current_tagged_block = 0;
                 }
-                seg.byte_len = (dt.stream_bytes.len() as u32) - seg.byte_offset;
-                dt.segments.push(seg);
+                seg.byte_len = (stream_bytes.len() as u32) - seg.byte_offset;
+                segments.push(seg);
                 seg_open = false;
                 seg_prev_props = None;
+                seg_prev_prop_key = None;
             }
-            dt.segments.push(NativeEmitSegment {
+            segments.push(NativeEmitSegment {
                 fallback_index: !key.index,
                 ..Default::default()
             });
@@ -179,8 +322,9 @@ pub(super) fn emit_sorted_segments(
             current_kw_bits = global_kw_bits;
             current_tagged_block = 0;
             seg_prev_props = None;
+            seg_prev_prop_key = None;
             seg = NativeEmitSegment {
-                byte_offset: dt.stream_bytes.len() as u32,
+                byte_offset: stream_bytes.len() as u32,
                 byte_len: 0,
                 fallback_index: -1,
                 draw_commands: 0,
@@ -197,23 +341,26 @@ pub(super) fn emit_sorted_segments(
             };
         }
 
-        let head = &dt.entries[key.index as usize];
+        let head = &entries[key.index as usize];
         let head_mat = head.material_handle;
         let head_mesh = head.mesh_handle;
         let head_rlm = head.rendering_layer_mask;
         let head_pass_count = head.pass_count;
         let head_mat_slot = head.material_slot;
         let head_mirrored = ((key.state_mat >> 32) & 1) != 0;
-        let head_lighting_idx = dt
-            .slots
-            .get(head.renderer_slot as usize)
-            .map_or(-1, |m| m.lighting_index);
-        let head_lighting = if head_lighting_idx >= 0 {
-            dt.slot_lighting.get(head_lighting_idx as usize)
+        let (head_lighting_idx, head_lighting, head_wind_profile_id) = if need_any_slot_lighting {
+            let idx = slots
+                .get(head.renderer_slot as usize)
+                .map_or(-1, |m| m.lighting_index);
+            if idx >= 0 {
+                let sl = slot_lighting.get(idx as usize);
+                (idx, sl, sl.map_or(0, |s| s.wind_profile_id))
+            } else {
+                (-1, None, 0)
+            }
         } else {
-            None
+            (-1, None, 0)
         };
-        let head_wind_profile_id = head_lighting.map_or(0, |sl| sl.wind_profile_id);
 
         let head_obj_lights = if need_per_obj_lights {
             if head.renderer_slot == cached_light_slot {
@@ -274,6 +421,7 @@ pub(super) fn emit_sorted_segments(
         // Built-in ForwardBase + ForwardAdd path
         // -----------------------------------------------------------------
         if is_builtin_forward {
+            seg_prev_prop_key = None;
             let is_lit = (head.flags & ENTRY_FLAG_IS_LIT) != 0;
             let (pixel_fade, vertex_fade) = if is_lit && !builtin_lights.lights.is_empty() {
                 builtin_lights.classify_for_slot(renderers, head.renderer_slot as usize)
@@ -291,14 +439,14 @@ pub(super) fn emit_sorted_segments(
 
             let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
             emit_keyword_diff(
-                &mut dt.stream_bytes,
+                stream_bytes,
                 &string_ids.kw_ids,
                 &mut current_kw_bits,
                 target_kw_bits,
             );
             emit_tagged_state_diff(
-                &mut dt.stream_bytes,
-                &dt.tagged_blocks,
+                stream_bytes,
+                tagged_blocks,
                 &mut current_tagged_block,
                 head.tagged_block_idx,
                 &mut seg_prev_srp,
@@ -318,7 +466,7 @@ pub(super) fn emit_sorted_segments(
                 None
             };
             encode_draw_ex(
-                &mut dt.stream_bytes,
+                stream_bytes,
                 head_mesh,
                 head.submesh,
                 head_mat,
@@ -360,7 +508,7 @@ pub(super) fn emit_sorted_segments(
             if is_lit && head.forward_add_pass >= 0 && !builtin_lights.pixel_indices.is_empty() {
                 // Restore base-pass draw keywords before ForwardAdd passes.
                 emit_keyword_diff(
-                    &mut dt.stream_bytes,
+                    stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     global_kw_bits,
@@ -381,10 +529,10 @@ pub(super) fn emit_sorted_segments(
                         .unwrap_or(0);
                     let already_global = ((global_kw_bits >> (16 + bl.kw_kind as u32)) & 1) != 0;
                     if kw_id != 0 && !already_global {
-                        encode_keyword(&mut dt.stream_bytes, kw_id, true);
+                        encode_keyword(stream_bytes, kw_id, true);
                     }
                     encode_builtin_forward_add_draw(
-                        &mut dt.stream_bytes,
+                        stream_bytes,
                         head_mesh,
                         head.submesh,
                         head_mat,
@@ -398,7 +546,7 @@ pub(super) fn emit_sorted_segments(
                     );
                     seg_prev_props = None;
                     if kw_id != 0 && !already_global {
-                        encode_keyword(&mut dt.stream_bytes, kw_id, false);
+                        encode_keyword(stream_bytes, kw_id, false);
                     }
                     // Each ForwardAdd light pass uses a distinct pass/light state (matches `RenderStats.NextDrawLight`).
                     seg_prev_pass = i32::MIN + 1;
@@ -419,15 +567,21 @@ pub(super) fn emit_sorted_segments(
             }
 
             if head_mat != last_used_mat {
-                dt.used_materials.push(head_mat);
+                used_materials.push(head_mat);
                 last_used_mat = head_mat;
             }
             if head_mesh != last_used_mesh {
-                dt.used_meshes.push(head_mesh);
+                used_meshes.push(head_mesh);
                 last_used_mesh = head_mesh;
             }
-            if head_pass_count > 0 {
-                dt.mark_used_mat_slot(head_mat_slot);
+            if head_pass_count > 0 && head_mat_slot != last_used_mat_slot {
+                last_used_mat_slot = head_mat_slot;
+                mark_used_mat_slot_inline(
+                    used_mat_slots,
+                    used_mat_slot_marks,
+                    used_mat_slot_gen,
+                    head_mat_slot,
+                );
             }
             i += 1;
             continue;
@@ -443,16 +597,15 @@ pub(super) fn emit_sorted_segments(
             && (!head_lightmapped || head_baked_static_st);
         if can_static_head {
             let head_has_model = (head.flags & ENTRY_FLAG_HAS_MODEL) != 0;
-            dt.sb_ranges_scratch.clear();
-            dt.sb_ranges_scratch
-                .push((head.sb_index_start, head.sb_index_count));
+            sb_ranges_scratch.clear();
+            sb_ranges_scratch.push((head.sb_index_start, head.sb_index_count));
             for j in (i + 1)..key_count {
-                let nk = dt.sort_keys[j];
+                let nk = &sort_keys[j];
                 if nk.index < 0 {
                     break;
                 }
                 let next_mirrored = ((nk.state_mat >> 32) & 1) != 0;
-                let next = &dt.entries[nk.index as usize];
+                let next = &entries[nk.index as usize];
                 let next_has_model = (next.flags & ENTRY_FLAG_HAS_MODEL) != 0;
                 if next.material_handle != head_mat
                     || next.mesh_handle != head_mesh
@@ -467,25 +620,26 @@ pub(super) fn emit_sorted_segments(
                 {
                     break;
                 }
-                let next_lighting_idx = dt
-                    .slots
-                    .get(next.renderer_slot as usize)
-                    .map_or(-1, |m| m.lighting_index);
-                if next_lighting_idx != head_lighting_idx {
-                    let next_lighting = if next_lighting_idx >= 0 {
-                        dt.slot_lighting.get(next_lighting_idx as usize)
-                    } else {
-                        None
-                    };
-                    if !lighting_compatible_for_batch(
-                        head_lighting,
-                        next_lighting,
-                        need_lightmaps,
-                        need_probes,
-                        need_reflections,
-                        true,
-                    ) {
-                        break;
+                if need_any_slot_lighting {
+                    let next_lighting_idx = slots
+                        .get(next.renderer_slot as usize)
+                        .map_or(-1, |m| m.lighting_index);
+                    if next_lighting_idx != head_lighting_idx {
+                        let next_lighting = if next_lighting_idx >= 0 {
+                            slot_lighting.get(next_lighting_idx as usize)
+                        } else {
+                            None
+                        };
+                        if !lighting_compatible_for_batch(
+                            head_lighting,
+                            next_lighting,
+                            need_lightmaps,
+                            need_probes,
+                            need_reflections,
+                            true,
+                        ) {
+                            break;
+                        }
                     }
                 }
                 if need_per_obj_lights {
@@ -505,40 +659,38 @@ pub(super) fn emit_sorted_segments(
                         break;
                     }
                 }
-                let last = dt.sb_ranges_scratch.last_mut().unwrap();
+                let last = sb_ranges_scratch.last_mut().unwrap();
                 if next.sb_index_start == last.0.saturating_add(last.1) {
                     last.1 = last.1.saturating_add(next.sb_index_count);
                 } else {
-                    dt.sb_ranges_scratch
-                        .push((next.sb_index_start, next.sb_index_count));
+                    sb_ranges_scratch.push((next.sb_index_start, next.sb_index_count));
                 }
                 total_tris += next.triangles;
                 total_verts += next.vertices;
                 batch_len += 1;
             }
             if batch_len >= 2 {
-                let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
                 emit_keyword_diff(
-                    &mut dt.stream_bytes,
+                    stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     target_kw_bits,
                 );
                 emit_tagged_state_diff(
-                    &mut dt.stream_bytes,
-                    &dt.tagged_blocks,
+                    stream_bytes,
+                    tagged_blocks,
                     &mut current_tagged_block,
                     head.tagged_block_idx,
                     &mut seg_prev_srp,
                 );
-                encode_draw_index_ranges(&mut dt.stream_bytes, &dt.sb_ranges_scratch);
+                encode_draw_index_ranges(stream_bytes, sb_ranges_scratch);
                 let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
                     &head.model
                 } else {
                     &IDENTITY_MATRIX
                 };
-                encode_draw_ex(
-                    &mut dt.stream_bytes,
+                emit_draw_with_prop_reuse(
+                    stream_bytes,
                     head_mesh,
                     head.submesh,
                     head_mat,
@@ -548,21 +700,18 @@ pub(super) fn emit_sorted_segments(
                     head_rlm,
                     default_rlm,
                     rlm_str_id,
-                    if need_per_obj_lights {
-                        Some(&head_obj_lights)
-                    } else {
-                        None
-                    },
+                    need_per_obj_lights,
+                    head_obj_lights,
+                    head_lighting_idx,
                     head_lighting,
                     need_lightmaps,
                     need_probes,
                     need_reflections,
-                    false,
-                    None,
-                    None,
-                    head_wind_props,
+                    head_wind_profile_id,
+                    wind_profiles,
                     clip_rect,
                     &mut seg_prev_props,
+                    &mut seg_prev_prop_key,
                 );
             }
         }
@@ -579,16 +728,16 @@ pub(super) fn emit_sorted_segments(
         {
             let max_end = key_count.min(i + MAX_GPU_INSTANCES_PER_BATCH);
             if head_lightmapped {
-                dt.instanced_lm_st_scratch.clear();
+                instanced_lm_st_scratch.clear();
                 let st = head_lighting.map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
-                dt.instanced_lm_st_scratch.push(st);
+                instanced_lm_st_scratch.push(st);
             }
             for j in (i + 1)..max_end {
-                let nk = dt.sort_keys[j];
+                let nk = &sort_keys[j];
                 if nk.index < 0 {
                     break;
                 }
-                let next = &dt.entries[nk.index as usize];
+                let next = &entries[nk.index as usize];
                 if next.material_handle != head_mat
                     || next.mesh_handle != head_mesh
                     || next.submesh != head.submesh
@@ -601,27 +750,31 @@ pub(super) fn emit_sorted_segments(
                 {
                     break;
                 }
-                let next_lighting_idx = dt
-                    .slots
-                    .get(next.renderer_slot as usize)
-                    .map_or(-1, |m| m.lighting_index);
-                let next_lighting = if next_lighting_idx >= 0 {
-                    dt.slot_lighting.get(next_lighting_idx as usize)
+                let next_lighting = if need_any_slot_lighting {
+                    let next_lighting_idx = slots
+                        .get(next.renderer_slot as usize)
+                        .map_or(-1, |m| m.lighting_index);
+                    let nl = if next_lighting_idx >= 0 {
+                        slot_lighting.get(next_lighting_idx as usize)
+                    } else {
+                        None
+                    };
+                    if next_lighting_idx != head_lighting_idx
+                        && !lighting_compatible_for_batch(
+                            head_lighting,
+                            nl,
+                            need_lightmaps,
+                            need_probes,
+                            need_reflections,
+                            false,
+                        )
+                    {
+                        break;
+                    }
+                    nl
                 } else {
                     None
                 };
-                if next_lighting_idx != head_lighting_idx
-                    && !lighting_compatible_for_batch(
-                        head_lighting,
-                        next_lighting,
-                        need_lightmaps,
-                        need_probes,
-                        need_reflections,
-                        false,
-                    )
-                {
-                    break;
-                }
                 if need_per_obj_lights {
                     let next_lights = if next.renderer_slot == cached_light_slot {
                         cached_light_val
@@ -641,7 +794,7 @@ pub(super) fn emit_sorted_segments(
                 }
                 if head_lightmapped {
                     let st = next_lighting.map_or(DEFAULT_TEX_ST, |sl| sl.lightmap_st);
-                    dt.instanced_lm_st_scratch.push(st);
+                    instanced_lm_st_scratch.push(st);
                 }
                 total_tris += next.triangles;
                 total_verts += next.vertices;
@@ -649,29 +802,28 @@ pub(super) fn emit_sorted_segments(
             }
             if batch_len >= 2 {
                 draw_mode = 1;
-                let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
                 emit_keyword_diff(
-                    &mut dt.stream_bytes,
+                    stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     target_kw_bits,
                 );
                 emit_tagged_state_diff(
-                    &mut dt.stream_bytes,
-                    &dt.tagged_blocks,
+                    stream_bytes,
+                    tagged_blocks,
                     &mut current_tagged_block,
                     head.tagged_block_idx,
                     &mut seg_prev_srp,
                 );
                 let lm_sts = if head_lightmapped && head_lm_idx >= 0 {
-                    dt.instanced_lm_st_scratch.as_slice()
+                    instanced_lm_st_scratch.as_slice()
                 } else {
                     &[]
                 };
                 encode_instanced_batch_models(
-                    &mut dt.stream_bytes,
-                    &dt.entries,
-                    &dt.sort_keys[i..i + batch_len],
+                    stream_bytes,
+                    entries,
+                    &sort_keys[i..i + batch_len],
                     lm_sts,
                 );
                 let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
@@ -679,8 +831,8 @@ pub(super) fn emit_sorted_segments(
                 } else {
                     &IDENTITY_MATRIX
                 };
-                encode_draw_ex(
-                    &mut dt.stream_bytes,
+                emit_draw_with_prop_reuse(
+                    stream_bytes,
                     head_mesh,
                     head.submesh,
                     head_mat,
@@ -690,21 +842,18 @@ pub(super) fn emit_sorted_segments(
                     head_rlm,
                     default_rlm,
                     rlm_str_id,
-                    if need_per_obj_lights {
-                        Some(&head_obj_lights)
-                    } else {
-                        None
-                    },
+                    need_per_obj_lights,
+                    head_obj_lights,
+                    head_lighting_idx,
                     head_lighting,
                     need_lightmaps,
                     need_probes,
                     need_reflections,
-                    false,
-                    None,
-                    None,
-                    head_wind_props,
+                    head_wind_profile_id,
+                    wind_profiles,
                     clip_rect,
                     &mut seg_prev_props,
+                    &mut seg_prev_prop_key,
                 );
             }
         }
@@ -713,16 +862,15 @@ pub(super) fn emit_sorted_segments(
         // Path 3: Single draw.
         // -----------------------------------------------------------------
         if batch_len == 1 {
-            let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
             emit_keyword_diff(
-                &mut dt.stream_bytes,
+                stream_bytes,
                 &string_ids.kw_ids,
                 &mut current_kw_bits,
                 target_kw_bits,
             );
             emit_tagged_state_diff(
-                &mut dt.stream_bytes,
-                &dt.tagged_blocks,
+                stream_bytes,
+                tagged_blocks,
                 &mut current_tagged_block,
                 head.tagged_block_idx,
                 &mut seg_prev_srp,
@@ -732,8 +880,8 @@ pub(super) fn emit_sorted_segments(
             } else {
                 &IDENTITY_MATRIX
             };
-            encode_draw_ex(
-                &mut dt.stream_bytes,
+            emit_draw_with_prop_reuse(
+                stream_bytes,
                 head_mesh,
                 head.submesh,
                 head_mat,
@@ -743,35 +891,38 @@ pub(super) fn emit_sorted_segments(
                 head_rlm,
                 default_rlm,
                 rlm_str_id,
-                if need_per_obj_lights {
-                    Some(&head_obj_lights)
-                } else {
-                    None
-                },
+                need_per_obj_lights,
+                head_obj_lights,
+                head_lighting_idx,
                 head_lighting,
                 need_lightmaps,
                 need_probes,
                 need_reflections,
-                false,
-                None,
-                None,
-                head_wind_props,
+                head_wind_profile_id,
+                wind_profiles,
                 clip_rect,
                 &mut seg_prev_props,
+                &mut seg_prev_prop_key,
             );
         }
 
         // Deduplicate emitted handles for `GfxStream` pending sets and profiler tracking.
         if head_mat != last_used_mat {
-            dt.used_materials.push(head_mat);
+            used_materials.push(head_mat);
             last_used_mat = head_mat;
         }
         if head_mesh != last_used_mesh {
-            dt.used_meshes.push(head_mesh);
+            used_meshes.push(head_mesh);
             last_used_mesh = head_mesh;
         }
-        if head_pass_count > 0 {
-            dt.mark_used_mat_slot(head_mat_slot);
+        if head_pass_count > 0 && head_mat_slot != last_used_mat_slot {
+            last_used_mat_slot = head_mat_slot;
+            mark_used_mat_slot_inline(
+                used_mat_slots,
+                used_mat_slot_marks,
+                used_mat_slot_gen,
+                head_mat_slot,
+            );
         }
 
         // Exact RenderStats tracking matching `RenderStats.DrawFast`.
@@ -797,16 +948,16 @@ pub(super) fn emit_sorted_segments(
 
     if seg_open {
         emit_keyword_diff(
-            &mut dt.stream_bytes,
+            stream_bytes,
             &string_ids.kw_ids,
             &mut current_kw_bits,
             global_kw_bits,
         );
         if current_tagged_block != 0 {
-            encode_state_override(&mut dt.stream_bytes, None);
+            encode_state_override(stream_bytes, None);
         }
-        seg.byte_len = (dt.stream_bytes.len() as u32) - seg.byte_offset;
-        dt.segments.push(seg);
+        seg.byte_len = (stream_bytes.len() as u32) - seg.byte_offset;
+        segments.push(seg);
     }
 
     // Direct Rust-to-Rust submission when requested, pure-native, and a direct sink is registered!
