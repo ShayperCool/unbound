@@ -222,7 +222,7 @@ impl Layout {
             at: 16,
         };
         let block_count = ir.u32()? as usize;
-        let mut blocks = Vec::with_capacity(block_count.min(info.len()));
+        let mut blocks = Vec::with_capacity(block_count.min(info.len() / 10));
         for _ in 0..block_count {
             blocks.push(Block {
                 size: ir.u32()?,
@@ -231,7 +231,7 @@ impl Layout {
             });
         }
         let node_count = ir.u32()? as usize;
-        let mut nodes = Vec::with_capacity(node_count.min(info.len()));
+        let mut nodes = Vec::with_capacity(node_count.min(info.len() / 21));
         for _ in 0..node_count {
             nodes.push(Node {
                 offset: ir.i64()?,
@@ -275,11 +275,12 @@ impl Layout {
             .checked_sub(offset)
             .context("the offset lies past the file's end")?;
         let head_len = (archive_len.min(4096)) as usize;
-        let mut head = vec![0u8; head_len];
+        let mut head_buf = [0u8; 4096];
+        let head = &mut head_buf[..head_len];
         if head_len > 0 {
-            read_exact_at_offset(file, offset, &mut head)?;
+            read_exact_at_offset(file, offset, head)?;
         }
-        let header = ParsedHeader::read(&head)?;
+        let header = ParsedHeader::read(head)?;
         let info_at_end = header.flags & 0x80 != 0;
         let compressed_info = header.compressed_info as u64;
         if info_at_end {

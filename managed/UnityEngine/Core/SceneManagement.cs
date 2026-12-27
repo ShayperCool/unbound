@@ -638,6 +638,13 @@ namespace UnityEngine.SceneManagement
                 && !prefetchKey.StartsWith("bundle:", StringComparison.Ordinal)
                 && !prefetchKey.StartsWith("meta:", StringComparison.Ordinal)
                 && !prefetchKey.StartsWith("raw:", StringComparison.Ordinal);
+            AssetBundle bundlePrefetchOwner = null;
+            ulong bundlePrefetchId = 0;
+            bool canBundlePrefetch = async
+                && (Unbound.Runtime.Native.IsReady || Unbound.Runtime.Native.DocumentLoaderOverride != null)
+                && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
+                && BundleSceneDocumentCache.TryGetLoadedBundle(prefetchKey, out bundlePrefetchId, out bundlePrefetchOwner);
+            bool prefetchedFromCache = false;
             void RunPrefetchOnce()
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
@@ -664,6 +671,8 @@ namespace UnityEngine.SceneManagement
             {
                 pinnedAssets?.Clear();
                 pinnedAssets = null;
+                documents = null;
+                bundlePrefetchOwner = null;
                 System.Threading.Volatile.Write(ref prefetchedDocuments, null);
                 bgDocsTask = null;
                 ulong gen = (ulong)System.Threading.Interlocked.Exchange(ref prefetchGen, 0UL);
@@ -672,7 +681,37 @@ namespace UnityEngine.SceneManagement
             }
             Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
                 ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
-                : null;
+                : canBundlePrefetch
+                    ? () =>
+                    {
+                        if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
+                            return System.Threading.Tasks.Task.CompletedTask;
+                        if (!BundleSceneDocumentCache.IsBundleStillLoaded(bundlePrefetchOwner, bundlePrefetchId))
+                            return System.Threading.Tasks.Task.CompletedTask;
+                        if (BundleSceneDocumentCache.TryGet(prefetchKey, Unbound.Runtime.Native.LoadDocuments, out var cachedDocs))
+                        {
+                            prefetchedFromCache = true;
+                            System.Threading.Volatile.Write(ref prefetchedDocuments, cachedDocs);
+                            return System.Threading.Tasks.Task.CompletedTask;
+                        }
+                        return System.Threading.Tasks.Task.Run(() =>
+                        {
+                            if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
+                                return;
+                            try
+                            {
+                                var decoded = Unbound.Runtime.Native.LoadDocuments(prefetchKey);
+                                if (decoded != null && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
+                                    System.Threading.Volatile.Write(ref prefetchedDocuments, decoded);
+                            }
+                            catch (Exception)
+                            {
+                                // Concurrent bundle unload or read failure: main-thread prepare falls
+                                // through to SceneLoader.ReadDocuments for standard error reporting.
+                            }
+                        });
+                    }
+                    : null;
             Func<double, Func<double>, float?> stepPreload = (async && canPrefetch)
                 ? (budgetMs, clock) =>
                 {
@@ -774,9 +813,28 @@ namespace UnityEngine.SceneManagement
                     bgDocsTask = null;
                 }
                 System.Threading.Volatile.Write(ref prefetchedDocuments, null);
-                documents = (decoded != null && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments)
-                    ? decoded
-                    : SceneLoader.ReadDocuments(data);
+                if (canBundlePrefetch)
+                {
+                    if (decoded != null
+                        && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
+                        && BundleSceneDocumentCache.IsBundleStillLoaded(bundlePrefetchOwner, bundlePrefetchId))
+                    {
+                        if (!prefetchedFromCache)
+                            BundleSceneDocumentCache.Store(prefetchKey, bundlePrefetchOwner, Unbound.Runtime.Native.LoadDocuments, decoded);
+                        documents = decoded;
+                    }
+                    else
+                    {
+                        BundleSceneDocumentCache.PruneUnloaded();
+                        documents = SceneLoader.ReadDocuments(data);
+                    }
+                }
+                else
+                {
+                    documents = (decoded != null && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments)
+                        ? decoded
+                        : SceneLoader.ReadDocuments(data);
+                }
             }, startBackgroundPrepare: startBackground, stepPreload: stepPreload, cleanup: CleanupPrefetch);
             // The Editor unloads unused assets and collects the managed heap after a Single load
             // when EditorSettings.forceAssetUnloadAndGCOnSceneLoad is on (Scripting API 6000.0), as
@@ -827,6 +885,7 @@ namespace UnityEngine.SceneManagement
         internal static void ResetPending()
         {
             System.Threading.Interlocked.Increment(ref s_PrefetchEpoch);
+            BundleSceneDocumentCache.Clear();
             s_Operations.Clear();
             s_Requested.Clear();
             s_UnloadingListed.Clear();
@@ -1389,6 +1448,7 @@ namespace UnityEngine.SceneManagement
             // teardown ends; engine code sees it forgotten now, as before.
             if (activeThroughUnloaded) SceneRegistry.CloseForSingleLoad(data);
             else SceneRegistry.Forget(data);
+            BundleSceneDocumentCache.PruneUnloaded();
         }
     }
 }

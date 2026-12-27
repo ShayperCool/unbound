@@ -28,7 +28,17 @@ namespace Unbound.Runtime
 
         internal static List<YDocument> ReadDocuments(SceneData scene)
         {
-            try { return DocumentReader(scene.LoadKey ?? scene.Path); }
+            string key = scene.LoadKey ?? scene.Path;
+            var reader = DocumentReader;
+            if (BundleSceneDocumentCache.TryGet(key, reader, out var cached))
+                return cached;
+            try
+            {
+                var docs = reader(key);
+                if (docs != null && BundleSceneDocumentCache.TryGetLoadedBundle(key, out _, out var owner))
+                    BundleSceneDocumentCache.Store(key, owner, reader, docs);
+                return docs;
+            }
             catch (Exception e)
             {
                 Debug.LogError($"Unbound: could not load scene {scene.Path}: {e.Message}" + ClassCoverage.DoctorHint);
@@ -230,6 +240,349 @@ namespace Unbound.Runtime
             foreach (var c in go.m_Components)
                 if (!c.m_Destroyed) into.Add(c);
             foreach (var child in t.m_Children) CollectActive(child, into);
+        }
+    }
+
+    /// <summary>Strictly bounded LRU cache of immutable decoded <see cref="YDocument"/> lists for
+    /// loaded streamed-scene <see cref="AssetBundle"/>s (<c>bundle:&lt;id&gt;/&lt;file&gt;</c>).
+    /// Avoids repeating UnityFS decompression, SerializedFile parsing, UYB2 encoding, and managed
+    /// decoding on repeated reloads of the same bundled scene while remaining lifecycle-safe:
+    /// entries track the owning <see cref="AssetBundle"/> instance via <see cref="WeakReference{T}"/>,
+    /// purge automatically once the bundle unloads, enforce strict entry and byte caps, and clear
+    /// on <see cref="Application.lowMemory"/> or session reset.</summary>
+    internal static class BundleSceneDocumentCache
+    {
+        internal const int MaxEntries = 2;
+        internal const long MaxTotalBytes = 8L * 1024 * 1024;
+
+        sealed class Entry
+        {
+            internal string Key;
+            internal ulong BundleId;
+            internal WeakReference<AssetBundle> OwnerBundle;
+            internal Func<string, List<YDocument>> Reader;
+            internal List<YDocument> Documents;
+            internal long EstimatedBytes;
+            internal long LastUsedStamp;
+        }
+
+        static readonly object s_Lock = new object();
+        static readonly List<Entry> s_Entries = new List<Entry>(MaxEntries);
+        static long s_TotalBytes;
+        static long s_Clock;
+        static long s_Hits;
+        static long s_Misses;
+
+        static BundleSceneDocumentCache()
+        {
+            Application.lowMemory += Clear;
+        }
+
+        internal static int Count { get { lock (s_Lock) return s_Entries.Count; } }
+        internal static long TotalEstimatedBytes { get { lock (s_Lock) return s_TotalBytes; } }
+        internal static long HitCount { get { lock (s_Lock) return s_Hits; } }
+        internal static long MissCount { get { lock (s_Lock) return s_Misses; } }
+
+        internal static void ResetStats()
+        {
+            lock (s_Lock)
+            {
+                s_Hits = 0;
+                s_Misses = 0;
+            }
+        }
+
+        internal static void Clear()
+        {
+            lock (s_Lock)
+            {
+                s_Entries.Clear();
+                s_TotalBytes = 0;
+            }
+        }
+
+        /// <summary>Parses a full streamed-scene bundle key (<c>bundle:&lt;id&gt;/&lt;file&gt;</c>).
+        /// Rejects sub-request prefixes (<c>bundle:header:</c>, <c>bundle:ids:</c>,
+        /// <c>bundle:closure:</c>) and non-numeric synthetic keys.</summary>
+        internal static bool TryParseBundleSceneKey(string key, out ulong bundleId, out string file)
+        {
+            bundleId = 0;
+            file = null;
+            if (string.IsNullOrEmpty(key) || !key.StartsWith("bundle:", StringComparison.Ordinal))
+                return false;
+            const int prefixLen = 7;
+            int slash = key.IndexOf('/', prefixLen);
+            if (slash <= prefixLen || slash + 1 >= key.Length)
+                return false;
+            ReadOnlySpan<char> idSpan = key.AsSpan(prefixLen, slash - prefixLen);
+            for (int i = 0; i < idSpan.Length; i++)
+            {
+                char c = idSpan[i];
+                if (c < '0' || c > '9') return false;
+            }
+            if (!ulong.TryParse(idSpan, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out bundleId) || bundleId == 0)
+                return false;
+            file = key.Substring(slash + 1);
+            return true;
+        }
+
+        /// <summary>Finds the currently loaded <see cref="AssetBundle"/> matching a
+        /// <c>bundle:&lt;id&gt;/&lt;file&gt;</c> scene key. Must be called on the main thread.</summary>
+        internal static bool TryGetLoadedBundle(string key, out ulong bundleId, out AssetBundle bundle)
+        {
+            bundle = null;
+            if (!TryParseBundleSceneKey(key, out bundleId, out _))
+                return false;
+            var loaded = AssetBundle.GetAllLoadedAssetBundles_Native();
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                var candidate = loaded[i];
+                if (candidate is not null && !candidate.m_Destroyed && candidate.m_NativeId == bundleId)
+                {
+                    bundle = candidate;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Verifies on the main thread that <paramref name="bundle"/> is still loaded and
+        /// owns <paramref name="bundleId"/>.</summary>
+        internal static bool IsBundleStillLoaded(AssetBundle bundle, ulong bundleId)
+        {
+            if (bundle is null || bundle.m_Destroyed || bundle.m_NativeId != bundleId || bundleId == 0)
+                return false;
+            var loaded = AssetBundle.GetAllLoadedAssetBundles_Native();
+            for (int i = 0; i < loaded.Length; i++)
+                if (ReferenceEquals(loaded[i], bundle))
+                    return true;
+            return false;
+        }
+
+        /// <summary>Evicts cached entries whose owning <see cref="AssetBundle"/> has been unloaded.
+        /// Must be called on the main thread.</summary>
+        internal static void PruneUnloaded()
+        {
+            lock (s_Lock)
+            {
+                if (s_Entries.Count == 0) return;
+            }
+            var loaded = AssetBundle.GetAllLoadedAssetBundles_Native();
+            lock (s_Lock)
+            {
+                PruneUnloadedLocked(loaded);
+            }
+        }
+
+        /// <summary>Main-thread lookup for a cached bundle scene document list.</summary>
+        internal static bool TryGet(string key, Func<string, List<YDocument>> reader, out List<YDocument> documents)
+        {
+            documents = null;
+            if (!TryParseBundleSceneKey(key, out ulong bundleId, out _))
+                return false;
+            lock (s_Lock)
+            {
+                if (s_Entries.Count == 0)
+                {
+                    s_Misses++;
+                    return false;
+                }
+            }
+            var loaded = AssetBundle.GetAllLoadedAssetBundles_Native();
+            AssetBundle owner = null;
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                var candidate = loaded[i];
+                if (candidate is not null && !candidate.m_Destroyed && candidate.m_NativeId == bundleId)
+                {
+                    owner = candidate;
+                    break;
+                }
+            }
+            lock (s_Lock)
+            {
+                PruneUnloadedLocked(loaded);
+                if (owner is null)
+                {
+                    s_Misses++;
+                    return false;
+                }
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    var entry = s_Entries[i];
+                    if (entry.BundleId == bundleId
+                        && string.Equals(entry.Key, key, StringComparison.Ordinal)
+                        && ReferenceEquals(entry.Reader, reader)
+                        && entry.OwnerBundle.TryGetTarget(out var entryOwner)
+                        && ReferenceEquals(entryOwner, owner))
+                    {
+                        entry.LastUsedStamp = ++s_Clock;
+                        s_Hits++;
+                        documents = entry.Documents;
+                        return true;
+                    }
+                }
+                s_Misses++;
+                return false;
+            }
+        }
+
+        /// <summary>Main-thread insertion into the bounded LRU cache. Rejects entries from unloaded
+        /// bundles or entries whose estimated footprint exceeds <see cref="MaxTotalBytes"/>.</summary>
+        internal static void Store(string key, AssetBundle owner, Func<string, List<YDocument>> reader, List<YDocument> documents)
+        {
+            if (documents == null || owner is null || owner.m_Destroyed
+                || !TryParseBundleSceneKey(key, out ulong bundleId, out _)
+                || owner.m_NativeId != bundleId)
+                return;
+            var loaded = AssetBundle.GetAllLoadedAssetBundles_Native();
+            bool ownerLoaded = false;
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                if (ReferenceEquals(loaded[i], owner))
+                {
+                    ownerLoaded = true;
+                    break;
+                }
+            }
+            if (!ownerLoaded)
+            {
+                lock (s_Lock) PruneUnloadedLocked(loaded);
+                return;
+            }
+            long estimatedBytes = EstimateDocumentsBytes(documents, MaxTotalBytes + 1);
+            lock (s_Lock)
+            {
+                PruneUnloadedLocked(loaded);
+                for (int i = s_Entries.Count - 1; i >= 0; i--)
+                {
+                    var existing = s_Entries[i];
+                    if (existing.BundleId == bundleId && string.Equals(existing.Key, key, StringComparison.Ordinal))
+                    {
+                        s_TotalBytes -= existing.EstimatedBytes;
+                        s_Entries.RemoveAt(i);
+                    }
+                }
+                if (estimatedBytes > MaxTotalBytes)
+                    return;
+                while (s_Entries.Count >= MaxEntries || s_TotalBytes + estimatedBytes > MaxTotalBytes)
+                {
+                    if (s_Entries.Count == 0) break;
+                    int oldest = 0;
+                    for (int i = 1; i < s_Entries.Count; i++)
+                        if (s_Entries[i].LastUsedStamp < s_Entries[oldest].LastUsedStamp)
+                            oldest = i;
+                    s_TotalBytes -= s_Entries[oldest].EstimatedBytes;
+                    s_Entries.RemoveAt(oldest);
+                }
+                if (s_TotalBytes + estimatedBytes > MaxTotalBytes)
+                    return;
+                s_Entries.Add(new Entry
+                {
+                    Key = key,
+                    BundleId = bundleId,
+                    OwnerBundle = new WeakReference<AssetBundle>(owner),
+                    Reader = reader,
+                    Documents = documents,
+                    EstimatedBytes = estimatedBytes,
+                    LastUsedStamp = ++s_Clock,
+                });
+                s_TotalBytes += estimatedBytes;
+            }
+        }
+
+        static void PruneUnloadedLocked(AssetBundle[] loaded)
+        {
+            for (int i = s_Entries.Count - 1; i >= 0; i--)
+            {
+                var entry = s_Entries[i];
+                if (!IsEntryAlive(entry, loaded))
+                {
+                    s_TotalBytes -= entry.EstimatedBytes;
+                    s_Entries.RemoveAt(i);
+                }
+            }
+            if (s_TotalBytes < 0) s_TotalBytes = 0;
+        }
+
+        static bool IsEntryAlive(Entry entry, AssetBundle[] loaded)
+        {
+            if (!entry.OwnerBundle.TryGetTarget(out var owner)
+                || owner is null
+                || owner.m_Destroyed
+                || owner.m_NativeId != entry.BundleId)
+                return false;
+            for (int i = 0; i < loaded.Length; i++)
+                if (ReferenceEquals(loaded[i], owner))
+                    return true;
+            return false;
+        }
+
+        internal static long EstimateDocumentsBytes(List<YDocument> documents, long stopAt = long.MaxValue)
+        {
+            if (documents == null) return 0;
+            long total = 64L + (long)documents.Capacity * 8L;
+            for (int i = 0; i < documents.Count && total < stopAt; i++)
+            {
+                var doc = documents[i];
+                if (doc == null) continue;
+                total += 48L;
+                EstimateNodeBytes(doc.Body, ref total, stopAt, 0);
+            }
+            return total;
+        }
+
+        static void EstimateNodeBytes(YNode node, ref long total, long stopAt, int depth)
+        {
+            if (node == null || total >= stopAt) return;
+            if (depth > 64)
+            {
+                total += 64L;
+                return;
+            }
+            switch (node.Kind)
+            {
+                case YKind.Null:
+                    return;
+                case YKind.Scalar:
+                {
+                    var raw = node.RawBytes;
+                    if (raw != null)
+                    {
+                        total += 64L + raw.Length;
+                        return;
+                    }
+                    var s = node.Scalar;
+                    if (s == null || s.Length == 0) return;
+                    total += s.Length <= 8 ? 8L : 32L + (long)s.Length * 2L;
+                    return;
+                }
+                case YKind.Seq:
+                {
+                    var items = node.Items;
+                    total += 40L;
+                    if (items != null && items.Length > 0)
+                    {
+                        total += 24L + (long)items.Length * 8L;
+                        for (int i = 0; i < items.Length && total < stopAt; i++)
+                            EstimateNodeBytes(items[i], ref total, stopAt, depth + 1);
+                    }
+                    return;
+                }
+                case YKind.Map:
+                {
+                    var values = node.Values;
+                    total += 40L;
+                    if (values != null && values.Length > 0)
+                    {
+                        total += 24L + (long)values.Length * 8L;
+                        for (int i = 0; i < values.Length && total < stopAt; i++)
+                            EstimateNodeBytes(values[i], ref total, stopAt, depth + 1);
+                    }
+                    return;
+                }
+            }
         }
     }
 

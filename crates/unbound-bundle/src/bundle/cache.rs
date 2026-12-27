@@ -168,8 +168,11 @@ impl<'a> CacheBlockWriter<'a> {
         if self.compress {
             match self.compression {
                 CacheCompression::Lz4Flex => {
-                    self.out
-                        .extend_from_slice(&lz4_flex::block::compress(chunk));
+                    let bound = lz4_flex::block::get_maximum_output_size(chunk.len());
+                    self.out.resize(start + bound, 0);
+                    let written = lz4_flex::block::compress_into(chunk, &mut self.out[start..])
+                        .context("LZ4 compression failed")?;
+                    self.out.truncate(start + written);
                 }
                 #[cfg(feature = "lz4-hc")]
                 CacheCompression::ReferenceLz4Hc => {
@@ -326,21 +329,26 @@ pub fn cache_form_with(
         info.extend(node.path.as_bytes());
         info.push(0);
     }
-    let packed_info = match compression {
-        CacheCompression::Lz4Flex => lz4_flex::block::compress(&info),
+    let packed_info_start = out.len();
+    match compression {
+        CacheCompression::Lz4Flex => {
+            let bound = lz4_flex::block::get_maximum_output_size(info.len());
+            out.resize(packed_info_start + bound, 0);
+            let written = lz4_flex::block::compress_into(&info, &mut out[packed_info_start..])
+                .context("LZ4 info compression failed")?;
+            out.truncate(packed_info_start + written);
+        }
         #[cfg(feature = "lz4-hc")]
         CacheCompression::ReferenceLz4Hc => {
-            let mut packed = Vec::new();
-            lz4_sys_hc_block(&info, &mut packed)?;
-            packed
+            lz4_sys_hc_block(&info, &mut out)?;
         }
-    };
+    }
+    let packed_info_len = out.len() - packed_info_start;
 
-    out.extend(&packed_info);
     let total = out.len() as i64;
     out[size_at..size_at + 8].copy_from_slice(&total.to_be_bytes());
     out[packed_info_len_at..packed_info_len_at + 4]
-        .copy_from_slice(&(packed_info.len() as u32).to_be_bytes());
+        .copy_from_slice(&(packed_info_len as u32).to_be_bytes());
     out[info_len_at..info_len_at + 4].copy_from_slice(&(info.len() as u32).to_be_bytes());
 
     Ok(CacheForm {

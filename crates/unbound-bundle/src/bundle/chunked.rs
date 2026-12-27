@@ -1,7 +1,7 @@
 //! On-demand chunked UnityFS reader, globally bounded LRU decoded-block cache, lazy streaming
 //! LZMA block reader, and streaming / parallel CRC-32 verification helpers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs::File;
 use std::io::{Read, Write};
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
+use rustc_hash::FxHashMap;
 
 use super::compression::{decompress_into, decompress_lzma_range, stream_lzma_from_reader};
 #[cfg(unix)]
@@ -127,7 +128,7 @@ type BlockCacheKey = (u64, usize);
 /// Globally bounded LRU cache of decoded UnityFS data blocks shared across all open lazy
 /// [`super::Archive`] instances.
 pub(super) struct GlobalBlockCache {
-    entries: HashMap<BlockCacheKey, (u64, Arc<[u8]>)>,
+    entries: FxHashMap<BlockCacheKey, (u64, Arc<[u8]>)>,
     lru: BTreeMap<u64, BlockCacheKey>,
     clock: u64,
     pub(super) bytes: usize,
@@ -143,7 +144,7 @@ impl Default for GlobalBlockCache {
 impl GlobalBlockCache {
     pub(super) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             lru: BTreeMap::new(),
             clock: 0,
             bytes: 0,
@@ -347,13 +348,18 @@ impl ChunkedArchive {
             return Ok(hit);
         }
         let block = self.blocks[idx];
-        let mut decoded = vec![0u8; block.size as usize];
+        // Allocate the shared `Arc<[u8]>` directly so decompressing into it avoids a redundant
+        // full-block `Vec<u8> -> Arc<[u8]>` allocation and memcpy on every cache miss.
+        // SAFETY: `Arc::new_zeroed_slice` zero-initializes every byte, which is valid for `u8`.
+        let mut arc: Arc<[u8]> =
+            unsafe { Arc::new_zeroed_slice(block.size as usize).assume_init() };
+        let decoded = Arc::get_mut(&mut arc).expect("newly allocated Arc is unique");
         let compression = (block.flags & 0x3f) as u32;
         if compression == 1 {
             let mut reader = self
                 .source
                 .reader_at(self.block_stored_offsets[idx], block.stored as usize);
-            let mut cursor = std::io::Cursor::new(decoded.as_mut_slice());
+            let mut cursor = std::io::Cursor::new(decoded);
             stream_lzma_from_reader(&mut reader, block.size as usize, &mut cursor)?;
         } else {
             match &self.source {
@@ -361,23 +367,22 @@ impl ChunkedArchive {
                     let start = self.block_stored_offsets[idx] as usize;
                     let end = start + block.stored as usize;
                     let src = bytes.get(start..end).context("truncated bundle")?;
-                    decompress_into(src, compression, &mut decoded)?;
+                    decompress_into(src, compression, decoded)?;
                 }
                 #[cfg(unix)]
                 ChunkSource::File { .. } => {
                     if compression == 0 {
                         self.source
-                            .read_exact_at(self.block_stored_offsets[idx], &mut decoded)?;
+                            .read_exact_at(self.block_stored_offsets[idx], decoded)?;
                     } else {
                         let mut raw = vec![0u8; block.stored as usize];
                         self.source
                             .read_exact_at(self.block_stored_offsets[idx], &mut raw)?;
-                        decompress_into(&raw, compression, &mut decoded)?;
+                        decompress_into(&raw, compression, decoded)?;
                     }
                 }
             }
         }
-        let arc: Arc<[u8]> = Arc::from(decoded);
         global_block_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -465,7 +470,9 @@ impl ChunkedArchive {
                     b.size as usize
                 };
                 let take = block_take_end - first_skip;
-                if first_skip == 0 && take == b.size as usize {
+                if comp == 0 && src.len() == b.size as usize {
+                    out[out_pos..out_pos + take].copy_from_slice(&src[first_skip..block_take_end]);
+                } else if first_skip == 0 && take == b.size as usize {
                     decompress_into(src, comp, &mut out[out_pos..out_pos + take])?;
                 } else {
                     let mut tmp = vec![0u8; b.size as usize];
@@ -530,9 +537,14 @@ impl ChunkedArchive {
             if last_partial {
                 let b = self.blocks[batch_end];
                 let src = &raw_slice[cursor..cursor + b.stored as usize];
-                let mut tmp = vec![0u8; b.size as usize];
-                decompress_into(src, (b.flags & 0x3f) as u32, &mut tmp)?;
-                out[out_pos..out_pos + last_take].copy_from_slice(&tmp[..last_take]);
+                let comp = (b.flags & 0x3f) as u32;
+                if comp == 0 && src.len() == b.size as usize {
+                    out[out_pos..out_pos + last_take].copy_from_slice(&src[..last_take]);
+                } else {
+                    let mut tmp = vec![0u8; b.size as usize];
+                    decompress_into(src, comp, &mut tmp)?;
+                    out[out_pos..out_pos + last_take].copy_from_slice(&tmp[..last_take]);
+                }
                 out_pos += last_take;
             }
         }
