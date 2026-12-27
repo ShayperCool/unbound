@@ -4,12 +4,12 @@
 //! TextCore's `font_render_glyph`).
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
     time::SystemTime,
 };
 use unbound_assets::{
@@ -69,13 +69,22 @@ struct OpenedEntry {
 static FACES: RwLock<Vec<Arc<FontFace>>> = RwLock::new(Vec::new());
 /// Handles of loaded faces by `(source_key, face_index)`: each file/resource is read and parsed
 /// once per unchanged metadata stamp.
-static OPENED: OnceLock<Mutex<HashMap<(PathBuf, u32), OpenedEntry>>> = OnceLock::new();
+static OPENED: OnceLock<Mutex<FxHashMap<(PathBuf, u32), OpenedEntry>>> = OnceLock::new();
+/// Shared file-byte cache by path and metadata stamp (weakly held so fonts are never pinned
+/// beyond live faces): lets multiple faces of a `.ttc`/`.otc` collection share one `Arc<[u8]>`
+/// buffer with zero redundant disk reads or multi-megabyte buffer duplicates.
+static SHARED_FILE_BYTES: OnceLock<Mutex<FxHashMap<PathBuf, (FileMetaStamp, Weak<[u8]>)>>> =
+    OnceLock::new();
 /// Cached `.meta` font importer settings by meta file path and metadata stamp.
-static META_SETTINGS: OnceLock<Mutex<HashMap<PathBuf, (Option<FileMetaStamp>, FontSettings)>>> =
+static META_SETTINGS: OnceLock<Mutex<FxHashMap<PathBuf, (Option<FileMetaStamp>, FontSettings)>>> =
     OnceLock::new();
 
-fn opened_map() -> &'static Mutex<HashMap<(PathBuf, u32), OpenedEntry>> {
-    OPENED.get_or_init(|| Mutex::new(HashMap::new()))
+fn opened_map() -> &'static Mutex<FxHashMap<(PathBuf, u32), OpenedEntry>> {
+    OPENED.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+fn shared_file_bytes() -> &'static Mutex<FxHashMap<PathBuf, (FileMetaStamp, Weak<[u8]>)>> {
+    SHARED_FILE_BYTES.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn register(face: FontFace) -> u64 {
@@ -85,11 +94,11 @@ fn register(face: FontFace) -> u64 {
 }
 
 /// The face of a font source (a collection's `index`th), loaded once per unchanged `stamp`.
-fn load_with_hinting(
+fn load_arc_with_hinting(
     key: (PathBuf, u32),
     stamp: CacheStamp,
     colr_native_hinting: bool,
-    data: impl FnOnce() -> Result<Vec<u8>>,
+    data: impl FnOnce() -> Result<Arc<[u8]>>,
 ) -> Result<u64> {
     {
         let opened = opened_map().lock().unwrap();
@@ -99,7 +108,7 @@ fn load_with_hinting(
             return Ok(entry.handle);
         }
     }
-    let face = FontFace::from_bytes_with_native_colr_hinting(data()?, key.1, colr_native_hinting)?;
+    let face = FontFace::from_arc_with_native_colr_hinting(data()?, key.1, colr_native_hinting)?;
     let mut opened = opened_map().lock().unwrap();
     if let Some(entry) = opened.get(&key)
         && entry.stamp == stamp
@@ -111,8 +120,8 @@ fn load_with_hinting(
     Ok(handle)
 }
 
-fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u64> {
-    load_with_hinting(
+fn load_arc(key: (PathBuf, u32), data: impl FnOnce() -> Result<Arc<[u8]>>) -> Result<u64> {
+    load_arc_with_hinting(
         key,
         CacheStamp::Immutable,
         crate::state::state().font_colr_native_hinting,
@@ -120,15 +129,33 @@ fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u
     )
 }
 
+fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u64> {
+    load_arc(key, || data().map(Arc::from))
+}
+
 fn load_file_with_hinting(path: &Path, index: u32, colr_native_hinting: bool) -> Result<u64> {
     let key = (path.to_path_buf(), index);
     let Some(stamp) = FileMetaStamp::of(path) else {
         opened_map().lock().unwrap().remove(&key);
+        shared_file_bytes().lock().unwrap().remove(path);
         let _ = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         bail!("reading {}: not a regular file", path.display());
     };
-    load_with_hinting(key, CacheStamp::File(stamp), colr_native_hinting, || {
-        std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+    load_arc_with_hinting(key, CacheStamp::File(stamp), colr_native_hinting, || {
+        if let Some((cached_stamp, weak)) = shared_file_bytes().lock().unwrap().get(path)
+            && *cached_stamp == stamp
+            && let Some(shared) = weak.upgrade()
+        {
+            return Ok(shared);
+        }
+        let bytes: Arc<[u8]> = std::fs::read(path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .into();
+        shared_file_bytes()
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), (stamp, Arc::downgrade(&bytes)));
+        Ok(bytes)
     })
 }
 
@@ -139,7 +166,7 @@ fn load_file(path: &Path, index: u32) -> Result<u64> {
 fn read_cached_font_settings(asset_file: &Path) -> FontSettings {
     let meta_path = PathBuf::from(format!("{}.meta", asset_file.display()));
     let stamp = FileMetaStamp::of(&meta_path);
-    let cache = META_SETTINGS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = META_SETTINGS.get_or_init(|| Mutex::new(FxHashMap::default()));
     {
         let map = cache.lock().unwrap();
         if let Some((cached_stamp, settings)) = map.get(&meta_path)
@@ -163,6 +190,16 @@ fn read_cached_font_settings(asset_file: &Path) -> FontSettings {
 fn face(handle: u64) -> Option<Arc<FontFace>> {
     let faces = FACES.read().unwrap();
     faces.get((handle as usize).checked_sub(1)?).cloned()
+}
+
+/// Runs `f` with a borrowed `&FontFace` under a shared read lock, avoiding `Arc` refcount
+/// increments on high-frequency lock-free lookups (`glyph_index`, `has_char`).
+/// Caller MUST NOT acquire `FACES.write()` (e.g. via `load_file`) inside `f`.
+#[inline]
+fn with_face<R>(handle: u64, f: impl FnOnce(&FontFace) -> R) -> Option<R> {
+    let faces = FACES.read().unwrap();
+    let face = faces.get((handle as usize).checked_sub(1)?)?;
+    Some(f(face))
 }
 
 /// TextCore: glyph `glyph` of a face at `pixels` per em. With a render mode (a
@@ -205,10 +242,10 @@ pub fn strike(handle: u64, pixels: i32) -> Result<Json> {
 
 /// The glyph index of a code point in a face (0 when the face lacks it).
 pub fn glyph_index(handle: u64, codepoint: u32) -> u32 {
-    match (face(handle), char::from_u32(codepoint)) {
-        (Some(face), Some(c)) => u32::from(face.glyph_index(c)),
-        _ => 0,
-    }
+    let Some(c) = char::from_u32(codepoint) else {
+        return 0;
+    };
+    with_face(handle, |face| u32::from(face.glyph_index(c))).unwrap_or(0)
 }
 
 /// What TextCore's FaceInfo needs of a face, in font units.
@@ -238,12 +275,7 @@ pub fn describe(handle: u64) -> Result<Json> {
 pub fn kerning(handle: u64, firsts: Option<&[u16]>, seconds: Option<&[u16]>) -> Result<Json> {
     let face = face(handle).context("no such face")?;
     let pairs = face.kerning(firsts, seconds);
-    Ok(json!(
-        pairs
-            .iter()
-            .map(|(a, b, v)| json!([a, b, v]))
-            .collect::<Vec<_>>()
-    ))
+    Ok(serde_json::to_value(&pairs)?)
 }
 
 pub fn pair_adjustments(
@@ -291,18 +323,26 @@ pub fn glyph(handle: u64, codepoint: u32, size: f32, style: i32) -> Option<Glyph
 /// The face a styled request of `handle` renders from, when it is another face: an installed face
 /// of the family with that style. Looked up once per face and style.
 fn styled_face(handle: u64, requested: &FontFace, style: i32) -> Option<u64> {
-    static STYLED: OnceLock<Mutex<HashMap<(u64, i32), Option<u64>>>> = OnceLock::new();
-    let mut styled = STYLED.get_or_init(Default::default).lock().unwrap();
-    *styled.entry((handle, style)).or_insert_with(|| {
-        if requested.legacy_style() == style {
-            return None;
-        }
-        let (path, index) = find_styled_os_font(&requested.metrics().family, style)?;
+    static STYLED: OnceLock<RwLock<FxHashMap<(u64, i32), Option<u64>>>> = OnceLock::new();
+    let cache = STYLED.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(&cached) = cache.read().unwrap().get(&(handle, style)) {
+        return cached;
+    }
+    let resolved = if requested.legacy_style() == style {
+        None
+    } else if let Some((path, index)) = find_styled_os_font(&requested.metrics().family, style) {
         load_file(&path, index)
             .map_err(|e| tracing::debug!("styled face {}: {e:#}", path.display()))
             .ok()
             .filter(|&found| found != handle)
-    })
+    } else {
+        None
+    };
+    *cache
+        .write()
+        .unwrap()
+        .entry((handle, style))
+        .or_insert(resolved)
 }
 
 /// The installed face of `family` whose style name says `style` (1 bold, 2 italic): bold when a
@@ -649,10 +689,10 @@ pub fn dispatch_binary(method: &str, blob: &[u8], unity_data: &Path) -> Option<R
 }
 
 pub fn has_char(handle: u64, codepoint: u32) -> bool {
-    match (face(handle), char::from_u32(codepoint)) {
-        (Some(face), Some(c)) => face.has_char(c),
-        _ => false,
-    }
+    let Some(c) = char::from_u32(codepoint) else {
+        return false;
+    };
+    with_face(handle, |face| face.has_char(c)).unwrap_or(false)
 }
 
 /// Extracts `LegacyRuntime.ttf` bytes from an installed Unity player's resources (used by
@@ -684,12 +724,12 @@ pub fn extract_builtin_legacy_runtime_ttf(unity_data: &Path) -> Option<Vec<u8>> 
 /// (standalone players), then extracts from an installed Unity player's resources, falling back
 /// to a metrically compatible OS font.
 fn builtin_face(unity_data: &Path) -> Result<(u64, PathBuf)> {
-    static BUILTIN: OnceLock<Result<(Vec<u8>, PathBuf), String>> = OnceLock::new();
+    static BUILTIN: OnceLock<Result<(Arc<[u8]>, PathBuf), String>> = OnceLock::new();
     let found = BUILTIN.get_or_init(|| {
         let bundled = unity_data.join("Resources").join("LegacyRuntime.ttf");
         if bundled.is_file() {
             match std::fs::read(&bundled) {
-                Ok(bytes) if !bytes.is_empty() => return Ok((bytes, bundled)),
+                Ok(bytes) if !bytes.is_empty() => return Ok((bytes.into(), bundled)),
                 Ok(_) => {}
                 Err(e) => return Err(format!("{}: {e}", bundled.display())),
             }
@@ -706,7 +746,7 @@ fn builtin_face(unity_data: &Path) -> Result<(u64, PathBuf)> {
                     if let Err(e) = cache.save() {
                         tracing::debug!("saving the built-in cache index: {e:#}");
                     }
-                    return Ok((font.data.clone(), file));
+                    return Ok((Arc::from(font.data.as_slice()), file));
                 }
                 Err(e) => errors.push(format!("{}: {e:#}", file.display())),
             }
@@ -716,7 +756,7 @@ fn builtin_face(unity_data: &Path) -> Result<(u64, PathBuf)> {
     match found {
         Ok((data, file)) => {
             let key = (PathBuf::from("builtin:LegacyRuntime"), 0);
-            Ok((load(key, || Ok(data.clone()))?, file.clone()))
+            Ok((load_arc(key, || Ok(Arc::clone(data)))?, file.clone()))
         }
         Err(errors) => {
             // No player module installed: an OS font with the same metrics, if there is one.
@@ -926,8 +966,9 @@ fn is_regular_style(style: &str) -> bool {
 /// Builds a case-insensitive family -> preferred `(path, index)` lookup table matching the OS
 /// font lookup precedence: first Regular/Book/Normal/Roman face of the family, else the first
 /// listed face of the family.
-fn build_os_font_index(fonts: &[OsFont]) -> HashMap<String, (PathBuf, u32)> {
-    let mut index: HashMap<String, (PathBuf, u32, bool)> = HashMap::with_capacity(fonts.len() / 2);
+fn build_os_font_index(fonts: &[OsFont]) -> FxHashMap<String, (PathBuf, u32)> {
+    let mut index: FxHashMap<String, (PathBuf, u32, bool)> =
+        FxHashMap::with_capacity_and_hasher(fonts.len() / 2, Default::default());
     for font in fonts {
         let key = font.family.to_ascii_lowercase();
         let regular = is_regular_style(&font.style);
@@ -947,15 +988,26 @@ fn build_os_font_index(fonts: &[OsFont]) -> HashMap<String, (PathBuf, u32)> {
         .collect()
 }
 
-fn os_font_index() -> &'static HashMap<String, (PathBuf, u32)> {
-    static INDEX: OnceLock<HashMap<String, (PathBuf, u32)>> = OnceLock::new();
+fn os_font_index() -> &'static FxHashMap<String, (PathBuf, u32)> {
+    static INDEX: OnceLock<FxHashMap<String, (PathBuf, u32)>> = OnceLock::new();
     INDEX.get_or_init(|| build_os_font_index(os_fonts()))
 }
 
 fn find_os_font(names: &[String]) -> Option<(PathBuf, u32)> {
     let index = os_font_index();
+    let mut buf = [0u8; 128];
     for name in names {
-        if let Some(found) = index.get(&name.to_ascii_lowercase()) {
+        let bytes = name.as_bytes();
+        if bytes.len() <= buf.len() {
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: ASCII-lowercasing individual UTF-8 bytes preserves valid UTF-8.
+            let key = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            if let Some(found) = index.get(key) {
+                return Some(found.clone());
+            }
+        } else if let Some(found) = index.get(&name.to_ascii_lowercase()) {
             return Some(found.clone());
         }
     }
@@ -1528,6 +1580,52 @@ mod tests {
             first_104_ms,
             warm_104_ms,
         );
+    }
+
+    #[test]
+    fn ttc_faces_share_file_bytes_and_hot_lookups_match() {
+        // 1. Multi-face .ttc collection shares a single Arc<[u8]> backing buffer across faces.
+        let all = os_fonts();
+        if let Some(ttc) = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttc") && f.index > 0)
+        {
+            let h0 = load_file_with_hinting(&ttc.path, 0, false).unwrap();
+            let h1 = load_file_with_hinting(&ttc.path, ttc.index, false).unwrap();
+            let f0 = face(h0).unwrap();
+            let f1 = face(h1).unwrap();
+            assert!(
+                Arc::ptr_eq(&f0.data_arc(), &f1.data_arc()),
+                "faces from the same .ttc file should share one Arc<[u8]> buffer"
+            );
+            // Zero-alloc with_face helpers match direct FontFace lookups.
+            for c in ['A', 'z', '0', ' ', '\u{10FFFD}'] {
+                assert_eq!(glyph_index(h0, c as u32), u32::from(f0.glyph_index(c)));
+                assert_eq!(has_char(h0, c as u32), f0.has_char(c));
+            }
+            // Concurrent read-lock styled_face returns identical styled handles.
+            let results: Vec<_> = std::thread::scope(|s| {
+                (0..4)
+                    .map(|_| s.spawn(|| styled_face(h0, &f0, 1)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|j| j.join().unwrap())
+                    .collect()
+            });
+            assert!(results.windows(2).all(|w| w[0] == w[1]));
+        }
+
+        // 2. find_os_font handles both stack-buffer (<=128B) mixed-case names and >128B fallback.
+        let long_missing = "X".repeat(200);
+        assert!(find_os_font(&[long_missing]).is_none());
+        if let Some(first) = all.first() {
+            let mixed = first.family.to_uppercase();
+            assert!(
+                find_os_font(&[mixed]).is_some(),
+                "case-insensitive OS font lookup failed for {}",
+                first.family
+            );
+        }
     }
 }
 

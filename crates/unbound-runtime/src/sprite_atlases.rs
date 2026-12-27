@@ -5,8 +5,10 @@
 use anyhow::{Context, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use unbound_assets::{
     AssetCache, AssetKind, Importer, SpriteDef,
     sprite_atlas::{self, PackSettings, PackSprite, definition::AtlasDefinition},
@@ -49,9 +51,44 @@ pub struct AtlasSet {
     /// Atlases whose pack attempt failed (import error or V2 oversize), recorded so lazy callers
     /// do not re-attempt them on every sprite load until invalidated.
     pub failed: HashSet<Guid>,
+    /// O(1) lookup index `guid -> index in self.atlases`. Falls back cleanly if `self.atlases`
+    /// was mutated directly outside [`AtlasSet`] methods.
+    by_guid: FxHashMap<Guid, usize>,
 }
 
 impl AtlasSet {
+    fn index_of(&self, guid: Guid) -> Option<usize> {
+        if self.by_guid.len() == self.atlases.len() {
+            if let Some(&idx) = self.by_guid.get(&guid)
+                && self.atlases.get(idx).is_some_and(|(g, _)| *g == guid)
+            {
+                return Some(idx);
+            }
+            return None;
+        }
+        self.atlases.iter().position(|(g, _)| *g == guid)
+    }
+
+    fn ensure_index(&mut self) {
+        if self.by_guid.len() == self.atlases.len()
+            && self
+                .atlases
+                .first()
+                .is_none_or(|(g, _)| self.by_guid.get(g) == Some(&0))
+            && self
+                .atlases
+                .last()
+                .is_none_or(|(g, _)| self.by_guid.get(g) == Some(&(self.atlases.len() - 1)))
+        {
+            return;
+        }
+        self.by_guid.clear();
+        self.by_guid.reserve(self.atlases.len());
+        for (idx, (g, _)) in self.atlases.iter().enumerate() {
+            self.by_guid.entry(*g).or_insert(idx);
+        }
+    }
+
     /// Merges newly packed atlases into this set, replacing existing entries with the same GUID
     /// and preserving all unrelated atlases.
     pub fn merge(&mut self, other: &AtlasSet) {
@@ -62,29 +99,21 @@ impl AtlasSet {
         for &guid in &other.failed {
             self.failed.insert(guid);
         }
-        if self.atlases.len() > 16 && other.atlases.len() > 1 {
-            let mut by_guid: FxHashMap<Guid, usize> =
-                FxHashMap::with_capacity_and_hasher(self.atlases.len(), Default::default());
-            for (idx, (g, _)) in self.atlases.iter().enumerate() {
-                by_guid.entry(*g).or_insert(idx);
-            }
-            for (guid, atlas) in &other.atlases {
-                self.failed.remove(guid);
-                if let Some(&idx) = by_guid.get(guid) {
-                    self.atlases[idx].1 = atlas.clone();
-                } else {
-                    by_guid.insert(*guid, self.atlases.len());
-                    self.atlases.push((*guid, atlas.clone()));
-                }
-            }
+        if other.atlases.is_empty() {
             return;
         }
+        self.ensure_index();
+        self.by_guid.reserve(other.atlases.len());
         for (guid, atlas) in &other.atlases {
             self.failed.remove(guid);
-            if let Some(existing) = self.atlases.iter_mut().find(|(g, _)| g == guid) {
-                existing.1 = atlas.clone();
+            if let Some(&idx) = self.by_guid.get(guid)
+                && self.atlases.get(idx).is_some_and(|(g, _)| g == guid)
+            {
+                self.atlases[idx].1 = atlas.clone();
             } else {
+                let idx = self.atlases.len();
                 self.atlases.push((*guid, atlas.clone()));
+                self.by_guid.insert(*guid, idx);
             }
         }
     }
@@ -99,6 +128,8 @@ impl AtlasSet {
             self.cancelled = Some(reason);
             self.atlases.clear();
             self.atlases.shrink_to_fit();
+            self.by_guid.clear();
+            self.by_guid.shrink_to_fit();
             self.failed.clear();
             self.failed.shrink_to_fit();
             return;
@@ -106,29 +137,21 @@ impl AtlasSet {
         for guid in other.failed {
             self.failed.insert(guid);
         }
-        if self.atlases.len() > 16 && other.atlases.len() > 1 {
-            let mut by_guid: FxHashMap<Guid, usize> =
-                FxHashMap::with_capacity_and_hasher(self.atlases.len(), Default::default());
-            for (idx, (g, _)) in self.atlases.iter().enumerate() {
-                by_guid.entry(*g).or_insert(idx);
-            }
-            for (guid, atlas) in other.atlases {
-                self.failed.remove(&guid);
-                if let Some(&idx) = by_guid.get(&guid) {
-                    self.atlases[idx].1 = atlas;
-                } else {
-                    by_guid.insert(guid, self.atlases.len());
-                    self.atlases.push((guid, atlas));
-                }
-            }
+        if other.atlases.is_empty() {
             return;
         }
+        self.ensure_index();
+        self.by_guid.reserve(other.atlases.len());
         for (guid, atlas) in other.atlases {
             self.failed.remove(&guid);
-            if let Some(existing) = self.atlases.iter_mut().find(|(g, _)| *g == guid) {
-                existing.1 = atlas;
+            if let Some(&idx) = self.by_guid.get(&guid)
+                && self.atlases.get(idx).is_some_and(|(g, _)| *g == guid)
+            {
+                self.atlases[idx].1 = atlas;
             } else {
+                let idx = self.atlases.len();
                 self.atlases.push((guid, atlas));
+                self.by_guid.insert(guid, idx);
             }
         }
     }
@@ -149,6 +172,7 @@ impl AtlasSet {
             }
         }
         self.atlases.shrink_to_fit();
+        self.by_guid.shrink_to_fit();
         self.failed.shrink_to_fit();
     }
 
@@ -156,6 +180,7 @@ impl AtlasSet {
     pub fn resident_bytes(&self) -> usize {
         let mut total = self.cancelled.as_ref().map_or(0, String::capacity)
             + self.failed.capacity() * std::mem::size_of::<Guid>()
+            + self.by_guid.capacity() * std::mem::size_of::<(Guid, usize)>()
             + self.atlases.capacity() * std::mem::size_of::<(Guid, PackedAtlas)>();
         for (_, atlas) in &self.atlases {
             total += atlas.name.capacity()
@@ -182,7 +207,7 @@ impl AtlasSet {
     }
 
     pub fn contains(&self, guid: Guid) -> bool {
-        self.atlases.iter().any(|(g, _)| *g == guid)
+        self.index_of(guid).is_some()
     }
 
     /// Whether `guid` has already been resolved (either packed or failed on an earlier attempt).
@@ -207,8 +232,8 @@ pub struct IndexedAtlas {
 #[derive(Debug, Default, Clone)]
 pub struct AtlasIndex {
     pub atlases: Vec<IndexedAtlas>,
-    pub by_guid: HashMap<Guid, usize>,
-    pub by_texture: HashMap<Guid, Vec<usize>>,
+    pub by_guid: FxHashMap<Guid, usize>,
+    pub by_texture: FxHashMap<Guid, Vec<usize>>,
     pub v1_guids: Vec<Guid>,
 }
 
@@ -347,17 +372,17 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
         // For both V1 and V2, `m_IsVariant`, `m_MasterAtlas`, and `packables` live in the atlas
-        // document itself (not `.meta`), so passing `Value::Null` skips reading/parsing `.meta`.
+        // document itself (not `.meta`), so `index_info` skips `.meta` and `texture_meta` work.
         let parsed = std::fs::read(&asset.file)
             .ok()
-            .and_then(|bytes| definition(&asset.file, &bytes, &Value::Null).ok());
+            .and_then(|bytes| index_info(&asset.file, &bytes).ok());
         let (master, textures) = match parsed {
-            Some(def) => {
-                let master = def.variant.map(|(m, _)| m);
-                let textures = if master.is_some() || def.variant_without_master {
+            Some(info) => {
+                let master = info.master;
+                let textures = if master.is_some() || info.variant_without_master {
                     Vec::new()
                 } else {
-                    resolve_packable_texture_guids_indexed(db, &textures_by_path, &def.packables)
+                    resolve_packable_texture_guids_indexed(db, &textures_by_path, &info.packables)
                 };
                 (master, textures)
             }
@@ -380,8 +405,8 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
 
     let mut index = AtlasIndex {
         atlases: Vec::with_capacity(entries.len()),
-        by_guid: HashMap::with_capacity(entries.len()),
-        by_texture: HashMap::new(),
+        by_guid: FxHashMap::with_capacity_and_hasher(entries.len(), Default::default()),
+        by_texture: FxHashMap::default(),
         v1_guids: Vec::new(),
     };
     for entry in entries {
@@ -412,9 +437,9 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
         } else if let Some(master_asset) = db.by_guid(master_guid)
             && let Ok(bytes) = std::fs::read(&master_asset.file)
         {
-            definition(&master_asset.file, &bytes, &Value::Null)
+            index_info(&master_asset.file, &bytes)
                 .ok()
-                .filter(|d| d.variant.is_none() && !d.variant_without_master)
+                .filter(|d| d.master.is_none() && !d.variant_without_master)
                 .map(|d| {
                     resolve_packable_texture_guids_indexed(db, &textures_by_path, &d.packables)
                 })
@@ -533,11 +558,7 @@ pub fn pack_all(
         Packed(Guid, bool, PackedAtlas),
         Failed(Guid),
     }
-    let importer = AtlasImporter {
-        db,
-        textures,
-        cache,
-    };
+    let importer = AtlasImporter::new(db, textures, cache);
     let pack_one = |path: &String| -> Option<PackOutcome> {
         let asset = db.by_path(path)?;
         let is_v1 = !asset
@@ -610,6 +631,10 @@ pub fn pack_all(
         set.failed.clear();
         return set;
     }
+    set.by_guid = FxHashMap::with_capacity_and_hasher(packed.len(), Default::default());
+    for (idx, (guid, _)) in packed.iter().enumerate() {
+        set.by_guid.entry(*guid).or_insert(idx);
+    }
     set.atlases = packed;
     set
 }
@@ -628,8 +653,8 @@ pub(crate) fn partition_masters_and_variants(
             let asset = db.by_path(path)?;
             let is_variant = std::fs::read(&asset.file)
                 .ok()
-                .and_then(|bytes| definition(&asset.file, &bytes, &Value::Null).ok())
-                .is_some_and(|def| def.variant.is_some());
+                .and_then(|bytes| index_info(&asset.file, &bytes).ok())
+                .is_some_and(|info| info.master.is_some());
             Some((path.clone(), is_variant))
         })
         .collect();
@@ -658,11 +683,7 @@ pub(crate) fn prewarm_one(
         .by_path(path)
         .with_context(|| format!("sprite atlas {path} not found in asset database"))?;
     let meta = meta_path(&asset.file);
-    let importer = AtlasImporter {
-        db,
-        textures,
-        cache,
-    };
+    let importer = AtlasImporter::new(db, textures, cache);
     let key = cache.entry_key(&importer, &asset.file, &meta)?;
     if cache.has_blob(AtlasImporter::KIND, &key) {
         return Ok((unbound_assets::cache::Outcome::Hit, 0));
@@ -689,11 +710,8 @@ pub fn page_blob_ref<'a>(set: &'a AtlasSet, key: &str) -> Result<&'a str> {
         None => (page, None),
     };
     let page: usize = page.parse().context("bad atlas page")?;
-    let (_, atlas) = set
-        .atlases
-        .iter()
-        .find(|(g, _)| *g == guid)
-        .context("no such packed atlas")?;
+    let idx = set.index_of(guid).context("no such packed atlas")?;
+    let (_, atlas) = &set.atlases[idx];
     let packed_page = atlas.pages.get(page).context("no such atlas page")?;
     match secondary {
         None => Ok(packed_page.blob.as_str()),
@@ -725,10 +743,6 @@ pub fn page(set: &AtlasSet, cache: &AssetCache, key: &str) -> Result<ImportedTex
     load_page(cache, blob)
 }
 
-fn guid_text(guid: u128) -> String {
-    format!("{guid:032x}")
-}
-
 /// Parsed JSON view of [`to_json_string`] for unit tests.
 #[cfg(test)]
 pub fn to_json(set: &AtlasSet) -> serde_json::Value {
@@ -752,23 +766,169 @@ pub fn to_json_subset_string(set: &AtlasSet, only: &HashSet<Guid>) -> String {
 }
 
 fn to_json_filtered_string(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> String {
+    use serde::ser::SerializeSeq;
+
+    fn write_hex_guid(dst: &mut [u8; 32], mut v: u128) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for slot in dst.iter_mut().rev() {
+            *slot = HEX[(v & 0xf) as usize];
+            v >>= 4;
+        }
+    }
+
+    fn write_usize_decimal(dst: &mut [u8], mut n: usize) -> usize {
+        if n == 0 {
+            dst[0] = b'0';
+            return 1;
+        }
+        let mut tmp = [0u8; 20];
+        let mut len = 0usize;
+        while n > 0 {
+            tmp[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        for i in 0..len {
+            dst[i] = tmp[len - 1 - i];
+        }
+        len
+    }
+
+    struct PageKey {
+        guid: u128,
+        page: usize,
+    }
+
+    impl Serialize for PageKey {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut buf = [0u8; 64];
+            let pfx = PAGE_KEY_PREFIX.as_bytes();
+            buf[..pfx.len()].copy_from_slice(pfx);
+            let mut pos = pfx.len();
+            let mut hex = [0u8; 32];
+            write_hex_guid(&mut hex, self.guid);
+            buf[pos..pos + 32].copy_from_slice(&hex);
+            pos += 32;
+            buf[pos] = b':';
+            pos += 1;
+            pos += write_usize_decimal(&mut buf[pos..], self.page);
+            // SAFETY: ASCII prefix, lowercase hex, `:`, and decimal digits.
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
+            serializer.serialize_str(s)
+        }
+    }
+
+    struct SecondaryPageKey<'a> {
+        guid: u128,
+        page: usize,
+        property: &'a str,
+    }
+
+    impl Serialize for SecondaryPageKey<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let prop_bytes = self.property.as_bytes();
+            if prop_bytes.len() <= 128 {
+                let mut buf = [0u8; 192];
+                let pfx = PAGE_KEY_PREFIX.as_bytes();
+                buf[..pfx.len()].copy_from_slice(pfx);
+                let mut pos = pfx.len();
+                let mut hex = [0u8; 32];
+                write_hex_guid(&mut hex, self.guid);
+                buf[pos..pos + 32].copy_from_slice(&hex);
+                pos += 32;
+                buf[pos] = b':';
+                pos += 1;
+                pos += write_usize_decimal(&mut buf[pos..], self.page);
+                buf[pos] = SECONDARY_SEPARATOR as u8;
+                pos += 1;
+                buf[pos..pos + prop_bytes.len()].copy_from_slice(prop_bytes);
+                pos += prop_bytes.len();
+                // SAFETY: ASCII prefix/digits/separator followed by valid UTF-8 `self.property`.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..pos]) };
+                serializer.serialize_str(s)
+            } else {
+                let s = format!(
+                    "{PAGE_KEY_PREFIX}{:032x}:{}{SECONDARY_SEPARATOR}{}",
+                    self.guid, self.page, self.property
+                );
+                serializer.serialize_str(&s)
+            }
+        }
+    }
+
     #[derive(Serialize)]
     struct SecondaryDto<'a> {
         property: &'a str,
-        key: String,
+        key: SecondaryPageKey<'a>,
         name: &'a str,
     }
+
+    struct SecondarySlice<'a> {
+        guid: u128,
+        page: usize,
+        items: &'a [PackedSecondaryPage],
+    }
+
+    impl Serialize for SecondarySlice<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+            for sec in self.items {
+                seq.serialize_element(&SecondaryDto {
+                    property: &sec.property,
+                    key: SecondaryPageKey {
+                        guid: self.guid,
+                        page: self.page,
+                        property: &sec.property,
+                    },
+                    name: &sec.name,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct PageDto<'a> {
-        key: String,
+        key: PageKey,
         name: &'a str,
         width: u32,
         height: u32,
         uv_width: u32,
         uv_height: u32,
-        secondary: Vec<SecondaryDto<'a>>,
+        secondary: SecondarySlice<'a>,
     }
+
+    struct PagesSlice<'a> {
+        guid: u128,
+        pages: &'a [PackedPage],
+    }
+
+    impl Serialize for PagesSlice<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.pages.len()))?;
+            for (i, page) in self.pages.iter().enumerate() {
+                seq.serialize_element(&PageDto {
+                    key: PageKey {
+                        guid: self.guid,
+                        page: i,
+                    },
+                    name: &page.name,
+                    width: page.width,
+                    height: page.height,
+                    uv_width: page.uv_size[0],
+                    uv_height: page.uv_size[1],
+                    secondary: SecondarySlice {
+                        guid: self.guid,
+                        page: i,
+                        items: &page.secondary,
+                    },
+                })?;
+            }
+            seq.end()
+        }
+    }
+
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct SpriteDto<'a> {
@@ -781,6 +941,28 @@ fn to_json_filtered_string(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> Stri
         rotation: u8,
         secondary: &'a [String],
     }
+
+    struct SpritesSlice<'a>(&'a [PackedSprite]);
+
+    impl Serialize for SpritesSlice<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for s in self.0 {
+                seq.serialize_element(&SpriteDto {
+                    texture: HexGuid(s.texture),
+                    file_id: s.file_id,
+                    name: &s.name,
+                    page: s.page,
+                    rect: s.texture_rect,
+                    uv_transform: s.uv_transform,
+                    rotation: s.rotation,
+                    secondary: &s.secondary,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct AtlasDto<'a> {
@@ -792,77 +974,59 @@ fn to_json_filtered_string(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> Stri
         tight: bool,
         master: Option<HexGuid>,
         scale: f32,
-        pages: Vec<PageDto<'a>>,
-        sprites: Vec<SpriteDto<'a>>,
+        pages: PagesSlice<'a>,
+        sprites: SpritesSlice<'a>,
     }
+
+    struct AtlasesSlice<'a> {
+        atlases: &'a [(Guid, PackedAtlas)],
+        only: Option<&'a HashSet<Guid>>,
+    }
+
+    impl Serialize for AtlasesSlice<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let len = if self.only.is_none() {
+                Some(self.atlases.len())
+            } else {
+                None
+            };
+            let mut seq = serializer.serialize_seq(len)?;
+            for (guid, atlas) in self.atlases {
+                if self.only.is_some_and(|wanted| !wanted.contains(guid)) {
+                    continue;
+                }
+                seq.serialize_element(&AtlasDto {
+                    guid: HexGuid(guid.0),
+                    name: &atlas.name,
+                    tag: &atlas.tag,
+                    include_in_build: atlas.include_in_build,
+                    complete: atlas.complete,
+                    tight: atlas.tight,
+                    master: atlas.master.map(HexGuid),
+                    scale: atlas.scale,
+                    pages: PagesSlice {
+                        guid: guid.0,
+                        pages: &atlas.pages,
+                    },
+                    sprites: SpritesSlice(&atlas.sprites),
+                })?;
+            }
+            seq.end()
+        }
+    }
+
     #[derive(Serialize)]
     struct ResponseDto<'a> {
         cancelled: Option<&'a str>,
-        atlases: Vec<AtlasDto<'a>>,
+        atlases: AtlasesSlice<'a>,
     }
 
-    let atlases: Vec<AtlasDto<'_>> = set
-        .atlases
-        .iter()
-        .filter(|(guid, _)| only.is_none_or(|wanted| wanted.contains(guid)))
-        .map(|(guid, atlas)| {
-            let guid_str = guid_text(guid.0);
-            let pages = atlas
-                .pages
-                .iter()
-                .enumerate()
-                .map(|(i, page)| PageDto {
-                    key: format!("{PAGE_KEY_PREFIX}{guid_str}:{i}"),
-                    name: &page.name,
-                    width: page.width,
-                    height: page.height,
-                    uv_width: page.uv_size[0],
-                    uv_height: page.uv_size[1],
-                    secondary: page
-                        .secondary
-                        .iter()
-                        .map(|sec| SecondaryDto {
-                            property: &sec.property,
-                            key: format!(
-                                "{PAGE_KEY_PREFIX}{guid_str}:{i}{SECONDARY_SEPARATOR}{}",
-                                sec.property
-                            ),
-                            name: &sec.name,
-                        })
-                        .collect(),
-                })
-                .collect();
-            let sprites = atlas
-                .sprites
-                .iter()
-                .map(|s| SpriteDto {
-                    texture: HexGuid(s.texture),
-                    file_id: s.file_id,
-                    name: &s.name,
-                    page: s.page,
-                    rect: s.texture_rect,
-                    uv_transform: s.uv_transform,
-                    rotation: s.rotation,
-                    secondary: &s.secondary,
-                })
-                .collect();
-            AtlasDto {
-                guid: HexGuid(guid.0),
-                name: &atlas.name,
-                tag: &atlas.tag,
-                include_in_build: atlas.include_in_build,
-                complete: atlas.complete,
-                tight: atlas.tight,
-                master: atlas.master.map(HexGuid),
-                scale: atlas.scale,
-                pages,
-                sprites,
-            }
-        })
-        .collect();
     let resp = ResponseDto {
         cancelled: set.cancelled.as_deref(),
-        atlases,
+        atlases: AtlasesSlice {
+            atlases: &set.atlases,
+            only,
+        },
     };
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"cancelled\":null,\"atlases\":[]}".into())
 }
@@ -934,23 +1098,105 @@ pub struct PackedSprite {
     pub secondary: Vec<String>,
 }
 
+/// Lazily constructed sorted index of textures and scripted-importer assets in an [`AssetDb`]
+/// so folder packables resolve in `O(log N + K)` via `partition_point` instead of scanning the
+/// entire project database for every atlas.
+struct AssetFolderIndex<'a> {
+    textures: Vec<&'a unbound_project::assetdb::Asset>,
+    scripted: Vec<&'a unbound_project::assetdb::Asset>,
+}
+
+impl<'a> AssetFolderIndex<'a> {
+    fn build(db: &'a AssetDb) -> Self {
+        let mut textures = Vec::new();
+        let mut scripted = Vec::new();
+        for a in db.iter() {
+            if a.is_folder {
+                continue;
+            }
+            if AssetKind::from_path(&a.file) == Some(AssetKind::Texture) {
+                textures.push(a);
+            } else if a
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    SCRIPTED_SPRITE_EXTENSIONS
+                        .iter()
+                        .any(|ext| e.eq_ignore_ascii_case(ext))
+                })
+            {
+                scripted.push(a);
+            }
+        }
+        textures.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        scripted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Self { textures, scripted }
+    }
+
+    fn textures_under(&self, prefix: &str) -> &[&'a unbound_project::assetdb::Asset] {
+        let start = self.textures.partition_point(|a| a.path.as_str() < prefix);
+        let rest = &self.textures[start..];
+        let len = rest
+            .iter()
+            .take_while(|a| a.path.starts_with(prefix))
+            .count();
+        &rest[..len]
+    }
+
+    fn scripted_under(&self, prefix: &str) -> &[&'a unbound_project::assetdb::Asset] {
+        let start = self.scripted.partition_point(|a| a.path.as_str() < prefix);
+        let rest = &self.scripted[start..];
+        let len = rest
+            .iter()
+            .take_while(|a| a.path.starts_with(prefix))
+            .count();
+        &rest[..len]
+    }
+}
+
 /// Packs one atlas asset (`.spriteatlas` or `.spriteatlasv2`) through the import cache.
 pub struct AtlasImporter<'a> {
     pub db: &'a AssetDb,
     pub textures: &'a TextureImporter,
     pub cache: &'a AssetCache,
+    folder_index: OnceLock<AssetFolderIndex<'a>>,
+}
+
+impl<'a> AtlasImporter<'a> {
+    pub fn new(db: &'a AssetDb, textures: &'a TextureImporter, cache: &'a AssetCache) -> Self {
+        Self {
+            db,
+            textures,
+            cache,
+            folder_index: OnceLock::new(),
+        }
+    }
+
+    fn folder_index(&self) -> &AssetFolderIndex<'a> {
+        self.folder_index
+            .get_or_init(|| AssetFolderIndex::build(self.db))
+    }
 }
 
 fn meta_path(file: &Path) -> PathBuf {
     PathBuf::from(format!("{}.meta", file.display()))
 }
 
+fn is_v2_path(source: &Path) -> bool {
+    source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"))
+}
+
+fn index_info(source: &Path, bytes: &[u8]) -> Result<sprite_atlas::definition::AtlasIndexInfo> {
+    let text = std::str::from_utf8(bytes).context("the sprite atlas is not UTF-8")?;
+    sprite_atlas::definition::read_index_info(text, is_v2_path(source))
+}
+
 fn definition(source: &Path, bytes: &[u8], meta: &Value) -> Result<AtlasDefinition> {
     let text = std::str::from_utf8(bytes).context("the sprite atlas is not UTF-8")?;
-    let v2 = source
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
-    if v2 {
+    if is_v2_path(source) {
         let stem = source
             .file_stem()
             .and_then(|s| s.to_str())
@@ -965,49 +1211,19 @@ impl AtlasImporter<'_> {
     /// Packables Unbound does not pack: neither textures nor folders (scripted importers'
     /// sprites, `.psb`, `.svg`, ...), and such files inside folder packables.
     fn skipped(&self, packables: &[(Guid, i64)]) -> Vec<(String, PathBuf)> {
-        let mut folders: Vec<(usize, String)> = Vec::new();
-        for (i, &(guid, _)) in packables.iter().enumerate() {
-            if let Some(asset) = self.db.by_guid(guid)
-                && asset.is_folder
-            {
-                folders.push((i, format!("{}/", asset.path)));
-            }
-        }
-        let mut folder_buckets: Vec<Vec<(String, PathBuf)>> = vec![Vec::new(); folders.len()];
-        if !folders.is_empty() {
-            for a in self.db.iter() {
-                if a.is_folder {
-                    continue;
-                }
-                let is_scripted = a
-                    .file
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| {
-                        SCRIPTED_SPRITE_EXTENSIONS
-                            .iter()
-                            .any(|ext| e.eq_ignore_ascii_case(ext))
-                    });
-                if !is_scripted {
-                    continue;
-                }
-                for (b_idx, (_, prefix)) in folders.iter().enumerate() {
-                    if a.path.starts_with(prefix) {
-                        folder_buckets[b_idx].push((a.path.clone(), a.file.clone()));
-                    }
-                }
-            }
-        }
         let mut out = Vec::new();
-        let mut folder_cursor = 0usize;
-        for (i, &(guid, _)) in packables.iter().enumerate() {
+        let mut prefix = String::new();
+        for &(guid, _) in packables {
             let Some(asset) = self.db.by_guid(guid) else {
                 continue;
             };
             if asset.is_folder {
-                debug_assert_eq!(folders[folder_cursor].0, i);
-                out.append(&mut folder_buckets[folder_cursor]);
-                folder_cursor += 1;
+                prefix.clear();
+                prefix.push_str(&asset.path);
+                prefix.push('/');
+                for a in self.folder_index().scripted_under(&prefix) {
+                    out.push((a.path.clone(), a.file.clone()));
+                }
             } else if AssetKind::from_path(&asset.file) != Some(AssetKind::Texture) {
                 out.push((asset.path.clone(), asset.file.clone()));
             }
@@ -1017,45 +1233,19 @@ impl AtlasImporter<'_> {
 
     /// The textures a packable stands for, with the sprite it names (`None`: all of them).
     fn textures(&self, packables: &[(Guid, i64)]) -> Vec<(Guid, PathBuf, Option<i64>)> {
-        let mut folders: Vec<(usize, String)> = Vec::new();
-        for (i, &(guid, _)) in packables.iter().enumerate() {
-            if let Some(asset) = self.db.by_guid(guid)
-                && asset.is_folder
-            {
-                folders.push((i, format!("{}/", asset.path)));
-            }
-        }
-        let mut folder_buckets: Vec<Vec<&unbound_project::assetdb::Asset>> =
-            vec![Vec::new(); folders.len()];
-        if !folders.is_empty() {
-            for a in self.db.iter() {
-                if a.is_folder || AssetKind::from_path(&a.file) != Some(AssetKind::Texture) {
-                    continue;
-                }
-                for (b_idx, (_, prefix)) in folders.iter().enumerate() {
-                    if a.path.starts_with(prefix) {
-                        folder_buckets[b_idx].push(a);
-                    }
-                }
-            }
-            for bucket in &mut folder_buckets {
-                bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            }
-        }
         let mut out = Vec::new();
-        let mut folder_cursor = 0usize;
-        for (i, &(guid, file_id)) in packables.iter().enumerate() {
+        let mut prefix = String::new();
+        for &(guid, file_id) in packables {
             let Some(asset) = self.db.by_guid(guid) else {
                 continue;
             };
             if asset.is_folder {
-                debug_assert_eq!(folders[folder_cursor].0, i);
-                out.extend(
-                    folder_buckets[folder_cursor]
-                        .iter()
-                        .map(|a| (a.guid, a.file.clone(), None)),
-                );
-                folder_cursor += 1;
+                prefix.clear();
+                prefix.push_str(&asset.path);
+                prefix.push('/');
+                for a in self.folder_index().textures_under(&prefix) {
+                    out.push((a.guid, a.file.clone(), None));
+                }
             } else if AssetKind::from_path(&asset.file) == Some(AssetKind::Texture) {
                 let sprite = (file_id != TEXTURE_FILE_ID).then_some(file_id);
                 out.push((asset.guid, asset.file.clone(), sprite));
@@ -1065,16 +1255,19 @@ impl AtlasImporter<'_> {
     }
 }
 
-/// A sprite's render mesh in units from its pivot: the importer's Tight mesh, an authored one,
-/// else its rect's quad.
-fn render_mesh(sprite: &SpriteDef) -> (Vec<[f32; 2]>, Vec<u16>) {
+/// A sprite's render mesh in units from its pivot: the importer's Tight mesh (borrowed with zero
+/// clones), an authored one, else its rect's quad.
+fn render_mesh(sprite: &SpriteDef) -> (Cow<'_, [[f32; 2]]>, Cow<'_, [u16]>) {
     let ppu = sprite.texture_pixels_per_unit;
     let r = sprite.texture_rect;
     let pivot = [sprite.pivot[0] * r.width, sprite.pivot[1] * r.height];
     if let Some(mesh) = &sprite.mesh
         && !mesh.triangles.is_empty()
     {
-        return (mesh.vertices.clone(), mesh.triangles.clone());
+        return (
+            Cow::Borrowed(&mesh.vertices),
+            Cow::Borrowed(&mesh.triangles),
+        );
     }
     if !sprite.vertices.is_empty() && !sprite.indices.is_empty() {
         let vertices = sprite
@@ -1082,17 +1275,20 @@ fn render_mesh(sprite: &SpriteDef) -> (Vec<[f32; 2]>, Vec<u16>) {
             .iter()
             .map(|v| [(v[0] - pivot[0]) / ppu, (v[1] - pivot[1]) / ppu])
             .collect();
-        return (vertices, sprite.indices.iter().map(|&i| i as u16).collect());
+        return (
+            Cow::Owned(vertices),
+            Cow::Owned(sprite.indices.iter().map(|&i| i as u16).collect()),
+        );
     }
     let corner = |x: f32, y: f32| [(x - pivot[0]) / ppu, (y - pivot[1]) / ppu];
     (
-        vec![
+        Cow::Owned(vec![
             corner(0.0, r.height),
             corner(r.width, r.height),
             corner(0.0, 0.0),
             corner(r.width, 0.0),
-        ],
-        vec![0, 1, 2, 2, 1, 3],
+        ]),
+        Cow::Borrowed(&[0, 1, 2, 2, 1, 3]),
     )
 }
 
@@ -1173,15 +1369,12 @@ fn compression_name(texture: &ImportedTexture) -> String {
     }
 }
 
-/// Only the fields of a member texture needed during atlas packing (mip 0 pixels and sprite
-/// metadata), discarding mip tails and compressed GPU blocks immediately after import.
+/// Shallow handle to a member texture discovered during atlas packing: borrows sprites and
+/// metadata straight from the `Arc<ImportedTexture>` without cloning `SpriteDef`s and defers
+/// `decode_mip0` until after oversize checks and layout succeed.
 struct PackSourceTexture {
-    name: String,
-    width: u32,
-    height: u32,
-    format: unbound_assets::texture::TextureFormat,
-    sprites: Vec<SpriteDef>,
-    mip0: Vec<u8>,
+    imported: std::sync::Arc<ImportedTexture>,
+    file: PathBuf,
 }
 
 /// Shallow metadata of a secondary texture discovered during atlas packing; mip 0 pixels are
@@ -1318,25 +1511,15 @@ impl Importer for AtlasImporter<'_> {
 
     fn dependencies(&self, source: &Path) -> Result<Vec<PathBuf>> {
         let bytes = std::fs::read(source)?;
-        let meta = std::fs::read_to_string(meta_path(source))
-            .ok()
-            .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-            .unwrap_or_default();
-        let def = definition(source, &bytes, &meta)?;
+        let info = index_info(source, &bytes)?;
         let mut files = Vec::new();
         // A variant packs its master's sprites (one level: a variant of a variant is not packed).
-        let mut packables = def.packables.clone();
-        if let Some(master) = def.variant.and_then(|(m, _)| self.db.by_guid(m)) {
+        let mut packables = info.packables.clone();
+        if let Some(master) = info.master.and_then(|m| self.db.by_guid(m)) {
             files.push(meta_path(&master.file));
             files.push(master.file.clone());
-            let master_meta = std::fs::read_to_string(meta_path(&master.file))
-                .ok()
-                .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-                .unwrap_or_default();
-            if let Ok(master_def) =
-                definition(&master.file, &std::fs::read(&master.file)?, &master_meta)
-            {
-                packables.extend(master_def.packables);
+            if let Ok(master_info) = index_info(&master.file, &std::fs::read(&master.file)?) {
+                packables.extend(master_info.packables);
             }
         }
         for (_, file, _) in self.textures(&packables) {
@@ -1352,7 +1535,7 @@ impl Importer for AtlasImporter<'_> {
         }
         // The skipped packables are reported: adding or removing one changes the result.
         files.extend(
-            self.skipped(&def.packables)
+            self.skipped(&info.packables)
                 .into_iter()
                 .map(|(_, file)| file),
         );
@@ -1417,10 +1600,10 @@ impl Importer for AtlasImporter<'_> {
                 def.name
             ));
         }
-        // The member textures, imported as the build target imports them. Deduplicate by GUID
-        // within an atlas so multiple sprites from one sheet share a single mip-0 buffer, import
-        // distinct textures in parallel, and decode only mip 0 (discarding mip tails and
-        // compressed GPU blocks immediately).
+        // The member textures, shallow-imported once per GUID (header + sprite metadata only,
+        // without cloning `SpriteDef`s or decoding mip-0 pixels yet). Mip-0 pixels are decoded
+        // only after oversize checks and layout succeed, and only for textures referenced by
+        // placed sprites.
         let packable_entries = self.textures(&def.packables);
         let mut unique_sources: Vec<(Guid, PathBuf)> = Vec::new();
         let mut seen_guids: FxHashSet<Guid> = FxHashSet::default();
@@ -1434,31 +1617,16 @@ impl Importer for AtlasImporter<'_> {
             PathBuf,
             Result<std::sync::Arc<PackSourceTexture>>,
         ) {
-            let result = (|| -> Result<std::sync::Arc<PackSourceTexture>> {
-                let imported = self
-                    .cache
-                    .get_or_import_shallow(self.textures, file, &meta_path(file))
-                    .with_context(|| format!("importing {}", file.display()))?;
-                let mip0 = if imported.format == unbound_assets::texture::TextureFormat::Rgba8
-                    && !imported.sprites.is_empty()
-                {
-                    imported
-                        .decode_mip0(self.cache)
-                        .with_context(|| format!("decoding mip 0 of {}", file.display()))?
-                        .map(std::borrow::Cow::into_owned)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                Ok(std::sync::Arc::new(PackSourceTexture {
-                    name: imported.name.clone(),
-                    width: imported.width,
-                    height: imported.height,
-                    format: imported.format,
-                    sprites: imported.sprites.clone(),
-                    mip0,
-                }))
-            })();
+            let result = self
+                .cache
+                .get_or_import_shallow(self.textures, file, &meta_path(file))
+                .with_context(|| format!("importing {}", file.display()))
+                .map(|imported| {
+                    std::sync::Arc::new(PackSourceTexture {
+                        imported,
+                        file: file.clone(),
+                    })
+                });
             (*guid, file.clone(), result)
         };
         let loaded_results: Vec<(Guid, PathBuf, Result<std::sync::Arc<PackSourceTexture>>)> =
@@ -1509,7 +1677,8 @@ impl Importer for AtlasImporter<'_> {
         // The sprites, each once (O(N) deduplication by `(texture_guid, file_id)`).
         let mut chosen: Vec<(usize, usize)> = Vec::new();
         let mut seen_sprites: FxHashSet<(Guid, i64)> = FxHashSet::default();
-        for (t, (guid, texture, only)) in textures.iter().enumerate() {
+        for (t, (guid, source_tex, only)) in textures.iter().enumerate() {
+            let texture = &source_tex.imported;
             if texture.format != unbound_assets::texture::TextureFormat::Rgba8 {
                 if !texture.sprites.is_empty() {
                     packed.complete = false;
@@ -1544,7 +1713,7 @@ impl Importer for AtlasImporter<'_> {
         let mut secondary: Vec<Vec<(String, Guid, std::sync::Arc<SecondarySourceMeta>)>> =
             Vec::with_capacity(chosen.len());
         for &(t, s) in &chosen {
-            let texture = &textures[t].1;
+            let texture = &textures[t].1.imported;
             let mut own = Vec::new();
             for sec in &texture.sprites[s].secondary_textures {
                 let guid = Guid::parse(&sec.guid);
@@ -1619,15 +1788,11 @@ impl Importer for AtlasImporter<'_> {
             secondary.push(own);
         }
         drop(imported_sec);
-        let meshes: Vec<_> = chosen
-            .iter()
-            .map(|&(t, s)| render_mesh(&textures[t].1.sprites[s]))
-            .collect();
         let target_settings = self.textures.settings(&def.texture_meta);
         // The Editor checks the sprites' rects against the page size before packing.
         let needed = sprite_atlas::needed_size(
             chosen.iter().map(|&(t, s)| {
-                let r = textures[t].1.sprites[s].texture_rect;
+                let r = textures[t].1.imported.sprites[s].texture_rect;
                 [r.width, r.height]
             }),
             target_settings.max_size,
@@ -1636,6 +1801,10 @@ impl Importer for AtlasImporter<'_> {
             packed.oversize = Some(needed);
             return Ok(packed);
         }
+        let meshes: Vec<_> = chosen
+            .iter()
+            .map(|&(t, s)| render_mesh(&textures[t].1.imported.sprites[s]))
+            .collect();
         let settings = PackSettings {
             max_size: target_settings.max_size,
             padding: def.padding,
@@ -1646,23 +1815,11 @@ impl Importer for AtlasImporter<'_> {
             square: matches!(target_settings.explicit_format, Some(30..=33)),
             alpha_dilation: def.alpha_dilation,
         };
-        let names: Vec<String> = chosen
-            .iter()
-            .map(|&(t, s)| textures[t].1.sprites[s].name.clone())
-            .collect();
-        let sprite_meta: Vec<(u128, i64, String)> = chosen
-            .iter()
-            .map(|&(t, s)| {
-                let sprite = &textures[t].1.sprites[s];
-                (textures[t].0.0, sprite.file_id, sprite.name.clone())
-            })
-            .collect();
         let inputs: Vec<PackSprite> = chosen
             .iter()
             .zip(&meshes)
-            .zip(&names)
-            .map(|((&(t, s), (vertices, indices)), name)| {
-                let texture = &textures[t].1;
+            .map(|(&(t, s), (vertices, indices))| {
+                let texture = &textures[t].1.imported;
                 let sprite = &texture.sprites[s];
                 let r = sprite.texture_rect;
                 let rect = sprite
@@ -1670,13 +1827,10 @@ impl Importer for AtlasImporter<'_> {
                     .unwrap_or([r.x, r.y, r.width, r.height]);
                 let ppu = sprite.texture_pixels_per_unit;
                 PackSprite {
-                    name,
+                    name: sprite.name.as_str(),
                     texture_guid: textures[t].0.0,
                     texture: t,
-                    secondary_hash: secondary_hash(
-                        &textures[t].1.sprites[s].secondary_textures,
-                        textures[t].0,
-                    ),
+                    secondary_hash: secondary_hash(&sprite.secondary_textures, textures[t].0),
                     texture_size: [texture.width, texture.height],
                     rect,
                     uv_transform: [
@@ -1685,8 +1839,8 @@ impl Importer for AtlasImporter<'_> {
                         ppu,
                         r.y + sprite.pivot[1] * r.height,
                     ],
-                    vertices,
-                    indices,
+                    vertices: vertices.as_ref(),
+                    indices: indices.as_ref(),
                 }
             })
             .collect();
@@ -1697,11 +1851,67 @@ impl Importer for AtlasImporter<'_> {
                 return Ok(packed);
             }
         };
+        // Precompute output sprite metadata in final `SpriteAtlas.GetSprites` order so `inputs`
+        // and `meshes` can be dropped before decoding member mip-0 buffers (single name clone per
+        // sprite).
+        let sprite_records: Vec<(usize, u128, i64, String, u32, [f32; 4], [f32; 4], u8)> =
+            sprite_atlas::texture_order(&inputs)
+                .into_iter()
+                .map(|i| {
+                    let (t, s) = chosen[i];
+                    let sprite = &textures[t].1.imported.sprites[s];
+                    let p = layout.placements[i];
+                    (
+                        i,
+                        textures[t].0.0,
+                        sprite.file_id,
+                        sprite.name.clone(),
+                        p.page,
+                        layout.texture_rect(i, inputs[i].rect),
+                        layout.uv_transform(i, inputs[i].uv_transform),
+                        p.rotation,
+                    )
+                })
+                .collect();
+        drop(inputs);
+        drop(meshes);
+
+        // Decode mip 0 in parallel only for unique textures actually referenced by `chosen`.
+        let mut unique_main: Vec<(Guid, std::sync::Arc<PackSourceTexture>)> = Vec::new();
+        let mut seen_main: FxHashSet<Guid> = FxHashSet::default();
+        for &(t, _) in &chosen {
+            let (guid, ref source_tex, _) = textures[t];
+            if seen_main.insert(guid) {
+                unique_main.push((guid, source_tex.clone()));
+            }
+        }
+        let decode_main = |(guid, source_tex): &(Guid, std::sync::Arc<PackSourceTexture>)| {
+            let res = source_tex
+                .imported
+                .decode_mip0(self.cache)
+                .with_context(|| format!("decoding mip 0 of {}", source_tex.file.display()))
+                .map(|opt| opt.map(Cow::into_owned).unwrap_or_default());
+            (*guid, res)
+        };
+        let main_decoded: Vec<(Guid, Result<Vec<u8>>)> = if unique_main.len() >= 2 {
+            use rayon::prelude::*;
+            unique_main.par_iter().map(decode_main).collect()
+        } else {
+            unique_main.iter().map(decode_main).collect()
+        };
+        let mut main_mip0: FxHashMap<Guid, Vec<u8>> =
+            FxHashMap::with_capacity_and_hasher(main_decoded.len(), Default::default());
+        for (guid, res) in main_decoded {
+            main_mip0.insert(guid, res?);
+        }
+        drop(unique_main);
+
         let hash = blake3::hash(bytes).to_hex();
         // Phase A: build and store main pages while main member mip-0 buffers are live.
         let build_main_page = |(page, &[w, h]): (usize, &[u32; 2])| -> Result<PackedPage> {
             let texels = layout.page_pixels(page as u32, &settings, |i| {
-                textures[chosen[i].0].1.mip0.as_slice()
+                let guid = textures[chosen[i].0].0;
+                main_mip0.get(&guid).map(Vec::as_slice).unwrap_or(&[])
             });
             let mut page_settings = target_settings.clone();
             // Pages store alpha whatever their texels (an opaque page is unmeasured).
@@ -1754,7 +1964,9 @@ impl Importer for AtlasImporter<'_> {
         for res in main_results {
             main_pages.push(res?);
         }
-        // Release ALL main member mip-0 pixel buffers before decoding secondary textures.
+        // Release ALL main member mip-0 pixel buffers and texture handles before decoding
+        // secondary textures.
+        drop(main_mip0);
         drop(textures);
 
         // Phase B: decode secondary mip-0 pixels only if any sprite actually has valid secondary
@@ -1775,7 +1987,7 @@ impl Importer for AtlasImporter<'_> {
                     .imported
                     .decode_mip0(self.cache)
                     .with_context(|| format!("decoding secondary mip 0 of {}", meta.file.display()))
-                    .map(|opt| opt.map(std::borrow::Cow::into_owned).unwrap_or_default());
+                    .map(|opt| opt.map(Cow::into_owned).unwrap_or_default());
                 (*guid, meta.file.clone(), res)
             };
             let decoded_vec: Vec<(Guid, PathBuf, Result<Vec<u8>>)> = if unique_sec.len() >= 2 {
@@ -1916,24 +2128,24 @@ impl Importer for AtlasImporter<'_> {
             }
             drop(sec_mip0);
         }
-        let secondary_props: Vec<Vec<String>> = secondary
+        let mut secondary_props: Vec<Vec<String>> = secondary
             .into_iter()
             .map(|own| own.into_iter().map(|(p, _, _)| p).collect())
             .collect();
         packed.pages = main_pages;
-        packed.sprites.reserve(chosen.len());
-        for i in sprite_atlas::texture_order(&inputs) {
-            let (texture_guid, file_id, ref sprite_name) = sprite_meta[i];
-            let p = layout.placements[i];
+        packed.sprites.reserve(sprite_records.len());
+        for (orig_i, texture_guid, file_id, name, page, texture_rect, uv_transform, rotation) in
+            sprite_records
+        {
             packed.sprites.push(PackedSprite {
                 texture: texture_guid,
                 file_id,
-                name: sprite_name.clone(),
-                page: p.page,
-                texture_rect: layout.texture_rect(i, inputs[i].rect),
-                uv_transform: layout.uv_transform(i, inputs[i].uv_transform),
-                rotation: p.rotation,
-                secondary: secondary_props[i].clone(),
+                name,
+                page,
+                texture_rect,
+                uv_transform,
+                rotation,
+                secondary: std::mem::take(&mut secondary_props[orig_i]),
             });
         }
         Ok(packed)
@@ -2016,19 +2228,21 @@ mod tests {
 
     #[test]
     fn render_mesh_is_the_import_mesh_or_the_rect_quad() {
-        let (vertices, indices) = render_mesh(&sprite(None));
+        let base = sprite(None);
+        let (vertices, indices) = render_mesh(&base);
         // The quad in units from the pivot (10, 10): the Editor's quad order.
         assert_eq!(
-            vertices,
+            vertices.as_ref(),
             [[-0.1, 0.1], [0.3, 0.1], [-0.1, -0.1], [0.3, -0.1]]
         );
-        assert_eq!(indices, [0, 1, 2, 2, 1, 3]);
+        assert_eq!(indices.as_ref(), [0, 1, 2, 2, 1, 3]);
         let mesh = unbound_assets::sprite_mesh::SpriteMesh {
             vertices: vec![[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]],
             uv: vec![[0.0, 0.0]; 3],
             triangles: vec![0, 1, 2],
         };
-        assert_eq!(render_mesh(&sprite(Some(mesh.clone()))).0, mesh.vertices);
+        let with_mesh = sprite(Some(mesh.clone()));
+        assert_eq!(render_mesh(&with_mesh).0.as_ref(), mesh.vertices.as_slice());
     }
 
     #[test]
@@ -2042,6 +2256,7 @@ mod tests {
             atlases: Vec::new(),
             cancelled: Some("Packing Error".into()),
             failed: HashSet::new(),
+            ..Default::default()
         });
         assert_eq!(json["cancelled"], "Packing Error");
         let _ = std::fs::remove_dir_all(&root);
@@ -2076,11 +2291,7 @@ mod tests {
             }])
         };
         let db = scan();
-        let importer = AtlasImporter {
-            db: &db,
-            textures: &textures,
-            cache: &cache,
-        };
+        let importer = AtlasImporter::new(&db, &textures, &cache);
         let before = importer.dependencies(&atlas).unwrap();
         assert!(before.iter().any(|p| p.ends_with("a.png")));
         // A scripted importer's file in the folder: reported, and part of the key.
@@ -2090,11 +2301,7 @@ mod tests {
             "b0000000000000000000000000000000",
         );
         let db = scan();
-        let importer = AtlasImporter {
-            db: &db,
-            textures: &textures,
-            cache: &cache,
-        };
+        let importer = AtlasImporter::new(&db, &textures, &cache);
         let skipped = importer.skipped(&[(
             Guid::parse("f0000000000000000000000000000000").unwrap(),
             102900000,
@@ -2148,11 +2355,7 @@ mod tests {
         }]);
         let textures = TextureImporter::default();
         let cache = AssetCache::new(root.join("cache"));
-        let importer = AtlasImporter {
-            db: &db,
-            textures: &textures,
-            cache: &cache,
-        };
+        let importer = AtlasImporter::new(&db, &textures, &cache);
         let import = |file: &Path| {
             let bytes = std::fs::read(file).unwrap();
             let meta =
@@ -2202,11 +2405,13 @@ mod tests {
             atlases: vec![(g1, make("A")), (g2, make("B"))],
             cancelled: None,
             failed: HashSet::new(),
+            ..Default::default()
         };
         let update = AtlasSet {
             atlases: vec![(g2, make("B-updated")), (g3, make("C"))],
             cancelled: None,
             failed: HashSet::new(),
+            ..Default::default()
         };
         set.merge(&update);
         assert_eq!(set.atlases.len(), 3);
@@ -2219,6 +2424,7 @@ mod tests {
             atlases: vec![(g1, make("A-bad"))],
             cancelled: Some("oversize".into()),
             failed: HashSet::new(),
+            ..Default::default()
         };
         set.merge(&cancelled);
         assert_eq!(set.atlases[0].1.name, "A");
@@ -2336,11 +2542,7 @@ mod tests {
         }]);
         let textures = TextureImporter::default();
         let cache = AssetCache::new(root.join("cache"));
-        let importer = AtlasImporter {
-            db: &db,
-            textures: &textures,
-            cache: &cache,
-        };
+        let importer = AtlasImporter::new(&db, &textures, &cache);
 
         // secondary_guids + dependencies() include secondary textures and their .meta files.
         let sguids = secondary_guids(&assets.join("Main.tga.meta"));
@@ -2372,6 +2574,7 @@ mod tests {
             atlases: vec![(Guid::parse(g_atlas).unwrap(), packed)],
             cancelled: None,
             failed: HashSet::new(),
+            ..Default::default()
         };
         let main_tex = page(&set, &cache, &format!("{g_atlas}:0")).unwrap();
         assert_eq!(main_tex.width, set.atlases[0].1.pages[0].width);
@@ -2779,6 +2982,7 @@ mod tests {
             atlases: Vec::new(),
             cancelled: Some("Packing Error: oversize".into()),
             failed: HashSet::new(),
+            ..Default::default()
         });
         assert!(set.cancelled.is_some());
         assert!(set.atlases.is_empty());
@@ -2982,6 +3186,7 @@ mod tests {
             )],
             cancelled: None,
             failed: HashSet::new(),
+            ..Default::default()
         };
         let expected_set = serde_json::json!({
             "cancelled": null,
@@ -3274,20 +3479,16 @@ mod tests {
         let all_bad_guid = Guid::parse(g_all_bad).unwrap();
         assert!(set_all_bad.failed.contains(&all_bad_guid));
         assert!(!set_all_bad.contains(all_bad_guid));
-        let direct_err = AtlasImporter {
-            db: &db2,
-            textures: &textures,
-            cache: &cache,
-        }
-        .import(
-            &all_bad_atlas,
-            &std::fs::read(&all_bad_atlas).unwrap(),
-            &unbound_yaml::parse_value(
-                &std::fs::read_to_string(meta_path(&all_bad_atlas)).unwrap(),
+        let direct_err = AtlasImporter::new(&db2, &textures, &cache)
+            .import(
+                &all_bad_atlas,
+                &std::fs::read(&all_bad_atlas).unwrap(),
+                &unbound_yaml::parse_value(
+                    &std::fs::read_to_string(meta_path(&all_bad_atlas)).unwrap(),
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap_err();
+            .unwrap_err();
         assert!(
             unbound_assets::texture::is_git_lfs_pointer_error(&direct_err),
             "expected GitLfsPointerError for all-LFS atlas, got: {direct_err:#}"
@@ -3372,14 +3573,14 @@ mod tests {
 
     #[test]
     fn sprite_atlas_hex_guid_trim_hashed_merge_and_concurrent_lookup_parity() {
-        // 1. HexGuid serializes identically to `guid_text` across boundary values.
+        // 1. HexGuid serializes identically to lowercase 32-char hex across boundary values.
         for g in [
             0u128,
             1u128,
             0x0012_34ab_cdef_0000_fedc_ba98_7654_3210,
             u128::MAX,
         ] {
-            let expected = format!("\"{}\"", guid_text(g));
+            let expected = format!("\"{g:032x}\"");
             assert_eq!(serde_json::to_string(&HexGuid(g)).unwrap(), expected);
         }
 
@@ -3612,6 +3813,113 @@ mod tests {
             packed.warnings
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_atlas_set_mutation_long_secondary_key_and_folder_index_boundary_parity() {
+        // 1. Direct push/remove on pub `atlases` still works cleanly with `contains`,
+        //    `page_blob_ref`, `trim`, and `merge`, and long (>128B) secondary property keys
+        //    serialize via heap fallback with exact JSON parity.
+        let long_prop = format!("_{}", "VeryLongSecondaryPropertyName".repeat(6));
+        assert!(long_prop.len() > 128);
+        let g1 = Guid(0x0101_0000_0000_0000_0000_0000_0000_0001);
+        let g2 = Guid(0x0202_0000_0000_0000_0000_0000_0000_0002);
+        let mk_atlas = |name: &str, blob: &str, prop: &str| PackedAtlas {
+            name: name.into(),
+            tag: name.into(),
+            include_in_build: true,
+            tight: true,
+            master: None,
+            scale: 1.0,
+            pages: vec![PackedPage {
+                name: format!("p-{name}"),
+                width: 64,
+                height: 64,
+                uv_size: [64, 64],
+                compressed: false,
+                blob: blob.into(),
+                secondary: vec![PackedSecondaryPage {
+                    property: prop.into(),
+                    name: format!("p-{name}?{prop}"),
+                    blob: format!("{blob}-sec"),
+                }],
+            }],
+            sprites: Vec::new(),
+            oversize: None,
+            warnings: Vec::new(),
+            complete: true,
+        };
+        let mut set = AtlasSet::default();
+        set.atlases.push((g1, mk_atlas("One", "b1", &long_prop)));
+        set.atlases.push((g2, mk_atlas("Two", "b2", "_Mask")));
+        assert!(set.contains(g1));
+        assert!(set.contains(g2));
+        assert_eq!(
+            page_blob_ref(&set, &format!("{g1}:0?{long_prop}")).unwrap(),
+            "b1-sec"
+        );
+        // Serialize and verify exact key string for the >128B secondary property.
+        let parsed: serde_json::Value = serde_json::from_str(&to_json_string(&set)).unwrap();
+        assert_eq!(
+            parsed["atlases"][0]["pages"][0]["secondary"][0]["key"].as_str(),
+            Some(format!("{PAGE_KEY_PREFIX}{g1}:0{SECONDARY_SEPARATOR}{long_prop}").as_str())
+        );
+        // Directly remove element 0 (stale `by_guid` if populated) after trim and verify lookup.
+        set.trim();
+        set.atlases.remove(0);
+        assert!(!set.contains(g1));
+        assert!(set.contains(g2));
+        assert_eq!(page_blob_ref(&set, &format!("{g2}:0")).unwrap(), "b2");
+
+        // 2. Folder index respects exact '/' prefix boundaries for both textures and scripted files.
+        let root =
+            std::env::temp_dir().join(format!("unbound-atlas-folder-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(assets.join("UI/Sub")).unwrap();
+        std::fs::create_dir_all(assets.join("UIExtra")).unwrap();
+        let write_meta = |path: &Path, guid: &str| {
+            std::fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+        let g_ui = "50000000000000000000000000000001";
+        write_meta(&assets.join("UI"), g_ui);
+        write_meta(&assets.join("UI/Sub"), "50000000000000000000000000000002");
+        write_meta(&assets.join("UIExtra"), "50000000000000000000000000000003");
+        for (rel, guid) in [
+            ("UI/b.png", "51000000000000000000000000000001"),
+            ("UI/Sub/a.png", "51000000000000000000000000000002"),
+            ("UI/Sub/icon.psb", "51000000000000000000000000000003"),
+            ("UIExtra/c.png", "51000000000000000000000000000004"),
+            ("UIExtra/other.svg", "51000000000000000000000000000005"),
+        ] {
+            let p = assets.join(rel);
+            std::fs::write(&p, b"").unwrap();
+            write_meta(&p, guid);
+        }
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let textures = TextureImporter::default();
+        let cache = AssetCache::new(root.join("cache"));
+        let importer = AtlasImporter::new(&db, &textures, &cache);
+        let packables = [(Guid::parse(g_ui).unwrap(), 102900000)];
+        let texs = importer.textures(&packables);
+        let tex_names: Vec<_> = texs
+            .iter()
+            .map(|(_, p, _)| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(tex_names, ["a.png", "b.png"]);
+        let skipped = importer.skipped(&packables);
+        assert_eq!(
+            skipped.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["Assets/UI/Sub/icon.psb"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
