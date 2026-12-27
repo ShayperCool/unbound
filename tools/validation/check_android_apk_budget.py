@@ -127,12 +127,44 @@ def _normalize_zip_path(name: str) -> str:
     return norm
 
 
-def _is_in_streaming_assets(norm_path: str) -> bool:
+_UNITY_NON_STREAMING_ASSET_DIRS = frozenset({"bin", "dexopt", "unbound"})
+
+
+def _is_unity_apk_entries(infos: list[zipfile.ZipInfo]) -> bool:
+    """Return True if the archive matches Unity's Android APK layout (not Unbound)."""
+    has_unity_marker = False
+    for info in infos:
+        if info.is_dir():
+            continue
+        norm_lower = _normalize_zip_path(info.filename).lower()
+        if norm_lower.startswith("assets/unbound/") or norm_lower.endswith("/libunbound.so"):
+            return False
+        if norm_lower.startswith("assets/bin/data/") or norm_lower.endswith("/libunity.so"):
+            has_unity_marker = True
+    return has_unity_marker
+
+
+def _is_in_streaming_assets(norm_path: str, *, is_unity_apk: bool = False) -> bool:
     parts = [p.lower() for p in norm_path.split("/")]
-    return "streamingassets" in parts[:-1]
+    if "streamingassets" in parts[:-1]:
+        return True
+    if len(parts) >= 2 and parts[0] == "assets":
+        top_dir = parts[1] if len(parts) >= 3 else None
+        # Unity Android APKs copy Assets/StreamingAssets/* directly under assets/ (e.g.
+        # assets/aa/Android/*.bundle, assets/aa/catalog.json) with no "StreamingAssets"
+        # directory segment, while placing engine data under assets/bin/Data/.
+        if top_dir == "aa":
+            return True
+        if top_dir not in _UNITY_NON_STREAMING_ASSET_DIRS:
+            if norm_path.lower().endswith(".bundle"):
+                return True
+            if is_unity_apk:
+                return True
+    return False
 
 
-def _is_addressables_entry(norm_path: str) -> bool:
+def _is_addressables_entry(norm_path: str, *, is_unity_apk: bool = False) -> bool:
+    del is_unity_apk  # Addressables paths under assets/aa/ and assets/*.bundle are unambiguous.
     parts = [p.lower() for p in norm_path.split("/")]
     for idx, part in enumerate(parts[:-1]):
         if part == "streamingassets":
@@ -141,6 +173,12 @@ def _is_addressables_entry(norm_path: str) -> bool:
                 return True
             if norm_path.lower().endswith(".bundle"):
                 return True
+    if len(parts) >= 2 and parts[0] == "assets":
+        top_dir = parts[1] if len(parts) >= 3 else None
+        if top_dir == "aa":
+            return True
+        if top_dir not in _UNITY_NON_STREAMING_ASSET_DIRS and norm_path.lower().endswith(".bundle"):
+            return True
     return False
 
 
@@ -229,7 +267,9 @@ def inspect_apk(
     other_assets = _new_bucket()
 
     with zipfile.ZipFile(path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        is_unity_apk = _is_unity_apk_entries(infos)
+        for info in infos:
             if info.is_dir():
                 continue
             entry_count += 1
@@ -242,12 +282,12 @@ def inspect_apk(
             norm_lower = norm.lower()
             basename = norm.rsplit("/", 1)[-1]
             basename_lower = basename.lower()
-            in_sa = _is_in_streaming_assets(norm)
+            in_sa = _is_in_streaming_assets(norm, is_unity_apk=is_unity_apk)
 
             # StreamingAssets & Addressables tracking (orthogonal to file extension checks).
             if in_sa:
                 _add_to_bucket(streaming_assets, comp, raw)
-                if _is_addressables_entry(norm):
+                if _is_addressables_entry(norm, is_unity_apk=is_unity_apk):
                     _add_to_bucket(addressables, comp, raw)
                     if basename_lower.endswith(".bundle"):
                         addressables_bundle_count += 1
@@ -757,6 +797,8 @@ def evaluate_apk_budget(
                 - unity_inspection["dex"]["compressed_bytes"],
                 "streaming_assets": inspection["streaming_assets"]["compressed_bytes"]
                 - unity_inspection["streaming_assets"]["compressed_bytes"],
+                "addressables": inspection["addressables"]["compressed_bytes"]
+                - unity_inspection["addressables"]["compressed_bytes"],
                 "shaders_ushader": inspection["shaders_ushader"]["compressed_bytes"]
                 - unity_inspection["shaders_ushader"]["compressed_bytes"],
             }

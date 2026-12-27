@@ -316,6 +316,99 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         self.assertFalse(res_over["passed"])
         self.assertIn("UNITY_APK_RATIO_EXCEEDED", {v["code"] for v in res_over["violations"]})
 
+    def test_unity_apk_streaming_assets_and_addressables_classification_and_delta(self) -> None:
+        # Direct helper checks for Unity vs Unbound StreamingAssets / Addressables paths.
+        self.assertTrue(guard._is_in_streaming_assets("assets/aa/Android/group_0.bundle"))
+        self.assertTrue(guard._is_addressables_entry("assets/aa/Android/group_0.bundle"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/aa/catalog.json"))
+        self.assertTrue(guard._is_addressables_entry("assets/aa/catalog.json"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/custom.bundle"))
+        self.assertTrue(guard._is_addressables_entry("assets/custom.bundle"))
+        self.assertFalse(guard._is_in_streaming_assets("assets/bin/Data/globalgamemanagers", is_unity_apk=True))
+        self.assertFalse(guard._is_in_streaming_assets("assets/bin/Data/fake.bundle", is_unity_apk=True))
+        self.assertFalse(guard._is_addressables_entry("assets/bin/Data/fake.bundle", is_unity_apk=True))
+        self.assertFalse(guard._is_in_streaming_assets("assets/dexopt/baseline.prof", is_unity_apk=True))
+        self.assertTrue(guard._is_in_streaming_assets("assets/config/game.json", is_unity_apk=True))
+        self.assertFalse(guard._is_addressables_entry("assets/config/game.json", is_unity_apk=True))
+        self.assertFalse(guard._is_in_streaming_assets("assets/unbound/assets/Assets/Data/extra.bundle"))
+        self.assertFalse(guard._is_addressables_entry("assets/unbound/assets/Assets/Data/extra.bundle"))
+
+        bundle_a = b"A" * (10 * MIB)
+        catalog = b"C" * (128 * KIB)
+        settings = b"S" * (4 * KIB)
+        bundle_b = b"B" * (2 * MIB)
+        config = b"G" * (64 * KIB)
+        voice = b"V" * (32 * KIB)
+
+        unity_apk = _write_apk(
+            self.root / "unity_aa.apk",
+            [
+                ("classes.dex", b"D" * (1 * MIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunity.so", b"U" * (8 * MIB), zipfile.ZIP_STORED),
+                # Unity engine data under assets/bin/Data/ MUST NOT be counted as StreamingAssets.
+                ("assets/bin/Data/globalgamemanagers", b"E" * (2 * MIB), zipfile.ZIP_STORED),
+                ("assets/bin/Data/sharedassets0.assets", b"E" * (3 * MIB), zipfile.ZIP_STORED),
+                ("assets/bin/Data/Managed/Assembly-CSharp.dll", b"M" * (256 * KIB), zipfile.ZIP_STORED),
+                ("assets/dexopt/baseline.prof", b"P" * (16 * KIB), zipfile.ZIP_STORED),
+                # Unity copies Assets/StreamingAssets/* directly under assets/ (no "StreamingAssets" dir).
+                ("assets/aa/Android/group_0.bundle", bundle_a, zipfile.ZIP_STORED),
+                ("assets/aa/catalog.json", catalog, zipfile.ZIP_STORED),
+                ("assets/aa/settings.json", settings, zipfile.ZIP_STORED),
+                ("assets/custom_dlc.bundle", bundle_b, zipfile.ZIP_STORED),
+                ("assets/config/game.json", config, zipfile.ZIP_STORED),
+                ("assets/voice.wav", voice, zipfile.ZIP_STORED),
+            ],
+        )
+
+        unbound_apk = _write_apk(
+            self.root / "unbound_aa.apk",
+            [
+                ("classes.dex", b"D" * (1 * MIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"U" * (4 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (3 * MIB), zipfile.ZIP_STORED),
+                # Non-StreamingAssets Unbound files MUST NOT be counted in streaming_assets/addressables.
+                ("assets/unbound/assets/Assets/Textures/ui.png", _make_png_header(128, 128, 1024), zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/Data/extra.bundle", b"X" * (16 * KIB), zipfile.ZIP_STORED),
+                # Identical StreamingAssets / Addressables payload packaged under Unbound's path.
+                ("assets/unbound/assets/Assets/StreamingAssets/aa/Android/group_0.bundle", bundle_a, zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/aa/catalog.json", catalog, zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/aa/settings.json", settings, zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/custom_dlc.bundle", bundle_b, zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/config/game.json", config, zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/voice.wav", voice, zipfile.ZIP_STORED),
+            ],
+        )
+
+        expected_aa_bytes = len(bundle_a) + len(catalog) + len(settings) + len(bundle_b)
+        expected_sa_bytes = expected_aa_bytes + len(config) + len(voice)
+
+        unity_insp = guard.inspect_apk(unity_apk)
+        self.assertEqual(unity_insp["streaming_assets"]["count"], 6)
+        self.assertEqual(unity_insp["streaming_assets"]["compressed_bytes"], expected_sa_bytes)
+        self.assertEqual(unity_insp["addressables"]["count"], 4)
+        self.assertEqual(unity_insp["addressables"]["bundle_count"], 2)
+        self.assertEqual(unity_insp["addressables"]["compressed_bytes"], expected_aa_bytes)
+        self.assertEqual(unity_insp["raw_audio_outside_streaming_assets"]["count"], 0)
+        self.assertEqual(unity_insp["game_dlls"]["count"], 1)
+
+        unbound_insp = guard.inspect_apk(unbound_apk)
+        self.assertEqual(unbound_insp["streaming_assets"]["count"], 6)
+        self.assertEqual(unbound_insp["streaming_assets"]["compressed_bytes"], expected_sa_bytes)
+        self.assertEqual(unbound_insp["addressables"]["count"], 4)
+        self.assertEqual(unbound_insp["addressables"]["bundle_count"], 2)
+        self.assertEqual(unbound_insp["addressables"]["compressed_bytes"], expected_aa_bytes)
+
+        evaluation = guard.evaluate_apk_budget(
+            unbound_insp,
+            profile="commercial",
+            unity_apk=unity_apk,
+        )
+        self.assertTrue(evaluation["passed"], evaluation["violations"])
+        deltas = evaluation["unity_comparison"]["bucket_deltas_compressed_bytes"]
+        self.assertEqual(deltas["streaming_assets"], 0)
+        self.assertEqual(deltas["addressables"], 0)
+        self.assertNotIn("streaming_assets", {b["bucket"] for b in evaluation["bloat_buckets"]})
+
 
 class HeadToHeadFairnessTests(unittest.TestCase):
     def _base_native_arm64(self) -> dict[str, object]:
