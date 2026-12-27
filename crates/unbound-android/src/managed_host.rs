@@ -551,6 +551,7 @@ pub struct NativeCacheTrimStats {
     pub freed_bytes: usize,
     pub cleared_umesh_bytes: usize,
     pub cleared_sprite_texel_bytes: usize,
+    pub cleared_open_bundle_bytes: usize,
     pub cleared_bundle_block_cache_bytes: usize,
     pub cleared_udocpack_bytes: usize,
     pub cleared_subdoc_cache: bool,
@@ -558,9 +559,10 @@ pub struct NativeCacheTrimStats {
 }
 
 /// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2/UYB3 sub-document
-/// index cache, `.udocpack` chunk LRU cache, traced sprite texel cache, global UnityFS AssetBundle
-/// decoded-block LRU cache, `DocumentLoader` prefab cache, and baked editor resources cache) so
-/// Android `LowMemory` and scene transitions return RAM to the OS promptly.
+/// index cache, `.udocpack` chunk LRU cache, traced sprite texel cache, open AssetBundle
+/// serialized-file index & decoded-block caches, global UnityFS AssetBundle decoded-block LRU
+/// cache, `DocumentLoader` prefab cache, and baked editor resources cache) so Android `LowMemory`,
+/// `TrimMemory`, and scene transitions return RAM to the OS promptly.
 pub fn trim_native_caches() -> NativeCacheTrimStats {
     let mut stats = NativeCacheTrimStats::default();
     if let Some(cache) = LAST_UMESH_BYTES.get()
@@ -578,7 +580,10 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
         stats.cleared_sprite_texel_bytes = len;
         stats.freed_bytes = stats.freed_bytes.saturating_add(len);
     }
-    let cleared_bundle_blocks = unbound_bundle::bundle::evict_global_block_cache();
+    let cleared_open_bundles = crate::bundles::evict_all_caches();
+    let cleared_remaining_blocks = unbound_bundle::bundle::evict_global_block_cache();
+    let cleared_bundle_blocks = cleared_open_bundles.saturating_add(cleared_remaining_blocks);
+    stats.cleared_open_bundle_bytes = cleared_open_bundles;
     stats.cleared_bundle_block_cache_bytes = cleared_bundle_blocks;
     stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_bundle_blocks);
     if let Some(pack) = current_udoc_pack() {
@@ -2063,6 +2068,11 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         },
+        "bundle-trim-caches" => {
+            let reply = crate::bundles::trim_caches_request();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
         "bundle-cache-form" => match crate::bundles::cache_form_request(&req_str) {
             Ok(reply) => {
                 unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
@@ -7569,5 +7579,49 @@ InputManager:
 
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trim_native_caches_evicts_registered_open_bundle_caches() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        let payload: Vec<u8> = (0..(384 * 1024))
+            .map(|i| ((i * 19 + 7) & 0xff) as u8)
+            .collect();
+        let raw_bundle = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-trim-open-test".into(),
+                flags: unbound_bundle::bundle::NODE_SERIALIZED,
+                data: payload.clone(),
+            }],
+        }
+        .write();
+        let resp: serde_json::Value =
+            serde_json::from_str(&crate::bundles::open_owned(raw_bundle, 0).unwrap()).unwrap();
+        let id = resp["id"].as_u64().unwrap();
+
+        let slice = crate::bundles::read_stream_slice(id, "CAB-trim-open-test", 0, 64).unwrap();
+        assert_eq!(slice, &payload[..64]);
+
+        let stats = trim_native_caches();
+        assert!(
+            stats.cleared_open_bundle_bytes >= 128 * 1024,
+            "expected open bundle cache eviction >= 128 KiB, got {}",
+            stats.cleared_open_bundle_bytes
+        );
+        assert!(stats.cleared_bundle_block_cache_bytes >= stats.cleared_open_bundle_bytes);
+        assert_eq!(unbound_bundle::bundle::global_block_cache_bytes(), 0);
+
+        // Control: open bundle stays usable after trim_native_caches().
+        let after =
+            crate::bundles::read_stream_slice(id, "CAB-trim-open-test", 128 * 1024, 64).unwrap();
+        assert_eq!(after, &payload[128 * 1024..128 * 1024 + 64]);
+
+        crate::bundles::close(id);
+        let _ = trim_native_caches();
     }
 }

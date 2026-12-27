@@ -296,6 +296,14 @@ impl Archive {
         self.backing_bytes() + self.cached_block_bytes()
     }
 
+    /// Number of parsed serialized-file header indices currently cached on this archive.
+    pub fn cached_serialized_index_count(&self) -> usize {
+        self.serialized_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// Evicts this archive's decoded blocks from the global LRU cache and drops parsed serialized
     /// file header indices (which rebuild lazily if needed again). Returns the number of decoded
     /// block bytes reclaimed.
@@ -568,6 +576,11 @@ impl OpenBundle {
     /// closing the bundle or losing incremental closure state.
     pub fn evict_caches(&self) -> usize {
         self.archive.evict_caches()
+    }
+
+    /// Number of parsed serialized-file header indices currently cached on this open bundle.
+    pub fn cached_serialized_index_count(&self) -> usize {
+        self.archive.cached_serialized_index_count()
     }
 
     pub fn documents_for_request(

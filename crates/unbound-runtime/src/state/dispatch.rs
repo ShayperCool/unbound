@@ -354,6 +354,12 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::bundles::close(r.id);
             Ok("{}".into())
         }
+        "bundle-trim-caches" => {
+            let open_freed = crate::bundles::evict_all_caches();
+            let global_freed = unbound_assets::bundle::evict_global_block_cache();
+            let freed = open_freed.saturating_add(global_freed);
+            Ok(serde_json::json!({ "freedBytes": freed }).to_string())
+        }
         "content-build-inspect-asset" => crate::content_build::inspect_asset(s, request),
         "content-build-write-serialized" => crate::content_build::write_serialized(s, request),
         "content-build-archive-bundle" => crate::content_build::archive_bundle(request),

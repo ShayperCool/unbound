@@ -929,6 +929,7 @@ namespace Unbound.Runtime
         /// bundles would otherwise keep their YAML alive, hundreds of MB); a collected tree is
         /// parsed again when asked for.</summary>
         static readonly Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>> s_Documents = new Dictionary<(UnityEngine.AssetBundle, string), WeakReference<List<YDocument>>>();
+        static bool s_AnyBundleOpened;
 
         internal static int TrackedOrphanCount
         {
@@ -1039,6 +1040,7 @@ namespace Unbound.Runtime
                 }
             }
             s_Files["bundle:" + file] = new Entry { Bundle = bundle, File = file, NonObjectIds = nonObjectIds };
+            s_AnyBundleOpened = true;
         }
 
         static void MergeLoaded(Entry entry, LoadedFile built)
@@ -1329,6 +1331,17 @@ namespace Unbound.Runtime
             }
             if (write < s_OrphanedAssets.Count)
                 s_OrphanedAssets.RemoveRange(write, s_OrphanedAssets.Count - write);
+        }
+
+        /// <summary>Asks the native host (Android, iOS, or desktop) to evict open-bundle
+        /// serialized-file header indices and UnityFS decoded-block caches after an unused-asset
+        /// unload completes so repeated scene reloads do not retain transient native buffers.</summary>
+        internal static void TrimNativeCaches()
+        {
+            if (!s_AnyBundleOpened && s_Files.Count == 0) return;
+            if (!Native.HasCall && Native.CallOverride == null) return;
+            try { Native.Call("bundle-trim-caches", "{}"); }
+            catch (Exception) { }
         }
 
         /// <summary>Drops expired weak YAML document caches and destroyed orphan entries without

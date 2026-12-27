@@ -82,6 +82,8 @@ namespace Unbound.Runtime
 
         internal static bool IsReady => s_Ready;
 
+        internal static bool HasCall => s_Ready && s_Api.Call != null;
+
         internal static bool HasAudio => s_Ready && s_Api.AudioFrame != null;
 
         internal static bool DecodeBlockTexel(int format, byte* block, uint index, UnityEngine.Color* pixel)

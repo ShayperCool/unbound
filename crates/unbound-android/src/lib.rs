@@ -16,6 +16,17 @@ pub mod managed_host;
 pub mod plugins;
 pub mod unified_render;
 
+/// Android `ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW` threshold (level 10).
+/// Levels at or above this (`RUNNING_LOW=10`, `RUNNING_CRITICAL=15`, `UI_HIDDEN=20`,
+/// `BACKGROUND=40`, `MODERATE=60`, `COMPLETE=80`) trigger native cache eviction.
+pub const TRIM_MEMORY_RUNNING_LOW: i32 = 10;
+
+/// Returns whether an Android `ComponentCallbacks2.onTrimMemory(level)` callback warrants
+/// evicting transient native decode and AssetBundle caches.
+pub const fn should_trim_for_memory_level(level: i32) -> bool {
+    level >= TRIM_MEMORY_RUNNING_LOW
+}
+
 #[cfg(target_os = "android")]
 mod logcat {
     use std::ffi::{CString, c_char, c_int};
@@ -216,13 +227,27 @@ mod app_loop {
                     jni_bridge::AndroidLifecycleEvent::LowMemory => {
                         let stats = crate::managed_host::trim_native_caches();
                         crate::android_log_info(&format!(
-                            "Unbound: LowMemory trimmed native caches (freed_bytes={}, bundle_blocks={}, subdocs={}, editor_resources={})",
+                            "Unbound: LowMemory trimmed native caches (freed_bytes={}, open_bundle_blocks={}, bundle_blocks={}, subdocs={}, editor_resources={})",
                             stats.freed_bytes,
+                            stats.cleared_open_bundle_bytes,
                             stats.cleared_bundle_block_cache_bytes,
                             stats.cleared_subdoc_cache,
                             stats.cleared_editor_resources,
                         ));
                         crate::managed_host::dispatch_lifecycle(3, 0, None);
+                    }
+                    jni_bridge::AndroidLifecycleEvent::TrimMemory(level)
+                        if crate::should_trim_for_memory_level(level) =>
+                    {
+                        let stats = crate::managed_host::trim_native_caches();
+                        crate::android_log_info(&format!(
+                            "Unbound: TrimMemory(level={level}) trimmed native caches (freed_bytes={}, open_bundle_blocks={}, bundle_blocks={}, subdocs={}, editor_resources={})",
+                            stats.freed_bytes,
+                            stats.cleared_open_bundle_bytes,
+                            stats.cleared_bundle_block_cache_bytes,
+                            stats.cleared_subdoc_cache,
+                            stats.cleared_editor_resources,
+                        ));
                     }
                     jni_bridge::AndroidLifecycleEvent::NewIntent { ref data_uri, .. }
                         if !data_uri.is_empty() =>
@@ -623,5 +648,26 @@ mod app_loop {
         if let Err(err) = event_loop.run_app(&mut handler) {
             crate::android_log_error(&format!("Unbound: Android event loop error: {err}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_trim_for_memory_level_matches_android_component_callbacks2_thresholds() {
+        // Below TRIM_MEMORY_RUNNING_LOW (10): do not aggressively trim.
+        assert!(!should_trim_for_memory_level(0));
+        assert!(!should_trim_for_memory_level(5)); // TRIM_MEMORY_RUNNING_MODERATE
+        assert!(!should_trim_for_memory_level(9));
+
+        // TRIM_MEMORY_RUNNING_LOW and above: trim native caches.
+        assert!(should_trim_for_memory_level(10)); // TRIM_MEMORY_RUNNING_LOW
+        assert!(should_trim_for_memory_level(15)); // TRIM_MEMORY_RUNNING_CRITICAL
+        assert!(should_trim_for_memory_level(20)); // TRIM_MEMORY_UI_HIDDEN
+        assert!(should_trim_for_memory_level(40)); // TRIM_MEMORY_BACKGROUND
+        assert!(should_trim_for_memory_level(60)); // TRIM_MEMORY_MODERATE
+        assert!(should_trim_for_memory_level(80)); // TRIM_MEMORY_COMPLETE
     }
 }

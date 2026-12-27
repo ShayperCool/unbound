@@ -66,6 +66,20 @@ pub fn close(id: u64) {
     bundles().lock().unwrap().remove(&id);
 }
 
+/// Evicts rebuildable decoded-block and serialized-file header index caches across every
+/// currently open AssetBundle without closing any bundle or losing incremental closure tracking.
+pub fn evict_all_caches() -> usize {
+    let open: Vec<Arc<OpenBundle>> = {
+        let guard = bundles().lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    };
+    let mut freed = 0usize;
+    for bundle in open {
+        freed = freed.saturating_add(bundle.evict_caches());
+    }
+    freed
+}
+
 /// The documents of a serialized file of a loaded archive, encoded for the managed side.
 /// Prefixing `key` with `header:` decodes only `AssetBundle` (142) and `MonoScript` (115)
 /// objects so opening an archive does not eagerly decode every asset payload; prefixing with

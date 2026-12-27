@@ -126,6 +126,32 @@ pub fn close(id: u64) {
         .remove(&id);
 }
 
+/// Evicts rebuildable decoded-block and serialized-file header index caches across every
+/// currently open AssetBundle without closing any bundle or losing incremental closure tracking.
+/// Snapshots `Arc<OpenBundle>` handles before releasing the registry mutex so eviction never
+/// nests locks with concurrent bundle opens, closes, or reads.
+pub fn evict_all_caches() -> usize {
+    let open: Vec<Arc<OpenBundle>> = {
+        let guard = bundles().lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    };
+    let mut freed = 0usize;
+    for bundle in open {
+        freed = freed.saturating_add(bundle.evict_caches());
+    }
+    freed
+}
+
+/// Handles `Native.Call("bundle-trim-caches", request)`: evicts open-bundle serialized-file
+/// indices and decoded-block caches as well as any remaining entries in the global UnityFS
+/// decoded-block LRU cache.
+pub fn trim_caches_request() -> String {
+    let open_freed = evict_all_caches();
+    let global_freed = unbound_bundle::bundle::evict_global_block_cache();
+    let freed = open_freed.saturating_add(global_freed);
+    json!({ "freedBytes": freed }).to_string()
+}
+
 /// Copies a byte range `[offset..offset+size]` from an entry inside an open AssetBundle (used for
 /// FSB5 `.resource` / `.resS` audio streams referenced by `AudioClip.ReadSerialized`).
 pub fn read_stream_slice(
@@ -544,5 +570,93 @@ mod tests {
 
         close(id);
         assert!(documents(&format!("bundle:header:{id}/{file_path}")).is_err());
+    }
+
+    #[test]
+    fn evict_all_caches_clears_open_bundle_indices_and_blocks_while_keeping_reads_working() {
+        // 1. Lazy chunked bundle (>256 KiB): verify decoded block cache eviction and re-read.
+        let payload: Vec<u8> = (0..(384 * 1024))
+            .map(|i| ((i * 29 + 13) & 0xff) as u8)
+            .collect();
+        let raw_bundle = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-evict-test".into(),
+                flags: unbound_bundle::bundle::NODE_SERIALIZED,
+                data: payload.clone(),
+            }],
+        }
+        .write();
+        let resp: serde_json::Value =
+            serde_json::from_str(&open_owned(raw_bundle, 0).unwrap()).unwrap();
+        let chunked_id = resp["id"].as_u64().unwrap();
+
+        let before = read_stream_slice(chunked_id, "CAB-evict-test", 0, 64).unwrap();
+        assert_eq!(before, &payload[..64]);
+        let open_chunked = bundles()
+            .lock()
+            .unwrap()
+            .get(&chunked_id)
+            .cloned()
+            .expect("chunked bundle registered");
+        assert!(
+            open_chunked.archive.cached_block_bytes() >= 128 * 1024,
+            "expected >= 128 KiB cached before evict_all_caches"
+        );
+
+        let freed = evict_all_caches();
+        assert!(freed >= 128 * 1024);
+        assert_eq!(open_chunked.archive.cached_block_bytes(), 0);
+
+        // Control: subsequent reads after cache eviction succeed transparently.
+        let after = read_stream_slice(chunked_id, "CAB-evict-test", 128 * 1024, 64).unwrap();
+        assert_eq!(after, &payload[128 * 1024..128 * 1024 + 64]);
+        close(chunked_id);
+
+        // 2. Real serialized UnityFS fixture: verify SerializedFileIndex cache clears and rebuilds.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
+        if !path.is_file() {
+            return;
+        }
+        let resp_str = open_file(&path.to_string_lossy(), 0, 0, None).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        let id = resp["id"].as_u64().unwrap();
+        let file_path = resp["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["serialized"].as_bool() == Some(true))
+            .unwrap()["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let header_before = documents(&format!("bundle:header:{id}/{file_path}")).unwrap();
+        let open_fixture = bundles()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .expect("fixture bundle registered");
+        assert!(
+            open_fixture.cached_serialized_index_count() >= 1,
+            "reading bundle:header should populate SerializedFileIndex cache"
+        );
+
+        let trim_reply: serde_json::Value = serde_json::from_str(&trim_caches_request()).unwrap();
+        assert!(trim_reply["freedBytes"].is_u64());
+        assert_eq!(
+            open_fixture.cached_serialized_index_count(),
+            0,
+            "trim_caches_request must evict open bundle SerializedFileIndex caches"
+        );
+
+        // Control: subsequent read rebuilds SerializedFileIndex and returns identical bytes.
+        let header_after = documents(&format!("bundle:header:{id}/{file_path}")).unwrap();
+        assert_eq!(header_after, header_before);
+        assert!(open_fixture.cached_serialized_index_count() >= 1);
+
+        close(id);
     }
 }

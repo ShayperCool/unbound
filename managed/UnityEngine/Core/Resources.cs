@@ -276,6 +276,7 @@ namespace UnityEngine
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();
             }
+            BundleFiles.TrimNativeCaches();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

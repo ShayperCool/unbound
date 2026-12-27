@@ -1,8 +1,8 @@
 //! Android UnityFS AssetBundle loader re-exported from `unbound_mobile_runtime::bundles`.
 
 pub use unbound_mobile_runtime::bundles::{
-    cache_form_request, close, close_request, decode_base64, documents, open, open_file,
-    open_owned, open_request, read_stream_slice,
+    cache_form_request, close, close_request, decode_base64, documents, evict_all_caches, open,
+    open_file, open_owned, open_request, read_stream_slice, trim_caches_request,
 };
 
 #[cfg(test)]

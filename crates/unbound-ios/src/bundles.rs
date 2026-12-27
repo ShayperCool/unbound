@@ -89,6 +89,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
         "ime-request" => handle_ime_request(request),
         "bundle-open" => unbound_mobile_runtime::bundles::open_request(request, Some(&data_dir)),
         "bundle-close" => unbound_mobile_runtime::bundles::close_request(request),
+        "bundle-trim-caches" => Ok(unbound_mobile_runtime::bundles::trim_caches_request()),
         "bundle-cache-form" => unbound_mobile_runtime::bundles::cache_form_request(request),
         "model-mesh" => {
             let models_dir = data_dir.join("unbound/assets/models");

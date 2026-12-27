@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
         static readonly FieldInfo Ready = typeof(Native).GetField("s_Ready", BindingFlags.Static | BindingFlags.NonPublic);
         static readonly List<string> s_Opens = new List<string>();
         static readonly List<ulong> s_Closes = new List<ulong>();
+        static int s_TrimNativeCachesCalls;
         static readonly List<ulong> s_ReleasedTextures = new List<ulong>();
         static readonly List<string> s_LoadKeys = new List<string>();
         static ulong s_NextId;
@@ -49,6 +50,7 @@ namespace UnityEngine.Tests
                 Native.Initialize(&api);
                 s_Opens.Clear();
                 s_Closes.Clear();
+                s_TrimNativeCachesCalls = 0;
                 s_ReleasedTextures.Clear();
                 s_LoadKeys.Clear();
                 s_NextId = 9800;
@@ -100,6 +102,11 @@ namespace UnityEngine.Tests
             {
                 using var json = JsonDocument.Parse(text);
                 s_Closes.Add(json.RootElement.GetProperty("id").GetUInt64());
+            }
+            else if (operation == "bundle-trim-caches")
+            {
+                s_TrimNativeCachesCalls++;
+                result = "{\"freedBytes\":0}";
             }
             var outBytes = Encoding.UTF8.GetBytes(result);
             response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(outBytes.Length, 1));
@@ -722,6 +729,7 @@ namespace UnityEngine.Tests
 
                 int walksBefore = AssetDatabaseRuntime.Reachability.s_WalkCount;
                 int gcBefore = Resources.s_UnloadGcCount;
+                int trimsBefore = s_TrimNativeCachesCalls;
 
                 Resources.UnloadAfterSingleLoad();
 
@@ -729,6 +737,7 @@ namespace UnityEngine.Tests
                 int gcUsed = Resources.s_UnloadGcCount - gcBefore;
                 Assert.Equal(1, walksUsed);
                 Assert.Equal(1, gcUsed);
+                Assert.Equal(1, s_TrimNativeCachesCalls - trimsBefore);
 
                 // Unreachable assets in BOTH AssetDatabase and open bundle were evicted.
                 Assert.False(AssetDatabaseRuntime.IsLoaded(deadDbGuid));
@@ -749,11 +758,13 @@ namespace UnityEngine.Tests
 
                 walksBefore = AssetDatabaseRuntime.Reachability.s_WalkCount;
                 gcBefore = Resources.s_UnloadGcCount;
+                trimsBefore = s_TrimNativeCachesCalls;
 
                 UnloadUnused();
 
                 Assert.Equal(1, AssetDatabaseRuntime.Reachability.s_WalkCount - walksBefore);
                 Assert.Equal(1, Resources.s_UnloadGcCount - gcBefore);
+                Assert.Equal(1, s_TrimNativeCachesCalls - trimsBefore);
                 Assert.False(AssetDatabaseRuntime.IsLoaded(deadDbGuid2));
                 Assert.Null(ObjectRegistry.FindById(deadDbId2));
                 Assert.Contains(7603UL, s_ReleasedTextures);
