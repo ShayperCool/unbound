@@ -823,6 +823,30 @@ impl StreamState {
         frame
     }
 
+    #[inline]
+    pub(super) fn compressed_ready_window(
+        &self,
+    ) -> Option<(&compressed::CompressedRing, u64, u64)> {
+        self.compressed.as_ref()?.ready_window()
+    }
+
+    #[inline]
+    pub(super) fn callback_ready_window(
+        &self,
+    ) -> Option<(&[f32], usize, usize, u64, usize, usize)> {
+        if self.compressed.is_some() || self.capacity_frames == 0 || self.channels == 0 {
+            return None;
+        }
+        Some((
+            &self.buffer,
+            self.capacity_frames,
+            self.channels,
+            self.base,
+            self.read_frame,
+            self.len_frames,
+        ))
+    }
+
     pub(super) fn frame(&self, i: u64, channels: usize) -> (f32, f32) {
         if let Some(compressed) = &self.compressed {
             return compressed.frame(i);
@@ -1081,7 +1105,8 @@ pub(crate) fn decode_compressed_clip_data(
         return false;
     }
     let mut written = 0usize;
-    let mut tmp = vec![0.0f32; 2048 * ch];
+    let tmp_frames = data.len().div_ceil(ch).min(2048);
+    let mut tmp = vec![0.0f32; tmp_frames * ch];
     while written < data.len() {
         let rem_frames = frames - frame;
         let want_frames = ((data.len() - written).div_ceil(ch))

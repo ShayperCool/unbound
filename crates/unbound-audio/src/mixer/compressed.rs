@@ -178,7 +178,7 @@ impl CompressedRing {
     }
 
     #[inline]
-    fn read_stereo(&self, logical_frame: u64) -> (f32, f32) {
+    pub(crate) fn read_stereo(&self, logical_frame: u64) -> (f32, f32) {
         let ch = self.channels;
         let slot = (logical_frame as usize) & COMPRESSED_RING_MASK;
         // SAFETY: Caller verified `ack_gen == local_gen` and `read_pos <= logical_frame < write_pos`.
@@ -743,6 +743,15 @@ impl CompressedStream {
             self.ring.read_frame_slice(i, &mut out[..count]);
         }
         out
+    }
+
+    #[inline]
+    pub(crate) fn ready_window(&self) -> Option<(&CompressedRing, u64, u64)> {
+        if self.ring.ack_gen.load(Ordering::Acquire) != self.local_gen {
+            return None;
+        }
+        let read = self.ring.read_pos.load(Ordering::Relaxed);
+        Some((&self.ring, read, self.cached_write))
     }
 
     #[inline]

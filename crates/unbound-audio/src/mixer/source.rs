@@ -12,7 +12,7 @@ pub use matrix::INPUT_UNSUPPORTED;
 pub use types::{Source, SourceParams};
 
 pub(crate) use resources::PreparedSourceResources;
-pub(crate) use types::Voice;
+pub(crate) use types::{CompletedVoice, Voice};
 
 #[cfg(test)]
 pub(super) use matrix::input_matrix;
@@ -24,7 +24,7 @@ pub(super) use playback::{
     render_ambisonic_voice_locked, render_one_shot_voices, render_source_voices, voice_target,
 };
 pub(super) use resources::{say_generator_spatializer, say_plugin_zone_send};
-pub(super) use types::{CompletedVoice, GeneratorState, frame_of};
+pub(super) use types::{GeneratorState, frame_of};
 pub(super) use unheard::{
     advance_unheard_source_voices, advance_unheard_voice, is_simple_unheard_source,
     move_unheard_voice,

@@ -379,6 +379,109 @@ pub(in crate::mixer) fn decoded_voice_frame<const CHANNELS: usize>(
     })
 }
 
+enum StreamFastReader<'a> {
+    Compressed(&'a compressed::CompressedRing),
+    Callback {
+        buf: &'a [f32],
+        mask: usize,
+        channels: usize,
+        read_frame: usize,
+        base: u64,
+    },
+}
+
+impl StreamFastReader<'_> {
+    #[inline(always)]
+    fn read_stereo(&self, logical_frame: u64) -> (f32, f32) {
+        match *self {
+            Self::Compressed(ring) => ring.read_stereo(logical_frame),
+            Self::Callback {
+                buf,
+                mask,
+                channels,
+                read_frame,
+                base,
+            } => {
+                let rel = (logical_frame - base) as usize;
+                let slot = (read_frame + rel) & mask;
+                let at = slot * channels;
+                if channels == 1 {
+                    let s = buf[at];
+                    (s, s)
+                } else {
+                    (buf[at], buf[at + 1])
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, pos: f64, unity_aligned: bool) -> (f32, f32) {
+        if unity_aligned {
+            self.read_stereo(pos as u64)
+        } else {
+            let i = pos.floor();
+            let frac = (pos - i) as f32;
+            let idx = i as u64;
+            let (l0, r0) = self.read_stereo(idx);
+            let (l1, r1) = self.read_stereo(idx + 1);
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        }
+    }
+}
+
+/// Steady-gain stereo/mono streamed/compressed mixing fast path (in-bounds, pre-verified ring
+/// window, 2-input stereo output). Preserves bit-exact sample interpolation and position advance.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mix_stream_steady_fast(
+    reader: StreamFastReader<'_>,
+    out_slice: &mut [f32],
+    pos_inout: &mut f64,
+    step_abs: f64,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    v: f32,
+) {
+    let count = out_slice.len() / 2;
+    if count == 0 {
+        return;
+    }
+    let mut pos = *pos_inout;
+    let unity_aligned = step_abs == 1.0 && pos == pos.floor();
+    if (m0 == 0.0 && m1 == 0.0 && m2 == 0.0 && m3 == 0.0) || v == 0.0 {
+        if unity_aligned {
+            pos += count as f64;
+        } else {
+            for _ in 0..count {
+                pos += step_abs;
+            }
+        }
+        *pos_inout = pos;
+        return;
+    }
+    if unity_aligned {
+        let mut idx = pos as u64;
+        for dst in out_slice.chunks_exact_mut(2) {
+            let (s0, s1) = reader.read_stereo(idx);
+            dst[0] += (m0 * s0 + m1 * s1) * v;
+            dst[1] += (m2 * s0 + m3 * s1) * v;
+            idx += 1;
+        }
+        *pos_inout = pos + count as f64;
+    } else {
+        for dst in out_slice.chunks_exact_mut(2) {
+            let (s0, s1) = reader.sample(pos, false);
+            dst[0] += (m0 * s0 + m1 * s1) * v;
+            dst[1] += (m2 * s0 + m3 * s1) * v;
+            pos += step_abs;
+        }
+        *pos_inout = pos;
+    }
+}
+
 /// Steady-gain stereo/mono decoded mixing fast path (in-bounds, positive step, 2-input stereo out).
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -921,6 +1024,246 @@ pub(in crate::mixer) fn render_voice(
         voice.zone_send.next_at = t0 + n as u64;
         voice.zone_send.next_position = voice.position;
         return None;
+    }
+    // Block fast path for streamed & compressed stereo/mono voices: verifies the ring window once
+    // before the block and trims once at block end, eliminating per-sample atomic loads/stores and
+    // per-frame `[f32; MAX_INPUT_CHANNELS]` copies while staying bit-identical to the generic loop.
+    let step_abs = step.abs();
+    if n > 0
+        && voice.stream.is_some()
+        && zone_send.is_none()
+        && extra.is_none()
+        && inputs == 2
+        && entries == 4
+        && t0 >= voice.start_at
+        && t0.saturating_add(n as u64) <= voice.end_at
+        && step_abs.is_finite()
+        && step_abs <= 16.0
+        && voice.position.is_finite()
+        && voice.position >= 0.0
+        && voice.position < (u64::MAX / 2) as f64
+        && let Some(out_buf) = out.as_deref_mut()
+        && out_buf.len() >= n * 2
+    {
+        let max_pos = voice.position + step_abs * (n as f64);
+        let stream = voice.stream.as_mut().unwrap();
+        let safe_from_eof = max_pos.is_finite()
+            && if looping {
+                true
+            } else if stream.is_compressed() {
+                let frames = clip.frames as f64;
+                let prev_total = voice.position + stream.origin as f64;
+                if frames <= 0.0 || (voice.position == 0.0 && stream.origin as f64 >= frames) {
+                    false
+                } else {
+                    let loop_end = ((prev_total / frames).floor() + 1.0) * frames;
+                    max_pos + stream.origin as f64 + 2.0 < loop_end
+                }
+            } else {
+                max_pos + stream.origin as f64 + 2.0 < clip.frames as f64
+            };
+        if safe_from_eof {
+            let first_i = voice.position.floor() as u64;
+            let max_read_i = (max_pos.floor() as u64).saturating_add(2);
+            if stream.is_compressed() {
+                stream.ensure(max_read_i, clip, voice.clip, looping, callback, nonblocking);
+            }
+            let fast_reader = if let Some((ring, read, write)) = stream.compressed_ready_window() {
+                (first_i >= read && max_read_i < write)
+                    .then_some(StreamFastReader::Compressed(ring))
+            } else if let Some((buf, cap, ch, base, read_frame, len)) =
+                stream.callback_ready_window()
+            {
+                (cap.is_power_of_two()
+                    && first_i >= base
+                    && max_read_i < base.saturating_add(len as u64)
+                    && buf.len() >= cap * ch)
+                    .then_some(StreamFastReader::Callback {
+                        buf,
+                        mask: cap - 1,
+                        channels: ch,
+                        read_frame,
+                        base,
+                    })
+            } else {
+                None
+            };
+            if let Some(reader) = fast_reader {
+                let v = voice.volume_scale;
+                let mut pos = voice.position;
+                let unity_aligned = step_abs == 1.0 && pos == pos.floor();
+                if measured_matrix {
+                    let ramp_n = if voice.fade_frames < VOICE_GAIN_RAMP_FRAMES {
+                        n.min((VOICE_GAIN_RAMP_FRAMES - voice.fade_frames) as usize)
+                    } else {
+                        0
+                    };
+                    if ramp_n > 0 {
+                        let mut m0 = voice.fade_matrix[0];
+                        let mut m1 = voice.fade_matrix[1];
+                        let mut m2 = voice.fade_matrix[2];
+                        let mut m3 = voice.fade_matrix[3];
+                        let d0 = voice.fade_delta[0] / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d1 = voice.fade_delta[1] / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d2 = voice.fade_delta[2] / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d3 = voice.fade_delta[3] / VOICE_GAIN_RAMP_FRAMES as f32;
+                        for dst in out_buf[..ramp_n * 2].chunks_exact_mut(2) {
+                            let (s0, s1) = reader.sample(pos, unity_aligned);
+                            dst[0] += (m0 * s0 + m1 * s1) * v;
+                            dst[1] += (m2 * s0 + m3 * s1) * v;
+                            m0 += d0;
+                            m1 += d1;
+                            m2 += d2;
+                            m3 += d3;
+                            pos += step_abs;
+                        }
+                        voice.fade_frames += ramp_n as u32;
+                        if voice.fade_frames == VOICE_GAIN_RAMP_FRAMES {
+                            voice.fade_matrix[..4].copy_from_slice(&target[..4]);
+                        } else {
+                            voice.fade_matrix[0] = m0;
+                            voice.fade_matrix[1] = m1;
+                            voice.fade_matrix[2] = m2;
+                            voice.fade_matrix[3] = m3;
+                        }
+                    }
+                    if ramp_n < n {
+                        mix_stream_steady_fast(
+                            reader,
+                            &mut out_buf[ramp_n * 2..n * 2],
+                            &mut pos,
+                            step_abs,
+                            voice.fade_matrix[0],
+                            voice.fade_matrix[1],
+                            voice.fade_matrix[2],
+                            voice.fade_matrix[3],
+                            v,
+                        );
+                    }
+                } else {
+                    let f0 = from_small[0];
+                    let f1 = from_small[1];
+                    let f2 = from_small[2];
+                    let f3 = from_small[3];
+                    let t0_g = target[0];
+                    let t1_g = target[1];
+                    let t2_g = target[2];
+                    let t3_g = target[3];
+                    let steady = f0 == t0_g && f1 == t1_g && f2 == t2_g && f3 == t3_g;
+                    let inv_n = 1.0 / n as f32;
+                    let dt0 = t0_g - f0;
+                    let dt1 = t1_g - f1;
+                    let dt2 = t2_g - f2;
+                    let dt3 = t3_g - f3;
+                    let ramp_n = if voice.fade_frames < VOICE_GAIN_RAMP_FRAMES {
+                        n.min((VOICE_GAIN_RAMP_FRAMES - voice.fade_frames) as usize)
+                    } else {
+                        0
+                    };
+                    if ramp_n > 0 {
+                        let fd0 = voice.fade_delta[0];
+                        let fd1 = voice.fade_delta[1];
+                        let fd2 = voice.fade_delta[2];
+                        let fd3 = voice.fade_delta[3];
+                        let d0 = fd0 / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d1 = fd1 / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d2 = fd2 / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let d3 = fd3 / VOICE_GAIN_RAMP_FRAMES as f32;
+                        let mut fm0 = voice.fade_matrix[0];
+                        let mut fm1 = voice.fade_matrix[1];
+                        let mut fm2 = voice.fade_matrix[2];
+                        let mut fm3 = voice.fade_matrix[3];
+                        let mut ff = voice.fade_frames;
+                        for (f, dst) in out_buf[..ramp_n * 2].chunks_exact_mut(2).enumerate() {
+                            let (s0, s1) = reader.sample(pos, unity_aligned);
+                            let t = (f + 1) as f32 * inv_n;
+                            let r0 = f0 + dt0 * t;
+                            let r1 = f1 + dt1 * t;
+                            let r2 = f2 + dt2 * t;
+                            let r3 = f3 + dt3 * t;
+                            let ff_ratio = ff as f32 / VOICE_GAIN_RAMP_FRAMES as f32;
+                            let g0 = if r0 == fd0 {
+                                fm0
+                            } else if fd0 != 0.0 {
+                                (r0 / fd0) * fm0
+                            } else {
+                                r0 * ff_ratio
+                            };
+                            let g1 = if r1 == fd1 {
+                                fm1
+                            } else if fd1 != 0.0 {
+                                (r1 / fd1) * fm1
+                            } else {
+                                r1 * ff_ratio
+                            };
+                            let g2 = if r2 == fd2 {
+                                fm2
+                            } else if fd2 != 0.0 {
+                                (r2 / fd2) * fm2
+                            } else {
+                                r2 * ff_ratio
+                            };
+                            let g3 = if r3 == fd3 {
+                                fm3
+                            } else if fd3 != 0.0 {
+                                (r3 / fd3) * fm3
+                            } else {
+                                r3 * ff_ratio
+                            };
+                            dst[0] += (g0 * s0 + g1 * s1) * v;
+                            dst[1] += (g2 * s0 + g3 * s1) * v;
+                            fm0 += d0;
+                            fm1 += d1;
+                            fm2 += d2;
+                            fm3 += d3;
+                            ff += 1;
+                            pos += step_abs;
+                        }
+                        voice.fade_frames = ff;
+                        voice.fade_matrix[0] = fm0;
+                        voice.fade_matrix[1] = fm1;
+                        voice.fade_matrix[2] = fm2;
+                        voice.fade_matrix[3] = fm3;
+                    }
+                    if ramp_n < n {
+                        if steady {
+                            mix_stream_steady_fast(
+                                reader,
+                                &mut out_buf[ramp_n * 2..n * 2],
+                                &mut pos,
+                                step_abs,
+                                t0_g,
+                                t1_g,
+                                t2_g,
+                                t3_g,
+                                v,
+                            );
+                        } else {
+                            for (idx_f, dst) in
+                                out_buf[ramp_n * 2..n * 2].chunks_exact_mut(2).enumerate()
+                            {
+                                let f = ramp_n + idx_f;
+                                let (s0, s1) = reader.sample(pos, unity_aligned);
+                                let t = (f + 1) as f32 * inv_n;
+                                let g0 = f0 + dt0 * t;
+                                let g1 = f1 + dt1 * t;
+                                let g2 = f2 + dt2 * t;
+                                let g3 = f3 + dt3 * t;
+                                dst[0] += (g0 * s0 + g1 * s1) * v;
+                                dst[1] += (g2 * s0 + g3 * s1) * v;
+                                pos += step_abs;
+                            }
+                        }
+                    }
+                }
+                voice.position = pos;
+                stream.trim(pos, clip.channels);
+                voice.rendered = true;
+                voice.zone_send.next_at = t0 + n as u64;
+                voice.zone_send.next_position = pos;
+                return None;
+            }
+        }
     }
     let from: &[f32] = match &from_wide {
         Some(w) => &w[..entries],

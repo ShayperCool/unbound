@@ -6,8 +6,8 @@
 //! allocations and zero deallocations on the hot path.
 use super::{
     mixer::{
-        FilterChain, PreparedFilterSet, PreparedSourceResources, SharedRing, Source, SourceFilter,
-        SourceParams, StreamState, ZoneReverb,
+        CompletedVoice, FilterChain, PreparedFilterSet, PreparedSourceResources, SharedRing,
+        Source, SourceFilter, SourceParams, StreamState, Voice, ZoneReverb,
     },
     plugin::PluginInstance,
     protocol::{AudioFilterDescriptor, AudioSourceCommand, Callback},
@@ -147,6 +147,8 @@ pub(crate) enum RetiredPayload {
     EchoHistory(Vec<[i16; 2]>),
     VecF32(Vec<f32>),
     Stream(Box<StreamState>),
+    Voices(Vec<Voice>),
+    CompletedVoices(Vec<CompletedVoice>),
     PreparedFilters(Box<PreparedFilterSet>),
     PreparedSource(Box<PreparedSourceResources>),
 }

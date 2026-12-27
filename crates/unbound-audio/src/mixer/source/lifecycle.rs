@@ -309,8 +309,11 @@ impl Mixer {
 
     pub(in crate::mixer) fn prepare_source(&mut self, handle: u64) {
         self.sources.entry(handle).or_default();
-        let additional = self.sources.len().saturating_sub(self.voice_priority.len());
-        self.voice_priority.reserve(additional);
+        let target_len = self.sources.len();
+        self.voice_priority
+            .reserve(target_len.saturating_sub(self.voice_priority.len()));
+        self.render_active_sources
+            .reserve(target_len.saturating_sub(self.render_active_sources.len()));
     }
 
     pub fn release_source(&mut self, handle: u64) {

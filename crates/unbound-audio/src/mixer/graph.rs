@@ -1100,6 +1100,8 @@ impl Mixer {
         let spatial_epoch = self.spatial_epoch;
         let playing = &mut self.voice_priority;
         playing.clear();
+        let active_handles = &mut self.render_active_sources;
+        active_handles.clear();
         for (&handle, source) in &mut self.sources {
             if source.is_virtual {
                 source.is_virtual = false;
@@ -1111,8 +1113,17 @@ impl Mixer {
             let has_queued = !filter && source.filtered_offset < source.filtered.len();
             let tail = !has_voices && source.chain_tail.is_some_and(|end| t0 < end);
             if !has_voices && !tail && !(filter && source.filter_started) && !has_queued {
+                source.chain_tail = None;
+                if !filter {
+                    source.filtered.clear();
+                    source.filtered_offset = 0;
+                }
+                if !source.components_stopped {
+                    source.reset_chains();
+                }
                 continue;
             }
+            active_handles.push(handle);
             let has_spat_dsp = p.has(source_flags::SPATIALIZE)
                 && !source.filter_only()
                 && source.spatializer_dsp.is_some();
@@ -1175,6 +1186,9 @@ impl Mixer {
             }
         }
 
+        if self.render_active_sources.is_empty() {
+            return false;
+        }
         let mut listener_bypass_used = false;
         let zone_id = self.zone.as_ref().map_or(0, |zone| zone.id);
         let multichannel_voices = self.output_rules.multichannel_voices;
@@ -1183,6 +1197,7 @@ impl Mixer {
         let rt_nonblocking = self.rt_nonblocking;
         let Self {
             sources,
+            render_active_sources,
             clip_store,
             groups,
             group_nodes,
@@ -1219,8 +1234,14 @@ impl Mixer {
         };
         let zone_input = if into_dsp { dsp_zone_input } else { zone_input };
         let zone_extra = if into_dsp { dsp_zone_extra } else { zone_extra };
-        for (&handle, source) in sources.iter_mut() {
+        for &handle in render_active_sources.iter() {
+            let Some(source) = sources.get_mut(&handle) else {
+                continue;
+            };
             let flags = source.params.flags;
+            if listener_paused && flags & source_flags::IGNORE_LISTENER_PAUSE == 0 {
+                continue;
+            }
             let filter = flags & source_flags::FILTER != 0;
             let has_voices = source.main.is_some() || !source.one_shots.is_empty();
             let filter_only = source.filter_only();
@@ -1238,20 +1259,6 @@ impl Mixer {
             // one-shot awaits frame-end submission; a Pause() keeps the queued buffer intact.
             let has_queued = !filter && source.filtered_offset < source.filtered.len();
             let plugin_queued = has_queued && !source.filter_paused;
-            if !has_voices && !tail && !(filter && source.filter_started) && !has_queued {
-                source.chain_tail = None;
-                if !filter {
-                    source.filtered.clear();
-                    source.filtered_offset = 0;
-                }
-                if !source.components_stopped {
-                    source.reset_chains();
-                }
-                continue;
-            }
-            if listener_paused && flags & source_flags::IGNORE_LISTENER_PAUSE == 0 {
-                continue;
-            }
             let group = match source.params.group {
                 0 => Group {
                     gain: 1.0,
@@ -1278,11 +1285,20 @@ impl Mixer {
             };
             let has_spat =
                 source.spatializer_dsp.is_some() && flags & source_flags::SPATIALIZE != 0;
-            let has_ambi = source.ambisonic_dsp.is_some()
-                && source.main.as_ref().is_some_and(|v| {
-                    read_clip_store_guard(clip_store, rt_nonblocking)
-                        .is_some_and(|store| store.clips.get(&v.clip).is_some_and(|c| c.ambisonic))
-                });
+            let ambi_clip_ch = if source.ambisonic_dsp.is_some() {
+                source.main.as_ref().and_then(|v| {
+                    read_clip_store_guard(clip_store, rt_nonblocking).and_then(|store| {
+                        store
+                            .clips
+                            .get(&v.clip)
+                            .filter(|c| c.ambisonic)
+                            .map(|c| c.channels)
+                    })
+                })
+            } else {
+                None
+            };
+            let has_ambi = ambi_clip_ch.is_some();
             let wants_samples = need_mix
                 || filter
                 || has_spat
@@ -1505,14 +1521,7 @@ impl Mixer {
                                 || source.one_shots.iter().any(|v| v.submitted && !v.paused);
                             let live_tail =
                                 !voices_live && source.chain_tail.is_some_and(|end| block_t0 < end);
-                            let ambi_live = source.ambisonic_dsp.is_some()
-                                && source.main.as_ref().is_some_and(|v| {
-                                    read_clip_store_guard(clip_store, rt_nonblocking).is_some_and(
-                                        |store| {
-                                            store.clips.get(&v.clip).is_some_and(|c| c.ambisonic)
-                                        },
-                                    )
-                                });
+                            let ambi_live = source.main.is_some() && ambi_clip_ch.is_some();
                             if !filter && !has_spat && !ambi_live {
                                 // The queued plugin buffer finished draining; hand any remaining
                                 // running non-plugin voices or component tail in this chunk to the
@@ -1552,16 +1561,7 @@ impl Mixer {
                                 source.params.source_matrix
                             };
                             if ambi_live {
-                                let ambi_ch = source
-                                    .main
-                                    .as_ref()
-                                    .and_then(|v| {
-                                        read_clip_store_guard(clip_store, rt_nonblocking).and_then(
-                                            |store| store.clips.get(&v.clip).map(|c| c.channels),
-                                        )
-                                    })
-                                    .unwrap_or(0)
-                                    .min(MAX_INPUT_CHANNELS);
+                                let ambi_ch = ambi_clip_ch.unwrap_or(0).min(MAX_INPUT_CHANNELS);
                                 let ambi_out_ch = ambi_ch;
                                 let in_len = dsp_frames_usize * ambi_ch;
                                 let out_len = dsp_frames_usize * ambi_out_ch;

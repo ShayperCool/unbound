@@ -47,7 +47,7 @@ pub(crate) use compressed::COMPRESSED_RING_FRAMES;
 pub use compressed::{CompressedClipSource, CompressedDecoder};
 pub(crate) use compressed::{CompressedStream, DecodeWorker};
 pub use routing::Group;
-pub(crate) use source::PreparedSourceResources;
+pub(crate) use source::{CompletedVoice, PreparedSourceResources, Voice};
 pub use source::{INPUT_UNSUPPORTED, Source, SourceParams};
 pub use voice_dsp::decode_listener_filters;
 pub(crate) use voice_dsp::{
@@ -83,10 +83,29 @@ impl Ring {
     }
 
     fn push(&mut self, stereo: &[f32]) {
-        for frame in stereo.as_chunks::<2>().0 {
-            self.data[self.write * 2] = frame[0];
-            self.data[self.write * 2 + 1] = frame[1];
-            self.write = (self.write + 1) % RING_FRAMES;
+        let frames = stereo.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        if frames >= RING_FRAMES {
+            let skip = (frames - RING_FRAMES) * 2;
+            self.data.copy_from_slice(&stereo[skip..frames * 2]);
+            self.write = 0;
+            return;
+        }
+        let src = &stereo[..frames * 2];
+        let first = (RING_FRAMES - self.write).min(frames);
+        let second = frames - first;
+        let dst_start = self.write * 2;
+        self.data[dst_start..dst_start + first * 2].copy_from_slice(&src[..first * 2]);
+        if second > 0 {
+            self.data[..second * 2].copy_from_slice(&src[first * 2..]);
+            self.write = second;
+        } else {
+            self.write += first;
+            if self.write == RING_FRAMES {
+                self.write = 0;
+            }
         }
     }
 
@@ -95,9 +114,25 @@ impl Ring {
         let n = out.len().min(RING_FRAMES);
         let skip = out.len() - n;
         out[..skip].fill(0.0);
-        for (i, value) in out[skip..].iter_mut().enumerate() {
-            let frame = (self.write + RING_FRAMES - n + i) % RING_FRAMES;
-            *value = self.data[frame * 2 + channel.min(1)];
+        if n == 0 {
+            return;
+        }
+        let ch = channel.min(1);
+        let start = (self.write + RING_FRAMES - n) % RING_FRAMES;
+        let first = (RING_FRAMES - start).min(n);
+        for (dst, frame) in out[skip..skip + first]
+            .iter_mut()
+            .zip(self.data[start * 2..(start + first) * 2].chunks_exact(2))
+        {
+            *dst = frame[ch];
+        }
+        if first < n {
+            for (dst, frame) in out[skip + first..]
+                .iter_mut()
+                .zip(self.data[..(n - first) * 2].chunks_exact(2))
+            {
+                *dst = frame[ch];
+            }
         }
     }
 }
@@ -255,6 +290,9 @@ pub struct Mixer {
     sources: HashMap<u64, Source>,
     /// Capacity grows only when a source is registered on the control thread.
     voice_priority: Vec<(u64, i32, f32)>,
+    /// Pre-allocated list of non-idle source handles collected during pass 1 of
+    /// `render_sources_range` so pass 2 skips settled idle sources in exact visitation order.
+    render_active_sources: Vec<u64>,
     /// Main-thread scratch buffer of stream tokens retired during `update_suspension`.
     completed_stream_tokens: Vec<(u64, i32)>,
     /// Live + unreleased-completed voices with a non-zero `stream_token` across all sources.
@@ -386,7 +424,8 @@ impl Mixer {
             clip_store,
             sources: HashMap::with_capacity(64),
             voice_priority: Vec::with_capacity(64),
-            completed_stream_tokens: Vec::new(),
+            render_active_sources: Vec::with_capacity(64),
+            completed_stream_tokens: Vec::with_capacity(64),
             tracked_stream_tokens: 0,
             groups: HashMap::with_capacity(32),
             group_nodes: HashMap::new(),
@@ -678,13 +717,21 @@ impl Mixer {
         self.meter_enabled.clone()
     }
 
-    /// Reads the latest master & per-group linear peak amplitudes `(master_l, master_r, [(handle, l, r)])`.
-    pub fn read_meter_peaks(&self) -> (f32, f32, Vec<(u64, f32, f32)>) {
-        let mut groups = Vec::with_capacity(self.group_nodes.len());
+    /// Reads the latest master & per-group linear peak amplitudes into a caller-owned buffer.
+    pub fn read_meter_peaks_into(&self, groups: &mut Vec<(u64, f32, f32)>) -> (f32, f32) {
+        groups.clear();
+        groups.reserve(self.group_nodes.len().saturating_sub(groups.capacity()));
         for (&handle, node) in &self.group_nodes {
             groups.push((handle, node.peak_left, node.peak_right));
         }
-        (self.master_peak_left, self.master_peak_right, groups)
+        (self.master_peak_left, self.master_peak_right)
+    }
+
+    /// Reads the latest master & per-group linear peak amplitudes `(master_l, master_r, [(handle, l, r)])`.
+    pub fn read_meter_peaks(&self) -> (f32, f32, Vec<(u64, f32, f32)>) {
+        let mut groups = Vec::with_capacity(self.group_nodes.len());
+        let (l, r) = self.read_meter_peaks_into(&mut groups);
+        (l, r, groups)
     }
 
     #[inline]

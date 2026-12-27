@@ -338,6 +338,7 @@ struct PublishedSource {
     has_ambisonic_buffers: bool,
     spatializer_def_id: usize,
     ambisonic_def_id: usize,
+    one_shots_capacity: usize,
 }
 
 impl PublishedSource {
@@ -1114,11 +1115,13 @@ impl Engine {
             return (0.0, 0.0, Vec::new());
         }
         if let Ok(guard) = self.mixer.try_lock() {
-            let peaks = guard.read_meter_peaks();
             if let Ok(mut cache) = self.meter_cache.lock() {
-                *cache = peaks.clone();
+                let (l, r) = guard.read_meter_peaks_into(&mut cache.2);
+                cache.0 = l;
+                cache.1 = r;
+                return cache.clone();
             }
-            peaks
+            guard.read_meter_peaks()
         } else {
             self.meter_cache
                 .lock()
@@ -2017,6 +2020,7 @@ impl Engine {
                 entry.has_ambisonic_buffers = false;
                 entry.spatializer_def_id = 0;
                 entry.ambisonic_def_id = 0;
+                entry.one_shots_capacity = 0;
             }
             if let Some(known) = prepared_known_filters {
                 entry.known_filters = known;
@@ -2142,6 +2146,7 @@ impl Engine {
         let mut prepared_spatializer: Option<(plugin::PluginInstance, usize)> = None;
         let mut prepared_ambisonic: Option<(plugin::PluginInstance, usize)> = None;
         let mut prepared_buffers: Option<Box<PreparedSourceResources>> = None;
+        let mut prepared_one_shot_cap: usize = 0;
         loop {
             let (
                 admission_params,
@@ -2154,6 +2159,8 @@ impl Engine {
                 prev_buf_epoch,
                 prev_has_spat_bufs,
                 prev_has_ambi_bufs,
+                prev_one_shots_live,
+                prev_one_shots_cap,
             ) = {
                 let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
                 match pub_state.sources.get(&handle) {
@@ -2172,6 +2179,8 @@ impl Engine {
                         entry.buffers_epoch,
                         entry.has_spatializer_buffers,
                         entry.has_ambisonic_buffers,
+                        entry.state.one_shots.max(0) as usize,
+                        entry.one_shots_capacity,
                     ),
                     _ => (
                         SourceParams::default(),
@@ -2184,6 +2193,8 @@ impl Engine {
                         0,
                         false,
                         false,
+                        0,
+                        0,
                     ),
                 }
             };
@@ -2345,6 +2356,15 @@ impl Engine {
                             want_ambi_bufs,
                         )));
                     }
+                } else if cmd.kind == command::PLAY_ONE_SHOT {
+                    let needed = prev_one_shots_live + 1;
+                    if needed > prev_one_shots_cap && prepared_buffers.is_none() {
+                        let target_cap = needed.next_power_of_two().max(8);
+                        prepared_buffers = Some(Box::new(
+                            PreparedSourceResources::with_one_shot_capacity(target_cap),
+                        ));
+                        prepared_one_shot_cap = target_cap;
+                    }
                 }
             }
             let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
@@ -2365,18 +2385,32 @@ impl Engine {
                 cmd.kind,
                 command::PLAY | command::PLAY_ONE_SHOT | command::SEEK | command::UNPAUSE
             ) && current_two_d != (admission_params.spatial_blend <= 0.0);
-            if clip_changed || two_d_changed {
+            let one_shot_cap_short = cmd.kind == command::PLAY_ONE_SHOT
+                && !on_callback
+                && !clip_rejected
+                && clip_exists
+                && pub_state
+                    .sources
+                    .get(&handle)
+                    .filter(|e| !e.released)
+                    .is_some_and(|e| {
+                        (e.state.one_shots.max(0) as usize + 1)
+                            > e.one_shots_capacity.max(prepared_one_shot_cap)
+                    });
+            if clip_changed || two_d_changed || one_shot_cap_short {
                 drop(pub_state);
                 prepared_stream = None;
                 prepared_spatializer = None;
                 prepared_ambisonic = None;
                 prepared_buffers = None;
+                prepared_one_shot_cap = 0;
                 continue;
             }
             if clip_rejected {
                 return mixer::INPUT_UNSUPPORTED;
             }
             let entry = pub_state.sources.entry(handle).or_default();
+            let was_released = entry.released;
             let admitted = match cmd.kind {
                 command::PLAY => {
                     entry.state.main == voice_state::PAUSED
@@ -2396,6 +2430,12 @@ impl Engine {
             };
             entry.in_flight += 1;
             entry.released = false;
+            if was_released {
+                entry.one_shots_capacity = 0;
+            }
+            if prepared_one_shot_cap > entry.one_shots_capacity {
+                entry.one_shots_capacity = prepared_one_shot_cap;
+            }
             if let Some((_, id)) = &prepared_spatializer {
                 entry.spatializer_def_id = *id;
             }
@@ -2404,7 +2444,9 @@ impl Engine {
             } else if cmd.kind == command::PLAY && !clip_ambisonic {
                 entry.ambisonic_def_id = 0;
             }
-            if let Some(bufs) = &prepared_buffers {
+            if let Some(bufs) = &prepared_buffers
+                && (!bufs.plugin_in.is_empty() || !bufs.ambi_in.is_empty())
+            {
                 if entry.buffers_epoch != config_epoch {
                     entry.buffers_epoch = config_epoch;
                     entry.has_filter_buffers = false;

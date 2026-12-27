@@ -276,6 +276,52 @@ fn late_lines_truncate_the_delay_and_tap_sum() {
 }
 
 #[test]
+fn wrapped_ring_cursors_survive_multi_revolution_run_and_clear_bit_exactly() {
+    for measured in [false, true] {
+        let mut reverb = SfxReverb::with_measured_response(48_000, 1024, measured).unwrap();
+        let mut p = spec(&[
+            ("room", 0.0),
+            ("reflections", -300.0),
+            ("reverb", -200.0),
+            ("decay", 2.5),
+            ("diffusion", 85.0),
+        ]);
+        p.reflect_delay = 0.03;
+        p.reverb_delay = 0.04;
+        reverb.tune(&p);
+
+        // Run >30,000 frames so input, early, line, and both allpass cursors wrap multiple times.
+        let frames = 32_768usize;
+        let mut run1 = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            if i % 4096 == 0 {
+                run1[i * 2] = 0.5;
+                run1[i * 2 + 1] = -0.25;
+            }
+        }
+        reverb.process(&mut run1);
+        assert!(run1.iter().all(|v| v.is_finite()));
+        assert!(run1.iter().any(|v| v.abs() > 0.05));
+
+        // After `clear()`, running the exact same input must reproduce bit-identical output.
+        reverb.clear();
+        let mut run2 = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            if i % 4096 == 0 {
+                run2[i * 2] = 0.5;
+                run2[i * 2 + 1] = -0.25;
+            }
+        }
+        reverb.process(&mut run2);
+        assert_eq!(
+            run1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            run2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "reverb clear() did not reproduce bit-exact output (measured={measured})"
+        );
+    }
+}
+
+#[test]
 fn immediate_parameter_application_changes_a_running_early_return_without_a_ramp() {
     let mut parameters = spec(&[]);
     parameters.dry_level = -10000.0;

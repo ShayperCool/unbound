@@ -54,9 +54,37 @@ pub(crate) struct PreparedSourceResources {
     pub(crate) plugin_out: Vec<f32>,
     pub(crate) ambi_in: Vec<f32>,
     pub(crate) ambi_out: Vec<f32>,
+    pub(crate) one_shots_buf: Vec<Voice>,
+    pub(crate) completed_shots_buf: Vec<CompletedVoice>,
 }
 
 impl PreparedSourceResources {
+    /// Pre-allocates backing capacity for a source's `one_shots` and `completed_shots` vectors
+    /// on the calling thread so `PLAY_ONE_SHOT` bursts allocate and free zero bytes on the
+    /// real-time audio thread.
+    pub(crate) fn with_one_shot_capacity(cap: usize) -> Self {
+        Self {
+            config_rate: 0,
+            config_buffer: 0,
+            config_channels: 0,
+            filters: None,
+            spatializer: None,
+            bypass_dry: Vec::new(),
+            layout_scratch: Vec::new(),
+            filtered: Vec::new(),
+            gen_current: Vec::new(),
+            gen_next: Vec::new(),
+            filtered_extra: Vec::new(),
+            bypass_extra: Vec::new(),
+            plugin_in: Vec::new(),
+            plugin_out: Vec::new(),
+            ambi_in: Vec::new(),
+            ambi_out: Vec::new(),
+            one_shots_buf: Vec::with_capacity(cap),
+            completed_shots_buf: Vec::with_capacity(cap.saturating_mul(2)),
+        }
+    }
+
     /// Pre-allocates the scratch buffers that `Source::reserve_buffers` / `update_source` would
     /// otherwise allocate on the audio thread.
     pub(crate) fn with_buffers(
@@ -87,7 +115,7 @@ impl PreparedSourceResources {
             config_channels: channels,
             filters: None,
             spatializer: None,
-            bypass_dry: if want_filter_buffers {
+            bypass_dry: if want_common {
                 vec![0.0; block_frames * 2]
             } else {
                 Vec::new()
@@ -142,6 +170,8 @@ impl PreparedSourceResources {
             } else {
                 Vec::new()
             },
+            one_shots_buf: Vec::new(),
+            completed_shots_buf: Vec::new(),
         }
     }
 }
@@ -155,6 +185,28 @@ impl Source {
         config: &MixerConfig,
         retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
     ) {
+        if prep.one_shots_buf.capacity() > self.one_shots.capacity() {
+            let mut next = std::mem::take(&mut prep.one_shots_buf);
+            next.clear();
+            next.extend(self.one_shots.drain(..));
+            let old = std::mem::replace(&mut self.one_shots, next);
+            if old.capacity() > 0
+                && let Some(retire) = retire
+            {
+                retire.push(crate::queue::RetiredPayload::Voices(old));
+            }
+        }
+        if prep.completed_shots_buf.capacity() > self.completed_shots.capacity() {
+            let mut next = std::mem::take(&mut prep.completed_shots_buf);
+            next.clear();
+            next.extend(self.completed_shots.drain(..));
+            let old = std::mem::replace(&mut self.completed_shots, next);
+            if old.capacity() > 0
+                && let Some(retire) = retire
+            {
+                retire.push(crate::queue::RetiredPayload::CompletedVoices(old));
+            }
+        }
         if prep.config_rate != config.sample_rate
             || prep.config_buffer != config.buffer_size
             || prep.config_channels != config.output_channels()
@@ -218,10 +270,11 @@ impl Source {
             buffer.reserve(samples.saturating_sub(buffer.len()));
         };
         let frames = config.buffer_size.max(1) as usize;
-        reserve(
-            &mut self.layout_scratch,
-            config.buffer_size.max(BLOCK as u32) as usize * channels,
-        );
+        let block_frames = config.buffer_size.max(BLOCK as u32) as usize;
+        if self.bypass_dry.len() < block_frames * 2 {
+            self.bypass_dry.resize(block_frames * 2, 0.0);
+        }
+        reserve(&mut self.layout_scratch, block_frames * channels);
         reserve(&mut self.filtered, frames * 2);
         reserve(&mut self.generator.current, frames * channels);
         reserve(&mut self.generator.next, frames * channels);

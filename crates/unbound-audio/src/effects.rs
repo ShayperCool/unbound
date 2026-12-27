@@ -1030,10 +1030,19 @@ impl Echo {
                 *input = *input * dry + delayed * wet;
             }
             self.history[self.write] = written;
-            self.read = (self.read + 1) % capacity;
-            self.write = (self.write + 1) % capacity;
+            self.read += 1;
+            if self.read == capacity {
+                self.read = 0;
+            }
+            self.write += 1;
+            if self.write == capacity {
+                self.write = 0;
+            }
             if self.crossfade != 0 {
-                self.previous = (self.previous + 1) % capacity;
+                self.previous += 1;
+                if self.previous == capacity {
+                    self.previous = 0;
+                }
                 self.crossfade -= 1;
             }
         }

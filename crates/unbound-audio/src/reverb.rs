@@ -181,7 +181,9 @@ pub struct SfxReverb {
     line_len: usize,
     allpass: [Vec<f32>; 2],
     allpass_pos: [usize; 2],
-    pos: usize,
+    input_pos: usize,
+    early_pos: usize,
+    line_pos: usize,
     hf: [f32; 2],
     lf: [f32; 4],
     damped: [f32; 8],
@@ -225,7 +227,9 @@ impl SfxReverb {
             line_len,
             allpass: [ring(delays[0])?, ring(delays[1])?],
             allpass_pos: [0; 2],
-            pos: 0,
+            input_pos: 0,
+            early_pos: 0,
+            line_pos: 0,
             hf: [0.0; 2],
             lf: [0.0; 4],
             damped: [0.0; 8],
@@ -282,7 +286,9 @@ impl SfxReverb {
             line.fill(0.0);
         }
         self.allpass_pos = [0; 2];
-        self.pos = 0;
+        self.input_pos = 0;
+        self.early_pos = 0;
+        self.line_pos = 0;
         self.hf = [0.0; 2];
         self.lf = [0.0; 4];
         self.damped = [0.0; 8];
@@ -416,14 +422,28 @@ impl SfxReverb {
         self.transitioning = false;
     }
 
+    #[inline(always)]
     fn input_at(&self, delay: usize) -> f32 {
         let n = self.input.len();
-        self.input[(self.pos + n - delay % n) % n]
+        let d = if delay < n { delay } else { delay % n };
+        let idx = if self.input_pos >= d {
+            self.input_pos - d
+        } else {
+            self.input_pos + n - d
+        };
+        self.input[idx]
     }
 
+    #[inline(always)]
     fn line_at(&self, line: usize, delay: usize) -> f32 {
         let n = self.line_len;
-        self.lines[line * n + (self.pos % n + n - delay) % n]
+        let d = if delay < n { delay } else { delay % n };
+        let idx = if self.line_pos >= d {
+            self.line_pos - d
+        } else {
+            self.line_pos + n - d
+        };
+        self.lines[line * n + idx]
     }
 
     fn input_tap(&self, old: usize, new: usize, phase: usize, size: usize) -> f32 {
@@ -515,8 +535,7 @@ impl SfxReverb {
             };
             mono = y;
         }
-        let n = self.input.len();
-        self.input[self.pos % n] = mono;
+        self.input[self.input_pos] = mono;
         let mut out = [0.0f32; 8];
         let mut x =
             self.input_tap(self.previous.early[0][0], c.early[0][0], phase, size) * c.early_gain;
@@ -525,20 +544,33 @@ impl SfxReverb {
             let v = x + EARLY_ALLPASS_GAIN * delayed;
             x = delayed - EARLY_ALLPASS_GAIN * v;
             line[*pos] = v;
-            *pos = (*pos + 1) % line.len();
+            *pos += 1;
+            if *pos == line.len() {
+                *pos = 0;
+            }
         }
         let early_len = self.early_output.len();
-        self.early_output[self.pos % early_len] = x;
+        self.early_output[self.early_pos] = x;
         for (ch, output) in out[..channels].iter_mut().enumerate() {
             for tap in (0..8 / channels).map(|k| ch + k * channels) {
                 let offset = c.early[tap % 2][tap / 2] - c.early[0][0];
-                *output += self.early_output[(self.pos + early_len - offset) % early_len];
+                let d = if offset < early_len {
+                    offset
+                } else {
+                    offset % early_len
+                };
+                let idx = if self.early_pos >= d {
+                    self.early_pos - d
+                } else {
+                    self.early_pos + early_len - d
+                };
+                *output += self.early_output[idx];
             }
         }
         let mut y = [0.0f32; 8];
         for (k, y) in y.iter_mut().enumerate() {
             let input = self.input_tap(self.previous.late[k], c.late[k], phase, size);
-            let line = (k + 1) % 8;
+            let line = (k + 1) & 7;
             let feedback = if self.previous.feedback[k] == c.feedback[k]
                 && self.previous.decay[k] == c.decay[k]
             {
@@ -565,18 +597,29 @@ impl SfxReverb {
             }
         }
         let len = self.line_len;
-        let at = self.pos % len;
+        let at = self.line_pos;
         for (u, value) in y.iter().enumerate() {
             self.lines[u * len + at] = *value;
         }
         for ch in 0..channels {
             let mut late = 0.0;
             for tap in (0..8 / channels).map(|k| ch + k * channels) {
-                late += self.line_at((tap + 1) % 8, c.fan_out[tap]);
+                late += self.line_at((tap + 1) & 7, c.fan_out[tap]);
             }
             speakers[ch] = c.dry * speakers[ch] + out[ch] + late;
         }
-        self.pos = self.pos.wrapping_add(1);
+        self.input_pos += 1;
+        if self.input_pos == self.input.len() {
+            self.input_pos = 0;
+        }
+        self.early_pos += 1;
+        if self.early_pos == early_len {
+            self.early_pos = 0;
+        }
+        self.line_pos += 1;
+        if self.line_pos == len {
+            self.line_pos = 0;
+        }
         self.buffer_position += 1;
         if self.buffer_position == self.buffer_size {
             self.buffer_position = 0;

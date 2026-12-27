@@ -7225,3 +7225,192 @@ fn compressed_multichannel_6ch_playback_and_getdata_match_reference() {
     }
     assert!(out_c.iter().any(|&v| v.abs() > 0.05));
 }
+
+#[test]
+fn streamed_and_compressed_fast_path_matches_decoded_reference_across_modes() {
+    for channels in [1usize, 2usize] {
+        let frames = 12_288usize;
+        let mut samples = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            samples.push((t * 310.0 * std::f32::consts::TAU).sin() * 0.55);
+            if channels == 2 {
+                samples.push((t * 530.0 * std::f32::consts::TAU).cos() * 0.45);
+            }
+        }
+        let shared: Arc<[f32]> = samples.clone().into();
+        let comp_source: Arc<dyn CompressedClipSource> = Arc::new(SyntheticCompressedSource {
+            samples: shared.clone(),
+            channels,
+            reported_resident_bytes: 2048,
+        });
+
+        for measured in [false, true] {
+            for pitch in [1.0f32, 0.73f32, 1.61f32] {
+                let mut m_comp = Mixer::new(MixerConfig::default());
+                let mut m_stream = Mixer::new(MixerConfig::default());
+                let mut m_ref = Mixer::new(MixerConfig::default());
+
+                m_comp.add_clip_compressed(
+                    1,
+                    Clip::unloaded(channels, 48_000, frames),
+                    comp_source.clone(),
+                );
+                let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let provider_samples = shared.clone();
+                let provider_cursor = cursor.clone();
+                let mut stream_clip = Clip::unloaded(channels, 48_000, frames);
+                stream_clip.stream = true;
+                stream_clip.provider = Some(StreamProvider(Arc::new(move |dst: &mut [f32]| {
+                    let total_samples = frames * channels;
+                    let mut pos = provider_cursor.load(std::sync::atomic::Ordering::Relaxed);
+                    for sample in dst.iter_mut() {
+                        *sample = provider_samples[pos % total_samples];
+                        pos = (pos + 1) % total_samples;
+                    }
+                    provider_cursor.store(pos, std::sync::atomic::Ordering::Relaxed);
+                })));
+                m_stream.add_clip(1, stream_clip);
+                m_ref.add_clip(1, Clip::new(channels, 48_000, samples.clone()));
+
+                let flags = source_flags::LOOP
+                    | if measured {
+                        source_flags::SPATIAL_STEREO
+                    } else {
+                        0
+                    };
+                for m in [&mut m_comp, &mut m_stream, &mut m_ref] {
+                    source_with(m, 1, 1, |p| {
+                        p.volume = 0.85;
+                        p.pitch = pitch;
+                        p.pan_stereo = -0.35;
+                        p.spatial_blend = 0.5;
+                        p.position = Vector3 {
+                            x: 4.0,
+                            y: 0.0,
+                            z: 2.0,
+                        };
+                        p.flags = flags;
+                    });
+                    play(m, 1, command::PLAY, 0.0);
+                }
+
+                let mut out_c = vec![0.0f32; 1024 * 2];
+                let mut out_s = vec![0.0f32; 1024 * 2];
+                let mut out_r = vec![0.0f32; 1024 * 2];
+                for block in 0..8 {
+                    if block == 3 {
+                        // Mid-playback spatial & pan ramp exercises the ramping fast path too.
+                        for m in [&mut m_comp, &mut m_stream, &mut m_ref] {
+                            source_with(m, 1, 1, |p| {
+                                p.volume = 0.45;
+                                p.pitch = pitch;
+                                p.pan_stereo = 0.6;
+                                p.spatial_blend = 0.8;
+                                p.position = Vector3 {
+                                    x: -3.0,
+                                    y: 1.0,
+                                    z: 5.0,
+                                };
+                                p.flags = flags;
+                            });
+                        }
+                    }
+                    m_comp.render(&mut out_c, 2);
+                    m_stream.render(&mut out_s, 2);
+                    m_ref.render(&mut out_r, 2);
+                    let diff_cs = out_c
+                        .iter()
+                        .zip(&out_s)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        diff_cs < 1e-6,
+                        "compressed vs provider stream mismatch ch={channels} measured={measured} pitch={pitch} block={block}: diff={diff_cs}"
+                    );
+                    let diff_cr = out_c
+                        .iter()
+                        .zip(&out_r)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        diff_cr < 1e-4,
+                        "compressed vs decoded ref mismatch ch={channels} measured={measured} pitch={pitch} block={block}: diff={diff_cr}"
+                    );
+                }
+                assert!(out_c.iter().any(|&v| v.abs() > 0.01));
+            }
+        }
+    }
+}
+
+#[test]
+fn degenerate_and_nan_clips_do_not_panic_and_render_cleanly() {
+    let mut m = Mixer::new(MixerConfig::default());
+    // Zero-frame clip.
+    m.add_clip(1, Clip::new(2, 48_000, Vec::new()));
+    // Unloaded clip shell (0 resident samples, non-zero metadata frames).
+    m.add_backed_clip(2, Clip::unloaded(1, 48_000, 1024), "guid:unloaded".into());
+    // Clip containing NaN samples.
+    m.add_clip(3, Clip::new(1, 48_000, vec![0.1, f32::NAN, -0.2, 0.3]));
+
+    source_with(&mut m, 1, 1, |p| p.volume = 1.0);
+    source_with(&mut m, 2, 2, |p| p.volume = 1.0);
+    source_with(&mut m, 3, 3, |p| {
+        p.volume = 1.0;
+        p.pitch = f32::NAN;
+    });
+    for h in [1, 2, 3] {
+        play(&mut m, h, command::PLAY, 0.0);
+    }
+    let mut out = vec![0.0f32; 512 * 2];
+    m.render(&mut out, 2);
+    // Zero-frame clip terminates cleanly on first render.
+    assert_eq!(m.source_state(1).main, voice_state::NONE);
+    // Stopping and unloading backed clip frees cleanly with zero resident bytes.
+    play(&mut m, 2, command::STOP, 0.0);
+    m.render(&mut out, 2);
+    assert!(m.unload_clip_samples(2).0);
+}
+
+#[test]
+fn output_ring_wraparound_and_oversized_push_preserve_exact_samples() {
+    let mut ring = Ring::new();
+    let mut reference = vec![0.0f32; RING_FRAMES * 2];
+    let mut ref_write = 0usize;
+
+    let mut next_val = 1usize;
+    // Exercise small, odd, block-sized, wraparound, and >RING_FRAMES pushes.
+    for chunk_frames in [1usize, 7, 256, 1024, 9000, 7500, RING_FRAMES + 313, 19] {
+        let mut stereo = Vec::with_capacity(chunk_frames * 2);
+        for _ in 0..chunk_frames {
+            stereo.push(next_val as f32 * 0.0001);
+            stereo.push(-(next_val as f32) * 0.0001);
+            next_val += 1;
+        }
+        ring.push(&stereo);
+        for frame in stereo.chunks_exact(2) {
+            reference[ref_write * 2] = frame[0];
+            reference[ref_write * 2 + 1] = frame[1];
+            ref_write = (ref_write + 1) % RING_FRAMES;
+        }
+        for req_len in [1usize, 64, 4096, RING_FRAMES, RING_FRAMES + 16] {
+            for ch in [0usize, 1usize] {
+                let mut got = vec![-1.0f32; req_len];
+                let mut expected = vec![0.0f32; req_len];
+                ring.latest(ch, &mut got);
+                let n = req_len.min(RING_FRAMES);
+                let skip = req_len - n;
+                for (i, dst) in expected[skip..].iter_mut().enumerate() {
+                    let frame = (ref_write + RING_FRAMES - n + i) % RING_FRAMES;
+                    *dst = reference[frame * 2 + ch];
+                }
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "Ring mismatch after chunk={chunk_frames}, req={req_len}, ch={ch}"
+                );
+            }
+        }
+    }
+}

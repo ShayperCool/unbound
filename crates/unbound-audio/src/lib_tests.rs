@@ -2522,8 +2522,8 @@ fn compressed_voice_rt_render_seek_loop_and_completion_allocate_nothing() {
         "async compressed voice should produce audible output (peak={peak})"
     );
 
-    // 1b. Concurrent PlayOneShot compressed voice: after initial Vec growth, rendering &
-    //     retirement allocate and free nothing on RT.
+    // 1b. Concurrent PlayOneShot compressed voice: even the very first one-shot allocates and
+    //     frees nothing on RT thanks to calling-thread capacity pre-allocation.
     assert_eq!(
         engine.source_command(
             1,
@@ -2537,15 +2537,14 @@ fn compressed_voice_rt_render_seek_loop_and_completion_allocate_nothing() {
         1
     );
     let _ = engine.frame(&frame_pkt);
-    render(&mut out, 2);
     allocations::start();
-    for _ in 0..4 {
+    for _ in 0..5 {
         render(&mut out, 2);
     }
     assert_eq!(
         allocations::finish_with_deallocs(),
         (0, 0),
-        "concurrent compressed PlayOneShot RT render allocated or freed"
+        "first and concurrent compressed PlayOneShot RT render allocated or freed"
     );
 
     // 2. Mid-playback SEEK (near end to exercise loop wraparound) allocates/frees nothing on RT.
@@ -2949,4 +2948,140 @@ fn short_looping_compressed_clip_prefills_wraps_with_zero_first_block_underrun()
             "wrap {wrap} in first RT block underran (peak={peak})"
         );
     }
+}
+
+#[test]
+fn rt_play_one_shot_burst_and_empty_capacity_params_allocate_and_free_nothing() {
+    let settings = ProjectAudioSettings {
+        sample_rate: 48_000,
+        dsp_buffer_size: 1024,
+        ..Default::default()
+    };
+    let engine = Engine::new(settings, false);
+    engine.mixer().discard_output = false;
+    engine.set_meter_enabled(true);
+
+    // Pre-register a stereo decoded clip and a compressed clip plus 32 idle sources so the
+    // mixer's source map has ample pre-existing capacity and many idle entries.
+    let frames = 4096usize;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = ((i as f32 / 48_000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.25;
+        pcm.push(s);
+        pcm.push(-s);
+    }
+    engine.add_clip(1, Clip::new(2, 48_000, pcm.clone()));
+    engine.add_clip_compressed(
+        2,
+        Clip::unloaded(2, 48_000, frames),
+        Arc::new(RtTestCompressedSource {
+            samples: pcm.into(),
+            channels: 2,
+            resident_bytes: 1024,
+        }),
+    );
+
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    for h in 1..=32u64 {
+        engine.update_source(
+            h,
+            SourceParams {
+                clip: 1,
+                volume: 0.5,
+                pitch: 1.0,
+                ..Default::default()
+            },
+        );
+    }
+    let _ = engine.frame(&frame_pkt);
+
+    // Switch into live real-time mode.
+    engine.has_device_flag.store(true, Ordering::Release);
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 512 * 2];
+    render(&mut out, 2);
+
+    // 1. First PlayOneShot and a burst of 12 concurrent PlayOneShots (crossing cap 0 -> 8 -> 16)
+    //    must perform zero RT allocations and zero RT deallocations.
+    for i in 0..12 {
+        assert_eq!(
+            engine.source_command(
+                1,
+                AudioSourceCommand {
+                    kind: command::PLAY_ONE_SHOT,
+                    clip: if i % 2 == 0 { 1 } else { 2 },
+                    volume_scale: 0.1,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+    }
+    let _ = engine.frame(&frame_pkt);
+    allocations::start();
+    for _ in 0..6 {
+        render(&mut out, 2);
+    }
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "first and burst PlayOneShot commands allocated or freed on RT thread"
+    );
+    assert!(
+        out.iter().any(|&s| s.abs() > 0.01),
+        "PlayOneShot burst should be audible"
+    );
+    // Reclaim retired backing Vecs on the control thread.
+    let _ = engine.frame(&frame_pkt);
+
+    // 2. Replacing SourceParams whose Vecs are empty-with-capacity (`len == 0, cap > 0`) must
+    //    retire them off-thread instead of dropping them on the RT audio thread.
+    engine.update_source(
+        2,
+        SourceParams {
+            clip: 1,
+            volume: 0.6,
+            pitch: 1.0,
+            filters: Vec::with_capacity(4),
+            rolloff_curve: Vec::with_capacity(8),
+            spatial_blend_curve: Vec::with_capacity(8),
+            spread_curve: Vec::with_capacity(8),
+            ..Default::default()
+        },
+    );
+    render(&mut out, 2);
+    engine.update_source(
+        2,
+        SourceParams {
+            clip: 1,
+            volume: 0.4,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "replacing empty-with-capacity SourceParams deallocated on RT thread"
+    );
+
+    // 3. Steady-state render with 30+ idle sources + metering does zero RT allocs/deallocs and
+    //    polling `read_meter_peaks` succeeds cleanly.
+    allocations::start();
+    for _ in 0..8 {
+        render(&mut out, 2);
+    }
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "steady-state mixed idle/active RT render allocated or freed"
+    );
+    let (pk_l, pk_r, _) = engine.read_meter_peaks();
+    assert!(pk_l.is_finite() && pk_r.is_finite());
 }

@@ -139,7 +139,7 @@ impl SourceParams {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::mixer) struct CompletedVoice {
+pub(crate) struct CompletedVoice {
     pub(in crate::mixer) end: u64,
     pub(in crate::mixer) stream_token: i32,
     pub(in crate::mixer) stream_released: bool,

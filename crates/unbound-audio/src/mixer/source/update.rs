@@ -37,8 +37,11 @@ impl Mixer {
         let source = match self.sources.entry(handle) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let additional = (len_before + 1).saturating_sub(self.voice_priority.len());
-                self.voice_priority.reserve(additional);
+                let target_len = len_before + 1;
+                self.voice_priority
+                    .reserve(target_len.saturating_sub(self.voice_priority.len()));
+                self.render_active_sources
+                    .reserve(target_len.saturating_sub(self.render_active_sources.len()));
                 entry.insert(Source::default())
             }
         };
@@ -204,10 +207,12 @@ impl Mixer {
             params.has(source_flags::SURROUND_EFFECTS),
         );
         let previous_params = std::mem::replace(&mut source.params, params);
-        let retired_params = (!previous_params.filters.is_empty()
-            || !previous_params.rolloff_curve.is_empty()
-            || !previous_params.spatial_blend_curve.is_empty()
-            || !previous_params.spread_curve.is_empty()
+        // Check `.capacity() > 0` rather than `!.is_empty()` so empty-with-capacity Vecs are
+        // retired off-thread instead of deallocating on the real-time audio thread.
+        let retired_params = (previous_params.filters.capacity() > 0
+            || previous_params.rolloff_curve.capacity() > 0
+            || previous_params.spatial_blend_curve.capacity() > 0
+            || previous_params.spread_curve.capacity() > 0
             || previous_params.filters_rejected.is_some())
         .then_some(previous_params);
         source.cached_spatial_epoch = 0;
