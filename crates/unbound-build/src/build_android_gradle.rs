@@ -7,8 +7,10 @@ use crate::build_android::android_incremental::{
 };
 use crate::build_android::{AndroidAbi, AndroidToolchain};
 use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use unbound_project::Project;
@@ -681,16 +683,23 @@ pub fn collect_android_sdk_plugins_for_roots(
                 "kt" => out.kotlin_sources.push(path.to_path_buf()),
                 "aar" => {
                     out.aars.push(path.to_path_buf());
-                    let aar_hash = android_incremental::hash_file_blake3(path)?;
-                    let dir_name = format!("aar_{}", &aar_hash[..16]);
-                    used_aar_extract_dirs.insert(dir_name.clone());
-                    let dir = aar_extract_root.join(dir_name);
-                    extract_aar_into_plugins(path, &aar_hash, &dir, &wanted_abis, &mut out)?;
                 }
                 _ => {}
             }
         }
     }
+
+    // Hash and extract all discovered `.aar` archives in parallel while collecting their
+    // contents back into `out` in deterministic walk order.
+    let discovered_aars = out.aars.clone();
+    extract_and_collect_aars_parallel(
+        &discovered_aars,
+        aar_extract_root,
+        &wanted_abis,
+        &mut used_aar_extract_dirs,
+        &mut out,
+        false,
+    )?;
 
     // Prune stale AAR extraction directories left over from removed plugins.
     if aar_extract_root.is_dir() {
@@ -785,23 +794,6 @@ fn collect_androidlib_module(
             "jar" => jars.push(p.to_path_buf()),
             "aar" => {
                 aars.push(p.to_path_buf());
-                // Also inspect `.aar` inside `.androidlib` for native `.so` names.
-                if let Ok(aar_hash) = android_incremental::hash_file_blake3(p) {
-                    let dir_name = format!("aar_{}", &aar_hash[..16]);
-                    used_aar_extract_dirs.insert(dir_name.clone());
-                    let extract_dir = aar_extract_root.join(dir_name);
-                    let mut temp = AndroidSdkPlugins::default();
-                    let _ = extract_aar_into_plugins(
-                        p,
-                        &aar_hash,
-                        &extract_dir,
-                        wanted_abis,
-                        &mut temp,
-                    );
-                    for (abi, libs) in temp.native_libs {
-                        native_libs.entry(abi).or_default().extend(libs);
-                    }
-                }
             }
             "so" => {
                 let abi = inspect_native_so_for_android(project_root, p)
@@ -819,6 +811,22 @@ fn collect_androidlib_module(
         }
     }
 
+    // Inspect `.aar` archives inside `.androidlib` in parallel for native `.so` names.
+    if !aars.is_empty() {
+        let mut temp = AndroidSdkPlugins::default();
+        let _ = extract_and_collect_aars_parallel(
+            &aars,
+            aar_extract_root,
+            wanted_abis,
+            used_aar_extract_dirs,
+            &mut temp,
+            true,
+        );
+        for (abi, libs) in temp.native_libs {
+            native_libs.entry(abi).or_default().extend(libs);
+        }
+    }
+
     Ok(AndroidLibModule {
         module_name,
         namespace,
@@ -833,13 +841,76 @@ fn collect_androidlib_module(
     })
 }
 
-fn extract_aar_into_plugins(
-    aar_path: &Path,
-    aar_hash: &str,
-    dest: &Path,
+fn extract_and_collect_aars_parallel(
+    aars: &[PathBuf],
+    aar_extract_root: &Path,
     wanted_abis: &BTreeSet<&str>,
+    used_aar_extract_dirs: &mut BTreeSet<String>,
     out: &mut AndroidSdkPlugins,
+    ignore_errors: bool,
 ) -> Result<()> {
+    if aars.is_empty() {
+        return Ok(());
+    }
+    let hashed: Vec<(PathBuf, String)> = if ignore_errors {
+        aars.par_iter()
+            .filter_map(|path| {
+                android_incremental::hash_file_blake3(path)
+                    .ok()
+                    .map(|h| (path.clone(), h))
+            })
+            .collect()
+    } else {
+        aars.par_iter()
+            .map(|path| Ok((path.clone(), android_incremental::hash_file_blake3(path)?)))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    // Deduplicate identical AAR content hashes before parallel extraction so two workers never
+    // race on the same `aar_<hash>` extraction directory.
+    let mut unique_targets: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    for (path, hash) in &hashed {
+        let dir_name = format!("aar_{}", &hash[..16]);
+        used_aar_extract_dirs.insert(dir_name.clone());
+        unique_targets
+            .entry(dir_name)
+            .or_insert_with(|| (path.clone(), hash.clone()));
+    }
+
+    if ignore_errors {
+        let _ = fs::create_dir_all(aar_extract_root);
+    } else {
+        fs::create_dir_all(aar_extract_root)?;
+    }
+    let unique_jobs: Vec<(String, PathBuf, String)> = unique_targets
+        .into_iter()
+        .map(|(dir_name, (path, hash))| (dir_name, path, hash))
+        .collect();
+    if ignore_errors {
+        unique_jobs
+            .into_par_iter()
+            .for_each(|(dir_name, aar_path, aar_hash)| {
+                let dest = aar_extract_root.join(&dir_name);
+                let _ = ensure_aar_extracted(&aar_path, &aar_hash, &dest);
+            });
+    } else {
+        unique_jobs
+            .into_par_iter()
+            .try_for_each(|(dir_name, aar_path, aar_hash)| {
+                let dest = aar_extract_root.join(&dir_name);
+                ensure_aar_extracted(&aar_path, &aar_hash, &dest)
+            })?;
+    }
+
+    for (_, hash) in &hashed {
+        let dir_name = format!("aar_{}", &hash[..16]);
+        let dest = aar_extract_root.join(&dir_name);
+        collect_extracted_aar_contents(&dest, wanted_abis, out);
+    }
+    Ok(())
+}
+
+fn ensure_aar_extracted(aar_path: &Path, aar_hash: &str, dest: &Path) -> Result<()> {
     let expected_stamp = format!("v{AAR_EXTRACT_CACHE_FORMAT_VERSION}:{aar_hash}\n");
     let stamp_path = dest.join(".unbound-aar-hash");
     let up_to_date = stamp_path.is_file()
@@ -873,7 +944,14 @@ fn extract_aar_into_plugins(
         }
         android_incremental::atomic_write_bytes(&stamp_path, expected_stamp.as_bytes())?;
     }
+    Ok(())
+}
 
+fn collect_extracted_aar_contents(
+    dest: &Path,
+    wanted_abis: &BTreeSet<&str>,
+    out: &mut AndroidSdkPlugins,
+) {
     let classes_jar = dest.join("classes.jar");
     if classes_jar.is_file() {
         out.jars.push(classes_jar);
@@ -923,7 +1001,6 @@ fn extract_aar_into_plugins(
     if dest.join("AndroidManifest.xml").is_file() {
         out.manifests.push(dest.join("AndroidManifest.xml"));
     }
-    Ok(())
 }
 
 // =============================================================================
@@ -2448,20 +2525,9 @@ pub fn generate_gradle_project_incremental(
         .replace('\\', "\\\\");
     sync.add_bytes("local.properties", format!("sdk.dir={sdk_escaped}\n"))?;
 
-    // 2. `gradle.properties`
-    if let Some(props) = &cfg.plugins.gradle_template_properties {
-        let content = fs::read_to_string(props)?;
-        let content = sanitize_gradle_properties(&substitute_unity_template_tokens(&content, cfg));
-        sync.add_bytes("gradle.properties", content)?;
-    } else {
-        sync.add_bytes(
-            "gradle.properties",
-            "android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx4096m\n",
-        )?;
-    }
-
-    // Parse optional `mainTemplate.gradle` and `launcherTemplate.gradle` once so `:unbound_compat`,
-    // `.androidlib` subprojects, and `:app` share the exact same extracted metadata without redundant I/O.
+    // Parse optional `mainTemplate.gradle` and `launcherTemplate.gradle` once so `gradle.properties`,
+    // `:unbound_compat`, `.androidlib` subprojects, and `:app` share the exact same extracted
+    // metadata without redundant I/O.
     let main_template_content = cfg
         .plugins
         .main_template_gradle
@@ -2487,6 +2553,50 @@ pub fn generate_gradle_project_incremental(
         .as_deref()
         .map(extract_main_template_extra_dependencies)
         .unwrap_or_default();
+
+    // 2. `gradle.properties` (parallel execution, build cache, JVM heap, and fail-safe conditional Jetifier)
+    let gradle_template_substituted = cfg
+        .plugins
+        .gradle_template_properties
+        .as_ref()
+        .map(fs::read_to_string)
+        .transpose()?
+        .map(|raw| substitute_unity_template_tokens(&raw, cfg));
+    let cache_env = std::env::var("UNBOUND_GRADLE_CACHE").ok();
+    let jvmargs_env = std::env::var("UNBOUND_GRADLE_JVMARGS").ok();
+    let jetifier_env = std::env::var("UNBOUND_GRADLE_JETIFIER").ok();
+    // Only skip Jetifier auto-detection if the sanitized template explicitly defines a concrete
+    // (non-macro) `android.enableJetifier` value.
+    let template_sets_jetifier = gradle_template_substituted.as_deref().is_some_and(|sub| {
+        sub.lines()
+            .filter(|line| !line.contains("**"))
+            .filter_map(gradle_property_key_value)
+            .any(|(key, _)| key == "android.enableJetifier")
+    });
+    let enable_jetifier = if template_sets_jetifier {
+        // Preserved verbatim from `gradleTemplate.properties` inside `sanitize_gradle_properties_with_options`.
+        true
+    } else if let Some(explicit) = parse_optional_gradle_bool_env(jetifier_env.as_deref()) {
+        explicit
+    } else {
+        let gradle_modules_cache = default_gradle_modules_cache_dir();
+        project_needs_jetifier(
+            cfg.plugins,
+            main_template_content.as_deref(),
+            launcher_template_content.as_deref(),
+            &main_template_extra_deps,
+            gradle_modules_cache.as_deref(),
+        )
+    };
+    let props_content = generate_gradle_properties_from_substituted(
+        gradle_template_substituted.as_deref(),
+        GradlePropertiesOptions {
+            enable_jetifier,
+            enable_build_cache: gradle_build_cache_enabled(cache_env.as_deref()),
+            jvmargs_override: gradle_jvmargs_override(jvmargs_env.as_deref()),
+        },
+    );
+    sync.add_bytes("gradle.properties", props_content)?;
 
     // 3. Generate `:unbound_compat` library subproject (`com.unity3d.player.*` + `com.unbound.android.*`)
     //    so both `:app` and Unity `.androidlib` subprojects (e.g. `mobilenotifications.androidlib`)
@@ -2775,6 +2885,11 @@ android {{
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }}
+
+    lint {{
+        abortOnError false
+        checkReleaseBuilds false
+    }}
 }}
 "#,
         compile_sdk = compile_sdk,
@@ -2790,6 +2905,14 @@ android {{
 /// silently drop assets inside underscore-prefixed Unity folders (e.g. `_Project`, `_Scenes`).
 const ANDROID_IGNORE_ASSETS_PATTERN: &str =
     "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~";
+
+/// Media asset extensions that are already internally compressed and should be stored uncompressed
+/// (`Stored`) in the APK/AAB instead of wasting CPU time re-DEFLATEing them inside AGP's Java ZIP
+/// packager. Never add `.ushader`, `.utex`, `.umesh`, `.udoc`, `.dll`, `.so`, `.json`, `.txt`, or
+/// `.xml` here — all of those compress substantially with ZIP DEFLATE.
+const ANDROID_INCOMPRESSIBLE_MEDIA_NO_COMPRESS: &[&str] = &[
+    ".ogg", ".mp3", ".mp4", ".m4a", ".aac", ".webp", ".jpg", ".jpeg", ".png",
+];
 
 fn emit_androidlib_subproject(
     sync: &mut SurgicalSync,
@@ -2871,6 +2994,11 @@ android {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
         noCompress += ['udocpack']
     }}
+
+    lint {{
+        abortOnError false
+        checkReleaseBuilds false
+    }}
 }}
 
 dependencies {{
@@ -2948,6 +3076,7 @@ fn dir_contains_srcaar(dir: &Path) -> bool {
 }
 
 fn stage_srcaar_repo_into(sync: &mut SurgicalSync, src_dir: &Path) -> Result<()> {
+    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
     for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
             continue;
@@ -2973,15 +3102,35 @@ fn stage_srcaar_repo_into(sync: &mut SurgicalSync, src_dir: &Path) -> Result<()>
             "local-m2repository/{}",
             target_rel.to_string_lossy().replace('\\', "/")
         );
-        if ext == "pom" {
+        files.push((sync_rel, path.to_path_buf(), ext == "pom"));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let pom_contents: Vec<Result<(String, Vec<u8>)>> = files
+        .par_iter()
+        .filter(|(_, _, is_pom)| *is_pom)
+        .map(|(sync_rel, path, _)| {
             let xml = fs::read_to_string(path)?;
             let patched = xml.trim_start_matches('\u{feff}').replace(
                 "<packaging>srcaar</packaging>",
                 "<packaging>aar</packaging>",
             );
-            sync.add_bytes(&sync_rel, patched)?;
+            Ok((sync_rel.clone(), patched.into_bytes()))
+        })
+        .collect();
+    let mut pom_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for item in pom_contents {
+        let (sync_rel, bytes) = item?;
+        pom_map.insert(sync_rel, bytes);
+    }
+
+    for (sync_rel, path, is_pom) in files {
+        if is_pom {
+            if let Some(bytes) = pom_map.remove(&sync_rel) {
+                sync.add_bytes(&sync_rel, bytes)?;
+            }
         } else {
-            sync.add_file(&sync_rel, path)?;
+            sync.add_file(&sync_rel, &path)?;
         }
     }
     Ok(())
@@ -3171,7 +3320,13 @@ fn generate_app_build_gradle(
             && !content.contains("**APPLY_PLUGINS**")
             && !content.contains("**IL_CPP_BUILD_SETUP**");
         if is_standalone_app {
-            return Ok(substitute_unity_template_tokens(content, cfg));
+            let mut rendered = substitute_unity_template_tokens(content, cfg);
+            if !groovy_configures_lint(&rendered) {
+                rendered.push_str(
+                    "\nandroid {\n    lint {\n        abortOnError false\n        checkReleaseBuilds false\n    }\n}\n",
+                );
+            }
+            return Ok(rendered);
         }
     }
 
@@ -3290,6 +3445,12 @@ fn generate_app_build_gradle(
     // dependencies take higher AGP resource-merge precedence over our fallback styles/resources.
     deps.push_str("    implementation project(':unbound_compat')\n");
 
+    let no_compress_list = ANDROID_INCOMPRESSIBLE_MEDIA_NO_COMPRESS
+        .iter()
+        .map(|ext| format!("'{ext}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
     Ok(format!(
         r#"plugins {{
     id 'com.android.application'
@@ -3319,6 +3480,7 @@ android {{
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
         noCompress += ['udocpack']
+        noCompress += [{no_compress_list}]
     }}
 
     packaging {{
@@ -3905,26 +4067,715 @@ fn substitute_unity_template_tokens(template: &str, cfg: &GradleProjectConfig<'_
         .replace("**ADDITIONAL_PROPERTIES**", "")
 }
 
-fn sanitize_gradle_properties(content: &str) -> String {
-    let mut lines: Vec<&str> = content
-        .lines()
-        .filter(|line| !line.contains("**"))
-        .collect();
-    if !lines
-        .iter()
-        .any(|l| l.trim().starts_with("android.useAndroidX"))
-    {
-        lines.push("android.useAndroidX=true");
+const DEFAULT_GRADLE_JVMARGS: &str = "-Xmx4096m";
+
+#[derive(Debug, Clone, Copy)]
+struct GradlePropertiesOptions<'a> {
+    enable_jetifier: bool,
+    enable_build_cache: bool,
+    jvmargs_override: Option<&'a str>,
+}
+
+fn parse_optional_gradle_bool_env(val: Option<&str>) -> Option<bool> {
+    let trimmed = val?.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if !lines
-        .iter()
-        .any(|l| l.trim().starts_with("android.enableJetifier"))
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
     {
-        lines.push("android.enableJetifier=true");
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn gradle_build_cache_enabled(cache_env: Option<&str>) -> bool {
+    parse_optional_gradle_bool_env(cache_env).unwrap_or(true)
+}
+
+fn gradle_jvmargs_override(env_val: Option<&str>) -> Option<&str> {
+    env_val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn gradle_property_key_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let sep = trimmed.find(['=', ':'])?;
+    let key = trimmed[..sep].trim();
+    if key.is_empty() {
+        return None;
+    }
+    let val = trimmed[sep + 1..].trim();
+    Some((key, val))
+}
+
+fn find_gradle_property(content: &str, target_key: &str) -> Option<String> {
+    let mut found = None;
+    for line in content.lines() {
+        if let Some((key, val)) = gradle_property_key_value(line)
+            && key == target_key
+        {
+            found = Some(val.to_string());
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+fn generate_gradle_properties(
+    template_content: Option<&str>,
+    cfg: &GradleProjectConfig<'_>,
+    opts: GradlePropertiesOptions<'_>,
+) -> String {
+    let substituted = template_content.map(|raw| substitute_unity_template_tokens(raw, cfg));
+    generate_gradle_properties_from_substituted(substituted.as_deref(), opts)
+}
+
+fn generate_gradle_properties_from_substituted(
+    substituted_template: Option<&str>,
+    opts: GradlePropertiesOptions<'_>,
+) -> String {
+    if let Some(substituted) = substituted_template {
+        sanitize_gradle_properties_with_options(substituted, opts)
+    } else {
+        let jvmargs = opts.jvmargs_override.unwrap_or(DEFAULT_GRADLE_JVMARGS);
+        format!(
+            "android.useAndroidX=true\n\
+             android.enableJetifier={jetifier}\n\
+             org.gradle.jvmargs={jvmargs}\n\
+             org.gradle.parallel=true\n\
+             org.gradle.caching={caching}\n",
+            jetifier = opts.enable_jetifier,
+            caching = opts.enable_build_cache,
+        )
+    }
+}
+
+fn sanitize_gradle_properties_with_options(
+    content: &str,
+    opts: GradlePropertiesOptions<'_>,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_use_androidx = false;
+    let mut has_enable_jetifier = false;
+    let mut has_parallel = false;
+    let mut has_caching = false;
+    let mut has_jvmargs = false;
+
+    for line in content.lines() {
+        if line.contains("**") {
+            continue;
+        }
+        if let Some((key, _)) = gradle_property_key_value(line) {
+            match key {
+                "android.useAndroidX" => has_use_androidx = true,
+                "android.enableJetifier" => has_enable_jetifier = true,
+                "org.gradle.parallel" => has_parallel = true,
+                "org.gradle.caching" => has_caching = true,
+                "org.gradle.jvmargs" => {
+                    has_jvmargs = true;
+                    if let Some(override_args) = opts.jvmargs_override {
+                        lines.push(format!("org.gradle.jvmargs={override_args}"));
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if !has_use_androidx {
+        lines.push("android.useAndroidX=true".to_string());
+    }
+    if !has_enable_jetifier {
+        lines.push(format!("android.enableJetifier={}", opts.enable_jetifier));
+    }
+    if !has_jvmargs {
+        let jvmargs = opts.jvmargs_override.unwrap_or(DEFAULT_GRADLE_JVMARGS);
+        lines.push(format!("org.gradle.jvmargs={jvmargs}"));
+    }
+    if !has_parallel {
+        lines.push("org.gradle.parallel=true".to_string());
+    }
+    if !has_caching {
+        lines.push(format!("org.gradle.caching={}", opts.enable_build_cache));
     }
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+/// Returns `true` if a Groovy Gradle build script already configures a `lint` or `lintOptions`
+/// block (ignoring comments).
+fn groovy_configures_lint(script: &str) -> bool {
+    let mut in_block_comment = false;
+    for raw_line in script.lines() {
+        let stripped = strip_groovy_comments(raw_line, &mut in_block_comment);
+        let code = stripped.trim();
+        for kw in ["lintOptions", "lint"] {
+            let mut rest = code;
+            while let Some(pos) = rest.find(kw) {
+                let before_ok = pos == 0
+                    || !rest[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let after = &rest[pos + kw.len()..];
+                let after_trimmed = after.trim_start();
+                let after_ok = after_trimmed.starts_with('{') || after.starts_with('.');
+                if before_ok && after_ok {
+                    return true;
+                }
+                rest = after;
+            }
+        }
+    }
+    false
+}
+
+fn default_gradle_modules_cache_dir() -> Option<PathBuf> {
+    let dir = home_dir()?.join(".gradle/caches/modules-2/files-2.1");
+    dir.is_dir().then_some(dir)
+}
+
+fn is_legacy_support_maven_group(group: &str) -> bool {
+    let g = group.trim();
+    g == "com.android.support"
+        || g.starts_with("com.android.support.")
+        || g == "android.arch"
+        || g.starts_with("android.arch.")
+        || g == "com.android.databinding"
+        || g.starts_with("com.android.databinding.")
+}
+
+/// Scans Java bytecode bytes for JVM internal binary names referencing legacy Android Support,
+/// pre-AndroidX Architecture Components, or pre-AndroidX DataBinding (`android/support/...`,
+/// `android/arch/...`, `android/databinding/...`).
+fn bytes_contain_legacy_support_bytecode(data: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = data[i..].iter().position(|&b| b == b'a') {
+        let pos = i + rel;
+        let rest = &data[pos..];
+        if rest.starts_with(b"android/support/")
+            || rest.starts_with(b"android/arch/")
+            || rest.starts_with(b"android/databinding/")
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Returns `true` if text (XML, ProGuard, Groovy, Java, Kotlin) references legacy Android Support,
+/// pre-AndroidX Architecture Components, or pre-AndroidX DataBinding packages, while ignoring
+/// standard AndroidX metadata key constants whose suffix starts with an uppercase letter (e.g.
+/// `android.support.FILE_PROVIDER_PATHS` and `android.support.PARENT_ACTIVITY`).
+fn text_contains_legacy_support_package(text: &str) -> bool {
+    for prefix in [
+        "android.support.",
+        "android.arch.",
+        "android.databinding.",
+        "com.android.support",
+        "com.android.databinding",
+    ] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(prefix) {
+            let before_ok = pos == 0
+                || !rest[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let after = &rest[pos + prefix.len()..];
+            if before_ok {
+                let matched = match prefix {
+                    "android.support." | "android.arch." | "android.databinding." => {
+                        after.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    }
+                    _ => !after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
+                };
+                if matched {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+fn groovy_template_references_legacy_support(script: &str) -> bool {
+    let mut in_block_comment = false;
+    for raw_line in script.lines() {
+        let stripped = strip_groovy_comments(raw_line, &mut in_block_comment);
+        for segment in stripped.split([';', '{', '}']) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Ignore Gradle dependency exclusions such as `exclude group: 'com.android.support'`.
+            if trimmed.starts_with("exclude ") || trimmed.starts_with("exclude(") {
+                continue;
+            }
+            if text_contains_legacy_support_package(trimmed) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts active `(groupId, artifactId, version)` dependencies from a Maven POM document,
+/// ignoring XML comments, `<dependencyManagement>`, `<exclusions>`, and `<scope>test</scope>`.
+fn extract_active_pom_dependencies(xml: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut clean = strip_xml_comments(xml.trim_start_matches('\u{feff}'));
+    for mgmt in extract_xml_elements(&clean, "dependencyManagement") {
+        clean = clean.replacen(&mgmt, "", 1);
+    }
+    let mut out = Vec::new();
+    for dep in extract_xml_elements(&clean, "dependency") {
+        let mut dep_without_exclusions = dep.clone();
+        for ex in extract_xml_elements(&dep, "exclusions") {
+            dep_without_exclusions = dep_without_exclusions.replacen(&ex, "", 1);
+        }
+        if extract_first_tag_text(&dep_without_exclusions, "scope")
+            .is_some_and(|s| s.eq_ignore_ascii_case("test"))
+        {
+            continue;
+        }
+        if let Some(group) = extract_first_tag_text(&dep_without_exclusions, "groupId") {
+            let artifact = extract_first_tag_text(&dep_without_exclusions, "artifactId");
+            let version = extract_first_tag_text(&dep_without_exclusions, "version");
+            out.push((group, artifact, version));
+        }
+    }
+    out
+}
+
+fn pom_xml_references_legacy_support(xml: &str) -> bool {
+    extract_active_pom_dependencies(xml)
+        .iter()
+        .any(|(group, _, _)| is_legacy_support_maven_group(group))
+}
+
+fn pom_file_needs_jetifier(path: &Path) -> bool {
+    let Ok(xml) = fs::read_to_string(path) else {
+        // Fail-safe: unreadable POM keeps Jetifier enabled.
+        return true;
+    };
+    pom_xml_references_legacy_support(&xml)
+}
+
+fn inspect_archive_needs_jetifier(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        // Fail-safe: missing or unreadable archive keeps Jetifier enabled.
+        return true;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        // Fail-safe: corrupt or non-ZIP archive keeps Jetifier enabled.
+        return true;
+    };
+    let is_aar = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("aar") || e.eq_ignore_ascii_case("srcaar"));
+    inspect_zip_archive_needs_jetifier(&mut archive, is_aar)
+}
+
+fn inspect_zip_archive_needs_jetifier<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    is_aar: bool,
+) -> bool {
+    let mut buf: Vec<u8> = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            return true;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(name_cow) = entry.name() else {
+            return true;
+        };
+        let lower = name_cow.to_ascii_lowercase();
+        if lower.ends_with(".class") {
+            buf.clear();
+            if entry.read_to_end(&mut buf).is_err() {
+                return true;
+            }
+            if bytes_contain_legacy_support_bytecode(&buf) {
+                return true;
+            }
+        } else if is_aar
+            && (lower == "classes.jar" || (lower.starts_with("libs/") && lower.ends_with(".jar")))
+        {
+            buf.clear();
+            if entry.read_to_end(&mut buf).is_err() {
+                return true;
+            }
+            let Ok(mut nested) = ZipArchive::new(Cursor::new(buf.as_slice())) else {
+                return true;
+            };
+            if inspect_zip_archive_needs_jetifier(&mut nested, false) {
+                return true;
+            }
+        } else if lower == "androidmanifest.xml"
+            || (is_aar && lower.starts_with("res/") && lower.ends_with(".xml"))
+        {
+            buf.clear();
+            if entry.read_to_end(&mut buf).is_err() {
+                return true;
+            }
+            let clean = strip_xml_comments(&String::from_utf8_lossy(&buf));
+            if text_contains_legacy_support_package(&clean) {
+                return true;
+            }
+        } else if lower == "proguard.txt"
+            || lower == "consumer-rules.pro"
+            || lower == "r.txt"
+            || (lower.starts_with("meta-inf/proguard/") && !lower.ends_with('/'))
+        {
+            buf.clear();
+            if entry.read_to_end(&mut buf).is_err() {
+                return true;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            if text_contains_legacy_support_package(&text) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Traverses cached Gradle POMs (bounded BFS across transitive dependencies already present on
+/// disk) to detect multi-hop transitive `com.android.support` / `android.arch` dependencies without
+/// performing any network I/O.
+fn cached_gradle_poms_need_jetifier(cache_root: &Path, roots: &[(String, String, String)]) -> bool {
+    const MAX_VISITED_POMS: usize = 512;
+    let mut visited: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut frontier: Vec<(String, String, String)> = Vec::new();
+    for coord in roots {
+        if visited.insert(coord.clone()) {
+            frontier.push(coord.clone());
+        }
+    }
+
+    while !frontier.is_empty() && visited.len() <= MAX_VISITED_POMS {
+        let batch = std::mem::take(&mut frontier);
+        let results: Vec<(bool, Vec<(String, String, String)>)> = batch
+            .par_iter()
+            .map(|(group, artifact, version)| {
+                let version_dir = cache_root.join(group).join(artifact).join(version);
+                if !version_dir.is_dir() {
+                    return (false, Vec::new());
+                }
+                let mut next_coords = Vec::new();
+                for entry in WalkDir::new(&version_dir)
+                    .max_depth(3)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
+                    if entry.file_type().is_file()
+                        && entry
+                            .path()
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("pom"))
+                    {
+                        let Ok(xml) = fs::read_to_string(entry.path()) else {
+                            return (true, Vec::new());
+                        };
+                        for (dep_g, dep_a, dep_v) in extract_active_pom_dependencies(&xml) {
+                            if is_legacy_support_maven_group(&dep_g) {
+                                return (true, Vec::new());
+                            }
+                            if let (Some(a), Some(v)) = (dep_a, dep_v)
+                                && !v.contains('$')
+                            {
+                                next_coords.push((dep_g, a, normalize_edm_version(&v)));
+                            }
+                        }
+                    }
+                }
+                (false, next_coords)
+            })
+            .collect();
+
+        for (found_legacy, next_coords) in results {
+            if found_legacy {
+                return true;
+            }
+            for coord in next_coords {
+                if visited.len() < MAX_VISITED_POMS && visited.insert(coord.clone()) {
+                    frontier.push(coord);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fail-safe detector determining whether `android.enableJetifier=true` is required.
+///
+/// Returns `false` only when provably zero legacy `com.android.support` / `android.support.*` /
+/// `android.arch.*` / `com.android.databinding` references exist across all EDM4U dependencies,
+/// cached POM metadata, local Maven repositories, `.aar`/`.jar` plugin archives (manifests,
+/// resources, ProGuard rules, and `.class` bytecode), Gradle templates, manifests, and Java/Kotlin
+/// sources. Any unreadable or corrupt artifact conservatively returns `true`.
+fn project_needs_jetifier(
+    plugins: &AndroidSdkPlugins,
+    main_template_content: Option<&str>,
+    launcher_template_content: Option<&str>,
+    main_template_extra_deps: &[(String, String, String, String)],
+    gradle_modules_cache: Option<&Path>,
+) -> bool {
+    // 1. Direct Maven coordinates (EDM4U + `mainTemplate.gradle` extra dependencies).
+    if plugins
+        .edm
+        .packages
+        .values()
+        .any(|pkg| is_legacy_support_maven_group(&pkg.group))
+    {
+        return true;
+    }
+    if main_template_extra_deps
+        .iter()
+        .any(|(_, g, _, _)| is_legacy_support_maven_group(g))
+    {
+        return true;
+    }
+
+    // 2. Gradle templates (`mainTemplate`, `launcherTemplate`, `baseProjectTemplate`, `settingsTemplate`).
+    if [main_template_content, launcher_template_content]
+        .into_iter()
+        .flatten()
+        .any(groovy_template_references_legacy_support)
+    {
+        return true;
+    }
+    for tpl_path in [
+        plugins.base_project_template_gradle.as_ref(),
+        plugins.settings_template_gradle.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(text) = fs::read_to_string(tpl_path) else {
+            return true;
+        };
+        if groovy_template_references_legacy_support(&text) {
+            return true;
+        }
+    }
+
+    // 3. Project manifests, `.androidlib` manifests, and Java/Kotlin sources.
+    for manifest_path in plugins.project_manifests.iter().chain(
+        plugins
+            .androidlibs
+            .iter()
+            .filter_map(|l| l.manifest.as_ref()),
+    ) {
+        let Ok(xml) = fs::read_to_string(manifest_path) else {
+            return true;
+        };
+        if text_contains_legacy_support_package(&strip_xml_comments(&xml)) {
+            return true;
+        }
+    }
+    for src_path in plugins
+        .direct_java_sources
+        .iter()
+        .chain(plugins.kotlin_sources.iter())
+        .chain(
+            plugins
+                .androidlibs
+                .iter()
+                .flat_map(|l| l.java_sources.iter().chain(l.kotlin_sources.iter())),
+        )
+    {
+        let Ok(src) = fs::read_to_string(src_path) else {
+            return true;
+        };
+        let mut in_block = false;
+        if src.lines().any(|line| {
+            let clean = strip_groovy_comments(line, &mut in_block);
+            text_contains_legacy_support_package(&clean)
+        }) {
+            return true;
+        }
+    }
+
+    // 3b. Project and `.androidlib` XML resources (`res/**/*.xml`), inspected in parallel.
+    let mut res_xml_files: Vec<PathBuf> = Vec::new();
+    for res_dir in plugins.project_res_dirs.iter().chain(
+        plugins
+            .androidlibs
+            .iter()
+            .filter_map(|l| l.res_dir.as_ref()),
+    ) {
+        if !res_dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(res_dir).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+            {
+                res_xml_files.push(entry.path().to_path_buf());
+            }
+        }
+    }
+    if res_xml_files.par_iter().any(|p| {
+        let Ok(xml) = fs::read_to_string(p) else {
+            return true;
+        };
+        text_contains_legacy_support_package(&strip_xml_comments(&xml))
+    }) {
+        return true;
+    }
+
+    // 4. Cached Gradle POM metadata for Maven coordinates (bounded multi-hop BFS over cached
+    //    POMs detects transitive legacy deps on warm machines without performing network I/O).
+    if let Some(cache_root) = gradle_modules_cache {
+        let mut coords: Vec<(String, String, String)> = plugins
+            .edm
+            .packages
+            .values()
+            .map(|p| (p.group.clone(), p.artifact.clone(), p.version.clone()))
+            .collect();
+        for (_, g, a, v) in main_template_extra_deps {
+            coords.push((g.clone(), a.clone(), v.clone()));
+        }
+        if cached_gradle_poms_need_jetifier(cache_root, &coords) {
+            return true;
+        }
+    }
+
+    // 5. Local `.aar` and `.jar` archives (direct + `.androidlib`), inspected in parallel.
+    let mut archives: Vec<PathBuf> = Vec::new();
+    archives.extend(plugins.aars.iter().cloned());
+    archives.extend(plugins.direct_jars.iter().cloned());
+    for lib in &plugins.androidlibs {
+        archives.extend(lib.aars.iter().cloned());
+        archives.extend(lib.jars.iter().cloned());
+    }
+    if archives
+        .par_iter()
+        .any(|p| inspect_archive_needs_jetifier(p))
+    {
+        return true;
+    }
+
+    // 6. Local `file://` Maven repositories (`.pom`, `.aar`, `.srcaar`, `.jar`), inspected in parallel.
+    let mut local_poms: Vec<PathBuf> = Vec::new();
+    let mut local_archives: Vec<PathBuf> = Vec::new();
+    for repo in &plugins.edm.repositories {
+        let Some(raw_path) = repo.strip_prefix("file://") else {
+            continue;
+        };
+        let local_dir = PathBuf::from(raw_path);
+        if !local_dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&local_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            match p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "pom" => local_poms.push(p.to_path_buf()),
+                "aar" | "srcaar" | "jar" => local_archives.push(p.to_path_buf()),
+                _ => {}
+            }
+        }
+    }
+    if local_poms.par_iter().any(|p| pom_file_needs_jetifier(p)) {
+        return true;
+    }
+    if local_archives
+        .par_iter()
+        .any(|p| inspect_archive_needs_jetifier(p))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Hashes all files under `external_local_maven_repos` in parallel using `rayon`, then feeds
+/// `(rel_path, blake3_hex)` pairs into `h` in deterministic sorted order.
+fn hash_external_local_maven_repos(
+    h: &mut blake3::Hasher,
+    external_local_maven_repos: &[PathBuf],
+) -> Result<()> {
+    let mut sorted_repos: Vec<&PathBuf> = external_local_maven_repos.iter().collect();
+    sorted_repos.sort();
+    sorted_repos.dedup();
+    for repo_dir in sorted_repos {
+        if !repo_dir.is_dir() {
+            continue;
+        }
+        h.update(repo_dir.to_string_lossy().as_bytes());
+        h.update(b"\n");
+        let mut repo_files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in WalkDir::new(repo_dir)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && (name.ends_with(".meta") || name == ".DS_Store")
+            {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(repo_dir) {
+                repo_files.push((
+                    rel.to_string_lossy().replace('\\', "/"),
+                    entry.path().to_path_buf(),
+                ));
+            }
+        }
+        repo_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let hashed: Vec<Result<(String, String)>> = repo_files
+            .into_par_iter()
+            .map(|(rel, path)| Ok((rel, android_incremental::hash_file_blake3(&path)?)))
+            .collect();
+        for item in hashed {
+            let (rel, file_hash) = item?;
+            h.update(rel.as_bytes());
+            h.update(b"=");
+            h.update(file_hash.as_bytes());
+            h.update(b"\n");
+        }
+    }
+    Ok(())
 }
 
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
@@ -3990,43 +4841,7 @@ pub fn invoke_gradle_build_incremental(
             h.update(ks_hash.as_bytes());
         }
         h.update(b"\0local_maven\0");
-        let mut sorted_repos: Vec<&PathBuf> = external_local_maven_repos.iter().collect();
-        sorted_repos.sort();
-        for repo_dir in sorted_repos {
-            if !repo_dir.is_dir() {
-                continue;
-            }
-            h.update(repo_dir.to_string_lossy().as_bytes());
-            h.update(b"\n");
-            let mut repo_files: Vec<(String, PathBuf)> = Vec::new();
-            for entry in WalkDir::new(repo_dir)
-                .sort_by_file_name()
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if let Some(name) = entry.file_name().to_str()
-                    && (name.ends_with(".meta") || name == ".DS_Store")
-                {
-                    continue;
-                }
-                if let Ok(rel) = entry.path().strip_prefix(repo_dir) {
-                    repo_files.push((
-                        rel.to_string_lossy().replace('\\', "/"),
-                        entry.path().to_path_buf(),
-                    ));
-                }
-            }
-            repo_files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (rel, path) in repo_files {
-                h.update(rel.as_bytes());
-                h.update(b"=");
-                h.update(android_incremental::hash_file_blake3(&path)?.as_bytes());
-                h.update(b"\n");
-            }
-        }
+        hash_external_local_maven_repos(&mut h, external_local_maven_repos)?;
         Some(h.finalize().to_hex().to_string())
     } else {
         None
@@ -4089,6 +4904,45 @@ pub(crate) fn gradle_daemon_flag(daemon_env: Option<&str>, ci_env: Option<&str>)
     }
 }
 
+/// Builds the Gradle CLI argument list for `invoke_gradle_build`, enabling `--parallel` and
+/// `--build-cache` by default while honoring `--no-daemon` / CI daemon guards,
+/// `UNBOUND_GRADLE_CACHE=0`, and explicit user `org.gradle.parallel` / `org.gradle.caching`
+/// overrides in `gradle.properties`.
+pub(crate) fn gradle_build_args(
+    task: &str,
+    daemon_env: Option<&str>,
+    ci_env: Option<&str>,
+    cache_env: Option<&str>,
+    gradle_properties_content: Option<&str>,
+) -> Vec<String> {
+    let daemon_flag = gradle_daemon_flag(daemon_env, ci_env);
+    let enable_parallel = gradle_properties_content
+        .and_then(|c| find_gradle_property(c, "org.gradle.parallel"))
+        .and_then(|v| parse_optional_gradle_bool_env(Some(&v)))
+        .unwrap_or(true);
+    let env_cache = gradle_build_cache_enabled(cache_env);
+    let prop_cache = gradle_properties_content
+        .and_then(|c| find_gradle_property(c, "org.gradle.caching"))
+        .and_then(|v| parse_optional_gradle_bool_env(Some(&v)))
+        .unwrap_or(true);
+    let enable_cache = env_cache && prop_cache;
+
+    let mut args = vec![
+        task.to_string(),
+        daemon_flag.to_string(),
+        "--console=plain".to_string(),
+    ];
+    if enable_parallel {
+        args.push("--parallel".to_string());
+    }
+    if enable_cache {
+        args.push("--build-cache".to_string());
+    } else {
+        args.push("--no-build-cache".to_string());
+    }
+    args
+}
+
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
 /// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`.
 pub fn invoke_gradle_build(
@@ -4119,13 +4973,17 @@ pub fn invoke_gradle_build(
     println!("Running Gradle ({}) task {task}...", gradle_bin.display());
 
     let java_home = resolve_java_home_for_gradle(toolchain.java_home.as_deref());
-    let daemon_flag = gradle_daemon_flag(
+    let gradle_props = fs::read_to_string(gradle_dir.join("gradle.properties")).ok();
+    let args = gradle_build_args(
+        &task,
         std::env::var("UNBOUND_GRADLE_DAEMON").ok().as_deref(),
         std::env::var("CI").ok().as_deref(),
+        std::env::var("UNBOUND_GRADLE_CACHE").ok().as_deref(),
+        gradle_props.as_deref(),
     );
     let mut cmd = build_gradle_command(&gradle_bin, java_home.as_deref());
     cmd.current_dir(gradle_dir)
-        .args([&task, daemon_flag, "--console=plain"])
+        .args(&args)
         .env("ANDROID_HOME", &toolchain.sdk_root)
         .env("ANDROID_SDK_ROOT", &toolchain.sdk_root);
     if let Some(ref java_home) = java_home {
@@ -7700,6 +8558,1023 @@ android {
             !out_inc.join("app/proguard-user.txt").exists(),
             "disabling use_custom_proguard_file must prune stale app/proguard-user.txt"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_properties_enables_parallel_caching_and_preserves_user_template_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-gradle-props-opt-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("res");
+        let stage_java = dir.join("java");
+        let stage_libs = dir.join("libs");
+        let stage_assets = dir.join("assets");
+        for d in [&stage_res, &stage_java, &stage_libs, &stage_assets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let plugins = AndroidSdkPlugins::default();
+        let cfg = GradleProjectConfig {
+            out_dir: &dir,
+            package_name: "com.example.props",
+            product_name: "Props",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        };
+
+        // 1. Default generated gradle.properties enables parallel + caching + 4 GiB heap.
+        let default_props = generate_gradle_properties(
+            None,
+            &cfg,
+            GradlePropertiesOptions {
+                enable_jetifier: false,
+                enable_build_cache: true,
+                jvmargs_override: None,
+            },
+        );
+        assert!(default_props.contains("android.useAndroidX=true\n"));
+        assert!(default_props.contains("android.enableJetifier=false\n"));
+        assert!(default_props.contains("org.gradle.jvmargs=-Xmx4096m\n"));
+        assert!(default_props.contains("org.gradle.parallel=true\n"));
+        assert!(default_props.contains("org.gradle.caching=true\n"));
+
+        // 2. UNBOUND_GRADLE_CACHE=0 and UNBOUND_GRADLE_JVMARGS override defaults cleanly.
+        let custom_env_props = generate_gradle_properties(
+            None,
+            &cfg,
+            GradlePropertiesOptions {
+                enable_jetifier: true,
+                enable_build_cache: gradle_build_cache_enabled(Some("0")),
+                jvmargs_override: gradle_jvmargs_override(Some(" -Xmx6144m -XX:+UseParallelGC ")),
+            },
+        );
+        assert!(custom_env_props.contains("android.enableJetifier=true\n"));
+        assert!(custom_env_props.contains("org.gradle.caching=false\n"));
+        assert!(custom_env_props.contains("org.gradle.jvmargs=-Xmx6144m -XX:+UseParallelGC\n"));
+
+        // 3. User template overrides are preserved (including explicit false), comments do not
+        //    suppress missing defaults, and unexpanded Unity `**...**` macros are stripped.
+        let user_tpl = r#"# org.gradle.parallel=true
+# org.gradle.caching=true
+org.gradle.jvmargs=-Xmx**JVM_HEAP_SIZE**M
+org.gradle.parallel=false
+org.gradle.caching = false
+android.enableJetifier=true
+**ADDITIONAL_PROPERTIES**
+some.unexpanded=**UNSUPPORTED**
+"#;
+        let sanitized = generate_gradle_properties(
+            Some(user_tpl),
+            &cfg,
+            GradlePropertiesOptions {
+                enable_jetifier: false,
+                enable_build_cache: true,
+                jvmargs_override: None,
+            },
+        );
+        assert!(sanitized.contains("android.useAndroidX=true\n"));
+        assert!(sanitized.contains("org.gradle.jvmargs=-Xmx4096M\n"));
+        assert!(sanitized.contains("org.gradle.parallel=false\n"));
+        assert!(!sanitized.contains("\norg.gradle.parallel=true\n"));
+        assert!(sanitized.contains("org.gradle.caching = false\n"));
+        assert!(!sanitized.contains("\norg.gradle.caching=true\n"));
+        assert!(sanitized.contains("android.enableJetifier=true\n"));
+        assert!(!sanitized.contains("android.enableJetifier=false\n"));
+        assert!(!sanitized.contains("**"));
+
+        // 4. User template without parallel/caching gets both enabled automatically.
+        let minimal_tpl = "android.useAndroidX=true\n# org.gradle.caching=false\n";
+        let filled = generate_gradle_properties(
+            Some(minimal_tpl),
+            &cfg,
+            GradlePropertiesOptions {
+                enable_jetifier: false,
+                enable_build_cache: true,
+                jvmargs_override: Some("-Xmx8192m"),
+            },
+        );
+        assert!(filled.contains("org.gradle.parallel=true\n"));
+        assert!(filled.contains("org.gradle.caching=true\n"));
+        assert!(filled.contains("org.gradle.jvmargs=-Xmx8192m\n"));
+        assert!(filled.contains("android.enableJetifier=false\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_build_args_enables_parallel_and_cache_respects_overrides_and_ci_guard() {
+        assert_eq!(
+            gradle_build_args(":app:assembleRelease", None, None, None, None),
+            vec![
+                ":app:assembleRelease",
+                "--no-daemon",
+                "--console=plain",
+                "--parallel",
+                "--build-cache",
+            ]
+        );
+        assert_eq!(
+            gradle_build_args(":app:assembleDebug", Some("1"), None, None, None),
+            vec![
+                ":app:assembleDebug",
+                "--daemon",
+                "--console=plain",
+                "--parallel",
+                "--build-cache",
+            ]
+        );
+        // CI always enforces --no-daemon even when UNBOUND_GRADLE_DAEMON=1.
+        assert_eq!(
+            gradle_build_args(":app:bundleRelease", Some("1"), Some("true"), None, None),
+            vec![
+                ":app:bundleRelease",
+                "--no-daemon",
+                "--console=plain",
+                "--parallel",
+                "--build-cache",
+            ]
+        );
+        // UNBOUND_GRADLE_CACHE=0 disables build cache even if gradle.properties has caching=true.
+        assert_eq!(
+            gradle_build_args(
+                ":app:assembleRelease",
+                None,
+                None,
+                Some("0"),
+                Some("org.gradle.parallel=true\norg.gradle.caching=true\n"),
+            ),
+            vec![
+                ":app:assembleRelease",
+                "--no-daemon",
+                "--console=plain",
+                "--parallel",
+                "--no-build-cache",
+            ]
+        );
+        // Explicit user opt-out in gradle.properties is respected on the CLI.
+        assert_eq!(
+            gradle_build_args(
+                ":app:assembleRelease",
+                None,
+                None,
+                None,
+                Some("org.gradle.parallel=false\norg.gradle.caching=false\n"),
+            ),
+            vec![
+                ":app:assembleRelease",
+                "--no-daemon",
+                "--console=plain",
+                "--no-build-cache",
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_gradle_modules_disable_release_lint_and_avoid_recompressing_media_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-gradle-lint-nocompress-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("res");
+        let stage_java = dir.join("java");
+        let stage_libs = dir.join("libs");
+        let stage_assets = dir.join("assets");
+        for d in [&stage_res, &stage_java, &stage_libs, &stage_assets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.androidlibs.push(AndroidLibModule {
+            module_name: "androidlib_0_Sample".to_string(),
+            namespace: "com.example.sample".to_string(),
+            manifest: None,
+            res_dir: None,
+            assets_dir: None,
+            java_sources: Vec::new(),
+            kotlin_sources: Vec::new(),
+            jars: Vec::new(),
+            aars: Vec::new(),
+            native_libs: BTreeMap::new(),
+        });
+
+        let out = dir.join("gradle-out");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out,
+            package_name: "com.example.fast",
+            product_name: "Fast",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+
+        for rel in [
+            "app/build.gradle",
+            "unbound_compat/build.gradle",
+            "androidlib_0_Sample/build.gradle",
+        ] {
+            let content = fs::read_to_string(out.join(rel)).unwrap();
+            assert!(
+                content.contains("checkReleaseBuilds false")
+                    && content.contains("abortOnError false"),
+                "{rel} must disable release vital lint:\n{content}"
+            );
+        }
+
+        let app_gradle = fs::read_to_string(out.join("app/build.gradle")).unwrap();
+        assert!(
+            app_gradle.contains(
+                "noCompress += ['.ogg', '.mp3', '.mp4', '.m4a', '.aac', '.webp', '.jpg', '.jpeg', '.png']"
+            ),
+            "app/build.gradle missing incompressible media noCompress list:\n{app_gradle}"
+        );
+        // Critical APK budget invariant: compressible engine/asset formats MUST NOT be in noCompress.
+        // (`'udocpack'` is allowed because it is already an internally solid-compressed archive.)
+        let nocompress_lines: Vec<&str> = app_gradle
+            .lines()
+            .filter(|l| l.contains("noCompress"))
+            .collect();
+        assert!(!nocompress_lines.is_empty());
+        for line in &nocompress_lines {
+            for forbidden in [
+                "ushader", "utex", "umesh", "udoc", "dll", "so", "json", "txt", "xml",
+            ] {
+                assert!(
+                    !line.contains(&format!("'{forbidden}'"))
+                        && !line.contains(&format!("'.{forbidden}'")),
+                    "noCompress must never include compressible format '{forbidden}': {line}"
+                );
+            }
+        }
+
+        // Standalone custom mainTemplate.gradle without lint gets release lint disabled;
+        // a standalone template that explicitly configures lint is preserved untouched.
+        let tpl_no_lint = dir.join("main_no_lint.gradle");
+        fs::write(
+            &tpl_no_lint,
+            "plugins { id 'com.android.application' }\nandroid { compileSdk 35 }\n",
+        )
+        .unwrap();
+        let mut plugins_no_lint = AndroidSdkPlugins::default();
+        plugins_no_lint.main_template_gradle = Some(tpl_no_lint);
+        let out_custom_no_lint = dir.join("gradle-custom-no-lint");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_custom_no_lint,
+            package_name: "com.example.fast",
+            product_name: "Fast",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins_no_lint,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let custom_no_lint_gradle =
+            fs::read_to_string(out_custom_no_lint.join("app/build.gradle")).unwrap();
+        assert!(custom_no_lint_gradle.contains("checkReleaseBuilds false"));
+
+        let tpl_with_lint = dir.join("main_with_lint.gradle");
+        fs::write(
+            &tpl_with_lint,
+            "plugins { id 'com.android.application' }\nandroid {\n    compileSdk 35\n    lint {\n        checkReleaseBuilds true\n    }\n}\n",
+        )
+        .unwrap();
+        let mut plugins_with_lint = AndroidSdkPlugins::default();
+        plugins_with_lint.main_template_gradle = Some(tpl_with_lint);
+        let out_custom_with_lint = dir.join("gradle-custom-with-lint");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_custom_with_lint,
+            package_name: "com.example.fast",
+            product_name: "Fast",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins_with_lint,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let custom_with_lint_gradle =
+            fs::read_to_string(out_custom_with_lint.join("app/build.gradle")).unwrap();
+        assert!(custom_with_lint_gradle.contains("checkReleaseBuilds true"));
+        assert!(!custom_with_lint_gradle.contains("checkReleaseBuilds false"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conditional_jetifier_detects_legacy_support_and_disables_for_pure_androidx() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-conditional-jetifier-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("res");
+        let stage_java = dir.join("java");
+        let stage_libs = dir.join("libs");
+        let stage_assets = dir.join("assets");
+        for d in [&stage_res, &stage_java, &stage_libs, &stage_assets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let make_jar_bytes = |class_name: &str, class_bytes: &[u8]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut z = ZipWriter::new(&mut buf);
+                z.start_file(class_name, SimpleFileOptions::default())
+                    .unwrap();
+                z.write_all(class_bytes).unwrap();
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let write_aar = |path: &Path, manifest: &str, classes_jar: &[u8]| {
+            let f = File::create(path).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("AndroidManifest.xml", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(manifest.as_bytes()).unwrap();
+            z.start_file("classes.jar", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(classes_jar).unwrap();
+            z.finish().unwrap();
+        };
+
+        // Build a modern AndroidX AAR (even containing AndroidX's `android.support.FILE_PROVIDER_PATHS`
+        // metadata key, which must NOT trigger Jetifier!).
+        let modern_aar = dir.join("modern-androidx.aar");
+        let modern_jar_bytes = make_jar_bytes(
+            "com/example/ModernSdk.class",
+            b"\xCA\xFE\xBA\xBELandroidx/core/content/ContextCompat;",
+        );
+        write_aar(
+            &modern_aar,
+            r#"<manifest package="com.example.modern">
+  <application>
+    <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.fp">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/fp" />
+    </provider>
+  </application>
+</manifest>"#,
+            &modern_jar_bytes,
+        );
+
+        let local_m2 = dir.join("m2repository/com/example/modern/1.0.0");
+        fs::create_dir_all(&local_m2).unwrap();
+        fs::write(
+            local_m2.join("modern-1.0.0.pom"),
+            r#"<project><dependencies>
+  <dependency>
+    <groupId>androidx.core</groupId>
+    <artifactId>core</artifactId>
+    <exclusions>
+      <exclusion>
+        <groupId>com.android.support</groupId>
+        <artifactId>support-v4</artifactId>
+      </exclusion>
+    </exclusions>
+  </dependency>
+</dependencies></project>"#,
+        )
+        .unwrap();
+
+        // Negative control: pure AndroidX deps + modern AAR + exclusion of com.android.support
+        // -> Jetifier OFF (`android.enableJetifier=false`).
+        let mut modern_plugins = AndroidSdkPlugins::default();
+        modern_plugins.aars.push(modern_aar.clone());
+        modern_plugins.edm.repositories.insert(format!(
+            "file://{}",
+            dir.join("m2repository").to_string_lossy()
+        ));
+        let mut fb_exclusions = BTreeSet::new();
+        fb_exclusions.insert(EdmExclusion {
+            group: Some("com.android.support".to_string()),
+            module: Some("support-v4".to_string()),
+        });
+        modern_plugins.edm.packages.insert(
+            "com.google.firebase:firebase-analytics".to_string(),
+            EdmAndroidPackage {
+                group: "com.google.firebase".to_string(),
+                artifact: "firebase-analytics".to_string(),
+                version: "22.1.0".to_string(),
+                exclusions: fb_exclusions,
+                repositories: BTreeSet::new(),
+            },
+        );
+        modern_plugins.edm.packages.insert(
+            "androidx.core:core".to_string(),
+            EdmAndroidPackage {
+                group: "androidx.core".to_string(),
+                artifact: "core".to_string(),
+                version: "1.13.1".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+
+        assert!(!project_needs_jetifier(
+            &modern_plugins,
+            Some(
+                "dependencies { implementation('androidx.work:work-runtime:2.9.0') { exclude group: 'com.android.support' } }"
+            ),
+            None,
+            &[],
+            None,
+        ));
+
+        let out_modern = dir.join("gradle-modern");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_modern,
+            package_name: "com.example.modern",
+            product_name: "Modern",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &modern_plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let modern_props = fs::read_to_string(out_modern.join("gradle.properties")).unwrap();
+        assert!(
+            modern_props.contains("android.enableJetifier=false\n"),
+            "pure AndroidX project should disable Jetifier:\n{modern_props}"
+        );
+
+        // Positive control 1: EDM4U legacy `com.android.support` dependency -> Jetifier ON.
+        let mut legacy_edm_plugins = AndroidSdkPlugins::default();
+        legacy_edm_plugins.edm.packages.insert(
+            "com.android.support:support-v4".to_string(),
+            EdmAndroidPackage {
+                group: "com.android.support".to_string(),
+                artifact: "support-v4".to_string(),
+                version: "28.0.0".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+        assert!(project_needs_jetifier(
+            &legacy_edm_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+        let out_legacy_edm = dir.join("gradle-legacy-edm");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_legacy_edm,
+            package_name: "com.example.legacy",
+            product_name: "Legacy",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &legacy_edm_plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let legacy_edm_props =
+            fs::read_to_string(out_legacy_edm.join("gradle.properties")).unwrap();
+        assert!(
+            legacy_edm_props.contains("android.enableJetifier=true\n"),
+            "legacy com.android.support EDM dep must keep Jetifier ON:\n{legacy_edm_props}"
+        );
+
+        // Positive control 2: Local `.aar` containing `android/support/v4/` bytecode -> Jetifier ON.
+        let legacy_bytecode_aar = dir.join("legacy-bytecode.aar");
+        let legacy_jar_bytes = make_jar_bytes(
+            "com/old/LegacyBridge.class",
+            b"\xCA\xFE\xBA\xBELandroid/support/v4/app/FragmentActivity;",
+        );
+        write_aar(
+            &legacy_bytecode_aar,
+            "<manifest package=\"com.old.sdk\" />",
+            &legacy_jar_bytes,
+        );
+        let mut legacy_aar_plugins = AndroidSdkPlugins::default();
+        legacy_aar_plugins.aars.push(legacy_bytecode_aar);
+        assert!(project_needs_jetifier(
+            &legacy_aar_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+
+        // Positive control 3: Local `.aar` manifest referencing `android.support.v4.content.FileProvider`.
+        let legacy_manifest_aar = dir.join("legacy-manifest.aar");
+        write_aar(
+            &legacy_manifest_aar,
+            r#"<manifest package="com.old.fp"><application><provider android:name="android.support.v4.content.FileProvider" /></application></manifest>"#,
+            &modern_jar_bytes,
+        );
+        let mut legacy_manifest_plugins = AndroidSdkPlugins::default();
+        legacy_manifest_plugins.aars.push(legacy_manifest_aar);
+        assert!(project_needs_jetifier(
+            &legacy_manifest_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+
+        // Positive control 4: Local `.jar` with `android/arch/` bytecode -> Jetifier ON.
+        let legacy_arch_jar = dir.join("legacy-arch.jar");
+        fs::write(
+            &legacy_arch_jar,
+            make_jar_bytes(
+                "com/old/ArchUser.class",
+                b"\xCA\xFE\xBA\xBELandroid/arch/lifecycle/LifecycleOwner;",
+            ),
+        )
+        .unwrap();
+        let mut legacy_jar_plugins = AndroidSdkPlugins::default();
+        legacy_jar_plugins.direct_jars.push(legacy_arch_jar);
+        assert!(project_needs_jetifier(
+            &legacy_jar_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+
+        // Positive control 5 (fail-safe): Corrupt/unreadable `.aar` keeps Jetifier ON.
+        let corrupt_aar = dir.join("corrupt.aar");
+        fs::write(&corrupt_aar, b"not-a-valid-zip").unwrap();
+        let mut corrupt_plugins = AndroidSdkPlugins::default();
+        corrupt_plugins.aars.push(corrupt_aar);
+        assert!(project_needs_jetifier(
+            &corrupt_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+
+        // Positive control 6: Multi-hop cached Gradle POM declares transitive legacy support dep,
+        // while `<dependencyManagement>` and `<scope>test</scope>` legacy entries do NOT trigger.
+        let mock_cache = dir.join("mock-gradle-cache");
+        let mid_pom_dir = mock_cache.join("com.vendor/outer-sdk/1.0.0/aaaa");
+        let leaf_pom_dir = mock_cache.join("com.vendor/inner-core/2.0.0/bbbb");
+        let test_only_pom_dir = mock_cache.join("com.vendor/clean-sdk/1.0.0/cccc");
+        fs::create_dir_all(&mid_pom_dir).unwrap();
+        fs::create_dir_all(&leaf_pom_dir).unwrap();
+        fs::create_dir_all(&test_only_pom_dir).unwrap();
+        fs::write(
+            mid_pom_dir.join("outer-sdk-1.0.0.pom"),
+            "<project><dependencies><dependency><groupId>com.vendor</groupId><artifactId>inner-core</artifactId><version>2.0.0</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+        fs::write(
+            leaf_pom_dir.join("inner-core-2.0.0.pom"),
+            "<project><dependencies><dependency><groupId>com.android.support</groupId><artifactId>appcompat-v7</artifactId><version>28.0.0</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+        fs::write(
+            test_only_pom_dir.join("clean-sdk-1.0.0.pom"),
+            "<project><dependencyManagement><dependencies><dependency><groupId>com.android.support</groupId><artifactId>support-v4</artifactId></dependency></dependencies></dependencyManagement><dependencies><dependency><groupId>com.android.support</groupId><artifactId>support-annotations</artifactId><scope>test</scope></dependency></dependencies></project>",
+        )
+        .unwrap();
+        let mut cached_transitive_plugins = AndroidSdkPlugins::default();
+        cached_transitive_plugins.edm.packages.insert(
+            "com.vendor:outer-sdk".to_string(),
+            EdmAndroidPackage {
+                group: "com.vendor".to_string(),
+                artifact: "outer-sdk".to_string(),
+                version: "1.0.0".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+        assert!(project_needs_jetifier(
+            &cached_transitive_plugins,
+            None,
+            None,
+            &[],
+            Some(&mock_cache)
+        ));
+        let mut cached_clean_plugins = AndroidSdkPlugins::default();
+        cached_clean_plugins.edm.packages.insert(
+            "com.vendor:clean-sdk".to_string(),
+            EdmAndroidPackage {
+                group: "com.vendor".to_string(),
+                artifact: "clean-sdk".to_string(),
+                version: "1.0.0".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+        assert!(!project_needs_jetifier(
+            &cached_clean_plugins,
+            None,
+            None,
+            &[],
+            Some(&mock_cache)
+        ));
+
+        // Positive control 6b: Project `res/layout/*.xml` referencing legacy support widget.
+        let legacy_res_dir = dir.join("legacy-project-res");
+        fs::create_dir_all(legacy_res_dir.join("layout")).unwrap();
+        fs::write(
+            legacy_res_dir.join("layout/dialog.xml"),
+            "<android.support.v7.widget.RecyclerView />",
+        )
+        .unwrap();
+        let mut legacy_res_plugins = AndroidSdkPlugins::default();
+        legacy_res_plugins.project_res_dirs.push(legacy_res_dir);
+        assert!(project_needs_jetifier(
+            &legacy_res_plugins,
+            None,
+            None,
+            &[],
+            None
+        ));
+
+        // Macro line `android.enableJetifier=**ENABLE_JETIFIER**` in `gradleTemplate.properties`
+        // is stripped rather than treated as an explicit user override, so pure AndroidX projects
+        // still get `android.enableJetifier=false`.
+        let tpl_macro_jetifier = dir.join("macro-jetifier.properties");
+        fs::write(
+            &tpl_macro_jetifier,
+            "android.useAndroidX=true\nandroid.enableJetifier=**ENABLE_JETIFIER**\n",
+        )
+        .unwrap();
+        let mut macro_plugins = AndroidSdkPlugins::default();
+        macro_plugins.gradle_template_properties = Some(tpl_macro_jetifier);
+        let out_macro = dir.join("gradle-macro-jetifier");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_macro,
+            package_name: "com.example.modern",
+            product_name: "Modern",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &macro_plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let macro_props = fs::read_to_string(out_macro.join("gradle.properties")).unwrap();
+        assert!(macro_props.contains("android.enableJetifier=false\n"));
+        assert!(!macro_props.contains("**"));
+
+        // Positive control 7: Custom `mainTemplate.gradle` declaring legacy support dep.
+        assert!(project_needs_jetifier(
+            &AndroidSdkPlugins::default(),
+            Some("dependencies { implementation 'com.android.support:appcompat-v7:28.0.0' }"),
+            None,
+            &[],
+            None,
+        ));
+
+        // User `gradleTemplate.properties` override is preserved in both directions.
+        let tpl_force_on = dir.join("force-on.properties");
+        fs::write(&tpl_force_on, "android.enableJetifier=true\n").unwrap();
+        modern_plugins.gradle_template_properties = Some(tpl_force_on);
+        let out_force_on = dir.join("gradle-force-on");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_force_on,
+            package_name: "com.example.modern",
+            product_name: "Modern",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &modern_plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let force_on_props = fs::read_to_string(out_force_on.join("gradle.properties")).unwrap();
+        assert!(force_on_props.contains("android.enableJetifier=true\n"));
+        assert!(!force_on_props.contains("android.enableJetifier=false\n"));
+
+        let tpl_force_off = dir.join("force-off.properties");
+        fs::write(&tpl_force_off, "android.enableJetifier=false\n").unwrap();
+        legacy_edm_plugins.gradle_template_properties = Some(tpl_force_off);
+        let out_force_off = dir.join("gradle-force-off");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_force_off,
+            package_name: "com.example.legacy",
+            product_name: "Legacy",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &legacy_edm_plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let force_off_props = fs::read_to_string(out_force_off.join("gradle.properties")).unwrap();
+        assert!(force_off_props.contains("android.enableJetifier=false\n"));
+        assert!(!force_off_props.contains("android.enableJetifier=true\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_external_maven_hashing_and_aar_extraction_match_sequential_determinism() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-parallel-staging-determinism-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Verify `hash_external_local_maven_repos` matches naive sequential hashing
+        //    bit-for-bit regardless of input repo ordering.
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        fs::create_dir_all(repo_a.join("com/example/alpha/1.0")).unwrap();
+        fs::create_dir_all(repo_b.join("com/example/beta/2.0")).unwrap();
+        for i in 0..16u32 {
+            fs::write(
+                repo_a.join(format!("com/example/alpha/1.0/part-{i:02}.aar")),
+                format!("alpha-payload-{i}"),
+            )
+            .unwrap();
+            fs::write(
+                repo_b.join(format!("com/example/beta/2.0/part-{i:02}.pom")),
+                format!("<project><id>{i}</id></project>"),
+            )
+            .unwrap();
+        }
+        fs::write(repo_a.join("com/example/alpha/1.0/ignored.meta"), "meta").unwrap();
+        fs::write(repo_b.join(".DS_Store"), "junk").unwrap();
+
+        let mut par_ab = blake3::Hasher::new();
+        hash_external_local_maven_repos(&mut par_ab, &[repo_a.clone(), repo_b.clone()]).unwrap();
+        let mut par_ba = blake3::Hasher::new();
+        hash_external_local_maven_repos(&mut par_ba, &[repo_b.clone(), repo_a.clone()]).unwrap();
+
+        let mut seq_ref = blake3::Hasher::new();
+        for repo_dir in [&repo_a, &repo_b] {
+            seq_ref.update(repo_dir.to_string_lossy().as_bytes());
+            seq_ref.update(b"\n");
+            let mut files: Vec<(String, PathBuf)> = WalkDir::new(repo_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_none_or(|n| !n.ends_with(".meta") && n != ".DS_Store")
+                })
+                .map(|e| {
+                    let rel = e
+                        .path()
+                        .strip_prefix(repo_dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    (rel, e.path().to_path_buf())
+                })
+                .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (rel, path) in files {
+                seq_ref.update(rel.as_bytes());
+                seq_ref.update(b"=");
+                seq_ref.update(
+                    android_incremental::hash_file_blake3(&path)
+                        .unwrap()
+                        .as_bytes(),
+                );
+                seq_ref.update(b"\n");
+            }
+        }
+        let expected_hex = seq_ref.finalize().to_hex().to_string();
+        assert_eq!(par_ab.finalize().to_hex().to_string(), expected_hex);
+        assert_eq!(par_ba.finalize().to_hex().to_string(), expected_hex);
+
+        // 2. Verify parallel AAR extraction deduplicates identical-content AARs safely and
+        //    produces deterministic walk-ordered plugin outputs across repeated runs.
+        let proj = dir.join("proj");
+        let plugins_dir = proj.join("Assets/Plugins/Android");
+        let extract_root = dir.join("aar-extracted");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let write_aar = |path: &Path, payload: &[u8]| {
+            let f = File::create(path).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("classes.jar", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(payload).unwrap();
+            z.finish().unwrap();
+        };
+        for i in 0..8u32 {
+            write_aar(
+                &plugins_dir.join(format!("sdk-{i:02}.aar")),
+                format!("JAR-PAYLOAD-{i}").as_bytes(),
+            );
+        }
+        // Duplicate-content AAR tests race-free deduplication of identical `aar_<hash>` targets.
+        write_aar(&plugins_dir.join("sdk-dup.aar"), b"JAR-PAYLOAD-0");
+
+        let abis = [AndroidAbi::Arm64V8a];
+        let run1 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        let run2 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        assert_eq!(run1.aars.len(), 9);
+        assert_eq!(run1.jars.len(), 9);
+        assert_eq!(run1.jars, run2.jars);
+        assert_eq!(fs::read(&run1.jars[0]).unwrap(), b"JAR-PAYLOAD-0");
+        assert_eq!(fs::read(&run1.jars[8]).unwrap(), b"JAR-PAYLOAD-0");
 
         let _ = fs::remove_dir_all(&dir);
     }
