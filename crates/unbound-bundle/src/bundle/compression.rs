@@ -255,7 +255,7 @@ pub(super) fn stream_lzma_from_reader(
 
 /// Streams a UnityFS LZMA1 block up to `start + dst.len()`, discarding bytes before `start` and
 /// copying only `start..start + dst.len()` into `dst`.
-pub(super) fn decompress_lzma_range(
+pub(crate) fn decompress_lzma_range(
     reader: &mut impl Read,
     block_uncompressed_size: usize,
     start: usize,
@@ -322,7 +322,7 @@ pub(super) fn decompress_lzma_range(
 
 /// Decompresses an LZMA1 UnityFS block (`[5-byte props][raw stream]`) directly into `dst`.
 #[cfg(feature = "native-lzma")]
-fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
+pub(crate) fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
     use liblzma::stream::{Action, Status, Stream};
 
     if data.len() < 5 {
@@ -412,7 +412,7 @@ fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
 /// Pure-Rust LZMA1 UnityFS block fallback when `native-lzma` is disabled (lightweight/mobile builds).
 /// Writes directly into `dst` without allocating a duplicate uncompressed `Vec<u8>`.
 #[cfg(not(feature = "native-lzma"))]
-fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
+pub(crate) fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
     if data.len() < 5 {
         bail!("an LZMA block does not decompress: truncated properties header");
     }
@@ -481,18 +481,25 @@ pub(super) fn decompress(data: &[u8], compression: u32, size: usize) -> Result<V
 }
 
 /// Compresses `data` as a UnityFS LZMA1 block (`[5-byte props][raw LZMA1 stream]`, without the
-/// 8-byte LZMA_ALONE size header). Uses C `liblzma` (preset 5, 4 MiB dictionary) when
+/// 8-byte LZMA_ALONE size header). Uses C `liblzma` (preset 5, up to 4 MiB dictionary) when
 /// `native-lzma` is enabled, falling back to `lzma-rs` otherwise.
 #[cfg(feature = "native-lzma")]
 pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
+    compress_lzma_with_dict(data, 4 * 1024 * 1024, 5)
+}
+
+/// Compresses `data` as a UnityFS LZMA1 block with an explicit maximum dictionary size and preset.
+#[cfg(feature = "native-lzma")]
+pub(crate) fn compress_lzma_with_dict(
+    data: &[u8],
+    max_dict_bytes: u32,
+    preset: u32,
+) -> Result<Vec<u8>> {
     use liblzma::stream::{Action, LzmaOptions, Status, Stream};
 
-    // Cap dictionary at 4 MiB (and at data length for small bundles) so LZMA ratio stays high
-    // across large serialized files without allocating 4 MiB on small bundles during mobile decode.
-    const DICT_BYTES: u32 = 4 * 1024 * 1024;
-    let mut opts = LzmaOptions::new_preset(5)
+    let mut opts = LzmaOptions::new_preset(preset)
         .map_err(|e| anyhow::anyhow!("LZMA preset initialization failed: {e}"))?;
-    opts.dict_size(data.len().clamp(4096, DICT_BYTES as usize) as u32);
+    opts.dict_size(data.len().clamp(4096, max_dict_bytes.max(4096) as usize) as u32);
     let mut stream = Stream::new_lzma_encoder(&opts)
         .map_err(|e| anyhow::anyhow!("LZMA encoder initialization failed: {e}"))?;
 
@@ -535,6 +542,15 @@ pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(feature = "native-lzma"))]
 pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
+    compress_lzma_with_dict(data, 4 * 1024 * 1024, 5)
+}
+
+#[cfg(not(feature = "native-lzma"))]
+pub(crate) fn compress_lzma_with_dict(
+    data: &[u8],
+    _max_dict_bytes: u32,
+    _preset: u32,
+) -> Result<Vec<u8>> {
     let mut alone = Vec::new();
     lzma_rs::lzma_compress(&mut std::io::Cursor::new(data), &mut alone)
         .map_err(|e| anyhow::anyhow!("LZMA bundle compression failed: {e}"))?;

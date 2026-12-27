@@ -7,7 +7,7 @@
 mod archive;
 mod cache;
 mod chunked;
-mod compression;
+pub(crate) mod compression;
 mod documents;
 mod layout;
 mod texture;

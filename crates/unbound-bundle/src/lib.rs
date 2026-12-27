@@ -10,6 +10,7 @@ pub mod lighting;
 pub mod serialized;
 pub mod specular;
 pub mod udoc;
+pub mod udocpack;
 pub mod umesh;
 pub mod utex;
 pub mod vorbis;
