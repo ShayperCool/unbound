@@ -6,7 +6,7 @@
 //! particle counts across `unbound-jobs`.
 
 mod batch;
-mod color;
+pub(crate) mod color;
 mod eval;
 pub(crate) mod ffi;
 mod math;

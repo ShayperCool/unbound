@@ -62,7 +62,8 @@ namespace Unbound.Runtime
             {
                 s_NativeBuiltinLightsScratch[builtCount++] = BuildSyntheticDirectionalLight(
                     LightingGlobals.SceneHeadlightLightPos,
-                    LightingGlobals.SceneHeadlightColor(linear));
+                    LightingGlobals.SceneHeadlightColor(linear),
+                    linear);
             }
             else if (main != null)
             {
@@ -74,7 +75,8 @@ namespace Unbound.Runtime
             {
                 s_NativeBuiltinLightsScratch[builtCount++] = BuildSyntheticDirectionalLight(
                     LightingGlobals.PrefabIsolationStudioLightPos,
-                    LightingGlobals.PrefabIsolationStudioLightColor(linear));
+                    LightingGlobals.PrefabIsolationStudioLightColor(linear),
+                    linear);
             }
             for (int i = 0; i < extraLights.Count; i++)
             {
@@ -240,7 +242,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static NativeBuiltinLight BuildSyntheticDirectionalLight(Vector4 lightDir, Color color)
+        static NativeBuiltinLight BuildSyntheticDirectionalLight(Vector4 lightDir, Color color, bool linear)
         {
             var fwd = new Vector3(-lightDir.x, -lightDir.y, -lightDir.z);
             return new NativeBuiltinLight
@@ -268,6 +270,7 @@ namespace Unbound.Runtime
                 RenderMode = (int)LightRenderMode.ForcePixel,
                 KwKind = 2, // DIRECTIONAL
                 IsMain = 1,
+                ColorIsGamma = linear ? (byte)0 : (byte)1,
             };
         }
 
@@ -365,6 +368,7 @@ namespace Unbound.Runtime
                 RenderMode = (int)l.renderMode,
                 KwKind = kwKind,
                 IsMain = isMain ? (byte)1 : (byte)0,
+                ColorIsGamma = linear ? (byte)0 : (byte)1,
             };
         }
 

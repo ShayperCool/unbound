@@ -22,7 +22,11 @@ pub struct NativeBuiltinLight {
     pub render_mode: i32,
     pub kw_kind: u8,
     pub is_main: u8,
-    pub _pad0: [u8; 2],
+    /// Non-zero when `color` is gamma-encoded (`QualitySettings.activeColorSpace == Gamma`).
+    /// Vertex and ForwardAdd pixel passes consume `color` directly, while SH accumulation
+    /// (`compute_builtin_spherical_sh`) converts it to linear space.
+    pub color_is_gamma: u8,
+    pub _pad0: u8,
 }
 
 /// Per-camera SRP per-object light store reused across passes with zero allocations.
@@ -488,12 +492,22 @@ pub(super) fn compute_builtin_spherical_sh(
             (dir, a)
         };
         // `ForwardLights.WithSphericalLights` calls `AddDirectionalLight(dir, c * atten, 0.5f)`,
-        // where `scale = intensity * 2f = 1f`.
+        // where `c` is in linear space (SH coefficients are always linear; shaders apply
+        // `LinearToGammaSpace` under `UNITY_COLORSPACE_GAMMA`) and `scale = intensity * 2f = 1f`.
+        let base_col = if bl.color_is_gamma != 0 {
+            [
+                crate::particle_mesh::color::gamma_to_linear_space(bl.color[0]),
+                crate::particle_mesh::color::gamma_to_linear_space(bl.color[1]),
+                crate::particle_mesh::color::gamma_to_linear_space(bl.color[2]),
+            ]
+        } else {
+            [bl.color[0], bl.color[1], bl.color[2]]
+        };
         let scale = share * atten;
         let col = [
-            bl.color[0] * scale * DIR_IRRADIANCE_SCALE,
-            bl.color[1] * scale * DIR_IRRADIANCE_SCALE,
-            bl.color[2] * scale * DIR_IRRADIANCE_SCALE,
+            base_col[0] * scale * DIR_IRRADIANCE_SCALE,
+            base_col[1] * scale * DIR_IRRADIANCE_SCALE,
+            base_col[2] * scale * DIR_IRRADIANCE_SCALE,
         ];
         let (x, y, z) = (dir[0], dir[1], dir[2]);
         let basis = [

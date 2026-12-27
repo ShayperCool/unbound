@@ -372,7 +372,7 @@ namespace Unbound.Runtime
         internal int RenderMode;
         internal byte KwKind;
         internal byte IsMain;
-        internal byte Pad0;
+        internal byte ColorIsGamma;
         internal byte Pad1;
     }
 

@@ -530,14 +530,15 @@ namespace Unbound.Runtime
             into.SetVectorArray(s_SpotDirection, directions);
         }
 
-        /// <summary>The ambient probe plus the SH lights, seen from the object's center.</summary>
+        /// <summary>The ambient probe plus the SH lights, seen from the object's center.
+        /// SH coefficients are always stored in linear space (shaders apply LinearToGammaSpace
+        /// under UNITY_COLORSPACE_GAMMA), so each light contributes its linear final color.</summary>
         internal static SphericalHarmonicsL2 WithSphericalLights(SphericalHarmonicsL2 sh, ObjectLights lights, Vector3 center)
         {
-            bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             for (int i = 0; i < lights.Spherical.Count; i++)
             {
                 var l = lights.Spherical[i];
-                var c = l.FinalColor(linear) * lights.SphericalShare[i];
+                var c = l.FinalColor(linear: true) * lights.SphericalShare[i];
                 if (l.type == LightType.Directional)
                 {
                     sh.AddDirectionalLight(-l.transform.forward, c, 0.5f);

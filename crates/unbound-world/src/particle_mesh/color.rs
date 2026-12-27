@@ -76,7 +76,7 @@ pub(super) fn linear_particle_color(c: [u8; 4]) -> [u8; 4] {
 }
 
 #[inline(always)]
-pub(super) fn gamma_to_linear_space(value: f32) -> f32 {
+pub(crate) fn gamma_to_linear_space(value: f32) -> f32 {
     if value <= 0.04045_f32 {
         value / 12.92_f32
     } else if value < 1.0_f32 {

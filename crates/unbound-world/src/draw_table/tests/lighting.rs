@@ -313,7 +313,8 @@ fn builtin_spherical_sh_matches_unity_irradiance_and_probe_blending_invalidates_
         render_mode: 0,
         kw_kind: 2,
         is_main: 0,
-        _pad0: [0; 2],
+        color_is_gamma: 0,
+        _pad0: 0,
     };
     let mut store = BuiltinLightStore::default();
     store.set(0, false, [[0.0; 4]; 7], &[dir_light]);
@@ -443,4 +444,129 @@ fn builtin_spherical_sh_matches_unity_irradiance_and_probe_blending_invalidates_
     assert_eq!(sgt.level_range(0), (0, 1));
     sgt.sync(&[g]);
     assert_eq!(sgt.level_range(0), (0, 0));
+}
+
+#[test]
+fn builtin_spherical_sh_converts_gamma_colors_to_linear_and_preserves_linear_control() {
+    let mut rw = RenderWorld::default();
+    let slot = rw.renderers.add(
+        0,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        0,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.5; 3],
+        [0.0; 3],
+        [0.5; 3],
+    );
+
+    // 1. Gamma directional light spanning sRGB above knee (0.5), below knee (0.02), and HDR (1.5).
+    let gamma_color = [0.5f32, 0.02f32, 1.5f32, 1.0f32];
+    let expected_linear = [
+        crate::particle_mesh::color::gamma_to_linear_space(gamma_color[0]),
+        crate::particle_mesh::color::gamma_to_linear_space(gamma_color[1]),
+        crate::particle_mesh::color::gamma_to_linear_space(gamma_color[2]),
+    ];
+    let dir_gamma = NativeBuiltinLight {
+        prepared: NativePreparedLight {
+            light_type: LIGHT_TYPE_DIRECTIONAL,
+            culling_mask: -1,
+            ..Default::default()
+        },
+        world_to_light: IDENTITY_MATRIX,
+        color: gamma_color,
+        // forward = (0, 0, -1) => direction toward light = (0, 0, +1).
+        forward: [0.0, 0.0, -1.0],
+        range: 10.0,
+        kw_kind: 2,
+        color_is_gamma: 1,
+        ..Default::default()
+    };
+    let mut store = BuiltinLightStore::default();
+    store.set(0, false, [[0.0; 4]; 7], &[dir_gamma]);
+    store.spherical_indices.push((0, 1.0));
+    let sh_gamma = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+
+    // For dir = (0, 0, 1), unit linear color yields:
+    // SHAr.z = 8/17, SHAr.w = 4/17 - 5/34 = 3/34, SHBr.z = 15/34.
+    // Evaluating ShadeSH9 at normal n = (0, 0, 1) gives:
+    //   n.z * SHAr.z + SHAr.w + n.z^2 * SHBr.z = 8/17 + 3/34 + 15/34 = 34/34 = 1.0 * linear_color.
+    for ch in 0..3 {
+        let lin = expected_linear[ch];
+        assert!(
+            (sh_gamma[ch][2] - (8.0 / 17.0) * lin).abs() < 1e-5,
+            "gamma ch={ch} SHA.z={} expected={}",
+            sh_gamma[ch][2],
+            (8.0 / 17.0) * lin
+        );
+        assert!(
+            (sh_gamma[ch][3] - (3.0 / 34.0) * lin).abs() < 1e-5,
+            "gamma ch={ch} SHA.w={} expected={}",
+            sh_gamma[ch][3],
+            (3.0 / 34.0) * lin
+        );
+        assert!(
+            (sh_gamma[3 + ch][2] - (15.0 / 34.0) * lin).abs() < 1e-5,
+            "gamma ch={ch} SHB.z={} expected={}",
+            sh_gamma[3 + ch][2],
+            (15.0 / 34.0) * lin
+        );
+        // ShadeSH9 at n=(0,0,1) returns exact linear radiance so shader LinearToGammaSpace recovers
+        // the gamma light color without double-gamma brightening.
+        let sh_eval = sh_gamma[ch][2] + sh_gamma[ch][3] + sh_gamma[3 + ch][2];
+        assert!(
+            (sh_eval - lin).abs() < 1e-5,
+            "gamma ch={ch} ShadeSH9 linear eval={sh_eval} expected={lin}"
+        );
+    }
+
+    // 2. Gamma point light with distance attenuation: attenuation scales the linear color,
+    // not pre-linearized gamma values (and share scales linearly too).
+    let point_gamma = NativeBuiltinLight {
+        prepared: NativePreparedLight {
+            light_type: 2, // Point
+            culling_mask: -1,
+            position: [0.0, 0.0, 2.0],
+            ..Default::default()
+        },
+        world_to_light: IDENTITY_MATRIX,
+        color: [0.5, 0.5, 0.5, 1.0],
+        range: 10.0,
+        color_is_gamma: 1,
+        ..Default::default()
+    };
+    store.set(0, false, [[0.0; 4]; 7], &[point_gamma]);
+    store.spherical_indices.clear();
+    store.spherical_indices.push((0, 0.6));
+    let sh_point = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+    // d = 2 / 10 = 0.2 => atten = 1 / (1 + 25 * 0.04) = 0.5; total scale = 0.6 * 0.5 = 0.3.
+    let expected_pt_lin = crate::particle_mesh::color::gamma_to_linear_space(0.5) * 0.3;
+    let pt_eval = sh_point[0][2] + sh_point[0][3] + sh_point[3][2];
+    assert!(
+        (pt_eval - expected_pt_lin).abs() < 1e-5,
+        "point gamma eval={pt_eval} expected={expected_pt_lin}"
+    );
+
+    // 3. Linear color space control (`color_is_gamma == 0`): color is already linear and MUST NOT
+    // be converted again.
+    let mut dir_linear = dir_gamma;
+    dir_linear.color_is_gamma = 0;
+    store.set(0, false, [[0.0; 4]; 7], &[dir_linear]);
+    store.spherical_indices.clear();
+    store.spherical_indices.push((0, 1.0));
+    let sh_linear = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+    for ch in 0..3 {
+        let raw = gamma_color[ch];
+        let sh_eval = sh_linear[ch][2] + sh_linear[ch][3] + sh_linear[3 + ch][2];
+        assert!(
+            (sh_eval - raw).abs() < 1e-5,
+            "linear control ch={ch} eval={sh_eval} expected={raw}"
+        );
+    }
 }
