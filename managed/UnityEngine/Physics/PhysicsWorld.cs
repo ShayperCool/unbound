@@ -503,6 +503,7 @@ namespace Unbound.Runtime
             s_ByActor.Clear();
             s_DirtyJoints.Clear();
             s_Joints.Clear();
+            CookedMeshCache.Clear();
             ClearSpacePairs(s_Default);
             s_IgnoredPairs.Clear();
             s_PublicContactPairs.Clear();

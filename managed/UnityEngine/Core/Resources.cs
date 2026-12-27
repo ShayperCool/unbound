@@ -276,6 +276,7 @@ namespace UnityEngine
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();
             }
+            CookedMeshCache.PurgeDeadEntries();
             BundleFiles.TrimNativeCaches();
         }
 

@@ -98,7 +98,11 @@ namespace UnityEngine
 
         internal static void Internal_BeforeRender() => BeforeRenderHelper.Invoke();
 
-        internal static void Internal_LowMemory() => lowMemory?.Invoke();
+        internal static void Internal_LowMemory()
+        {
+            Unbound.Runtime.CookedMeshCache.Clear();
+            lowMemory?.Invoke();
+        }
 
         /// <summary>Asks wantsToQuit handlers; returns false when one of them cancels.</summary>
         internal static bool Internal_WantsToQuit()

@@ -883,12 +883,37 @@ namespace UnityEngine
                 }
                 else toBody = Matrix4x4.TRS(toBody.MultiplyPoint3x4(Vector3.zero), rotation, scale);
             }
-            var vertices = new Vector3[source.Length];
-            for (int i = 0; i < source.Length; i++) vertices[i] = toBody.MultiplyPoint3x4(source[i]);
             if (m_Convex)
             {
+                var vertices = new Vector3[source.Length];
+                for (int i = 0; i < source.Length; i++) vertices[i] = toBody.MultiplyPoint3x4(source[i]);
                 fixed (Vector3* points = vertices)
                     return B3.ua3_shape_hull(body, def, points, vertices.Length, hullPosition, hullRotation, localFrame ? 1 : 0);
+            }
+            if (mesh.subMeshCount == 0) return 0;
+            int flags = CookingFlags();
+            bool isOwnStaticBody = rigidbody == null && m_AttachedArticulation == null;
+            bool cacheable = CookedMeshCache.TryQuantizePureScale(toBody, isOwnStaticBody, out long qx, out long qy, out long qz);
+            CookedMeshCache.CacheKey cacheKey = default;
+            if (cacheable)
+            {
+                cacheKey = new CookedMeshCache.CacheKey(mesh.GetInstanceID(), mesh.m_ContentVersion, flags, qx, qy, qz);
+                if (CookedMeshCache.TryGet(cacheKey, out IntPtr cachedMesh))
+                    return B3.ua3_shape_mesh(body, def, cachedMesh, Vector3.one);
+            }
+            var meshVertices = new Vector3[source.Length];
+            if (cacheable)
+            {
+                float sx = toBody.m00, sy = toBody.m11, sz = toBody.m22;
+                for (int i = 0; i < source.Length; i++)
+                {
+                    var p = source[i];
+                    meshVertices[i] = new Vector3(p.x * sx, p.y * sy, p.z * sz);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < source.Length; i++) meshVertices[i] = toBody.MultiplyPoint3x4(source[i]);
             }
             var indices = new List<int>();
             for (int s = 0; s < mesh.subMeshCount; s++)
@@ -904,7 +929,6 @@ namespace UnityEngine
                 Debug.LogError($"Unbound: the MeshCollider on '{name}' has {triangleCount} triangles; at most {MaxCookedTriangles} are cooked, so it has no collision.", this);
                 return 0;
             }
-            int flags = CookingFlags();
             if ((flags & 2) != 0)
             {
                 // Without cleaning the cooking reads the indices as they are (Unity: "it's the user's
@@ -912,17 +936,22 @@ namespace UnityEngine
                 // one outside the vertices is reported instead of read (Unbound's choice).
                 foreach (int index in triangles)
                 {
-                    if ((uint)index < (uint)vertices.Length) continue;
-                    Debug.LogError($"Unbound: the MeshCollider on '{name}' has a triangle index {index} outside its {vertices.Length} vertices, with EnableMeshCleaning off; it has no collision.", this);
+                    if ((uint)index < (uint)meshVertices.Length) continue;
+                    Debug.LogError($"Unbound: the MeshCollider on '{name}' has a triangle index {index} outside its {meshVertices.Length} vertices, with EnableMeshCleaning off; it has no collision.", this);
                     return 0;
                 }
             }
             // Welding without cleaning: done here, as the native cooking welds only while it cleans.
-            if ((flags & 2) != 0 && (flags & 4) == 0) (vertices, triangles) = Welded(vertices, triangles);
-            fixed (Vector3* v = vertices)
+            if ((flags & 2) != 0 && (flags & 4) == 0) (meshVertices, triangles) = Welded(meshVertices, triangles);
+            IntPtr cooked;
+            fixed (Vector3* v = meshVertices)
             fixed (int* t = triangles)
-                m_MeshData = B3.ua3_mesh_create(v, vertices.Length, t, triangleCount | (flags << 27));
-            if (m_MeshData == IntPtr.Zero) return 0;
+                cooked = B3.ua3_mesh_create(v, meshVertices.Length, t, triangleCount | (flags << 27));
+            if (cooked == IntPtr.Zero) return 0;
+            System.Threading.Interlocked.Increment(ref CookedMeshCache.s_CookCount);
+            if (cacheable && CookedMeshCache.TryPut(cacheKey, mesh, cooked, out IntPtr cached))
+                return B3.ua3_shape_mesh(body, def, cached, Vector3.one);
+            m_MeshData = cooked;
             return B3.ua3_shape_mesh(body, def, m_MeshData, Vector3.one);
         }
 

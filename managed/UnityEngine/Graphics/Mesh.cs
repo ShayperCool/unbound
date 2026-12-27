@@ -2237,6 +2237,7 @@ namespace UnityEngine
         void ReleaseUploadedCpuArrays()
         {
             if (!CanReleaseUploadedCpuArrays()) return;
+            m_ContentVersion++;
             m_ReleasedVertexCount = m_Vertices.Length;
             m_ReleasedChannels = CurrentChannelMask();
             ClearUploadedCpuArrays(preserveCustomLayout: true);
@@ -3006,6 +3007,7 @@ namespace UnityEngine
             ReleaseBoneWeightBuffers();
             ReleaseBlendShapeBuffers();
             ReleaseGraphicsBufferOwner();
+            CookedMeshCache.InvalidateMesh(m_InstanceID);
             Native.ReleaseMesh(m_Handle);
             m_Handle = 0;
             if (m_NativeSkinSourceId != 0)
@@ -3025,9 +3027,12 @@ namespace UnityEngine
             ulong handle = m_Handle;
             ulong skinId = m_NativeSkinSourceId;
             long skinEpoch = m_NativeSkinSourceResetEpoch;
-            if (handle == 0 && skinId == 0) return null;
+            int instanceId = m_InstanceID;
+            bool hasCooked = CookedMeshCache.HasEntriesForMesh(instanceId);
+            if (handle == 0 && skinId == 0 && !hasCooked) return null;
             return () =>
             {
+                if (hasCooked) CookedMeshCache.InvalidateMesh(instanceId);
                 if (handle != 0) Native.ReleaseMesh(handle);
                 if (skinId != 0 && skinEpoch == SkinningNative.RetainedResetEpoch)
                     SkinningNative.DestroySource(skinId);
