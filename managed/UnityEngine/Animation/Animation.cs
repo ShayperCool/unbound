@@ -1048,6 +1048,7 @@ namespace UnityEngine
         struct Playing
         {
             internal AnimationState State;
+            internal BoundClip Bound;
             internal double From, To;
             internal bool Stopped;
             internal float SampleTime, Weight;
@@ -1096,23 +1097,21 @@ namespace UnityEngine
                 if (advance) stopped = s.UpdateFade(stepDelta);
                 m_Playing.Add(new Playing
                 {
-                    State = s, From = from, To = to, Stopped = stopped,
+                    State = s, Bound = m_Bindings.Bind(s.m_Clip), From = from, To = to, Stopped = stopped,
                     SampleTime = sampleTime, Weight = stopped ? StoppedSampleWeight : s.m_Weight,
                 });
             }
 
-            // Bind first: binding a clip may add channels, and poses are sized by the channel count.
-            foreach (var p in m_Playing) m_Bindings.Bind(p.State.m_Clip);
-
             // Layer poses, highest layer first; additive states each on their own pose.
             int layerCount = 0;
             m_Additives.Clear();
-            foreach (var p in m_Playing)
+            for (int i = 0; i < m_Playing.Count; i++)
             {
+                var p = m_Playing[i];
                 var s = p.State;
                 // States at a weight of 1e-4 or less add nothing (matches the Unity 6000.0.71f1 Editor).
                 if (!(p.Weight > AnimationState.WeightEpsilon)) continue;
-                var bound = m_Bindings.Bind(s.m_Clip);
+                var bound = p.Bound;
                 var mask = s.m_Mixing != null ? s.MixingMask(m_Bindings) : null;
                 if (s.m_BlendMode == AnimationBlendMode.Additive)
                 {
@@ -1155,9 +1154,8 @@ namespace UnityEngine
                         var wrap = s.EffectiveWrap;
                         bool loop = wrap == WrapMode.Loop || wrap == WrapMode.PingPong;
                         double n0 = length > 0f ? p.From / length : 0.0, n1 = length > 0f ? p.To / length : 0.0;
-                        m_EventState = s;
-                        AnimationEvents.FireCrossed(s.m_Clip, n0, n1, loop, fromStart, m_FireEvent ??= FireEvent);
-                        m_EventState = null;
+                        var sink = new LegacyEventSink(m_GameObject, s);
+                        AnimationEvents.FireCrossed(s.m_Clip, n0, n1, loop, fromStart, ref sink);
                     }
                 }
                 if (p.Stopped && s.m_IsClone) RemoveState(s);
@@ -1165,14 +1163,22 @@ namespace UnityEngine
             m_Playing.Clear();
         }
 
-        /// <summary>The state whose events <see cref="FireEvent"/> sends (evaluations do not nest).</summary>
-        AnimationState m_EventState;
-        Action<AnimationEvent> m_FireEvent;
-
-        void FireEvent(AnimationEvent e)
+        readonly struct LegacyEventSink : AnimationEvents.IAnimationEventSink
         {
-            var context = new AnimationEvents.EventContext(AnimationEventSource.Legacy, m_EventState);
-            AnimationEvents.Dispatch(m_GameObject, e, m_EventState.m_Clip, in context);
+            readonly GameObject m_Target;
+            readonly AnimationState m_State;
+
+            internal LegacyEventSink(GameObject target, AnimationState state)
+            {
+                m_Target = target;
+                m_State = state;
+            }
+
+            public void Fire(AnimationEvent e)
+            {
+                var context = new AnimationEvents.EventContext(AnimationEventSource.Legacy, m_State);
+                AnimationEvents.Dispatch(m_Target, e, m_State.m_Clip, in context);
+            }
         }
 
         /// <summary>Makes room for a layer's pose at <paramref name="index"/> of the

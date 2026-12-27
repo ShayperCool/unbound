@@ -361,7 +361,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ player
 
-        AnimatorPlayer EnsurePlayer()
+        internal AnimatorPlayer EnsurePlayer()
         {
             if (m_Player != null)
             {
@@ -750,7 +750,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("SetFloatString");
             int i = Parameter(name, AnimatorControllerParameterType.Float, out var p);
-            if (i >= 0) p.Floats[i] = value;
+            if (i >= 0 && !FloatBits.Same(p.Floats[i], value)) p.Floats[i] = value;
         }
 
         public void SetFloat(string name, float value, float dampTime, float deltaTime)
@@ -764,7 +764,7 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("SetFloatID");
             int i = Parameter(id, AnimatorControllerParameterType.Float, out var p);
-            if (i >= 0) p.Floats[i] = value;
+            if (i >= 0 && !FloatBits.Same(p.Floats[i], value)) p.Floats[i] = value;
         }
 
         public void SetFloat(int id, float value, float dampTime, float deltaTime)
@@ -781,13 +781,13 @@ namespace UnityEngine
         public void SetBool(string name, bool value)
         {
             int i = Parameter(name, AnimatorControllerParameterType.Bool, out var p);
-            if (i >= 0) p.Bools[i] = value;
+            if (i >= 0 && p.Bools[i] != value) p.Bools[i] = value;
         }
 
         public void SetBool(int id, bool value)
         {
             int i = Parameter(id, AnimatorControllerParameterType.Bool, out var p);
-            if (i >= 0) p.Bools[i] = value;
+            if (i >= 0 && p.Bools[i] != value) p.Bools[i] = value;
         }
 
         public int GetInteger(string name) => Parameter(name, AnimatorControllerParameterType.Int, out var p) is int i && i >= 0 ? p.Ints[i] : 0;
@@ -797,13 +797,13 @@ namespace UnityEngine
         public void SetInteger(string name, int value)
         {
             int i = Parameter(name, AnimatorControllerParameterType.Int, out var p);
-            if (i >= 0) p.Ints[i] = value;
+            if (i >= 0 && p.Ints[i] != value) p.Ints[i] = value;
         }
 
         public void SetInteger(int id, int value)
         {
             int i = Parameter(id, AnimatorControllerParameterType.Int, out var p);
-            if (i >= 0) p.Ints[i] = value;
+            if (i >= 0 && p.Ints[i] != value) p.Ints[i] = value;
         }
 
         public void SetTrigger(string name)

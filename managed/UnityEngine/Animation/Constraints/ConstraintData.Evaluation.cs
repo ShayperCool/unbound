@@ -157,24 +157,37 @@ namespace Unbound.Runtime
             float weight = Kind == ConstraintKind.LookAt ? Weight : Mathf.Clamp01(Weight);
             if (Kind == ConstraintKind.Position || Kind == ConstraintKind.Parent)
             {
+                var curPos = t.localPosition;
                 var candidate = weight == 0 ? TranslationRest : Vector3.LerpUnclamped(TranslationRest, SourcePosition(Kind == ConstraintKind.Parent), weight);
-                t.localPosition = Mathf.Abs(SourceTotal()) < 1e-6f ? TranslationRest : Mask(t.localPosition, candidate, TranslationAxis);
+                var nextPos = Mathf.Abs(SourceTotal()) < 1e-6f ? TranslationRest : Mask(curPos, candidate, TranslationAxis);
+                if (!FloatBits.Same(nextPos, curPos)) t.localPosition = nextPos;
             }
             if (Kind == ConstraintKind.Scale)
             {
-                t.localScale = Mathf.Abs(SourceTotal()) < 1e-6f ? ScaleRest
-                    : Mask(t.localScale, (weight == 0 ? ScaleRest : Vector3.LerpUnclamped(ScaleRest, SourceScale(), weight)), ScaleAxis);
+                var curScale = t.localScale;
+                var nextScale = Mathf.Abs(SourceTotal()) < 1e-6f ? ScaleRest
+                    : Mask(curScale, (weight == 0 ? ScaleRest : Vector3.LerpUnclamped(ScaleRest, SourceScale(), weight)), ScaleAxis);
+                if (!FloatBits.Same(nextScale, curScale)) t.localScale = nextScale;
             }
             if (Kind == ConstraintKind.Rotation || Kind == ConstraintKind.Parent || Kind == ConstraintKind.Aim || Kind == ConstraintKind.LookAt)
             {
+                var curRot = t.localRotation;
+                Quaternion nextRaw;
                 if (Mathf.Abs(SourceTotal()) < 1e-6f)
-                { t.localRotation = Quaternion.Euler(RotationRest); return; }
-                var candidate = Kind == ConstraintKind.Aim || Kind == ConstraintKind.LookAt ? SourceAim() : SourceRotation(Kind == ConstraintKind.Parent);
-                candidate = QuaternionMath.LerpUnclamped(Quaternion.Euler(RotationRest), candidate, weight);
-                var axes = Kind == ConstraintKind.LookAt ? (Axis)7 : RotationAxis;
-                var angles = Quaternion.ToEulerRad(candidate) * Mathf.Rad2Deg;
-                var current = Quaternion.ToEulerRad(t.localRotation) * Mathf.Rad2Deg;
-                t.localRotation = Quaternion.Euler(Mask(current, angles, axes));
+                {
+                    nextRaw = Quaternion.Euler(RotationRest);
+                }
+                else
+                {
+                    var candidate = Kind == ConstraintKind.Aim || Kind == ConstraintKind.LookAt ? SourceAim() : SourceRotation(Kind == ConstraintKind.Parent);
+                    candidate = QuaternionMath.LerpUnclamped(Quaternion.Euler(RotationRest), candidate, weight);
+                    var axes = Kind == ConstraintKind.LookAt ? (Axis)7 : RotationAxis;
+                    var angles = Quaternion.ToEulerRad(candidate) * Mathf.Rad2Deg;
+                    var current = Quaternion.ToEulerRad(curRot) * Mathf.Rad2Deg;
+                    nextRaw = Quaternion.Euler(Mask(current, angles, axes));
+                }
+                var normalized = Transform.NormalizeParentingRotation(nextRaw);
+                if (!AnimationBindings.SameQuat(normalized, curRot)) t.localRotation = nextRaw;
             }
         }
 

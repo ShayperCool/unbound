@@ -24,7 +24,7 @@ namespace Unbound.Runtime
             if (!s_Constraints.Contains(data)) s_Constraints.Add(data);
         }
         internal static void Remove(ConstraintData data) => s_Constraints.Remove(data);
-        static void Update()
+        internal static void Update()
         {
             if (s_Constraints.Count == 0) return;
             try

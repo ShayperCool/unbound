@@ -62,18 +62,22 @@ namespace Unbound.Runtime
     /// <summary>A float, vector or color property read and written through accessors.</summary>
     internal sealed class AccessorGroup : PropertyGroup
     {
+        internal enum ValueKind : byte { Float, Bool, Int }
+
         readonly Func<Vector4> m_Get;
         readonly Action<Vector4> m_Set;
+        readonly ValueKind m_Kind;
         /// <summary>Written even when the value reads the same (the getter gives the default, not
         /// what was written: material channels).</summary>
         internal bool AlwaysWrite;
 
-        internal AccessorGroup(Object target, int width, Func<Vector4> get, Action<Vector4> set)
+        internal AccessorGroup(Object target, int width, Func<Vector4> get, Action<Vector4> set, ValueKind kind = ValueKind.Float)
         {
             Target = target;
             Width = width;
             m_Get = get;
             m_Set = set;
+            m_Kind = kind;
         }
 
         internal override void Read(float[] values, int offset)
@@ -85,9 +89,22 @@ namespace Unbound.Runtime
         internal override bool Write(float[] values, int offset)
         {
             var current = m_Get();
+            if (!AlwaysWrite)
+            {
+                if (m_Kind == ValueKind.Bool)
+                {
+                    bool nextBool = AnimationBindings.AnimatedBool(values[offset]);
+                    if (nextBool == (current.x != 0f)) return false;
+                }
+                else if (m_Kind == ValueKind.Int)
+                {
+                    int nextInt = (int)MathF.Floor(values[offset] + 0.5f);
+                    if (nextInt == (int)current.x) return false;
+                }
+            }
             var v = current;
             for (int i = 0; i < Width; i++) v[i] = values[offset + i];
-            if (!AlwaysWrite && v.x == current.x && v.y == current.y && v.z == current.z && v.w == current.w) return false;
+            if (!AlwaysWrite && m_Kind == ValueKind.Float && FloatBits.Same(v, current)) return false;
             m_Set(v);
             return true;
         }
@@ -142,7 +159,7 @@ namespace Unbound.Runtime
         {
             var cur = m_Transform.localPosition;
             float x = values[offset], y = values[offset + 1], z = values[offset + 2];
-            if (x == cur.x && y == cur.y && z == cur.z) return false;
+            if (FloatBits.Same(x, cur.x) && FloatBits.Same(y, cur.y) && FloatBits.Same(z, cur.z)) return false;
             m_Transform.localPosition = new Vector3(x, y, z);
             return true;
         }
@@ -175,10 +192,13 @@ namespace Unbound.Runtime
         {
             var cur = m_Transform.localRotation;
             float x = values[offset], y = values[offset + 1], z = values[offset + 2], w = values[offset + 3];
-            if (x == cur.x && y == cur.y && z == cur.z && w == cur.w) return false;
+            if (FloatBits.Same(x, cur.x) && FloatBits.Same(y, cur.y) && FloatBits.Same(z, cur.z) && FloatBits.Same(w, cur.w)) return false;
             float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
             if (m < 1e-6f) return true;
-            m_Transform.localRotation = new Quaternion(x / m, y / m, z / m, w / m);
+            var unit = new Quaternion(x / m, y / m, z / m, w / m);
+            var normalized = Transform.NormalizeParentingRotation(unit);
+            if (AnimationBindings.SameQuat(normalized, cur)) return false;
+            m_Transform.localRotation = unit;
             return true;
         }
     }
@@ -206,10 +226,11 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            var cur = m_Transform.localEulerAngles;
-            float x = values[offset], y = values[offset + 1], z = values[offset + 2];
-            if (x == cur.x && y == cur.y && z == cur.z) return false;
-            m_Transform.localRotation = Quaternion.Euler(x, y, z);
+            var cur = m_Transform.localRotation;
+            var raw = Quaternion.Euler(values[offset], values[offset + 1], values[offset + 2]);
+            var normalized = Transform.NormalizeParentingRotation(raw);
+            if (AnimationBindings.SameQuat(normalized, cur)) return false;
+            m_Transform.localRotation = raw;
             return true;
         }
     }
@@ -240,7 +261,7 @@ namespace Unbound.Runtime
         {
             var cur = m_Transform.localScale;
             float x = values[offset], y = values[offset + 1], z = values[offset + 2];
-            if (x == cur.x && y == cur.y && z == cur.z) return false;
+            if (FloatBits.Same(x, cur.x) && FloatBits.Same(y, cur.y) && FloatBits.Same(z, cur.z)) return false;
             m_Transform.localScale = new Vector3(x, y, z);
             return true;
         }
@@ -294,7 +315,7 @@ namespace Unbound.Runtime
         {
             var cur = Get();
             float x = values[offset], y = values[offset + 1];
-            if (x == cur.x && y == cur.y) return false;
+            if (FloatBits.Same(x, cur.x) && FloatBits.Same(y, cur.y)) return false;
             Set(new Vector2(x, y));
             return true;
         }
@@ -340,10 +361,9 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_GameObject.m_IsActive ? 1f : 0f;
-            float next = values[offset];
-            if (next == cur) return false;
-            m_GameObject.SetActive(AnimationBindings.AnimatedBool(next));
+            bool next = AnimationBindings.AnimatedBool(values[offset]);
+            if (next == m_GameObject.m_IsActive) return false;
+            m_GameObject.SetActive(next);
             return true;
         }
     }
@@ -358,10 +378,9 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_Behaviour.enabled ? 1f : 0f;
-            float next = values[offset];
-            if (next == cur) return false;
-            m_Behaviour.enabled = AnimationBindings.AnimatedBool(next);
+            bool next = AnimationBindings.AnimatedBool(values[offset]);
+            if (next == m_Behaviour.enabled) return false;
+            m_Behaviour.enabled = next;
             return true;
         }
     }
@@ -376,10 +395,9 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_Renderer.enabled ? 1f : 0f;
-            float next = values[offset];
-            if (next == cur) return false;
-            m_Renderer.enabled = AnimationBindings.AnimatedBool(next);
+            bool next = AnimationBindings.AnimatedBool(values[offset]);
+            if (next == m_Renderer.enabled) return false;
+            m_Renderer.enabled = next;
             return true;
         }
     }
@@ -394,10 +412,9 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_Collider.enabled ? 1f : 0f;
-            float next = values[offset];
-            if (next == cur) return false;
-            m_Collider.enabled = AnimationBindings.AnimatedBool(next);
+            bool next = AnimationBindings.AnimatedBool(values[offset]);
+            if (next == m_Collider.enabled) return false;
+            m_Collider.enabled = next;
             return true;
         }
     }
@@ -418,7 +435,7 @@ namespace Unbound.Runtime
         {
             var c = m_Renderer.color;
             float r = values[offset], g = values[offset + 1], b = values[offset + 2], a = values[offset + 3];
-            if (r == c.r && g == c.g && b == c.b && a == c.a) return false;
+            if (FloatBits.Same(r, c.r) && FloatBits.Same(g, c.g) && FloatBits.Same(b, c.b) && FloatBits.Same(a, c.a)) return false;
             m_Renderer.color = new Color(r, g, b, a);
             return true;
         }
@@ -440,7 +457,7 @@ namespace Unbound.Runtime
         {
             var s = m_Renderer.size;
             float x = values[offset], y = values[offset + 1];
-            if (x == s.x && y == s.y) return false;
+            if (FloatBits.Same(x, s.x) && FloatBits.Same(y, s.y)) return false;
             m_Renderer.size = new Vector2(x, y);
             return true;
         }
@@ -458,11 +475,11 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = (m_FlipY ? m_Renderer.flipY : m_Renderer.flipX) ? 1f : 0f;
-            float next = values[offset];
+            bool cur = m_FlipY ? m_Renderer.flipY : m_Renderer.flipX;
+            bool next = AnimationBindings.AnimatedBool(values[offset]);
             if (next == cur) return false;
-            if (m_FlipY) m_Renderer.flipY = AnimationBindings.AnimatedBool(next);
-            else m_Renderer.flipX = AnimationBindings.AnimatedBool(next);
+            if (m_FlipY) m_Renderer.flipY = next;
+            else m_Renderer.flipX = next;
             return true;
         }
     }
@@ -503,16 +520,28 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = ReadVal();
             float next = values[offset];
-            if (next == cur) return false;
             switch (m_Kind)
             {
-                case Kind.Alpha: m_Group.alpha = next; break;
-                case Kind.Interactable: m_Group.interactable = AnimationBindings.AnimatedBool(next); break;
-                default: m_Group.blocksRaycasts = AnimationBindings.AnimatedBool(next); break;
+                case Kind.Alpha:
+                    if (FloatBits.Same(next, m_Group.alpha)) return false;
+                    m_Group.alpha = next;
+                    return true;
+                case Kind.Interactable:
+                {
+                    bool nextBool = AnimationBindings.AnimatedBool(next);
+                    if (nextBool == m_Group.interactable) return false;
+                    m_Group.interactable = nextBool;
+                    return true;
+                }
+                default:
+                {
+                    bool nextBool = AnimationBindings.AnimatedBool(next);
+                    if (nextBool == m_Group.blocksRaycasts) return false;
+                    m_Group.blocksRaycasts = nextBool;
+                    return true;
+                }
             }
-            return true;
         }
     }
 
@@ -556,10 +585,10 @@ namespace Unbound.Runtime
         internal override bool Write(float[] values, int offset)
         {
             int i = Index();
-            float cur = i >= 0 ? m_Skinned.GetBlendShapeWeight(i) : 0f;
+            if (i < 0) return false;
             float next = values[offset];
-            if (next == cur) return false;
-            if (i >= 0) m_Skinned.SetBlendShapeWeight(i, next);
+            if (FloatBits.Same(next, m_Skinned.GetBlendShapeWeight(i))) return false;
+            m_Skinned.SetBlendShapeWeight(i, next);
             return true;
         }
     }
@@ -574,10 +603,9 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_Renderer.sortingOrder;
-            float next = values[offset];
-            if (next == cur) return false;
-            m_Renderer.sortingOrder = (int)Math.Floor(next + 0.5f);
+            int next = (int)Math.Floor(values[offset] + 0.5f);
+            if (next == m_Renderer.sortingOrder) return false;
+            m_Renderer.sortingOrder = next;
             return true;
         }
     }
@@ -600,11 +628,16 @@ namespace Unbound.Runtime
 
         internal override bool Write(float[] values, int offset)
         {
-            float cur = m_IsActive ? (m_Constraint.constraintActive ? 1f : 0f) : m_Constraint.weight;
             float next = values[offset];
-            if (next == cur) return false;
-            if (m_IsActive) m_Constraint.constraintActive = AnimationBindings.AnimatedBool(next);
-            else m_Constraint.weight = next;
+            if (m_IsActive)
+            {
+                bool nextBool = AnimationBindings.AnimatedBool(next);
+                if (nextBool == m_Constraint.constraintActive) return false;
+                m_Constraint.constraintActive = nextBool;
+                return true;
+            }
+            if (FloatBits.Same(next, m_Constraint.weight)) return false;
+            m_Constraint.weight = next;
             return true;
         }
     }
@@ -667,16 +700,22 @@ namespace Unbound.Runtime
             if (m_Channel < 0)
             {
                 if (!attached && block.m_Values.TryGetValue(m_PropertyId, out var existing) && existing is float f
-                    && BitConverter.SingleToInt32Bits(f) == BitConverter.SingleToInt32Bits(v))
+                    && FloatBits.Same(f, v))
                     return true;
                 block.SetFloat(m_PropertyId, v);
                 m_Renderer.Dirty();
                 return true;
             }
-            var cur = block.GetVector(m_PropertyId);
-            if (!attached && block.m_Values.TryGetValue(m_PropertyId, out var existingVec) && existingVec is Vector4
-                && BitConverter.SingleToInt32Bits(cur[m_Channel]) == BitConverter.SingleToInt32Bits(v))
-                return true;
+            Vector4 cur;
+            if (block.m_Values.TryGetValue(m_PropertyId, out var existingVec) && existingVec is Vector4 vec)
+            {
+                if (!attached && FloatBits.Same(vec[m_Channel], v)) return true;
+                cur = vec;
+            }
+            else
+            {
+                cur = block.GetVector(m_PropertyId);
+            }
             cur[m_Channel] = v;
             block.SetVector(m_PropertyId, cur);
             m_Renderer.Dirty();
@@ -712,6 +751,8 @@ namespace Unbound.Runtime
         /// <summary>The clip whose curve made a channel for a controller playable's parameter (its
         /// player is being made while the channel is bound): see <see cref="PlayableValue"/>.</summary>
         internal AnimationClip MadeBy;
+        AnimatorPlayer m_OwnPlayer;
+        int m_OwnIndex = -1;
         AnimatorPlayer m_FedPlayer;
         int m_FedEpoch = -1;
         int m_FedOverride;
@@ -726,8 +767,26 @@ namespace Unbound.Runtime
             OwnDriven = ownDriven;
         }
 
-        internal override void Read(float[] values, int offset) =>
-            values[offset] = OwnDriven ? m_Animator.GetParameterAsFloat(Name) : PlayableValue();
+        int OwnParameterIndex(out AnimatorPlayer player)
+        {
+            player = m_Animator.EnsurePlayer();
+            if (player == null) return -1;
+            if (ReferenceEquals(player, m_OwnPlayer)) return m_OwnIndex;
+            m_OwnPlayer = player;
+            m_OwnIndex = player.ParameterIndex(Name);
+            return m_OwnIndex;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            if (OwnDriven)
+            {
+                int i = OwnParameterIndex(out var player);
+                values[offset] = i >= 0 ? player.GetAsFloat(i) : 0f;
+                return;
+            }
+            values[offset] = PlayableValue();
+        }
 
         /// <summary>The own parameter, as the accessor wrote it (only when the value changes). A
         /// controller playable's parameter is never written from the channel: the channel holds the
@@ -735,9 +794,12 @@ namespace Unbound.Runtime
         /// writes), not its controller's own sample.</summary>
         internal override bool Write(float[] values, int offset)
         {
+            if (!OwnDriven) return false;
+            int i = OwnParameterIndex(out var player);
+            if (i < 0) return false;
             float v = values[offset];
-            if (!OwnDriven || v == m_Animator.GetParameterAsFloat(Name)) return false;
-            m_Animator.SetParameterFromCurve(Name, v);
+            if (FloatBits.Same(v, player.GetAsFloat(i))) return false;
+            player.SetFromCurve(i, v);
             return true;
         }
 
@@ -1250,7 +1312,7 @@ namespace Unbound.Runtime
                     case CompiledKind.Float:
                     {
                         float cur = c.GetFloat(Target);
-                        if (cur.Equals(v)) return false;
+                        if (FloatBits.Same(cur, v)) return false;
                         c.SetFloat(Target, v);
                         return true;
                     }
@@ -1264,7 +1326,7 @@ namespace Unbound.Runtime
                     case CompiledKind.Double:
                     {
                         double next = (double)v;
-                        if (c.GetDouble(Target).Equals(next)) return false;
+                        if (BitConverter.DoubleToInt64Bits(c.GetDouble(Target)) == BitConverter.DoubleToInt64Bits(next)) return false;
                         c.SetDouble(Target, next);
                         return true;
                     }
@@ -1359,6 +1421,12 @@ namespace Unbound.Runtime
         /// the Unity 6000.0.71f1 Editor, tests/projects/animpartial bools, legacy.bools).</summary>
         internal static bool AnimatedBool(float v) => v < -BoolThreshold || v > BoolThreshold;
 
+        internal static bool SameQuat(Quaternion a, Quaternion b) =>
+            FloatBits.Same(a.x, b.x) && FloatBits.Same(a.y, b.y) && FloatBits.Same(a.z, b.z) && FloatBits.Same(a.w, b.w);
+
+        internal static Quaternion NormalizedForSetLocalPosRot(Quaternion q) =>
+            Compat.TransformLocalPoseMatrixMeasured ? Transform.NormalizeParentingRotation(q) : QuaternionMath.Normalize(q);
+
         const float BoolThreshold = 0.001f;
 
         static int[] NewMinusOnes(int n)
@@ -1409,6 +1477,7 @@ namespace Unbound.Runtime
             return curve >= 0 && curve < m_HumanChannels.Length ? m_HumanChannels[curve] : -1;
         }
         readonly Dictionary<(Object, string), PropertyGroup> m_Index = new Dictionary<(Object, string), PropertyGroup>(IdentityKeyComparer<Object>.Instance);
+        Dictionary<(Object, string), ParameterCurveGroup> m_ParameterGroups;
         readonly Dictionary<AnimationClip, BoundClip> m_Clips = new Dictionary<AnimationClip, BoundClip>();
 
         /// <summary>The bound properties by target and key.</summary>
@@ -1436,6 +1505,10 @@ namespace Unbound.Runtime
                     break;
                 }
             m_Index[key] = group;
+            if (old is ParameterCurveGroup oldParam && m_ParameterGroups != null)
+                m_ParameterGroups.Remove((oldParam.Target, oldParam.Name));
+            if (group is ParameterCurveGroup newParam)
+                (m_ParameterGroups ??= new Dictionary<(Object, string), ParameterCurveGroup>(IdentityKeyComparer<Object>.Instance))[(key.Item1, newParam.Name)] = newParam;
             if (group is SkeletonGroup skeleton) Skeleton = skeleton.Skeleton;
             ClipEpoch++;
         }
@@ -1755,7 +1828,12 @@ namespace Unbound.Runtime
                     if (!create) return -1;
                     group = spec.Factory();
                     if (group == null) return -1;
-                    if (group is ParameterCurveGroup parameter) parameter.Bindings = this;
+                    if (group is ParameterCurveGroup parameter)
+                    {
+                        parameter.Bindings = this;
+                        (m_ParameterGroups ??= new Dictionary<(Object, string), ParameterCurveGroup>(IdentityKeyComparer<Object>.Instance))
+                            [(spec.Target, parameter.Name)] = parameter;
+                    }
                     if (group is SkeletonGroup skeleton) Skeleton = skeleton.Skeleton;
                     else group.Transform ??= (spec.Target as Component)?.transform ?? (spec.Target as GameObject)?.transform;
                     Add(group);
@@ -1915,13 +1993,10 @@ namespace Unbound.Runtime
         /// animated by clips): as before, any curve of the name bound here while the Animator's own
         /// controller has that float. A channel bound only for a controller playable's parameter
         /// does not count.</summary>
-        internal bool AnimatesParameter(Animator animator, string name)
-        {
-            foreach (var pair in m_Index)
-                if (ReferenceEquals(pair.Key.Item1, animator) && pair.Key.Item2 == "param:" + name && pair.Value is ParameterCurveGroup { OwnDriven: true })
-                    return true;
-            return false;
-        }
+        internal bool AnimatesParameter(Animator animator, string name) =>
+            m_ParameterGroups != null && name != null
+            && m_ParameterGroups.TryGetValue((animator, name), out var group)
+            && group.OwnDriven;
 
         /// <summary>Whether the clips of <paramref name="player"/>'s controller (after overrides),
         /// as bound here, feed <paramref name="channel"/>.</summary>
@@ -1945,14 +2020,17 @@ namespace Unbound.Runtime
         /// <summary>The parameter channel of <paramref name="name"/> on <paramref name="animator"/>
         /// bound here, or null.</summary>
         internal ParameterCurveGroup ParameterChannel(Animator animator, string name) =>
-            m_Index.TryGetValue((animator, "param:" + name), out var group) ? group as ParameterCurveGroup : null;
+            m_ParameterGroups != null && name != null
+            && m_ParameterGroups.TryGetValue((animator, name), out var group)
+                ? group : null;
 
         /// <summary>Whether a curve of one of <paramref name="player"/>'s own clips drives its float
         /// parameter <paramref name="name"/> on <paramref name="animator"/> (a controller playable's
         /// IsParameterControlledByCurve). Curves of other playables' clips do not count.</summary>
         internal bool FeedsParameter(AnimatorPlayer player, Animator animator, string name) =>
-            m_Index.TryGetValue((animator, "param:" + name), out var group) && group is ParameterCurveGroup parameter
-            && parameter.FedIndex(player) >= 0;
+            m_ParameterGroups != null && name != null
+            && m_ParameterGroups.TryGetValue((animator, name), out var group)
+            && group.FedIndex(player) >= 0;
     }
 
     /// <summary>A clip's curves mapped to channels of one AnimationBindings (-1: not bound).</summary>
@@ -2166,7 +2244,8 @@ namespace Unbound.Runtime
                 bool isStepped = Stepped != null && Stepped[i];
                 var seg = isStepped ? null : curve.EnsureSegments();
 
-                // Constant curve with ClampForever wrap modes: constant for every finite time.
+                // Constant curve: sampled constant, 0/1-key curve (constant for every time regardless of wrap mode),
+                // or multi-key constant curve with ClampForever wrap modes.
                 if (!isStepped)
                 {
                     if (curve.Sampled != null && curve.Sampled.Times == null && curve.Sampled.Samples == null)
@@ -2179,6 +2258,20 @@ namespace Unbound.Runtime
                         {
                             if (!seen.Add(ch)) hasDup = true;
                             (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, curve.Sampled.Constant));
+                        }
+                        continue;
+                    }
+                    if (curve.Sampled == null && curve.Curve != null && curve.Curve.length <= 1)
+                    {
+                        float constVal = curve.Curve.length == 1 ? curve.Curve[0].value : 0f;
+                        if (goalSlot != NoSlot)
+                        {
+                            (goalConstants ??= new List<GoalConstantOp>()).Add(new GoalConstantOp(goalSlot, constVal));
+                        }
+                        else
+                        {
+                            if (!seen.Add(ch)) hasDup = true;
+                            (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, constVal));
                         }
                         continue;
                     }
@@ -2794,13 +2887,13 @@ namespace Unbound.Runtime
                 case "far clip plane":
                     return Make(cam, "farClipPlane", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.farClipPlane, 0f, 0f, 0f), v => cam.farClipPlane = v.x));
                 case "orthographic":
-                    return Make(cam, "orthographic", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.orthographic ? 1f : 0f, 0f, 0f, 0f), v => cam.orthographic = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(cam, "orthographic", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.orthographic ? 1f : 0f, 0f, 0f, 0f), v => cam.orthographic = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "m_HDR":
-                    return Make(cam, "allowHDR", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.allowHDR ? 1f : 0f, 0f, 0f, 0f), v => cam.allowHDR = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(cam, "allowHDR", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.allowHDR ? 1f : 0f, 0f, 0f, 0f), v => cam.allowHDR = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "m_ForceIntoRT":
-                    return Make(cam, "forceIntoRT", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.forceIntoRenderTexture ? 1f : 0f, 0f, 0f, 0f), v => cam.forceIntoRenderTexture = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(cam, "forceIntoRT", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.forceIntoRenderTexture ? 1f : 0f, 0f, 0f, 0f), v => cam.forceIntoRenderTexture = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "m_OcclusionCulling":
-                    return Make(cam, "occlusionCulling", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.useOcclusionCulling ? 1f : 0f, 0f, 0f, 0f), v => cam.useOcclusionCulling = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(cam, "occlusionCulling", 0, () => new AccessorGroup(cam, 1, () => new Vector4(cam.useOcclusionCulling ? 1f : 0f, 0f, 0f, 0f), v => cam.useOcclusionCulling = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 default:
                     return default;
             }
@@ -2815,15 +2908,15 @@ namespace Unbound.Runtime
                 case "m_Pitch":
                     return Make(audio, "pitch", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.pitch, 0f, 0f, 0f), v => audio.pitch = v.x));
                 case "Loop":
-                    return Make(audio, "loop", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.loop ? 1f : 0f, 0f, 0f, 0f), v => audio.loop = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "loop", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.loop ? 1f : 0f, 0f, 0f, 0f), v => audio.loop = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "Mute":
-                    return Make(audio, "mute", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.mute ? 1f : 0f, 0f, 0f, 0f), v => audio.mute = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "mute", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.mute ? 1f : 0f, 0f, 0f, 0f), v => audio.mute = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "Spatialize":
-                    return Make(audio, "spatialize", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatialize ? 1f : 0f, 0f, 0f, 0f), v => audio.spatialize = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "spatialize", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatialize ? 1f : 0f, 0f, 0f, 0f), v => audio.spatialize = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "SpatializePostEffects":
-                    return Make(audio, "spatializePostEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatializePostEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.spatializePostEffects = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "spatializePostEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.spatializePostEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.spatializePostEffects = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "Priority":
-                    return Make(audio, "priority", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.priority, 0f, 0f, 0f), v => audio.priority = (int)MathF.Floor(v.x + 0.5f)));
+                    return Make(audio, "priority", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.priority, 0f, 0f, 0f), v => audio.priority = (int)MathF.Floor(v.x + 0.5f), AccessorGroup.ValueKind.Int));
                 case "DopplerLevel":
                     return Make(audio, "dopplerLevel", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.dopplerLevel, 0f, 0f, 0f), v => audio.dopplerLevel = v.x));
                 case "MinDistance":
@@ -2833,11 +2926,11 @@ namespace Unbound.Runtime
                 case "Pan2D":
                     return Make(audio, "pan2D", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.panStereo, 0f, 0f, 0f), v => audio.panStereo = v.x));
                 case "BypassEffects":
-                    return Make(audio, "bypassEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassEffects = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "bypassEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassEffects = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "BypassListenerEffects":
-                    return Make(audio, "bypassListenerEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassListenerEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassListenerEffects = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "bypassListenerEffects", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassListenerEffects ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassListenerEffects = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 case "BypassReverbZones":
-                    return Make(audio, "bypassReverbZones", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassReverbZones ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassReverbZones = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(audio, "bypassReverbZones", 0, () => new AccessorGroup(audio, 1, () => new Vector4(audio.bypassReverbZones ? 1f : 0f, 0f, 0f, 0f), v => audio.bypassReverbZones = AnimationBindings.AnimatedBool(v.x), AccessorGroup.ValueKind.Bool));
                 default:
                     return default;
             }

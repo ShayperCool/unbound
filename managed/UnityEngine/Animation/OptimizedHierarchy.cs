@@ -126,8 +126,14 @@ namespace Unbound.Runtime
                 var t = m_Exposed[i];
                 if (t == null || streamOwned != null && streamOwned.Contains(t)) continue;
                 var x = m_Global.X[m_ExposedNode[i]];
-                t.SetLocalPositionAndRotation(new Vector3(x.t.x, x.t.y, x.t.z), AnimatorHuman.Rotation(x.q));
-                t.localScale = new Vector3(x.s.x, x.s.y, x.s.z);
+                var pos = new Vector3(x.t.x, x.t.y, x.t.z);
+                var rawRot = AnimatorHuman.Rotation(x.q);
+                var normRot = AnimationBindings.NormalizedForSetLocalPosRot(rawRot);
+                if (!FloatBits.Same(pos, t.localPosition) || !AnimationBindings.SameQuat(normRot, t.localRotation))
+                    t.SetLocalPositionAndRotation(pos, rawRot);
+                var scale = new Vector3(x.s.x, x.s.y, x.s.z);
+                if (!FloatBits.Same(scale, t.localScale))
+                    t.localScale = scale;
             }
         }
     }
@@ -171,7 +177,8 @@ namespace Unbound.Runtime
             }
         }
 
-        static bool Same(in F4 a, in F4 b) => a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+        static bool Same(in F4 a, in F4 b) =>
+            FloatBits.Same(a.x, b.x) && FloatBits.Same(a.y, b.y) && FloatBits.Same(a.z, b.z) && FloatBits.Same(a.w, b.w);
 
         static void Put(float[] values, int offset, F4 v)
         {

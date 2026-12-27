@@ -511,12 +511,14 @@ namespace Unbound.Runtime.Humanoid
             return s_LayerArguments[layer];
         }
 
+        static readonly Type[] s_IntParamTypes = { typeof(int) };
+
         void SendOnAnimatorIK(System.Collections.Generic.List<MonoBehaviour> behaviours, object[] args)
         {
             foreach (var behaviour in behaviours)
             {
                 if (behaviour == null || (Compat.DestroyPhasesMeasured && !behaviour.IsActiveAndEnabledNoThrow)) continue;
-                var method = s_OnAnimatorIK.GetOrAdd(behaviour.GetType(), type => ScriptMessages.Find(type, "OnAnimatorIK", new[] { typeof(int) }));
+                var method = s_OnAnimatorIK.GetOrAdd(behaviour.GetType(), static type => ScriptMessages.Find(type, "OnAnimatorIK", s_IntParamTypes));
                 if (method == null) continue;
                 try
                 {
@@ -530,6 +532,9 @@ namespace Unbound.Runtime.Humanoid
         }
 
         bool[] m_Nodes;
+
+        static bool SameF4(in F4 a, in F4 b) =>
+            FloatBits.Same(a.x, b.x) && FloatBits.Same(a.y, b.y) && FloatBits.Same(a.z, b.z) && FloatBits.Same(a.w, b.w);
 
         /// <summary>The bound transforms below the root take the pose's local positions and rotations
         /// (the skeleton's nodes, for an Animator without its transform hierarchy).</summary>
@@ -548,17 +553,25 @@ namespace Unbound.Runtime.Humanoid
                     var x = m_AvatarPose.X[i];
                     var q = Rotation(x.q);
                     x.q = new F4(q.x, q.y, q.z, q.w);
+                    var before = skeleton.Local(i);
+                    if (SameF4(x.t, before.t) && SameF4(x.q, before.q) && SameF4(x.s, before.s)) continue;
                     skeleton.SetLocal(i, x);
                 }
                 skeleton.Apply();
                 return;
             }
+            Transform.SyncJobs();
             for (int i = 1; i < m_Bound.Length; i++)
             {
                 var t = m_Bound[i];
                 if (t == null) continue;
                 var x = m_AvatarPose.X[i];
-                t.SetLocalPositionAndRotation(new Vector3(x.t.x, x.t.y, x.t.z), Rotation(x.q));
+                var pos = new Vector3(x.t.x, x.t.y, x.t.z);
+                var rawRot = Rotation(x.q);
+                var normRot = AnimationBindings.NormalizedForSetLocalPosRot(rawRot);
+                if (FloatBits.Same(pos, t.GetLocalPosition()) && AnimationBindings.SameQuat(normRot, t.m_LocalRotation))
+                    continue;
+                t.SetLocalPositionAndRotation(pos, rawRot);
             }
         }
 

@@ -142,12 +142,12 @@ namespace Unbound.Runtime
             pose.Total += weight;
             var clip = bound.Clip;
             float phase = loopPose ? clip.LoopPosePhase(time) : -1f;
-            if (mask == null && reference == null && phase < 0f && !rawQuaternions && float.IsFinite(time))
+            if (mask == null && reference == null && phase < 0f && float.IsFinite(time))
             {
                 var plan = bound.GetSamplePlan(goals?.Slots(bound));
                 if (plan.CanUseFastPath)
                 {
-                    SampleFast(bound, plan, time, weight, pose, wasEmpty && !plan.HasDuplicateChannels, goals);
+                    SampleFast(bound, plan, time, weight, pose, wasEmpty && !plan.HasDuplicateChannels, rawQuaternions, goals);
                     SampleObjectCurves(bound, clip, time, weight, pose, objectMask);
                     return;
                 }
@@ -225,7 +225,7 @@ namespace Unbound.Runtime
         }
 
         static void SampleFast(BoundClip bound, BoundClip.CompiledSamplePlan plan, float time, float weight, AnimationPose pose, bool directWrite,
-            Unbound.Runtime.Humanoid.HumanStateGoals goals = null)
+            bool rawQuaternions = false, Unbound.Runtime.Humanoid.HumanStateGoals goals = null)
         {
             var cursors = bound.PlanCursors;
             if (cursors == null || cursors.Length < plan.CursorCount)
@@ -314,14 +314,14 @@ namespace Unbound.Runtime
                 }
                 float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
                 if (m < 1e-6f) continue;
-                x /= m; y /= m; z /= m; w /= m;
+                if (!rawQuaternions) { x /= m; y /= m; z /= m; w /= m; }
                 int ch = op.Ch0;
                 if (unitDirect)
                 {
-                    poseVal[ch] = x; poseWt[ch] = 1f;
-                    poseVal[ch + 1] = y; poseWt[ch + 1] = 1f;
-                    poseVal[ch + 2] = z; poseWt[ch + 2] = 1f;
-                    poseVal[ch + 3] = w; poseWt[ch + 3] = 1f;
+                    poseVal[ch] = 0f + x; poseWt[ch] = 1f;
+                    poseVal[ch + 1] = 0f + y; poseWt[ch + 1] = 1f;
+                    poseVal[ch + 2] = 0f + z; poseWt[ch + 2] = 1f;
+                    poseVal[ch + 3] = 0f + w; poseWt[ch + 3] = 1f;
                 }
                 else
                 {
@@ -988,7 +988,7 @@ namespace Unbound.Runtime
                             float x = wx > 0f ? (wx == 1f ? v0[p] : (wx > 1f ? v0[p] / wx : v0[p] + (1f - wx) * defaults[p])) : cur.x;
                             float y = wy > 0f ? (wy == 1f ? v0[p + 1] : (wy > 1f ? v0[p + 1] / wy : v0[p + 1] + (1f - wy) * defaults[p + 1])) : cur.y;
                             float z = wz > 0f ? (wz == 1f ? v0[p + 2] : (wz > 1f ? v0[p + 2] / wz : v0[p + 2] + (1f - wz) * defaults[p + 2])) : cur.z;
-                            if (x != cur.x || y != cur.y || z != cur.z)
+                            if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z))
                             {
                                 if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
                                 {
@@ -1029,10 +1029,14 @@ namespace Unbound.Runtime
                                     x /= m; y /= m; z /= m; qw /= m;
                                 }
                                 var cur = t.m_LocalRotation;
-                                if (x != cur.x || y != cur.y || z != cur.z || qw != cur.w)
+                                if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z) || !FloatBits.Same(qw, cur.w))
                                 {
-                                    t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x, y, z, qw));
-                                    changed = true;
+                                    var normalized = Transform.NormalizeParentingRotation(new Quaternion(x, y, z, qw));
+                                    if (!AnimationBindings.SameQuat(normalized, cur))
+                                    {
+                                        t.m_LocalRotation = normalized;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -1048,7 +1052,7 @@ namespace Unbound.Runtime
                             float x = wx > 0f ? (wx == 1f ? v0[sc] : (wx > 1f ? v0[sc] / wx : v0[sc] + (1f - wx) * defaults[sc])) : cur.x;
                             float y = wy > 0f ? (wy == 1f ? v0[sc + 1] : (wy > 1f ? v0[sc + 1] / wy : v0[sc + 1] + (1f - wy) * defaults[sc + 1])) : cur.y;
                             float z = wz > 0f ? (wz == 1f ? v0[sc + 2] : (wz > 1f ? v0[sc + 2] / wz : v0[sc + 2] + (1f - wz) * defaults[sc + 2])) : cur.z;
-                            if (x != cur.x || y != cur.y || z != cur.z)
+                            if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z))
                             {
                                 if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
                                 {
@@ -1302,15 +1306,32 @@ namespace Unbound.Runtime
                     }
                 }
                 // The additive states' channels start from the blend or the current value.
-                foreach (var (pose, _) in additives)
+                if (additives.Count > 0)
+                {
+                    foreach (var (pose, _) in additives)
+                        for (int c = 0; c < n; c++)
+                            if (pose.Weight[c] > 0f && b.FloatOwner[c] is { IsTransformTrs: true } trs)
+                                for (int i = 0; i < trs.Width; i++) s.Touched[trs.First + i] = true;
+                    ReadCurrent(b, s);
                     for (int c = 0; c < n; c++)
-                        if (pose.Weight[c] > 0f && b.FloatOwner[c] is { IsTransformTrs: true } trs)
-                            for (int i = 0; i < trs.Width; i++) s.Touched[trs.First + i] = true;
-                ReadCurrent(b, s);
-                for (int c = 0; c < n; c++)
-                    if (s.Touched[c] && !s.Blended[c]) s.Result[c] = s.Current[c];
-                foreach (var (pose, weight) in additives) AddLegacyAdditive(b, s, pose, weight);
-                Write(b, s);
+                        if (s.Touched[c] && !s.Blended[c]) s.Result[c] = s.Current[c];
+                    foreach (var (pose, weight) in additives) AddLegacyAdditive(b, s, pose, weight);
+                    Write(b, s);
+                }
+                else
+                {
+                    var plan = b.GetWritePlan();
+                    if (plan.HasReentrantGroups)
+                    {
+                        ReadCurrentPartialOtherGroups(b, s, n, skipTransforms: false, rootDuringCull: null);
+                        Write(b, s);
+                    }
+                    else
+                    {
+                        WriteComposed(b, s.Result, s.Touched, n, s.Objects, s.ObjectTouched, b.ObjectCount,
+                            skipRoot: null, skipTransforms: false, rootDuringCull: null, scripts: null, currentSnapshot: null);
+                    }
+                }
             }
             finally
             {
@@ -1399,7 +1420,12 @@ namespace Unbound.Runtime
                     bool rotWritten = rot >= 0 && rot + 3 < stream.FloatCount && stream.Animated[rot];
                     bool eulerWritten = euler >= 0 && euler + 2 < stream.FloatCount
                         && (stream.Animated[euler] || stream.Animated[euler + 1] || stream.Animated[euler + 2]);
-                    if (!rotWritten && eulerWritten) root.localRotation = stream.RootPoseRotation;
+                    if (!rotWritten && eulerWritten)
+                    {
+                        var normalized = Transform.NormalizeParentingRotation(stream.RootPoseRotation);
+                        if (!AnimationBindings.SameQuat(normalized, root.localRotation))
+                            root.localRotation = stream.RootPoseRotation;
+                    }
                 }
             }
         }
@@ -1479,23 +1505,76 @@ namespace Unbound.Runtime
             if (rootGroups.Length == 0) return;
             if (skipTransforms) return; // onlyRoot is a Transform, skipped when skipTransforms is set
             bool anyGroup = false;
+            bool anyPartial = false;
             for (int k = 0; k < rootGroups.Length; k++)
             {
                 var g = rootGroups[k];
                 if (!g.Alive) continue;
                 if (g.IsObject)
                 {
-                    if (g.First < m && objectAnimated[g.First]) { anyGroup = true; break; }
+                    if (g.First < m && objectAnimated[g.First]) anyGroup = true;
                 }
                 else
                 {
                     int end = Math.Min(g.First + g.Width, n);
+                    bool any = false, all = end == g.First + g.Width;
                     for (int c = g.First; c < end; c++)
-                        if (animated[c]) { anyGroup = true; break; }
-                    if (anyGroup) break;
+                    {
+                        if (animated[c]) any = true;
+                        else all = false;
+                    }
+                    if (any)
+                    {
+                        anyGroup = true;
+                        if (!all) anyPartial = true;
+                    }
                 }
             }
             if (!anyGroup) return;
+            if (!anyPartial || !(onlyRoot is RectTransform) || rootGroups.Length == 1)
+            {
+                using var physics = AnimatedPhysicsWrites.Begin(b.Owner);
+                for (int k = 0; k < rootGroups.Length; k++)
+                {
+                    var g = rootGroups[k];
+                    if (!g.Alive) continue;
+                    try
+                    {
+                        if (g.IsObject)
+                        {
+                            if (g.First >= m || !objectAnimated[g.First]) continue;
+                            g.WriteObject(objects[g.First]);
+                        }
+                        else
+                        {
+                            int first = g.First, width = g.Width;
+                            int end = Math.Min(first + width, n);
+                            bool any = false, all = end == first + width;
+                            for (int c = first; c < end; c++)
+                            {
+                                if (animated[c]) any = true;
+                                else all = false;
+                            }
+                            if (!any) continue;
+                            if (all)
+                            {
+                                g.Write(values, first);
+                            }
+                            else
+                            {
+                                var buf = t_PartialScratch;
+                                if (buf == null || buf.Length < width) t_PartialScratch = buf = new float[Math.Max(width, 4)];
+                                g.Read(buf, 0);
+                                for (int c = first; c < end; c++)
+                                    if (animated[c]) buf[c - first] = values[c];
+                                g.Write(buf, 0);
+                            }
+                        }
+                    }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                return;
+            }
             var s = Rent(b);
             try
             {
@@ -1667,7 +1746,7 @@ namespace Unbound.Runtime
                                 float x = t0 ? values[p] : cur.x;
                                 float y = t1 ? values[p + 1] : cur.y;
                                 float z = t2 ? values[p + 2] : cur.z;
-                                if (x != cur.x || y != cur.y || z != cur.z)
+                                if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z))
                                 {
                                     if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
                                     {
@@ -1694,14 +1773,18 @@ namespace Unbound.Runtime
                                 float y = t1 ? values[r + 1] : cur.y;
                                 float z = t2 ? values[r + 2] : cur.z;
                                 float w = t3 ? values[r + 3] : cur.w;
-                                if (x != cur.x || y != cur.y || z != cur.z || w != cur.w)
+                                if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z) || !FloatBits.Same(w, cur.w))
                                 {
                                     float m2 = x * x + y * y + z * z + w * w;
                                     if (m2 >= 1e-12f)
                                     {
                                         float inv = MathF.Sqrt(m2);
-                                        t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x / inv, y / inv, z / inv, w / inv));
-                                        changed = true;
+                                        var normalized = Transform.NormalizeParentingRotation(new Quaternion(x / inv, y / inv, z / inv, w / inv));
+                                        if (!AnimationBindings.SameQuat(normalized, cur))
+                                        {
+                                            t.m_LocalRotation = normalized;
+                                            changed = true;
+                                        }
                                     }
                                 }
                             }
@@ -1717,7 +1800,7 @@ namespace Unbound.Runtime
                                 float x = t0 ? values[sc] : cur.x;
                                 float y = t1 ? values[sc + 1] : cur.y;
                                 float z = t2 ? values[sc + 2] : cur.z;
-                                if (x != cur.x || y != cur.y || z != cur.z)
+                                if (!FloatBits.Same(x, cur.x) || !FloatBits.Same(y, cur.y) || !FloatBits.Same(z, cur.z))
                                 {
                                     if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
                                     {
