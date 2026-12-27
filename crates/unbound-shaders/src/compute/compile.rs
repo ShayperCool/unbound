@@ -807,6 +807,9 @@ fn fit_kernel(
     crate::fit::promote_readonly_const_locals(&mut module);
     // Lower vector-condition integer/bool `select` for GLSL ES 3.00 / desktop GLSL < 4.50 parity.
     crate::fit::lower_nonfloat_vector_selects(&mut module);
+    // Spill loop-body statement results (e.g. `atomicCompareExchangeWeak`) referenced in
+    // `continuing` so Naga's GLSL backend never emits `continuing` before the result is named.
+    crate::fit::spill_loop_continuing_results(&mut module);
     // A safeguard: the kernel fitting inserts no types after their users today.
     crate::fit::order_types(&mut module);
     let info = naga::valid::Validator::new(

@@ -51,6 +51,8 @@ mod scopes;
 #[cfg(feature = "compile")]
 mod spirv;
 #[cfg(feature = "compile")]
+mod struct_methods;
+#[cfg(feature = "compile")]
 mod surface;
 pub mod targets;
 #[cfg(feature = "compile")]
@@ -69,7 +71,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 115;
+pub const FORMAT_VERSION: u32 = 116;
 
 /// Returns `true` for Unicode whitespace or UTF-8 BOM (`\u{FEFF}`).
 ///

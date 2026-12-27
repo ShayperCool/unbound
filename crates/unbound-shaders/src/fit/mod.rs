@@ -6,6 +6,7 @@
 //! renderer's already (Unity's projection puts render textures' rows bottom-up itself).
 mod bindings;
 mod const_locals;
+mod loop_continuing;
 mod parse;
 mod spirv_atomics;
 mod spirv_preprocess;
@@ -17,6 +18,7 @@ mod wgsl;
 
 pub(crate) use bindings::{loads_no_compared_texture, texture_dim, texture_property, uniform};
 pub(crate) use const_locals::promote_readonly_const_locals;
+pub(crate) use loop_continuing::spill_loop_continuing_results;
 pub(crate) use parse::{ClipSpace, parse};
 pub(crate) use spirv_preprocess::{
     Scanned, Stage, align_uniform_members, pad_array_elements, scan, strip_relaxed_precision,
@@ -503,6 +505,7 @@ pub(crate) fn fit(
         || -> Result<(String, String)> {
             promote_readonly_const_locals(&mut vertex);
             lower_nonfloat_vector_selects(&mut vertex);
+            spill_loop_continuing_results(&mut vertex);
             name_deep_expressions(&mut vertex);
             order_types(&mut vertex);
             to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")
@@ -510,6 +513,7 @@ pub(crate) fn fit(
         || -> Result<(String, String)> {
             promote_readonly_const_locals(&mut fragment);
             lower_nonfloat_vector_selects(&mut fragment);
+            spill_loop_continuing_results(&mut fragment);
             name_deep_expressions(&mut fragment);
             order_types(&mut fragment);
             to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program")

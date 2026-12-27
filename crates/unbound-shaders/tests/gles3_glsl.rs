@@ -486,3 +486,255 @@ fn bom_and_unsigned_int_compute_and_graphics_compile_to_wgsl_and_gles() {
     );
     assert!(!f_glsl.is_empty());
 }
+
+#[test]
+fn struct_methods_pragma_defines_and_interlocked_float_compile_to_wgsl_and_gles() {
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+
+    // 1. Compute shader combining HLSL struct member functions (self-referential, shadowed param
+    //    type, chained StructuredBuffer calls, groupshared array mutation) + `#pragma kernel`
+    //    macro defines + `unsigned int` reduction loop.
+    let compute_structs = ComputeProgram {
+        file: PathBuf::from("StructReduction.compute"),
+        source: r#"#pragma kernel RuntimeBounds BOUNDS_KERNEL=RuntimeBounds EXPAND_BOUNDS
+#pragma kernel Reduce
+
+struct transform
+{
+    float4 translation;
+    float4 scale;
+    float4 rotation;
+
+    transform Transform(float4 t, float4 r, float4 s)
+    {
+        transform tr;
+        tr.translation = t;
+        tr.rotation = r;
+        tr.scale = s;
+        return tr;
+    }
+
+    transform Inverse()
+    {
+        return Transform(-translation, rotation, 1.0 / scale);
+    }
+
+    float4 TransformPoint(float4 p)
+    {
+        return p * scale + translation;
+    }
+};
+
+struct aabb
+{
+    float4 min_;
+    float4 max_;
+
+    bool IntersectsAabb(in aabb b, bool in2D = false)
+    {
+        if (in2D)
+            return all(min_.xy <= b.max_.xy) && all(max_.xy >= b.min_.xy);
+        return all(min_.xyz <= b.max_.xyz) && all(max_.xyz >= b.min_.xyz);
+    }
+
+    void EncapsulateBounds(in aabb bounds)
+    {
+        min_ = min(min_, bounds.min_);
+        max_ = max(max_, bounds.max_);
+    }
+
+    void Transform(in transform transform)
+    {
+        min_ = transform.TransformPoint(min_);
+        max_ = transform.TransformPoint(max_);
+    }
+};
+
+struct inertialFrame
+{
+    transform frame;
+    float4 velocity;
+
+    float4 velocityAtPoint(float4 pnt)
+    {
+        return velocity + (pnt - frame.translation);
+    }
+};
+
+StructuredBuffer<inertialFrame> inertialSolverFrame;
+StructuredBuffer<float4> positions;
+RWStructuredBuffer<aabb> boundsBuf;
+groupshared aabb sdata[64];
+
+[numthreads(64, 1, 1)]
+void BOUNDS_KERNEL(uint3 id : SV_DispatchThreadID)
+{
+    float4 ws = inertialSolverFrame[0].frame.TransformPoint(positions[id.x]);
+    float4 v = inertialSolverFrame[0].velocityAtPoint(ws);
+    aabb b;
+    b.min_ = ws;
+    b.max_ = ws + v * 0.01;
+#ifdef EXPAND_BOUNDS
+    b.Transform(inertialSolverFrame[0].frame.Inverse());
+#endif
+    boundsBuf[id.x] = b;
+}
+
+[numthreads(64, 1, 1)]
+void Reduce(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
+{
+    sdata[tid] = boundsBuf[id.x];
+    GroupMemoryBarrierWithGroupSync();
+    for (unsigned int s = 32; s > 0; s >>= 1)
+    {
+        if (tid < s)
+            sdata[tid].EncapsulateBounds(sdata[tid + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0)
+        boundsBuf[0] = sdata[0];
+}
+"#
+        .to_string(),
+    };
+    for kernel in ["RuntimeBounds", "Reduce"] {
+        let compiled = compiler
+            .compile_kernel(&compute_structs, kernel, &[], &[])
+            .unwrap_or_else(|e| panic!("kernel `{kernel}` must compile to WGSL: {e:#}"));
+        let glsl = wgsl_to_gles310_compute(&compiled.wgsl, &compiled.entry)
+            .unwrap_or_else(|e| panic!("kernel `{kernel}` WGSL must emit GLSL ES 3.10: {e}"));
+        assert!(glsl.contains("#version 310 es"), "{glsl}");
+    }
+
+    // 2. Compute shader with `InterlockedAddFloat(RWStructuredBuffer<uint4>, ...)` /
+    //    `InterlockedCompareExchange(buffer[index][axis], ...)` / `[allow_uav_condition]` /
+    //    `asuint(float4)` / `asfloat(uint4)` + top-level helper sharing name `Project`.
+    let compute_atomics = ComputeProgram {
+        file: PathBuf::from("AtomicProject.compute"),
+        source: r#"#pragma kernel Project
+#pragma kernel Apply
+
+RWStructuredBuffer<uint4> deltasAsInt;
+RWStructuredBuffer<uint> counts;
+RWStructuredBuffer<float4> positions;
+
+void InterlockedAddFloat(RWStructuredBuffer<uint4> buffer, int index, int axis, float value)
+{
+    uint i_val = asuint(value);
+    uint tmp0 = 0;
+    uint tmp1;
+    [allow_uav_condition]
+    while (true)
+    {
+        InterlockedCompareExchange(buffer[index][axis], tmp0, i_val, tmp1);
+        if (tmp1 == tmp0) break;
+        tmp0 = tmp1;
+        i_val = asuint(value + asfloat(tmp1));
+    }
+}
+
+float4 Project(float4 a, float4 b)
+{
+    return dot(a, b) * b;
+}
+
+[numthreads(64, 1, 1)]
+void Project(uint3 id : SV_DispatchThreadID)
+{
+    float4 d = Project(positions[id.x], float4(0, 1, 0, 0));
+    InterlockedAddFloat(deltasAsInt, id.x, 0, d.x);
+    InterlockedAddFloat(deltasAsInt, id.x, 1, d.y);
+    InterlockedAddFloat(deltasAsInt, id.x, 2, d.z);
+    InterlockedAdd(counts[id.x], 1);
+}
+
+[numthreads(64, 1, 1)]
+void Apply(uint3 id : SV_DispatchThreadID)
+{
+    uint c = counts[id.x];
+    if (c > 0)
+    {
+        positions[id.x] += asfloat(deltasAsInt[id.x]) / float(c);
+        deltasAsInt[id.x] = asuint(float4(0, 0, 0, 0));
+        counts[id.x] = 0;
+    }
+}
+"#
+        .to_string(),
+    };
+    for kernel in ["Project", "Apply"] {
+        let compiled = compiler
+            .compile_kernel(&compute_atomics, kernel, &[], &[])
+            .unwrap_or_else(|e| panic!("kernel `{kernel}` must compile to WGSL: {e:#}"));
+        let glsl = wgsl_to_gles310_compute(&compiled.wgsl, &compiled.entry)
+            .unwrap_or_else(|e| panic!("kernel `{kernel}` WGSL must emit GLSL ES 3.10: {e}"));
+        assert!(glsl.contains("#version 310 es"), "{glsl}");
+    }
+
+    // 3. Graphics shader using self-referential HLSL struct methods compiles to WGSL & GLES 3.00.
+    let gfx_structs = r#"
+#pragma vertex vert
+#pragma fragment frag
+
+struct transform
+{
+    float4 offset;
+    float4 scale;
+
+    transform Transform(float4 o, float4 s)
+    {
+        transform tr;
+        tr.offset = o;
+        tr.scale = s;
+        return tr;
+    }
+
+    transform Inverse()
+    {
+        return Transform(-offset, 1.0 / scale);
+    }
+
+    float4 Apply(float4 p)
+    {
+        return p * scale + offset;
+    }
+};
+
+struct v2f
+{
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+};
+
+v2f vert(float4 pos : POSITION)
+{
+    transform tr;
+    tr.offset = float4(0.1, 0.2, 0.0, 0.0);
+    tr.scale = float4(1.0, 1.0, 1.0, 1.0);
+    v2f o;
+    o.pos = tr.Inverse().Apply(tr.Apply(pos));
+    o.col = float4(0.5, 0.75, 1.0, 1.0);
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target
+{
+    return i.col;
+}
+"#;
+    let compiled_gfx = compile_hlsl(gfx_structs);
+    let v_glsl = wgsl_to_gles300(
+        &compiled_gfx.vertex,
+        naga::ShaderStage::Vertex,
+        &compiled_gfx.vertex_entry,
+    )
+    .expect("graphics vertex WGSL with struct methods must emit GLSL ES 3.00");
+    let f_glsl = wgsl_to_gles300(
+        &compiled_gfx.fragment,
+        naga::ShaderStage::Fragment,
+        &compiled_gfx.fragment_entry,
+    )
+    .expect("graphics fragment WGSL with struct methods must emit GLSL ES 3.00");
+    assert!(v_glsl.contains("#version 300 es"), "{v_glsl}");
+    assert!(f_glsl.contains("#version 300 es"), "{f_glsl}");
+}

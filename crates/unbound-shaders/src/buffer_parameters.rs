@@ -12,7 +12,7 @@
 //! The Visual Effect Graph's output kernels append to their indirect buffers so.
 
 use crate::scopes::{Kind, Token, edit, item_start, matching, text, tokens};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 /// The buffer types glslang gives a hidden counter block.
@@ -36,8 +36,9 @@ struct Function<'a> {
     close: usize,
     last: usize,
     defined: bool,
-    /// Per parameter its token range, and its name when it is a counter buffer.
-    params: Vec<(Range<usize>, Option<&'a str>)>,
+    /// Per parameter its token range, and `(name, normalized_buffer_type)` when it is a counter
+    /// buffer.
+    params: Vec<(Range<usize>, Option<(&'a str, String)>)>,
     /// How many parameters have no default value.
     required: usize,
 }
@@ -63,16 +64,22 @@ fn list_items(source: &str, toks: &[Token], open: usize, close: usize) -> Vec<Ra
     items
 }
 
-/// The name of a counter buffer a parameter or a global declares (`RWStructuredBuffer<T> name`,
-/// after `in` or `uniform`), given the declaration's tokens up to its default value, semantic or
+/// The `(name, normalized_buffer_type)` of a counter buffer a parameter or a global declares
+/// (`[globallycoherent] RWStructuredBuffer<T> name`, after `in`, `uniform`, `const`, or
+/// `globallycoherent`), given the declaration's tokens up to its default value, semantic or
 /// register.
-fn counter_buffer_name<'a>(
+fn counter_buffer_spec<'a>(
     source: &'a str,
     toks: &[Token],
     range: Range<usize>,
-) -> Option<&'a str> {
+) -> Option<(&'a str, String)> {
     let mut k = range.start;
-    while k < range.end && matches!(text(source, &toks[k]), "in" | "uniform" | "const") {
+    while k < range.end
+        && matches!(
+            text(source, &toks[k]),
+            "in" | "uniform" | "const" | "globallycoherent"
+        )
+    {
         k += 1;
     }
     if k >= range.end || !COUNTER_BUFFER_TYPES.contains(&text(source, &toks[k])) {
@@ -81,15 +88,30 @@ fn counter_buffer_name<'a>(
     let end = (k..range.end)
         .find(|&j| matches!(text(source, &toks[j]), "=" | ":"))
         .unwrap_or(range.end);
-    let name = &toks[end.checked_sub(1)?];
+    let name_idx = end.checked_sub(1)?;
+    let name = &toks[name_idx];
     // `RWStructuredBuffer<T> name`: an array of buffers (`name[4]`) is not one buffer.
-    (end - 1 > k && name.kind == Kind::Word).then(|| text(source, name))
+    if name_idx <= k || name.kind != Kind::Word {
+        return None;
+    }
+    let mut ty = String::new();
+    for t in &toks[k..name_idx] {
+        let w = text(source, t);
+        if w != "struct" {
+            ty.push_str(w);
+        }
+    }
+    Some((text(source, name), ty))
 }
 
-/// The top-level functions that take counter buffers, and the global counter buffers.
-fn declarations<'a>(source: &'a str, toks: &[Token]) -> (Vec<Function<'a>>, HashSet<&'a str>) {
+/// The top-level functions that take counter buffers, and the global counter buffers (mapped to
+/// their normalized buffer type, e.g. `"RWStructuredBuffer<uint4>"`).
+fn declarations<'a>(
+    source: &'a str,
+    toks: &[Token],
+) -> (Vec<Function<'a>>, HashMap<&'a str, String>) {
     let mut functions = Vec::new();
-    let mut globals = HashSet::new();
+    let mut globals = HashMap::new();
     let mut k = 0;
     while k < toks.len() {
         if toks[k].depth != 0 {
@@ -105,8 +127,8 @@ fn declarations<'a>(source: &'a str, toks: &[Token]) -> (Vec<Function<'a>>, Hash
             if toks.get(end).is_some_and(|t| text(source, t) == ";")
                 || (k..end).any(|j| text(source, &toks[j]) == ":")
             {
-                if let Some(name) = counter_buffer_name(source, toks, k..end) {
-                    globals.insert(name);
+                if let Some((name, ty)) = counter_buffer_spec(source, toks, k..end) {
+                    globals.insert(name, ty);
                 }
             }
             k = end.max(k + 1);
@@ -138,11 +160,11 @@ fn declarations<'a>(source: &'a str, toks: &[Token]) -> (Vec<Function<'a>>, Hash
         let params: Vec<_> = list_items(source, toks, k, close)
             .into_iter()
             .map(|r| {
-                let name = counter_buffer_name(source, toks, r.clone());
-                (r, name)
+                let spec = counter_buffer_spec(source, toks, r.clone());
+                (r, spec)
             })
             .collect();
-        if params.iter().any(|(_, name)| name.is_some()) {
+        if params.iter().any(|(_, spec)| spec.is_some()) {
             let required = params
                 .iter()
                 .filter(|(r, _)| !r.clone().any(|j| text(source, &toks[j]) == "="))
@@ -191,22 +213,52 @@ fn calls(source: &str, toks: &[Token], names: &HashSet<&str>) -> Vec<Call> {
     found
 }
 
-/// The one function a call can mean: of that name, taking that many arguments.
+/// The one function a call can mean: of that name, taking that many arguments, disambiguating
+/// same-arity overloads by their counter-buffer parameter types when globals are passed.
 fn callee<'f, 'a>(
     source: &str,
     toks: &[Token],
     functions: &'f [Function<'a>],
+    globals: &HashMap<&'a str, String>,
     call: &Call,
 ) -> Option<(usize, &'f Function<'a>)> {
     let name = text(source, &toks[call.name_token]);
-    let mut fitting = functions.iter().enumerate().filter(|(_, f)| {
-        f.name == name && (f.required..=f.params.len()).contains(&call.args.len())
-    });
-    let first = fitting.next()?;
-    // A declaration and its definition are one function; two definitions are overloads this
-    // does not tell apart.
-    let ambiguous = fitting.any(|(_, f)| f.defined && first.1.defined);
-    (!ambiguous).then_some(first)
+    let fitting: Vec<(usize, &'f Function<'a>)> = functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.name == name && (f.required..=f.params.len()).contains(&call.args.len()))
+        .collect();
+    if fitting.is_empty() {
+        return None;
+    }
+    let defs: Vec<(usize, &'f Function<'a>)> =
+        fitting.iter().copied().filter(|(_, f)| f.defined).collect();
+    if defs.len() == 1 {
+        return Some(defs[0]);
+    }
+    if defs.len() > 1 {
+        // Disambiguate same-arity overloads by matching counter-buffer parameter types against
+        // the global buffer arguments passed at this call site.
+        let matched: Vec<(usize, &'f Function<'a>)> = defs
+            .into_iter()
+            .filter(|(_, f)| {
+                f.params.iter().enumerate().all(|(i, (_, spec))| {
+                    let Some((_, param_ty)) = spec else {
+                        return true;
+                    };
+                    let Some(arg) = call.args.get(i) else {
+                        return false;
+                    };
+                    arg.len() == 1
+                        && globals
+                            .get(text(source, &toks[arg.start]))
+                            .is_some_and(|gty| gty == param_ty)
+                })
+            })
+            .collect();
+        return (matched.len() == 1).then(|| matched[0]);
+    }
+    None
 }
 
 /// The first token of the top-level item (a function) whose body holds token `k`.
@@ -252,7 +304,7 @@ pub(crate) fn buffer_parameters_with_tokens(source: &str, toks: &[Token]) -> Opt
     }
     match current {
         Some(owned) => Some(drop_uncalled(&owned).unwrap_or(owned)),
-        None => drop_uncalled_with_tokens(source, toks, &functions),
+        None => drop_uncalled_with_tokens(source, toks, &functions, &globals),
     }
 }
 
@@ -271,7 +323,7 @@ fn specialize_with(
     source: &str,
     toks: &[Token],
     functions: &[Function<'_>],
-    globals: &HashSet<&str>,
+    globals: &HashMap<&str, String>,
 ) -> Option<String> {
     let definitions: Vec<&Function> = functions.iter().filter(|f| f.defined).collect();
     if definitions.is_empty() || globals.is_empty() {
@@ -283,15 +335,7 @@ fn specialize_with(
     // Each copy made once: (function, the globals of its buffer parameters) -> its name.
     let mut copies: BTreeMap<(usize, Vec<&str>), String> = BTreeMap::new();
     for call in calls(source, toks, &names) {
-        let Some((_, f)) = callee(source, toks, functions, &call) else {
-            continue;
-        };
-        // The definition the call's declaration stands for.
-        let Some((index, f)) = functions
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.defined && d.name == f.name && d.params.len() == f.params.len())
-        else {
+        let Some((index, f)) = callee(source, toks, functions, globals, &call) else {
             continue;
         };
         // Every buffer parameter is given a global by its name (one without an argument has a
@@ -300,11 +344,11 @@ fn specialize_with(
             .params
             .iter()
             .enumerate()
-            .filter(|(_, (_, name))| name.is_some())
+            .filter(|(_, (_, spec))| spec.is_some())
             .map(|(i, _)| {
                 let arg = call.args.get(i)?;
                 let word = text(source, &toks[arg.start]);
-                (arg.len() == 1 && globals.contains(word)).then_some(word)
+                (arg.len() == 1 && globals.contains_key(word)).then_some(word)
             })
             .collect();
         let Some(given) = given else { continue };
@@ -350,7 +394,7 @@ fn copy_of(
         .params
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, name))| name.map(|n| (i, n)))
+        .filter_map(|(i, (_, spec))| spec.as_ref().map(|(n, _)| (i, *n)))
     {
         removed.push(item_removal(toks, &ranges, i));
         renames.push((parameter, given[renames.len()]));
@@ -393,16 +437,29 @@ fn copy_of(
 /// call resolved to a copy), with their declarations.
 fn drop_uncalled(source: &str) -> Option<String> {
     let toks = tokens(source);
-    let (functions, _) = declarations(source, &toks);
-    drop_uncalled_with_tokens(source, &toks, &functions)
+    let (functions, globals) = declarations(source, &toks);
+    drop_uncalled_with_tokens(source, &toks, &functions, &globals)
+}
+
+fn same_buffer_signature(a: &Function<'_>, b: &Function<'_>) -> bool {
+    a.name == b.name
+        && a.params.len() == b.params.len()
+        && a.params.iter().zip(&b.params).all(|((_, sa), (_, sb))| {
+            sa.as_ref().map(|(_, ty)| ty) == sb.as_ref().map(|(_, ty)| ty)
+        })
 }
 
 fn drop_uncalled_with_tokens(
     source: &str,
     first_toks: &[Token],
     first_functions: &[Function<'_>],
+    first_globals: &HashMap<&str, String>,
 ) -> Option<String> {
-    let remove_once = |src: &str, toks: &[Token], functions: &[Function<'_>]| -> Option<String> {
+    let remove_once = |src: &str,
+                       toks: &[Token],
+                       functions: &[Function<'_>],
+                       globals: &HashMap<&str, String>|
+     -> Option<String> {
         if functions.is_empty() {
             return None;
         }
@@ -411,15 +468,14 @@ fn drop_uncalled_with_tokens(
         for call in calls(src, toks, &names) {
             // A call no single function answers keeps every function of its name.
             let name = text(src, &toks[call.name_token]);
-            match callee(src, toks, functions, &call) {
+            match callee(src, toks, functions, globals, &call) {
                 Some((_, f)) => {
                     let inside = functions
                         .iter()
                         .position(|g| g.defined && (g.close..g.last).contains(&call.name_token));
                     for (i, g) in functions.iter().enumerate() {
                         // A function calling itself does not keep itself.
-                        if g.name == f.name && g.params.len() == f.params.len() && inside != Some(i)
-                        {
+                        if same_buffer_signature(g, f) && inside != Some(i) {
                             called[i] = true;
                         }
                     }
@@ -439,11 +495,11 @@ fn drop_uncalled_with_tokens(
             .collect();
         (!removed.is_empty()).then(|| edit(src, removed, Vec::new()))
     };
-    let mut current = remove_once(source, first_toks, first_functions)?;
+    let mut current = remove_once(source, first_toks, first_functions, first_globals)?;
     loop {
         let toks = tokens(&current);
-        let (functions, _) = declarations(&current, &toks);
-        match remove_once(&current, &toks, &functions) {
+        let (functions, globals) = declarations(&current, &toks);
+        match remove_once(&current, &toks, &functions, &globals) {
             Some(next) => current = next,
             None => return Some(current),
         }
@@ -591,5 +647,21 @@ mod tests {
             squeezed(&out).contains("void Mark_of_items(uint i) { items[i].list = 1; }"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn globallycoherent_and_same_arity_buffer_type_overloads_specialize() {
+        let out = buffer_parameters(
+            "globallycoherent RWStructuredBuffer<uint4> vecBuf;\n\
+             RWStructuredBuffer<uint> scalarBuf;\n\
+             void AtomicAdd(globallycoherent RWStructuredBuffer<uint4> buf, int i, float v) { buf[i].x += asuint(v); }\n\
+             void AtomicAdd(RWStructuredBuffer<uint> buf, int i, float v) { buf[i] += asuint(v); }\n\
+             void Main() { AtomicAdd(vecBuf, 0, 1.0); AtomicAdd(scalarBuf, 0, 2.0); }\n",
+        );
+        let got = squeezed(&out);
+        assert!(got.contains("AtomicAdd_of_vecBuf(0, 1.0);"), "{got}");
+        assert!(got.contains("AtomicAdd_of_scalarBuf(0, 2.0);"), "{got}");
+        assert!(!got.contains("RWStructuredBuffer<uint4> buf"), "{got}");
+        assert!(!got.contains("RWStructuredBuffer<uint> buf"), "{got}");
     }
 }

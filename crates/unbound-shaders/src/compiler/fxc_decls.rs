@@ -6,7 +6,7 @@ use super::fxc_semantics::{
 };
 use crate::{
     array_length, buffer_members, buffer_parameters, empty_structs, exponents, inout_parameters,
-    matrix_lerp, matrix_swizzles, opaque_members, scopes,
+    matrix_lerp, matrix_swizzles, opaque_members, scopes, struct_methods,
 };
 
 pub(super) struct FxcRewrite<'a> {
@@ -72,6 +72,12 @@ pub(super) fn fxc_compatible_detail<'a>(
     if text.contains("struct") {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
         if let Some(next) = opaque_members::opaque_members_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+            must_rewrite = true;
+        }
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = struct_methods::lower_struct_methods_with_tokens(&text, t) {
             text = Cow::Owned(next);
             toks = None;
             must_rewrite = true;

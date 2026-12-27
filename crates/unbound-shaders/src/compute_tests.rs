@@ -937,3 +937,478 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         "RWBuffer<unsigned int> must lower to RWStructuredBuffer<uint>"
     );
 }
+
+#[test]
+fn struct_member_functions_self_referential_overloaded_chained_and_groupshared_compile() {
+    let program = ComputeProgram {
+        file: PathBuf::from("StructMethods.compute"),
+        source: r#"#pragma kernel Simulate
+
+struct transform
+{
+    float4 translation;
+    float4 scale;
+    float4 rotation;
+
+    transform Transform(float4 t, float4 r, float4 s)
+    {
+        transform tr;
+        tr.translation = t;
+        tr.rotation = r;
+        tr.scale = s;
+        return tr;
+    }
+
+    transform Inverse()
+    {
+        return Transform(-translation, rotation, 1.0 / scale);
+    }
+
+    transform Interpolate(transform other, float mu)
+    {
+        return Transform(
+            lerp(translation, other.translation, mu),
+            rotation,
+            lerp(scale, other.scale, mu)
+        );
+    }
+
+    float4 TransformPoint(float4 p)
+    {
+        return p * scale + translation;
+    }
+};
+
+struct pathFrame
+{
+    float3 position;
+    float3 tangent;
+    float3 normal;
+    float3 binormal;
+
+    void Initialize(float3 position)
+    {
+        this.position = position;
+        this.tangent = float3(0, 1, 0);
+        this.normal = float3(1, 0, 0);
+        this.binormal = float3(0, 0, 1);
+    }
+
+    void Transport(pathFrame frame, float twist)
+    {
+        this.position = frame.position;
+        this.tangent = frame.tangent;
+        this.normal = frame.normal * cos(twist) + frame.binormal * sin(twist);
+        this.binormal = cross(this.tangent, this.normal);
+    }
+
+    void Transport(float3 newPos, float3 newTan, float twist)
+    {
+        pathFrame next;
+        next.position = newPos;
+        next.tangent = normalize(newTan);
+        next.normal = this.normal;
+        next.binormal = this.binormal;
+        Transport(next, twist);
+    }
+};
+
+struct aabb
+{
+    float4 min_;
+    float4 max_;
+
+    bool IntersectsAabb(in aabb b, bool in2D = false)
+    {
+        if (in2D)
+            return all(min_.xy <= b.max_.xy) && all(max_.xy >= b.min_.xy);
+        return all(min_.xyz <= b.max_.xyz) && all(max_.xyz >= b.min_.xyz);
+    }
+
+    void EncapsulateBounds(in aabb bounds)
+    {
+        min_ = min(min_, bounds.min_);
+        max_ = max(max_, bounds.max_);
+    }
+
+    void EncapsulateParticle(float4 pos, float radius)
+    {
+        min_ = min(min_, pos - radius);
+        max_ = max(max_, pos + radius);
+    }
+
+    void Transform(in transform transform)
+    {
+        min_ = transform.TransformPoint(min_);
+        max_ = transform.TransformPoint(max_);
+    }
+};
+
+struct inertialFrame
+{
+    transform frame;
+    transform prevFrame;
+    float4 velocity;
+    float4 angularVelocity;
+
+    float4 velocityAtPoint(float4 pnt)
+    {
+        return velocity + float4(cross(angularVelocity.xyz, (pnt - frame.translation).xyz), 0);
+    }
+};
+
+StructuredBuffer<inertialFrame> inertialSolverFrame;
+StructuredBuffer<float4> positions;
+RWStructuredBuffer<float4> outVel;
+RWStructuredBuffer<aabb> outBounds;
+groupshared aabb sdata[128];
+
+[numthreads(128, 1, 1)]
+void Simulate(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
+{
+    float4 wsPos = inertialSolverFrame[0].frame.TransformPoint(positions[id.x]);
+    float4 vel = inertialSolverFrame[0].velocityAtPoint(wsPos);
+    float4 localBack = inertialSolverFrame[0].frame.Inverse().TransformPoint(wsPos);
+    transform mid = inertialSolverFrame[0].prevFrame.Interpolate(inertialSolverFrame[0].frame, 0.5);
+
+    pathFrame pf;
+    pf.Initialize(wsPos.xyz);
+    pf.Transport(localBack.xyz, float3(0, 1, 0), 0.25);
+
+    aabb sxBounds;
+    sxBounds.min_ = wsPos;
+    sxBounds.max_ = wsPos;
+    sxBounds.EncapsulateParticle(mid.TransformPoint(float4(pf.position, 1.0)), 0.1);
+    sxBounds.Transform(inertialSolverFrame[0].frame.Inverse());
+
+    aabb query;
+    query.min_ = float4(-1, -1, -1, 0);
+    query.max_ = float4(1, 1, 1, 0);
+    float hit = sxBounds.IntersectsAabb(query) ? 1.0 : 0.0;
+    float hit2D = sxBounds.IntersectsAabb(query, true) ? 1.0 : 0.0;
+
+    sdata[tid] = sxBounds;
+    GroupMemoryBarrierWithGroupSync();
+    for (unsigned int s = 64; s > 0; s >>= 1)
+    {
+        if (tid < s)
+            sdata[tid].EncapsulateBounds(sdata[tid + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0)
+        outBounds[0] = sdata[0];
+    outVel[id.x] = vel + float4(pf.normal, hit + hit2D);
+}
+"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let compiled = compiler
+        .compile_kernel(&program, "Simulate", &[], &[])
+        .expect("compute shader with self-referential/overloaded/chained/groupshared struct methods must compile");
+    assert_eq!(compiled.workgroup_size, [128, 1, 1]);
+    assert!(compiled.wgsl.contains("@compute"));
+}
+
+#[test]
+fn pragma_kernel_defines_groupshared_reduction_and_append_consume_compile() {
+    let program = ComputeProgram {
+        file: PathBuf::from("BoundsReduction.compute"),
+        source: r#"#pragma kernel RuntimeSimplexBounds SIMPLEX_BOUNDS=RuntimeSimplexBounds USE_COLLISION_MAT
+#pragma kernel EditSimplexBounds SIMPLEX_BOUNDS=EditSimplexBounds
+#pragma kernel Reduce
+
+struct aabb
+{
+    float4 min_;
+    float4 max_;
+
+    void EncapsulateBounds(in aabb bounds)
+    {
+        min_ = min(min_, bounds.min_);
+        max_ = max(max_, bounds.max_);
+    }
+
+    void Expand(float amount)
+    {
+        min_ -= amount;
+        max_ += amount;
+    }
+};
+
+StructuredBuffer<float4> positions;
+RWStructuredBuffer<aabb> simplexBounds;
+AppendStructuredBuffer<uint> activeList;
+ConsumeStructuredBuffer<uint> pendingList;
+RWStructuredBuffer<uint> counterBuf;
+groupshared aabb sdata[128];
+uint simplexCount;
+
+[numthreads(128, 1, 1)]
+void SIMPLEX_BOUNDS(uint3 id : SV_DispatchThreadID)
+{
+    unsigned int i = id.x;
+    if (i >= simplexCount) return;
+
+    aabb b;
+    b.min_ = positions[i];
+    b.max_ = positions[i];
+#ifdef USE_COLLISION_MAT
+    b.Expand(0.25);
+    [allow_uav_condition]
+    if (b.max_.x > 0.0)
+    {
+        activeList.Append(i);
+        uint c = counterBuf.IncrementCounter();
+        counterBuf[0] = c;
+    }
+#else
+    b.Expand(0.05);
+    uint popped = pendingList.Consume();
+    uint c = counterBuf.DecrementCounter();
+    counterBuf[0] = popped + c;
+#endif
+    simplexBounds[i] = b;
+}
+
+[numthreads(128, 1, 1)]
+void Reduce(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
+{
+    aabb localBounds = simplexBounds[id.x];
+    sdata[tid] = localBounds;
+    GroupMemoryBarrierWithGroupSync();
+    for (unsigned int s = 64; s > 0; s >>= 1)
+    {
+        if (tid < s)
+            sdata[tid].EncapsulateBounds(sdata[tid + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0)
+        simplexBounds[0] = sdata[0];
+}
+"#
+        .into(),
+    };
+
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let pragmas = compiler
+        .compute_pragmas(&program)
+        .expect("compute pragmas must parse");
+    assert_eq!(pragmas.kernels.len(), 3);
+    assert_eq!(pragmas.kernels[0].name, "RuntimeSimplexBounds");
+    assert_eq!(
+        pragmas.kernels[0].defines,
+        vec![
+            ("SIMPLEX_BOUNDS".into(), "RuntimeSimplexBounds".into()),
+            ("USE_COLLISION_MAT".into(), "1".into()),
+        ]
+    );
+    assert_eq!(pragmas.kernels[1].name, "EditSimplexBounds");
+    assert_eq!(
+        pragmas.kernels[1].defines,
+        vec![("SIMPLEX_BOUNDS".into(), "EditSimplexBounds".into())]
+    );
+    assert_eq!(pragmas.kernels[2].name, "Reduce");
+    assert!(pragmas.kernels[2].defines.is_empty());
+
+    for kernel_name in ["RuntimeSimplexBounds", "EditSimplexBounds", "Reduce"] {
+        let compiled = compiler
+            .compile_kernel(&program, kernel_name, &[], &[])
+            .unwrap_or_else(|e| panic!("kernel `{kernel_name}` must compile: {e:#}"));
+        assert_eq!(compiled.workgroup_size, [128, 1, 1]);
+        assert_eq!(compiled.entry, kernel_name);
+    }
+}
+
+#[test]
+fn compute_interlocked_float_buffer_overloads_and_entrypoint_collision_compile() {
+    let program = ComputeProgram {
+        file: PathBuf::from("ConstraintProject.compute"),
+        source: r#"#pragma kernel Project
+#pragma kernel Apply
+
+globallycoherent RWStructuredBuffer<uint4> deltasAsInt;
+RWStructuredBuffer<uint> scalarDeltasAsInt;
+RWStructuredBuffer<uint> positionConstraintCounts;
+StructuredBuffer<int> particleIndices;
+StructuredBuffer<float> restLengths;
+StructuredBuffer<float2> stiffnesses;
+RWStructuredBuffer<float> lambdas;
+RWStructuredBuffer<float4> positions;
+StructuredBuffer<float> invMasses;
+
+uint activeConstraintCount;
+float deltaTime;
+float sorFactor;
+
+void InterlockedAddFloat(globallycoherent RWStructuredBuffer<uint4> buffer, int index, int axis, float value)
+{
+    uint i_val = asuint(value);
+    uint tmp0 = 0;
+    uint tmp1;
+    [allow_uav_condition]
+    while (true)
+    {
+        InterlockedCompareExchange(buffer[index][axis], tmp0, i_val, tmp1);
+        if (tmp1 == tmp0) break;
+        tmp0 = tmp1;
+        i_val = asuint(value + asfloat(tmp1));
+    }
+}
+
+void InterlockedAddFloat(RWStructuredBuffer<uint> buffer, int index, int unusedAxis, float value)
+{
+    uint i_val = asuint(value);
+    uint tmp0 = 0;
+    uint tmp1;
+    [allow_uav_condition]
+    while (true)
+    {
+        InterlockedCompareExchange(buffer[index + unusedAxis * 0], tmp0, i_val, tmp1);
+        if (tmp1 == tmp0) break;
+        tmp0 = tmp1;
+        i_val = asuint(value + asfloat(tmp1));
+    }
+}
+
+void AtomicAddPositionDelta(in int index, in float4 delta)
+{
+    InterlockedAddFloat(deltasAsInt, index, 0, delta.x);
+    InterlockedAddFloat(deltasAsInt, index, 1, delta.y);
+    InterlockedAddFloat(deltasAsInt, index, 2, delta.z);
+    InterlockedAddFloat(scalarDeltasAsInt, index, 0, delta.w);
+    InterlockedAdd(positionConstraintCounts[index], 1);
+}
+
+// Helper sharing bare name `Project` with the compute kernel entry point, plus an `inout` helper
+// (exercises both glslang entry-point disambiguation and inout-split fallback paths).
+float4 Project(float4 a, float4 b)
+{
+    return dot(a, b) * b;
+}
+
+void AdjustWeight(inout float w)
+{
+    w = max(w, 0.0);
+}
+
+void ApplyPositionDelta(RWStructuredBuffer<float4> posBuf, in int index, in float SOR)
+{
+    int count = positionConstraintCounts[index];
+    if (count > 0)
+    {
+        float4 sum = asfloat(deltasAsInt[index]);
+        posBuf[index].xyz += sum.xyz * SOR / count;
+        deltasAsInt[index] = asuint(float4(0, 0, 0, 0));
+        positionConstraintCounts[index] = 0;
+    }
+}
+
+[numthreads(128, 1, 1)]
+void Project(uint3 id : SV_DispatchThreadID)
+{
+    unsigned int i = id.x;
+    if (i >= activeConstraintCount) return;
+
+    int p1 = particleIndices[i * 2];
+    int p2 = particleIndices[i * 2 + 1];
+    float w1 = invMasses[p1];
+    float w2 = invMasses[p2];
+    AdjustWeight(w1);
+    AdjustWeight(w2);
+
+    float compliance = stiffnesses[i].x / (deltaTime * deltaTime);
+    float4 dist = positions[p1] - positions[p2];
+    float4 proj = Project(dist, float4(0, 1, 0, 0));
+    float d = length(dist + proj * 0.001);
+    float constraint = d - restLengths[i];
+    float dlambda = (-constraint - compliance * lambdas[i]) / (w1 + w2 + compliance + 1e-6);
+    float4 delta = dlambda * dist / (d + 1e-6);
+    lambdas[i] += dlambda;
+    AtomicAddPositionDelta(p1, delta * w1);
+    AtomicAddPositionDelta(p2, -delta * w2);
+}
+
+[numthreads(128, 1, 1)]
+void Apply(uint3 id : SV_DispatchThreadID)
+{
+    unsigned int i = id.x;
+    if (i >= activeConstraintCount) return;
+    int p1 = particleIndices[i * 2];
+    int p2 = particleIndices[i * 2 + 1];
+    ApplyPositionDelta(positions, p1, sorFactor);
+    ApplyPositionDelta(positions, p2, sorFactor);
+}
+"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let project = compiler
+        .compile_kernel(&program, "Project", &[], &[])
+        .expect("Project kernel with InterlockedAddFloat + overloaded Project helper must compile");
+    let apply = compiler
+        .compile_kernel(&program, "Apply", &[], &[])
+        .expect("Apply kernel must compile");
+    assert_eq!(project.workgroup_size, [128, 1, 1]);
+    assert_eq!(project.entry, "Project");
+    assert_eq!(apply.workgroup_size, [128, 1, 1]);
+    assert_eq!(apply.entry, "Apply");
+}
+
+#[test]
+fn compute_error_diagnostics_never_report_bare_zero_compilation_errors() {
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+
+    // Negative control 1: missing entry point (previously emitted bare `0 compilation errors`
+    // because glslang only emitted a suppressed warning before mapIO() returned false).
+    let missing_entry = ComputeProgram {
+        file: PathBuf::from("MissingEntry.compute"),
+        source: r#"#pragma kernel MissingKernel
+RWStructuredBuffer<float4> outBuf;
+void Touch(inout float v) { v += 1.0; }
+[numthreads(8, 1, 1)]
+void ActualKernel(uint3 id : SV_DispatchThreadID)
+{
+    float v = 1.0;
+    Touch(v);
+    outBuf[id.x] = v;
+}
+"#
+        .into(),
+    };
+    let missing_err = compiler
+        .compile_kernel(&missing_entry, "MissingKernel", &[], &[])
+        .expect_err("missing kernel entry point must fail");
+    let missing_msg = format!("{missing_err:#}");
+    assert!(
+        !missing_msg.contains("0 compilation errors"),
+        "missing entry point must not report bare `0 compilation errors`, got: {missing_msg}"
+    );
+    assert!(
+        missing_msg.contains("MissingKernel") && missing_msg.contains("Entry point not found"),
+        "missing entry point error should name the kernel and reason, got: {missing_msg}"
+    );
+
+    // Negative control 2: genuine HLSL syntax error reports real compiler diagnostic.
+    let syntax_err_prog = ComputeProgram {
+        file: PathBuf::from("BrokenSyntax.compute"),
+        source: r#"#pragma kernel Broken
+RWStructuredBuffer<float4> outBuf;
+[numthreads(8, 1, 1)]
+void Broken(uint3 id : SV_DispatchThreadID)
+{
+    outBuf[id.x] = @@@invalid_token_here;
+}
+"#
+        .into(),
+    };
+    let syntax_err = compiler
+        .compile_kernel(&syntax_err_prog, "Broken", &[], &[])
+        .expect_err("genuine HLSL syntax error must fail");
+    let syntax_msg = format!("{syntax_err:#}");
+    assert!(
+        !syntax_msg.contains("0 compilation errors") && syntax_msg.contains("error"),
+        "syntax error should preserve glslang's diagnostic, got: {syntax_msg}"
+    );
+}
