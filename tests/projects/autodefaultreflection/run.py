@@ -27,6 +27,8 @@ REFERENCE_PIXELS = 256 * 144
 
 SCENES = (
     'LegacyAutoV12',
+    'LegacyAutoV12Skybox',
+    'LegacyAutoV12NoSettings',
     'LegacyAutoV12Mismatch',
     'LegacyAutoV11NoAsset',
     'BakeOnSceneLoad',

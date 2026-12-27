@@ -19,6 +19,8 @@ from editor_runner import EditorJob, LAUNCHER, differences, result_problem, run 
 COLOR_SPACES = ('Gamma', 'Linear')
 SCENES = (
     'LegacyAutoV12',
+    'LegacyAutoV12Skybox',
+    'LegacyAutoV12NoSettings',
     'LegacyAutoV12Mismatch',
     'LegacyAutoV11NoAsset',
     'BakeOnSceneLoad',

@@ -15,6 +15,13 @@ lighting alone:
 - `LegacyAutoV12`: `LightmapSettings` `serializedVersion: 12`, `m_GIWorkflowMode: 0`,
   `m_LightingDataAsset: {fileID: 0}`, `m_LightingSettings: AutoLegacy.lighting`
   (`m_GIWorkflowMode: 0`), `AmbientMode.Trilight`, `DefaultReflectionMode.Skybox` (size 64).
+- `LegacyAutoV12Skybox`: `LightmapSettings` `serializedVersion: 12`, `m_GIWorkflowMode: 0`,
+  `m_EnableBakedLightmaps: 1`, `m_LightingDataAsset: {fileID: 0}`,
+  `m_LightingSettings: AutoLegacy.lighting`, `AmbientMode.Skybox`,
+  `DefaultReflectionMode.Skybox` (size 64) — tests skybox-derived `ambientProbe` under legacy v12
+  migration in both Gamma and Linear colour spaces.
+- `LegacyAutoV12NoSettings`: same as `LegacyAutoV12Skybox` with `m_LightingSettings: {fileID: 0}`
+  — control verifying legacy v12 without a `LightingSettings` asset does not auto-bake.
 - `LegacyAutoV12Mismatch`: same as `LegacyAutoV12`, with `LightmapSettings.m_GIWorkflowMode: 1`
   and `LightingSettings.m_GIWorkflowMode: 0` (v12 migration follows `LightingSettings`).
 - `LegacyAutoV11NoAsset`: `LightmapSettings` `serializedVersion: 11`, `m_GIWorkflowMode: 0`,

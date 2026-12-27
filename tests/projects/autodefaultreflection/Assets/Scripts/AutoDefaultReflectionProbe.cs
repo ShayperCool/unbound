@@ -20,6 +20,8 @@ public class AutoDefaultReflectionProbe : MonoBehaviour
     static readonly string[] Scenes =
     {
         "LegacyAutoV12",
+        "LegacyAutoV12Skybox",
+        "LegacyAutoV12NoSettings",
         "LegacyAutoV12Mismatch",
         "LegacyAutoV11NoAsset",
         "BakeOnSceneLoad",

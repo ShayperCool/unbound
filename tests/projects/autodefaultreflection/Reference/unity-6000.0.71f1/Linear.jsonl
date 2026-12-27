@@ -1,4 +1,6 @@
 {"colorSpace":"Linear","scene":"LegacyAutoV12","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
+{"colorSpace":"Linear","scene":"LegacyAutoV12Skybox","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.260004818,0.267075628,0.3849086]}
+{"colorSpace":"Linear","scene":"LegacyAutoV12NoSettings","isBlack":true,"size":1,"decode":[1,1,0,0],"ambient":[0,0,0]}
 {"colorSpace":"Linear","scene":"LegacyAutoV12Mismatch","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
 {"colorSpace":"Linear","scene":"LegacyAutoV11NoAsset","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.0141324531,0.01872238,0.0272474568]}
 {"colorSpace":"Linear","scene":"BakeOnSceneLoad","isBlack":false,"size":64,"decode":[1,1,0,0],"ambient":[0.260004818,0.267075628,0.3849086]}

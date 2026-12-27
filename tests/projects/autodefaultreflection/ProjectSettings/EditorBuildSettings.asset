@@ -26,4 +26,10 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/ExplicitData.unity
     guid: a1300000000000000000000000000007
+  - enabled: 1
+    path: Assets/Scenes/LegacyAutoV12Skybox.unity
+    guid: a1300000000000000000000000000008
+  - enabled: 1
+    path: Assets/Scenes/LegacyAutoV12NoSettings.unity
+    guid: a1300000000000000000000000000009
   m_configObjects: {}
