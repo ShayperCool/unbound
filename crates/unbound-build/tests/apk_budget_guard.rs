@@ -1138,8 +1138,8 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
         if lower_pack.ends_with(".png") {
             let len = fs::metadata(staged_file).unwrap().len();
             assert!(
-                len < 1024 * 1024,
-                "oversized (>= 1 MiB) raw PNG must not ship outside StreamingAssets: {} ({len} B)",
+                len < 512 * 1024,
+                "oversized (>= 512 KiB) raw PNG must not ship outside StreamingAssets: {} ({len} B)",
                 entry.pack_path
             );
         }
@@ -1198,5 +1198,212 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
     assert_eq!(
         sources.get("assets/Assets/StreamingAssets/raw_image.png"),
         Some(&sa_png)
+    );
+}
+
+#[test]
+fn android_npot_sprites_and_splash_compress_to_utex_with_exact_sprite_meta_and_512k_png_budget() {
+    let tmp = TempDirGuard::new("unbound_apk_budget_npot_sprites");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("Assets/UI")).unwrap();
+    fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+    fs::create_dir_all(root.join("Packages")).unwrap();
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.71f1\n",
+    )
+    .unwrap();
+
+    let detailed_px = |x: u32, y: u32, alpha: u8| -> [u8; 4] {
+        let mut h = x
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(y.wrapping_mul(0x85eb_ca77));
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2c1b_3c6d);
+        h ^= h >> 12;
+        [
+            ((x.wrapping_mul(3) + (h & 0x3f)) & 0xff) as u8,
+            ((y.wrapping_mul(5) + ((h >> 8) & 0x3f)) & 0xff) as u8,
+            (((x ^ y) + ((h >> 16) & 0x3f)) & 0xff) as u8,
+            alpha,
+        ]
+    };
+
+    // Commercial-style NPOT Sprite fixtures (`textureType: 8`, `nPOTScale: 0`,
+    // `textureCompression: 1`, `isReadable: 0`):
+    // 1. Oversized opaque SplashScreen (`1337x1789`-class -> `901x1103` > 1 MiB PNG)
+    // 2. Medium/large NPOT alpha UI sprites (`301x151`, `419x257`, `253x189`)
+    // 3. Oversized (> 512 KiB) uncompressed preview PNG (`620x410`, `textureCompression: 0`)
+    let specs: &[(&str, &str, u32, u32, u8, i32, [f32; 4])] = &[
+        (
+            "c1000000000000000000000000000001",
+            "Assets/UI/SplashScreen.png",
+            901,
+            1103,
+            255,
+            1,
+            [0.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            "c1000000000000000000000000000002",
+            "Assets/UI/HeroCard.png",
+            301,
+            151,
+            220,
+            1,
+            [10.0, 12.0, 14.0, 16.0],
+        ),
+        (
+            "c1000000000000000000000000000003",
+            "Assets/UI/PopupFrame.png",
+            419,
+            257,
+            200,
+            1,
+            [20.0, 20.0, 20.0, 20.0],
+        ),
+        (
+            "c1000000000000000000000000000004",
+            "Assets/UI/InventorySlot.png",
+            253,
+            189,
+            190,
+            1,
+            [6.0, 6.0, 6.0, 6.0],
+        ),
+        (
+            "c1000000000000000000000000000005",
+            "Assets/UI/PreviewWindow.png",
+            620,
+            410,
+            255,
+            0,
+            [0.0, 0.0, 0.0, 0.0],
+        ),
+    ];
+
+    let mut total_src_png_bytes = 0usize;
+    let mut paths = Vec::new();
+    for &(guid, upath, w, h, alpha, comp, border) in specs {
+        let p = root.join(upath);
+        write_png(&p, w, h, |x, y| {
+            let a = if alpha == 255 {
+                255
+            } else if (x + y) % 5 == 0 {
+                alpha
+            } else {
+                255
+            };
+            detailed_px(x, y, a)
+        });
+        total_src_png_bytes += fs::metadata(&p).unwrap().len() as usize;
+        let meta = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteBorder: {{x: {}, y: {}, z: {}, w: {}}}\n  nPOTScale: 0\n  alphaIsTransparency: 1\n  isReadable: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: {comp}\n",
+            border[0], border[1], border[2], border[3]
+        );
+        fs::write(format!("{}.meta", p.display()), meta).unwrap();
+        paths.push((guid, upath, w, h, comp, border, p));
+    }
+
+    let project = Project::open_with_options(
+        root,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lighting = project.settings.lighting_encodings("Android");
+
+    let mut packed_assets = Vec::new();
+    let mut asset_index = Vec::new();
+    let mut sources = BTreeMap::new();
+    for (guid, upath, _, _, _, _, src) in &paths {
+        let ppath = format!("assets/{upath}");
+        packed_assets.push(ppath.clone());
+        sources.insert(ppath.clone(), src.clone());
+        asset_index.push(PackedAssetEntry {
+            guid: (*guid).into(),
+            unity_path: (*upath).into(),
+            pack_path: ppath,
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: parse_packed_texture_meta(src, lighting),
+        });
+    }
+
+    compress_android_textures_incremental(
+        &project,
+        &mut packed_assets,
+        &mut asset_index,
+        &mut sources,
+        AndroidTextureCompression::Etc2,
+    )
+    .unwrap();
+
+    let mut total_packed_zip_bytes = 0usize;
+    let mut compressed_npot_src_bytes = 0usize;
+    let mut compressed_npot_zip_bytes = 0usize;
+    for (idx, &(_, upath, w, h, comp, border, ref src_path)) in paths.iter().enumerate() {
+        let entry = &asset_index[idx];
+        let staged = sources
+            .get(&entry.pack_path)
+            .unwrap_or_else(|| panic!("missing staged file for {}", entry.pack_path));
+        let staged_bytes = fs::read(staged).unwrap();
+        let zip_len = zip_deflate_len(&entry.pack_path, &staged_bytes);
+        total_packed_zip_bytes += zip_len;
+
+        // Every Sprite's metadata must preserve exact NPOT dimensions, PPU, and 9-slice borders.
+        let sprite = &entry.texture.as_ref().unwrap().sprites[0];
+        assert_eq!(sprite.rect, [0.0, 0.0, w as f32, h as f32]);
+        assert_eq!(sprite.border, border);
+        assert!((sprite.pixels_per_unit - 100.0).abs() < 1e-3);
+
+        if comp == 1 {
+            // Every eligible detailed NPOT Sprite must become a valid `.utex` ETC2 asset,
+            // never left as raw `.png`!
+            assert!(
+                entry.pack_path.ends_with(".utex"),
+                "eligible NPOT Sprite {upath} ({w}x{h}) must compress to .utex, got {}",
+                entry.pack_path
+            );
+            let dec = unbound_bundle::utex::decode(&staged_bytes).unwrap();
+            assert_eq!((dec.width, dec.height), (w, h));
+            assert!(
+                matches!(
+                    dec.format,
+                    unbound_bundle::utex::UtexFormat::Etc2Rgb8
+                        | unbound_bundle::utex::UtexFormat::Etc2Rgba8
+                ),
+                "expected ETC2 format for {upath}, got {:?}",
+                dec.format
+            );
+            // Verify CPU decode round-trip succeeds cleanly for NPOT dimensions.
+            let rgba = unbound_bundle::utex::decode_to_rgba8(
+                dec.format,
+                dec.width,
+                dec.height,
+                dec.blocks(),
+            )
+            .unwrap();
+            assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+            compressed_npot_src_bytes += fs::metadata(src_path).unwrap().len() as usize;
+            compressed_npot_zip_bytes += zip_len;
+        } else if entry.pack_path.ends_with(".png") {
+            assert!(
+                staged_bytes.len() < 512 * 1024,
+                "uncompressed PNG {upath} must not exceed 512 KiB budget ({} B)",
+                staged_bytes.len()
+            );
+        }
+    }
+
+    assert!(
+        compressed_npot_zip_bytes * 100 < compressed_npot_src_bytes * 50,
+        "NPOT Sprite + Splash ETC2 packing must cut ZIP payload by >50%: {compressed_npot_zip_bytes} vs {compressed_npot_src_bytes} (total {total_packed_zip_bytes} vs {total_src_png_bytes})"
     );
 }

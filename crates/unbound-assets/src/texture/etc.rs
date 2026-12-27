@@ -1552,8 +1552,20 @@ pub fn encode_etc2_rgba1(block: &[[u8; 4]; 16]) -> [u8; 8] {
     best.1.to_be_bytes()
 }
 
+/// How partial edge 4×4 blocks sample texels past `(w, h)`.
+#[derive(Clone, Copy)]
+enum EdgeMode {
+    /// Wrap across the full image (`% w`, `% h`), matching the Editor's tiled `< 4` mip blocks.
+    Tile,
+    /// Tile only within the remaining partial strip, matching runtime EAC compression.
+    RuntimeTile,
+    /// Clamp to `(w - 1, h - 1)` so NPOT textures never bleed opposite-edge pixels into partial
+    /// 4×4 boundary blocks.
+    Clamp,
+}
+
 /// Gathers one 4x4 RGBA8 block at `(bx, by)`, using a direct 4-row copy for interior blocks
-/// and tiled/partial-row fallback only at partial edges.
+/// and edge-padded fallback only at partial edges.
 #[inline]
 fn gather_block(
     rgba: &[u8],
@@ -1561,7 +1573,7 @@ fn gather_block(
     h: usize,
     bx: usize,
     by: usize,
-    runtime: bool,
+    edge: EdgeMode,
 ) -> [[u8; 4]; 16] {
     let mut block = [[0u8; 4]; 16];
     let x0 = bx * 4;
@@ -1580,13 +1592,13 @@ fn gather_block(
         return block;
     }
     for (i, texel) in block.iter_mut().enumerate() {
-        let (x, y) = if runtime {
-            (
+        let (x, y) = match edge {
+            EdgeMode::RuntimeTile => (
                 x0 + (i % 4) % (w - x0).min(4),
                 y0 + (i / 4) % (h - y0).min(4),
-            )
-        } else {
-            ((x0 + i % 4) % w, (y0 + i / 4) % h)
+            ),
+            EdgeMode::Tile => ((x0 + i % 4) % w, (y0 + i / 4) % h),
+            EdgeMode::Clamp => ((x0 + i % 4).min(w - 1), (y0 + i / 4).min(h - 1)),
         };
         texel.copy_from_slice(&rgba[(y * w + x) * 4..][..4]);
     }
@@ -1596,7 +1608,20 @@ fn gather_block(
 /// Compresses one RGBA8 level (rows as stored; a level smaller than a block repeats as tiles in
 /// it, as the Editor's blocks do) to ETC1/ETC2/EAC blocks.
 pub fn compress_level(rgba: &[u8], width: u32, height: u32, format: BlockFormat) -> Vec<u8> {
-    compress(rgba, width, height, format, false)
+    compress(rgba, width, height, format, EdgeMode::Tile)
+}
+
+/// Compresses one RGBA8 level to ETC1/ETC2/EAC blocks, clamping partial 4×4 edge blocks to
+/// `(width - 1, height - 1)` instead of wrapping to `(0, 0)`. Bit-identical to
+/// [`compress_level`] when both dimensions are multiples of 4, while preventing opposite-edge
+/// color/alpha bleeding on NPOT textures.
+pub fn compress_level_clamped(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: BlockFormat,
+) -> Vec<u8> {
+    compress(rgba, width, height, format, EdgeMode::Clamp)
 }
 
 pub(super) fn compress_runtime_eac(
@@ -1606,10 +1631,10 @@ pub(super) fn compress_runtime_eac(
     format: BlockFormat,
 ) -> Vec<u8> {
     assert!(format.is_eac());
-    compress(rgba, width, height, format, true)
+    compress(rgba, width, height, format, EdgeMode::RuntimeTile)
 }
 
-fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: bool) -> Vec<u8> {
+fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, edge: EdgeMode) -> Vec<u8> {
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
     let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
     let size = format.block_bytes();
@@ -1617,13 +1642,13 @@ fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: 
     let encode_row = |(by, row): (usize, &mut [u8])| match format {
         BlockFormat::EacR => {
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 row[bx * 8..bx * 8 + 8].copy_from_slice(&encode_alpha(&block.map(|t| t[0])));
             }
         }
         BlockFormat::EacRg => {
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 let dst = &mut row[bx * 16..bx * 16 + 16];
                 dst[..8].copy_from_slice(&encode_alpha(&block.map(|t| t[0])));
                 dst[8..].copy_from_slice(&encode_alpha(&block.map(|t| t[1])));
@@ -1631,20 +1656,20 @@ fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: 
         }
         BlockFormat::Etc2Rgba1 => {
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 row[bx * 8..bx * 8 + 8].copy_from_slice(&encode_etc2_rgba1(&block));
             }
         }
         BlockFormat::Etc1 => {
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 row[bx * 8..bx * 8 + 8].copy_from_slice(&encode_etc1(&block));
             }
         }
         BlockFormat::Etc2Rgba8 => {
             let mut last_solid: Option<([u8; 3], [u8; 8])> = None;
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 let dst = &mut row[bx * 16..bx * 16 + 16];
                 dst[..8].copy_from_slice(&encode_alpha(&block.map(|t| t[3])));
                 if is_solid_rgb(&block) {
@@ -1666,7 +1691,7 @@ fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: 
         _ => {
             let mut last_solid: Option<([u8; 3], [u8; 8])> = None;
             for bx in 0..bw {
-                let block = gather_block(rgba, w, h, bx, by, runtime);
+                let block = gather_block(rgba, w, h, bx, by, edge);
                 if is_solid_rgb(&block) {
                     let rgb = [block[0][0], block[0][1], block[0][2]];
                     let encoded = match last_solid {
@@ -2157,5 +2182,90 @@ mod tests {
             g_etc2 * 20 < g_etc1,
             "expected ETC2 Planar mode to cut smooth gradient MSE by >20x: etc1={g_etc1}, etc2={g_etc2}"
         );
+    }
+
+    #[test]
+    fn etc2_clamped_npot_avoids_opposite_edge_bleed_and_matches_aligned_levels() {
+        // Aligned 16x12 level: clamped and tiled encoders must produce bit-identical blocks.
+        let mut aligned = vec![0u8; 16 * 12 * 4];
+        for y in 0..12 {
+            for x in 0..16 {
+                let i = (y * 16 + x) * 4;
+                aligned[i..i + 4].copy_from_slice(&[(x * 15) as u8, (y * 20) as u8, 120, 200]);
+            }
+        }
+        assert_eq!(
+            compress_level_clamped(&aligned, 16, 12, BlockFormat::Etc2Rgb),
+            compress_level(&aligned, 16, 12, BlockFormat::Etc2Rgb),
+            "aligned ETC2 RGB8 must be bit-identical between clamped and tiled encoders"
+        );
+        assert_eq!(
+            compress_level_clamped(&aligned, 16, 12, BlockFormat::Etc2Rgba8),
+            compress_level(&aligned, 16, 12, BlockFormat::Etc2Rgba8),
+            "aligned ETC2 RGBA8 must be bit-identical between clamped and tiled encoders"
+        );
+
+        // NPOT 17x13 sprite: left column (x < 4) is bright red, right column (x == 16, single
+        // valid pixel in the rightmost partial 4x4 block) is pure blue. Tiling wraps x=0..2 (red)
+        // into the rightmost block, while clamping repeats x=16 (blue) so the right edge stays
+        // pure blue with zero red bleed.
+        let (w, h) = (17usize, 13usize);
+        let mut npot = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let px = if x < 4 {
+                    [255u8, 0, 0, 255]
+                } else if x == w - 1 {
+                    [0u8, 0, 255, 180]
+                } else {
+                    [40u8, 180, 40, 220]
+                };
+                let i = (y * w + x) * 4;
+                npot[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let blocks = compress_level_clamped(&npot, w as u32, h as u32, BlockFormat::Etc2Rgba8);
+        assert_eq!(blocks.len(), w.div_ceil(4) * h.div_ceil(4) * 16);
+
+        // Inspect the rightmost partial 4x4 block (bx=4, by=0 -> x=16..20, y=0..4).
+        let bw = w.div_ceil(4);
+        let right_block = &blocks[4 * 16..5 * 16];
+        let right_rgb: &[u8; 8] = right_block[8..16].try_into().unwrap();
+        let right_alpha: &[u8; 8] = right_block[0..8].try_into().unwrap();
+        let decoded_rgb = decode_etc2_block_rgb(right_rgb);
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = y * 4 + x;
+                assert!(
+                    decoded_rgb[i][0] <= 4 && decoded_rgb[i][1] <= 4 && decoded_rgb[i][2] >= 250,
+                    "clamped rightmost partial ETC2 block must stay pure blue (no red wrap bleed), got {:?}",
+                    decoded_rgb[i]
+                );
+                let a = eac_texel(right_alpha, x, y, false);
+                assert!(
+                    (a as i32 - 180).abs() <= 4,
+                    "clamped rightmost partial ETC2 alpha must stay ~180, got {a}"
+                );
+            }
+        }
+        // Bottom-right corner block (bx=4, by=3 -> x=16, y=12) must also stay pure blue.
+        let corner_idx = 3 * bw + 4;
+        let corner_block = &blocks[corner_idx * 16..(corner_idx + 1) * 16];
+        let corner_rgb = decode_etc2_block_rgb(corner_block[8..16].try_into().unwrap());
+        assert!(
+            corner_rgb[0][0] <= 4 && corner_rgb[0][2] >= 250,
+            "clamped bottom-right corner block must stay pure blue, got {:?}",
+            corner_rgb[0]
+        );
+        // Full NPOT decode via texture2ddecoder must keep the rightmost column pure blue.
+        let mut bgra = vec![0u32; w * h];
+        texture2ddecoder::decode_etc2_rgba8(&blocks, w, h, &mut bgra).unwrap();
+        for y in 0..h {
+            let [b, g, r, a] = bgra[y * w + (w - 1)].to_le_bytes();
+            assert!(
+                r <= 4 && g <= 4 && b >= 250 && (a as i32 - 180).abs() <= 4,
+                "decoded NPOT right edge at y={y} must stay pure blue without red wrap bleed: [{r},{g},{b},{a}]"
+            );
+        }
     }
 }

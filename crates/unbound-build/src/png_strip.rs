@@ -180,6 +180,69 @@ pub fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns `true` when `bytes` is a PNG containing a color-management, HDR, or APNG
+/// ancillary chunk (`iCCP`, `gAMA`, `cHRM`, `cICP`, `mDCV`, `cLLI`, `acTL`) that re-encoding
+/// through a plain RGBA8/RGB8 encoder would drop, OR when a PNG-signature buffer has
+/// malformed/truncated/overflowing chunk framing (fail closed so suspect PNGs are never
+/// re-encoded). Returns `false` for non-PNG inputs and structurally valid PNGs without those
+/// chunks.
+pub fn has_color_profile_or_apng_chunk(bytes: &[u8]) -> bool {
+    if bytes.len() < PNG_SIGNATURE.len() || bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return false;
+    }
+    let mut offset = PNG_SIGNATURE.len();
+    while offset < bytes.len() {
+        let Some(header_end) = offset.checked_add(8) else {
+            return true;
+        };
+        if header_end > bytes.len() {
+            return true;
+        }
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        if chunk_len > MAX_PNG_CHUNK_LEN {
+            return true;
+        }
+        let chunk_type = [
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return true;
+        }
+        let Ok(data_len) = usize::try_from(chunk_len) else {
+            return true;
+        };
+        let Some(next) = header_end
+            .checked_add(data_len)
+            .and_then(|n| n.checked_add(4))
+        else {
+            return true;
+        };
+        if next > bytes.len() {
+            return true;
+        }
+        if matches!(
+            &chunk_type,
+            b"iCCP" | b"gAMA" | b"cHRM" | b"cICP" | b"mDCV" | b"cLLI" | b"acTL"
+        ) {
+            return true;
+        }
+        if &chunk_type == b"IEND" {
+            return chunk_len != 0 || next != bytes.len();
+        }
+        offset = next;
+    }
+    // Reached EOF without an IEND chunk -> fail closed.
+    true
+}
+
 /// Minimum byte length of a valid PNG (`8`-byte signature + `25`-byte `IHDR` + `12`-byte
 /// empty `IDAT` + `12`-byte `IEND`).
 const MIN_VALID_PNG_LEN: u64 = 8 + (12 + 13) + 12 + 12;
@@ -575,5 +638,51 @@ mod tests {
         assert!(strip_png_file_cached(&clean_path, &cache_dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_color_profile_apng_and_fails_closed_on_malformed_png() {
+        // Non-PNG returns false.
+        assert!(!has_color_profile_or_apng_chunk(b""));
+        assert!(!has_color_profile_or_apng_chunk(b"not a png"));
+
+        let clean = encode_1x37_gradient_png();
+        assert!(!has_color_profile_or_apng_chunk(&clean));
+
+        // sRGB / tEXt without ICC/HDR/APNG chunks return false.
+        let with_srgb = inject_chunks_after_ihdr(&clean, &[(b"sRGB", &[0u8]), (b"tEXt", b"K\0V")]);
+        assert!(!has_color_profile_or_apng_chunk(&with_srgb));
+
+        // Each color-management / HDR / APNG chunk returns true.
+        for chunk_type in [
+            b"iCCP", b"gAMA", b"cHRM", b"cICP", b"mDCV", b"cLLI", b"acTL",
+        ] {
+            let injected = inject_chunks_after_ihdr(&clean, &[(chunk_type, &[0u8; 4])]);
+            assert!(
+                has_color_profile_or_apng_chunk(&injected),
+                "expected {:?} to be flagged",
+                std::str::from_utf8(chunk_type)
+            );
+        }
+
+        // Malformed / truncated / overflowing / trailing-data PNGs fail closed (return true).
+        assert!(has_color_profile_or_apng_chunk(&PNG_SIGNATURE));
+        assert!(has_color_profile_or_apng_chunk(&clean[..clean.len() - 1]));
+        assert!(has_color_profile_or_apng_chunk(&clean[..clean.len() - 12]));
+
+        let mut with_trailing = clean.clone();
+        with_trailing.extend_from_slice(b"EXTRA");
+        assert!(has_color_profile_or_apng_chunk(&with_trailing));
+
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&PNG_SIGNATURE);
+        overflow.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow.extend_from_slice(b"IHDR");
+        overflow.extend_from_slice(&[0u8; 20]);
+        assert!(has_color_profile_or_apng_chunk(&overflow));
+
+        let mut bad_type = clean.clone();
+        bad_type[12] = 0xFF;
+        assert!(has_color_profile_or_apng_chunk(&bad_type));
     }
 }

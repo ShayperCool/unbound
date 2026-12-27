@@ -6058,6 +6058,37 @@ fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32
     )
 }
 
+/// Minimum texel area required before applying mobile block compression so tiny icons/strips
+/// (e.g., 1×37 gradients or 8×8 icons) stay compact PNGs instead of paying `.utex` header overhead.
+const MIN_ANDROID_BLOCK_COMPRESS_PIXELS: u64 = 256;
+
+/// Maps an explicit mobile Unity `TextureImporterFormat` code (from Android `.meta` overrides)
+/// to a supported `.utex` v3 block-compressed format.
+///
+/// Preserves Unity's normal-map contract by rejecting alpha-bearing ETC2 overrides on normal maps
+/// (which encode XYZ into opaque channels).
+fn explicit_android_block_format(
+    explicit_format: Option<i64>,
+    texture_type: unbound_assets::texture::TextureType,
+) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_bundle::utex::UtexFormat;
+    match explicit_format? {
+        // ETC_RGB4 (34), ETC2_RGB (45), ETC_RGB4Crunched (64)
+        34 | 45 | 64 => Some(UtexFormat::Etc2Rgb8),
+        // ETC2_RGBA1 (46), ETC2_RGBA8 (47), ETC2_RGBA8Crunched (65)
+        46 | 47 | 65 if texture_type != unbound_assets::texture::TextureType::NormalMap => {
+            Some(UtexFormat::Etc2Rgba8)
+        }
+        // ASTC_4x4 (48), ASTC_5x5 (49), legacy ASTC_RGBA_4x4/5x5 (54/55) -> Astc4x4
+        48 | 49 | 54 | 55 => Some(UtexFormat::Astc4x4),
+        // ASTC_6x6 (50), legacy ASTC_RGBA_6x6 (56)
+        50 | 56 => Some(UtexFormat::Astc6x6),
+        // ASTC_8x8..12x12 (51..=53), legacy ASTC_RGBA_8x8..12x12 (57..=59) -> Astc8x8
+        51..=53 | 57..=59 => Some(UtexFormat::Astc8x8),
+        _ => None,
+    }
+}
+
 /// Selects a GPU-uploadable Android block-compressed `.utex` format for `(width, height)`,
 /// guaranteeing `width % block_dim == 0 && height % block_dim == 0` so `unbound-render`'s
 /// `can_upload_blocks` uploads native GPU blocks without falling back to uncompressed RGBA8.
@@ -6072,20 +6103,37 @@ fn select_android_block_format(
 ) -> Option<unbound_bundle::utex::UtexFormat> {
     use unbound_bundle::utex::UtexFormat;
 
-    let aligned = |bd: u32| width >= 16 && height >= 16 && width % bd == 0 && height % bd == 0;
+    let area = u64::from(width) * u64::from(height);
+    let aligned = |bd: u32| {
+        area >= MIN_ANDROID_BLOCK_COMPRESS_PIXELS
+            && width >= bd
+            && height >= bd
+            && width % bd == 0
+            && height % bd == 0
+    };
+    let resolve_explicit_aligned = || {
+        let fmt = explicit_android_block_format(explicit_format, texture_type)?;
+        if aligned(fmt.block_dim()) {
+            Some(fmt)
+        } else if matches!(fmt, UtexFormat::Astc6x6 | UtexFormat::Astc8x8) && aligned(4) {
+            Some(UtexFormat::Astc4x4)
+        } else {
+            None
+        }
+    };
     match mode {
         AndroidTextureCompression::None => None,
         AndroidTextureCompression::Etc2 => {
+            if let Some(fmt) = resolve_explicit_aligned() {
+                return Some(fmt);
+            }
             if !aligned(4) {
                 return None;
             }
-            match explicit_format {
-                Some(34 | 45) => Some(UtexFormat::Etc2Rgb8),
-                Some(47) if texture_type != unbound_assets::texture::TextureType::NormalMap => {
-                    Some(UtexFormat::Etc2Rgba8)
-                }
-                _ if opaque => Some(UtexFormat::Etc2Rgb8),
-                _ => Some(UtexFormat::Etc2Rgba8),
+            if opaque {
+                Some(UtexFormat::Etc2Rgb8)
+            } else {
+                Some(UtexFormat::Etc2Rgba8)
             }
         }
         AndroidTextureCompression::Astc4x4 => aligned(4).then_some(UtexFormat::Astc4x4),
@@ -6109,18 +6157,8 @@ fn select_android_block_format(
         }
         AndroidTextureCompression::AstcAuto => {
             // Honor explicit Android `.meta` block formats when GPU-block-aligned.
-            match explicit_format {
-                Some(48 | 54) if aligned(4) => return Some(UtexFormat::Astc4x4),
-                Some(50 | 56) if aligned(6) => return Some(UtexFormat::Astc6x6),
-                Some(51 | 57) if aligned(8) => return Some(UtexFormat::Astc8x8),
-                Some(34 | 45) if aligned(4) => return Some(UtexFormat::Etc2Rgb8),
-                Some(47)
-                    if aligned(4)
-                        && texture_type != unbound_assets::texture::TextureType::NormalMap =>
-                {
-                    return Some(UtexFormat::Etc2Rgba8);
-                }
-                _ => {}
+            if let Some(fmt) = resolve_explicit_aligned() {
+                return Some(fmt);
             }
             let is_normal_map = texture_type == unbound_assets::texture::TextureType::NormalMap;
             match compression_tier {
@@ -6156,6 +6194,65 @@ fn select_android_block_format(
     }
 }
 
+/// Selects a mobile block-compressed `.utex` format for non-block-aligned (NPOT) 2D textures
+/// (such as `Sprite`, `Gui`, and `nPOTScale: 0` textures with `textureCompression != 0`).
+///
+/// `unbound-render`'s `resolve_block_packet` checks `can_upload_blocks` (requiring
+/// `width % block_dim == 0 && height % block_dim == 0`) and transparently decodes NPOT compressed
+/// packets via `decode_blocks_mobile` to exact logical `(width, height)` RGBA8 before calling
+/// `wgpu::Device::create_texture`, so NPOT `.utex` assets never fail `wgpu` GLES3/Vulkan/Metal
+/// block-dimension validation and preserve exact Sprite rects, PPU, and 9-slice borders while
+/// compressing detailed NPOT sprites and splash images instead of shipping raw PNGs or bulky
+/// uncompressed `Rgba8` `.utex` payloads.
+fn select_android_npot_block_format(
+    mode: AndroidTextureCompression,
+    width: u32,
+    height: u32,
+    opaque: bool,
+    explicit_format: Option<i64>,
+    compression_tier: i32,
+    texture_type: unbound_assets::texture::TextureType,
+) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_bundle::utex::UtexFormat;
+
+    if width < 4
+        || height < 4
+        || u64::from(width) * u64::from(height) < MIN_ANDROID_BLOCK_COMPRESS_PIXELS
+    {
+        return None;
+    }
+    match mode {
+        AndroidTextureCompression::None => None,
+        AndroidTextureCompression::Etc2 => {
+            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
+                return Some(fmt);
+            }
+            if opaque {
+                Some(UtexFormat::Etc2Rgb8)
+            } else {
+                Some(UtexFormat::Etc2Rgba8)
+            }
+        }
+        AndroidTextureCompression::Astc4x4 => Some(UtexFormat::Astc4x4),
+        AndroidTextureCompression::Astc6x6 => Some(UtexFormat::Astc6x6),
+        AndroidTextureCompression::Astc8x8 => Some(UtexFormat::Astc8x8),
+        AndroidTextureCompression::AstcAuto => {
+            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
+                return Some(fmt);
+            }
+            if texture_type == unbound_assets::texture::TextureType::NormalMap
+                || compression_tier == 2
+            {
+                Some(UtexFormat::Astc4x4)
+            } else if compression_tier == 3 {
+                Some(UtexFormat::Astc8x8)
+            } else {
+                Some(UtexFormat::Astc6x6)
+            }
+        }
+    }
+}
+
 /// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format.
 /// Returns `None` if input dimensions do not match or block encoding fails, so callers never
 /// write raw RGBA bytes under a compressed `.utex` format tag.
@@ -6167,6 +6264,9 @@ fn compress_android_block_slice(
     compression_quality: i32,
 ) -> Option<Vec<u8>> {
     use unbound_bundle::utex::UtexFormat;
+    if width == 0 || height == 0 {
+        return None;
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
@@ -6231,7 +6331,7 @@ fn encode_resized_png_rgba8(rgba: &[u8], w: u32, h: u32, opaque: bool) -> Option
 
     let mut out = Vec::new();
     let encoder =
-        PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive);
+        PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
     if opaque {
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
         for row in rgba.chunks_exact(row_bytes).rev() {
@@ -6307,11 +6407,11 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 23;
-    const SKIP_MARKER: &[u8] = b"v23-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 24;
+    const SKIP_MARKER: &[u8] = b"v24-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
-    const OVERSIZED_PNG_BUDGET_BYTES: usize = 1024 * 1024;
+    const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
     let lighting = project.settings.lighting_encodings("Android");
     let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
     let measured_import_encoders =
@@ -6512,6 +6612,17 @@ pub fn compress_android_textures_incremental(
                     job.meta.settings.compression,
                     job.meta.settings.texture_type,
                 )
+                .or_else(|| {
+                    select_android_npot_block_format(
+                        mode,
+                        tw,
+                        th,
+                        opaque,
+                        job.meta.settings.explicit_format,
+                        job.meta.settings.compression,
+                        job.meta.settings.texture_type,
+                    )
+                })
             } else {
                 None
             };
@@ -6812,6 +6923,23 @@ pub fn compress_android_textures_incremental(
                     } else {
                         None
                     };
+                let target_npot_block_fmt = if target_block_fmt.is_none()
+                    && !decoded.jpeg
+                    && !job.meta.settings.uncompressed
+                    && !job.meta.settings.is_readable
+                {
+                    select_android_npot_block_format(
+                        mode,
+                        final_w,
+                        final_h,
+                        opaque,
+                        job.meta.settings.explicit_format,
+                        job.meta.settings.compression,
+                        job.meta.settings.texture_type,
+                    )
+                } else {
+                    None
+                };
                 let stripped_png = if target_block_fmt.is_none() && cand.ext_lower == "png" {
                     crate::png_strip::strip_png_metadata(&source_bytes)
                 } else {
@@ -6822,11 +6950,14 @@ pub fn compress_android_textures_incremental(
                 let is_oversized_raw = effective_source_len >= LARGE_RAW_TEXTURE_BYTES
                     || final_w.max(final_h) >= LARGE_RAW_TEXTURE_DIM;
                 let consider_uncompressed_utex = target_block_fmt.is_none()
+                    && target_npot_block_fmt.is_none()
                     && !decoded.jpeg
-                    && final_w >= 16
-                    && final_h >= 16
+                    && final_w >= 4
+                    && final_h >= 4
+                    && u64::from(final_w) * u64::from(final_h) >= MIN_ANDROID_BLOCK_COMPRESS_PIXELS
                     && (job.meta.is_baked_or_data_texture() || is_oversized_raw);
                 if target_block_fmt.is_none()
+                    && target_npot_block_fmt.is_none()
                     && !consider_uncompressed_utex
                     && resize_target.is_none()
                 {
@@ -6870,6 +7001,23 @@ pub fn compress_android_textures_incremental(
                     } else {
                         None
                     };
+                let target_npot_block_fmt = if target_block_fmt.is_none()
+                    && !decoded.jpeg
+                    && !job.meta.settings.uncompressed
+                    && !job.meta.settings.is_readable
+                {
+                    select_android_npot_block_format(
+                        mode,
+                        w,
+                        h,
+                        opaque,
+                        job.meta.settings.explicit_format,
+                        job.meta.settings.compression,
+                        job.meta.settings.texture_type,
+                    )
+                } else {
+                    None
+                };
                 let rgba = decoded.rgba;
                 let wrap_u = job.meta.settings.wrap_u as u32;
                 let wrap_v = job.meta.settings.wrap_v as u32;
@@ -6917,7 +7065,83 @@ pub fn compress_android_textures_incremental(
                             None
                         }
                     }
-                } else if consider_uncompressed_utex || target_block_fmt.is_some() {
+                } else if let Some((fmt, blocks)) = target_npot_block_fmt.and_then(|fmt| {
+                    compress_android_block_slice(
+                        fmt,
+                        &rgba,
+                        w,
+                        h,
+                        job.meta.settings.compression_quality,
+                    )
+                    .map(|blocks| (fmt, blocks))
+                }) {
+                    // Non-block-aligned (NPOT) compressible textures decode to exact (w, h) RGBA8
+                    // via `resolve_block_packet` -> `decode_blocks_mobile` on GPU upload. Emit the
+                    // compressed `.utex` whenever it strictly shrinks the payload (or is required
+                    // for baked/data textures or >= 512 KiB oversized PNGs), while keeping small
+                    // flat PNGs when PNG already beats block compression.
+                    let force_baked = job.meta.is_baked_or_data_texture();
+                    let fallback_png = if !force_baked && resize_target.is_some() {
+                        encode_resized_png_rgba8(&rgba, w, h, opaque)
+                    } else {
+                        None
+                    };
+                    let stripped_fallback =
+                        if fallback_png.is_none() && !force_baked && resize_target.is_none() {
+                            stripped_png
+                        } else {
+                            None
+                        };
+                    let reference_len = fallback_png
+                        .as_ref()
+                        .or(stripped_fallback.as_ref())
+                        .map_or(source_bytes.len(), Vec::len);
+                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    match unbound_bundle::utex::encode_layered(
+                        fmt,
+                        job.srgb,
+                        UtexDimension::Tex2D,
+                        w,
+                        h,
+                        1,
+                        1,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &[(w, h, blocks)],
+                    ) {
+                        Ok(b) => {
+                            let packed = unbound_bundle::utex::compress_envelope(b);
+                            if force_baked
+                                || reference_len >= OVERSIZED_PNG_BUDGET_BYTES
+                                || packed.len() < reference_len
+                            {
+                                let comp_len = packed.len();
+                                encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                                total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                                total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
+                                Some(EncodedTex::Utex(packed))
+                            } else {
+                                fallback_png
+                                    .map(EncodedTex::ResizedPng)
+                                    .or_else(|| stripped_fallback.map(EncodedTex::StrippedPng))
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android NPOT 2D .utex encode failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            fallback_png
+                                .map(EncodedTex::ResizedPng)
+                                .or_else(|| stripped_fallback.map(EncodedTex::StrippedPng))
+                        }
+                    }
+                } else if consider_uncompressed_utex
+                    || target_block_fmt.is_some()
+                    || target_npot_block_fmt.is_some()
+                {
                     let force_baked = job.meta.is_baked_or_data_texture();
                     let fallback_png = if !force_baked && resize_target.is_some() {
                         encode_resized_png_rgba8(&rgba, w, h, opaque)
@@ -6938,6 +7162,21 @@ pub fn compress_android_textures_incremental(
                         .as_ref()
                         .or(stripped_fallback.as_ref())
                         .map_or(source_bytes.len(), Vec::len);
+                    // For oversized (>= 512 KiB) uncompressed/readable PNGs without ICC/HDR/APNG
+                    // chunks, try optimal lossless PNG re-encoding first so opaque or poorly
+                    // compressed PNGs can drop cleanly below 512 KiB instead of expanding into a
+                    // larger lossless `UTZ1(Rgba8)` `.utex`.
+                    if !force_baked
+                        && resize_target.is_none()
+                        && cand.ext_lower == "png"
+                        && reference_len >= OVERSIZED_PNG_BUDGET_BYTES
+                        && !crate::png_strip::has_color_profile_or_apng_chunk(&source_bytes)
+                        && let Some(reencoded) = encode_resized_png_rgba8(&rgba, w, h, opaque)
+                        && reencoded.len() < OVERSIZED_PNG_BUDGET_BYTES
+                        && reencoded.len() < reference_len
+                    {
+                        return Some(EncodedTex::StrippedPng(reencoded));
+                    }
                     let rgba_len = (w as usize) * (h as usize) * 4;
                     match unbound_bundle::utex::encode_layered(
                         UtexFormat::Rgba8,
@@ -6956,8 +7195,8 @@ pub fn compress_android_textures_incremental(
                         Ok(b) => {
                             let packed = unbound_bundle::utex::compress_envelope(b);
                             // Always pack baked/data textures (normal maps, etc.) and textures
-                            // meeting the 1 MiB oversized-PNG budget or shrinking under UTZ1;
-                            // keep smaller compact PNGs for detailed < 1 MiB isReadable/uncompressed
+                            // meeting the 512 KiB oversized-PNG budget or shrinking under UTZ1;
+                            // keep smaller compact PNGs for detailed < 512 KiB isReadable/uncompressed
                             // textures so APK size never regresses.
                             if force_baked
                                 || reference_len >= OVERSIZED_PNG_BUDGET_BYTES
@@ -10929,9 +11168,9 @@ mod tests {
         )
         .unwrap();
 
-        // 2. 100x256 non-4x4-ratio alpha Sprite with Android maxTextureSize=64
-        //    -> fit_max_size(100, 256, 64) = 25x64 (25 % 4 != 0) -> cached downscaled .resized.png
-        //    preserving top-down row orientation (top=red, bottom=blue)!
+        // 2. 100x256 non-4x4-ratio alpha Sprite with Android maxTextureSize=64 & textureCompression=1
+        //    -> fit_max_size(100, 256, 64) = 25x64 (25 % 4 != 0) -> NPOT ETC2 RGBA8 `.utex`
+        //    preserving exact 25x64 logical dimensions and bottom-up row orientation!
         let non4_sprite = root.join("Assets/TallBanner.png");
         make_two_tone_png(
             &non4_sprite,
@@ -10943,6 +11182,22 @@ mod tests {
         fs::write(
             root.join("Assets/TallBanner.png.meta"),
             "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nTextureImporter:\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 1\n",
+        )
+        .unwrap();
+
+        // 2b. 100x256 uncompressed non-4x4 alpha Sprite with Android maxTextureSize=64
+        //     -> downscaled to 25x64 cached RGBA8 `.resized.png` preserving top=red, bottom=blue!
+        let uncomp_non4_alpha = root.join("Assets/CrispAlphaBanner.png");
+        make_two_tone_png(
+            &uncomp_non4_alpha,
+            100,
+            256,
+            [240, 20, 30, 180],
+            [20, 40, 240, 180],
+        );
+        fs::write(
+            root.join("Assets/CrispAlphaBanner.png.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444445\nTextureImporter:\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 0\n    overridden: 1\n",
         )
         .unwrap();
 
@@ -11011,6 +11266,7 @@ mod tests {
             "assets/Assets/TallBanner.png".to_string(),
             "assets/Assets/CrispUi.png".to_string(),
             "assets/Assets/SkyCard.jpg".to_string(),
+            "assets/Assets/CrispAlphaBanner.png".to_string(),
         ];
         let mut asset_index = vec![
             make_entry(
@@ -11033,12 +11289,21 @@ mod tests {
                 "Assets/SkyCard.jpg",
                 "assets/Assets/SkyCard.jpg",
             ),
+            make_entry(
+                "44444444444444444444444444444445",
+                "Assets/CrispAlphaBanner.png",
+                "assets/Assets/CrispAlphaBanner.png",
+            ),
         ];
         let mut sources = BTreeMap::new();
         sources.insert("assets/Assets/Icon.png".into(), pot_sprite.clone());
         sources.insert("assets/Assets/TallBanner.png".into(), non4_sprite.clone());
         sources.insert("assets/Assets/CrispUi.png".into(), uncomp_sprite.clone());
         sources.insert("assets/Assets/SkyCard.jpg".into(), non4_jpg.clone());
+        sources.insert(
+            "assets/Assets/CrispAlphaBanner.png".into(),
+            uncomp_non4_alpha.clone(),
+        );
 
         compress_android_textures_incremental(
             &project,
@@ -11055,21 +11320,58 @@ mod tests {
         let parsed = unbound_bundle::utex::decode(&utex_bytes).unwrap();
         assert_eq!((parsed.width, parsed.height), (64, 64));
 
-        // 2. TallBanner.png (alpha) -> 25x64 cached PNG with preserved top-down orientation
-        assert_eq!(asset_index[1].pack_path, "assets/Assets/TallBanner.png");
-        let banner_file = &sources["assets/Assets/TallBanner.png"];
-        assert_ne!(banner_file, &non4_sprite);
-        let banner_img = image::open(banner_file).unwrap().to_rgba8();
-        assert_eq!((banner_img.width(), banner_img.height()), (25, 64));
-        let banner_top = banner_img.get_pixel(12, 4).0;
-        let banner_bot = banner_img.get_pixel(12, 59).0;
+        // 2. TallBanner.png (compressed NPOT alpha sprite) -> 25x64 NPOT ETC2 RGBA8 .utex
+        //    preserving exact logical dimensions and bottom-up Unity orientation (row 59=red, row 4=blue).
+        assert_eq!(
+            asset_index[1].pack_path,
+            "assets/Assets/TallBanner.png.utex"
+        );
+        let banner_utex_bytes = fs::read(&sources["assets/Assets/TallBanner.png.utex"]).unwrap();
+        let banner_parsed = unbound_bundle::utex::decode(&banner_utex_bytes).unwrap();
+        assert_eq!((banner_parsed.width, banner_parsed.height), (25, 64));
+        assert_eq!(
+            banner_parsed.format,
+            unbound_bundle::utex::UtexFormat::Etc2Rgba8
+        );
+        let banner_rgba = unbound_bundle::utex::decode_to_rgba8(
+            banner_parsed.format,
+            banner_parsed.width,
+            banner_parsed.height,
+            banner_parsed.blocks(),
+        )
+        .unwrap();
+        let banner_top = &banner_rgba[(59 * 25 + 12) * 4..][..4];
+        let banner_bot = &banner_rgba[(4 * 25 + 12) * 4..][..4];
         assert!(
             banner_top[0] > 200 && banner_top[2] < 60 && banner_top[3] > 150,
-            "TallBanner top pixel should be red (not inverted): {banner_top:?}"
+            "TallBanner.utex top pixel (bottom-up row 59) should be red: {banner_top:?}"
         );
         assert!(
             banner_bot[2] > 200 && banner_bot[0] < 60 && banner_bot[3] > 150,
-            "TallBanner bottom pixel should be blue (not inverted): {banner_bot:?}"
+            "TallBanner.utex bottom pixel (bottom-up row 4) should be blue: {banner_bot:?}"
+        );
+
+        // 2b. CrispAlphaBanner.png (uncompressed NPOT alpha) -> 25x64 cached PNG with preserved top-down orientation
+        assert_eq!(
+            asset_index[4].pack_path,
+            "assets/Assets/CrispAlphaBanner.png"
+        );
+        let alpha_banner_file = &sources["assets/Assets/CrispAlphaBanner.png"];
+        assert_ne!(alpha_banner_file, &uncomp_non4_alpha);
+        let alpha_banner_img = image::open(alpha_banner_file).unwrap().to_rgba8();
+        assert_eq!(
+            (alpha_banner_img.width(), alpha_banner_img.height()),
+            (25, 64)
+        );
+        let alpha_top = alpha_banner_img.get_pixel(12, 4).0;
+        let alpha_bot = alpha_banner_img.get_pixel(12, 59).0;
+        assert!(
+            alpha_top[0] > 200 && alpha_top[2] < 60 && alpha_top[3] > 150,
+            "CrispAlphaBanner top pixel should be red (not inverted): {alpha_top:?}"
+        );
+        assert!(
+            alpha_bot[2] > 200 && alpha_bot[0] < 60 && alpha_bot[3] > 150,
+            "CrispAlphaBanner bottom pixel should be blue (not inverted): {alpha_bot:?}"
         );
 
         // 3. CrispUi.png (opaque uncompressed) -> 32x32 cached RGB8 PNG preserving orientation
@@ -12526,11 +12828,27 @@ mod tests {
             sa_png
         );
 
-        // 4b) Control: noisy < 1 MiB isReadable PNG stays compact PNG (never bloats into UTZ1).
+        // 4b) Control: noisy 512x512 isReadable PNG stays compact lossless PNG (< 512 KiB budget,
+        //     never bloats into UTZ1) and decodes bit-identically pixel-for-pixel.
         assert_eq!(asset_index[6].pack_path, "assets/Assets/ReadableNoisy.png");
+        let staged_noisy_bytes = fs::read(&sources["assets/Assets/ReadableNoisy.png"]).unwrap();
+        let orig_noisy_bytes = fs::read(&readable_noisy_png).unwrap();
+        assert!(
+            staged_noisy_bytes.len() < 512 * 1024,
+            "staged ReadableNoisy.png must stay strictly under the 512 KiB budget (got {} B)",
+            staged_noisy_bytes.len()
+        );
+        assert!(staged_noisy_bytes.len() <= orig_noisy_bytes.len());
         assert_eq!(
-            sources["assets/Assets/ReadableNoisy.png"],
-            readable_noisy_png
+            image::load_from_memory(&staged_noisy_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            image::load_from_memory(&orig_noisy_bytes)
+                .unwrap()
+                .to_rgba8()
+                .as_raw(),
+            "losslessly optimized ReadableNoisy.png must decode bit-identical RGBA8"
         );
 
         // 7) RGBM Lightmap with alphaUsage: 0 -> Etc2Rgba8 preserving RGBM multiplier alpha (< 255).
@@ -13875,6 +14193,630 @@ mod tests {
             android_incremental::mtime_nanos(&fs::metadata(stripped_1_path).unwrap()),
             mtime_1
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_textures_npot_sprites_splash_and_explicit_overrides() {
+        use unbound_assets::texture::TextureType;
+        use unbound_bundle::utex::UtexFormat;
+
+        // Unit-check selector contracts for aligned thin strips, explicit Android `.meta`
+        // overrides, and NPOT compression formats.
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                4,
+                256,
+                true,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Etc2Rgb8),
+            "4x256 GPU-aligned thin strip (area 1024 >= 256) must select native Etc2Rgb8"
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                8,
+                8,
+                true,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            None,
+            "tiny 8x8 icon (area 64 < 256) must stay outside block compression"
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                64,
+                64,
+                false,
+                Some(51), // explicit Android ASTC_8x8
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc8x8),
+            "explicit Android ASTC_8x8 override must be honored in Etc2 mode when 8-aligned"
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                1337,
+                1789,
+                true,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            None,
+            "select_android_block_format must remain strictly GPU-block-aligned"
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Etc2,
+                1337,
+                1789,
+                true,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Etc2Rgb8)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Etc2,
+                301,
+                151,
+                false,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Etc2Rgba8)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Etc2,
+                301,
+                151,
+                false,
+                Some(50), // explicit Android ASTC_6x6
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc6x6)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::AstcAuto,
+                301,
+                151,
+                false,
+                None,
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc6x6)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::AstcAuto,
+                301,
+                151,
+                false,
+                None,
+                3, // Low quality
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc8x8)
+        );
+        // Explicit CLI ASTC modes override `.meta` `explicit_format`, matching
+        // `select_android_block_format` precedence.
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Astc4x4,
+                301,
+                151,
+                true,
+                Some(45), // ETC2_RGB4 in .meta
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc4x4)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Astc6x6,
+                301,
+                151,
+                true,
+                Some(45),
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc6x6)
+        );
+        assert_eq!(
+            select_android_npot_block_format(
+                AndroidTextureCompression::Astc8x8,
+                301,
+                151,
+                true,
+                Some(45),
+                1,
+                TextureType::Sprite
+            ),
+            Some(UtexFormat::Astc8x8)
+        );
+        // Zero-dimension guard on `compress_android_block_slice`.
+        assert!(compress_android_block_slice(UtexFormat::Etc2Rgb8, &[], 0, 16, 50).is_none());
+        assert!(compress_android_block_slice(UtexFormat::Etc2Rgb8, &[], 16, 0, 50).is_none());
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_npot_sprite_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/UI")).unwrap();
+        fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        fn write_png(path: &Path, w: u32, h: u32, mut f: impl FnMut(u32, u32) -> [u8; 4]) {
+            let mut img = image::RgbaImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    img.put_pixel(x, y, image::Rgba(f(x, y)));
+                }
+            }
+            img.save(path).unwrap();
+        }
+        let hash_px = |x: u32, y: u32, alpha: u8| -> [u8; 4] {
+            let mut h = x
+                .wrapping_mul(0x9e37_79b1)
+                .wrapping_add(y.wrapping_mul(0x85eb_ca77));
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2c1b_3c6d);
+            h ^= h >> 12;
+            [
+                ((x.wrapping_mul(3) + (h & 0x3f)) & 0xff) as u8,
+                ((y.wrapping_mul(5) + ((h >> 8) & 0x3f)) & 0xff) as u8,
+                (((x ^ y) + ((h >> 16) & 0x3f)) & 0xff) as u8,
+                alpha,
+            ]
+        };
+
+        // 1) Oversized (> 512 KiB) NPOT SplashScreen Sprite (`755x1013`, textureType=8,
+        //    nPOTScale=0, textureCompression=1, isReadable=0) -> Etc2Rgb8 `.utex`, strictly smaller
+        //    than BOTH raw PNG and lossless UTZ1(Rgba8)!
+        let splash_path = root.join("Assets/UI/SplashScreen.png");
+        write_png(&splash_path, 755, 1013, |x, y| hash_px(x, y, 255));
+        let splash_png_len = fs::metadata(&splash_path).unwrap().len() as usize;
+        assert!(
+            splash_png_len > 512 * 1024,
+            "SplashScreen fixture must exceed 512 KiB, got {splash_png_len} B"
+        );
+        fs::write(
+            root.join("Assets/UI/SplashScreen.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  nPOTScale: 0\n  isReadable: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 2) Detailed NPOT alpha UI Sprite (`301x151`, 9-slice border [12, 14, 16, 18], red left
+        //    column and pure blue right column) -> Etc2Rgba8 `.utex`, strictly smaller than PNG,
+        //    preserving exact dimensions, Sprite rect/PPU/border, and zero opposite-edge wrap bleed!
+        let ui_panel_path = root.join("Assets/UI/DetailPanel.png");
+        write_png(&ui_panel_path, 301, 151, |x, y| {
+            if x < 4 {
+                [250, 10, 10, 220]
+            } else if x == 300 {
+                [10, 10, 250, 200]
+            } else {
+                let a = if (x + y) % 7 == 0 { 160 } else { 245 };
+                hash_px(x, y, a)
+            }
+        });
+        let ui_panel_png_len = fs::metadata(&ui_panel_path).unwrap().len() as usize;
+        fs::write(
+            root.join("Assets/UI/DetailPanel.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 12, y: 14, z: 16, w: 18}\n  nPOTScale: 0\n  alphaIsTransparency: 1\n  isReadable: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 3) NPOT Sprite with explicit Android `ASTC_6x6` (50) override -> honors Astc6x6 even
+        //    under default `AndroidTextureCompression::Etc2` mode!
+        let astc_override_path = root.join("Assets/UI/OverrideAstc6x6.png");
+        write_png(&astc_override_path, 251, 181, |x, y| hash_px(x, y, 210));
+        let astc_png_len = fs::metadata(&astc_override_path).unwrap().len() as usize;
+        fs::write(
+            root.join("Assets/UI/OverrideAstc6x6.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 50\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 4) GPU-aligned thin strip (`4x256`) -> native GPU Etc2Rgb8 `.utex`.
+        let strip_path = root.join("Assets/UI/ThinBar.png");
+        write_png(&strip_path, 4, 256, |x, y| {
+            [(y & 0xff) as u8, (x * 60) as u8, 200, 255]
+        });
+        fs::write(
+            root.join("Assets/UI/ThinBar.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 5) Control: well-compressed smooth-gradient NPOT Sprite (`63x63`, Paeth + Best PNG < 1 KB)
+        //    where PNG strictly beats `UTZ1(Etc2Rgba8)` must stay compact PNG (never bloats APK).
+        let compact_grad_path = root.join("Assets/UI/CompactGradientBadge.png");
+        {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::{ColorType, ImageEncoder};
+            let mut raw = Vec::with_capacity(63 * 63 * 4);
+            for y in 0..63u32 {
+                for x in 0..63u32 {
+                    raw.extend_from_slice(&[
+                        (x * 4) as u8,
+                        (y * 4) as u8,
+                        ((x + y) * 2) as u8,
+                        (128 + x * 2) as u8,
+                    ]);
+                }
+            }
+            let mut png_bytes = Vec::new();
+            PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Best, FilterType::Paeth)
+                .write_image(&raw, 63, 63, ColorType::Rgba8.into())
+                .unwrap();
+            assert!(
+                png_bytes.len() < 1024,
+                "Paeth+Best smooth gradient control PNG must be < 1 KB, got {} B",
+                png_bytes.len()
+            );
+            fs::write(&compact_grad_path, &png_bytes).unwrap();
+        }
+        fs::write(
+            root.join("Assets/UI/CompactGradientBadge.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000005\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 6) Oversized (> 512 KiB) truly uncompressed (`textureCompression: 0`) RGBA8 Preview PNG:
+        //    must NEVER ship as >= 512 KiB raw PNG outside StreamingAssets!
+        let preview_uncomp_path = root.join("Assets/UI/PreviewWindow.png");
+        write_png(&preview_uncomp_path, 620, 410, |x, y| {
+            let mut px = hash_px(
+                x,
+                y,
+                ((x.wrapping_mul(17) ^ y.wrapping_mul(31)) & 0xff) as u8,
+            );
+            px[0] ^= ((x * 13) & 0xff) as u8;
+            px[1] ^= ((y * 29) & 0xff) as u8;
+            px[2] ^= (((x + y) * 7) & 0xff) as u8;
+            px
+        });
+        let preview_png_len = fs::metadata(&preview_uncomp_path).unwrap().len() as usize;
+        assert!(
+            preview_png_len > 512 * 1024,
+            "PreviewWindow uncompressed fixture must exceed 512 KiB, got {preview_png_len} B"
+        );
+        fs::write(
+            root.join("Assets/UI/PreviewWindow.png.meta"),
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000006\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: 0\n",
+        )
+        .unwrap();
+
+        // 7) Control: oversized PNG inside StreamingAssets stays completely untouched.
+        let sa_splash_path = root.join("Assets/StreamingAssets/RawSplash.png");
+        fs::copy(&splash_path, &sa_splash_path).unwrap();
+
+        // 8) Oversized (>= 512 KiB) uncompressed opaque PNG WITHOUT vs WITH an `iCCP` chunk:
+        //    Fast-encoded RGBA8 PNG of an opaque image shrinks cleanly < 512 KiB when re-encoded
+        //    as optimal RGB8 PNG (item 8a), whereas the identical PNG carrying an `iCCP` profile
+        //    must NOT be losslessly re-encoded (item 8b falls back to lossless `Rgba8` `.utex`
+        //    instead of silently dropping the ICC profile).
+        let opaque_reencode_path = root.join("Assets/UI/UncompOpaqueClean.png");
+        let opaque_iccp_path = root.join("Assets/UI/UncompOpaqueIccp.png");
+        {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::{ColorType, ImageEncoder};
+            let (ow, oh) = (560u32, 340u32);
+            let mut raw = Vec::with_capacity((ow * oh * 4) as usize);
+            for y in 0..oh {
+                for x in 0..ow {
+                    let px = hash_px(x, y, 255);
+                    raw.extend_from_slice(&[px[0] & 0xFC, px[1] & 0xFC, px[2] & 0xFC, 255]);
+                }
+            }
+            let mut fast_png = Vec::new();
+            PngEncoder::new_with_quality(
+                &mut fast_png,
+                CompressionType::Fast,
+                FilterType::NoFilter,
+            )
+            .write_image(&raw, ow, oh, ColorType::Rgba8.into())
+            .unwrap();
+            assert!(
+                fast_png.len() > 512 * 1024,
+                "Fast-encoded opaque uncompressed fixture must exceed 512 KiB, got {} B",
+                fast_png.len()
+            );
+            fs::write(&opaque_reencode_path, &fast_png).unwrap();
+
+            // Inject a valid `iCCP` chunk right after `IHDR` (offset 8 + 25 = 33).
+            let iccp_data = b"TestICC\0\0\x78\x9c\x03\x00\x00\x00\x00\x01";
+            let mut iccp_chunk = Vec::with_capacity(12 + iccp_data.len());
+            iccp_chunk.extend_from_slice(&(iccp_data.len() as u32).to_be_bytes());
+            iccp_chunk.extend_from_slice(b"iCCP");
+            iccp_chunk.extend_from_slice(iccp_data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in &iccp_chunk[4..] {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            iccp_chunk.extend_from_slice(&(!crc).to_be_bytes());
+            let mut with_iccp = Vec::with_capacity(fast_png.len() + iccp_chunk.len());
+            with_iccp.extend_from_slice(&fast_png[..33]);
+            with_iccp.extend_from_slice(&iccp_chunk);
+            with_iccp.extend_from_slice(&fast_png[33..]);
+            assert!(crate::png_strip::has_color_profile_or_apng_chunk(
+                &with_iccp
+            ));
+            fs::write(&opaque_iccp_path, &with_iccp).unwrap();
+        }
+        let uncomp_meta = |guid: &str| {
+            format!(
+                "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: 0\n"
+            )
+        };
+        fs::write(
+            root.join("Assets/UI/UncompOpaqueClean.png.meta"),
+            uncomp_meta("71000000000000000000000000000008"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/UI/UncompOpaqueIccp.png.meta"),
+            uncomp_meta("71000000000000000000000000000009"),
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lighting = project.settings.lighting_encodings("Android");
+
+        let fixtures = [
+            (
+                "71000000000000000000000000000001",
+                "Assets/UI/SplashScreen.png",
+                &splash_path,
+            ),
+            (
+                "71000000000000000000000000000002",
+                "Assets/UI/DetailPanel.png",
+                &ui_panel_path,
+            ),
+            (
+                "71000000000000000000000000000003",
+                "Assets/UI/OverrideAstc6x6.png",
+                &astc_override_path,
+            ),
+            (
+                "71000000000000000000000000000004",
+                "Assets/UI/ThinBar.png",
+                &strip_path,
+            ),
+            (
+                "71000000000000000000000000000005",
+                "Assets/UI/CompactGradientBadge.png",
+                &compact_grad_path,
+            ),
+            (
+                "71000000000000000000000000000006",
+                "Assets/UI/PreviewWindow.png",
+                &preview_uncomp_path,
+            ),
+            (
+                "71000000000000000000000000000007",
+                "Assets/StreamingAssets/RawSplash.png",
+                &sa_splash_path,
+            ),
+            (
+                "71000000000000000000000000000008",
+                "Assets/UI/UncompOpaqueClean.png",
+                &opaque_reencode_path,
+            ),
+            (
+                "71000000000000000000000000000009",
+                "Assets/UI/UncompOpaqueIccp.png",
+                &opaque_iccp_path,
+            ),
+        ];
+        let mut packed_assets = Vec::new();
+        let mut asset_index = Vec::new();
+        let mut sources = BTreeMap::new();
+        for (guid, upath, src) in fixtures {
+            let ppath = format!("assets/{upath}");
+            packed_assets.push(ppath.clone());
+            sources.insert(ppath.clone(), src.clone());
+            asset_index.push(PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: upath.into(),
+                pack_path: ppath,
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: parse_packed_texture_meta(src, lighting),
+            });
+        }
+
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::Etc2,
+        )
+        .unwrap();
+
+        // 1) SplashScreen -> NPOT Etc2Rgb8 `.utex` at exact 755x1013, dramatically smaller than PNG.
+        assert_eq!(
+            asset_index[0].pack_path,
+            "assets/Assets/UI/SplashScreen.png.utex"
+        );
+        let splash_utex = fs::read(&sources["assets/Assets/UI/SplashScreen.png.utex"]).unwrap();
+        let splash_dec = unbound_bundle::utex::decode(&splash_utex).unwrap();
+        assert_eq!((splash_dec.width, splash_dec.height), (755, 1013));
+        assert_eq!(splash_dec.format, UtexFormat::Etc2Rgb8);
+        assert!(
+            splash_utex.len() * 100 < splash_png_len * 45,
+            "NPOT Etc2Rgb8 SplashScreen must shrink PNG by >55% ({} vs {splash_png_len})",
+            splash_utex.len()
+        );
+        // Verify Sprite metadata matches exact logical dimensions (no UV/PPU drift).
+        let splash_sprite = &asset_index[0].texture.as_ref().unwrap().sprites[0];
+        assert_eq!(splash_sprite.rect, [0.0, 0.0, 755.0, 1013.0]);
+        assert!((splash_sprite.pixels_per_unit - 100.0).abs() < 1e-3);
+
+        // 2) DetailPanel -> NPOT Etc2Rgba8 `.utex` at exact 301x151, preserving 9-slice border,
+        //    shrinking PNG, and clamping rightmost edge to pure blue (zero red wrap bleed).
+        assert_eq!(
+            asset_index[1].pack_path,
+            "assets/Assets/UI/DetailPanel.png.utex"
+        );
+        let panel_utex = fs::read(&sources["assets/Assets/UI/DetailPanel.png.utex"]).unwrap();
+        let panel_dec = unbound_bundle::utex::decode(&panel_utex).unwrap();
+        assert_eq!((panel_dec.width, panel_dec.height), (301, 151));
+        assert_eq!(panel_dec.format, UtexFormat::Etc2Rgba8);
+        assert!(
+            panel_utex.len() < ui_panel_png_len,
+            "NPOT Etc2Rgba8 DetailPanel must shrink PNG ({} vs {ui_panel_png_len})",
+            panel_utex.len()
+        );
+        let panel_rgba = unbound_bundle::utex::decode_to_rgba8(
+            panel_dec.format,
+            panel_dec.width,
+            panel_dec.height,
+            panel_dec.blocks(),
+        )
+        .unwrap();
+        let right_edge_px = &panel_rgba[(75 * 301 + 300) * 4..][..4];
+        assert!(
+            right_edge_px[0] < 20
+                && right_edge_px[2] > 230
+                && (right_edge_px[3] as i32 - 200).abs() <= 10,
+            "NPOT DetailPanel right edge must stay pure blue (no opposite-edge red bleed): {right_edge_px:?}"
+        );
+        let panel_sprite = &asset_index[1].texture.as_ref().unwrap().sprites[0];
+        assert_eq!(panel_sprite.rect, [0.0, 0.0, 301.0, 151.0]);
+        assert_eq!(panel_sprite.border, [12.0, 14.0, 16.0, 18.0]);
+        assert!((panel_sprite.pixels_per_unit - 100.0).abs() < 1e-3);
+
+        // 3) OverrideAstc6x6 -> NPOT Astc6x6 `.utex`, honoring explicit Android `.meta` override.
+        assert_eq!(
+            asset_index[2].pack_path,
+            "assets/Assets/UI/OverrideAstc6x6.png.utex"
+        );
+        let astc_utex = fs::read(&sources["assets/Assets/UI/OverrideAstc6x6.png.utex"]).unwrap();
+        let astc_dec = unbound_bundle::utex::decode(&astc_utex).unwrap();
+        assert_eq!((astc_dec.width, astc_dec.height), (251, 181));
+        assert_eq!(astc_dec.format, UtexFormat::Astc6x6);
+        assert!(
+            astc_utex.len() * 100 < astc_png_len * 35,
+            "NPOT Astc6x6 override must shrink PNG by >65% ({} vs {astc_png_len})",
+            astc_utex.len()
+        );
+
+        // 4) ThinBar (4x256) -> GPU-aligned Etc2Rgb8 `.utex`.
+        assert_eq!(
+            asset_index[3].pack_path,
+            "assets/Assets/UI/ThinBar.png.utex"
+        );
+        let strip_dec = unbound_bundle::utex::decode(
+            &fs::read(&sources["assets/Assets/UI/ThinBar.png.utex"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((strip_dec.width, strip_dec.height), (4, 256));
+        assert_eq!(strip_dec.format, UtexFormat::Etc2Rgb8);
+
+        // 5) CompactGradientBadge (63x63 smooth gradient where PNG < `.utex`) stays compact PNG (never bloats APK).
+        assert_eq!(
+            asset_index[4].pack_path,
+            "assets/Assets/UI/CompactGradientBadge.png"
+        );
+
+        // 6) Oversized uncompressed PreviewWindow (> 512 KiB) -> lossless Rgba8 `.utex` (never >512 KiB raw PNG).
+        assert_eq!(
+            asset_index[5].pack_path,
+            "assets/Assets/UI/PreviewWindow.png.utex"
+        );
+        let preview_dec = unbound_bundle::utex::decode(
+            &fs::read(&sources["assets/Assets/UI/PreviewWindow.png.utex"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((preview_dec.width, preview_dec.height), (620, 410));
+        assert_eq!(preview_dec.format, UtexFormat::Rgba8);
+
+        // 7) Control: StreamingAssets raw PNG untouched.
+        assert_eq!(
+            sources["assets/Assets/StreamingAssets/RawSplash.png"],
+            sa_splash_path
+        );
+
+        // 8a) Oversized opaque uncompressed PNG without ICC profile re-encodes losslessly < 512 KiB.
+        assert_eq!(
+            asset_index[7].pack_path,
+            "assets/Assets/UI/UncompOpaqueClean.png"
+        );
+        let clean_opt = fs::read(&sources["assets/Assets/UI/UncompOpaqueClean.png"]).unwrap();
+        assert!(
+            clean_opt.len() < 512 * 1024,
+            "clean opaque uncompressed PNG must re-encode strictly < 512 KiB, got {} B",
+            clean_opt.len()
+        );
+        let clean_before = image::open(&opaque_reencode_path).unwrap().to_rgba8();
+        let clean_after = image::load_from_memory(&clean_opt).unwrap().to_rgba8();
+        assert_eq!(clean_before.as_raw(), clean_after.as_raw());
+
+        // 8b) Identical PNG carrying an `iCCP` chunk must NOT be losslessly re-encoded (falls back
+        //     to lossless Rgba8 `.utex` rather than silently stripping the ICC profile).
+        assert_eq!(
+            asset_index[8].pack_path,
+            "assets/Assets/UI/UncompOpaqueIccp.png.utex"
+        );
+        let iccp_dec = unbound_bundle::utex::decode(
+            &fs::read(&sources["assets/Assets/UI/UncompOpaqueIccp.png.utex"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((iccp_dec.width, iccp_dec.height), (560, 340));
+        assert_eq!(iccp_dec.format, UtexFormat::Rgba8);
 
         let _ = fs::remove_dir_all(&root);
     }

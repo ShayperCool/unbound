@@ -314,14 +314,16 @@ pub(super) fn stored_as_bytes(texture: &mut ImportedTexture, usage: i32, alpha: 
     texture.import_settings_hash = texture.settings.hash();
 }
 
-/// Compresses an RGBA8 image into ETC2 RGB8 blocks (4×4, 8 bytes/block).
+/// Compresses an RGBA8 image into ETC2 RGB8 blocks (4×4, 8 bytes/block), clamping partial
+/// boundary blocks to `(width - 1, height - 1)` for NPOT safety.
 pub fn compress_etc2_rgb8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    etc::compress_level(rgba, width, height, bcn::BlockFormat::Etc2Rgb)
+    etc::compress_level_clamped(rgba, width, height, bcn::BlockFormat::Etc2Rgb)
 }
 
-/// Compresses an RGBA8 image into ETC2 RGBA8 blocks (4×4, 16 bytes/block).
+/// Compresses an RGBA8 image into ETC2 RGBA8 blocks (4×4, 16 bytes/block), clamping partial
+/// boundary blocks to `(width - 1, height - 1)` for NPOT safety.
 pub fn compress_etc2_rgba8(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    etc::compress_level(rgba, width, height, bcn::BlockFormat::Etc2Rgba8)
+    etc::compress_level_clamped(rgba, width, height, bcn::BlockFormat::Etc2Rgba8)
 }
 
 /// Compresses an RGBA8 image into ASTC 4×4 LDR blocks (4×4, 16 bytes/block).

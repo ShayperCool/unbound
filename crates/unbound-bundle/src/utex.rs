@@ -1255,4 +1255,52 @@ mod tests {
         bad_magic.extend_from_slice(&garbage);
         assert!(decode(&bad_magic).is_err());
     }
+
+    #[test]
+    fn utex_npot_etc2_and_astc_round_trip_exact_dimensions() {
+        for (fmt, w, h) in [
+            (UtexFormat::Etc2Rgb8, 137u32, 94u32),
+            (UtexFormat::Etc2Rgba8, 17, 19),
+            (UtexFormat::Etc2Rgb8, 5, 7),
+            (UtexFormat::Astc4x4, 137, 94),
+            (UtexFormat::Astc6x6, 750, 1334),
+            (UtexFormat::Astc8x8, 137, 94),
+        ] {
+            let block_len = fmt.expected_byte_len(w, h);
+            let blocks = vec![0u8; block_len];
+            let encoded = encode_layered(
+                fmt,
+                true,
+                UtexDimension::Tex2D,
+                w,
+                h,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                &[(w, h, blocks.as_slice())],
+            )
+            .unwrap();
+            let packed = compress_envelope(encoded);
+            let decoded = decode(&packed).unwrap();
+            assert_eq!(decoded.format, fmt);
+            assert_eq!((decoded.width, decoded.height), (w, h));
+            assert_eq!(decoded.blocks().len(), block_len);
+
+            let rgba = decode_to_rgba8(
+                decoded.format,
+                decoded.width,
+                decoded.height,
+                decoded.blocks(),
+            )
+            .unwrap();
+            assert_eq!(
+                rgba.len(),
+                (w as usize) * (h as usize) * 4,
+                "decoded NPOT {fmt:?} {w}x{h} must preserve exact logical dimensions"
+            );
+        }
+    }
 }

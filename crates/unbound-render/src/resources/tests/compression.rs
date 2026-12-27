@@ -540,3 +540,117 @@ fn compressed_volumes_decode_every_depth_slice() {
     }
     assert!(!volume_blocks(texture_format::ETC_RGB_DATA, F::all()));
 }
+
+/// Non-block-aligned (NPOT) ETC2 and ASTC packets must NEVER attempt native compressed
+/// `wgpu::Device::create_texture` upload (`can_upload_blocks == false`), and both
+/// `resolve_block_packet` and `decode_blocks_mobile` must decode them cleanly to exact logical
+/// `(width, height)` RGBA8 regardless of GPU features.
+#[test]
+fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
+    use wgpu::Features as F;
+    let all_mobile_features = F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC;
+
+    for (code, bw, bh, bpb, expected_rgba_fmt, w, h) in [
+        (
+            texture_format::ETC_RGB_COLOR,
+            4u32,
+            4u32,
+            8usize,
+            texture_format::SRGB_RGBA8,
+            137u32,
+            94u32,
+        ),
+        (
+            texture_format::ETC_RGBA_COLOR,
+            4,
+            4,
+            16,
+            texture_format::SRGB_RGBA8,
+            301,
+            151,
+        ),
+        (
+            texture_format::ETC_RGB_DATA,
+            4,
+            4,
+            8,
+            texture_format::LINEAR_RGBA8,
+            1337,
+            1789,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST, // 4x4
+            4,
+            4,
+            16,
+            texture_format::SRGB_RGBA8,
+            137,
+            94,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST + 2, // 6x6
+            6,
+            6,
+            16,
+            texture_format::SRGB_RGBA8,
+            750,
+            1334,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST + 3, // 8x8
+            8,
+            8,
+            16,
+            texture_format::SRGB_RGBA8,
+            137,
+            94,
+        ),
+    ] {
+        // Critical wgpu GLES3/Vulkan/Metal safety invariant: NPOT dimensions must NEVER pass
+        // `can_upload_blocks`, even when the device advertises ETC2 + ASTC.
+        assert!(
+            !can_upload_blocks(code, w as i32, h as i32, all_mobile_features),
+            "NPOT {w}x{h} format code {code} must never pass can_upload_blocks"
+        );
+
+        let block_bytes = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * bpb;
+        let pkt = owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: code,
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: vec![0u8; block_bytes],
+            ..owned::Texture::default()
+        };
+
+        // Desktop/shared resolver must decode NPOT packets to RGBA8 with exact logical size.
+        let resolved = resolve_block_packet(&pkt, all_mobile_features)
+            .expect("NPOT compressed packet must be decoded by resolve_block_packet");
+        assert_eq!(resolved.format, expected_rgba_fmt);
+        assert_eq!((resolved.width, resolved.height), (w as i32, h as i32));
+        assert_eq!(resolved.data.len(), (w as usize) * (h as usize) * 4);
+
+        // Mobile decoder path (used on Android builds without `desktop` feature) must also succeed.
+        let mobile = decode_blocks_mobile(&pkt)
+            .unwrap_or_else(|e| panic!("decode_blocks_mobile failed for code {code} {w}x{h}: {e}"));
+        assert_eq!(mobile.format, expected_rgba_fmt);
+        assert_eq!((mobile.width, mobile.height), (w as i32, h as i32));
+        assert_eq!(mobile.data.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    // Control: GPU-block-aligned thin strips (e.g. 4x256, 8x128) MUST pass `can_upload_blocks`.
+    assert!(can_upload_blocks(
+        texture_format::ETC_RGB_COLOR,
+        4,
+        256,
+        all_mobile_features
+    ));
+    assert!(can_upload_blocks(
+        texture_format::ETC_RGBA_COLOR,
+        8,
+        128,
+        all_mobile_features
+    ));
+}
