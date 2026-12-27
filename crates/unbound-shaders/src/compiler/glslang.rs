@@ -106,11 +106,17 @@ impl ShaderCompiler {
             None => (src, entry),
         };
         if let Ok(warn_opts) = build_compile_options(opengl_spv, false)
-            && let Err(shaderc::Error::CompilationError(_, detail)) = self
+            && let Err(warn_err) = self
                 .compiler
                 .compile_into_spirv(effective_src, kind, name, effective_entry, Some(&warn_opts))
         {
-            let detail = detail.trim();
+            let detail = match &warn_err {
+                shaderc::Error::CompilationError(_, msg)
+                | shaderc::Error::InternalError(msg)
+                | shaderc::Error::InvalidStage(msg)
+                | shaderc::Error::InvalidAssembly(msg) => msg.trim(),
+                _ => "",
+            };
             if !detail.is_empty() {
                 return format!("glslang rejected stage for entry point `{entry}`: {detail}");
             }
@@ -255,17 +261,26 @@ struct EntryDefCandidate {
     has_numthreads: bool,
     has_stage_attr: bool,
     is_void_return: bool,
+    has_return_semantic: bool,
     has_sv_param_semantic: bool,
     has_any_semantic: bool,
+    has_struct_return_semantic: bool,
+    has_struct_param_semantic: bool,
+    has_struct_sv_param_semantic: bool,
 }
 
-/// Scans top-level (`depth == 0`) function definitions whose name equals `entry`.
+/// Scans top-level (`depth == 0`) function definitions whose name equals `entry`, along with
+/// top-level struct definitions carrying HLSL semantics (so entry points whose semantics live
+/// inside their return or parameter structs, such as `struct FragOut { float4 c : SV_Target; };
+/// FragOut frag(Varyings i)`, are distinguished from helper overloads).
 fn find_top_level_entry_defs(source: &str, entry: &str) -> Vec<EntryDefCandidate> {
     if entry.is_empty() || !source.contains(entry) {
         return Vec::new();
     }
     let toks = scopes::tokens(source);
     let mut defs = Vec::new();
+    let mut semantic_structs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut sv_semantic_structs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut k = 0usize;
     while k < toks.len() {
         if toks[k].depth != 0 {
@@ -274,6 +289,14 @@ fn find_top_level_entry_defs(source: &str, entry: &str) -> Vec<EntryDefCandidate
         }
         let s = scopes::text(source, &toks[k]);
         if matches!(s, "struct" | "cbuffer" | "tbuffer") {
+            let is_struct = s == "struct";
+            let struct_name = if is_struct {
+                toks.get(k + 1)
+                    .filter(|t| t.kind == scopes::Kind::Word)
+                    .map(|t| scopes::text(source, t))
+            } else {
+                None
+            };
             let mut j = k + 1;
             while j < toks.len()
                 && !(toks[j].depth == 0 && matches!(scopes::text(source, &toks[j]), "{" | ";"))
@@ -281,7 +304,45 @@ fn find_top_level_entry_defs(source: &str, entry: &str) -> Vec<EntryDefCandidate
                 j += 1;
             }
             if j < toks.len() && scopes::text(source, &toks[j]) == "{" {
-                k = scopes::matching(source, &toks, j).map_or(j + 1, |c| c + 1);
+                if let Some(body_close) = scopes::matching(source, &toks, j) {
+                    if let Some(sname) = struct_name {
+                        let mut has_sem = false;
+                        let mut has_sv = false;
+                        for t in j + 1..body_close {
+                            if toks[t].depth == 1 {
+                                let w = scopes::text(source, &toks[t]);
+                                if w == ":"
+                                    && let Some(sem) = toks.get(t + 1)
+                                    && sem.kind == scopes::Kind::Word
+                                {
+                                    has_sem = true;
+                                    if scopes::text(source, sem)
+                                        .get(..3)
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("SV_"))
+                                    {
+                                        has_sv = true;
+                                    }
+                                } else if toks[t].kind == scopes::Kind::Word {
+                                    if semantic_structs.contains(w) {
+                                        has_sem = true;
+                                    }
+                                    if sv_semantic_structs.contains(w) {
+                                        has_sv = true;
+                                    }
+                                }
+                            }
+                        }
+                        if has_sem {
+                            semantic_structs.insert(sname);
+                        }
+                        if has_sv {
+                            sv_semantic_structs.insert(sname);
+                        }
+                    }
+                    k = body_close + 1;
+                } else {
+                    k = j + 1;
+                }
             } else {
                 k = (j + 1).min(toks.len());
             }
@@ -341,19 +402,66 @@ fn find_top_level_entry_defs(source: &str, entry: &str) -> Vec<EntryDefCandidate
                         at += 1;
                     }
                 }
-                let is_void_return = scopes::text(source, &toks[k - 1]) == "void";
+                let ret_word = scopes::text(source, &toks[k - 1]);
+                let is_void_return = ret_word == "void";
+                let has_struct_return_semantic =
+                    toks[k - 1].kind == scopes::Kind::Word && semantic_structs.contains(ret_word);
 
                 let mut has_sv_param_semantic = false;
                 let mut has_param_semantic = false;
+                let mut has_struct_param_semantic = false;
+                let mut has_struct_sv_param_semantic = false;
+                let mut at_param_type = true;
+                let mut angle_depth = 0usize;
                 for t in k + 2..close {
-                    if scopes::text(source, &toks[t]) == ":" {
+                    let tw = scopes::text(source, &toks[t]);
+                    if tw == ":" {
                         has_param_semantic = true;
+                        at_param_type = false;
                         if let Some(sem) = toks.get(t + 1)
                             && scopes::text(source, sem)
-                                .to_ascii_uppercase()
-                                .starts_with("SV_")
+                                .get(..3)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("SV_"))
                         {
                             has_sv_param_semantic = true;
+                        }
+                    } else if tw == "," && angle_depth == 0 {
+                        at_param_type = true;
+                    } else if tw == "<" {
+                        angle_depth += 1;
+                    } else if tw == ">" {
+                        angle_depth = angle_depth.saturating_sub(1);
+                    } else if toks[t].kind == scopes::Kind::Word
+                        && (at_param_type || angle_depth > 0)
+                    {
+                        if matches!(
+                            tw,
+                            "in" | "out"
+                                | "inout"
+                                | "uniform"
+                                | "const"
+                                | "nointerpolation"
+                                | "linear"
+                                | "centroid"
+                                | "noperspective"
+                                | "sample"
+                                | "precise"
+                                | "point"
+                                | "line"
+                                | "triangle"
+                                | "lineadj"
+                                | "triangleadj"
+                        ) {
+                            continue;
+                        }
+                        if semantic_structs.contains(tw) {
+                            has_struct_param_semantic = true;
+                        }
+                        if sv_semantic_structs.contains(tw) {
+                            has_struct_sv_param_semantic = true;
+                        }
+                        if angle_depth == 0 {
+                            at_param_type = false;
                         }
                     }
                 }
@@ -364,8 +472,12 @@ fn find_top_level_entry_defs(source: &str, entry: &str) -> Vec<EntryDefCandidate
                     has_numthreads,
                     has_stage_attr,
                     is_void_return,
+                    has_return_semantic,
                     has_sv_param_semantic,
                     has_any_semantic: has_return_semantic || has_param_semantic,
+                    has_struct_return_semantic,
+                    has_struct_param_semantic,
+                    has_struct_sv_param_semantic,
                 });
                 k = body_close + 1;
                 continue;
@@ -439,14 +551,27 @@ fn disambiguate_entry_point(
     };
 
     let chosen_idx = match kind {
-        shaderc::ShaderKind::Compute => pick_unique(&|d| d.has_numthreads)
-            .or_else(|| pick_unique(&|d| d.is_void_return && d.has_sv_param_semantic)),
+        shaderc::ShaderKind::Compute => pick_unique(&|d| d.has_numthreads).or_else(|| {
+            pick_unique(&|d| {
+                d.is_void_return && (d.has_sv_param_semantic || d.has_struct_sv_param_semantic)
+            })
+        }),
         shaderc::ShaderKind::Geometry
         | shaderc::ShaderKind::TessControl
-        | shaderc::ShaderKind::TessEvaluation => {
-            pick_unique(&|d| d.has_stage_attr).or_else(|| pick_unique(&|d| d.has_any_semantic))
-        }
-        _ => pick_unique(&|d| d.has_any_semantic),
+        | shaderc::ShaderKind::TessEvaluation => pick_unique(&|d| d.has_stage_attr)
+            .or_else(|| pick_unique(&|d| d.has_any_semantic))
+            .or_else(|| {
+                pick_unique(&|d| {
+                    d.has_any_semantic || d.has_struct_return_semantic || d.has_struct_param_semantic
+                })
+            }),
+        _ => pick_unique(&|d| d.has_any_semantic)
+            .or_else(|| pick_unique(&|d| d.has_return_semantic || d.has_struct_return_semantic))
+            .or_else(|| {
+                pick_unique(&|d| {
+                    d.has_any_semantic || d.has_struct_return_semantic || d.has_struct_param_semantic
+                })
+            }),
     }?;
 
     let mut alias = format!("__unbound_ep_{entry}");
@@ -654,5 +779,53 @@ void Project(uint3 id : SV_DispatchThreadID) {
 void CSMain(uint3 id : SV_DispatchThreadID) {}
 "#;
         assert!(disambiguate_entry_point(src, shaderc::ShaderKind::Compute, "CSMain").is_none());
+    }
+
+    #[test]
+    fn disambiguate_picks_struct_return_fragment_entry_over_helper_overload() {
+        let src = r#"
+struct Varyings {
+    float4 positionCS : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+struct FragOut {
+    float4 color : SV_Target;
+};
+float4 frag(Varyings input, float scale) {
+    return float4(input.uv * scale, 0.0, 1.0);
+}
+FragOut frag(Varyings input) {
+    FragOut o;
+    o.color = frag(input, 2.0);
+    return o;
+}
+"#;
+        let (rewritten, alias) =
+            disambiguate_entry_point(src, shaderc::ShaderKind::Fragment, "frag")
+                .expect("struct-return fragment entry must be disambiguated");
+        assert_eq!(alias, "__unbound_ep_frag");
+        assert!(rewritten.contains("float4 frag(Varyings input, float scale)"));
+        assert!(rewritten.contains("FragOut __unbound_ep_frag(Varyings input)"));
+    }
+
+    #[test]
+    fn disambiguate_picks_struct_sv_param_compute_entry_over_helper_overload() {
+        let src = r#"
+struct CSInput {
+    uint3 id : SV_DispatchThreadID;
+};
+float4 CSMain(float x) {
+    return float4(x, 0, 0, 1);
+}
+void CSMain(CSInput i) {
+    float4 v = CSMain((float)i.id.x);
+}
+"#;
+        let (rewritten, alias) =
+            disambiguate_entry_point(src, shaderc::ShaderKind::Compute, "CSMain")
+                .expect("struct-SV-param compute entry must be disambiguated");
+        assert_eq!(alias, "__unbound_ep_CSMain");
+        assert!(rewritten.contains("float4 CSMain(float x)"));
+        assert!(rewritten.contains("void __unbound_ep_CSMain(CSInput i)"));
     }
 }

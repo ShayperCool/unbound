@@ -464,11 +464,12 @@ impl ShaderCompiler {
             out.text = fetch::semantics(&out.text);
         }
         // UnityInstancing declares empty `UnityInstancing_PerDraw*` struct-array cbuffers when
-        // options such as `nomatrices` or `nolightmap` disable all fields in a block; glslang
-        // emits such empty block arrays without `ArrayStride`, failing SPIR-V validation.
-        if defines.iter().any(|(k, _)| k == GPU_INSTANCING_BATCH) {
-            out.text = strip_empty_instancing_cbuffers(out.text);
-        }
+        // instancing is active (both plain `INSTANCING_ON` and `GPU_INSTANCING_BATCH`) and
+        // options or inactive features leave a builtin block empty; glslang emits such empty
+        // block arrays without `ArrayStride`, failing SPIR-V legalization with `0 compilation
+        // errors`. `strip_empty_instancing_cbuffers` fast-paths when `"UnityInstancing_"` is
+        // absent.
+        out.text = strip_empty_instancing_cbuffers(out.text);
         Ok(out)
     }
 }

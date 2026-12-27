@@ -18,9 +18,13 @@
 //!
 //! core's Threading library (STP's compute kernels) uses all three.
 //!
-//! - `static` declarations in a cbuffer (`cbuffer UnityDOTSInstancing_X { uint M; static const
-//!   int Mode = 1; }`): HLSL's compilers keep them out of the constant buffer, glslang makes them
-//!   members of the block, which read zero. They move after the block, in their order. core's
+//! - `static` and opaque resource (`Texture*`, `RWTexture*`, `SamplerState`, `sampler*`,
+//!   `*Buffer`, `RaytracingAccelerationStructure`) declarations in a cbuffer (`cbuffer
+//!   UnityDOTSInstancing_X { uint M; static const int Mode = 1; }`, or shaders placing
+//!   `TEXTURE2D`/`SAMPLER` inside `CBUFFER_START`): HLSL's compilers keep them out of the
+//!   constant buffer, whereas glslang makes `static`s members of the block (which read zero) and
+//!   emits opaque members as illegal `UniformConstant` block structs that fail SPIR-V
+//!   legalization with `0 compilation errors`. They move after the block, in their order. core's
 //!   DOTS instancing macros declare each property's override mode so.
 //! - duplicate top-level `cbuffer` blocks sharing a name (such as a shader that `#include`s a
 //!   header declaring `CBUFFER_START(UnityPerMaterial)` and then opens another
@@ -68,7 +72,14 @@ pub(crate) fn flatten_scopes_with_tokens(
     toks: &mut Option<Vec<Token>>,
 ) -> bool {
     let mut must_rewrite = false;
-    if source.contains("cbuffer") && source.contains("static") {
+    if source.contains("cbuffer")
+        && (source.contains("static")
+            || source.contains("Texture")
+            || source.contains("Sampler")
+            || source.contains("sampler")
+            || source.contains("Buffer")
+            || source.contains("RaytracingAccelerationStructure"))
+    {
         let t = toks.get_or_insert_with(|| tokens(source));
         if let Some(next) = hoist_cbuffer_statics_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
@@ -113,7 +124,70 @@ pub(crate) fn flatten_scopes_with_tokens(
     must_rewrite
 }
 
-/// `static` declarations of cbuffers moved out of them, right after each block.
+/// Whether `ty` is an opaque HLSL resource type that FXC/DXC silently keeps outside a `cbuffer`
+/// block (whereas glslang embeds it in the block struct and fails SPIR-V legalization with
+/// `VUID-StandaloneSpirv-UniformConstant-04655`).
+fn is_opaque_cbuffer_resource_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "Texture1D"
+            | "Texture1DArray"
+            | "Texture2D"
+            | "Texture2DArray"
+            | "Texture2DMS"
+            | "Texture2DMSArray"
+            | "Texture3D"
+            | "TextureCube"
+            | "TextureCubeArray"
+            | "RWTexture1D"
+            | "RWTexture1DArray"
+            | "RWTexture2D"
+            | "RWTexture2DArray"
+            | "RWTexture3D"
+            | "SamplerState"
+            | "SamplerComparisonState"
+            | "sampler"
+            | "sampler1D"
+            | "sampler2D"
+            | "sampler3D"
+            | "samplerCUBE"
+            | "sampler_state"
+            | "Buffer"
+            | "RWBuffer"
+            | "StructuredBuffer"
+            | "RWStructuredBuffer"
+            | "ByteAddressBuffer"
+            | "RWByteAddressBuffer"
+            | "AppendStructuredBuffer"
+            | "ConsumeStructuredBuffer"
+            | "RaytracingAccelerationStructure"
+    )
+}
+
+/// Returns `true` when the cbuffer member starting at token `m` (ending before `end`) is a
+/// `static` or opaque resource declaration that must be hoisted out of the cbuffer block.
+fn is_cbuffer_hoistable_member(source: &str, toks: &[Token], m: usize, end: usize) -> bool {
+    if m >= end {
+        return false;
+    }
+    let first = text(source, &toks[m]);
+    if first == "static" {
+        return true;
+    }
+    let mut j = m;
+    while j < end && toks[j].kind == Kind::Word {
+        let w = text(source, &toks[j]);
+        if matches!(w, "globallycoherent" | "uniform" | "extern") {
+            j += 1;
+            continue;
+        }
+        return is_opaque_cbuffer_resource_type(w);
+    }
+    false
+}
+
+/// `static` and opaque resource declarations inside cbuffers moved out of them, right after each
+/// block.
 fn hoist_cbuffer_statics_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
     let mut removed = Vec::new();
@@ -145,7 +219,7 @@ fn hoist_cbuffer_statics_with_tokens(source: &str, toks: &[Token]) -> Option<Str
             while end < close && !(is(end, ";") && toks[end].depth == depth) {
                 end += 1;
             }
-            if is(m, "static") && end < close {
+            if end < close && is_cbuffer_hoistable_member(source, toks, m, end) {
                 removed.push(toks[m].start..toks[end].end);
                 moved.push('\n');
                 moved.push_str(&source[toks[m].start..toks[end].end]);
@@ -1687,5 +1761,75 @@ cbuffer MyBuf { float4 _Arr[ENUM_COUNT]; };
             fixed_td_enum.contains("cbuffer MyBuf__unbound_cb1 {"),
             "{fixed_td_enum}"
         );
+    }
+
+    #[test]
+    fn opaque_resources_inside_cbuffer_are_hoisted_for_glslang() {
+        let source = "\
+cbuffer UnityPerMaterial {
+    float4 _BaseColor;
+    Texture2D _Channels;
+    SamplerState sampler_Channels;
+    half _RedMap_uvScale;
+    globallycoherent RWTexture2D<float4> _Scratch;
+    StructuredBuffer<float4> _Table;
+};
+float4 frag(float2 uv : TEXCOORD0) : SV_Target {
+    return _Channels.Sample(sampler_Channels, uv * _RedMap_uvScale) * _BaseColor + _Table[0];
+}
+";
+        let fixed = flatten_scopes(source);
+        // Uniform members stay inside `cbuffer UnityPerMaterial`; opaque resources move after it.
+        let cb_open = fixed.find('{').unwrap();
+        let cb_close = fixed.find('}').unwrap();
+        let cb_body = &fixed[cb_open..cb_close];
+        assert!(cb_body.contains("_BaseColor"), "{fixed}");
+        assert!(cb_body.contains("_RedMap_uvScale"), "{fixed}");
+        assert!(!cb_body.contains("Texture2D"), "{fixed}");
+        assert!(!cb_body.contains("SamplerState"), "{fixed}");
+        assert!(!cb_body.contains("RWTexture2D"), "{fixed}");
+        assert!(!cb_body.contains("StructuredBuffer"), "{fixed}");
+        let after_cb = &fixed[cb_close..];
+        assert!(after_cb.contains("Texture2D _Channels;"), "{fixed}");
+        assert!(
+            after_cb.contains("SamplerState sampler_Channels;"),
+            "{fixed}"
+        );
+        assert!(
+            after_cb.contains("globallycoherent RWTexture2D<float4> _Scratch;"),
+            "{fixed}"
+        );
+        assert!(
+            after_cb.contains("StructuredBuffer<float4> _Table;"),
+            "{fixed}"
+        );
+
+        // Raw source fails glslang/spirv-opt legalization with `0 compilation errors`
+        // (`VUID-StandaloneSpirv-UniformConstant-04655`); rewritten source compiles cleanly.
+        let compiler = shaderc::Compiler::new().unwrap();
+        let mut o = shaderc::CompileOptions::new().unwrap();
+        o.set_source_language(shaderc::SourceLanguage::HLSL);
+        o.set_auto_bind_uniforms(true);
+        o.set_auto_map_locations(true);
+        o.set_hlsl_io_mapping(true);
+        o.set_target_env(
+            shaderc::TargetEnv::Vulkan,
+            shaderc::EnvVersion::Vulkan1_1 as u32,
+        );
+        assert!(
+            compiler
+                .compile_into_spirv(source, shaderc::ShaderKind::Fragment, "t", "frag", Some(&o))
+                .is_err(),
+            "raw opaque-in-cbuffer should fail glslang SPIR-V legalization"
+        );
+        if let Err(e) = compiler.compile_into_spirv(
+            &fixed,
+            shaderc::ShaderKind::Fragment,
+            "t",
+            "frag",
+            Some(&o),
+        ) {
+            panic!("hoisted opaque-in-cbuffer failed: {e}\n{fixed}");
+        }
     }
 }
