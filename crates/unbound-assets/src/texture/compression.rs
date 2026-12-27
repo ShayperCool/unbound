@@ -22,11 +22,11 @@ pub struct ProjectCompression {
 }
 
 /// `TextureCompressionFormat.ETC`.
-pub(super) const COMPRESSION_ETC: i32 = 1;
+pub const COMPRESSION_ETC: i32 = 1;
 /// `TextureCompressionFormat.ETC2`.
-pub(super) const COMPRESSION_ETC2: i32 = 2;
+pub const COMPRESSION_ETC2: i32 = 2;
 /// `TextureCompressionFormat.ASTC`.
-pub(super) const COMPRESSION_ASTC: i32 = 3;
+pub const COMPRESSION_ASTC: i32 = 3;
 
 impl ProjectCompression {
     /// Reads `ProjectSettings/ProjectSettings.asset` of a project (no entries when missing).
@@ -87,7 +87,7 @@ impl ProjectCompression {
 
     /// The build target's default compression format (Android: ETC when unset, as an empty
     /// list imports in the Unity 6000.0.71f1 Editor).
-    pub(super) fn default_format(&self, build_target: &str) -> Option<i32> {
+    pub fn default_format(&self, build_target: &str) -> Option<i32> {
         self.default_formats
             .iter()
             .find(|(t, _)| t == build_target)

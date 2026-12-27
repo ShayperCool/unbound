@@ -1,7 +1,7 @@
 //! Unified mobile texture container (`.utex` v3) shared by Android and iOS builds.
 //!
-//! Stores host-packed GPU-compressed blocks (ETC2 RGB8/RGBA8, ASTC LDR 4×4/6×6/8×8, ASTC HDR
-//! 4×4/6×6/8×8) or uncompressed pixels (`RGBA8`, `RGBA16F`, `RGBA32F`, `R11G11B10F`) with full
+//! Stores host-packed GPU-compressed blocks (ETC2 RGB8/RGBA8, ASTC LDR 4×4..12×12, ASTC HDR
+//! 4×4..12×12) or uncompressed pixels (`RGBA8`, `RGBA16F`, `RGBA32F`, `R11G11B10F`) with full
 //! mip chains, real texture dimensions (`Tex2D`, `Cube` with 6 distinct faces, `Tex2DArray`,
 //! `Tex3D`), and per-axis sampler metadata (`wrap_u`/`wrap_v`/`wrap_w`, `filter_mode`, `srgb`)
 //! in Unity's bottom-up row orientation.
@@ -60,7 +60,7 @@ pub enum UtexFormat {
     Astc4x4 = 3,
     /// ASTC 6×6 LDR (6×6 block, 16 bytes/block = 3.56 bpp, Unity `TextureFormat.ASTC_6x6` = 50).
     Astc6x6 = 4,
-    /// ASTC 8×8 LDR (8×8 block, 16 bytes/block = 2 bpp, Unity `TextureFormat.ASTC_8x8` = 52).
+    /// ASTC 8×8 LDR (8×8 block, 16 bytes/block = 2 bpp, Unity `TextureFormat.ASTC_8x8` = 51).
     Astc8x8 = 5,
     /// Uncompressed RGBA8 (1×1 pixel, 4 bytes/pixel = 32 bpp, Unity `TextureFormat.RGBA32` = 4).
     Rgba8 = 6,
@@ -86,6 +86,18 @@ pub enum UtexFormat {
     Bc4 = 16,
     /// Desktop BC5 dual-channel (4×4 block, 16 bytes/block = 8 bpp, Unity `TextureFormat.BC5` = 27).
     Bc5 = 17,
+    /// ASTC 5×5 LDR (5×5 block, 16 bytes/block = 5.12 bpp, Unity `TextureFormat.ASTC_5x5` = 49).
+    Astc5x5 = 18,
+    /// ASTC 10×10 LDR (10×10 block, 16 bytes/block = 1.28 bpp, Unity `TextureFormat.ASTC_10x10` = 52).
+    Astc10x10 = 19,
+    /// ASTC 12×12 LDR (12×12 block, 16 bytes/block = 0.89 bpp, Unity `TextureFormat.ASTC_12x12` = 53).
+    Astc12x12 = 20,
+    /// ASTC 5×5 HDR (5×5 block, 16 bytes/block, Unity `TextureFormat.ASTC_HDR_5x5` = 67).
+    AstcHdr5x5 = 21,
+    /// ASTC 10×10 HDR (10×10 block, 16 bytes/block, Unity `TextureFormat.ASTC_HDR_10x10` = 70).
+    AstcHdr10x10 = 22,
+    /// ASTC 12×12 HDR (12×12 block, 16 bytes/block, Unity `TextureFormat.ASTC_HDR_12x12` = 71).
+    AstcHdr12x12 = 23,
 }
 
 impl UtexFormat {
@@ -108,6 +120,12 @@ impl UtexFormat {
             15 => Ok(Self::Bc7),
             16 => Ok(Self::Bc4),
             17 => Ok(Self::Bc5),
+            18 => Ok(Self::Astc5x5),
+            19 => Ok(Self::Astc10x10),
+            20 => Ok(Self::Astc12x12),
+            21 => Ok(Self::AstcHdr5x5),
+            22 => Ok(Self::AstcHdr10x10),
+            23 => Ok(Self::AstcHdr12x12),
             other => bail!("unsupported .utex format code {other}"),
         }
     }
@@ -123,8 +141,11 @@ impl UtexFormat {
             | Self::Bc7
             | Self::Bc4
             | Self::Bc5 => 4,
+            Self::Astc5x5 | Self::AstcHdr5x5 => 5,
             Self::Astc6x6 | Self::AstcHdr6x6 => 6,
             Self::Astc8x8 | Self::AstcHdr8x8 => 8,
+            Self::Astc10x10 | Self::AstcHdr10x10 => 10,
+            Self::Astc12x12 | Self::AstcHdr12x12 => 12,
             Self::Rgba8 | Self::Rgba16F | Self::Rgba32F | Self::R11G11B10F => 1,
         }
     }
@@ -134,12 +155,18 @@ impl UtexFormat {
             Self::Etc2Rgb8 | Self::Rgba16F | Self::Bc1 | Self::Bc4 => 8,
             Self::Etc2Rgba8
             | Self::Astc4x4
+            | Self::Astc5x5
             | Self::Astc6x6
             | Self::Astc8x8
+            | Self::Astc10x10
+            | Self::Astc12x12
             | Self::Rgba32F
             | Self::AstcHdr4x4
+            | Self::AstcHdr5x5
             | Self::AstcHdr6x6
             | Self::AstcHdr8x8
+            | Self::AstcHdr10x10
+            | Self::AstcHdr12x12
             | Self::Bc3
             | Self::Bc7
             | Self::Bc5 => 16,
@@ -160,8 +187,11 @@ impl UtexFormat {
             Self::Rgba16F
                 | Self::Rgba32F
                 | Self::AstcHdr4x4
+                | Self::AstcHdr5x5
                 | Self::AstcHdr6x6
                 | Self::AstcHdr8x8
+                | Self::AstcHdr10x10
+                | Self::AstcHdr12x12
                 | Self::R11G11B10F
         )
     }
@@ -172,14 +202,20 @@ impl UtexFormat {
             Self::Etc2Rgb8 => 45,
             Self::Etc2Rgba8 => 47,
             Self::Astc4x4 => 48,
+            Self::Astc5x5 => 49,
             Self::Astc6x6 => 50,
             Self::Astc8x8 => 51,
+            Self::Astc10x10 => 52,
+            Self::Astc12x12 => 53,
             Self::Rgba8 => 4,
             Self::Rgba16F | Self::R11G11B10F => 17, // TextureFormat.RGBAHalf
             Self::Rgba32F => 20,                    // TextureFormat.RGBAFloat
             Self::AstcHdr4x4 => 66,
+            Self::AstcHdr5x5 => 67,
             Self::AstcHdr6x6 => 68,
             Self::AstcHdr8x8 => 69,
+            Self::AstcHdr10x10 => 70,
+            Self::AstcHdr12x12 => 71,
             Self::Bc1 => 10, // TextureFormat.DXT1
             Self::Bc3 => 12, // TextureFormat.DXT5
             Self::Bc7 => 25, // TextureFormat.BC7
@@ -191,22 +227,28 @@ impl UtexFormat {
     /// Maps a Unity `TextureFormat` enum integer value to a `.utex` format, if supported.
     pub const fn from_unity_texture_format(format: i32) -> Option<Self> {
         match format {
-            4 => Some(Self::Rgba8),          // RGBA32
-            10 => Some(Self::Bc1),           // DXT1
-            12 => Some(Self::Bc3),           // DXT5
-            17 => Some(Self::Rgba16F),       // RGBAHalf
-            20 => Some(Self::Rgba32F),       // RGBAFloat
-            25 => Some(Self::Bc7),           // BC7
-            26 => Some(Self::Bc4),           // BC4
-            27 => Some(Self::Bc5),           // BC5
-            34 | 45 => Some(Self::Etc2Rgb8), // ETC_RGB4 | ETC2_RGB
-            47 => Some(Self::Etc2Rgba8),     // ETC2_RGBA8
-            48 | 54 => Some(Self::Astc4x4),  // ASTC_4x4 | ASTC_RGBA_4x4
-            50 | 56 => Some(Self::Astc6x6),  // ASTC_6x6 | ASTC_RGBA_6x6
-            51 | 57 => Some(Self::Astc8x8),  // ASTC_8x8 | ASTC_RGBA_8x8
-            66 => Some(Self::AstcHdr4x4),    // ASTC_HDR_4x4
-            68 => Some(Self::AstcHdr6x6),    // ASTC_HDR_6x6
-            69 => Some(Self::AstcHdr8x8),    // ASTC_HDR_8x8
+            4 => Some(Self::Rgba8),           // RGBA32
+            10 => Some(Self::Bc1),            // DXT1
+            12 => Some(Self::Bc3),            // DXT5
+            17 => Some(Self::Rgba16F),        // RGBAHalf
+            20 => Some(Self::Rgba32F),        // RGBAFloat
+            25 => Some(Self::Bc7),            // BC7
+            26 => Some(Self::Bc4),            // BC4
+            27 => Some(Self::Bc5),            // BC5
+            34 | 45 => Some(Self::Etc2Rgb8),  // ETC_RGB4 | ETC2_RGB
+            47 => Some(Self::Etc2Rgba8),      // ETC2_RGBA8
+            48 | 54 => Some(Self::Astc4x4),   // ASTC_4x4 | ASTC_RGBA_4x4
+            49 | 55 => Some(Self::Astc5x5),   // ASTC_5x5 | ASTC_RGBA_5x5
+            50 | 56 => Some(Self::Astc6x6),   // ASTC_6x6 | ASTC_RGBA_6x6
+            51 | 57 => Some(Self::Astc8x8),   // ASTC_8x8 | ASTC_RGBA_8x8
+            52 | 58 => Some(Self::Astc10x10), // ASTC_10x10 | ASTC_RGBA_10x10
+            53 | 59 => Some(Self::Astc12x12), // ASTC_12x12 | ASTC_RGBA_12x12
+            66 => Some(Self::AstcHdr4x4),     // ASTC_HDR_4x4
+            67 => Some(Self::AstcHdr5x5),     // ASTC_HDR_5x5
+            68 => Some(Self::AstcHdr6x6),     // ASTC_HDR_6x6
+            69 => Some(Self::AstcHdr8x8),     // ASTC_HDR_8x8
+            70 => Some(Self::AstcHdr10x10),   // ASTC_HDR_10x10
+            71 => Some(Self::AstcHdr12x12),   // ASTC_HDR_12x12
             _ => None,
         }
     }
@@ -227,14 +269,23 @@ impl UtexFormat {
             67 => Some((Self::Etc2Rgba8, true)),
             68 => Some((Self::Etc2Rgba8, false)),
             47 => Some((Self::Astc4x4, true)),
-            53 => Some((Self::Astc4x4, false)),
+            48 => Some((Self::Astc5x5, true)),
             49 => Some((Self::Astc6x6, true)),
-            55 => Some((Self::Astc6x6, false)),
             50 => Some((Self::Astc8x8, true)),
+            51 => Some((Self::Astc10x10, true)),
+            52 => Some((Self::Astc12x12, true)),
+            53 => Some((Self::Astc4x4, false)),
+            54 => Some((Self::Astc5x5, false)),
+            55 => Some((Self::Astc6x6, false)),
             56 => Some((Self::Astc8x8, false)),
+            57 => Some((Self::Astc10x10, false)),
+            58 => Some((Self::Astc12x12, false)),
             59 => Some((Self::AstcHdr4x4, false)),
+            60 => Some((Self::AstcHdr5x5, false)),
             61 => Some((Self::AstcHdr6x6, false)),
             62 => Some((Self::AstcHdr8x8, false)),
+            63 => Some((Self::AstcHdr10x10, false)),
+            64 => Some((Self::AstcHdr12x12, false)),
             2 => Some((Self::Rgba16F, false)),
             9 => Some((Self::Rgba32F, false)),
             _ => None,
@@ -254,14 +305,23 @@ impl UtexFormat {
             (Self::Etc2Rgba8, true) => 67,
             (Self::Etc2Rgba8, false) => 68,
             (Self::Astc4x4, true) => 47,
-            (Self::Astc4x4, false) => 53,
+            (Self::Astc5x5, true) => 48,
             (Self::Astc6x6, true) => 49,
-            (Self::Astc6x6, false) => 55,
             (Self::Astc8x8, true) => 50,
+            (Self::Astc10x10, true) => 51,
+            (Self::Astc12x12, true) => 52,
+            (Self::Astc4x4, false) => 53,
+            (Self::Astc5x5, false) => 54,
+            (Self::Astc6x6, false) => 55,
             (Self::Astc8x8, false) => 56,
+            (Self::Astc10x10, false) => 57,
+            (Self::Astc12x12, false) => 58,
             (Self::AstcHdr4x4, _) => 59,
+            (Self::AstcHdr5x5, _) => 60,
             (Self::AstcHdr6x6, _) => 61,
             (Self::AstcHdr8x8, _) => 62,
+            (Self::AstcHdr10x10, _) => 63,
+            (Self::AstcHdr12x12, _) => 64,
             (Self::Bc1, true) => 38,  // BC1_COLOR
             (Self::Bc1, false) => 39, // BC1_DATA
             (Self::Bc3, true) => 40,  // BC3_COLOR
@@ -804,14 +864,24 @@ pub fn decode_to_rgba32f(
         UtexFormat::Rgba16F => Ok(rgba16f_to_rgba32f(slice)),
         UtexFormat::R11G11B10F => Ok(r11g11b10f_to_rgba32f(slice)),
         UtexFormat::AstcHdr4x4 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 4, 4),
+        UtexFormat::AstcHdr5x5 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 5, 5),
         UtexFormat::AstcHdr6x6 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 6, 6),
         UtexFormat::AstcHdr8x8 => crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 8, 8),
+        UtexFormat::AstcHdr10x10 => {
+            crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 10, 10)
+        }
+        UtexFormat::AstcHdr12x12 => {
+            crate::astc_hdr::decode_astc_hdr_to_rgba_f32(slice, w, h, 12, 12)
+        }
         UtexFormat::Rgba8
         | UtexFormat::Etc2Rgb8
         | UtexFormat::Etc2Rgba8
         | UtexFormat::Astc4x4
+        | UtexFormat::Astc5x5
         | UtexFormat::Astc6x6
         | UtexFormat::Astc8x8
+        | UtexFormat::Astc10x10
+        | UtexFormat::Astc12x12
         | UtexFormat::Bc1
         | UtexFormat::Bc3
         | UtexFormat::Bc7
@@ -876,8 +946,11 @@ pub fn decode_to_rgba8(
         UtexFormat::Etc2Rgb8 => t::decode_etc2_rgb(blocks, w, h, &mut bgra),
         UtexFormat::Etc2Rgba8 => t::decode_etc2_rgba8(blocks, w, h, &mut bgra),
         UtexFormat::Astc4x4 => t::decode_astc_4_4(blocks, w, h, &mut bgra),
+        UtexFormat::Astc5x5 => t::decode_astc(blocks, w, h, 5, 5, &mut bgra),
         UtexFormat::Astc6x6 => t::decode_astc_6_6(blocks, w, h, &mut bgra),
         UtexFormat::Astc8x8 => t::decode_astc_8_8(blocks, w, h, &mut bgra),
+        UtexFormat::Astc10x10 => t::decode_astc(blocks, w, h, 10, 10, &mut bgra),
+        UtexFormat::Astc12x12 => t::decode_astc(blocks, w, h, 12, 12, &mut bgra),
         UtexFormat::Bc1 => t::decode_bc1(blocks, w, h, &mut bgra),
         UtexFormat::Bc3 => t::decode_bc3(blocks, w, h, &mut bgra),
         UtexFormat::Bc7 => t::decode_bc7(blocks, w, h, &mut bgra),
@@ -887,8 +960,11 @@ pub fn decode_to_rgba8(
         | UtexFormat::Rgba16F
         | UtexFormat::Rgba32F
         | UtexFormat::AstcHdr4x4
+        | UtexFormat::AstcHdr5x5
         | UtexFormat::AstcHdr6x6
         | UtexFormat::AstcHdr8x8
+        | UtexFormat::AstcHdr10x10
+        | UtexFormat::AstcHdr12x12
         | UtexFormat::R11G11B10F => unreachable!(),
     };
     res.map_err(|e| anyhow::anyhow!("decoding {format:?} {w}x{h}: {e}"))?;
@@ -915,13 +991,21 @@ mod tests {
             (UtexFormat::Etc2Rgb8, true, 8u32, 8u32),
             (UtexFormat::Etc2Rgba8, false, 4, 4),
             (UtexFormat::Astc4x4, true, 8, 8),
-            (UtexFormat::Astc6x6, true, 12, 12),
+            (UtexFormat::Astc5x5, true, 13, 11),
+            (UtexFormat::Astc6x6, true, 16, 16),
             (UtexFormat::Astc8x8, false, 16, 16),
+            (UtexFormat::Astc10x10, true, 17, 13),
+            (UtexFormat::Astc12x12, false, 16, 16),
             (UtexFormat::Rgba8, true, 4, 4),
         ] {
             let expected_len = fmt.expected_byte_len(w, h);
             let blocks: Vec<u8> = match fmt {
-                UtexFormat::Astc4x4 | UtexFormat::Astc6x6 | UtexFormat::Astc8x8 => astc_void_block
+                UtexFormat::Astc4x4
+                | UtexFormat::Astc5x5
+                | UtexFormat::Astc6x6
+                | UtexFormat::Astc8x8
+                | UtexFormat::Astc10x10
+                | UtexFormat::Astc12x12 => astc_void_block
                     .iter()
                     .copied()
                     .cycle()
@@ -947,7 +1031,12 @@ mod tests {
             assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
             match fmt {
                 UtexFormat::Rgba8 => assert_eq!(rgba, blocks),
-                UtexFormat::Astc4x4 | UtexFormat::Astc6x6 | UtexFormat::Astc8x8 => {
+                UtexFormat::Astc4x4
+                | UtexFormat::Astc5x5
+                | UtexFormat::Astc6x6
+                | UtexFormat::Astc8x8
+                | UtexFormat::Astc10x10
+                | UtexFormat::Astc12x12 => {
                     assert_eq!(&rgba[..4], &[0xFF, 0x80, 0x40, 0xFF]);
                 }
                 _ => {}
@@ -1194,18 +1283,31 @@ mod tests {
             (UtexFormat::Etc2Rgba8, false),
             (UtexFormat::Astc4x4, true),
             (UtexFormat::Astc4x4, false),
+            (UtexFormat::Astc5x5, true),
+            (UtexFormat::Astc5x5, false),
             (UtexFormat::Astc6x6, true),
             (UtexFormat::Astc6x6, false),
             (UtexFormat::Astc8x8, true),
             (UtexFormat::Astc8x8, false),
+            (UtexFormat::Astc10x10, true),
+            (UtexFormat::Astc10x10, false),
+            (UtexFormat::Astc12x12, true),
+            (UtexFormat::Astc12x12, false),
             (UtexFormat::AstcHdr4x4, false),
+            (UtexFormat::AstcHdr5x5, false),
             (UtexFormat::AstcHdr6x6, false),
             (UtexFormat::AstcHdr8x8, false),
+            (UtexFormat::AstcHdr10x10, false),
+            (UtexFormat::AstcHdr12x12, false),
             (UtexFormat::Rgba16F, false),
             (UtexFormat::Rgba32F, false),
         ] {
             let code = fmt.to_gpu_packet_format(srgb);
             assert_eq!(UtexFormat::from_gpu_packet_format(code), Some((fmt, srgb)));
+            assert_eq!(
+                UtexFormat::from_unity_texture_format(fmt.unity_texture_format()),
+                Some(fmt)
+            );
         }
         assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(true), 0);
         assert_eq!(UtexFormat::Rgba8.to_gpu_packet_format(false), 1);

@@ -172,7 +172,8 @@ pub(super) fn compress_blocks(
 
 /// Encodes an RGBA8 2D image into LDR ASTC blocks (`block_side` in `{4, 5, 6, 8, 10, 12}`),
 /// clamping partial edge blocks when dimensions are not multiples of `block_side`.
-/// Used by standalone mobile player packers (`unbound build ios`) on the host.
+/// Used by standalone mobile player packers (`unbound build ios`, `unbound build android`) on the
+/// host.
 pub fn compress_astc_rgba(
     rgba: &[u8],
     width: u32,
@@ -196,6 +197,40 @@ pub fn compress_astc_rgba(
         return None;
     }
     Some(astc::Encoder::new(format, quality.clamp(0, 100), 0).compress(rgba, width, height))
+}
+
+/// Encodes an RGBA32F 2D image (packed little-endian `f32` RGBA bytes) into HDR ASTC blocks
+/// (`block_side` in `{4, 5, 6, 8, 10, 12}`), clamping partial edge blocks when dimensions are not
+/// multiples of `block_side`.
+pub fn compress_astc_hdr_rgba_f32(
+    rgba_f32_bytes: &[u8],
+    width: u32,
+    height: u32,
+    block_side: u32,
+    quality: i32,
+) -> Option<Vec<u8>> {
+    let format = match block_side {
+        4 => BlockFormat::AstcHdr4x4,
+        5 => BlockFormat::AstcHdr5x5,
+        6 => BlockFormat::AstcHdr6x6,
+        8 => BlockFormat::AstcHdr8x8,
+        10 => BlockFormat::AstcHdr10x10,
+        12 => BlockFormat::AstcHdr12x12,
+        _ => return None,
+    };
+    let expected = (width.max(1) as usize)
+        .checked_mul(height.max(1) as usize)
+        .and_then(|px| px.checked_mul(16))?;
+    if rgba_f32_bytes.len() < expected {
+        return None;
+    }
+    Some(
+        astc::Encoder::new(format, quality.clamp(0, 100), 0).compress(
+            rgba_f32_bytes,
+            width,
+            height,
+        ),
+    )
 }
 
 /// The mips of a 2D RGBA8 texture whose size is divisible by 4, compressed to BC7 (levels below 4

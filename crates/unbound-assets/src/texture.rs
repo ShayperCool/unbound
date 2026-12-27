@@ -47,8 +47,9 @@ pub use bcn::{
     decode_level as decode_blocks, decode_level_as_gpu,
 };
 pub use compression::{
-    ForceExactMobileCompressionGuard, MobileCompressionBypass, ProjectCompression,
-    desktop_mobile_compression_bypass, set_desktop_mobile_compression_bypass, storage,
+    COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, ForceExactMobileCompressionGuard,
+    MobileCompressionBypass, ProjectCompression, desktop_mobile_compression_bypass,
+    set_desktop_mobile_compression_bypass, storage,
 };
 pub use decoder::{
     EXTENSIONS, GIT_LFS_POINTER_PREFIX, GitLfsPointerError, ImageHeaderKind,
@@ -57,8 +58,9 @@ pub use decoder::{
     inspect_image_header, is_git_lfs_pointer, is_git_lfs_pointer_error,
 };
 pub use encode::{
-    compress_astc_4x4, compress_astc_rgba, compress_bc7, compress_bcn_level, compress_etc2_rgb8,
-    compress_etc2_rgba8, compress_ldr_block_level, decode_block_texel, encode_lighting,
+    compress_astc_4x4, compress_astc_hdr_rgba_f32, compress_astc_rgba, compress_bc7,
+    compress_bcn_level, compress_etc2_rgb8, compress_etc2_rgba8, compress_ldr_block_level,
+    decode_block_texel, encode_lighting,
 };
 pub use imported::{
     Blocks, Crunched, GpuChannel, ImportedTexture, MipLevel, Storage, TEXTURE_MIPS_BLOB_KIND,
@@ -77,9 +79,7 @@ pub use settings::{
 pub use shapes::convolve_cube;
 pub use unbound_bundle::specular::convolve_default_reflection_rgba16f;
 
-use compression::{COMPRESSION_ASTC, force_exact_mobile_active, normalize_bypassed_mips};
-#[cfg(test)]
-use compression::{COMPRESSION_ETC, COMPRESSION_ETC2};
+use compression::{force_exact_mobile_active, normalize_bypassed_mips};
 #[cfg(test)]
 use decoder::png_gamma_exponent;
 use decoder::{decode, narrow_u16};
