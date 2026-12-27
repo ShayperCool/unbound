@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -258,7 +259,11 @@ namespace UnityEngine
         {
             // Replacing an existing Transform is an API creation. Loaders and clones attach
             // their Transform to a bare object and publish it after copying its state.
-            if (m_GameObject.m_Transform != null) SendReapplyDrivenProperties(this);
+            if (m_GameObject.m_Transform != null)
+            {
+                CanvasSystem.NotifyHierarchyDirty(m_GameObject);
+                SendReapplyDrivenProperties(this);
+            }
         }
 
         internal override void OnEngineEnable()
@@ -269,29 +274,50 @@ namespace UnityEngine
 
         internal override void OnEngineDisable() => SendReapplyDrivenProperties(this);
 
-        internal static int s_TransformVersion = 1;
+        Canvas m_CachedRectCanvas;
+        int m_CachedRectCanvasTopoVer;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void NotifyOwningCanvasRectChanged()
+        {
+            int topoVer = CanvasSystem.s_CanvasTopologyVersion;
+            Canvas owner;
+            if (m_CachedRectCanvasTopoVer == topoVer)
+            {
+                owner = m_CachedRectCanvas;
+            }
+            else
+            {
+                owner = CanvasSystem.FindSortingCanvasFor(this);
+                m_CachedRectCanvas = owner;
+                m_CachedRectCanvasTopoVer = topoVer;
+            }
+            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed)
+                owner.m_RectVersion++;
+        }
 
         internal override void OnLocalChanged()
         {
-            s_TransformVersion++;
+            NotifyOwningCanvasRectChanged();
             NotifyIfRectChanged();
         }
 
         internal override void OnLocalChanged(bool layoutChanged)
         {
-            s_TransformVersion++;
+            NotifyOwningCanvasRectChanged();
             if (layoutChanged || !m_HasLastRect) NotifyIfRectChanged();
         }
 
         internal override void OnParentChanged()
         {
-            s_TransformVersion++;
+            NotifyOwningCanvasRectChanged();
             NotifyIfRectChanged();
         }
 
         internal override void OnHierarchyChanged()
         {
-            s_TransformVersion++;
+            NotifyOwningCanvasRectChanged();
+            CanvasSystem.NotifyTransformHierarchyChanged(this);
             NotifyIfRectChanged();
         }
 

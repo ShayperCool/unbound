@@ -1279,7 +1279,10 @@ namespace UnityEngine
         internal virtual void OnLocalChanged(bool layoutChanged) => OnLocalChanged();
 
         /// <summary>Children or the parent changed (layout and canvas bookkeeping listen).</summary>
-        internal virtual void OnHierarchyChanged() { }
+        internal virtual void OnHierarchyChanged()
+        {
+            CanvasSystem.NotifyTransformHierarchyChanged(this);
+        }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -1593,6 +1596,7 @@ namespace UnityEngine
             if (Hierarchy.RefusesAssetParenting(this, parent)) return;
             var previousParent = m_Parent;
             Hierarchy.SetParent(this, parent, worldPositionStays, -1);
+            CanvasSystem.NotifyTransformReparented(this, previousParent, m_Parent);
             SceneRegistry.BumpHierarchyRevisionFor(m_GameObject);
             EditorHooks.Current.MarkHierarchyDirty(m_GameObject);
             if (previousParent != null)
@@ -1612,6 +1616,8 @@ namespace UnityEngine
             m_Parent = m_PoseParent = parent;
             parent?.m_Children.Add(this);
             RecordHierarchyParentChange(previous, parent);
+            if (parentChanged)
+                CanvasSystem.NotifyTransformReparented(this, previous, parent);
             MarkParentChanged(parentChanged);
         }
 
@@ -1817,7 +1823,12 @@ namespace UnityEngine
 
         public void SetAsLastSibling() => SetSiblingIndex(int.MaxValue);
 
-        public void SetSiblingIndex(int index) => Hierarchy.SetSiblingIndex(this, index);
+        public void SetSiblingIndex(int index)
+        {
+            Hierarchy.SetSiblingIndex(this, index);
+            if (m_GameObject != null && m_GameObject.m_Canvas != null && m_Parent != null)
+                CanvasSystem.NotifyTransformHierarchyChanged(m_Parent);
+        }
 
         public int GetSiblingIndex() => Hierarchy.GetSiblingIndex(this);
 

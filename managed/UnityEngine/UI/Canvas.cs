@@ -40,22 +40,29 @@ namespace UnityEngine
 
         bool m_HasEnabled;
         bool m_AddedActive;
+        bool m_CountedAttached;
+        internal bool m_IsRegistered;
         /// <summary>The depth update that last numbered this canvas as a sorting canvas, and
         /// whether it numbered any renderer then (CanvasSystem.UpdateDepths).</summary>
         internal int m_DepthPass;
         internal bool m_NumbersRenderers;
+        internal List<CanvasRenderer> m_DepthRenderers;
+        internal int m_DepthHierarchyVer;
+        internal bool m_DepthValid;
 
-        /// <summary>Cached per-canvas draw queue range and world-space culling bounds populated by
-        /// <see cref="CanvasSystem"/> so static WorldSpace canvases can be skipped by queue range
-        /// and frustum-culled without walking their hierarchy every pass.</summary>
+        /// <summary>Per-canvas invalidation counters so mutating a RectTransform or GameObject
+        /// inside one Canvas (or a non-UI object) never busts unrelated Canvases' Tier-1/Tier-2
+        /// draw caches or forces full UpdateDepths traversals across them.</summary>
+        internal int m_RectVersion = 1;
+        internal int m_HierarchyVersion = 1;
         internal int m_LocalVisualVersion = 1;
         internal int m_LocalGroupVersion = 1;
-        internal int m_CachedDrawStructureVer;
-        internal long m_CachedDrawHierarchyRev;
+        internal int m_CachedDrawHierarchyVer;
         internal int m_CachedDrawGlobalVisualVer;
         internal int m_CachedDrawLocalVisualVer;
         internal float m_CachedDrawParentAlpha;
         internal int m_CachedDrawRectVer;
+        internal int m_CachedDrawCanvasTransformVer;
         internal int m_CachedDrawRootTransformVer;
         internal bool m_CachedAllRectTransforms;
         internal int m_CachedMinQueue = int.MaxValue;
@@ -68,8 +75,7 @@ namespace UnityEngine
         // meshes, materials, and transforms are unchanged between frames.
         internal bool m_CachedOverlayValid;
         internal bool m_CachedOverlayIsCamera;
-        internal int m_CachedOverlayStructureVer;
-        internal long m_CachedOverlayHierarchyRev;
+        internal int m_CachedOverlayHierarchyVer;
         internal int m_CachedOverlayVisualVer;
         internal int m_CachedOverlayGlobalVisualVer;
         internal int m_CachedOverlayLocalVisualVer;
@@ -125,8 +131,7 @@ namespace UnityEngine
         internal bool m_CompiledAllRectTransforms;
         internal bool m_CompiledHasGroups;
         internal bool m_CompiledIsCamera;
-        internal long m_CompiledHierarchyRev;
-        internal int m_CompiledStructureVer;
+        internal int m_CompiledHierarchyVer;
         internal int m_CompiledLocalGroupVer;
         internal int m_CompiledGlobalVisualVer;
         internal int m_CompiledRootTransformVer;
@@ -155,41 +160,64 @@ namespace UnityEngine
         internal float m_DriveCamOrthoSize;
         internal float m_DriveCamFov;
         internal int m_DriveRectVer;
-        internal long m_DriveHierarchyRev;
-        internal int m_DriveStructureVer;
+        internal int m_DriveTopologyVer;
 
         internal void ClearOverlayDrawCache()
         {
             m_CachedOverlayValid = false;
+            m_CachedOverlayHierarchyVer = 0;
             m_CachedOverlayCount = 0;
             m_CachedOverlayMeshCount = 0;
             m_CachedOverlayItems = null;
             m_CachedOverlayMeshes = null;
+            m_CachedDrawHierarchyVer = 0;
+            m_CachedDrawRectVer = 0;
+            m_CachedHasCullBounds = false;
             m_CompiledValid = false;
+            m_CompiledHierarchyVer = 0;
             m_CompiledEntryCount = 0;
             m_CompiledEntries = null;
             m_CompiledCamBounds = null;
             m_DriveCacheValid = false;
+            m_DriveTopologyVer = -1;
             m_DriveCamera = null;
             m_CachedParentCanvas = null;
-            m_CachedParentHierarchyRev = -1;
-            m_CachedParentStructureVer = -1;
+            m_CachedParentTopoVer = -1;
             m_CachedRootCanvas = null;
-            m_CachedRootHierarchyRev = -1;
-            m_CachedRootStructureVer = -1;
+            m_CachedRootTopoVer = -1;
         }
 
         internal override void OnAttached()
         {
             m_AddedActive = m_GameObject.ActiveInHierarchyNoThrow;
-            CanvasSystem.MarkStructureDirty();
+            if (!m_CountedAttached)
+            {
+                m_CountedAttached = true;
+                CanvasSystem.s_AttachedCanvasCount++;
+            }
+            if (m_GameObject != null)
+            {
+                if (m_GameObject.m_Canvas == null || m_GameObject.m_Canvas.m_Destroyed)
+                    m_GameObject.m_Canvas = this;
+                if (m_GameObject.m_Transform != null && !(m_GameObject.m_Transform is RectTransform))
+                    CanvasSystem.s_AnyCanvasWithoutRect = true;
+            }
+            CanvasSystem.NotifyCanvasAttached(this);
         }
 
         public Canvas() { }
 
         internal override void OnEngineEnable()
         {
+            if (m_GameObject != null)
+            {
+                if (m_GameObject.m_Canvas == null || m_GameObject.m_Canvas.m_Destroyed)
+                    m_GameObject.m_Canvas = this;
+                if (m_GameObject.m_Transform != null && !(m_GameObject.m_Transform is RectTransform))
+                    CanvasSystem.s_AnyCanvasWithoutRect = true;
+            }
             CanvasSystem.Register(this);
+            CanvasSystem.NotifyCanvasTopologyChanged(this, affectsRenderOrder: true, invalidateDescendants: true);
             CanvasSystem.ReleaseDepths(transform);
             SendHierarchyChanged(transform);
             CanvasSystem.MarkLayoutDirty(this);
@@ -213,15 +241,38 @@ namespace UnityEngine
         internal override void OnEngineDisable()
         {
             ClearOverlayDrawCache();
+            CanvasSystem.ClearCanvasDepths(this);
             CanvasSystem.Unregister(this);
+            CanvasSystem.NotifyCanvasTopologyChanged(this, affectsRenderOrder: true, invalidateDescendants: true);
             if (m_GameObject != null) CanvasSystem.ReleaseDepths(m_GameObject.m_Transform);
             if (m_GameObject != null && !m_GameObject.m_Destroyed) SendHierarchyChanged(m_GameObject.m_Transform);
         }
 
         internal override void OnEngineDestroy()
         {
+            if (m_CountedAttached)
+            {
+                m_CountedAttached = false;
+                if (CanvasSystem.s_AttachedCanvasCount > 0) CanvasSystem.s_AttachedCanvasCount--;
+            }
+            if (m_GameObject != null && ReferenceEquals(m_GameObject.m_Canvas, this))
+            {
+                Canvas replacement = null;
+                var comps = m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is Canvas other && !ReferenceEquals(other, this) && !other.m_Destroyed)
+                    {
+                        replacement = other;
+                        break;
+                    }
+                }
+                m_GameObject.m_Canvas = replacement;
+            }
             ClearOverlayDrawCache();
+            CanvasSystem.ClearCanvasDepths(this);
             CanvasSystem.Unregister(this);
+            CanvasSystem.NotifyCanvasTopologyChanged(this, affectsRenderOrder: true, invalidateDescendants: true);
             // The canvas alone goes (its object stays): what was below it changed canvas.
             if (m_GameObject != null && !m_GameObject.m_Destroyed) CanvasSystem.ReleaseDepths(m_GameObject.m_Transform);
             if (m_GameObject != null && !m_GameObject.m_Destroyed) SendHierarchyChanged(m_GameObject.m_Transform);
@@ -246,7 +297,7 @@ namespace UnityEngine
                 if (ParentCanvas() is Canvas parent) { parent.renderMode = value; return; }
                 if (m_RenderMode == value) return;
                 m_RenderMode = value;
-                CanvasSystem.MarkRenderOrderDirty();
+                CanvasSystem.NotifyCanvasTopologyChanged(this, affectsRenderOrder: true, invalidateDescendants: true);
                 CanvasSystem.MarkLayoutDirty(this);
             }
         }
@@ -254,18 +305,15 @@ namespace UnityEngine
         public bool isRootCanvas { get { MainThreadCheck.Check("get_isRootCanvas"); return ParentCanvas() == null; } }
 
         Canvas m_CachedParentCanvas;
-        long m_CachedParentHierarchyRev = -1;
-        int m_CachedParentStructureVer = -1;
-        bool m_CachedParentEnabled;
+        int m_CachedParentTopoVer = -1;
         bool m_CachedParentMeasured;
         Canvas m_CachedRootCanvas;
-        long m_CachedRootHierarchyRev = -1;
-        int m_CachedRootStructureVer = -1;
-        bool m_CachedRootEnabled;
+        int m_CachedRootTopoVer = -1;
         bool m_CachedRootMeasured;
 
         bool CanCacheHierarchy =>
-            m_GameObject != null && !m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(m_GameObject.m_Scene);
+            m_IsRegistered && !m_Destroyed
+            && m_GameObject != null && !m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(m_GameObject.m_Scene);
 
         /// <summary>The canvas this one belongs to (itself for a root canvas).</summary>
         public Canvas rootCanvas
@@ -273,15 +321,12 @@ namespace UnityEngine
             get
             {
                 bool canCache = CanCacheHierarchy;
-                long hRev = SceneRegistry.HierarchyRevision;
-                int sVer = CanvasSystem.s_StructureVersion;
+                int topoVer = CanvasSystem.s_CanvasTopologyVersion;
                 bool measured = Compat.CanvasRenderOrderMeasured;
                 if (canCache
                     && !ReferenceEquals(m_CachedRootCanvas, null)
                     && !m_CachedRootCanvas.m_Destroyed
-                    && m_CachedRootHierarchyRev == hRev
-                    && m_CachedRootStructureVer == sVer
-                    && m_CachedRootEnabled == m_Enabled
+                    && m_CachedRootTopoVer == topoVer
                     && m_CachedRootMeasured == measured)
                     return m_CachedRootCanvas;
 
@@ -290,9 +335,7 @@ namespace UnityEngine
                 if (canCache)
                 {
                     m_CachedRootCanvas = c;
-                    m_CachedRootHierarchyRev = hRev;
-                    m_CachedRootStructureVer = sVer;
-                    m_CachedRootEnabled = m_Enabled;
+                    m_CachedRootTopoVer = topoVer;
                     m_CachedRootMeasured = measured;
                 }
                 return c;
@@ -307,12 +350,9 @@ namespace UnityEngine
             bool measured = Compat.CanvasRenderOrderMeasured;
             if (measured && !m_Enabled) return null;
             bool canCache = CanCacheHierarchy;
-            long hRev = SceneRegistry.HierarchyRevision;
-            int sVer = CanvasSystem.s_StructureVersion;
+            int topoVer = CanvasSystem.s_CanvasTopologyVersion;
             if (canCache
-                && m_CachedParentHierarchyRev == hRev
-                && m_CachedParentStructureVer == sVer
-                && m_CachedParentEnabled == m_Enabled
+                && m_CachedParentTopoVer == topoVer
                 && m_CachedParentMeasured == measured
                 && (ReferenceEquals(m_CachedParentCanvas, null) || !m_CachedParentCanvas.m_Destroyed))
                 return m_CachedParentCanvas;
@@ -322,19 +362,13 @@ namespace UnityEngine
             {
                 var go = t.m_GameObject;
                 if (!go.activeInHierarchy) continue;
-                var comps = go.m_Components;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    if (comps[i] is Canvas canvas && !canvas.m_Destroyed) { found = canvas; break; }
-                }
-                if (found != null) break;
+                var canvas = go.m_Canvas;
+                if (canvas != null && !canvas.m_Destroyed) { found = canvas; break; }
             }
             if (canCache)
             {
                 m_CachedParentCanvas = found;
-                m_CachedParentHierarchyRev = hRev;
-                m_CachedParentStructureVer = sVer;
-                m_CachedParentEnabled = m_Enabled;
+                m_CachedParentTopoVer = topoVer;
                 m_CachedParentMeasured = measured;
             }
             return found;
@@ -454,7 +488,7 @@ namespace UnityEngine
             {
                 if (m_OverrideSorting == value) return;
                 m_OverrideSorting = value;
-                CanvasSystem.MarkRenderOrderDirty();
+                CanvasSystem.NotifyCanvasTopologyChanged(this, affectsRenderOrder: true, invalidateDescendants: true);
                 CanvasSystem.ReleaseDepths(transform);
                 Messaging.SendCanvasHierarchyChanged(transform);
             }
@@ -695,34 +729,23 @@ namespace UnityEngine
         void MarkVisualOwnerDirty()
         {
             var t = m_GameObject != null ? m_GameObject.m_Transform : null;
-            for (; t != null; t = t.m_Parent)
+            var owner = t != null ? CanvasSystem.FindSortingCanvasFor(t) : null;
+            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed)
             {
-                var comps = t.m_GameObject.m_Components;
-                for (int i = 0; i < comps.Count; i++)
-                {
-                    if (comps[i] is Canvas c && !c.m_Destroyed)
-                    {
-                        if (!c.m_Enabled)
-                        {
-                            CanvasSystem.MarkVisualDirty();
-                            return;
-                        }
-                        if (c.m_OverrideSorting || c.ParentCanvas() == null)
-                        {
-                            c.m_LocalVisualVersion++;
-                            c.m_LocalGroupVersion++;
-                            return;
-                        }
-                        break;
-                    }
-                }
+                owner.m_LocalVisualVersion++;
+                owner.m_LocalGroupVersion++;
             }
-            CanvasSystem.MarkVisualDirty();
         }
 
         internal override void OnEngineEnable() => GroupChanged();
 
         internal override void OnEngineDisable() => GroupChanged();
+
+        internal override void OnEngineDestroy()
+        {
+            if (m_GameObject != null) CanvasSystem.NotifyHierarchyDirty(m_GameObject);
+            MarkVisualOwnerDirty();
+        }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -789,8 +812,7 @@ namespace UnityEngine
 
         internal int m_VisualVersion = 1;
         internal Canvas m_OwningCanvas;
-        internal long m_OwningHierarchyRev = -1;
-        internal int m_OwningStructureVer = -1;
+        internal int m_OwningTopoVer = -1;
         int m_LastSourceInstanceId;
         int m_LastSourceContentVer;
         int m_LastSourceBoundsVer;
@@ -800,18 +822,19 @@ namespace UnityEngine
         internal void MarkRendererVisualDirty()
         {
             m_VisualVersion++;
+            int topoVer = CanvasSystem.s_CanvasTopologyVersion;
             var owner = m_OwningCanvas;
-            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed
-                && m_OwningHierarchyRev == SceneRegistry.HierarchyRevision
-                && m_OwningStructureVer == CanvasSystem.s_StructureVersion)
+            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed && m_OwningTopoVer == topoVer)
             {
                 owner.m_LocalVisualVersion++;
+                return;
             }
-            else
-            {
-                m_OwningCanvas = null;
-                CanvasSystem.MarkVisualDirty();
-            }
+            var go = m_GameObject;
+            owner = go != null && go.m_Transform != null ? CanvasSystem.FindSortingCanvasFor(go.m_Transform) : null;
+            m_OwningCanvas = owner;
+            m_OwningTopoVer = topoVer;
+            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed)
+                owner.m_LocalVisualVersion++;
         }
 
         public CanvasRenderer() { }
@@ -845,7 +868,7 @@ namespace UnityEngine
                     bool hasPop = next != 0;
                     m_PopMaterialCount = next;
                     MarkRendererVisualDirty();
-                    if (hadPop != hasPop) CanvasSystem.MarkStructureDirty();
+                    if (hadPop != hasPop && m_GameObject != null) CanvasSystem.NotifyHierarchyDirty(m_GameObject);
                 }
                 if (m_PopMaterials.Length < m_PopMaterialCount) Array.Resize(ref m_PopMaterials, m_PopMaterialCount);
             }
@@ -1066,7 +1089,9 @@ namespace UnityEngine
             m_CachedCanvasMatSource = null;
             m_CachedCanvasMatResult = null;
             MarkRendererVisualDirty();
+            if (m_GameObject != null) CanvasSystem.NotifyHierarchyDirty(m_GameObject);
             m_OwningCanvas = null;
+            m_OwningTopoVer = -1;
             if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
         }
 
@@ -1096,6 +1121,7 @@ namespace UnityEngine
             ClearCachedAlphaTextures();
             MarkRendererVisualDirty();
             m_OwningCanvas = null;
+            m_OwningTopoVer = -1;
             if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
         }
 

@@ -30,111 +30,204 @@ namespace Unbound.Runtime
     /// </summary>
     internal sealed partial class CanvasSystem
     {
-        static List<CanvasRenderer> s_Numbered = new List<CanvasRenderer>();
-        static List<CanvasRenderer> s_NumberedBefore = new List<CanvasRenderer>();
+        static readonly List<CanvasRenderer> s_PrevCanvasRenderers = new List<CanvasRenderer>();
+        static readonly List<Canvas> s_DirtyParentCanvases = new List<Canvas>();
         static int s_DepthPass;
-        static long s_LastDepthsHierarchyRev = -1;
-        static int s_LastDepthsStructureVer = -1;
+        static int s_LastDepthsCanvasHierarchyVer = -1;
+        static bool s_HasAnyDepthNumbered;
 
         /// <summary>Clears cached canvas depth lists and scratch buffers across a domain reload so
         /// destroyed canvases/renderers cannot retain an unloading collectible AssemblyLoadContext.</summary>
         internal static void ClearDomainState()
         {
             for (int i = s_Canvases.Count - 1; i >= 0; i--)
-                if (s_Canvases[i] == null || s_Canvases[i].m_Destroyed)
+            {
+                var c = s_Canvases[i];
+                if (c == null || c.m_Destroyed)
                     s_Canvases.RemoveAt(i);
+                else
+                    ClearCanvasDepths(c);
+            }
             s_SortedCanvases.Clear();
             s_OverlayBuffer.Clear();
             s_DriveScratch.Clear();
             s_OverlayFallbackScratch.Clear();
-            s_Numbered.Clear();
-            s_NumberedBefore.Clear();
-            s_LastDepthsHierarchyRev = -1;
-            s_LastDepthsStructureVer = -1;
+            s_PrevCanvasRenderers.Clear();
+            s_DirtyParentCanvases.Clear();
+            s_LastDepthsCanvasHierarchyVer = -1;
+            s_HasAnyDepthNumbered = false;
             s_Instance.m_Batches.Clear();
             ClearCameraCanvasCaches();
             CanvasRenderer.ClearDomainState();
             ResetCaches();
         }
 
-        /// <summary>Numbers every canvas renderer; those numbered last time and not now get -1.</summary>
+        internal static void ClearCanvasDepths(Canvas canvas)
+        {
+            if (canvas == null) return;
+            var list = canvas.m_DepthRenderers;
+            if (list != null && list.Count > 0)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var cr = list[i];
+                    if (cr != null && ReferenceEquals(cr.m_DepthRoot, canvas))
+                        ClearDepth(cr);
+                }
+                list.Clear();
+            }
+            canvas.m_DepthValid = false;
+            canvas.m_DepthHierarchyVer = 0;
+            canvas.m_NumbersRenderers = false;
+        }
+
+        /// <summary>Numbers every dirty sorting canvas incrementally; untouched canvases and non-UI
+        /// hierarchy changes incur zero DFS work.</summary>
         internal static void UpdateDepths()
         {
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
-            int structureVer = s_StructureVersion;
-            if (s_LastDepthsHierarchyRev == hierarchyRev && s_LastDepthsStructureVer == structureVer)
+            int anyVer = s_AnyCanvasHierarchyVersion;
+            if (s_LastDepthsCanvasHierarchyVer == anyVer)
                 return;
-            s_LastDepthsHierarchyRev = hierarchyRev;
-            s_LastDepthsStructureVer = structureVer;
-            s_DepthPass++;
-            (s_Numbered, s_NumberedBefore) = (s_NumberedBefore, s_Numbered);
-            s_Numbered.Clear();
+            s_LastDepthsCanvasHierarchyVer = anyVer;
+
             int canvasCount = s_Canvases.Count;
+            s_DirtyParentCanvases.Clear();
+
             for (int i = 0; i < canvasCount; i++)
             {
                 var canvas = s_Canvases[i];
-                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
-                if (canvas.m_OverrideSorting || !HasCanvasAbove(canvas.transform)) NumberSortingCanvas(canvas);
+                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow)
+                {
+                    if (canvas != null && canvas.m_DepthValid) ClearCanvasDepths(canvas);
+                    continue;
+                }
+                bool isSorting = canvas.m_OverrideSorting || !HasCanvasAbove(canvas.transform);
+                if (!isSorting)
+                {
+                    if (canvas.m_DepthValid) ClearCanvasDepths(canvas);
+                    continue;
+                }
+                if (canvas.m_DepthValid && canvas.m_DepthHierarchyVer == canvas.m_HierarchyVersion)
+                    continue;
+
+                bool prevNumbers = canvas.m_NumbersRenderers;
+                bool hasAbove = canvas.m_OverrideSorting && HasCanvasAbove(canvas.transform);
+                RenumberSortingCanvas(canvas);
+                if (hasAbove && canvas.m_NumbersRenderers != prevNumbers)
+                {
+                    var enclosing = FindSortingCanvasFor(canvas.transform.m_Parent);
+                    if (enclosing != null && enclosing.m_DepthValid && !s_DirtyParentCanvases.Contains(enclosing))
+                        s_DirtyParentCanvases.Add(enclosing);
+                }
             }
-            for (int i = 0; i < s_NumberedBefore.Count; i++)
+
+            // If a nested overrideSorting canvas flipped between empty and non-empty, its enclosing
+            // sorting canvas's relativeDepth for siblings after it can change by 1 (Unity 6000.0).
+            for (int i = 0; i < s_DirtyParentCanvases.Count; i++)
             {
-                var cr = s_NumberedBefore[i];
-                if (cr.m_DepthPass != s_DepthPass) ClearDepth(cr);
+                var parent = s_DirtyParentCanvases[i];
+                if (parent == null || parent.m_Destroyed || !parent.IsActiveAndEnabledNoThrow) continue;
+                if (!parent.m_OverrideSorting && HasCanvasAbove(parent.transform)) continue;
+                bool prevNumbers = parent.m_NumbersRenderers;
+                RenumberSortingCanvas(parent);
+                if (parent.m_OverrideSorting && HasCanvasAbove(parent.transform) && parent.m_NumbersRenderers != prevNumbers)
+                {
+                    var enclosing = FindSortingCanvasFor(parent.transform.m_Parent);
+                    if (enclosing != null && enclosing.m_DepthValid && !s_DirtyParentCanvases.Contains(enclosing))
+                        s_DirtyParentCanvases.Add(enclosing);
+                }
             }
-            s_NumberedBefore.Clear();
+            s_DirtyParentCanvases.Clear();
         }
 
-        /// <summary>Numbers a canvas that sorts on its own; whether it numbered any renderer.</summary>
-        static bool NumberSortingCanvas(Canvas canvas)
+        /// <summary>Returns whether a nested overrideSorting canvas numbers any renderer, renumbering
+        /// it first only if it is dirty.</summary>
+        static bool NumberSortingCanvasIfDirty(Canvas canvas)
         {
-            if (canvas.m_DepthPass == s_DepthPass) return canvas.m_NumbersRenderers;
-            canvas.m_DepthPass = s_DepthPass;
+            if (canvas.m_DepthValid && canvas.m_DepthHierarchyVer == canvas.m_HierarchyVersion)
+                return canvas.m_NumbersRenderers;
+            return RenumberSortingCanvas(canvas);
+        }
+
+        /// <summary>Numbers a single sorting canvas (recursion-safe via stack slicing on
+        /// <see cref="s_PrevCanvasRenderers"/>); returns whether it numbered any renderer.</summary>
+        static bool RenumberSortingCanvas(Canvas canvas)
+        {
+            s_DepthCanvasWalks++;
+            int pass = ++s_DepthPass;
+            int prevStart = s_PrevCanvasRenderers.Count;
+            var list = canvas.m_DepthRenderers;
+            if (list != null && list.Count > 0)
+            {
+                for (int i = 0; i < list.Count; i++)
+                    s_PrevCanvasRenderers.Add(list[i]);
+                list.Clear();
+            }
+            int prevCount = s_PrevCanvasRenderers.Count - prevStart;
+
+            canvas.m_DepthPass = pass;
             int absolute = 0;
-            canvas.m_NumbersRenderers = NumberObject(canvas.transform, canvas, canvas, ref absolute);
-            return canvas.m_NumbersRenderers;
+            bool any = NumberObject(canvas.transform, canvas, canvas, ref absolute, pass, ref list);
+            canvas.m_DepthRenderers = list;
+            canvas.m_NumbersRenderers = any;
+            canvas.m_DepthHierarchyVer = canvas.m_HierarchyVersion;
+            canvas.m_DepthValid = true;
+
+            if (prevCount > 0)
+            {
+                for (int i = prevStart; i < prevStart + prevCount; i++)
+                {
+                    var cr = s_PrevCanvasRenderers[i];
+                    if (cr.m_DepthPass != pass && ReferenceEquals(cr.m_DepthRoot, canvas))
+                        ClearDepth(cr);
+                }
+                s_PrevCanvasRenderers.RemoveRange(prevStart, prevCount);
+            }
+            return any;
         }
 
         /// <summary>Numbers the renderers of an object that belongs to <paramref name="canvas"/>
         /// (its own object or one below it) and of everything below it that belongs to it.</summary>
-        static bool NumberObject(Transform t, Canvas root, Canvas canvas, ref int absolute)
+        static bool NumberObject(Transform t, Canvas root, Canvas canvas, ref int absolute, int pass, ref List<CanvasRenderer> numbered)
         {
             int relative = 0;
-            return NumberContent(t, root, canvas, ref absolute, ref relative, checkNestedCanvas: false);
+            return NumberContent(t, root, canvas, ref absolute, ref relative, checkNestedCanvas: false, pass, ref numbered);
         }
 
-        static bool NumberContent(Transform t, Canvas root, Canvas canvas, ref int absolute, ref int relative, bool checkNestedCanvas)
+        static bool NumberContent(Transform t, Canvas root, Canvas canvas, ref int absolute, ref int relative, bool checkNestedCanvas, int pass, ref List<CanvasRenderer> numbered)
         {
-            var comps = t.m_GameObject.m_Components;
+            var go = t.m_GameObject;
+            var comps = go.m_Components;
             int compCount = comps.Count;
-            Canvas nested = null;
+            Canvas nested = checkNestedCanvas ? go.m_Canvas : null;
+            if (nested != null && !nested.m_Destroyed)
+            {
+                // A disabled canvas numbers nothing; overriding canvases below it number themselves.
+                if (!nested.m_Enabled) return false;
+                if (nested.m_OverrideSorting) return NumberSortingCanvasIfDirty(nested);
+                // A nested canvas drawn with this one: one number here when it numbers anything.
+                if (NumberObject(t, root, nested, ref absolute, pass, ref numbered)) { relative++; return true; }
+                return false;
+            }
             CanvasRenderer singleCr = null;
             bool multiCr = false;
             for (int i = 0; i < compCount; i++)
             {
-                var c = comps[i];
-                if (checkNestedCanvas && nested == null && c is Canvas nc && !nc.m_Destroyed) nested = nc;
-                else if (c is CanvasRenderer cr && !cr.m_Destroyed)
+                if (comps[i] is CanvasRenderer cr && !cr.m_Destroyed)
                 {
                     if (singleCr == null) singleCr = cr;
                     else multiCr = true;
                 }
             }
-            if (nested != null)
-            {
-                // A disabled canvas numbers nothing; overriding canvases below it number themselves.
-                if (!nested.m_Enabled) return false;
-                if (nested.m_OverrideSorting) return NumberSortingCanvas(nested);
-                // A nested canvas drawn with this one: one number here when it numbers anything.
-                if (NumberObject(t, root, nested, ref absolute)) { relative++; return true; }
-                return false;
-            }
             bool any = false;
             if (singleCr != null)
             {
+                numbered ??= new List<CanvasRenderer>(4);
+                s_HasAnyDepthNumbered = true;
                 if (!multiCr)
                 {
-                    if (singleCr.m_DepthPass != s_DepthPass) s_Numbered.Add(singleCr);
-                    singleCr.m_DepthPass = s_DepthPass;
+                    if (singleCr.m_DepthPass != pass) numbered.Add(singleCr);
+                    singleCr.m_DepthPass = pass;
                     singleCr.m_AbsoluteDepth = absolute++;
                     singleCr.m_RelativeDepth = relative++;
                     singleCr.m_DepthRoot = root;
@@ -146,8 +239,8 @@ namespace Unbound.Runtime
                     for (int i = 0; i < compCount; i++)
                     {
                         if (!(comps[i] is CanvasRenderer cr) || cr.m_Destroyed) continue;
-                        if (cr.m_DepthPass != s_DepthPass) s_Numbered.Add(cr);
-                        cr.m_DepthPass = s_DepthPass;
+                        if (cr.m_DepthPass != pass) numbered.Add(cr);
+                        cr.m_DepthPass = pass;
                         cr.m_AbsoluteDepth = absolute++;
                         cr.m_RelativeDepth = relative++;
                         cr.m_DepthRoot = root;
@@ -162,7 +255,7 @@ namespace Unbound.Runtime
             {
                 var child = children[i];
                 if (!child.m_GameObject.m_IsActive) continue;
-                any |= NumberContent(child, root, canvas, ref absolute, ref relative, checkNestedCanvas: true);
+                any |= NumberContent(child, root, canvas, ref absolute, ref relative, checkNestedCanvas: true, pass, ref numbered);
             }
             return any;
         }
@@ -177,10 +270,8 @@ namespace Unbound.Runtime
 
         static Canvas CanvasOf(Transform t)
         {
-            var comps = t.m_GameObject.m_Components;
-            for (int i = 0; i < comps.Count; i++)
-                if (comps[i] is Canvas canvas && !canvas.m_Destroyed) return canvas;
-            return null;
+            var c = t.m_GameObject.m_Canvas;
+            return c != null && !c.m_Destroyed ? c : null;
         }
 
         static void ClearDepth(CanvasRenderer cr)
@@ -195,8 +286,7 @@ namespace Unbound.Runtime
         /// longer the one that numbered it, or is disabled or inactive, gets -1 at once.</summary>
         internal static void ReleaseDepths(Transform t)
         {
-            MarkRenderOrderDirty();
-            if (s_Numbered.Count == 0 || t == null) return;
+            if (!s_HasAnyDepthNumbered || t == null) return;
             Canvas nearest = null, root = null;
             bool dead = false;
             for (var p = t.m_Parent; p != null && (root == null || !root.m_OverrideSorting); p = p.m_Parent)
@@ -212,16 +302,16 @@ namespace Unbound.Runtime
 
         static void Release(Transform t, Canvas nearest, Canvas root, bool dead)
         {
-            var comps = t.m_GameObject.m_Components;
+            var go = t.m_GameObject;
+            var comps = go.m_Components;
             int compCount = comps.Count;
-            Canvas own = null;
+            Canvas own = go.m_Canvas;
+            if (own != null && own.m_Destroyed) own = null;
             CanvasRenderer singleCr = null;
             bool multiCr = false;
             for (int i = 0; i < compCount; i++)
             {
-                var c = comps[i];
-                if (own == null && c is Canvas canvas && !canvas.m_Destroyed) own = canvas;
-                else if (c is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0)
+                if (comps[i] is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0)
                 {
                     if (singleCr == null) singleCr = cr;
                     else multiCr = true;

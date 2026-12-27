@@ -36,6 +36,10 @@ namespace UnityEngine
         internal int m_ProfilerComponentCapacity;
         internal int ProfilerComponentSlots => m_ProfilerComponentCapacity != 0 ? m_ProfilerComponentCapacity : m_Components.Count;
         internal Transform m_Transform;
+        /// <summary>Live <see cref="Canvas"/> component attached to this GameObject, if any.
+        /// Maintained by <see cref="Canvas.OnAttached"/> and <see cref="Canvas.OnEngineDestroy"/>
+        /// for O(1) per-node ancestor checks without scanning <see cref="m_Components"/>.</summary>
+        internal Canvas m_Canvas;
         /// <summary>Creation order for the existing application callback traversal, independent
         /// of the public instance ID and retained when the source scene is unloaded.</summary>
         internal long m_CreationOrder;
@@ -105,8 +109,18 @@ namespace UnityEngine
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => GetGoFlag(GoFlagIsActive);
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set => SetGoFlag(GoFlagIsActive, value);
+            set
+            {
+                bool prev = GetGoFlag(GoFlagIsActive);
+                if (prev == value) return;
+                SetGoFlag(GoFlagIsActive, value);
+                if (m_Transform != null && !m_IsPrefabAsset)
+                    CanvasSystem.NotifyDirectActiveFlagChanged(this);
+            }
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void SetActiveFlagRaw(bool value) => SetGoFlag(GoFlagIsActive, value);
 
         // Scene-authored objects are loaded but inactive during BeforeSceneLoad.
         internal bool m_AwaitingSceneAwake
@@ -572,8 +586,10 @@ namespace UnityEngine
             ThrowIfDestroyed();
             EnsurePrefabHydrated();
             if (m_IsActive == value) return;
-            m_IsActive = value;
+            SetActiveFlagRaw(value);
             SceneRegistry.BumpHierarchyRevisionFor(this);
+            if (m_Transform != null && !m_IsPrefabAsset)
+                CanvasSystem.NotifyGameObjectActiveChanged(this);
             if (EditorHooks.IsEditorLoaded) EditorHooks.Current.MarkObjectDirty(this);
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
@@ -912,6 +928,7 @@ namespace UnityEngine
             if (component is MonoBehaviour) PhysicsWorld.NotifyContactTopologyChanged();
             else if (component is WheelCollider) PhysicsWorld.NotifyWheelTopologyChanged();
             SceneRegistry.BumpHierarchyRevisionFor(this);
+            if (!m_IsPrefabAsset) CanvasSystem.NotifyComponentAdded(this, component);
             if (m_ProfilerComponentCapacity != 0 && m_Components.Count > m_ProfilerComponentCapacity)
                 m_ProfilerComponentCapacity = Math.Max(m_Components.Count, m_ProfilerComponentCapacity * 2);
         }

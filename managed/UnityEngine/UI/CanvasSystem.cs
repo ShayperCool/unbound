@@ -24,9 +24,17 @@ namespace Unbound.Runtime
         static readonly List<Canvas> s_OverlayBuffer = new List<Canvas>();
         static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
         static bool s_RenderOrderDirty = true;
-        internal static int s_StructureVersion = 1;
+        internal static int s_CanvasTopologyVersion = 1;
+        internal static int s_RenderOrderVersion = 1;
+        internal static int s_AnyCanvasHierarchyVersion = 1;
         internal static int s_VisualVersion = 1;
-        static long s_RenderOrderHierarchyRev = -1;
+        internal static int s_AttachedCanvasCount;
+        internal static bool s_AnyCanvasWithoutRect;
+        // Lightweight diagnostic counters for deterministic cache-tier verification in unit tests.
+        internal static int s_Tier1Hits;
+        internal static int s_Tier2Hits;
+        internal static int s_Tier3Walks;
+        internal static int s_DepthCanvasWalks;
         static int s_ActiveSortingCount;
         static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
 
@@ -51,8 +59,8 @@ namespace Unbound.Runtime
             internal Camera Target;
             internal bool IsSceneView;
             internal ulong SceneMask;
-            internal int StructureVer = -1;
-            internal long HierarchyRev = -1;
+            internal int RenderOrderVer = -1;
+            internal long SceneHierarchyRev = -1;
             internal bool Measured;
             internal int LastUseStamp;
             internal readonly List<Canvas> Canvases = new List<Canvas>();
@@ -62,8 +70,8 @@ namespace Unbound.Runtime
             {
                 Used = false;
                 Target = null;
-                StructureVer = -1;
-                HierarchyRev = -1;
+                RenderOrderVer = -1;
+                SceneHierarchyRev = -1;
                 Canvases.Clear();
             }
         }
@@ -100,13 +108,12 @@ namespace Unbound.Runtime
                 s_Canvases[i]?.ClearOverlayDrawCache();
         }
 
-        static long s_NestedDriverHierarchyRev = -1;
-        static int s_NestedDriverStructureVer = -1;
+        static int s_NestedDriverTopoVer = -1;
 
         internal static void MarkRenderOrderDirty()
         {
             s_RenderOrderDirty = true;
-            s_StructureVersion++;
+            s_RenderOrderVersion++;
             if (s_ScreenSpaceCamCount > 0)
             {
                 Array.Clear(s_ScreenSpaceCamEntries, 0, s_ScreenSpaceCamCount);
@@ -114,24 +121,218 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void MarkStructureDirty() => s_StructureVersion++;
-
         internal static void MarkVisualDirty() => s_VisualVersion++;
+
+        /// <summary>Returns the nearest active-path sorting <see cref="Canvas"/> that owns
+        /// <paramref name="start"/> (stopping at any disabled Canvas, since disabled Canvases hide
+        /// their non-overriding descendants). O(depth) with a single pointer load per node.</summary>
+        internal static Canvas FindSortingCanvasFor(Transform start)
+        {
+            Canvas candidate = null;
+            for (var t = start; t != null; t = t.m_Parent)
+            {
+                var go = t.m_GameObject;
+                if (go == null) continue;
+                var c = go.m_Canvas;
+                if (c == null || c.m_Destroyed) continue;
+                if (!c.m_Enabled)
+                    return null;
+                if (c.m_OverrideSorting)
+                    return c;
+                candidate = c;
+            }
+            return candidate;
+        }
+
+        static bool BumpAncestorsHierarchy(Transform start)
+        {
+            bool any = false;
+            for (var t = start; t != null; t = t.m_Parent)
+            {
+                var go = t.m_GameObject;
+                if (go == null) continue;
+                var c = go.m_Canvas;
+                if (c == null || c.m_Destroyed) continue;
+                c.m_HierarchyVersion++;
+                any = true;
+                if (!c.m_Enabled || c.m_OverrideSorting)
+                    break;
+            }
+            if (any)
+                s_AnyCanvasHierarchyVersion++;
+            return any;
+        }
+
+        static bool MayContainCanvas(Transform t)
+        {
+            if (s_AnyCanvasWithoutRect) return true;
+            var go = t.m_GameObject;
+            if (go != null && go.m_Canvas != null && !go.m_Canvas.m_Destroyed) return true;
+            unsafe
+            {
+                var h = t.m_Header;
+                if (h == null) return true;
+                return (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+            }
+        }
+
+        static bool InvalidateSubtreeCanvases(Transform t, bool includeSelf = true)
+        {
+            bool found = false;
+            if (includeSelf)
+            {
+                var go = t.m_GameObject;
+                var c = go != null ? go.m_Canvas : null;
+                if (c != null && !c.m_Destroyed)
+                {
+                    c.m_HierarchyVersion++;
+                    c.m_DepthValid = false;
+                    c.m_DriveCacheValid = false;
+                    s_AnyCanvasHierarchyVersion++;
+                    found = true;
+                }
+            }
+            var children = t.m_Children;
+            int count = children.Count;
+            for (int i = 0; i < count; i++)
+                found |= InvalidateSubtreeCanvases(children[i], includeSelf: true);
+            return found;
+        }
+
+        internal static void NotifyCanvasAttached(Canvas canvas)
+        {
+            if (canvas == null) return;
+            s_CanvasTopologyVersion++;
+            s_AnyCanvasHierarchyVersion++;
+            canvas.m_HierarchyVersion++;
+            canvas.m_DepthValid = false;
+            var t = canvas.m_GameObject != null ? canvas.m_GameObject.m_Transform : null;
+            if (t != null)
+            {
+                if (t.m_Parent != null) BumpAncestorsHierarchy(t.m_Parent);
+                if (t.m_Children.Count > 0) InvalidateSubtreeCanvases(t, includeSelf: false);
+            }
+            MarkRenderOrderDirty();
+        }
+
+        internal static void NotifyCanvasTopologyChanged(Canvas canvas, bool affectsRenderOrder, bool invalidateDescendants)
+        {
+            if (canvas == null) return;
+            s_CanvasTopologyVersion++;
+            s_AnyCanvasHierarchyVersion++;
+            canvas.m_HierarchyVersion++;
+            canvas.m_DepthValid = false;
+            canvas.m_DriveCacheValid = false;
+            var t = canvas.m_GameObject != null ? canvas.m_GameObject.m_Transform : null;
+            if (t != null)
+            {
+                if (t.m_Parent != null) BumpAncestorsHierarchy(t.m_Parent);
+                if (invalidateDescendants && t.m_Children.Count > 0)
+                    InvalidateSubtreeCanvases(t, includeSelf: false);
+            }
+            if (affectsRenderOrder)
+                MarkRenderOrderDirty();
+        }
+
+        internal static void NotifyGameObjectActiveChanged(GameObject go)
+        {
+            if (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0) return;
+            var t = go.m_Transform;
+            if (t == null) return;
+            if (go.m_Canvas != null && !go.m_Canvas.m_Destroyed)
+            {
+                s_CanvasTopologyVersion++;
+                go.m_Canvas.m_HierarchyVersion++;
+                go.m_Canvas.m_DepthValid = false;
+                s_AnyCanvasHierarchyVersion++;
+                if (t.m_Parent != null) BumpAncestorsHierarchy(t.m_Parent);
+                return;
+            }
+            BumpAncestorsHierarchy(t);
+        }
+
+        /// <summary>Used only by direct internal <c>m_IsActive</c> writes (e.g. checkpoint restore)
+        /// that bypass <see cref="GameObject.SetActive"/> and <c>Lifecycle.OnHierarchyActiveChanged</c>.</summary>
+        internal static void NotifyDirectActiveFlagChanged(GameObject go)
+        {
+            if (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0) return;
+            var t = go.m_Transform;
+            if (t == null) return;
+            BumpAncestorsHierarchy(t);
+            if (MayContainCanvas(t) && InvalidateSubtreeCanvases(t, includeSelf: true))
+            {
+                s_CanvasTopologyVersion++;
+                MarkRenderOrderDirty();
+            }
+        }
+
+        internal static void NotifyComponentAdded(GameObject go, Component component)
+        {
+            if (!(component is CanvasRenderer || component is CanvasGroup)) return;
+            if (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0) return;
+            var t = go.m_Transform;
+            if (t == null) return;
+            BumpAncestorsHierarchy(t);
+        }
+
+        internal static void NotifyHierarchyDirty(GameObject go)
+        {
+            if (go == null || (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0)) return;
+            var t = go.m_Transform;
+            if (t == null) return;
+            BumpAncestorsHierarchy(t);
+        }
+
+        internal static void NotifyTransformHierarchyChanged(Transform t)
+        {
+            if (t == null || (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0)) return;
+            BumpAncestorsHierarchy(t);
+        }
+
+        internal static void NotifyTransformReparented(Transform t, Transform oldParent, Transform newParent)
+        {
+            if (t == null || (s_AttachedCanvasCount <= 0 && s_Canvases.Count == 0)) return;
+            bool anyOld = oldParent != null && BumpAncestorsHierarchy(oldParent);
+            bool anyNew = newParent != null && BumpAncestorsHierarchy(newParent);
+            bool hasSubtreeCanvas = MayContainCanvas(t) && InvalidateSubtreeCanvases(t, includeSelf: true);
+            if (hasSubtreeCanvas)
+            {
+                s_CanvasTopologyVersion++;
+                MarkRenderOrderDirty();
+            }
+            else if (anyOld || anyNew)
+            {
+                var oldOwner = oldParent != null ? FindSortingCanvasFor(oldParent) : null;
+                var newOwner = newParent != null ? FindSortingCanvasFor(newParent) : null;
+                if (!ReferenceEquals(oldOwner, newOwner))
+                    s_CanvasTopologyVersion++;
+            }
+        }
 
         static void ResetCaches()
         {
             s_RenderOrderDirty = true;
-            s_StructureVersion++;
+            s_CanvasTopologyVersion++;
+            s_RenderOrderVersion++;
+            s_AnyCanvasHierarchyVersion++;
             s_VisualVersion++;
-            s_RenderOrderHierarchyRev = -1;
             if (s_ScreenSpaceCamCount > 0)
             {
                 Array.Clear(s_ScreenSpaceCamEntries, 0, s_ScreenSpaceCamCount);
                 s_ScreenSpaceCamCount = 0;
             }
-            s_NestedDriverHierarchyRev = -1;
-            s_NestedDriverStructureVer = -1;
+            s_NestedDriverTopoVer = -1;
             for (int i = 0; i < CameraCacheSlotCount; i++) s_CameraCacheSlots[i].Clear();
+            for (int i = 0; i < s_Canvases.Count; i++)
+            {
+                var c = s_Canvases[i];
+                if (c != null)
+                {
+                    c.m_HierarchyVersion++;
+                    c.m_RectVersion++;
+                    c.m_DepthValid = false;
+                }
+            }
         }
 
         static CanvasSystem()
@@ -189,11 +390,13 @@ namespace Unbound.Runtime
                 s_Canvases.Add(canvas);
                 s_Order[canvas] = s_RegistrationOrder++;
             }
+            canvas.m_IsRegistered = true;
             MarkRenderOrderDirty();
         }
 
         internal static void Unregister(Canvas canvas)
         {
+            canvas.m_IsRegistered = false;
             s_Canvases.Remove(canvas);
             s_Order.Remove(canvas);
             s_RenderOrder.Remove(canvas);
@@ -262,8 +465,7 @@ namespace Unbound.Runtime
         /// and non-overriding nested canvases receive <see cref="s_ActiveSortingCount"/>.</summary>
         static void EnsureRenderOrder()
         {
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
-            if (!s_RenderOrderDirty && s_RenderOrderHierarchyRev == hierarchyRev
+            if (!s_RenderOrderDirty
                 && (s_ScreenSpaceCamCount == 0 || !ScreenSpaceCamerasChanged()))
                 return;
             s_SortedCanvases.Clear();
@@ -296,7 +498,6 @@ namespace Unbound.Runtime
             s_ActiveSortingCount = s_SortedCanvases.Count;
             for (int i = 0; i < s_ActiveSortingCount; i++)
                 s_RenderOrder[s_SortedCanvases[i]] = i;
-            s_RenderOrderHierarchyRev = hierarchyRev;
             s_RenderOrderDirty = false;
         }
 
@@ -324,8 +525,6 @@ namespace Unbound.Runtime
         /// measured: tests/projects/uidepth <c>forced.now</c>).</summary>
         static void UpdateCanvases()
         {
-            if (s_RenderOrderHierarchyRev != SceneRegistry.HierarchyRevision)
-                s_RenderOrderDirty = true;
             SendWillRenderCanvases();
             UpdateDepths();
         }
@@ -400,18 +599,15 @@ namespace Unbound.Runtime
             float scale = canvas.m_ScaleFactor;
             var camera = canvas.m_RenderMode == RenderMode.ScreenSpaceCamera ? canvas.m_Camera : null;
             if (!ReferenceEquals(camera, null) && camera.m_Destroyed) camera = null;
-            long hRev = SceneRegistry.HierarchyRevision;
-            int sVer = s_StructureVersion;
-            bool nestedCheckDone = s_Canvases.Count <= 1
-                || (s_NestedDriverHierarchyRev == hRev && s_NestedDriverStructureVer == sVer);
+            int topoVer = s_CanvasTopologyVersion;
+            bool nestedCheckDone = s_Canvases.Count <= 1 || s_NestedDriverTopoVer == topoVer;
 
             if (canvas.m_DriveCacheValid
                 && nestedCheckDone
                 && ReferenceEquals(rect.m_DrivenBy, canvas)
                 && rect.m_DrivenProperties == DrivenTransformProperties.All
                 && rect.SyncedVersion == canvas.m_DriveRectVer
-                && hRev == canvas.m_DriveHierarchyRev
-                && sVer == canvas.m_DriveStructureVer
+                && topoVer == canvas.m_DriveTopologyVer
                 && canvas.m_RenderMode == canvas.m_DriveMode
                 && FloatBits.Same(scale, canvas.m_DriveScale)
                 && ReferenceEquals(camera, canvas.m_DriveCamera))
@@ -497,13 +693,10 @@ namespace Unbound.Runtime
                 rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
             // A root update also releases the driver of canvases which have become nested.
-            hRev = SceneRegistry.HierarchyRevision;
-            sVer = s_StructureVersion;
-            if (s_Canvases.Count > 1
-                && (s_NestedDriverHierarchyRev != hRev || s_NestedDriverStructureVer != sVer))
+            topoVer = s_CanvasTopologyVersion;
+            if (s_Canvases.Count > 1 && s_NestedDriverTopoVer != topoVer)
             {
-                s_NestedDriverHierarchyRev = hRev;
-                s_NestedDriverStructureVer = sVer;
+                s_NestedDriverTopoVer = topoVer;
                 for (int i = 0; i < s_Canvases.Count; i++)
                 {
                     var nested = s_Canvases[i];
@@ -525,8 +718,7 @@ namespace Unbound.Runtime
                 canvas.m_DriveCamOrthoSize = camOrthoSize;
                 canvas.m_DriveCamFov = camFov;
                 canvas.m_DriveRectVer = rect.SyncedVersion;
-                canvas.m_DriveHierarchyRev = SceneRegistry.HierarchyRevision;
-                canvas.m_DriveStructureVer = s_StructureVersion;
+                canvas.m_DriveTopologyVer = s_CanvasTopologyVersion;
                 canvas.m_DriveCacheValid = true;
             }
             else
@@ -606,8 +798,8 @@ namespace Unbound.Runtime
             bool measured = Compat.CanvasRenderOrderMeasured;
             bool isSceneView = targetCamera != null && targetCamera.cameraType == CameraType.SceneView;
             ulong camSceneMask = targetCamera != null ? targetCamera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
-            int structureVer = s_StructureVersion;
+            int renderOrderVer = s_RenderOrderVersion;
+            long sceneHierarchyRev = (isSceneView || SceneRegistry.PreviewCount > 0) ? SceneRegistry.HierarchyRevision : 0L;
 
             CameraCanvasCacheSlot matched = null;
             CameraCanvasCacheSlot lru = s_CameraCacheSlots[0];
@@ -625,8 +817,8 @@ namespace Unbound.Runtime
             if (matched != null
                 && matched.IsSceneView == isSceneView
                 && matched.SceneMask == camSceneMask
-                && matched.StructureVer == structureVer
-                && matched.HierarchyRev == hierarchyRev
+                && matched.RenderOrderVer == renderOrderVer
+                && matched.SceneHierarchyRev == sceneHierarchyRev
                 && matched.Measured == measured)
             {
                 var cachedList = matched.Canvases;
@@ -678,8 +870,8 @@ namespace Unbound.Runtime
             dstSlot.Target = targetCamera;
             dstSlot.IsSceneView = isSceneView;
             dstSlot.SceneMask = camSceneMask;
-            dstSlot.StructureVer = structureVer;
-            dstSlot.HierarchyRev = hierarchyRev;
+            dstSlot.RenderOrderVer = renderOrderVer;
+            dstSlot.SceneHierarchyRev = sceneHierarchyRev;
             dstSlot.Measured = measured;
             dstSlot.LastUseStamp = ++s_CameraCacheStamp;
             return list;
@@ -732,22 +924,22 @@ namespace Unbound.Runtime
             }
         }
 
-        static bool HasValidDrawSummary(Canvas canvas, long hierarchyRev, int structureVer, int globalVisualVer)
+        static bool HasValidDrawSummary(Canvas canvas, int globalVisualVer)
         {
-            return canvas.m_CachedDrawStructureVer == structureVer
-                && canvas.m_CachedDrawHierarchyRev == hierarchyRev
+            return canvas.m_CachedDrawHierarchyVer == canvas.m_HierarchyVersion
                 && canvas.m_CachedDrawGlobalVisualVer == globalVisualVer
                 && canvas.m_CachedDrawLocalVisualVer == canvas.m_LocalVisualVersion
                 && FloatBits.Same(canvas.m_CachedDrawParentAlpha, InheritedAlphaAbove(canvas.transform.m_Parent));
         }
 
-        static bool HasValidCullBounds(Canvas canvas, long hierarchyRev, int structureVer, int globalVisualVer, int rectVer)
+        static bool HasValidCullBounds(Canvas canvas, int globalVisualVer)
         {
             return canvas.m_CachedHasCullBounds
                 && canvas.m_CachedAllRectTransforms
-                && HasValidDrawSummary(canvas, hierarchyRev, structureVer, globalVisualVer)
-                && canvas.m_CachedDrawRectVer == rectVer
-                && canvas.m_CachedDrawRootTransformVer == canvas.transform.SyncedVersion;
+                && HasValidDrawSummary(canvas, globalVisualVer)
+                && canvas.m_CachedDrawRectVer == canvas.m_RectVersion
+                && canvas.m_CachedDrawCanvasTransformVer == canvas.transform.SyncedVersion
+                && canvas.m_CachedDrawRootTransformVer == canvas.rootCanvas.transform.SyncedVersion;
         }
 
         static bool CanSkipCameraCanvas(
@@ -757,17 +949,14 @@ namespace Unbound.Runtime
             in Matrix4x4 viewProj,
             int rangeLow,
             int rangeHigh,
-            long hierarchyRev,
-            int structureVer,
-            int globalVisualVer,
-            int rectVer)
+            int globalVisualVer)
         {
             if (isSceneView) return false;
-            if (!HasValidDrawSummary(canvas, hierarchyRev, structureVer, globalVisualVer)) return false;
+            if (!HasValidDrawSummary(canvas, globalVisualVer)) return false;
             if (canvas.m_CachedMaxQueue < rangeLow || canvas.m_CachedMinQueue > rangeHigh) return true;
             if (hasFrustum
                 && canvas.rootCanvas.m_RenderMode == RenderMode.WorldSpace
-                && HasValidCullBounds(canvas, hierarchyRev, structureVer, globalVisualVer, rectVer)
+                && HasValidCullBounds(canvas, globalVisualVer)
                 && !FrameBuilder.InFrustum(viewProj, canvas.m_CachedCullBounds, allowEmpty: true))
                 return true;
             return false;
@@ -787,15 +976,12 @@ namespace Unbound.Runtime
             bool isSceneView = camera.Camera.cameraType == CameraType.SceneView;
             bool hasFrustum = !isSceneView && !camera.Projection.Equals(Matrix4x4.zero);
             Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
-            int structureVer = s_StructureVersion;
             int globalVisualVer = s_VisualVersion;
-            int rectVer = RectTransform.s_TransformVersion;
             for (int ci = 0; ci < count; ci++)
             {
                 var canvas = cameraCanvases[ci];
                 if ((mask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
-                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, globalVisualVer, rectVer))
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, globalVisualVer))
                     continue;
                 return true;
             }
@@ -819,10 +1005,7 @@ namespace Unbound.Runtime
             bool isSceneView = camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
             bool hasFrustum = !isSceneView && camera.Camera != null && !camera.Projection.Equals(Matrix4x4.zero);
             Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
-            int structureVer = s_StructureVersion;
             int globalVisualVer = s_VisualVersion;
-            int rectVer = RectTransform.s_TransformVersion;
             for (int ci = 0; ci < count; ci++)
             {
                 var canvas = cameraCanvases[ci];
@@ -832,7 +1015,7 @@ namespace Unbound.Runtime
                         Trace.Render($"  canvas '{canvas.name}' culled by camera '{camera.Camera?.name}' (layer {canvas.m_GameObject.m_Layer})");
                     continue;
                 }
-                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, globalVisualVer, rectVer))
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, globalVisualVer))
                     continue;
                 CollectCanvas(canvas, camera, into);
             }
@@ -869,12 +1052,12 @@ namespace Unbound.Runtime
             bool isCamera = camera != null;
             bool isSceneView = isCamera && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
 
-            int structureVer = s_StructureVersion;
-            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int canvasHierarchyVer = canvas.m_HierarchyVersion;
+            int topoVer = s_CanvasTopologyVersion;
             int globalVisualVer = s_VisualVersion;
             int localVisualVer = canvas.m_LocalVisualVersion;
             int localGroupVer = canvas.m_LocalGroupVersion;
-            int rectVer = RectTransform.s_TransformVersion;
+            int rectVer = canvas.m_RectVersion;
             int canvasTVer = canvas.transform.SyncedVersion;
             int rootTVer = root.transform.SyncedVersion;
             int matVer = Material.s_AnyVersion;
@@ -885,8 +1068,7 @@ namespace Unbound.Runtime
             if (!isSceneView
                 && canvas.m_CachedOverlayValid
                 && canvas.m_CachedOverlayIsCamera == isCamera
-                && canvas.m_CachedOverlayStructureVer == structureVer
-                && canvas.m_CachedOverlayHierarchyRev == hierarchyRev
+                && canvas.m_CachedOverlayHierarchyVer == canvasHierarchyVer
                 && canvas.m_CachedOverlayGlobalVisualVer == globalVisualVer
                 && canvas.m_CachedOverlayLocalVisualVer == localVisualVer
                 && canvas.m_CachedOverlayRectVer == rectVer
@@ -915,6 +1097,7 @@ namespace Unbound.Runtime
                 }
                 if (meshesValid)
                 {
+                    s_Tier1Hits++;
                     var cached = canvas.m_CachedOverlayItems;
                     int count = canvas.m_CachedOverlayCount;
                     if (!isCamera)
@@ -948,20 +1131,21 @@ namespace Unbound.Runtime
             s_WalkMaxQueue = int.MinValue;
             s_WalkTrackedMeshCount = 0;
             // Nothing the walk does moves the root: its matrices once for the whole canvas.
-            var placement = new RootPlacement(root.transform);
+            long combinedHierarchyKey = ((long)root.m_HierarchyVersion << 32) | (uint)canvasHierarchyVer;
+            var placement = new RootPlacement(root.transform, combinedHierarchyKey);
 
             // Tier 2: Flat compiled entry list — skip DFS walk and m_Components scans, and only
             // rebuild CanvasRenderers whose own visual/transform/mesh version actually changed.
             bool canUseCompiled = !isSceneView
                 && alphaTexCount == 0
                 && canvas.m_CompiledValid
-                && canvas.m_CompiledHierarchyRev == hierarchyRev
-                && canvas.m_CompiledStructureVer == structureVer
+                && canvas.m_CompiledHierarchyVer == canvasHierarchyVer
                 && FloatBits.Same(canvas.m_CompiledParentAlpha, parentAlpha)
                 && (!canvas.m_CompiledHasGroups || canvas.m_CompiledLocalGroupVer == localGroupVer);
 
             if (canUseCompiled)
             {
+                s_Tier2Hits++;
                 s_WalkAllRectTransforms = canvas.m_CompiledAllRectTransforms;
                 bool sharedStateSame = canvas.m_CompiledIsCamera == isCamera
                     && canvas.m_CompiledRootTransformVer == placement.RootTransformVer
@@ -1054,6 +1238,7 @@ namespace Unbound.Runtime
             else
             {
                 // Tier 3: Full DFS walk (rebuilds flat compiled entry list when !isSceneView && alphaTexCount == 0).
+                s_Tier3Walks++;
                 s_WalkAllRectTransforms = true;
                 s_WalkCompiledCount = 0;
                 s_WalkHasGroups = false;
@@ -1061,7 +1246,7 @@ namespace Unbound.Runtime
                 if (m_Batches.HasEntries) m_Batches.Clear();
                 bool useAlphaBatches = alphaTexCount > 0;
                 ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
-                Walk(canvas.transform, canvas, canvas, in placement, isCamera, into, first, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, hierarchyRev, structureVer);
+                Walk(canvas.transform, canvas, canvas, in placement, isCamera, into, first, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, topoVer);
 
                 if (compile)
                 {
@@ -1088,8 +1273,7 @@ namespace Unbound.Runtime
                     canvas.m_CompiledAllRectTransforms = s_WalkAllRectTransforms;
                     canvas.m_CompiledHasGroups = s_WalkHasGroups;
                     canvas.m_CompiledIsCamera = isCamera;
-                    canvas.m_CompiledHierarchyRev = hierarchyRev;
-                    canvas.m_CompiledStructureVer = structureVer;
+                    canvas.m_CompiledHierarchyVer = canvasHierarchyVer;
                     canvas.m_CompiledLocalGroupVer = localGroupVer;
                     canvas.m_CompiledGlobalVisualVer = globalVisualVer;
                     canvas.m_CompiledRootTransformVer = placement.RootTransformVer;
@@ -1143,8 +1327,7 @@ namespace Unbound.Runtime
                     if (canvas.m_CachedOverlayMeshes != null && s_WalkTrackedMeshCount < prevMeshCount)
                         Array.Clear(canvas.m_CachedOverlayMeshes, s_WalkTrackedMeshCount, prevMeshCount - s_WalkTrackedMeshCount);
                     canvas.m_CachedOverlayMeshCount = s_WalkTrackedMeshCount;
-                    canvas.m_CachedOverlayStructureVer = structureVer;
-                    canvas.m_CachedOverlayHierarchyRev = hierarchyRev;
+                    canvas.m_CachedOverlayHierarchyVer = canvasHierarchyVer;
                     canvas.m_CachedOverlayGlobalVisualVer = globalVisualVer;
                     canvas.m_CachedOverlayLocalVisualVer = localVisualVer;
                     canvas.m_CachedOverlayVisualVer = unchecked(globalVisualVer * 397 ^ localVisualVer);
@@ -1181,13 +1364,13 @@ namespace Unbound.Runtime
             }
             if (isCamera && !isSceneView)
             {
-                canvas.m_CachedDrawStructureVer = structureVer;
-                canvas.m_CachedDrawHierarchyRev = hierarchyRev;
+                canvas.m_CachedDrawHierarchyVer = canvasHierarchyVer;
                 canvas.m_CachedDrawGlobalVisualVer = globalVisualVer;
                 canvas.m_CachedDrawLocalVisualVer = localVisualVer;
                 canvas.m_CachedDrawParentAlpha = parentAlpha;
                 canvas.m_CachedDrawRectVer = rectVer;
-                canvas.m_CachedDrawRootTransformVer = canvasTVer;
+                canvas.m_CachedDrawCanvasTransformVer = canvasTVer;
+                canvas.m_CachedDrawRootTransformVer = rootTVer;
                 canvas.m_CachedAllRectTransforms = s_WalkAllRectTransforms;
                 canvas.m_CachedMinQueue = s_WalkMinQueue;
                 canvas.m_CachedMaxQueue = s_WalkMaxQueue;
@@ -1279,9 +1462,8 @@ namespace Unbound.Runtime
         {
             for (var t = canvas.transform.m_Parent; t != null; t = t.m_Parent)
             {
-                var comps = t.m_GameObject.m_Components;
-                for (int i = 0; i < comps.Count; i++)
-                    if (comps[i] is Canvas parent && !parent.m_Destroyed && !parent.m_Enabled) return true;
+                var parent = t.m_GameObject.m_Canvas;
+                if (parent != null && !parent.m_Destroyed && !parent.m_Enabled) return true;
             }
             return false;
         }
@@ -1295,13 +1477,13 @@ namespace Unbound.Runtime
             internal readonly long HierarchyRev;
             internal readonly bool IsIdentity;
 
-            internal RootPlacement(Transform root)
+            internal RootPlacement(Transform root, long hierarchyRev)
             {
                 Root = root;
                 ToWorld = root.localToWorldMatrix;
                 FromWorld = root.worldToLocalMatrix;
                 RootTransformVer = root.m_Version;
-                HierarchyRev = SceneRegistry.HierarchyRevision;
+                HierarchyRev = hierarchyRev;
                 IsIdentity = FromWorld.Equals(Matrix4x4.identity);
             }
         }
@@ -1326,7 +1508,7 @@ namespace Unbound.Runtime
 
         void Walk(Transform t, Canvas sortingCanvas, Canvas canvas, in RootPlacement root, bool isCamera, List<FrameBuilder.DrawItem> into,
             int firstDrawIndex, int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches,
-            bool isSceneView, ulong camSceneMask, bool compile, long hierarchyRev, int structureVer)
+            bool isSceneView, ulong camSceneMask, bool compile, int topoVer)
         {
             var go = t.m_GameObject;
             if (!go.m_IsActive) return;
@@ -1377,19 +1559,19 @@ namespace Unbound.Runtime
             {
                 if (!multiCr)
                 {
-                    EmitWalkRenderer(singleCr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, hierarchyRev, structureVer);
+                    EmitWalkRenderer(singleCr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, topoVer);
                 }
                 else
                 {
                     for (int ci = 0; ci < compCount; ci++)
                         if (comps[ci] is CanvasRenderer cr && !cr.m_Destroyed)
-                            EmitWalkRenderer(cr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, hierarchyRev, structureVer);
+                            EmitWalkRenderer(cr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, topoVer);
                 }
             }
             var children = t.m_Children;
             int childCount = children.Count;
             for (int i = 0; i < childCount; i++)
-                Walk(children[i], sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, hierarchyRev, structureVer);
+                Walk(children[i], sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, topoVer);
             // A mask's pop instructions after its children: its mesh again with the materials that
             // undo its stencil (uGUI's Mask sets them; they write no colour). Without them a mask's
             // stencil stays for everything drawn after it.
@@ -1438,13 +1620,12 @@ namespace Unbound.Runtime
 
         void EmitWalkRenderer(CanvasRenderer cr, Transform t, Canvas sortingCanvas, Canvas effectiveCanvas, in RootPlacement root, bool isCamera,
             List<FrameBuilder.DrawItem> into, int firstDrawIndex, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches,
-            bool isSceneView, bool compile, long hierarchyRev, int structureVer)
+            bool isSceneView, bool compile, int topoVer)
         {
             if (compile)
             {
                 cr.m_OwningCanvas = sortingCanvas;
-                cr.m_OwningHierarchyRev = hierarchyRev;
-                cr.m_OwningStructureVer = structureVer;
+                cr.m_OwningTopoVer = topoVer;
                 int idx = AllocWalkCompiledSlot(isCamera);
                 ref var entry = ref s_WalkCompiledEntries[idx];
                 entry = default;
