@@ -1022,7 +1022,7 @@ namespace Unbound.Runtime
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static string ReadStringNode(YNode node) => node.Kind == YKind.Scalar ? node.Scalar : "";
+        static string ReadStringNode(YNode node) => node.AsString();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static Vector3 ReadVector3Node(YNode node) => node.AsVector3();
@@ -1432,7 +1432,7 @@ namespace Unbound.Runtime
                 case Shape.Float: return node.AsFloat();
                 case Shape.Double: return node.AsDouble();
                 case Shape.Char: return (char)node.AsLong();
-                case Shape.String: return node.Kind == YKind.Scalar ? node.Scalar : "";
+                case Shape.String: return node.AsString();
                 case Shape.Enum: return Enum.ToObject(type, node.AsLong());
                 case Shape.UnityObject:
                 {
@@ -2496,10 +2496,7 @@ namespace Unbound.Runtime
                 {
                     var arr = count == 0 ? Array.Empty<string>() : new string[count];
                     for (int i = 0; i < count; i++)
-                    {
-                        var item = seqItems[i];
-                        arr[i] = item.Kind == YKind.Scalar ? item.Scalar : "";
-                    }
+                        arr[i] = seqItems[i].AsString();
                     return arr;
                 }
                 if (collectionType == typeof(bool[]))
@@ -2632,10 +2629,7 @@ namespace Unbound.Runtime
             {
                 var list = new List<string>(count);
                 for (int i = 0; i < count; i++)
-                {
-                    var item = seqItems[i];
-                    list.Add(item.Kind == YKind.Scalar ? item.Scalar : "");
-                }
+                    list.Add(seqItems[i].AsString());
                 return list;
             }
             if (collectionType == typeof(List<bool>))

@@ -282,18 +282,9 @@ PrefabInstance:
 fn encodes_documents() {
     let docs = parse_documents(PREFAB).unwrap();
     let bytes = encode_documents(&docs);
-    assert_eq!(&bytes[..4], b"UYB2");
-    let string_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    assert!(string_count > 0);
-    let mut pos = 8usize;
-    for _ in 0..string_count {
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4 + len;
-    }
-    assert_eq!(
-        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
-        docs.len() as u32
-    );
+    assert_eq!(&bytes[..4], crate::BINARY_MAGIC);
+    let decoded = crate::decode_documents(&bytes).unwrap();
+    assert_eq!(decoded, docs);
 }
 
 /// An imported prefab (a ScriptedImporter's) names its import's meshes by the asset's own guid:
@@ -1595,8 +1586,8 @@ GameObject:\n  m_Name: Hero\n  m_TagString: Hero\n  m_Payload: {long_scalar}\n  
 GameObject:\n  m_Name: Hero\n  m_TagString: Hero\n"
     );
     let docs = parse_documents(&yaml).unwrap();
-    let encoded = crate::encode_documents(&docs);
-    assert_eq!(&encoded[..4], crate::BINARY_MAGIC);
+    let encoded = crate::encode_documents_v2(&docs);
+    assert_eq!(&encoded[..4], crate::BINARY_MAGIC_V2);
     // String table count comes right after magic (u32 LE).
     let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
     // Unique interned strings: GameObject, m_Name, Hero, m_TagString, m_Payload, m_EmptySeq, m_EmptyMap (7).
@@ -1617,6 +1608,12 @@ GameObject:\n  m_Name: Hero\n  m_TagString: Hero\n"
     // Document count follows the string table.
     let doc_count = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap());
     assert_eq!(doc_count, 2);
+
+    // Current UYB3 encoder must be strictly smaller and round-trip identically.
+    let encoded_v3 = crate::encode_documents(&docs);
+    assert_eq!(&encoded_v3[..4], crate::BINARY_MAGIC);
+    assert!(encoded_v3.len() < encoded.len());
+    assert_eq!(crate::decode_documents(&encoded_v3).unwrap(), docs);
 }
 
 #[test]

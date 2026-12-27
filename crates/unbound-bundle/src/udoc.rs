@@ -17,13 +17,17 @@ use std::borrow::Cow;
 
 use anyhow::{Context, Result, bail};
 
-pub const UDOC_RAW_MAGIC: &[u8; 4] = b"UYB2";
+pub const UDOC_RAW_MAGIC_V2: &[u8; 4] = b"UYB2";
+pub const UDOC_RAW_MAGIC_V3: &[u8; 4] = b"UYB3";
+/// Current raw `YBinary` magic (`UYB3`). Use [`is_raw_uyb`] to accept both `UYB3` and legacy `UYB2`.
+pub const UDOC_RAW_MAGIC: &[u8; 4] = UDOC_RAW_MAGIC_V3;
 pub const UDOC_LZ4_MAGIC: &[u8; 4] = b"UDZ1";
 pub const UDOC_DEFLATE_MAGIC: &[u8; 4] = b"UDZ2";
 /// Container format version (`1` = raw `UYB2`, `2` = optional `UDZ1` LZ4 envelope,
 /// `3` = optional `UDZ2` Deflate envelope for compact desktop standalone documents,
-/// `4` = ZIP-archive raw `UYB2` passthrough mode eliminating `DEFLATE(UDZ1)` double-compression).
-pub const UDOC_FORMAT_VERSION: u16 = 4;
+/// `4` = ZIP-archive raw `UYB2` passthrough mode eliminating `DEFLATE(UDZ1)` double-compression,
+/// `5` = `UYB3` compact binary payload support).
+pub const UDOC_FORMAT_VERSION: u16 = 5;
 const HEADER_LEN: usize = 8;
 /// Upper bound on a single decompressed `.udoc` payload to guard against corrupt length headers.
 const MAX_DECOMPRESSED_UDOC_BYTES: usize = 256 * 1024 * 1024;
@@ -36,64 +40,66 @@ const LZ4_MAX_EXPANSION_SLACK: usize = 64;
 const DEFLATE_PREALLOC_MULTIPLIER: usize = 16;
 const DEFLATE_PREALLOC_MIN: usize = 4096;
 
-/// Returns true when `bytes` starts with a raw `UYB2`, LZ4 `UDZ1`, or Deflate `UDZ2` `.udoc` header.
+/// Returns true when `bytes` starts with a raw `UYB3` or legacy `UYB2` binary document header.
+#[inline]
+pub fn is_raw_uyb(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && (&bytes[..4] == UDOC_RAW_MAGIC_V3 || &bytes[..4] == UDOC_RAW_MAGIC_V2)
+}
+
+/// Returns true when `bytes` starts with a raw `UYB3`/`UYB2`, LZ4 `UDZ1`, or Deflate `UDZ2` `.udoc` header.
 pub fn is_udoc(bytes: &[u8]) -> bool {
     bytes.len() >= 4
-        && (&bytes[..4] == UDOC_RAW_MAGIC
-            || &bytes[..4] == UDOC_LZ4_MAGIC
-            || &bytes[..4] == UDOC_DEFLATE_MAGIC)
+        && (is_raw_uyb(bytes) || &bytes[..4] == UDOC_LZ4_MAGIC || &bytes[..4] == UDOC_DEFLATE_MAGIC)
 }
 
-fn validate_raw_uyb2(uyb2: &[u8]) -> Result<u32> {
-    if uyb2.len() < 4 || &uyb2[..4] != UDOC_RAW_MAGIC {
-        bail!("expected UYB2 payload when encoding .udoc");
+fn validate_raw_uyb(uyb: &[u8]) -> Result<u32> {
+    if !is_raw_uyb(uyb) {
+        bail!("expected UYB3 or UYB2 payload when encoding .udoc");
     }
-    uyb2.len().try_into().context(".udoc payload exceeds 4 GiB")
+    uyb.len().try_into().context(".udoc payload exceeds 4 GiB")
 }
 
-/// Encodes a `UYB2` document blob into a `.udoc` container, wrapping it in `UDZ1` LZ4 compression
-/// whenever the compressed representation is strictly smaller than the raw `UYB2` bytes.
-pub fn encode(uyb2: &[u8]) -> Result<Vec<u8>> {
-    let raw_len = validate_raw_uyb2(uyb2)?;
-    let compressed = lz4_flex::block::compress(uyb2);
-    if HEADER_LEN.saturating_add(compressed.len()) < uyb2.len() {
+/// Encodes a `UYB3`/`UYB2` document blob into a `.udoc` container, wrapping it in `UDZ1` LZ4
+/// compression whenever the compressed representation is strictly smaller than the raw bytes.
+pub fn encode(uyb: &[u8]) -> Result<Vec<u8>> {
+    let raw_len = validate_raw_uyb(uyb)?;
+    let compressed = lz4_flex::block::compress(uyb);
+    if HEADER_LEN.saturating_add(compressed.len()) < uyb.len() {
         let mut out = Vec::with_capacity(HEADER_LEN + compressed.len());
         out.extend_from_slice(UDOC_LZ4_MAGIC);
         out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(&compressed);
         Ok(out)
     } else {
-        Ok(uyb2.to_vec())
+        Ok(uyb.to_vec())
     }
 }
 
-/// Encodes a `UYB2` document blob for storage inside a DEFLATE-compressed archive (such as an
-/// Android APK): emits validated raw `UYB2` passthrough so the enclosing ZIP compresses `UYB2`
-/// once (shrinking APK size vs `DEFLATE(UDZ1)` and eliminating runtime LZ4 decompression and
-/// intermediate buffer allocations).
-pub fn encode_for_zip_archive(uyb2: &[u8]) -> Result<Vec<u8>> {
-    let _ = validate_raw_uyb2(uyb2)?;
-    Ok(uyb2.to_vec())
+/// Encodes a `UYB3`/`UYB2` document blob for storage inside a DEFLATE-compressed archive (such as
+/// an Android APK): emits validated raw passthrough so the enclosing ZIP compresses once.
+pub fn encode_for_zip_archive(uyb: &[u8]) -> Result<Vec<u8>> {
+    let _ = validate_raw_uyb(uyb)?;
+    Ok(uyb.to_vec())
 }
 
 /// Zero-copy owned variant of [`encode_for_zip_archive`].
-pub fn encode_for_zip_archive_owned(uyb2: Vec<u8>) -> Result<Vec<u8>> {
-    let _ = validate_raw_uyb2(&uyb2)?;
-    Ok(uyb2)
+pub fn encode_for_zip_archive_owned(uyb: Vec<u8>) -> Result<Vec<u8>> {
+    let _ = validate_raw_uyb(&uyb)?;
+    Ok(uyb)
 }
 
-/// Encodes a `UYB2` document blob into the most compact `.udoc` representation (`UDZ2` Deflate,
-/// `UDZ1` LZ4, or raw `UYB2`) for desktop standalone builds.
-pub fn encode_compact(uyb2: &[u8]) -> Result<Vec<u8>> {
-    let raw_len = validate_raw_uyb2(uyb2)?;
-    let lz4 = lz4_flex::block::compress(uyb2);
-    let deflate = if uyb2.len() >= 128 {
+/// Encodes a `UYB3`/`UYB2` document blob into the most compact `.udoc` representation (`UDZ2`
+/// Deflate, `UDZ1` LZ4, or raw passthrough) for desktop standalone builds.
+pub fn encode_compact(uyb: &[u8]) -> Result<Vec<u8>> {
+    let raw_len = validate_raw_uyb(uyb)?;
+    let lz4 = lz4_flex::block::compress(uyb);
+    let deflate = if uyb.len() >= 128 {
         use std::io::Write as _;
         let mut enc = flate2::write::DeflateEncoder::new(
-            Vec::with_capacity(uyb2.len() / 2),
+            Vec::with_capacity(uyb.len() / 2),
             flate2::Compression::new(6),
         );
-        enc.write_all(uyb2)?;
+        enc.write_all(uyb)?;
         Some(enc.finish()?)
     } else {
         None
@@ -102,18 +108,22 @@ pub fn encode_compact(uyb2: &[u8]) -> Result<Vec<u8>> {
         Some(ref d) if d.len() + 16 < lz4.len() => (UDOC_DEFLATE_MAGIC, d.as_slice()),
         _ => (UDOC_LZ4_MAGIC, lz4.as_slice()),
     };
-    if HEADER_LEN.saturating_add(body.len()) < uyb2.len() {
+    if HEADER_LEN.saturating_add(body.len()) < uyb.len() {
         let mut out = Vec::with_capacity(HEADER_LEN + body.len());
         out.extend_from_slice(magic);
         out.extend_from_slice(&raw_len.to_le_bytes());
         out.extend_from_slice(body);
         Ok(out)
     } else {
-        Ok(uyb2.to_vec())
+        Ok(uyb.to_vec())
     }
 }
 
-fn check_lz4_expansion_bound(body_len: usize, uncompressed_len: usize, label: &str) -> Result<()> {
+pub(crate) fn check_lz4_expansion_bound(
+    body_len: usize,
+    uncompressed_len: usize,
+    label: &str,
+) -> Result<()> {
     let max_possible = body_len
         .saturating_mul(LZ4_MAX_EXPANSION_RATIO)
         .saturating_add(LZ4_MAX_EXPANSION_SLACK);
@@ -125,28 +135,28 @@ fn check_lz4_expansion_bound(body_len: usize, uncompressed_len: usize, label: &s
     Ok(())
 }
 
-/// Decodes a `.udoc` buffer (raw `UYB2`, LZ4 `UDZ1`, or Deflate `UDZ2`) back into raw `UYB2`
-/// bytes ready for `unbound_scene::decode_documents` or managed `YBinary` readers.
+/// Decodes a `.udoc` buffer (raw `UYB3`/`UYB2`, LZ4 `UDZ1`, or Deflate `UDZ2`) back into raw
+/// `UYB3`/`UYB2` bytes ready for `unbound_scene::decode_documents` or managed `YBinary` readers.
 pub fn decode(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(decode_cow(bytes)?.into_owned())
 }
 
 /// Zero-copy owned decode: returns `bytes` unchanged without reallocating or copying when the
-/// `.udoc` payload is already raw `UYB2`, and transparently decompresses `UDZ1`/`UDZ2`.
+/// `.udoc` payload is already raw `UYB3`/`UYB2`, and transparently decompresses `UDZ1`/`UDZ2`.
 pub fn decode_owned(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    if bytes.len() >= 4 && &bytes[..4] == UDOC_RAW_MAGIC {
+    if is_raw_uyb(&bytes) {
         return Ok(bytes);
     }
     decode(&bytes)
 }
 
-/// Zero-copy borrowed decode: borrows `bytes` when the `.udoc` payload is already raw `UYB2`,
-/// and allocates only when decompressing `UDZ1` (LZ4) or `UDZ2` (Deflate).
+/// Zero-copy borrowed decode: borrows `bytes` when the `.udoc` payload is already raw
+/// `UYB3`/`UYB2`, and allocates only when decompressing `UDZ1` (LZ4) or `UDZ2` (Deflate).
 pub fn decode_cow(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     if bytes.len() < 4 {
         bail!("truncated .udoc header ({} bytes)", bytes.len());
     }
-    if &bytes[..4] == UDOC_RAW_MAGIC {
+    if is_raw_uyb(bytes) {
         return Ok(Cow::Borrowed(bytes));
     }
     let is_lz4 = &bytes[..4] == UDOC_LZ4_MAGIC;
@@ -191,8 +201,8 @@ pub fn decode_cow(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
         }
         out
     };
-    if decoded.len() < 4 || &decoded[..4] != UDOC_RAW_MAGIC {
-        bail!("decompressed .udoc payload is not valid UYB2");
+    if !is_raw_uyb(&decoded) {
+        bail!("decompressed .udoc payload is not valid UYB3/UYB2");
     }
     Ok(Cow::Owned(decoded))
 }
@@ -414,7 +424,7 @@ mod tests {
         assert_eq!(&udz1_lz4[..4], UDOC_LZ4_MAGIC);
 
         let zip_udoc = encode_for_zip_archive(&raw).unwrap();
-        assert_eq!(&zip_udoc[..4], UDOC_RAW_MAGIC);
+        assert_eq!(&zip_udoc[..4], UDOC_RAW_MAGIC_V2);
         assert!(is_udoc(&zip_udoc));
 
         // Measure APK-equivalent ZIP DEFLATE (level 6) on UDZ1 vs raw UYB2 passthrough.

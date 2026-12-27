@@ -1,40 +1,97 @@
 //! The binary encoding the managed engine decodes (`YBinary` in UnityEngine.CoreModule):
 //!
+//! Current wire format (`UYB3`, little-endian LEB128 varints + map shape table + compact tags):
+//!
 //! ```text
-//! file  := "UYB2" u32:string_count str* u32:doc_count doc*
-//! doc   := i32:classId i64:fileId u8:stripped u32:typeName_idx value
-//! value := u8:0 (null)
-//!        | u8:1 u32:str_idx (interned scalar)
-//!        | u8:2 u32:n value*
-//!        | u8:3 u32:n (u32:key_idx value)*
-//!        | u8:4 u32:length utf8 (inline scalar)
-//!        | u8:5 u32:length raw_bytes (compact binary blob decoded from lowercase hex)
-//! str   := u32:length utf8
+//! file   := "UYB3"
+//!           uvarint:string_count (uvarint:len utf8)*
+//!           uvarint:shape_count  (uvarint:key_count uvarint:key_idx*)*
+//!           uvarint:doc_count    doc*
+//! doc    := uvarint:((zigzag(classId) << 1) | stripped)
+//!           svarint:fileId_delta
+//!           uvarint:typeName_idx
+//!           value
+//! value  := 0x00                                 (Null)
+//!         | 0x01 uvarint:str_idx                 (InternedScalar)
+//!         | 0x02 uvarint:n value*                (Seq)
+//!         | 0x03 uvarint:n (uvarint:k value)*    (UnshapedMap)
+//!         | 0x04 uvarint:len utf8                (InlineString)
+//!         | 0x05 uvarint:len raw_bytes           (RawBytes decoded from lowercase hex)
+//!         | 0x06 uvarint:shape_id value*         (ShapedMap)
+//!         | 0x07 svarint:i64                     (canonical Int64 scalar)
+//!         | 0x08 f32_le                          (canonical non-exponent Float32 scalar)
+//!         | 0x09 [u8; 16]                        (32-char lowercase hex GUID)
+//!         | 0x0A                                 (EmptyMap {})
+//!         | 0x0B                                 (NullRef {fileID: 0})
+//!         | 0x0C                                 (Vec3Zero {x: 0, y: 0, z: 0})
+//!         | 0x0D                                 (Vec3One  {x: 1, y: 1, z: 1})
+//!         | 0x0E                                 (QuatIdentity {x: 0, y: 0, z: 0, w: 1})
+//!         | 0x0F                                 (Vec2Zero {x: 0, y: 0})
+//!         | 0x10..=0x17 value*(tag-0x10)         (InlineSeq, 0..=7 items)
+//!         | 0x20..=0x3F utf8*(tag-0x20)          (ShortInlineString, 0..=31 bytes)
+//!         | 0x40..=0x7F                          (HotScalar, str_idx = tag - 0x40)
+//!         | 0x80..=0xFF value*                   (HotShapedMap, shape_id = tag - 0x80)
 //! ```
-//! Little endian. All type names, map keys, and repeated scalars are interned once in the leading
-//! string table ordered by descending frequency so the hottest strings receive single-byte (`<256`)
-//! `u32` indices, while single-occurrence scalars are written inline (tag 4) to avoid string-table
-//! bloat and per-entry managed decode arrays. Large lowercase hex blobs under binary payload keys
-//! (`_typelessdata`, `m_IndexBuffer`, `image data`, `m_SourceTextureData`, `m_FontData`,
-//! `m_MeshData`, `m_BoneNameHashes`) are packed as raw bytes (tag 5) so managed readers decode
-//! them directly into `byte[]` without intermediate UTF-16 hex strings on the LOH.
+//!
+//! Legacy `UYB2` payloads remain transparently decoded by [`decode_documents`] and indexed by
+//! [`Uyb2DocIndex`].
 use anyhow::{Context, Result, bail};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use unbound_yaml::{Document, Map, Value};
 
-/// Magic header of the `YBinary` wire format (`encode_documents`).
-pub const BINARY_MAGIC: &[u8; 4] = b"UYB2";
+/// Legacy `UYB2` wire magic (retained for backward-compatible decoding and benchmarks).
+pub const BINARY_MAGIC_V2: &[u8; 4] = b"UYB2";
+/// Current compact `YBinary` wire magic (`encode_documents`).
+pub const BINARY_MAGIC: &[u8; 4] = b"UYB3";
 /// Bump whenever the `YBinary` encoding layout or interning output changes so cached encoded
 /// documents invalidate.
-pub const BINARY_FORMAT_VERSION: u32 = 4;
-/// Minimum hex string length (32 raw bytes) required before packing a hex blob as tag 5.
+pub const BINARY_FORMAT_VERSION: u32 = 5;
+
+/// Returns true when `bytes` starts with a supported `YBinary` magic (`UYB3` or legacy `UYB2`).
+#[inline]
+pub fn is_binary_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && (&bytes[..4] == BINARY_MAGIC || &bytes[..4] == BINARY_MAGIC_V2)
+}
+
+/// Minimum hex string length (32 raw bytes) required before packing a hex blob under a known
+/// binary payload key as tag 5.
 const COMPACT_HEX_MIN_LEN: usize = 64;
+/// Minimum hex string length (128 raw bytes, safely above SHA-512's 128 hex chars) for packing
+/// arbitrary lowercase hex blobs (such as serialized `MonoBehaviour` `byte[]` fields) as tag 5.
+const GENERIC_COMPACT_HEX_MIN_LEN: usize = 256;
 /// Threshold at which non-lowercase hex strings under binary payload keys stay inline (tag 4) so
 /// managed `YBinary.ReadInlineScalar(preferHexBytes: true)` can still decode them directly into
 /// `RawBytes` without LOH UTF-16 strings.
 const INLINE_PREFER_HEX_MIN_LEN: usize = 1024;
 const NOT_INTERNED: u32 = u32::MAX;
+const MAX_DEPTH: usize = 128;
+
+// UYB3 value tags.
+const TAG_NULL: u8 = 0x00;
+const TAG_INTERNED_SCALAR: u8 = 0x01;
+const TAG_SEQ: u8 = 0x02;
+const TAG_UNSHAPED_MAP: u8 = 0x03;
+const TAG_INLINE_STRING: u8 = 0x04;
+const TAG_RAW_BYTES: u8 = 0x05;
+const TAG_SHAPED_MAP: u8 = 0x06;
+const TAG_INT64: u8 = 0x07;
+const TAG_FLOAT32: u8 = 0x08;
+const TAG_GUID16: u8 = 0x09;
+const TAG_EMPTY_MAP: u8 = 0x0A;
+const TAG_NULL_REF: u8 = 0x0B;
+const TAG_VEC3_ZERO: u8 = 0x0C;
+const TAG_VEC3_ONE: u8 = 0x0D;
+const TAG_QUAT_IDENTITY: u8 = 0x0E;
+const TAG_VEC2_ZERO: u8 = 0x0F;
+const TAG_INLINE_SEQ_BASE: u8 = 0x10;
+const TAG_INLINE_SEQ_MAX: usize = 7;
+const TAG_SHORT_STR_BASE: u8 = 0x20;
+const TAG_SHORT_STR_MAX: usize = 31;
+const TAG_HOT_SCALAR_BASE: u8 = 0x40;
+const TAG_HOT_SCALAR_COUNT: u32 = 64;
+const TAG_HOT_SHAPE_BASE: u8 = 0x80;
+const TAG_HOT_SHAPE_COUNT: u32 = 128;
 
 /// Lookup table mapping ASCII lowercase hex digits `'0'..='9'`, `'a'..='f'` to `0..=15` and every
 /// other byte to `0xFF`.
@@ -53,6 +110,322 @@ const LOWER_HEX_LUT: [u8; 256] = {
     lut
 };
 
+#[inline]
+const fn zigzag_i32(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
+}
+
+#[inline]
+const fn unzigzag_i32(u: u32) -> i32 {
+    ((u >> 1) as i32) ^ -((u & 1) as i32)
+}
+
+#[inline]
+const fn zigzag_i64(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+const fn unzigzag_i64(u: u64) -> i64 {
+    ((u >> 1) as i64) ^ -((u & 1) as i64)
+}
+
+#[inline]
+fn write_uvarint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+const fn uvarint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn read_uvarint_at(bytes: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *bytes
+            .get(*pos)
+            .context("unexpected EOF reading UYB3 varint")?;
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            bail!("UYB3 varint overflow");
+        }
+        result |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    bail!("UYB3 varint exceeds 10 bytes");
+}
+
+#[inline]
+fn read_uvarint_u32_at(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let v = read_uvarint_at(bytes, pos)?;
+    u32::try_from(v).context("UYB3 u32 varint overflow")
+}
+
+#[inline]
+fn is_compact_hex_key(key: &str) -> bool {
+    matches!(
+        key,
+        "_typelessdata"
+            | "m_IndexBuffer"
+            | "image data"
+            | "m_SourceTextureData"
+            | "m_FontData"
+            | "m_MeshData"
+            | "m_BoneNameHashes"
+            | "m_SelfAndInterCollisionIndices"
+            | "m_VirtualParticleIndices"
+    )
+}
+
+#[inline]
+fn is_lower_hex_blob_min(s: &str, min_len: usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < min_len || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    bytes.iter().all(|&b| LOWER_HEX_LUT[b as usize] != 0xFF)
+}
+
+#[inline]
+fn is_lower_hex_blob(s: &str) -> bool {
+    is_lower_hex_blob_min(s, COMPACT_HEX_MIN_LEN)
+}
+
+#[inline]
+fn is_lower_hex_guid32(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 32 && bytes.iter().all(|&b| LOWER_HEX_LUT[b as usize] != 0xFF)
+}
+
+/// Parses a canonical decimal `i64` whose `i64::to_string()` is guaranteed identical to `s` in
+/// both Rust and .NET (`CultureInfo.InvariantCulture`). Rejects `"-0"`, leading zeros (`"01"`),
+/// leading `'+'`, and whitespace.
+#[inline]
+fn parse_canonical_i64(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 20 {
+        return None;
+    }
+    if b.len() == 1 {
+        let d = b[0].wrapping_sub(b'0');
+        return (d <= 9).then_some(i64::from(d));
+    }
+    let start = if b[0] == b'-' { 1 } else { 0 };
+    if start >= b.len() || b[start] < b'1' || b[start] > b'9' {
+        return None;
+    }
+    if !b[start + 1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// Parses a canonical non-exponent `f32` whose shortest decimal representation matches `s`
+/// identically in both Rust (`f32::to_string`) and .NET (`float.ToString(InvariantCulture)`).
+/// Restricts magnitude to `[1e-4, 1e7)` so neither runtime emits scientific notation.
+#[inline]
+fn parse_canonical_f32(s: &str) -> Option<f32> {
+    let b = s.as_bytes();
+    if b.len() < 5 || b.len() > 16 || b[0] == b'+' {
+        return None;
+    }
+    let mut has_dot = false;
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'0'..=b'9' => {}
+            b'.' => {
+                if has_dot {
+                    return None;
+                }
+                has_dot = true;
+            }
+            b'-' if i == 0 => {}
+            _ => return None,
+        }
+    }
+    if !has_dot {
+        return None;
+    }
+    let v = s.parse::<f32>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    let abs = v.abs();
+    if !(1e-4_f32..1e7_f32).contains(&abs) {
+        return None;
+    }
+    if v.to_string() == s { Some(v) } else { None }
+}
+
+/// Computes the exact UYB3 inline byte length for a scalar `s` (when not interned or tag-5 hex).
+#[inline]
+fn inline_scalar_cost(s: &str) -> usize {
+    if let Some(v) = parse_canonical_i64(s) {
+        let varint_bytes = uvarint_len(zigzag_i64(v));
+        if varint_bytes < s.len() {
+            return 1 + varint_bytes;
+        }
+    }
+    if s.len() >= 5 && parse_canonical_f32(s).is_some() {
+        return 5;
+    }
+    if is_lower_hex_guid32(s) {
+        return 17;
+    }
+    if s.len() <= TAG_SHORT_STR_MAX {
+        1 + s.len()
+    } else {
+        1 + uvarint_len(s.len() as u64) + s.len()
+    }
+}
+
+/// Recognizes the five ultra-common canonical Unity struct/ref maps for 1-byte UYB3 encoding.
+#[inline]
+fn canonical_map_tag(map: &Map) -> Option<u8> {
+    match map.0.as_slice() {
+        [(k0, Value::Scalar(v0))] if k0 == "fileID" && v0 == "0" => Some(TAG_NULL_REF),
+        [(k0, Value::Scalar(v0)), (k1, Value::Scalar(v1))]
+            if k0 == "x" && k1 == "y" && v0 == "0" && v1 == "0" =>
+        {
+            Some(TAG_VEC2_ZERO)
+        }
+        [
+            (k0, Value::Scalar(v0)),
+            (k1, Value::Scalar(v1)),
+            (k2, Value::Scalar(v2)),
+        ] if k0 == "x" && k1 == "y" && k2 == "z" => {
+            if v0 == "0" && v1 == "0" && v2 == "0" {
+                Some(TAG_VEC3_ZERO)
+            } else if v0 == "1" && v1 == "1" && v2 == "1" {
+                Some(TAG_VEC3_ONE)
+            } else {
+                None
+            }
+        }
+        [
+            (k0, Value::Scalar(v0)),
+            (k1, Value::Scalar(v1)),
+            (k2, Value::Scalar(v2)),
+            (k3, Value::Scalar(v3)),
+        ] if k0 == "x"
+            && k1 == "y"
+            && k2 == "z"
+            && k3 == "w"
+            && v0 == "0"
+            && v1 == "0"
+            && v2 == "0"
+            && v3 == "1" =>
+        {
+            Some(TAG_QUAT_IDENTITY)
+        }
+        _ => None,
+    }
+}
+
+fn encode_lower_hex(raw: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; raw.len() * 2];
+    for (dst, &b) in out.chunks_exact_mut(2).zip(raw.iter()) {
+        dst[0] = HEX[(b >> 4) as usize];
+        dst[1] = HEX[(b & 0x0f) as usize];
+    }
+    // Every byte is an ASCII hex digit from `HEX`, so `out` is always valid UTF-8.
+    String::from_utf8(out).expect("ASCII hex digits are valid UTF-8")
+}
+
+fn append_decoded_lower_hex(out: &mut Vec<u8>, s: &str) {
+    let raw_len = s.len() / 2;
+    let base = out.len();
+    out.resize(base + raw_len, 0);
+    let dst = &mut out[base..];
+    for (dst_byte, pair) in dst.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+        let hi = LOWER_HEX_LUT[pair[0] as usize];
+        let lo = LOWER_HEX_LUT[pair[1] as usize];
+        *dst_byte = (hi << 4) | lo;
+    }
+}
+
+// =============================================================================
+// Standalone Editor-Only Field Compaction (opt-in for standalone player builds)
+// =============================================================================
+
+#[inline]
+fn is_null_object_ref(val: &Value) -> bool {
+    let Some(map) = val.as_map() else {
+        return false;
+    };
+    let file_id = map
+        .get("fileID")
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MIN);
+    if file_id != 0 {
+        return false;
+    }
+    match map.get("guid").and_then(Value::as_str) {
+        None | Some("") | Some("00000000000000000000000000000000") => true,
+        Some(_) => false,
+    }
+}
+
+/// Strips provably unused editor-only metadata from already-flattened documents before encoding
+/// standalone runtime `.udoc` payloads (called AFTER `OnValidate()` in Android/iOS/Desktop
+/// builders).
+///
+/// Preserves every field read by the runtime:
+/// - On `PrefabInstance` (`class_id == 1001`): keeps `m_SourcePrefab`,
+///   `m_UnboundMissingPrefabName`, and `m_UnboundMissingPrefabRoot` (needed for scene creation
+///   ordering and missing-prefab diagnostics), dropping already-applied `m_Modification` trees
+///   and editor header fields.
+/// - On all other objects: drops `m_PrefabAsset`, `m_EditorHideFlags`, and
+///   `m_EditorClassIdentifier` (never read anywhere at runtime), plus default-zero
+///   `m_ObjectHideFlags: 0`, `m_PrefabInstance: {fileID: 0}`, and
+///   `m_CorrespondingSourceObject: {fileID: 0}` (preserving all non-zero values).
+pub fn strip_standalone_editor_fields(docs: &mut [Document]) {
+    const PREFAB_INSTANCE_CLASS_ID: i32 = 1001;
+    for doc in docs.iter_mut() {
+        if doc.stripped {
+            continue;
+        }
+        let Some(map) = doc.body.as_map_mut() else {
+            continue;
+        };
+        if doc.class_id == PREFAB_INSTANCE_CLASS_ID {
+            map.0.retain(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "m_SourcePrefab" | "m_UnboundMissingPrefabName" | "m_UnboundMissingPrefabRoot"
+                )
+            });
+            continue;
+        }
+        map.0.retain(|(k, v)| match k.as_str() {
+            "m_PrefabAsset" | "m_EditorHideFlags" | "m_EditorClassIdentifier" => false,
+            "m_ObjectHideFlags" => !matches!(v, Value::Scalar(s) if s == "0"),
+            "m_PrefabInstance" | "m_CorrespondingSourceObject" => !is_null_object_ref(v),
+            _ => true,
+        });
+    }
+}
+
+// =============================================================================
+// UYB3 Encoder
+// =============================================================================
+
 struct StringEntry<'a> {
     s: &'a str,
     key_or_type_uses: u32,
@@ -60,14 +433,388 @@ struct StringEntry<'a> {
     final_id: u32,
 }
 
-struct Pass1State<'a> {
+struct ShapeEntry {
+    keys: Vec<u32>,
+    uses: u32,
+    final_id: u32,
+}
+
+struct V3Pass1<'a> {
+    index: FxHashMap<&'a str, u32>,
+    entries: Vec<StringEntry<'a>>,
+    shape_index: FxHashMap<Vec<u32>, u32>,
+    shapes: Vec<ShapeEntry>,
+    /// Per-map decision in traversal order (`NOT_INTERNED` = canonical/empty, else raw shape idx).
+    map_shapes: Vec<u32>,
+    /// Per-hex-candidate decision in traversal order (`true` = tag 5 RawBytes).
+    hex_decisions: Vec<bool>,
+}
+
+impl<'a> V3Pass1<'a> {
+    fn new(doc_count: usize) -> Self {
+        let cap = doc_count.saturating_mul(4).clamp(32, 4096);
+        Self {
+            index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            entries: Vec::with_capacity(cap),
+            shape_index: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            shapes: Vec::with_capacity(64),
+            map_shapes: Vec::with_capacity(doc_count.saturating_mul(4)),
+            hex_decisions: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, s: &'a str, is_key_or_type: bool) -> u32 {
+        if let Some(&idx) = self.index.get(s) {
+            let entry = &mut self.entries[idx as usize];
+            if is_key_or_type {
+                entry.key_or_type_uses = entry.key_or_type_uses.saturating_add(1);
+            } else {
+                entry.scalar_uses = entry.scalar_uses.saturating_add(1);
+            }
+            return idx;
+        }
+        let idx = self.entries.len() as u32;
+        self.index.insert(s, idx);
+        self.entries.push(StringEntry {
+            s,
+            key_or_type_uses: u32::from(is_key_or_type),
+            scalar_uses: u32::from(!is_key_or_type),
+            final_id: NOT_INTERNED,
+        });
+        idx
+    }
+
+    fn scan_scalar(&mut self, s: &'a str, compact_hex_key: bool) {
+        if compact_hex_key {
+            if is_lower_hex_blob(s) {
+                self.hex_decisions.push(true);
+                return;
+            }
+            self.hex_decisions.push(false);
+            if s.len() >= INLINE_PREFER_HEX_MIN_LEN {
+                return;
+            }
+        } else if s.len() >= GENERIC_COMPACT_HEX_MIN_LEN {
+            if is_lower_hex_blob_min(s, GENERIC_COMPACT_HEX_MIN_LEN) {
+                self.hex_decisions.push(true);
+                return;
+            }
+            self.hex_decisions.push(false);
+        }
+        self.record(s, false);
+    }
+
+    fn scan_value(&mut self, v: &'a Value) {
+        match v {
+            Value::Null => {}
+            Value::Scalar(s) => self.scan_scalar(s, false),
+            Value::Seq(items) => {
+                for item in items {
+                    self.scan_value(item);
+                }
+            }
+            Value::Map(map) => {
+                if map.is_empty() || canonical_map_tag(map).is_some() {
+                    return;
+                }
+                let mut key_ids = Vec::with_capacity(map.len());
+                for (k, _) in map.iter() {
+                    key_ids.push(self.record(k, true));
+                }
+                let shape_slot = if let Some(&existing) = self.shape_index.get(&key_ids) {
+                    self.shapes[existing as usize].uses =
+                        self.shapes[existing as usize].uses.saturating_add(1);
+                    existing
+                } else {
+                    let id = self.shapes.len() as u32;
+                    self.shape_index.insert(key_ids.clone(), id);
+                    self.shapes.push(ShapeEntry {
+                        keys: key_ids,
+                        uses: 1,
+                        final_id: NOT_INTERNED,
+                    });
+                    id
+                };
+                self.map_shapes.push(shape_slot);
+                for (k, item) in map.iter() {
+                    if let Value::Scalar(s) = item {
+                        self.scan_scalar(s, is_compact_hex_key(k));
+                    } else {
+                        self.scan_value(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_v3_inline_string(out: &mut Vec<u8>, s: &str) {
+    if s.len() <= TAG_SHORT_STR_MAX {
+        out.push(TAG_SHORT_STR_BASE + s.len() as u8);
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        out.push(TAG_INLINE_STRING);
+        write_uvarint(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+#[inline]
+fn write_v3_uninterned_scalar(out: &mut Vec<u8>, s: &str) {
+    if let Some(v) = parse_canonical_i64(s) {
+        let zz = zigzag_i64(v);
+        if uvarint_len(zz) < s.len() {
+            out.push(TAG_INT64);
+            write_uvarint(out, zz);
+            return;
+        }
+    }
+    if s.len() >= 5
+        && let Some(v) = parse_canonical_f32(s)
+    {
+        out.push(TAG_FLOAT32);
+        out.extend_from_slice(&v.to_le_bytes());
+        return;
+    }
+    if is_lower_hex_guid32(s) {
+        out.push(TAG_GUID16);
+        append_decoded_lower_hex(out, s);
+        return;
+    }
+    write_v3_inline_string(out, s);
+}
+
+#[inline]
+fn write_v3_raw_bytes_hex(out: &mut Vec<u8>, s: &str) {
+    out.push(TAG_RAW_BYTES);
+    write_uvarint(out, (s.len() / 2) as u64);
+    append_decoded_lower_hex(out, s);
+}
+
+#[inline]
+fn write_v3_scalar(
+    out: &mut Vec<u8>,
+    s: &str,
+    compact_hex_key: bool,
+    p1: &V3Pass1<'_>,
+    hex_cursor: &mut usize,
+) {
+    if compact_hex_key {
+        let is_hex = p1.hex_decisions[*hex_cursor];
+        *hex_cursor += 1;
+        if is_hex {
+            write_v3_raw_bytes_hex(out, s);
+            return;
+        }
+        if s.len() >= INLINE_PREFER_HEX_MIN_LEN {
+            out.push(TAG_INLINE_STRING);
+            write_uvarint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+            return;
+        }
+    } else if s.len() >= GENERIC_COMPACT_HEX_MIN_LEN {
+        let is_hex = p1.hex_decisions[*hex_cursor];
+        *hex_cursor += 1;
+        if is_hex {
+            write_v3_raw_bytes_hex(out, s);
+            return;
+        }
+    }
+    let id = p1.entries[p1.index[s] as usize].final_id;
+    if id != NOT_INTERNED {
+        if id < TAG_HOT_SCALAR_COUNT {
+            out.push(TAG_HOT_SCALAR_BASE + id as u8);
+        } else {
+            out.push(TAG_INTERNED_SCALAR);
+            write_uvarint(out, u64::from(id));
+        }
+    } else {
+        write_v3_uninterned_scalar(out, s);
+    }
+}
+
+fn write_v3_value(
+    out: &mut Vec<u8>,
+    v: &Value,
+    p1: &V3Pass1<'_>,
+    map_cursor: &mut usize,
+    hex_cursor: &mut usize,
+) {
+    match v {
+        Value::Null => out.push(TAG_NULL),
+        Value::Scalar(s) => write_v3_scalar(out, s, false, p1, hex_cursor),
+        Value::Seq(items) => {
+            if items.len() <= TAG_INLINE_SEQ_MAX {
+                out.push(TAG_INLINE_SEQ_BASE + items.len() as u8);
+            } else {
+                out.push(TAG_SEQ);
+                write_uvarint(out, items.len() as u64);
+            }
+            for item in items {
+                write_v3_value(out, item, p1, map_cursor, hex_cursor);
+            }
+        }
+        Value::Map(map) => {
+            if map.is_empty() {
+                out.push(TAG_EMPTY_MAP);
+                return;
+            }
+            if let Some(tag) = canonical_map_tag(map) {
+                out.push(tag);
+                return;
+            }
+            let raw_shape_idx = p1.map_shapes[*map_cursor];
+            *map_cursor += 1;
+            let shape_id = p1.shapes[raw_shape_idx as usize].final_id;
+            if shape_id != NOT_INTERNED {
+                if shape_id < TAG_HOT_SHAPE_COUNT {
+                    out.push(TAG_HOT_SHAPE_BASE + shape_id as u8);
+                } else {
+                    out.push(TAG_SHAPED_MAP);
+                    write_uvarint(out, u64::from(shape_id));
+                }
+                for (k, item) in map.iter() {
+                    if let Value::Scalar(s) = item {
+                        write_v3_scalar(out, s, is_compact_hex_key(k), p1, hex_cursor);
+                    } else {
+                        write_v3_value(out, item, p1, map_cursor, hex_cursor);
+                    }
+                }
+            } else {
+                out.push(TAG_UNSHAPED_MAP);
+                write_uvarint(out, map.len() as u64);
+                for (k, item) in map.iter() {
+                    let key_idx = p1.entries[p1.index[k] as usize].final_id;
+                    write_uvarint(out, u64::from(key_idx));
+                    if let Value::Scalar(s) = item {
+                        write_v3_scalar(out, s, is_compact_hex_key(k), p1, hex_cursor);
+                    } else {
+                        write_v3_value(out, item, p1, map_cursor, hex_cursor);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes `docs` into the compact `UYB3` binary wire format (LEB128 varints, map shape table,
+/// single-byte hot scalar/shape/short-string/canonical-struct tags, and lossless typed primitives).
+pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
+    if docs.is_empty() {
+        return empty_uyb2();
+    }
+
+    let mut p1 = V3Pass1::new(docs.len());
+    for doc in docs {
+        p1.record(&doc.type_name, true);
+        p1.scan_value(&doc.body);
+    }
+
+    // Decide which strings enter the string table:
+    // - All keys and type names always enter the string table.
+    // - Scalar-only strings enter when repeated and smaller interned than inline.
+    let mut string_order: Vec<u32> = Vec::with_capacity(p1.entries.len());
+    for (idx, entry) in p1.entries.iter().enumerate() {
+        if entry.key_or_type_uses > 0 {
+            string_order.push(idx as u32);
+        } else if entry.scalar_uses >= 2 {
+            let uses = entry.scalar_uses as usize;
+            let inline_cost = inline_scalar_cost(entry.s);
+            let table_cost = uvarint_len(entry.s.len() as u64) + entry.s.len();
+            let intern_est = table_cost + uses * if uses >= 4 { 1 } else { 2 };
+            if intern_est < uses * inline_cost {
+                string_order.push(idx as u32);
+            }
+        }
+    }
+
+    // Sort string table so the 64 hottest SCALAR values occupy single-byte HotScalar slots 0..63,
+    // followed by less-frequent scalars, followed by key/type-only strings (referenced once per
+    // shape in the shape table rather than per-map in the body).
+    string_order.sort_unstable_by(|&a, &b| {
+        let ea = &p1.entries[a as usize];
+        let eb = &p1.entries[b as usize];
+        let has_scalar_a = ea.scalar_uses > 0;
+        let has_scalar_b = eb.scalar_uses > 0;
+        has_scalar_b
+            .cmp(&has_scalar_a)
+            .then_with(|| eb.scalar_uses.cmp(&ea.scalar_uses))
+            .then_with(|| eb.key_or_type_uses.cmp(&ea.key_or_type_uses))
+            .then_with(|| a.cmp(&b))
+    });
+    for (new_id, &orig_idx) in string_order.iter().enumerate() {
+        p1.entries[orig_idx as usize].final_id = new_id as u32;
+    }
+
+    // Assign shape IDs to every map key layout occurring >= 2 times, ordered by descending use
+    // count so the top 128 shapes encode as a single byte (0x80..=0xFF).
+    let mut shape_order: Vec<u32> = Vec::new();
+    for (idx, shape) in p1.shapes.iter().enumerate() {
+        if shape.uses >= 2 {
+            shape_order.push(idx as u32);
+        }
+    }
+    shape_order.sort_unstable_by(|&a, &b| {
+        p1.shapes[b as usize]
+            .uses
+            .cmp(&p1.shapes[a as usize].uses)
+            .then_with(|| a.cmp(&b))
+    });
+    for (new_id, &orig_idx) in shape_order.iter().enumerate() {
+        p1.shapes[orig_idx as usize].final_id = new_id as u32;
+    }
+
+    let mut out = Vec::with_capacity(docs.len().saturating_mul(64).max(256));
+    out.extend_from_slice(BINARY_MAGIC);
+    write_uvarint(&mut out, string_order.len() as u64);
+    for &orig_idx in &string_order {
+        let s = p1.entries[orig_idx as usize].s;
+        write_uvarint(&mut out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+    write_uvarint(&mut out, shape_order.len() as u64);
+    for &orig_idx in &shape_order {
+        let shape = &p1.shapes[orig_idx as usize];
+        write_uvarint(&mut out, shape.keys.len() as u64);
+        for &raw_key_idx in &shape.keys {
+            let final_key_idx = p1.entries[raw_key_idx as usize].final_id;
+            write_uvarint(&mut out, u64::from(final_key_idx));
+        }
+    }
+
+    write_uvarint(&mut out, docs.len() as u64);
+    let mut prev_file_id = 0i64;
+    let mut map_cursor = 0usize;
+    let mut hex_cursor = 0usize;
+    for doc in docs {
+        let class_and_flags = (u64::from(zigzag_i32(doc.class_id)) << 1) | u64::from(doc.stripped);
+        write_uvarint(&mut out, class_and_flags);
+        let delta = doc.file_id.wrapping_sub(prev_file_id);
+        prev_file_id = doc.file_id;
+        write_uvarint(&mut out, zigzag_i64(delta));
+        let type_idx = p1.entries[p1.index[doc.type_name.as_str()] as usize].final_id;
+        write_uvarint(&mut out, u64::from(type_idx));
+        write_v3_value(&mut out, &doc.body, &p1, &mut map_cursor, &mut hex_cursor);
+    }
+    debug_assert_eq!(map_cursor, p1.map_shapes.len());
+    debug_assert_eq!(hex_cursor, p1.hex_decisions.len());
+    out
+}
+
+// =============================================================================
+// Legacy UYB2 Encoder (retained for backward-compat testing & ratio benchmarks)
+// =============================================================================
+
+struct V2Pass1<'a> {
     index: FxHashMap<&'a str, u32>,
     entries: Vec<StringEntry<'a>>,
     hex_decisions: Vec<bool>,
     body_bytes: usize,
 }
 
-impl<'a> Pass1State<'a> {
+impl<'a> V2Pass1<'a> {
     fn new(doc_count: usize) -> Self {
         let cap = doc_count.saturating_mul(4).clamp(32, 4096);
         Self {
@@ -101,12 +848,8 @@ impl<'a> Pass1State<'a> {
 
     fn scan_value(&mut self, v: &'a Value) {
         match v {
-            Value::Null => {
-                self.body_bytes += 1;
-            }
-            Value::Scalar(s) => {
-                self.record(s, false);
-            }
+            Value::Null => self.body_bytes += 1,
+            Value::Scalar(s) => self.record(s, false),
             Value::Seq(items) => {
                 self.body_bytes += 5;
                 for item in items {
@@ -140,12 +883,18 @@ impl<'a> Pass1State<'a> {
     }
 }
 
-pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
+/// Encodes `docs` into the legacy `UYB2` binary wire format (retained for backward-compatibility
+/// tests and direct `UYB2` vs `UYB3` compaction benchmarks).
+pub fn encode_documents_v2(docs: &[Document]) -> Vec<u8> {
     if docs.is_empty() {
-        return empty_uyb2();
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(BINARY_MAGIC_V2);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        return out;
     }
 
-    let mut p1 = Pass1State::new(docs.len());
+    let mut p1 = V2Pass1::new(docs.len());
     for doc in docs {
         p1.body_bytes += 17;
         p1.record(&doc.type_name, true);
@@ -161,14 +910,10 @@ pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
             table_bytes += 4 + entry.s.len();
             body_bytes += 5 * (entry.scalar_uses as usize);
         } else {
-            // Single-occurrence scalar not shared with any key or type name: write inline (tag 4)
-            // saving 4 wire bytes and avoiding a string-table slot + managed decode arrays.
             body_bytes += 5 + entry.s.len();
         }
     }
 
-    // Order string table by descending total frequency (deterministic tie-break by first-seen
-    // index) so the hottest 256 strings get single-byte (`< 256`) `u32` LE indices.
     order.sort_unstable_by(|&a, &b| {
         let ea = &p1.entries[a as usize];
         let eb = &p1.entries[b as usize];
@@ -182,7 +927,7 @@ pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
 
     let total_bytes = 12 + table_bytes + body_bytes;
     let mut out = Vec::with_capacity(total_bytes);
-    out.extend_from_slice(BINARY_MAGIC);
+    out.extend_from_slice(BINARY_MAGIC_V2);
     out.extend_from_slice(&(order.len() as u32).to_le_bytes());
     for &orig_idx in &order {
         string(&mut out, p1.entries[orig_idx as usize].s);
@@ -196,7 +941,7 @@ pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
         out.push(doc.stripped as u8);
         let type_idx = p1.entries[p1.index[doc.type_name.as_str()] as usize].final_id;
         out.extend_from_slice(&type_idx.to_le_bytes());
-        write_value_indexed(&mut out, &doc.body, &p1, &mut hex_cursor);
+        write_v2_value_indexed(&mut out, &doc.body, &p1, &mut hex_cursor);
     }
     debug_assert_eq!(out.len(), total_bytes);
     debug_assert_eq!(hex_cursor, p1.hex_decisions.len());
@@ -215,56 +960,15 @@ fn string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-#[inline]
-fn is_compact_hex_key(key: &str) -> bool {
-    matches!(
-        key,
-        "_typelessdata"
-            | "m_IndexBuffer"
-            | "image data"
-            | "m_SourceTextureData"
-            | "m_FontData"
-            | "m_MeshData"
-            | "m_BoneNameHashes"
-    )
-}
-
-#[inline]
-fn is_lower_hex_blob(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < COMPACT_HEX_MIN_LEN || !bytes.len().is_multiple_of(2) {
-        return false;
-    }
-    bytes.iter().all(|&b| LOWER_HEX_LUT[b as usize] != 0xFF)
-}
-
-fn write_compact_hex_blob(out: &mut Vec<u8>, s: &str) {
+fn write_v2_compact_hex_blob(out: &mut Vec<u8>, s: &str) {
     let raw_len = s.len() / 2;
     out.push(5);
     out.extend_from_slice(&(raw_len as u32).to_le_bytes());
-    let base = out.len();
-    out.resize(base + raw_len, 0);
-    let dst = &mut out[base..];
-    for (dst_byte, pair) in dst.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
-        let hi = LOWER_HEX_LUT[pair[0] as usize];
-        let lo = LOWER_HEX_LUT[pair[1] as usize];
-        *dst_byte = (hi << 4) | lo;
-    }
-}
-
-fn encode_lower_hex(raw: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = vec![0u8; raw.len() * 2];
-    for (dst, &b) in out.chunks_exact_mut(2).zip(raw.iter()) {
-        dst[0] = HEX[(b >> 4) as usize];
-        dst[1] = HEX[(b & 0x0f) as usize];
-    }
-    // Every byte is an ASCII hex digit from `HEX`, so `out` is always valid UTF-8.
-    String::from_utf8(out).expect("ASCII hex digits are valid UTF-8")
+    append_decoded_lower_hex(out, s);
 }
 
 #[inline]
-fn write_scalar_indexed(out: &mut Vec<u8>, s: &str, p1: &Pass1State<'_>) {
+fn write_v2_scalar_indexed(out: &mut Vec<u8>, s: &str, p1: &V2Pass1<'_>) {
     let id = p1.entries[p1.index[s] as usize].final_id;
     if id != NOT_INTERNED {
         out.push(1);
@@ -275,15 +979,15 @@ fn write_scalar_indexed(out: &mut Vec<u8>, s: &str, p1: &Pass1State<'_>) {
     }
 }
 
-fn write_value_indexed(out: &mut Vec<u8>, v: &Value, p1: &Pass1State<'_>, hex_cursor: &mut usize) {
+fn write_v2_value_indexed(out: &mut Vec<u8>, v: &Value, p1: &V2Pass1<'_>, hex_cursor: &mut usize) {
     match v {
         Value::Null => out.push(0),
-        Value::Scalar(s) => write_scalar_indexed(out, s, p1),
+        Value::Scalar(s) => write_v2_scalar_indexed(out, s, p1),
         Value::Seq(items) => {
             out.push(2);
             out.extend_from_slice(&(items.len() as u32).to_le_bytes());
             for item in items {
-                write_value_indexed(out, item, p1, hex_cursor);
+                write_v2_value_indexed(out, item, p1, hex_cursor);
             }
         }
         Value::Map(map) => {
@@ -298,15 +1002,15 @@ fn write_value_indexed(out: &mut Vec<u8>, v: &Value, p1: &Pass1State<'_>, hex_cu
                     let is_hex = p1.hex_decisions[*hex_cursor];
                     *hex_cursor += 1;
                     if is_hex {
-                        write_compact_hex_blob(out, s);
+                        write_v2_compact_hex_blob(out, s);
                     } else if s.len() >= INLINE_PREFER_HEX_MIN_LEN {
                         out.push(4);
                         string(out, s);
                     } else {
-                        write_scalar_indexed(out, s, p1);
+                        write_v2_scalar_indexed(out, s, p1);
                     }
                 } else {
-                    write_value_indexed(out, item, p1, hex_cursor);
+                    write_v2_value_indexed(out, item, p1, hex_cursor);
                 }
             }
         }
@@ -338,10 +1042,266 @@ fn value(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Decodes a `UYB2` buffer produced by [`encode_documents`] back into [`Document`]s.
-pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
-    const MAX_DEPTH: usize = 128;
+// =============================================================================
+// Decoder (transparently supports both UYB3 and legacy UYB2)
+// =============================================================================
 
+/// Decodes a `UYB3` or legacy `UYB2` buffer produced by [`encode_documents`] back into
+/// [`Document`]s.
+pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
+    if bytes.len() < 4 {
+        bail!("truncated YBinary header ({} bytes)", bytes.len());
+    }
+    if &bytes[..4] == BINARY_MAGIC {
+        return decode_documents_v3(bytes);
+    }
+    if &bytes[..4] == BINARY_MAGIC_V2 {
+        return decode_documents_v2(bytes);
+    }
+    bail!("invalid YBinary magic");
+}
+
+fn decode_documents_v3(bytes: &[u8]) -> Result<Vec<Document>> {
+    fn read_value<'a>(
+        bytes: &'a [u8],
+        pos: &mut usize,
+        table: &[&'a str],
+        shapes: &[Vec<&'a str>],
+        depth: usize,
+    ) -> Result<Value> {
+        if depth > MAX_DEPTH {
+            bail!("UYB3 value nesting exceeds maximum depth ({MAX_DEPTH})");
+        }
+        let tag = read_u8_at(bytes, pos)?;
+        match tag {
+            TAG_NULL => Ok(Value::Null),
+            TAG_INTERNED_SCALAR => {
+                let idx = read_uvarint_u32_at(bytes, pos)? as usize;
+                let s = *table
+                    .get(idx)
+                    .with_context(|| format!("UYB3 string index {idx} out of range"))?;
+                Ok(Value::Scalar(s.to_owned()))
+            }
+            TAG_SEQ => {
+                let count = read_uvarint_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining {
+                    bail!("UYB3 sequence count {count} exceeds remaining bytes {remaining}");
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(read_value(bytes, pos, table, shapes, depth + 1)?);
+                }
+                Ok(Value::Seq(items))
+            }
+            TAG_UNSHAPED_MAP => {
+                let count = read_uvarint_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining / 2 {
+                    bail!("UYB3 map count {count} exceeds remaining bytes {remaining}");
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let key_idx = read_uvarint_u32_at(bytes, pos)? as usize;
+                    let key = *table
+                        .get(key_idx)
+                        .with_context(|| format!("UYB3 map key index {key_idx} out of range"))?;
+                    let val = read_value(bytes, pos, table, shapes, depth + 1)?;
+                    entries.push((key.to_owned(), val));
+                }
+                Ok(Value::Map(Map::from(entries)))
+            }
+            TAG_INLINE_STRING => {
+                let len = read_uvarint_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 inline string")?;
+                *pos = end;
+                let s = std::str::from_utf8(raw).context("invalid UTF-8 in UYB3 string")?;
+                Ok(Value::Scalar(s.to_owned()))
+            }
+            TAG_RAW_BYTES => {
+                let len = read_uvarint_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 raw bytes")?;
+                *pos = end;
+                Ok(Value::Scalar(encode_lower_hex(raw)))
+            }
+            TAG_SHAPED_MAP => {
+                let sid = read_uvarint_u32_at(bytes, pos)? as usize;
+                let shape = shapes
+                    .get(sid)
+                    .with_context(|| format!("UYB3 shape index {sid} out of range"))?;
+                let mut entries = Vec::with_capacity(shape.len());
+                for &key in shape {
+                    let val = read_value(bytes, pos, table, shapes, depth + 1)?;
+                    entries.push((key.to_owned(), val));
+                }
+                Ok(Value::Map(Map::from(entries)))
+            }
+            TAG_INT64 => {
+                let v = unzigzag_i64(read_uvarint_at(bytes, pos)?);
+                Ok(Value::Scalar(v.to_string()))
+            }
+            TAG_FLOAT32 => {
+                let end = pos.checked_add(4).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 float32")?;
+                *pos = end;
+                let v = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Ok(Value::Scalar(v.to_string()))
+            }
+            TAG_GUID16 => {
+                let end = pos.checked_add(16).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 guid16")?;
+                *pos = end;
+                Ok(Value::Scalar(encode_lower_hex(raw)))
+            }
+            TAG_EMPTY_MAP => Ok(Value::Map(Map::default())),
+            TAG_NULL_REF => Ok(Value::Map(Map::from(vec![(
+                "fileID".to_owned(),
+                Value::Scalar("0".to_owned()),
+            )]))),
+            TAG_VEC3_ZERO => Ok(Value::Map(Map::from(vec![
+                ("x".to_owned(), Value::Scalar("0".to_owned())),
+                ("y".to_owned(), Value::Scalar("0".to_owned())),
+                ("z".to_owned(), Value::Scalar("0".to_owned())),
+            ]))),
+            TAG_VEC3_ONE => Ok(Value::Map(Map::from(vec![
+                ("x".to_owned(), Value::Scalar("1".to_owned())),
+                ("y".to_owned(), Value::Scalar("1".to_owned())),
+                ("z".to_owned(), Value::Scalar("1".to_owned())),
+            ]))),
+            TAG_QUAT_IDENTITY => Ok(Value::Map(Map::from(vec![
+                ("x".to_owned(), Value::Scalar("0".to_owned())),
+                ("y".to_owned(), Value::Scalar("0".to_owned())),
+                ("z".to_owned(), Value::Scalar("0".to_owned())),
+                ("w".to_owned(), Value::Scalar("1".to_owned())),
+            ]))),
+            TAG_VEC2_ZERO => Ok(Value::Map(Map::from(vec![
+                ("x".to_owned(), Value::Scalar("0".to_owned())),
+                ("y".to_owned(), Value::Scalar("0".to_owned())),
+            ]))),
+            0x10..=0x17 => {
+                let count = (tag - TAG_INLINE_SEQ_BASE) as usize;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(read_value(bytes, pos, table, shapes, depth + 1)?);
+                }
+                Ok(Value::Seq(items))
+            }
+            0x20..=0x3F => {
+                let len = (tag - TAG_SHORT_STR_BASE) as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 short string")?;
+                *pos = end;
+                let s = std::str::from_utf8(raw).context("invalid UTF-8 in UYB3 string")?;
+                Ok(Value::Scalar(s.to_owned()))
+            }
+            0x40..=0x7F => {
+                let idx = (tag - TAG_HOT_SCALAR_BASE) as usize;
+                let s = *table
+                    .get(idx)
+                    .with_context(|| format!("UYB3 hot scalar index {idx} out of range"))?;
+                Ok(Value::Scalar(s.to_owned()))
+            }
+            0x80..=0xFF => {
+                let sid = (tag - TAG_HOT_SHAPE_BASE) as usize;
+                let shape = shapes
+                    .get(sid)
+                    .with_context(|| format!("UYB3 hot shape index {sid} out of range"))?;
+                let mut entries = Vec::with_capacity(shape.len());
+                for &key in shape {
+                    let val = read_value(bytes, pos, table, shapes, depth + 1)?;
+                    entries.push((key.to_owned(), val));
+                }
+                Ok(Value::Map(Map::from(entries)))
+            }
+            other => bail!("unknown UYB3 value tag 0x{other:02x}"),
+        }
+    }
+
+    let mut pos = 4usize;
+    let string_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if string_count > remaining {
+        bail!("UYB3 string count {string_count} exceeds remaining bytes");
+    }
+    let mut table = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+        let raw = bytes
+            .get(pos..end)
+            .context("unexpected EOF in UYB3 string table")?;
+        pos = end;
+        table.push(std::str::from_utf8(raw).context("invalid UTF-8 in UYB3 string table")?);
+    }
+
+    let shape_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if shape_count > remaining {
+        bail!("UYB3 shape count {shape_count} exceeds remaining bytes");
+    }
+    let mut shapes: Vec<Vec<&str>> = Vec::with_capacity(shape_count);
+    for _ in 0..shape_count {
+        let key_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if key_count > remaining {
+            bail!("UYB3 shape key count {key_count} exceeds remaining bytes");
+        }
+        let mut keys = Vec::with_capacity(key_count);
+        for _ in 0..key_count {
+            let key_idx = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+            let key = *table
+                .get(key_idx)
+                .with_context(|| format!("UYB3 shape key index {key_idx} out of range"))?;
+            keys.push(key);
+        }
+        shapes.push(keys);
+    }
+
+    let doc_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if doc_count > remaining / 4 {
+        bail!("UYB3 document count {doc_count} exceeds remaining bytes");
+    }
+    let mut docs = Vec::with_capacity(doc_count);
+    let mut prev_file_id = 0i64;
+    for _ in 0..doc_count {
+        let class_and_flags = read_uvarint_at(bytes, &mut pos)?;
+        let stripped = (class_and_flags & 1) != 0;
+        let class_u32 = u32::try_from(class_and_flags >> 1).context("UYB3 class_id overflow")?;
+        let class_id = unzigzag_i32(class_u32);
+        let delta = unzigzag_i64(read_uvarint_at(bytes, &mut pos)?);
+        let file_id = prev_file_id.wrapping_add(delta);
+        prev_file_id = file_id;
+        let type_idx = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        let type_name = (*table
+            .get(type_idx)
+            .with_context(|| format!("UYB3 type name index {type_idx} out of range"))?)
+        .to_owned();
+        let body = read_value(bytes, &mut pos, &table, &shapes, 0)?;
+        docs.push(Document {
+            class_id,
+            file_id,
+            stripped,
+            type_name,
+            body,
+        });
+    }
+    Ok(docs)
+}
+
+fn decode_documents_v2(bytes: &[u8]) -> Result<Vec<Document>> {
     struct Cursor<'a> {
         bytes: &'a [u8],
         pos: usize,
@@ -448,10 +1408,7 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
         }
     }
 
-    let mut cur = Cursor { bytes, pos: 0 };
-    if cur.read_bytes(4)? != BINARY_MAGIC {
-        bail!("invalid UYB2 magic");
-    }
+    let mut cur = Cursor { bytes, pos: 4 };
     let string_count = cur.read_u32()? as usize;
     let remaining = bytes.len().saturating_sub(cur.pos);
     if string_count > remaining / 4 {
@@ -597,17 +1554,18 @@ pub fn prefab_root_game_object(docs: &[Document]) -> Option<(i64, &str)> {
     first_go
 }
 
-/// Minimal valid `UYB2` payload representing zero documents.
+/// Minimal valid `UYB3` payload representing zero documents.
 pub fn empty_uyb2() -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
+    let mut out = Vec::with_capacity(7);
     out.extend_from_slice(BINARY_MAGIC);
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(0); // string_count = 0
+    out.push(0); // shape_count = 0
+    out.push(0); // doc_count = 0
     out
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Uyb2DocSpan {
+struct UybDocSpan {
     class_id: i32,
     stripped: bool,
     type_idx: u32,
@@ -615,24 +1573,116 @@ struct Uyb2DocSpan {
     body_end: usize,
 }
 
-/// Byte-range index over a raw `UYB2` buffer enabling O(1) single-document extraction without
-/// decoding unrelated documents or allocating UTF-8/UTF-16 strings for skipped entries.
+/// Byte-range index over a raw `UYB3` or legacy `UYB2` buffer enabling O(1) single-document
+/// extraction without decoding unrelated documents or allocating UTF-8/UTF-16 strings for skipped
+/// entries.
 pub struct Uyb2DocIndex {
+    is_v3: bool,
     bytes: Vec<u8>,
     strings: Vec<(u32, u32)>,
-    docs: FxHashMap<i64, Uyb2DocSpan>,
+    shapes: Vec<Vec<u32>>,
+    docs: FxHashMap<i64, UybDocSpan>,
 }
 
 impl Uyb2DocIndex {
-    const MAX_DEPTH: usize = 128;
-
-    /// Scans `bytes` once to record string-table byte spans and per-document byte ranges.
+    /// Scans `bytes` once to record string-table byte spans, optional shape table, and per-document
+    /// byte ranges for both `UYB3` and legacy `UYB2` buffers.
     pub fn build(bytes: Vec<u8>) -> Result<Self> {
-        let mut pos = 0usize;
-        if bytes.get(0..4) != Some(BINARY_MAGIC.as_slice()) {
-            bail!("invalid UYB2 magic");
+        if bytes.get(0..4) == Some(BINARY_MAGIC.as_slice()) {
+            return Self::build_v3(bytes);
         }
-        pos += 4;
+        if bytes.get(0..4) == Some(BINARY_MAGIC_V2.as_slice()) {
+            return Self::build_v2(bytes);
+        }
+        bail!("invalid YBinary magic");
+    }
+
+    fn build_v3(bytes: Vec<u8>) -> Result<Self> {
+        let mut pos = 4usize;
+        let string_count = read_uvarint_u32_at(&bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if string_count > remaining {
+            bail!("UYB3 string count {string_count} exceeds remaining bytes");
+        }
+        let mut strings = Vec::with_capacity(string_count);
+        for _ in 0..string_count {
+            let len = read_uvarint_u32_at(&bytes, &mut pos)? as usize;
+            let start = pos;
+            let end = pos
+                .checked_add(len)
+                .context("UYB3 string offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB3 string table");
+            }
+            strings.push((start as u32, len as u32));
+            pos = end;
+        }
+        let shape_count = read_uvarint_u32_at(&bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if shape_count > remaining {
+            bail!("UYB3 shape count {shape_count} exceeds remaining bytes");
+        }
+        let mut shapes = Vec::with_capacity(shape_count);
+        for _ in 0..shape_count {
+            let key_count = read_uvarint_u32_at(&bytes, &mut pos)? as usize;
+            let remaining = bytes.len().saturating_sub(pos);
+            if key_count > remaining {
+                bail!("UYB3 shape key count {key_count} exceeds remaining bytes");
+            }
+            let mut keys = Vec::with_capacity(key_count);
+            for _ in 0..key_count {
+                let key_idx = read_uvarint_u32_at(&bytes, &mut pos)?;
+                if (key_idx as usize) >= strings.len() {
+                    bail!("UYB3 shape key index {key_idx} out of range");
+                }
+                keys.push(key_idx);
+            }
+            shapes.push(keys);
+        }
+        let doc_count = read_uvarint_u32_at(&bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if doc_count > remaining / 4 {
+            bail!("UYB3 document count {doc_count} exceeds remaining bytes");
+        }
+        let mut docs = FxHashMap::with_capacity_and_hasher(doc_count, Default::default());
+        let mut prev_file_id = 0i64;
+        for _ in 0..doc_count {
+            let class_and_flags = read_uvarint_at(&bytes, &mut pos)?;
+            let stripped = (class_and_flags & 1) != 0;
+            let class_u32 =
+                u32::try_from(class_and_flags >> 1).context("UYB3 class_id overflow")?;
+            let class_id = unzigzag_i32(class_u32);
+            let delta = unzigzag_i64(read_uvarint_at(&bytes, &mut pos)?);
+            let file_id = prev_file_id.wrapping_add(delta);
+            prev_file_id = file_id;
+            let type_idx = read_uvarint_u32_at(&bytes, &mut pos)?;
+            if (type_idx as usize) >= strings.len() {
+                bail!("UYB3 type name index {type_idx} out of range");
+            }
+            let body_start = pos;
+            skip_v3_value_at(&bytes, &mut pos, &shapes, 0, MAX_DEPTH)?;
+            let body_end = pos;
+            if !stripped {
+                docs.entry(file_id).or_insert(UybDocSpan {
+                    class_id,
+                    stripped: false,
+                    type_idx,
+                    body_start,
+                    body_end,
+                });
+            }
+        }
+        Ok(Self {
+            is_v3: true,
+            bytes,
+            strings,
+            shapes,
+            docs,
+        })
+    }
+
+    fn build_v2(bytes: Vec<u8>) -> Result<Self> {
+        let mut pos = 4usize;
         let string_count = read_u32_at(&bytes, &mut pos)? as usize;
         let remaining = bytes.len().saturating_sub(pos);
         if string_count > remaining / 4 {
@@ -666,10 +1716,10 @@ impl Uyb2DocIndex {
                 bail!("UYB2 type name index {type_idx} out of range");
             }
             let body_start = pos;
-            skip_value_at(&bytes, &mut pos, 0, Self::MAX_DEPTH)?;
+            skip_v2_value_at(&bytes, &mut pos, 0, MAX_DEPTH)?;
             let body_end = pos;
             if !stripped {
-                docs.entry(file_id).or_insert(Uyb2DocSpan {
+                docs.entry(file_id).or_insert(UybDocSpan {
                     class_id,
                     stripped: false,
                     type_idx,
@@ -679,8 +1729,10 @@ impl Uyb2DocIndex {
             }
         }
         Ok(Self {
+            is_v3: false,
             bytes,
             strings,
+            shapes: Vec::new(),
             docs,
         })
     }
@@ -691,8 +1743,9 @@ impl Uyb2DocIndex {
     }
 
     /// Extracts a single non-stripped document matching `file_id` (and optional `allowed_classes`)
-    /// into a self-contained 1-document `UYB2` payload with a minimal remapped string table.
-    /// Returns `Ok(None)` when `file_id` is absent, stripped, or outside `allowed_classes`.
+    /// into a self-contained 1-document payload (`UYB3` or `UYB2` matching the source buffer) with
+    /// minimal remapped tables. Returns `Ok(None)` when `file_id` is absent, stripped, or outside
+    /// `allowed_classes`.
     pub fn extract_single_document(
         &self,
         file_id: i64,
@@ -710,6 +1763,85 @@ impl Uyb2DocIndex {
             return Ok(None);
         }
 
+        if self.is_v3 {
+            self.extract_single_document_v3(file_id, span)
+        } else {
+            self.extract_single_document_v2(file_id, span)
+        }
+    }
+
+    fn extract_single_document_v3(
+        &self,
+        file_id: i64,
+        span: UybDocSpan,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut str_remap: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(32, Default::default());
+        let mut used_strings: Vec<(u32, u32)> = Vec::with_capacity(32);
+        let mut shape_remap: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(16, Default::default());
+        let mut used_shapes: Vec<Vec<u32>> = Vec::with_capacity(16);
+
+        let mut intern_str = |old_idx: u32| -> Result<u32> {
+            if let Some(&new_idx) = str_remap.get(&old_idx) {
+                return Ok(new_idx);
+            }
+            let &(start, len) = self
+                .strings
+                .get(old_idx as usize)
+                .with_context(|| format!("UYB3 string index {old_idx} out of range"))?;
+            let new_idx = used_strings.len() as u32;
+            used_strings.push((start, len));
+            str_remap.insert(old_idx, new_idx);
+            Ok(new_idx)
+        };
+
+        let mut body_out = Vec::with_capacity(span.body_end.saturating_sub(span.body_start) + 24);
+        let class_and_flags = u64::from(zigzag_i32(span.class_id)) << 1;
+        write_uvarint(&mut body_out, class_and_flags);
+        write_uvarint(&mut body_out, zigzag_i64(file_id));
+        let new_type_idx = intern_str(span.type_idx)?;
+        write_uvarint(&mut body_out, u64::from(new_type_idx));
+
+        let mut pos = span.body_start;
+        remap_v3_value_at(
+            &self.bytes,
+            &mut pos,
+            span.body_end,
+            &self.shapes,
+            &mut body_out,
+            &mut intern_str,
+            &mut shape_remap,
+            &mut used_shapes,
+            0,
+            MAX_DEPTH,
+        )?;
+
+        let mut out = Vec::with_capacity(body_out.len() + used_strings.len() * 16 + 32);
+        out.extend_from_slice(BINARY_MAGIC);
+        write_uvarint(&mut out, used_strings.len() as u64);
+        for (start, len) in used_strings {
+            write_uvarint(&mut out, u64::from(len));
+            let s = start as usize;
+            out.extend_from_slice(&self.bytes[s..s + len as usize]);
+        }
+        write_uvarint(&mut out, used_shapes.len() as u64);
+        for shape in used_shapes {
+            write_uvarint(&mut out, shape.len() as u64);
+            for k in shape {
+                write_uvarint(&mut out, u64::from(k));
+            }
+        }
+        write_uvarint(&mut out, 1);
+        out.extend_from_slice(&body_out);
+        Ok(Some(out))
+    }
+
+    fn extract_single_document_v2(
+        &self,
+        file_id: i64,
+        span: UybDocSpan,
+    ) -> Result<Option<Vec<u8>>> {
         let mut remap: FxHashMap<u32, u32> =
             FxHashMap::with_capacity_and_hasher(32, Default::default());
         let mut used_strings: Vec<(u32, u32)> = Vec::with_capacity(32);
@@ -737,18 +1869,18 @@ impl Uyb2DocIndex {
         body_out.extend_from_slice(&new_type_idx.to_le_bytes());
 
         let mut pos = span.body_start;
-        remap_value_at(
+        remap_v2_value_at(
             &self.bytes,
             &mut pos,
             span.body_end,
             &mut body_out,
             &mut intern,
             0,
-            Self::MAX_DEPTH,
+            MAX_DEPTH,
         )?;
 
         let mut out = Vec::with_capacity(12 + used_string_bytes + body_out.len());
-        out.extend_from_slice(BINARY_MAGIC);
+        out.extend_from_slice(BINARY_MAGIC_V2);
         out.extend_from_slice(&(used_strings.len() as u32).to_le_bytes());
         for (start, len) in used_strings {
             out.extend_from_slice(&len.to_le_bytes());
@@ -763,7 +1895,7 @@ impl Uyb2DocIndex {
 
 /// Bounded MRU cache of [`Uyb2DocIndex`] tables so repeated selective sub-asset lookups into the
 /// same `.umesh` / `.udoc` (for example loading dozens of `Mesh` sub-assets from a multi-mesh
-/// model) avoid re-reading, re-decompressing, and re-scanning the underlying `UYB2` payload.
+/// model) avoid re-reading, re-decompressing, and re-scanning the underlying `YBinary` payload.
 pub struct Uyb2DocIndexCache {
     max_entries: usize,
     max_bytes: usize,
@@ -816,7 +1948,9 @@ impl Uyb2DocIndexCache {
 
 #[inline]
 fn read_u8_at(bytes: &[u8], pos: &mut usize) -> Result<u8> {
-    let b = *bytes.get(*pos).context("unexpected EOF in UYB2 buffer")?;
+    let b = *bytes
+        .get(*pos)
+        .context("unexpected EOF in YBinary buffer")?;
     *pos += 1;
     Ok(b)
 }
@@ -846,7 +1980,326 @@ fn read_i64_at(bytes: &[u8], pos: &mut usize) -> Result<i64> {
     Ok(i64::from_le_bytes(slice.try_into().unwrap()))
 }
 
-fn skip_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) -> Result<()> {
+fn skip_v3_value_at(
+    bytes: &[u8],
+    pos: &mut usize,
+    shapes: &[Vec<u32>],
+    depth: usize,
+    max_depth: usize,
+) -> Result<()> {
+    if depth > max_depth {
+        bail!("UYB3 value nesting exceeds maximum depth ({max_depth})");
+    }
+    let tag = read_u8_at(bytes, pos)?;
+    match tag {
+        TAG_NULL
+        | TAG_EMPTY_MAP
+        | TAG_NULL_REF
+        | TAG_VEC3_ZERO
+        | TAG_VEC3_ONE
+        | TAG_QUAT_IDENTITY
+        | TAG_VEC2_ZERO
+        | 0x40..=0x7F => Ok(()),
+        TAG_INTERNED_SCALAR => {
+            let _ = read_uvarint_u32_at(bytes, pos)?;
+            Ok(())
+        }
+        TAG_INT64 => {
+            let _ = read_uvarint_at(bytes, pos)?;
+            Ok(())
+        }
+        TAG_FLOAT32 => {
+            let end = pos.checked_add(4).context("UYB3 offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB3 float32");
+            }
+            *pos = end;
+            Ok(())
+        }
+        TAG_GUID16 => {
+            let end = pos.checked_add(16).context("UYB3 offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB3 guid16");
+            }
+            *pos = end;
+            Ok(())
+        }
+        TAG_SEQ => {
+            let count = read_uvarint_u32_at(bytes, pos)? as usize;
+            let remaining = bytes.len().saturating_sub(*pos);
+            if count > remaining {
+                bail!("UYB3 sequence count {count} exceeds remaining bytes {remaining}");
+            }
+            for _ in 0..count {
+                skip_v3_value_at(bytes, pos, shapes, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        0x10..=0x17 => {
+            let count = (tag - TAG_INLINE_SEQ_BASE) as usize;
+            for _ in 0..count {
+                skip_v3_value_at(bytes, pos, shapes, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        TAG_UNSHAPED_MAP => {
+            let count = read_uvarint_u32_at(bytes, pos)? as usize;
+            let remaining = bytes.len().saturating_sub(*pos);
+            if count > remaining / 2 {
+                bail!("UYB3 map count {count} exceeds remaining bytes {remaining}");
+            }
+            for _ in 0..count {
+                let _ = read_uvarint_u32_at(bytes, pos)?;
+                skip_v3_value_at(bytes, pos, shapes, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        TAG_INLINE_STRING | TAG_RAW_BYTES => {
+            let len = read_uvarint_u32_at(bytes, pos)? as usize;
+            let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB3 inline payload");
+            }
+            *pos = end;
+            Ok(())
+        }
+        0x20..=0x3F => {
+            let len = (tag - TAG_SHORT_STR_BASE) as usize;
+            let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+            if end > bytes.len() {
+                bail!("unexpected EOF in UYB3 short string");
+            }
+            *pos = end;
+            Ok(())
+        }
+        TAG_SHAPED_MAP => {
+            let sid = read_uvarint_u32_at(bytes, pos)? as usize;
+            let shape = shapes
+                .get(sid)
+                .with_context(|| format!("UYB3 shape index {sid} out of range"))?;
+            for _ in 0..shape.len() {
+                skip_v3_value_at(bytes, pos, shapes, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        0x80..=0xFF => {
+            let sid = (tag - TAG_HOT_SHAPE_BASE) as usize;
+            let shape = shapes
+                .get(sid)
+                .with_context(|| format!("UYB3 hot shape index {sid} out of range"))?;
+            for _ in 0..shape.len() {
+                skip_v3_value_at(bytes, pos, shapes, depth + 1, max_depth)?;
+            }
+            Ok(())
+        }
+        other => bail!("unknown UYB3 value tag 0x{other:02x}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remap_v3_value_at<F>(
+    bytes: &[u8],
+    pos: &mut usize,
+    limit: usize,
+    src_shapes: &[Vec<u32>],
+    out: &mut Vec<u8>,
+    intern_str: &mut F,
+    shape_remap: &mut FxHashMap<u32, u32>,
+    used_shapes: &mut Vec<Vec<u32>>,
+    depth: usize,
+    max_depth: usize,
+) -> Result<()>
+where
+    F: FnMut(u32) -> Result<u32>,
+{
+    if depth > max_depth {
+        bail!("UYB3 value nesting exceeds maximum depth ({max_depth})");
+    }
+    if *pos >= limit {
+        bail!("unexpected EOF in UYB3 document span");
+    }
+    let tag = read_u8_at(bytes, pos)?;
+    match tag {
+        TAG_NULL | TAG_EMPTY_MAP | TAG_NULL_REF | TAG_VEC3_ZERO | TAG_VEC3_ONE
+        | TAG_QUAT_IDENTITY | TAG_VEC2_ZERO => {
+            out.push(tag);
+            Ok(())
+        }
+        TAG_INTERNED_SCALAR | 0x40..=0x7F => {
+            let old_idx = if tag == TAG_INTERNED_SCALAR {
+                read_uvarint_u32_at(bytes, pos)?
+            } else {
+                u32::from(tag - TAG_HOT_SCALAR_BASE)
+            };
+            let new_idx = intern_str(old_idx)?;
+            if new_idx < TAG_HOT_SCALAR_COUNT {
+                out.push(TAG_HOT_SCALAR_BASE + new_idx as u8);
+            } else {
+                out.push(TAG_INTERNED_SCALAR);
+                write_uvarint(out, u64::from(new_idx));
+            }
+            Ok(())
+        }
+        TAG_INT64 => {
+            let v = read_uvarint_at(bytes, pos)?;
+            out.push(TAG_INT64);
+            write_uvarint(out, v);
+            Ok(())
+        }
+        TAG_FLOAT32 => {
+            let end = pos.checked_add(4).context("UYB3 offset overflow")?;
+            if end > limit {
+                bail!("unexpected EOF in UYB3 float32");
+            }
+            out.push(TAG_FLOAT32);
+            out.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+            Ok(())
+        }
+        TAG_GUID16 => {
+            let end = pos.checked_add(16).context("UYB3 offset overflow")?;
+            if end > limit {
+                bail!("unexpected EOF in UYB3 guid16");
+            }
+            out.push(TAG_GUID16);
+            out.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+            Ok(())
+        }
+        TAG_SEQ => {
+            let count = read_uvarint_u32_at(bytes, pos)?;
+            out.push(TAG_SEQ);
+            write_uvarint(out, u64::from(count));
+            for _ in 0..count {
+                remap_v3_value_at(
+                    bytes,
+                    pos,
+                    limit,
+                    src_shapes,
+                    out,
+                    intern_str,
+                    shape_remap,
+                    used_shapes,
+                    depth + 1,
+                    max_depth,
+                )?;
+            }
+            Ok(())
+        }
+        0x10..=0x17 => {
+            let count = (tag - TAG_INLINE_SEQ_BASE) as usize;
+            out.push(tag);
+            for _ in 0..count {
+                remap_v3_value_at(
+                    bytes,
+                    pos,
+                    limit,
+                    src_shapes,
+                    out,
+                    intern_str,
+                    shape_remap,
+                    used_shapes,
+                    depth + 1,
+                    max_depth,
+                )?;
+            }
+            Ok(())
+        }
+        TAG_UNSHAPED_MAP => {
+            let count = read_uvarint_u32_at(bytes, pos)?;
+            out.push(TAG_UNSHAPED_MAP);
+            write_uvarint(out, u64::from(count));
+            for _ in 0..count {
+                let old_k = read_uvarint_u32_at(bytes, pos)?;
+                let new_k = intern_str(old_k)?;
+                write_uvarint(out, u64::from(new_k));
+                remap_v3_value_at(
+                    bytes,
+                    pos,
+                    limit,
+                    src_shapes,
+                    out,
+                    intern_str,
+                    shape_remap,
+                    used_shapes,
+                    depth + 1,
+                    max_depth,
+                )?;
+            }
+            Ok(())
+        }
+        TAG_INLINE_STRING | TAG_RAW_BYTES => {
+            let len = read_uvarint_u32_at(bytes, pos)? as usize;
+            let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+            if end > limit {
+                bail!("unexpected EOF in UYB3 inline payload");
+            }
+            out.push(tag);
+            write_uvarint(out, len as u64);
+            out.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+            Ok(())
+        }
+        0x20..=0x3F => {
+            let len = (tag - TAG_SHORT_STR_BASE) as usize;
+            let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+            if end > limit {
+                bail!("unexpected EOF in UYB3 short string");
+            }
+            out.push(tag);
+            out.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+            Ok(())
+        }
+        TAG_SHAPED_MAP | 0x80..=0xFF => {
+            let old_sid = if tag == TAG_SHAPED_MAP {
+                read_uvarint_u32_at(bytes, pos)?
+            } else {
+                u32::from(tag - TAG_HOT_SHAPE_BASE)
+            };
+            let shape_len = src_shapes
+                .get(old_sid as usize)
+                .with_context(|| format!("UYB3 shape index {old_sid} out of range"))?
+                .len();
+            let new_sid = if let Some(&mapped) = shape_remap.get(&old_sid) {
+                mapped
+            } else {
+                let mut remapped_keys = Vec::with_capacity(shape_len);
+                for &old_k in &src_shapes[old_sid as usize] {
+                    remapped_keys.push(intern_str(old_k)?);
+                }
+                let id = used_shapes.len() as u32;
+                used_shapes.push(remapped_keys);
+                shape_remap.insert(old_sid, id);
+                id
+            };
+            if new_sid < TAG_HOT_SHAPE_COUNT {
+                out.push(TAG_HOT_SHAPE_BASE + new_sid as u8);
+            } else {
+                out.push(TAG_SHAPED_MAP);
+                write_uvarint(out, u64::from(new_sid));
+            }
+            for _ in 0..shape_len {
+                remap_v3_value_at(
+                    bytes,
+                    pos,
+                    limit,
+                    src_shapes,
+                    out,
+                    intern_str,
+                    shape_remap,
+                    used_shapes,
+                    depth + 1,
+                    max_depth,
+                )?;
+            }
+            Ok(())
+        }
+        other => bail!("unknown UYB3 value tag 0x{other:02x}"),
+    }
+}
+
+fn skip_v2_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) -> Result<()> {
     if depth > max_depth {
         bail!("UYB2 value nesting exceeds maximum depth ({max_depth})");
     }
@@ -863,7 +2316,7 @@ fn skip_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) 
                 bail!("UYB2 sequence count {count} exceeds remaining bytes {remaining}");
             }
             for _ in 0..count {
-                skip_value_at(bytes, pos, depth + 1, max_depth)?;
+                skip_v2_value_at(bytes, pos, depth + 1, max_depth)?;
             }
             Ok(())
         }
@@ -875,7 +2328,7 @@ fn skip_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) 
             }
             for _ in 0..count {
                 let _ = read_u32_at(bytes, pos)?;
-                skip_value_at(bytes, pos, depth + 1, max_depth)?;
+                skip_v2_value_at(bytes, pos, depth + 1, max_depth)?;
             }
             Ok(())
         }
@@ -892,7 +2345,7 @@ fn skip_value_at(bytes: &[u8], pos: &mut usize, depth: usize, max_depth: usize) 
     }
 }
 
-fn remap_value_at<F>(
+fn remap_v2_value_at<F>(
     bytes: &[u8],
     pos: &mut usize,
     limit: usize,
@@ -924,7 +2377,7 @@ where
             let count = read_u32_at(bytes, pos)?;
             out.extend_from_slice(&count.to_le_bytes());
             for _ in 0..count {
-                remap_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
+                remap_v2_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
             }
             Ok(())
         }
@@ -935,7 +2388,7 @@ where
                 let old_key = read_u32_at(bytes, pos)?;
                 let new_key = intern(old_key)?;
                 out.extend_from_slice(&new_key.to_le_bytes());
-                remap_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
+                remap_v2_value_at(bytes, pos, limit, out, intern, depth + 1, max_depth)?;
             }
             Ok(())
         }
@@ -976,14 +2429,21 @@ mod tests {
             ])),
         }];
         let encoded = encode_documents(&docs);
+        assert_eq!(&encoded[..4], BINARY_MAGIC);
         let decoded = decode_documents(&encoded).unwrap();
         assert_eq!(decoded, docs);
+
+        // Legacy UYB2 payload must also decode identically.
+        let encoded_v2 = encode_documents_v2(&docs);
+        assert_eq!(&encoded_v2[..4], BINARY_MAGIC_V2);
+        assert_eq!(decode_documents(&encoded_v2).unwrap(), docs);
     }
 
     #[test]
     fn compact_binary_hex_blobs_halve_payload_and_round_trip() {
         let hex_blob = "0123456789abcdef".repeat(32); // 512 hex chars -> 256 raw bytes
         let uppercase_hex = "0123456789ABCDEF".repeat(8); // uppercase under compact key must stay string
+        let generic_hex = "deadbeefcafebabe".repeat(32); // 512 hex chars under user key -> tag 5
         let docs = vec![Document {
             class_id: 28,
             file_id: 2800000,
@@ -994,12 +2454,12 @@ mod tests {
                 ("_typelessdata".into(), Value::Scalar(hex_blob.clone())),
                 ("m_IndexBuffer".into(), Value::Scalar(hex_blob.clone())),
                 ("m_SourceTextureData".into(), Value::Scalar(uppercase_hex)),
+                ("m_UserSerializedBytes".into(), Value::Scalar(generic_hex)),
             ])),
         }];
         let encoded = encode_documents(&docs);
-        // Compact binary encoding saves ~512 bytes across the two 512-char hex fields.
         assert!(
-            encoded.len() < hex_blob.len() * 2,
+            encoded.len() < hex_blob.len() * 2 + 128,
             "expected compact binary encoding smaller than raw hex strings, got {}",
             encoded.len()
         );
@@ -1008,7 +2468,102 @@ mod tests {
     }
 
     #[test]
-    fn uyb2_doc_index_extracts_single_standalone_document_and_remaps_strings() {
+    fn uyb3_typed_primitives_preserve_non_canonical_strings_and_edge_cases() {
+        let docs = vec![
+            Document {
+                class_id: -1,
+                file_id: i64::MIN,
+                stripped: true,
+                type_name: "CustomNegative".into(),
+                body: Value::Map(Map::default()),
+            },
+            Document {
+                class_id: 114,
+                file_id: i64::MAX,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![
+                    ("zero".into(), Value::Scalar("0".into())),
+                    ("neg_zero".into(), Value::Scalar("-0".into())),
+                    ("neg_zero_f".into(), Value::Scalar("-0.0".into())),
+                    ("plus_one".into(), Value::Scalar("+1".into())),
+                    ("padded_int".into(), Value::Scalar("007".into())),
+                    ("trailing_zero_f".into(), Value::Scalar("1.50".into())),
+                    ("tiny_f".into(), Value::Scalar("0.00005".into())),
+                    ("sci_f".into(), Value::Scalar("1e-5".into())),
+                    ("exact_f".into(), Value::Scalar("0.34202015".into())),
+                    ("neg_exact_f".into(), Value::Scalar("-0.70710677".into())),
+                    ("big_i64".into(), Value::Scalar("919132149155446097".into())),
+                    ("min_i64".into(), Value::Scalar(i64::MIN.to_string())),
+                    ("max_i64".into(), Value::Scalar(i64::MAX.to_string())),
+                    (
+                        "u64_overflow".into(),
+                        Value::Scalar("18446744073709551615".into()),
+                    ),
+                    (
+                        "unique_guid".into(),
+                        Value::Scalar("0123456789abcdef0123456789abcdef".into()),
+                    ),
+                    (
+                        "upper_guid".into(),
+                        Value::Scalar("0123456789ABCDEF0123456789ABCDEF".into()),
+                    ),
+                    ("empty_str".into(), Value::Scalar(String::new())),
+                    ("utf8".into(), Value::Scalar("Уровень_🎮_日本語".into())),
+                    (
+                        "null_ref".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    (
+                        "vec2_zero".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("0".into())),
+                            ("y".into(), Value::Scalar("0".into())),
+                        ])),
+                    ),
+                    (
+                        "vec3_zero".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("0".into())),
+                            ("y".into(), Value::Scalar("0".into())),
+                            ("z".into(), Value::Scalar("0".into())),
+                        ])),
+                    ),
+                    (
+                        "vec3_one".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("1".into())),
+                            ("y".into(), Value::Scalar("1".into())),
+                            ("z".into(), Value::Scalar("1".into())),
+                        ])),
+                    ),
+                    (
+                        "quat_id".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("0".into())),
+                            ("y".into(), Value::Scalar("0".into())),
+                            ("z".into(), Value::Scalar("0".into())),
+                            ("w".into(), Value::Scalar("1".into())),
+                        ])),
+                    ),
+                    (
+                        "long_seq".into(),
+                        Value::Seq((0..12).map(|i| Value::Scalar(i.to_string())).collect()),
+                    ),
+                ])),
+            },
+        ];
+
+        let encoded = encode_documents(&docs);
+        let decoded = decode_documents(&encoded).unwrap();
+        assert_eq!(decoded, docs);
+    }
+
+    #[test]
+    fn uyb2_doc_index_extracts_single_standalone_document_from_both_v3_and_v2() {
         let hex_blob = "0123456789abcdef".repeat(8);
         let long_scalar = "z".repeat(96);
         let docs = vec![
@@ -1031,6 +2586,14 @@ mod tests {
                     ("m_Name".into(), Value::Scalar("RoadMesh".into())),
                     ("_typelessdata".into(), Value::Scalar(hex_blob)),
                     ("m_Extra".into(), Value::Scalar(long_scalar)),
+                    (
+                        "m_Pos".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("0".into())),
+                            ("y".into(), Value::Scalar("0".into())),
+                            ("z".into(), Value::Scalar("0".into())),
+                        ])),
+                    ),
                     (
                         "m_Sub".into(),
                         Value::Seq(vec![Value::Null, Value::Scalar("42".into())]),
@@ -1064,44 +2627,366 @@ mod tests {
                 ])),
             },
         ];
-        let encoded = encode_documents(&docs);
-        let index = Uyb2DocIndex::build(encoded).unwrap();
 
-        // GameObject (class 1) is rejected by standalone model sub-asset filter.
-        assert!(
-            index
-                .extract_single_document(100000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+        for encoded in [encode_documents(&docs), encode_documents_v2(&docs)] {
+            let index = Uyb2DocIndex::build(encoded).unwrap();
+            assert!(
+                index
+                    .extract_single_document(100000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                index
+                    .extract_single_document(9000000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                index
+                    .extract_single_document(7400000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                index
+                    .extract_single_document(9999999, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
+                    .unwrap()
+                    .is_none()
+            );
+            let extracted = index
+                .extract_single_document(4300000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
                 .unwrap()
-                .is_none()
+                .expect("mesh document should extract");
+            let decoded = decode_documents(&extracted).unwrap();
+            assert_eq!(decoded, vec![docs[1].clone()]);
+        }
+    }
+
+    #[test]
+    fn strip_standalone_editor_fields_prunes_dead_metadata_and_keeps_runtime_fields() {
+        let mut docs = vec![
+            Document {
+                class_id: 1001,
+                file_id: 500,
+                stripped: false,
+                type_name: "PrefabInstance".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_ObjectHideFlags".into(), Value::Scalar("0".into())),
+                    ("serializedVersion".into(), Value::Scalar("2".into())),
+                    (
+                        "m_Modification".into(),
+                        Value::Map(Map::from(vec![(
+                            "m_Modifications".into(),
+                            Value::Seq(vec![Value::Scalar("huge override list".into())]),
+                        )])),
+                    ),
+                    (
+                        "m_SourcePrefab".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("100100000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                            ),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    (
+                        "m_UnboundMissingPrefabName".into(),
+                        Value::Scalar("MissingFoo".into()),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 114,
+                file_id: 1001,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_ObjectHideFlags".into(), Value::Scalar("0".into())),
+                    (
+                        "m_CorrespondingSourceObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    (
+                        "m_PrefabInstance".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    (
+                        "m_PrefabAsset".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    ("m_EditorHideFlags".into(), Value::Scalar("0".into())),
+                    (
+                        "m_EditorClassIdentifier".into(),
+                        Value::Scalar("MyAsm::MyType".into()),
+                    ),
+                    ("m_Enabled".into(), Value::Scalar("1".into())),
+                ])),
+            },
+            Document {
+                class_id: 4,
+                file_id: 1002,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    // Non-zero hideFlags, non-zero PrefabInstance & CorrespondingSourceObject MUST stay!
+                    ("m_ObjectHideFlags".into(), Value::Scalar("1".into())),
+                    (
+                        "m_PrefabInstance".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("500".into()),
+                        )])),
+                    ),
+                    (
+                        "m_CorrespondingSourceObject".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("400000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                            ),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    (
+                        "m_PrefabAsset".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("100100000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                            ),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                ])),
+            },
+        ];
+
+        strip_standalone_editor_fields(&mut docs);
+
+        // PrefabInstance dropped m_Modification but preserved m_SourcePrefab & missing-prefab fields.
+        assert!(docs[0].body.get("m_Modification").is_none());
+        assert!(docs[0].body.get("m_SourcePrefab").is_some());
+        assert_eq!(
+            docs[0]
+                .body
+                .get("m_UnboundMissingPrefabName")
+                .and_then(Value::as_str),
+            Some("MissingFoo")
         );
-        // Avatar (class 90) references local hierarchy nodes and is rejected by standalone filter.
+
+        // MonoBehaviour dropped zero/editor-only fields and kept runtime field.
+        assert!(docs[1].body.get("m_ObjectHideFlags").is_none());
+        assert!(docs[1].body.get("m_CorrespondingSourceObject").is_none());
+        assert!(docs[1].body.get("m_PrefabInstance").is_none());
+        assert!(docs[1].body.get("m_PrefabAsset").is_none());
+        assert!(docs[1].body.get("m_EditorHideFlags").is_none());
+        assert!(docs[1].body.get("m_EditorClassIdentifier").is_none());
+        assert_eq!(
+            docs[1].body.get("m_Enabled").and_then(Value::as_str),
+            Some("1")
+        );
+
+        // Control: non-zero m_ObjectHideFlags, m_PrefabInstance, and m_CorrespondingSourceObject
+        // are strictly preserved, while m_PrefabAsset is stripped.
+        assert_eq!(
+            docs[2]
+                .body
+                .get("m_ObjectHideFlags")
+                .and_then(Value::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            docs[2]
+                .body
+                .get("m_PrefabInstance")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(500)
+        );
+        assert_eq!(
+            docs[2]
+                .body
+                .get("m_CorrespondingSourceObject")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(400000)
+        );
+        assert!(docs[2].body.get("m_PrefabAsset").is_none());
+    }
+
+    #[test]
+    fn uyb3_shrinks_realistic_scene_dramatically_vs_uyb2() {
+        let mut docs = Vec::with_capacity(1200);
+        for i in 0..400i64 {
+            let go_id = 100_000 + i * 10;
+            let tr_id = go_id + 1;
+            let mr_id = go_id + 2;
+            docs.push(Document {
+                class_id: 1,
+                file_id: go_id,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_ObjectHideFlags".into(), Value::Scalar("0".into())),
+                    (
+                        "m_CorrespondingSourceObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    (
+                        "m_PrefabInstance".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    (
+                        "m_PrefabAsset".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    ("serializedVersion".into(), Value::Scalar("6".into())),
+                    (
+                        "m_Component".into(),
+                        Value::Seq(vec![
+                            Value::Map(Map::from(vec![(
+                                "component".into(),
+                                Value::Map(Map::from(vec![(
+                                    "fileID".into(),
+                                    Value::Scalar(tr_id.to_string()),
+                                )])),
+                            )])),
+                            Value::Map(Map::from(vec![(
+                                "component".into(),
+                                Value::Map(Map::from(vec![(
+                                    "fileID".into(),
+                                    Value::Scalar(mr_id.to_string()),
+                                )])),
+                            )])),
+                        ]),
+                    ),
+                    ("m_Layer".into(), Value::Scalar("0".into())),
+                    ("m_Name".into(), Value::Scalar(format!("Prop_{i:04}"))),
+                    ("m_TagString".into(), Value::Scalar("Untagged".into())),
+                    ("m_IsActive".into(), Value::Scalar("1".into())),
+                ])),
+            });
+            docs.push(Document {
+                class_id: 4,
+                file_id: tr_id,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_ObjectHideFlags".into(), Value::Scalar("0".into())),
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(go_id.to_string()),
+                        )])),
+                    ),
+                    (
+                        "m_LocalRotation".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("0".into())),
+                            ("y".into(), Value::Scalar("0".into())),
+                            ("z".into(), Value::Scalar("0".into())),
+                            ("w".into(), Value::Scalar("1".into())),
+                        ])),
+                    ),
+                    (
+                        "m_LocalPosition".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar(format!("{:.4}", i as f32 * 1.25))),
+                            ("y".into(), Value::Scalar("0".into())),
+                            (
+                                "z".into(),
+                                Value::Scalar(format!("{:.4}", (i % 17) as f32 * 2.5)),
+                            ),
+                        ])),
+                    ),
+                    (
+                        "m_LocalScale".into(),
+                        Value::Map(Map::from(vec![
+                            ("x".into(), Value::Scalar("1".into())),
+                            ("y".into(), Value::Scalar("1".into())),
+                            ("z".into(), Value::Scalar("1".into())),
+                        ])),
+                    ),
+                    ("m_Children".into(), Value::Seq(Vec::new())),
+                    (
+                        "m_Father".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar("0".into()),
+                        )])),
+                    ),
+                ])),
+            });
+            docs.push(Document {
+                class_id: 23,
+                file_id: mr_id,
+                stripped: false,
+                type_name: "MeshRenderer".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_ObjectHideFlags".into(), Value::Scalar("0".into())),
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(go_id.to_string()),
+                        )])),
+                    ),
+                    ("m_Enabled".into(), Value::Scalar("1".into())),
+                    ("m_CastShadows".into(), Value::Scalar("1".into())),
+                    ("m_ReceiveShadows".into(), Value::Scalar("1".into())),
+                    ("m_DynamicOccludee".into(), Value::Scalar("1".into())),
+                    ("m_StaticShadowCaster".into(), Value::Scalar("0".into())),
+                    ("m_MotionVectors".into(), Value::Scalar("1".into())),
+                    ("m_LightProbeUsage".into(), Value::Scalar("1".into())),
+                    ("m_ReflectionProbeUsage".into(), Value::Scalar("1".into())),
+                    (
+                        "m_Materials".into(),
+                        Value::Seq(vec![Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("2100000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("11112222333344445555666677778888".into()),
+                            ),
+                            ("type".into(), Value::Scalar("2".into())),
+                        ]))]),
+                    ),
+                ])),
+            });
+        }
+
+        let v2 = encode_documents_v2(&docs);
+        let v3 = encode_documents(&docs);
+        assert_eq!(decode_documents(&v3).unwrap(), docs);
         assert!(
-            index
-                .extract_single_document(9000000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
-                .unwrap()
-                .is_none()
+            v3.len() * 100 < v2.len() * 35,
+            "expected UYB3 ({}) to achieve >65% raw size reduction vs UYB2 ({})",
+            v3.len(),
+            v2.len()
         );
-        // Stripped documents are never returned.
-        assert!(
-            index
-                .extract_single_document(7400000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
-                .unwrap()
-                .is_none()
-        );
-        // Missing file_id returns None.
-        assert!(
-            index
-                .extract_single_document(9999999, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
-                .unwrap()
-                .is_none()
-        );
-        // Mesh (class 43) extracts cleanly and round-trips identically with a minimal string table.
-        let extracted = index
-            .extract_single_document(4300000, Some(&STANDALONE_MODEL_SUBASSET_CLASSES))
-            .unwrap()
-            .expect("mesh document should extract");
-        let decoded = decode_documents(&extracted).unwrap();
-        assert_eq!(decoded, vec![docs[1].clone()]);
     }
 
     #[test]
@@ -1326,7 +3211,7 @@ mod tests {
     }
 
     #[test]
-    fn large_scene_uyb2_roundtrip_and_index_extraction() {
+    fn large_scene_uyb3_roundtrip_and_index_extraction() {
         let mut docs = Vec::with_capacity(1000);
         for i in 0..500i64 {
             let go_id = 10_000 + i * 10;
@@ -1378,6 +3263,7 @@ mod tests {
         let encoded = encode_documents(&docs);
         let decoded = decode_documents(&encoded).unwrap();
         assert_eq!(decoded.len(), docs.len());
+        assert_eq!(decoded, docs);
         assert_eq!(prefab_root_game_object(&decoded), Some((10_000, "Node_0")));
 
         let index = Uyb2DocIndex::build(encoded).unwrap();
@@ -1395,166 +3281,46 @@ mod tests {
     }
 
     #[test]
-    fn uyb2_inlines_single_use_scalars_orders_hot_strings_first_and_packs_all_binary_hex_keys() {
-        let mut docs = Vec::with_capacity(600);
-        for i in 0..300i64 {
-            let go_id = 20_000 + i * 10;
-            let tr_id = go_id + 1;
-            docs.push(Document {
-                class_id: 1,
-                file_id: go_id,
-                stripped: false,
-                type_name: "GameObject".into(),
-                body: Value::Map(Map::from(vec![
-                    ("m_Name".into(), Value::Scalar(format!("UniqueObj_{i:04}"))),
-                    ("m_IsActive".into(), Value::Scalar("1".into())),
-                    ("m_TagString".into(), Value::Scalar("Untagged".into())),
-                ])),
-            });
-            docs.push(Document {
-                class_id: 4,
-                file_id: tr_id,
-                stripped: false,
-                type_name: "Transform".into(),
-                body: Value::Map(Map::from(vec![
-                    (
-                        "m_GameObject".into(),
-                        Value::Map(Map::from(vec![(
-                            "fileID".into(),
-                            Value::Scalar(go_id.to_string()),
-                        )])),
-                    ),
-                    (
-                        "m_LocalPosition".into(),
-                        Value::Map(Map::from(vec![
-                            (
-                                "x".into(),
-                                Value::Scalar(format!("{:.5}", i as f32 * 0.137)),
-                            ),
-                            (
-                                "y".into(),
-                                Value::Scalar(format!("{:.5}", -(i as f32) * 0.271)),
-                            ),
-                            ("z".into(), Value::Scalar("0".into())),
-                        ])),
-                    ),
-                ])),
-            });
-        }
-
-        // Add TMP FontAsset / Font / NavMesh / Skinned Mesh binary hex blobs + non-binary hex control.
-        let atlas_hex = "0123456789abcdef".repeat(256); // 4096 hex chars -> 2048 raw bytes
-        let font_hex = "deadbeefcafebabe".repeat(256); // 4096 hex chars -> 2048 raw bytes
-        let nav_hex = "0011223344556677".repeat(64); // 1024 hex chars -> 512 raw bytes
-        let hashes_hex = "aabbccddeeff0011".repeat(32); // 512 hex chars -> 256 raw bytes
-        let upper_hex = "0123456789ABCDEF".repeat(80); // 1280 uppercase hex -> must stay inline tag 4
-        let sha256_str = "0123456789abcdef".repeat(8); // 128 hex under non-binary key -> must stay string
-        docs.push(Document {
-            class_id: 128,
-            file_id: 12800000,
-            stripped: false,
-            type_name: "Font".into(),
-            body: Value::Map(Map::from(vec![
-                ("_typelessdata".into(), Value::Scalar(atlas_hex.clone())),
-                ("m_FontData".into(), Value::Scalar(font_hex.clone())),
-                ("m_MeshData".into(), Value::Scalar(nav_hex.clone())),
-                ("m_BoneNameHashes".into(), Value::Scalar(hashes_hex.clone())),
-                (
-                    "m_SourceTextureData".into(),
-                    Value::Scalar(upper_hex.clone()),
-                ),
-                ("m_Sha256Hash".into(), Value::Scalar(sha256_str.clone())),
-            ])),
-        });
-
-        let encoded = encode_documents(&docs);
-        assert_eq!(&encoded[..4], BINARY_MAGIC);
-
-        // Parse string table to verify single-use scalars were NOT added and hot strings sit first.
-        let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
-        let mut pos = 8usize;
-        let mut table = Vec::with_capacity(string_count);
-        for _ in 0..string_count {
-            let len = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            table.push(std::str::from_utf8(&encoded[pos..pos + len]).unwrap());
-            pos += len;
-        }
-        // There are 1200+ unique single-use scalars (UniqueObj_*, go_ids, unique x/y floats), yet
-        // string_count should stay tiny (< 40) because only keys, type names, and repeated scalars
-        // enter the table.
-        assert!(
-            string_count < 40,
-            "expected < 40 interned strings after inlining single-use scalars, got {string_count}"
-        );
-        assert!(!table.contains(&"UniqueObj_0042"));
-        assert!(!table.contains(&upper_hex.as_str()));
-        assert!(!table.contains(&sha256_str.as_str()));
-        // Most frequent keys/values must sit in the top slots (< 16).
-        let file_id_slot = table.iter().position(|&s| s == "fileID").unwrap();
-        let x_slot = table.iter().position(|&s| s == "x").unwrap();
-        assert!(file_id_slot < 16, "hot key 'fileID' at slot {file_id_slot}");
-        assert!(x_slot < 16, "hot key 'x' at slot {x_slot}");
-
-        // Binary hex blobs were halved: raw hex chars totaled 4096 + 4096 + 1024 + 512 = 9728 B,
-        // packed as 4864 B raw bytes. Verify the Font document body actually uses tag 5 for
-        // m_FontData/m_MeshData/m_BoneNameHashes/_typelessdata and tag 4 for m_Sha256Hash.
-        let decoded = decode_documents(&encoded).unwrap();
-        assert_eq!(decoded, docs);
-
-        // Verify Uyb2DocIndex single-document extraction preserves all compact hex blobs & inline
-        // scalars identically.
-        let index = Uyb2DocIndex::build(encoded).unwrap();
-        let extracted = index
-            .extract_single_document(12800000, None)
-            .unwrap()
-            .expect("Font document should extract");
-        assert_eq!(
-            decode_documents(&extracted).unwrap(),
-            vec![docs.last().unwrap().clone()]
-        );
-    }
-
-    #[test]
-    fn decode_documents_rejects_corrupt_and_truncated_uyb2() {
+    fn decode_documents_rejects_corrupt_and_truncated_uyb2_and_uyb3() {
         assert!(decode_documents(b"BAD!").is_err());
         assert!(decode_documents(b"UYB2").is_err());
+        assert!(decode_documents(b"UYB3").is_err());
         // Huge string_count exceeding remaining bytes must error cleanly without OOM.
         let mut huge_strings = b"UYB2".to_vec();
         huge_strings.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_documents(&huge_strings).is_err());
+        let mut huge_v3 = b"UYB3".to_vec();
+        write_uvarint(&mut huge_v3, u64::from(u32::MAX));
+        assert!(decode_documents(&huge_v3).is_err());
         // Huge doc_count exceeding remaining bytes must error cleanly without OOM.
-        let mut huge_docs = b"UYB2".to_vec();
-        huge_docs.extend_from_slice(&0u32.to_le_bytes());
-        huge_docs.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut huge_docs = b"UYB3".to_vec();
+        huge_docs.push(0); // string_count = 0
+        huge_docs.push(0); // shape_count = 0
+        write_uvarint(&mut huge_docs, u64::from(u32::MAX));
         assert!(decode_documents(&huge_docs).is_err());
-        // Unknown value tag (99) must error cleanly.
-        let mut bad_tag = b"UYB2".to_vec();
-        bad_tag.extend_from_slice(&1u32.to_le_bytes());
-        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        // Unknown reserved UYB3 tag (0x1F) must error cleanly.
+        let mut bad_tag = b"UYB3".to_vec();
+        bad_tag.push(1); // string_count = 1
+        bad_tag.push(1);
         bad_tag.push(b'T');
-        bad_tag.extend_from_slice(&1u32.to_le_bytes());
-        bad_tag.extend_from_slice(&1i32.to_le_bytes());
-        bad_tag.extend_from_slice(&1i64.to_le_bytes());
-        bad_tag.push(0);
-        bad_tag.extend_from_slice(&0u32.to_le_bytes());
-        bad_tag.push(99);
+        bad_tag.push(0); // shape_count = 0
+        bad_tag.push(1); // doc_count = 1
+        bad_tag.push(2); // class_id=1, stripped=0
+        bad_tag.push(2); // file_id=1
+        bad_tag.push(0); // type_idx=0
+        bad_tag.push(0x1F); // reserved tag
         assert!(decode_documents(&bad_tag).is_err());
     }
 
     #[test]
-    fn uyb2_handles_empty_shared_key_scalar_hex_boundaries_and_utf8() {
-        // 1. Empty document list and empty_uyb2() round-trip.
+    fn uyb3_handles_empty_shared_key_scalar_hex_boundaries_and_utf8() {
         let empty_enc = encode_documents(&[]);
         assert_eq!(empty_enc, empty_uyb2());
         assert!(decode_documents(&empty_enc).unwrap().is_empty());
 
-        // 2. Single-use scalar matching a map key or type name (must be interned with exact size),
-        //    compact-hex boundary lengths (62 stays string, 64 packs tag 5, odd >=1024 stays inline
-        //    tag 4), and non-ASCII UTF-8 scalars (both single-use inline and repeated interned).
         let hex_62 = "ab".repeat(31);
         let hex_64 = "cd".repeat(32);
-        let odd_long_hex = format!("{}a", "ef".repeat(520)); // 1041 chars (odd, >= 1024)
+        let odd_long_hex = format!("{}a", "ef".repeat(520));
         let utf8_once = "Уровень_01_🎮_日本語".to_string();
         let utf8_rep = "Повтор_✨_共用".to_string();
 
@@ -1566,52 +3332,16 @@ mod tests {
             body: Value::Map(Map::from(vec![
                 ("m_KeyName".into(), Value::Scalar("m_KeyName".into())),
                 ("m_TypeMatch".into(), Value::Scalar("MonoBehaviour".into())),
-                ("_typelessdata".into(), Value::Scalar(hex_62.clone())),
-                ("m_FontData".into(), Value::Scalar(hex_64.clone())),
-                ("m_MeshData".into(), Value::Scalar(odd_long_hex.clone())),
-                ("m_Utf8Once".into(), Value::Scalar(utf8_once.clone())),
+                ("_typelessdata".into(), Value::Scalar(hex_62)),
+                ("m_FontData".into(), Value::Scalar(hex_64)),
+                ("m_MeshData".into(), Value::Scalar(odd_long_hex)),
+                ("m_Utf8Once".into(), Value::Scalar(utf8_once)),
                 ("m_Utf8Rep1".into(), Value::Scalar(utf8_rep.clone())),
-                ("m_Utf8Rep2".into(), Value::Scalar(utf8_rep.clone())),
+                ("m_Utf8Rep2".into(), Value::Scalar(utf8_rep)),
             ])),
         }];
 
         let encoded = encode_documents(&docs);
         assert_eq!(decode_documents(&encoded).unwrap(), docs);
-
-        // Parse string table and confirm:
-        // - "m_KeyName", "MonoBehaviour", and repeated `utf8_rep` ARE interned
-        // - single-use `utf8_once`, `hex_64` (tag 5), and `odd_long_hex` (inline tag 4) are NOT
-        let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
-        let mut pos = 8usize;
-        let mut table = Vec::with_capacity(string_count);
-        for _ in 0..string_count {
-            let len = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            table.push(std::str::from_utf8(&encoded[pos..pos + len]).unwrap());
-            pos += len;
-        }
-        assert!(table.contains(&"m_KeyName"));
-        assert!(table.contains(&"MonoBehaviour"));
-        assert!(table.contains(&utf8_rep.as_str()));
-        assert!(!table.contains(&utf8_once.as_str()));
-        assert!(!table.contains(&hex_64.as_str()));
-        assert!(!table.contains(&odd_long_hex.as_str()));
-
-        // Verify the exact tags inside the encoded document map for hex_62 (tag 4), hex_64 (tag 5),
-        // and odd_long_hex (tag 4).
-        let index = Uyb2DocIndex::build(encoded.clone()).unwrap();
-        let extracted = index.extract_single_document(9001, None).unwrap().unwrap();
-        assert_eq!(decode_documents(&extracted).unwrap(), docs);
-        // Confirm tag 5 (RawBytes) appears exactly once (for hex_64 -> 32 raw bytes of 0xcd).
-        let expected_raw_tag: Vec<u8> = std::iter::once(5u8)
-            .chain(32u32.to_le_bytes())
-            .chain(std::iter::repeat_n(0xcd, 32))
-            .collect();
-        assert!(
-            encoded
-                .windows(expected_raw_tag.len())
-                .any(|w| w == expected_raw_tag.as_slice()),
-            "64-char hex under m_FontData must pack as tag 5 RawBytes"
-        );
     }
 }

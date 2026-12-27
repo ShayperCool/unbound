@@ -218,7 +218,9 @@ namespace Unbound.Runtime
                 {
                     // YBinary interns immutable scalar YNodes across a file; clone per leaf when
                     // coverage tracking is enabled so CoverageRead stays isolated per occurrence.
-                    child = new YNode { Kind = YKind.Scalar, Scalar = child.Scalar, CoverageOn = true };
+                    child = child.RawBytes is byte[] raw
+                        ? new YNode { Kind = YKind.Scalar, RawBytes = raw, CoverageOn = true }
+                        : new YNode { Kind = YKind.Scalar, Scalar = child.Scalar, CoverageOn = true };
                     children[i] = child;
                 }
                 else

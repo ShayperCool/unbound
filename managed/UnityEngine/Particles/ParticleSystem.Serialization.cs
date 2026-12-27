@@ -873,13 +873,13 @@ namespace UnityEngine
                 if (m_CustomVertexStreams)
                 {
                     m_VertexStreams.Clear();
-                    var hex = streams.Scalar;
+                    var hex = streams.AsString();
                     for (int i = 0; i + 1 < hex.Length; i += 2)
                         m_VertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
                 }
                 else
                 {
-                    m_SerializedVertexStreamsHex = streams.Scalar;
+                    m_SerializedVertexStreamsHex = streams.AsString();
                 }
             }
             m_CustomTrailStreams = body.Bool("m_UseCustomTrailVertexStreams");
@@ -889,13 +889,13 @@ namespace UnityEngine
                 if (m_CustomTrailStreams)
                 {
                     m_TrailVertexStreams.Clear();
-                    var hex = trailStreams.Scalar;
+                    var hex = trailStreams.AsString();
                     for (int i = 0; i + 1 < hex.Length; i += 2)
                         m_TrailVertexStreams.Add((ParticleSystemVertexStream)Convert.ToInt32(hex.Substring(i, 2), 16));
                 }
                 else
                 {
-                    m_SerializedTrailVertexStreamsHex = trailStreams.Scalar;
+                    m_SerializedTrailVertexStreamsHex = trailStreams.AsString();
                 }
             }
         }
