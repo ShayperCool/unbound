@@ -6448,21 +6448,23 @@ fn select_android_block_format(
     match fmt {
         UtexFormat::Etc2Rgb8 | UtexFormat::Etc2Rgba8 => aligned_4.then_some(fmt),
         // ASTC natively encodes partial edge blocks (including POT dimensions like 512/1024/2048
-        // for ASTC 6x6 / 5x5 / 10x10 / 12x12); `unbound-render`'s `resolve_block_packet` uploads
-        // directly when the GPU supports ASTC and dimensions are block-aligned, and safely decodes
-        // to exact logical (width, height) RGBA8 otherwise.
+        // for ASTC 5x5 / 6x6 / 10x10 / 12x12); `unbound-render`'s `resolve_block_packet` uploads
+        // ASTC natively for any positive `(width, height)` when `TEXTURE_COMPRESSION_ASTC` is
+        // supported, and safely software-decodes to exact logical `(width, height)` RGBA8 when
+        // ASTC hardware support is absent.
         _ => (aligned_4 || aligned_block).then_some(fmt),
     }
 }
 
-/// Selects a mobile block-compressed `.utex` format for non-block-aligned (NPOT) 2D textures
-/// (such as `Sprite`, `Gui`, and `nPOTScale: 0` textures with `textureCompression != 0`).
+/// Selects a mobile block-compressed `.utex` format for non-4-aligned / non-block-aligned (NPOT)
+/// 2D textures (such as `Sprite`, `Gui`, and `nPOTScale: 0` textures with `textureCompression != 0`).
 ///
-/// `unbound-render`'s `resolve_block_packet` checks `can_upload_blocks` (requiring
-/// `width % block_dim == 0 && height % block_dim == 0` and `TEXTURE_COMPRESSION_ASTC`/`ETC2`) and
-/// transparently decodes non-native compressed packets via `decode_blocks_mobile` to exact logical
-/// `(width, height)` RGBA8 before calling `wgpu::Device::create_texture`, preserving exact Sprite
-/// rects, PPU, and 9-slice borders.
+/// `unbound-render`'s `resolve_block_packet` checks `can_upload_blocks`: ASTC uploads natively for
+/// any positive `(width, height)` whenever `TEXTURE_COMPRESSION_ASTC` is supported (software-decoding
+/// via `decode_blocks_mobile` only when ASTC is absent), whereas ETC2 still requires 4×4-aligned
+/// dimensions (`width % 4 == 0 && height % 4 == 0` and `TEXTURE_COMPRESSION_ETC2`) and transparently
+/// software-decodes unaligned packets to exact logical `(width, height)` RGBA8 before calling
+/// `wgpu::Device::create_texture`, preserving exact Sprite rects, PPU, and 9-slice borders.
 fn select_android_npot_block_format(
     mode: AndroidTextureCompression,
     width: u32,
@@ -7011,9 +7013,41 @@ pub fn compress_android_textures_incremental(
                 if let Some((fmt, out_subs)) = encoded_blocks {
                     (fmt, out_subs)
                 } else {
+                    // Uncompressed `.utex` `Rgba8` uploads as 4-channel `Rgba8Unorm` without a
+                    // per-view swizzle. Apply Unity 6000.0's `SingleChannel` channel semantics
+                    // (`Alpha8` -> `[0, 0, 0, A]`, `R8` / `EAC_R` -> `[R, 0, 0, 255]`) in-place
+                    // unless an explicit multi-channel format overrides it.
+                    let single_channel_red = if job.meta.settings.texture_type
+                        == unbound_assets::texture::TextureType::SingleChannel
+                    {
+                        match job.meta.settings.explicit_format {
+                            Some(1) => Some(false),
+                            Some(41 | 63) => Some(true),
+                            None => Some(job.meta.settings.single_channel_component == 1),
+                            Some(_) => None,
+                        }
+                    } else {
+                        None
+                    };
                     let out_subs = flat_subs
                         .iter()
-                        .map(|&(mw, mh, _, d)| (mw, mh, d.to_vec()))
+                        .map(|&(mw, mh, _, d)| {
+                            let mut bytes = d.to_vec();
+                            if let Some(is_red) = single_channel_red {
+                                for px in bytes.chunks_exact_mut(4) {
+                                    if is_red {
+                                        px[1] = 0;
+                                        px[2] = 0;
+                                        px[3] = 255;
+                                    } else {
+                                        px[0] = 0;
+                                        px[1] = 0;
+                                        px[2] = 0;
+                                    }
+                                }
+                            }
+                            (mw, mh, bytes)
+                        })
                         .collect();
                     (UtexFormat::Rgba8, out_subs)
                 };
@@ -14752,7 +14786,16 @@ mod tests {
         );
 
         // Unsupported explicit EAC_R (41), Cookie, and unversioned legacy .meta -> uncompressed!
-        assert_uncompressed(&idx_astc, &src_astc, 14);
+        let eac_r_astc = read_utex(&idx_astc, &src_astc, 14);
+        assert_eq!(eac_r_astc.format, UtexFormat::Rgba8);
+        assert!(
+            eac_r_astc
+                .blocks()
+                .chunks_exact(4)
+                .all(|px| (184..=200).contains(&px[0]) && px[1] == 0 && px[2] == 0 && px[3] == 255),
+            "ExplicitEacR (ASTC pass) must emit [R, 0, 0, 255] Rgba8 pixels, got {:?}",
+            &eac_r_astc.blocks()[0..4]
+        );
         assert_uncompressed(&idx_astc, &src_astc, 15);
         assert_uncompressed(&idx_astc, &src_astc, 16);
         assert_eq!(
@@ -14770,12 +14813,40 @@ mod tests {
             UtexFormat::Etc2Rgb8,
             "ProjectSettings.asset switch 03000000 -> 02000000 must invalidate android-tex-cache"
         );
-        // SingleChannel Red & Alpha must stay lossless uncompressed Rgba8 under ETC2 (never ETC2)!
-        assert_uncompressed(&idx_etc2, &src_etc2, 8);
-        assert_uncompressed(&idx_etc2, &src_etc2, 9);
+        // SingleChannel Red & Alpha must stay lossless uncompressed Rgba8 under ETC2 (never ETC2)
+        // with Unity's single-channel swizzle applied (`[R, 0, 0, 255]` and `[0, 0, 0, A]`).
+        let sc_red_etc2 = read_utex(&idx_etc2, &src_etc2, 8);
+        assert_eq!(sc_red_etc2.format, UtexFormat::Rgba8);
+        assert!(
+            sc_red_etc2
+                .blocks()
+                .chunks_exact(4)
+                .all(|px| px == [210, 0, 0, 255]),
+            "SingleChannel Red (ETC2 fallback) must emit [210, 0, 0, 255], got {:?}",
+            &sc_red_etc2.blocks()[0..4]
+        );
+        let sc_alpha_etc2 = read_utex(&idx_etc2, &src_etc2, 9);
+        assert_eq!(sc_alpha_etc2.format, UtexFormat::Rgba8);
+        assert!(
+            sc_alpha_etc2
+                .blocks()
+                .chunks_exact(4)
+                .all(|px| px == [0, 0, 0, 175]),
+            "SingleChannel Alpha (ETC2 fallback) must emit [0, 0, 0, 175], got {:?}",
+            &sc_alpha_etc2.blocks()[0..4]
+        );
         // Cookie, unsupported EAC_R, mipmapped NPOT, and legacy unversioned stay uncompressed.
         assert_uncompressed(&idx_etc2, &src_etc2, 10);
-        assert_uncompressed(&idx_etc2, &src_etc2, 14);
+        let eac_r_etc2 = read_utex(&idx_etc2, &src_etc2, 14);
+        assert_eq!(eac_r_etc2.format, UtexFormat::Rgba8);
+        assert!(
+            eac_r_etc2
+                .blocks()
+                .chunks_exact(4)
+                .all(|px| (184..=200).contains(&px[0]) && px[1] == 0 && px[2] == 0 && px[3] == 255),
+            "ExplicitEacR (ETC2 pass) must emit [R, 0, 0, 255] Rgba8 pixels, got {:?}",
+            &eac_r_etc2.blocks()[0..4]
+        );
         assert_uncompressed(&idx_etc2, &src_etc2, 15);
         assert_uncompressed(&idx_etc2, &src_etc2, 16);
 
