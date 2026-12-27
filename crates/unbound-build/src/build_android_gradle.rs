@@ -7187,7 +7187,8 @@ android {
                 && UNITY_PLAYER_ACTIVITY_JAVA
                     .contains("mOverlayHost.onActivityConfigurationChanged()")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityInsetsChanged()")
-                && UNITY_PLAYER_ACTIVITY_JAVA.contains("nativeOnOverlayTouch("),
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("nativeOnOverlayTouch(")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("boolean isLaunchFullscreen()"),
             "UnityPlayerActivity.java must wire addContentView, findViewById, lifecycle, insets, and passthrough touches to OverlayWindowHost"
         );
 
@@ -7220,7 +7221,17 @@ android {
                 && OVERLAY_WINDOW_HOST_JAVA.contains("ColorDrawable")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("instanceof WebView")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("mContentContainer.layout(-offsetX, -offsetY")
-                && OVERLAY_WINDOW_HOST_JAVA.contains("catch (UnsatisfiedLinkError"),
+                && OVERLAY_WINDOW_HOST_JAVA.contains("catch (UnsatisfiedLinkError")
+                && OVERLAY_WINDOW_HOST_JAVA
+                    .contains("mMainHandler.postDelayed(mSyncWindowRunnable")
+                && OVERLAY_WINDOW_HOST_JAVA
+                    .contains("mDecorView.removeCallbacks(mSyncWindowRunnable)")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("PassthroughTouchTracker")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("mTouchTracker.cancelAll(")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("shouldStripSystemBarInsets(")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("boolean hadFocus = child.hasFocus()")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("child.requestFocus()")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("if (viewportChanged || offsetChanged)"),
             "OverlayWindowHost.java missing required sub-window, tight-bounds, inset, lifecycle, or passthrough safeguards"
         );
     }
@@ -7360,6 +7371,129 @@ public final class OverlayPolicyTest {
                 "visible text editor overlay must clear FLAG_NOT_FOCUSABLE");
         check((editorFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0,
                 "visible text editor overlay must remain touchable");
+
+        // 11. Bounded attach retry policy: capped exponential backoff (no 0ms spin-loop),
+        //     bounded at MAX_ATTACH_RETRIES, and resettable on attach/resume.
+        check(
+                OverlayWindowHost.computeAttachRetryDelayMs(-1) == -1L,
+                "negative attach retry attempt must stop retrying");
+        long[] expectedDelays = new long[] {16L, 32L, 64L, 128L, 256L, 256L, 256L, 256L};
+        OverlayWindowHost.AttachRetryState retryState = new OverlayWindowHost.AttachRetryState();
+        for (int i = 0; i < expectedDelays.length; i++) {
+            long delay = retryState.nextDelayMs();
+            check(
+                    delay == expectedDelays[i],
+                    "attach retry " + i + " expected " + expectedDelays[i] + "ms, got " + delay);
+        }
+        check(
+                retryState.getRetryCount() == OverlayWindowHost.MAX_ATTACH_RETRIES,
+                "attach retry count must reach MAX_ATTACH_RETRIES");
+        check(
+                retryState.nextDelayMs() == -1L && retryState.nextDelayMs() == -1L,
+                "attach retries past MAX_ATTACH_RETRIES must stop cleanly");
+        check(
+                retryState.getRetryCount() == OverlayWindowHost.MAX_ATTACH_RETRIES,
+                "attach retry count must remain capped at MAX_ATTACH_RETRIES");
+        retryState.reset();
+        check(
+                retryState.getRetryCount() == 0 && retryState.nextDelayMs() == 16L,
+                "attach retry reset must restore initial 16ms backoff");
+
+        // 12. Passthrough touch tracker: tracks active pointers, removes ended pointers,
+        //     and emits TouchPhase.Canceled (phase=4) for every remaining active pointer on
+        //     pause/detach without double-canceling.
+        final int[] emittedIds = new int[32];
+        final int[] emittedPhases = new int[32];
+        final float[] emittedX = new float[32];
+        final float[] emittedY = new float[32];
+        final int[] emittedW = new int[32];
+        final int[] emittedH = new int[32];
+        final int[] emittedCount = new int[1];
+        OverlayWindowHost.TouchSink recordingSink =
+                new OverlayWindowHost.TouchSink() {
+                    @Override
+                    public void emitTouch(
+                            int pointerId,
+                            int phase,
+                            float x,
+                            float y,
+                            int viewWidth,
+                            int viewHeight) {
+                        int idx = emittedCount[0]++;
+                        emittedIds[idx] = pointerId;
+                        emittedPhases[idx] = phase;
+                        emittedX[idx] = x;
+                        emittedY[idx] = y;
+                        emittedW[idx] = viewWidth;
+                        emittedH[idx] = viewHeight;
+                    }
+                };
+
+        OverlayWindowHost.PassthroughTouchTracker tracker =
+                new OverlayWindowHost.PassthroughTouchTracker();
+        tracker.onPointerDown(10, 100.0f, 200.0f, 1080, 2400);
+        tracker.onPointerDown(20, 300.0f, 400.0f, 1080, 2400);
+        tracker.onPointerMove(10, 110.5f, 215.25f, 1080, 2400);
+        tracker.onPointerMove(20, 320.5f, 430.75f, 1080, 2400);
+        check(tracker.getActiveCount() == 2, "two active pointers must be tracked");
+        tracker.onPointerUp(10);
+        check(tracker.getActiveCount() == 1, "ended pointer must be removed from tracker");
+
+        // Pause/detach while pointer 20 is still down must emit TouchPhase.Canceled (4) for 20 only.
+        tracker.cancelAll(recordingSink, 1080, 2400);
+        check(tracker.getActiveCount() == 0, "cancelAll must clear active pointer count");
+        check(emittedCount[0] == 1, "cancelAll must emit exactly one cancel event");
+        check(emittedIds[0] == 20, "canceled pointer id must be 20");
+        check(
+                emittedPhases[0] == OverlayWindowHost.PassthroughTouchTracker.PHASE_CANCELED
+                        && emittedPhases[0] == 4,
+                "cancelAll must emit TouchPhase.Canceled (4)");
+        check(
+                emittedX[0] == 320.5f && emittedY[0] == 430.75f,
+                "cancelAll must emit last tracked coordinates");
+        check(
+                emittedW[0] == 1080 && emittedH[0] == 2400,
+                "cancelAll must pass view dimensions");
+
+        // Second cancelAll (e.g. detachWindow followed by onDetachedFromWindow) must be a no-op.
+        tracker.cancelAll(recordingSink, 1080, 2400);
+        check(emittedCount[0] == 1, "repeated cancelAll must not emit duplicate cancels");
+
+        // Multi-pointer cancel preserves all remaining pointers and caps safely at MAX_POINTERS.
+        emittedCount[0] = 0;
+        for (int p = 0; p < OverlayWindowHost.PassthroughTouchTracker.MAX_POINTERS + 4; p++) {
+            tracker.onPointerDown(100 + p, p * 10.0f, p * 20.0f, 1080, 2400);
+        }
+        check(
+                tracker.getActiveCount() == OverlayWindowHost.PassthroughTouchTracker.MAX_POINTERS,
+                "tracker must cap active pointers at MAX_POINTERS without throwing");
+        tracker.cancelAll(recordingSink, 1080, 2400);
+        check(
+                emittedCount[0] == OverlayWindowHost.PassthroughTouchTracker.MAX_POINTERS
+                        && tracker.getActiveCount() == 0,
+                "cancelAll must emit TouchPhase.Canceled for all capped active pointers");
+        for (int i = 0; i < emittedCount[0]; i++) {
+            check(
+                    emittedIds[i] == 100 + i && emittedPhases[i] == 4,
+                    "each active pointer must receive TouchPhase.Canceled");
+        }
+
+        // Control: cleanly finished gesture (down -> move -> up) emits zero cancels on pause/detach.
+        emittedCount[0] = 0;
+        tracker.onPointerDown(7, 50.0f, 60.0f, 1080, 2400);
+        tracker.onPointerMove(7, 55.0f, 65.0f, 1080, 2400);
+        tracker.onPointerUp(7);
+        tracker.cancelAll(recordingSink, 1080, 2400);
+        check(emittedCount[0] == 0, "finished gesture must not emit stray cancels");
+
+        // 13. Inset policy: non-fullscreen activities already inset android.R.id.content, so
+        //     overlay dispatchApplyWindowInsets strips system bar insets to avoid double-insetting.
+        check(
+                !OverlayWindowHost.shouldStripSystemBarInsets(true),
+                "fullscreen activity must forward activity system bar insets");
+        check(
+                OverlayWindowHost.shouldStripSystemBarInsets(false),
+                "non-fullscreen activity must strip system bar insets to avoid double-insetting");
     }
 }
 "#,

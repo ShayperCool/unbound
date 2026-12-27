@@ -184,6 +184,11 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         nativeOnOverlayTouch(pointerId, phase, x, y, viewWidth, viewHeight);
     }
 
+    boolean isLaunchFullscreen() {
+        ensureDisplayMetaLoaded();
+        return mLaunchFullscreen;
+    }
+
     private boolean mDisplayMetaLoaded = false;
     private boolean mRenderOutsideSafeArea = true;
     private boolean mLaunchFullscreen = true;

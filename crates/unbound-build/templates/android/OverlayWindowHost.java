@@ -1,6 +1,7 @@
 package com.unity3d.player;
 
 import android.content.Context;
+import android.graphics.Insets;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
@@ -48,6 +49,129 @@ import java.util.ArrayList;
  * back to Unity's touch queue.
  */
 final class OverlayWindowHost {
+    static final int MAX_ATTACH_RETRIES = 8;
+    static final long ATTACH_RETRY_BASE_DELAY_MS = 16L;
+    static final long ATTACH_RETRY_MAX_DELAY_MS = 256L;
+
+    interface TouchSink {
+        void emitTouch(
+                int pointerId, int phase, float x, float y, int viewWidth, int viewHeight);
+    }
+
+    static final class AttachRetryState {
+        private int mRetryCount = 0;
+
+        long nextDelayMs() {
+            long delay = computeAttachRetryDelayMs(mRetryCount);
+            if (delay >= 0L) {
+                mRetryCount++;
+            }
+            return delay;
+        }
+
+        int getRetryCount() {
+            return mRetryCount;
+        }
+
+        void reset() {
+            mRetryCount = 0;
+        }
+    }
+
+    static final class PassthroughTouchTracker {
+        static final int MAX_POINTERS = 16;
+        static final int PHASE_BEGAN = 0;
+        static final int PHASE_MOVED = 1;
+        static final int PHASE_ENDED = 3;
+        static final int PHASE_CANCELED = 4;
+
+        private final int[] mPointerIds = new int[MAX_POINTERS];
+        private final float[] mLastX = new float[MAX_POINTERS];
+        private final float[] mLastY = new float[MAX_POINTERS];
+        private int mCount = 0;
+        private int mLastViewWidth = 1;
+        private int mLastViewHeight = 1;
+
+        int getActiveCount() {
+            return mCount;
+        }
+
+        void onPointerDown(int pointerId, float x, float y, int viewWidth, int viewHeight) {
+            mLastViewWidth = viewWidth;
+            mLastViewHeight = viewHeight;
+            int idx = indexOf(pointerId);
+            if (idx >= 0) {
+                mLastX[idx] = x;
+                mLastY[idx] = y;
+                return;
+            }
+            if (mCount < MAX_POINTERS) {
+                mPointerIds[mCount] = pointerId;
+                mLastX[mCount] = x;
+                mLastY[mCount] = y;
+                mCount++;
+            }
+        }
+
+        void onPointerMove(int pointerId, float x, float y, int viewWidth, int viewHeight) {
+            mLastViewWidth = viewWidth;
+            mLastViewHeight = viewHeight;
+            int idx = indexOf(pointerId);
+            if (idx >= 0) {
+                mLastX[idx] = x;
+                mLastY[idx] = y;
+            } else if (mCount < MAX_POINTERS) {
+                mPointerIds[mCount] = pointerId;
+                mLastX[mCount] = x;
+                mLastY[mCount] = y;
+                mCount++;
+            }
+        }
+
+        void onPointerUp(int pointerId) {
+            int idx = indexOf(pointerId);
+            if (idx >= 0) {
+                int last = mCount - 1;
+                for (int i = idx; i < last; i++) {
+                    mPointerIds[i] = mPointerIds[i + 1];
+                    mLastX[i] = mLastX[i + 1];
+                    mLastY[i] = mLastY[i + 1];
+                }
+                mCount = last;
+            }
+        }
+
+        void clear() {
+            mCount = 0;
+        }
+
+        void cancelAll(TouchSink sink, int viewWidth, int viewHeight) {
+            int vw = viewWidth > 0 ? viewWidth : mLastViewWidth;
+            int vh = viewHeight > 0 ? viewHeight : mLastViewHeight;
+            int count = mCount;
+            // Clear before emitting so re-entrant pause/detach callbacks cannot double-cancel.
+            mCount = 0;
+            for (int i = 0; i < count; i++) {
+                sink.emitTouch(
+                        mPointerIds[i],
+                        PHASE_CANCELED,
+                        mLastX[i],
+                        mLastY[i],
+                        vw,
+                        vh);
+            }
+        }
+
+        private int indexOf(int pointerId) {
+            for (int i = 0; i < mCount; i++) {
+                if (mPointerIds[i] == pointerId) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+    }
+
     private final UnityPlayerActivity mActivity;
     private final UnityPlayer mUnityPlayer;
     private final Handler mMainHandler;
@@ -55,6 +179,7 @@ final class OverlayWindowHost {
     private final OverlayContentContainer mContentContainer;
     private final WindowManager.LayoutParams mWindowParams;
     private final ArrayList<View> mInitialContentChildren = new ArrayList<View>();
+    private final AttachRetryState mAttachRetry = new AttachRetryState();
 
     private final Rect mTmpBounds = new Rect();
     private final Rect mAppliedBounds = new Rect();
@@ -85,6 +210,8 @@ final class OverlayWindowHost {
     private boolean mPaused = false;
     private boolean mDestroyed = false;
     private boolean mSyncScheduled = false;
+    private boolean mAttachRetryPending = false;
+    private boolean mDecorAttachFallbackPosted = false;
     private boolean mNativeOverlayTouchAvailable = true;
 
     private final Runnable mSyncWindowRunnable =
@@ -92,6 +219,8 @@ final class OverlayWindowHost {
                 @Override
                 public void run() {
                     mSyncScheduled = false;
+                    mAttachRetryPending = false;
+                    mDecorAttachFallbackPosted = false;
                     syncWindowLayout();
                 }
             };
@@ -254,9 +383,16 @@ final class OverlayWindowHost {
         if (mDestroyed || child == null || child.getParent() != contentView) {
             return;
         }
+        boolean hadFocus = child.hasFocus();
+        View focusedDescendant = hadFocus ? child.findFocus() : null;
         ViewGroup.LayoutParams lp = child.getLayoutParams();
         contentView.removeView(child);
         addOverlayView(child, lp);
+        if (hadFocus) {
+            if (focusedDescendant == null || !focusedDescendant.requestFocus()) {
+                child.requestFocus();
+            }
+        }
     }
 
     void addOverlayView(View view, ViewGroup.LayoutParams params) {
@@ -277,6 +413,12 @@ final class OverlayWindowHost {
 
     void onActivityAttachedToWindow() {
         mActivityAttached = true;
+        mAttachRetry.reset();
+        cancelPendingAttachRetry();
+        if (mDecorAttachFallbackPosted && mDecorView != null) {
+            mDecorView.removeCallbacks(mSyncWindowRunnable);
+            mDecorAttachFallbackPosted = false;
+        }
         refreshViewportMetrics();
         scheduleSync();
     }
@@ -288,6 +430,8 @@ final class OverlayWindowHost {
 
     void onActivityResumed() {
         mPaused = false;
+        mAttachRetry.reset();
+        cancelPendingAttachRetry();
         refreshViewportMetrics();
         if (mWindowAttached) {
             mOverlayRoot.setVisibility(View.VISIBLE);
@@ -297,6 +441,7 @@ final class OverlayWindowHost {
 
     void onActivityPaused() {
         mPaused = true;
+        cancelPendingAttachRetry();
         mOverlayRoot.resetPassthroughGesture();
         if (mWindowAttached) {
             mOverlayRoot.setVisibility(View.GONE);
@@ -345,6 +490,11 @@ final class OverlayWindowHost {
     void onActivityDestroyed() {
         mDestroyed = true;
         mActivityAttached = false;
+        mSyncScheduled = false;
+        mAttachRetryPending = false;
+        mDecorAttachFallbackPosted = false;
+        mAttachRetry.reset();
+        mMainHandler.removeCallbacks(mSyncWindowRunnable);
         mMainHandler.removeCallbacksAndMessages(null);
         if (mUnityPlayer != null) {
             mUnityPlayer.setOverlayChangeObserver(null);
@@ -354,7 +504,14 @@ final class OverlayWindowHost {
             mActivityContentView.removeOnLayoutChangeListener(mActivityLayoutChangeListener);
         }
         if (mDecorView != null) {
+            mDecorView.removeCallbacks(mSyncWindowRunnable);
             mDecorView.removeOnLayoutChangeListener(mActivityLayoutChangeListener);
+        } else {
+            Window window = mActivity.getWindow();
+            View decor = window != null ? window.getDecorView() : null;
+            if (decor != null) {
+                decor.removeCallbacks(mSyncWindowRunnable);
+            }
         }
         detachWindow();
         mInitialContentChildren.clear();
@@ -475,7 +632,7 @@ final class OverlayWindowHost {
             mOverlayRoot.setVisibility(View.VISIBLE);
         }
 
-        refreshViewportMetrics();
+        boolean viewportChanged = refreshViewportMetrics();
         computeTargetBounds(mTmpBounds, mTmpNeedsFocus);
         boolean empty = mTmpBounds.isEmpty();
         boolean needsFocus = !empty && mTmpNeedsFocus[0];
@@ -495,7 +652,7 @@ final class OverlayWindowHost {
         mAppliedBounds.set(mTmpBounds);
 
         applyWindowLayout(targetX, targetY, targetW, targetH, flags, false);
-        if (offsetChanged) {
+        if (viewportChanged || offsetChanged) {
             mOverlayRoot.requestLayout();
         }
     }
@@ -509,12 +666,20 @@ final class OverlayWindowHost {
         }
         Window window = mActivity.getWindow();
         View decor = window != null ? window.getDecorView() : null;
+        if (decor != null && mDecorView == null) {
+            mDecorView = decor;
+        }
         IBinder token = decor != null ? decor.getWindowToken() : null;
         boolean attached = mActivityAttached || (decor != null && decor.isAttachedToWindow());
-        if (token == null || !attached) {
-            if (decor != null) {
+        if (!attached) {
+            if (decor != null && !mDecorAttachFallbackPosted) {
+                mDecorAttachFallbackPosted = true;
                 decor.post(mSyncWindowRunnable);
             }
+            return;
+        }
+        if (token == null) {
+            scheduleAttachRetry();
             return;
         }
         WindowManager wm = mActivity.getWindowManager();
@@ -533,6 +698,7 @@ final class OverlayWindowHost {
         mWindowParams.flags = computeWindowFlags(true, false);
         try {
             wm.addView(mOverlayRoot, mWindowParams);
+            mAttachRetry.reset();
             mWindowAttached = true;
             mCurrentBoundsEmpty = true;
             mAppliedBounds.setEmpty();
@@ -546,11 +712,47 @@ final class OverlayWindowHost {
             mOverlayRoot.requestLayout();
             scheduleSync();
         } catch (WindowManager.BadTokenException ignored) {
-            if (!mDestroyed && !mActivity.isFinishing() && !mActivity.isDestroyed()) {
-                decor.post(mSyncWindowRunnable);
-            }
+            scheduleAttachRetry();
         } catch (Throwable ignored) {
         }
+    }
+
+    private void scheduleAttachRetry() {
+        if (mDestroyed || mPaused || mAttachRetryPending) {
+            return;
+        }
+        if (mActivity.isFinishing() || mActivity.isDestroyed()) {
+            return;
+        }
+        long delayMs = mAttachRetry.nextDelayMs();
+        if (delayMs < 0L) {
+            return;
+        }
+        mAttachRetryPending = true;
+        mSyncScheduled = true;
+        mMainHandler.postDelayed(mSyncWindowRunnable, delayMs);
+    }
+
+    private void cancelPendingAttachRetry() {
+        if (mAttachRetryPending) {
+            mMainHandler.removeCallbacks(mSyncWindowRunnable);
+            mAttachRetryPending = false;
+            mSyncScheduled = false;
+        }
+    }
+
+    /**
+     * Returns the backoff delay in milliseconds for a transient window-attach failure
+     * ({@code BadTokenException} or null window token while attached), or {@code -1L} once
+     * {@link #MAX_ATTACH_RETRIES} retries have been exhausted.
+     */
+    static long computeAttachRetryDelayMs(int retryAttempt) {
+        if (retryAttempt < 0 || retryAttempt >= MAX_ATTACH_RETRIES) {
+            return -1L;
+        }
+        int shift = Math.min(retryAttempt, 4);
+        long delay = ATTACH_RETRY_BASE_DELAY_MS << shift;
+        return Math.min(delay, ATTACH_RETRY_MAX_DELAY_MS);
     }
 
     private void applyWindowLayout(
@@ -598,6 +800,8 @@ final class OverlayWindowHost {
     }
 
     private void detachWindow() {
+        cancelPendingAttachRetry();
+        mAttachRetry.reset();
         mOverlayRoot.resetPassthroughGesture();
         if (!mWindowAttached) {
             return;
@@ -856,7 +1060,47 @@ final class OverlayWindowHost {
         }
     }
 
+    static boolean shouldStripSystemBarInsets(boolean launchFullscreen) {
+        return !launchFullscreen;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static WindowInsets stripSystemBarInsets(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return new WindowInsets.Builder(insets)
+                    .setInsets(WindowInsets.Type.systemBars(), Insets.NONE)
+                    .setInsetsIgnoringVisibility(WindowInsets.Type.systemBars(), Insets.NONE)
+                    .build();
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            return insets.consumeSystemWindowInsets();
+        }
+        return insets;
+    }
+
     private final class OverlayRootLayout extends FrameLayout {
+        private final PassthroughTouchTracker mTouchTracker = new PassthroughTouchTracker();
+        private final TouchSink mTouchSink =
+                new TouchSink() {
+                    @Override
+                    public void emitTouch(
+                            int pointerId,
+                            int phase,
+                            float x,
+                            float y,
+                            int viewWidth,
+                            int viewHeight) {
+                        if (!mNativeOverlayTouchAvailable) {
+                            return;
+                        }
+                        try {
+                            mActivity.forwardOverlayPassthroughTouch(
+                                    pointerId, phase, x, y, viewWidth, viewHeight);
+                        } catch (UnsatisfiedLinkError ignored) {
+                            mNativeOverlayTouchAvailable = false;
+                        }
+                    }
+                };
         private boolean mForwardingGesture = false;
 
         OverlayRootLayout(Context context) {
@@ -869,6 +1113,11 @@ final class OverlayWindowHost {
 
         void resetPassthroughGesture() {
             mForwardingGesture = false;
+            if (mTouchTracker.getActiveCount() > 0) {
+                int viewW = mDecorWidth > 0 ? mDecorWidth : mViewportWidth;
+                int viewH = mDecorHeight > 0 ? mDecorHeight : mViewportHeight;
+                mTouchTracker.cancelAll(mTouchSink, viewW, viewH);
+            }
         }
 
         @Override
@@ -888,7 +1137,7 @@ final class OverlayWindowHost {
                 vto.removeOnGlobalLayoutListener(mGlobalLayoutListener);
                 vto.removeOnPreDrawListener(mPreDrawListener);
             }
-            mForwardingGesture = false;
+            resetPassthroughGesture();
             super.onDetachedFromWindow();
         }
 
@@ -916,13 +1165,18 @@ final class OverlayWindowHost {
 
         @Override
         public WindowInsets dispatchApplyWindowInsets(WindowInsets insets) {
+            WindowInsets effective = insets;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && mDecorView != null) {
                 WindowInsets activityInsets = mDecorView.getRootWindowInsets();
                 if (activityInsets != null) {
-                    return super.dispatchApplyWindowInsets(activityInsets);
+                    effective = activityInsets;
                 }
             }
-            return super.dispatchApplyWindowInsets(insets);
+            if (effective != null
+                    && shouldStripSystemBarInsets(mActivity.isLaunchFullscreen())) {
+                effective = stripSystemBarInsets(effective);
+            }
+            return super.dispatchApplyWindowInsets(effective);
         }
 
         @Override
@@ -998,27 +1252,39 @@ final class OverlayWindowHost {
                     case MotionEvent.ACTION_DOWN:
                     case MotionEvent.ACTION_POINTER_DOWN:
                         {
+                            if (action == MotionEvent.ACTION_DOWN
+                                    && mTouchTracker.getActiveCount() > 0) {
+                                mTouchTracker.cancelAll(mTouchSink, viewW, viewH);
+                            }
                             int idx = ev.getActionIndex();
+                            int pointerId = ev.getPointerId(idx);
+                            float x = ev.getX(idx) + originX;
+                            float y = ev.getY(idx) + originY;
                             mActivity.forwardOverlayPassthroughTouch(
-                                    ev.getPointerId(idx),
-                                    0, // TouchPhase.Began
-                                    ev.getX(idx) + originX,
-                                    ev.getY(idx) + originY,
+                                    pointerId,
+                                    PassthroughTouchTracker.PHASE_BEGAN,
+                                    x,
+                                    y,
                                     viewW,
                                     viewH);
+                            mTouchTracker.onPointerDown(pointerId, x, y, viewW, viewH);
                             return true;
                         }
                     case MotionEvent.ACTION_MOVE:
                         {
                             int count = ev.getPointerCount();
                             for (int i = 0; i < count; i++) {
+                                int pointerId = ev.getPointerId(i);
+                                float x = ev.getX(i) + originX;
+                                float y = ev.getY(i) + originY;
                                 mActivity.forwardOverlayPassthroughTouch(
-                                        ev.getPointerId(i),
-                                        1, // TouchPhase.Moved
-                                        ev.getX(i) + originX,
-                                        ev.getY(i) + originY,
+                                        pointerId,
+                                        PassthroughTouchTracker.PHASE_MOVED,
+                                        x,
+                                        y,
                                         viewW,
                                         viewH);
+                                mTouchTracker.onPointerMove(pointerId, x, y, viewW, viewH);
                             }
                             return true;
                         }
@@ -1026,26 +1292,41 @@ final class OverlayWindowHost {
                     case MotionEvent.ACTION_POINTER_UP:
                         {
                             int idx = ev.getActionIndex();
+                            int pointerId = ev.getPointerId(idx);
+                            float x = ev.getX(idx) + originX;
+                            float y = ev.getY(idx) + originY;
+                            mTouchTracker.onPointerUp(pointerId);
                             mActivity.forwardOverlayPassthroughTouch(
-                                    ev.getPointerId(idx),
-                                    3, // TouchPhase.Ended
-                                    ev.getX(idx) + originX,
-                                    ev.getY(idx) + originY,
+                                    pointerId,
+                                    PassthroughTouchTracker.PHASE_ENDED,
+                                    x,
+                                    y,
                                     viewW,
                                     viewH);
+                            if (action == MotionEvent.ACTION_UP
+                                    && mTouchTracker.getActiveCount() > 0) {
+                                mTouchTracker.cancelAll(mTouchSink, viewW, viewH);
+                            }
                             return true;
                         }
                     case MotionEvent.ACTION_CANCEL:
                         {
                             int count = ev.getPointerCount();
                             for (int i = 0; i < count; i++) {
+                                int pointerId = ev.getPointerId(i);
+                                float x = ev.getX(i) + originX;
+                                float y = ev.getY(i) + originY;
+                                mTouchTracker.onPointerUp(pointerId);
                                 mActivity.forwardOverlayPassthroughTouch(
-                                        ev.getPointerId(i),
-                                        4, // TouchPhase.Canceled
-                                        ev.getX(i) + originX,
-                                        ev.getY(i) + originY,
+                                        pointerId,
+                                        PassthroughTouchTracker.PHASE_CANCELED,
+                                        x,
+                                        y,
                                         viewW,
                                         viewH);
+                            }
+                            if (mTouchTracker.getActiveCount() > 0) {
+                                mTouchTracker.cancelAll(mTouchSink, viewW, viewH);
                             }
                             return true;
                         }
@@ -1054,6 +1335,7 @@ final class OverlayWindowHost {
                 }
             } catch (UnsatisfiedLinkError ignored) {
                 mNativeOverlayTouchAvailable = false;
+                mTouchTracker.clear();
                 return false;
             }
         }
