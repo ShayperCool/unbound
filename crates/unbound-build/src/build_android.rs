@@ -6074,35 +6074,66 @@ fn prune_android_redundant_staged_assets(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidTextureCompression {
+    /// Follows `ProjectSettings/ProjectSettings.asset`
+    /// `m_BuildTargetDefaultTextureCompressionFormat` for `"Android"` (ASTC when configured
+    /// to `3`, ETC2 when configured to `1` / `2` or unset — matching Unity 6000.0.71f1).
+    Auto,
     Etc2,
     Astc4x4,
+    Astc5x5,
     Astc6x6,
     Astc8x8,
+    Astc10x10,
+    Astc12x12,
     AstcAuto,
     None,
 }
 
 impl AndroidTextureCompression {
-    fn parse(s: &str) -> Result<Self> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "project" => Ok(Self::Auto),
             "etc2" | "etc" => Ok(Self::Etc2),
             "astc" | "astc_auto" | "astc-auto" => Ok(Self::AstcAuto),
             "astc4x4" | "astc_4x4" | "astc-4x4" => Ok(Self::Astc4x4),
+            "astc5x5" | "astc_5x5" | "astc-5x5" => Ok(Self::Astc5x5),
             "astc6x6" | "astc_6x6" | "astc-6x6" => Ok(Self::Astc6x6),
             "astc8x8" | "astc_8x8" | "astc-8x8" => Ok(Self::Astc8x8),
+            "astc10x10" | "astc_10x10" | "astc-10x10" => Ok(Self::Astc10x10),
+            "astc12x12" | "astc_12x12" | "astc-12x12" => Ok(Self::Astc12x12),
             "none" | "off" | "rgba" => Ok(Self::None),
             other => bail!(
-                "unsupported Android texture compression '{other}' (expected etc2, astc, astc4x4, astc6x6, astc8x8, or none)"
+                "unsupported Android texture compression '{other}' (expected auto, etc2, astc, astc4x4, astc5x5, astc6x6, astc8x8, astc10x10, astc12x12, or none)"
             ),
+        }
+    }
+
+    /// Resolves [`Self::Auto`] against `ProjectSettings/ProjectSettings.asset`
+    /// `m_BuildTargetDefaultTextureCompressionFormat` for `"Android"` (Unity 6000.0.71f1):
+    /// `3` (`ASTC`) -> [`Self::AstcAuto`]; `1` (`ETC`), `2` (`ETC2`), or unset -> [`Self::Etc2`].
+    pub fn resolve_for_project(
+        self,
+        project_compression: &unbound_assets::texture::ProjectCompression,
+    ) -> Self {
+        match self {
+            Self::Auto => match project_compression.default_format("Android") {
+                Some(unbound_assets::texture::COMPRESSION_ASTC) => Self::AstcAuto,
+                _ => Self::Etc2,
+            },
+            other => other,
         }
     }
 
     fn cache_tag(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Etc2 => "etc2",
             Self::Astc4x4 => "astc4x4",
+            Self::Astc5x5 => "astc5x5",
             Self::Astc6x6 => "astc6x6",
             Self::Astc8x8 => "astc8x8",
+            Self::Astc10x10 => "astc10x10",
+            Self::Astc12x12 => "astc12x12",
             Self::AstcAuto => "astc",
             Self::None => "none",
         }
@@ -6220,7 +6251,8 @@ fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32
 const MIN_ANDROID_BLOCK_COMPRESS_PIXELS: u64 = 256;
 
 /// Maps an explicit mobile Unity `TextureImporterFormat` code (from Android `.meta` overrides)
-/// to a supported `.utex` v3 block-compressed format.
+/// to its exact `.utex` v3 LDR block-compressed format without altering the authored ASTC block
+/// footprint.
 ///
 /// Preserves Unity's normal-map contract by rejecting alpha-bearing ETC2 overrides on normal maps
 /// (which encode XYZ into opaque channels).
@@ -6236,19 +6268,99 @@ fn explicit_android_block_format(
         46 | 47 | 65 if texture_type != unbound_assets::texture::TextureType::NormalMap => {
             Some(UtexFormat::Etc2Rgba8)
         }
-        // ASTC_4x4 (48), ASTC_5x5 (49), legacy ASTC_RGBA_4x4/5x5 (54/55) -> Astc4x4
-        48 | 49 | 54 | 55 => Some(UtexFormat::Astc4x4),
-        // ASTC_6x6 (50), legacy ASTC_RGBA_6x6 (56)
+        // ASTC LDR square footprints (48..=53) and legacy ASTC_RGBA_* (54..=59).
+        48 | 54 => Some(UtexFormat::Astc4x4),
+        49 | 55 => Some(UtexFormat::Astc5x5),
         50 | 56 => Some(UtexFormat::Astc6x6),
-        // ASTC_8x8..12x12 (51..=53), legacy ASTC_RGBA_8x8..12x12 (57..=59) -> Astc8x8
-        51..=53 | 57..=59 => Some(UtexFormat::Astc8x8),
+        51 | 57 => Some(UtexFormat::Astc8x8),
+        52 | 58 => Some(UtexFormat::Astc10x10),
+        53 | 59 => Some(UtexFormat::Astc12x12),
         _ => None,
     }
 }
 
-/// Selects a GPU-uploadable Android block-compressed `.utex` format for `(width, height)`,
-/// guaranteeing `width % block_dim == 0 && height % block_dim == 0` so `unbound-render`'s
-/// `can_upload_blocks` uploads native GPU blocks without falling back to uncompressed RGBA8.
+/// Maps an explicit Unity `TextureImporterFormat` HDR ASTC override (`ASTC_HDR_4x4..12x12`,
+/// codes `66..=71`) to its exact `.utex` v3 HDR block format.
+fn explicit_android_hdr_block_format(
+    explicit_format: Option<i64>,
+) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_bundle::utex::UtexFormat;
+    match explicit_format? {
+        66 => Some(UtexFormat::AstcHdr4x4),
+        67 => Some(UtexFormat::AstcHdr5x5),
+        68 => Some(UtexFormat::AstcHdr6x6),
+        69 => Some(UtexFormat::AstcHdr8x8),
+        70 => Some(UtexFormat::AstcHdr10x10),
+        71 => Some(UtexFormat::AstcHdr12x12),
+        _ => None,
+    }
+}
+
+/// Resolves Unity 6000.0.71f1's exact target LDR block format for an Android texture from the
+/// effective build compression mode, explicit Android `.meta` override, `textureCompression`
+/// tier (`0` Uncompressed, `1` Normal, `2` High, `3` Low), opacity, and `textureType`.
+///
+/// Matches the Unity 6000.0.71f1 Editor (`tests/projects/texturecompression`):
+/// - Explicit `.meta` Android overrides (`ASTC_4x4..12x12`, legacy `ASTC_RGBA_*`, `ETC`/`ETC2`)
+///   are preserved verbatim without upgrading or downgrading the block footprint.
+/// - Automatic under ASTC (`AstcAuto`): `Compressed` (`1`, including NormalMaps, Sprites, Default,
+///   SingleChannel) -> `Astc6x6`, `CompressedHQ` (`2`) -> `Astc4x4`, `CompressedLQ` (`3`) ->
+///   `Astc8x8`, `Uncompressed` (`0`) -> `None`.
+/// - Automatic under ETC/ETC2 (`Etc2`): opaque / NormalMap -> `Etc2Rgb8`, alpha -> `Etc2Rgba8`.
+fn resolve_android_target_block_format(
+    mode: AndroidTextureCompression,
+    opaque: bool,
+    explicit_format: Option<i64>,
+    compression_tier: i32,
+    texture_type: unbound_assets::texture::TextureType,
+) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_bundle::utex::UtexFormat;
+
+    match mode {
+        AndroidTextureCompression::None => None,
+        AndroidTextureCompression::Auto | AndroidTextureCompression::Etc2 => {
+            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
+                return Some(fmt);
+            }
+            if compression_tier == 0 {
+                return None;
+            }
+            if opaque {
+                Some(UtexFormat::Etc2Rgb8)
+            } else {
+                Some(UtexFormat::Etc2Rgba8)
+            }
+        }
+        AndroidTextureCompression::AstcAuto => {
+            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
+                return Some(fmt);
+            }
+            match compression_tier {
+                0 => None,
+                // High Quality: 4x4 (8 bpp).
+                2 => Some(UtexFormat::Astc4x4),
+                // Low Quality: 8x8 (2 bpp).
+                3 => Some(UtexFormat::Astc8x8),
+                // Normal Quality (default, including NormalMap/Sprite/Default/SingleChannel):
+                // 6x6 (3.56 bpp), matching Unity 6000.0.71f1 AndroidASTC.
+                _ => Some(UtexFormat::Astc6x6),
+            }
+        }
+        AndroidTextureCompression::Astc4x4 => Some(UtexFormat::Astc4x4),
+        AndroidTextureCompression::Astc5x5 => Some(UtexFormat::Astc5x5),
+        AndroidTextureCompression::Astc6x6 => Some(UtexFormat::Astc6x6),
+        AndroidTextureCompression::Astc8x8 => Some(UtexFormat::Astc8x8),
+        AndroidTextureCompression::Astc10x10 => Some(UtexFormat::Astc10x10),
+        AndroidTextureCompression::Astc12x12 => Some(UtexFormat::Astc12x12),
+    }
+}
+
+/// Selects the Android block-compressed `.utex` format for 4-aligned / block-aligned 2D textures
+/// (including all power-of-two textures `16..4096`), matching Unity 6000.0.71f1's exact format
+/// selection without ever downgrading ASTC 6×6 to 8×8 or upgrading ASTC 6×6 to 4×4 on POT sizes.
+///
+/// Non-4-aligned and non-block-aligned NPOT textures (e.g., `301×151` sprites) return `None` here
+/// so [`select_android_npot_block_format`] handles them with the NPOT PNG-vs-UTEX size check.
 fn select_android_block_format(
     mode: AndroidTextureCompression,
     width: u32,
@@ -6261,93 +6373,26 @@ fn select_android_block_format(
     use unbound_bundle::utex::UtexFormat;
 
     let area = u64::from(width) * u64::from(height);
-    let aligned = |bd: u32| {
-        area >= MIN_ANDROID_BLOCK_COMPRESS_PIXELS
-            && width >= bd
-            && height >= bd
-            && width % bd == 0
-            && height % bd == 0
-    };
-    let resolve_explicit_aligned = || {
-        let fmt = explicit_android_block_format(explicit_format, texture_type)?;
-        if aligned(fmt.block_dim()) {
-            Some(fmt)
-        } else if matches!(fmt, UtexFormat::Astc6x6 | UtexFormat::Astc8x8) && aligned(4) {
-            Some(UtexFormat::Astc4x4)
-        } else {
-            None
-        }
-    };
-    match mode {
-        AndroidTextureCompression::None => None,
-        AndroidTextureCompression::Etc2 => {
-            if let Some(fmt) = resolve_explicit_aligned() {
-                return Some(fmt);
-            }
-            if !aligned(4) {
-                return None;
-            }
-            if opaque {
-                Some(UtexFormat::Etc2Rgb8)
-            } else {
-                Some(UtexFormat::Etc2Rgba8)
-            }
-        }
-        AndroidTextureCompression::Astc4x4 => aligned(4).then_some(UtexFormat::Astc4x4),
-        AndroidTextureCompression::Astc6x6 => {
-            if aligned(6) {
-                Some(UtexFormat::Astc6x6)
-            } else if aligned(4) {
-                Some(UtexFormat::Astc4x4)
-            } else {
-                None
-            }
-        }
-        AndroidTextureCompression::Astc8x8 => {
-            if aligned(8) {
-                Some(UtexFormat::Astc8x8)
-            } else if aligned(4) {
-                Some(UtexFormat::Astc4x4)
-            } else {
-                None
-            }
-        }
-        AndroidTextureCompression::AstcAuto => {
-            // Honor explicit Android `.meta` block formats when GPU-block-aligned.
-            if let Some(fmt) = resolve_explicit_aligned() {
-                return Some(fmt);
-            }
-            let is_normal_map = texture_type == unbound_assets::texture::TextureType::NormalMap;
-            match compression_tier {
-                // High Quality: preserve fine detail at 4x4 (8 bpp).
-                2 => aligned(4).then_some(UtexFormat::Astc4x4),
-                // Low Quality: prefer compact 8x8 (2 bpp) -> 6x6 (3.56 bpp) -> 4x4.
-                3 => {
-                    if aligned(8) {
-                        Some(UtexFormat::Astc8x8)
-                    } else if aligned(6) {
-                        Some(UtexFormat::Astc6x6)
-                    } else if aligned(4) {
-                        Some(UtexFormat::Astc4x4)
-                    } else {
-                        None
-                    }
-                }
-                // Normal Quality: 6x6 when 6-aligned, else 8x8 for non-normal textures on POT
-                // sizes (4x VRAM savings vs 4x4 while staying GPU-uploadable), else 4x4.
-                _ => {
-                    if aligned(6) {
-                        Some(UtexFormat::Astc6x6)
-                    } else if !is_normal_map && aligned(8) {
-                        Some(UtexFormat::Astc8x8)
-                    } else if aligned(4) {
-                        Some(UtexFormat::Astc4x4)
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
+    if area < MIN_ANDROID_BLOCK_COMPRESS_PIXELS || width < 4 || height < 4 {
+        return None;
+    }
+    let fmt = resolve_android_target_block_format(
+        mode,
+        opaque,
+        explicit_format,
+        compression_tier,
+        texture_type,
+    )?;
+    let aligned_4 = width % 4 == 0 && height % 4 == 0;
+    let bd = fmt.block_dim();
+    let aligned_block = width >= bd && height >= bd && width % bd == 0 && height % bd == 0;
+    match fmt {
+        UtexFormat::Etc2Rgb8 | UtexFormat::Etc2Rgba8 => aligned_4.then_some(fmt),
+        // ASTC natively encodes partial edge blocks (including POT dimensions like 512/1024/2048
+        // for ASTC 6x6 / 5x5 / 10x10 / 12x12); `unbound-render`'s `resolve_block_packet` uploads
+        // directly when the GPU supports ASTC and dimensions are block-aligned, and safely decodes
+        // to exact logical (width, height) RGBA8 otherwise.
+        _ => (aligned_4 || aligned_block).then_some(fmt),
     }
 }
 
@@ -6355,12 +6400,10 @@ fn select_android_block_format(
 /// (such as `Sprite`, `Gui`, and `nPOTScale: 0` textures with `textureCompression != 0`).
 ///
 /// `unbound-render`'s `resolve_block_packet` checks `can_upload_blocks` (requiring
-/// `width % block_dim == 0 && height % block_dim == 0`) and transparently decodes NPOT compressed
-/// packets via `decode_blocks_mobile` to exact logical `(width, height)` RGBA8 before calling
-/// `wgpu::Device::create_texture`, so NPOT `.utex` assets never fail `wgpu` GLES3/Vulkan/Metal
-/// block-dimension validation and preserve exact Sprite rects, PPU, and 9-slice borders while
-/// compressing detailed NPOT sprites and splash images instead of shipping raw PNGs or bulky
-/// uncompressed `Rgba8` `.utex` payloads.
+/// `width % block_dim == 0 && height % block_dim == 0` and `TEXTURE_COMPRESSION_ASTC`/`ETC2`) and
+/// transparently decodes non-native compressed packets via `decode_blocks_mobile` to exact logical
+/// `(width, height)` RGBA8 before calling `wgpu::Device::create_texture`, preserving exact Sprite
+/// rects, PPU, and 9-slice borders.
 fn select_android_npot_block_format(
     mode: AndroidTextureCompression,
     width: u32,
@@ -6370,44 +6413,19 @@ fn select_android_npot_block_format(
     compression_tier: i32,
     texture_type: unbound_assets::texture::TextureType,
 ) -> Option<unbound_bundle::utex::UtexFormat> {
-    use unbound_bundle::utex::UtexFormat;
-
     if width < 4
         || height < 4
         || u64::from(width) * u64::from(height) < MIN_ANDROID_BLOCK_COMPRESS_PIXELS
     {
         return None;
     }
-    match mode {
-        AndroidTextureCompression::None => None,
-        AndroidTextureCompression::Etc2 => {
-            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
-                return Some(fmt);
-            }
-            if opaque {
-                Some(UtexFormat::Etc2Rgb8)
-            } else {
-                Some(UtexFormat::Etc2Rgba8)
-            }
-        }
-        AndroidTextureCompression::Astc4x4 => Some(UtexFormat::Astc4x4),
-        AndroidTextureCompression::Astc6x6 => Some(UtexFormat::Astc6x6),
-        AndroidTextureCompression::Astc8x8 => Some(UtexFormat::Astc8x8),
-        AndroidTextureCompression::AstcAuto => {
-            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
-                return Some(fmt);
-            }
-            if texture_type == unbound_assets::texture::TextureType::NormalMap
-                || compression_tier == 2
-            {
-                Some(UtexFormat::Astc4x4)
-            } else if compression_tier == 3 {
-                Some(UtexFormat::Astc8x8)
-            } else {
-                Some(UtexFormat::Astc6x6)
-            }
-        }
-    }
+    resolve_android_target_block_format(
+        mode,
+        opaque,
+        explicit_format,
+        compression_tier,
+        texture_type,
+    )
 }
 
 /// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format.
@@ -6447,12 +6465,29 @@ fn compress_android_block_slice(
             )
             .unwrap_or_else(|| unbound_assets::texture::compress_astc_4x4(rgba, width, height)),
         ),
+        UtexFormat::Astc5x5 => {
+            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 5, compression_quality)
+        }
         UtexFormat::Astc6x6 => {
             unbound_assets::texture::compress_astc_rgba(rgba, width, height, 6, compression_quality)
         }
         UtexFormat::Astc8x8 => {
             unbound_assets::texture::compress_astc_rgba(rgba, width, height, 8, compression_quality)
         }
+        UtexFormat::Astc10x10 => unbound_assets::texture::compress_astc_rgba(
+            rgba,
+            width,
+            height,
+            10,
+            compression_quality,
+        ),
+        UtexFormat::Astc12x12 => unbound_assets::texture::compress_astc_rgba(
+            rgba,
+            width,
+            height,
+            12,
+            compression_quality,
+        ),
         _ => None,
     }
 }
@@ -6564,11 +6599,13 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 24;
-    const SKIP_MARKER: &[u8] = b"v24-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 25;
+    const SKIP_MARKER: &[u8] = b"v25-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
+    let project_compression = unbound_assets::texture::ProjectCompression::read(&project.root);
+    let mode = mode.resolve_for_project(&project_compression);
     let lighting = project.settings.lighting_encodings("Android");
     let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
     let measured_import_encoders =
@@ -6719,7 +6756,64 @@ pub fn compress_android_textures_incremental(
         let filter_mode = imported.filter as u32;
 
         if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
-            // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
+            // Honor explicit Android `.meta` `ASTC_HDR_4x4..12x12` overrides (codes 66..=71) when
+            // compression is enabled and the texture is not readable/uncompressed/3D; otherwise
+            // preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
+            let explicit_hdr_astc = if mode != AndroidTextureCompression::None
+                && dim != UtexDimension::Tex3D
+                && !job.meta.settings.uncompressed
+                && !imported.is_readable
+            {
+                explicit_android_hdr_block_format(job.meta.settings.explicit_format)
+            } else {
+                None
+            };
+            if let Some(hdr_fmt) = explicit_hdr_astc
+                && let Some(out_subs) = flat_subs
+                    .iter()
+                    .map(|&(mw, mh, _level_idx, slice_data)| {
+                        unbound_assets::texture::compress_astc_hdr_rgba_f32(
+                            slice_data,
+                            mw,
+                            mh,
+                            hdr_fmt.block_dim(),
+                            job.meta.settings.compression_quality,
+                        )
+                        .map(|blocks| (mw, mh, blocks))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            {
+                match unbound_bundle::utex::encode_layered(
+                    hdr_fmt,
+                    false,
+                    dim,
+                    tw,
+                    th,
+                    layer_count,
+                    mip_count,
+                    wrap_u,
+                    wrap_v,
+                    wrap_w,
+                    filter_mode,
+                    &out_subs,
+                ) {
+                    Ok(b) => {
+                        let packed = unbound_bundle::utex::compress_envelope(b);
+                        let rgba_len = (tw as usize) * (th as usize) * 8 * (layer_count as usize);
+                        let packed_len = packed.len();
+                        *encoded_stats = Some((rgba_len as u64, packed_len as u64));
+                        total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                        total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
+                        return Some(EncodedTex::Utex(packed));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Android HDR ASTC .utex encode failed for {}: {err:#}",
+                            job.source_path.display()
+                        );
+                    }
+                }
+            }
             match encode_hdr_subresources_rgba16f(
                 dim,
                 tw,
@@ -13323,6 +13417,10 @@ mod tests {
         use unbound_bundle::utex::UtexFormat;
 
         assert_eq!(
+            AndroidTextureCompression::parse("auto").unwrap(),
+            AndroidTextureCompression::Auto
+        );
+        assert_eq!(
             AndroidTextureCompression::parse("etc2").unwrap(),
             AndroidTextureCompression::Etc2
         );
@@ -13335,6 +13433,10 @@ mod tests {
             AndroidTextureCompression::Astc4x4
         );
         assert_eq!(
+            AndroidTextureCompression::parse("astc5x5").unwrap(),
+            AndroidTextureCompression::Astc5x5
+        );
+        assert_eq!(
             AndroidTextureCompression::parse("astc6x6").unwrap(),
             AndroidTextureCompression::Astc6x6
         );
@@ -13343,12 +13445,20 @@ mod tests {
             AndroidTextureCompression::Astc8x8
         );
         assert_eq!(
+            AndroidTextureCompression::parse("astc10x10").unwrap(),
+            AndroidTextureCompression::Astc10x10
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("astc12x12").unwrap(),
+            AndroidTextureCompression::Astc12x12
+        );
+        assert_eq!(
             AndroidTextureCompression::parse("none").unwrap(),
             AndroidTextureCompression::None
         );
 
-        // Verify block alignment guard: never emit Astc6x6 on POT dimensions like 64x64 (64 % 6 != 0),
-        // because unbound-render's `can_upload_blocks` would fall back to CPU RGBA8 decode!
+        // Unity 6000.0.71f1 parity: POT dimensions (64x64, 1024x1024, etc.) keep their exact
+        // ASTC 6x6 footprint — never upgraded to 4x4 (2.25x bloat) and never downgraded to 8x8!
         assert_eq!(
             select_android_block_format(
                 AndroidTextureCompression::Astc6x6,
@@ -13359,7 +13469,7 @@ mod tests {
                 1,
                 TextureType::Default
             ),
-            Some(UtexFormat::Astc4x4)
+            Some(UtexFormat::Astc6x6)
         );
         assert_eq!(
             select_android_block_format(
@@ -13373,8 +13483,8 @@ mod tests {
             ),
             Some(UtexFormat::Astc6x6)
         );
-        // AstcAuto picks Astc8x8 (2 bpp, 4x VRAM savings vs Astc4x4) for POT color textures,
-        // Astc6x6 when 6-aligned, and preserves Astc4x4 for normal maps on POT sizes.
+        // AstcAuto matches Unity 6000.0.71f1 AndroidASTC: Normal (1) -> Astc6x6 (for Default,
+        // NormalMap, Sprite, Gui, SingleChannel), High (2) -> Astc4x4, Low (3) -> Astc8x8.
         assert_eq!(
             select_android_block_format(
                 AndroidTextureCompression::AstcAuto,
@@ -13385,7 +13495,7 @@ mod tests {
                 1,
                 TextureType::Default
             ),
-            Some(UtexFormat::Astc8x8)
+            Some(UtexFormat::Astc6x6)
         );
         assert_eq!(
             select_android_block_format(
@@ -13397,7 +13507,7 @@ mod tests {
                 1,
                 TextureType::NormalMap
             ),
-            Some(UtexFormat::Astc4x4)
+            Some(UtexFormat::Astc6x6)
         );
         assert_eq!(
             select_android_block_format(
@@ -13411,6 +13521,18 @@ mod tests {
             ),
             Some(UtexFormat::Astc4x4)
         );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                false,
+                None,
+                3, // Low quality
+                TextureType::Default
+            ),
+            Some(UtexFormat::Astc8x8)
+        );
         // Consistent with Etc2: explicit ETC2_RGBA8 (47) on a NormalMap must not emit Etc2Rgba8.
         assert_eq!(
             select_android_block_format(
@@ -13422,7 +13544,7 @@ mod tests {
                 1,
                 TextureType::NormalMap
             ),
-            Some(UtexFormat::Astc4x4)
+            Some(UtexFormat::Astc6x6)
         );
 
         // End-to-end AstcAuto encode of a 64x64 albedo (downscaled from 128x128 via Android maxTextureSize)
@@ -13530,8 +13652,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((decoded.width, decoded.height), (64, 64));
-        assert_eq!(decoded.format, UtexFormat::Astc8x8);
-        assert_eq!(decoded.blocks().len(), (64 / 8) * (64 / 8) * 16);
+        assert_eq!(decoded.format, UtexFormat::Astc6x6);
+        assert_eq!(
+            decoded.blocks().len(),
+            64usize.div_ceil(6) * 64usize.div_ceil(6) * 16
+        );
 
         // Legacy ASTC_RGBA_4x4 (textureFormat: 54) must keep Astc4x4 and preserve alpha (~90).
         assert_eq!(
@@ -13560,6 +13685,474 @@ mod tests {
         assert!(
             dilated_px[3] <= 12 && dilated_px[0] > 160,
             "legacy ASTC_RGBA_4x4 (54) transparent neighbor must dilate red RGB while staying alpha ~0, got {dilated_px:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_astc_unity_6000_parity_matrix_psnr_and_size() {
+        use unbound_assets::texture::{
+            COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, ProjectCompression, TextureType,
+        };
+        use unbound_bundle::utex::UtexFormat;
+
+        // 1. Project-level `AndroidTextureCompression::Auto` resolution against
+        //    `ProjectSettings/ProjectSettings.asset` `m_BuildTargetDefaultTextureCompressionFormat`.
+        let proj_astc = ProjectCompression {
+            default_formats: vec![("Android".into(), COMPRESSION_ASTC)],
+            ..ProjectCompression::default()
+        };
+        let proj_etc2 = ProjectCompression {
+            default_formats: vec![("Android".into(), COMPRESSION_ETC2)],
+            ..ProjectCompression::default()
+        };
+        let proj_etc = ProjectCompression {
+            default_formats: vec![("Android".into(), COMPRESSION_ETC)],
+            ..ProjectCompression::default()
+        };
+        let proj_unset = ProjectCompression::default();
+        assert_eq!(
+            AndroidTextureCompression::Auto.resolve_for_project(&proj_astc),
+            AndroidTextureCompression::AstcAuto
+        );
+        assert_eq!(
+            AndroidTextureCompression::Auto.resolve_for_project(&proj_etc2),
+            AndroidTextureCompression::Etc2
+        );
+        assert_eq!(
+            AndroidTextureCompression::Auto.resolve_for_project(&proj_etc),
+            AndroidTextureCompression::Etc2
+        );
+        assert_eq!(
+            AndroidTextureCompression::Auto.resolve_for_project(&proj_unset),
+            AndroidTextureCompression::Etc2
+        );
+        // Explicit CLI modes override project settings verbatim.
+        assert_eq!(
+            AndroidTextureCompression::AstcAuto.resolve_for_project(&proj_etc),
+            AndroidTextureCompression::AstcAuto
+        );
+        assert_eq!(
+            AndroidTextureCompression::Etc2.resolve_for_project(&proj_astc),
+            AndroidTextureCompression::Etc2
+        );
+
+        // 2. Complete Unity 6000.0.71f1 format selection matrix on POT (1024x1024) and NPOT
+        //    (301x151): explicit ASTC 4x4..12x12 + legacy ASTC_RGBA_* + ETC2 + Uncompressed,
+        //    plus Automatic tiers (Uncompressed=0, Normal=1, High=2, Low=3) across texture types.
+        for &(unity_code, expected) in &[
+            (48i64, UtexFormat::Astc4x4),
+            (54, UtexFormat::Astc4x4),
+            (49, UtexFormat::Astc5x5),
+            (55, UtexFormat::Astc5x5),
+            (50, UtexFormat::Astc6x6),
+            (56, UtexFormat::Astc6x6),
+            (51, UtexFormat::Astc8x8),
+            (57, UtexFormat::Astc8x8),
+            (52, UtexFormat::Astc10x10),
+            (58, UtexFormat::Astc10x10),
+            (53, UtexFormat::Astc12x12),
+            (59, UtexFormat::Astc12x12),
+            (34, UtexFormat::Etc2Rgb8),
+            (45, UtexFormat::Etc2Rgb8),
+            (47, UtexFormat::Etc2Rgba8),
+        ] {
+            for mode in [
+                AndroidTextureCompression::Etc2,
+                AndroidTextureCompression::AstcAuto,
+            ] {
+                assert_eq!(
+                    select_android_block_format(
+                        mode,
+                        1024,
+                        1024,
+                        false,
+                        Some(unity_code),
+                        1,
+                        TextureType::Default
+                    ),
+                    Some(expected),
+                    "POT 1024x1024 explicit code {unity_code} under {mode:?} must map exactly to {expected:?}"
+                );
+                assert_eq!(
+                    select_android_npot_block_format(
+                        mode,
+                        301,
+                        151,
+                        false,
+                        Some(unity_code),
+                        1,
+                        TextureType::Sprite
+                    ),
+                    Some(expected),
+                    "NPOT 301x151 explicit code {unity_code} under {mode:?} must map exactly to {expected:?}"
+                );
+            }
+        }
+        for &(hdr_code, expected) in &[
+            (66i64, UtexFormat::AstcHdr4x4),
+            (67, UtexFormat::AstcHdr5x5),
+            (68, UtexFormat::AstcHdr6x6),
+            (69, UtexFormat::AstcHdr8x8),
+            (70, UtexFormat::AstcHdr10x10),
+            (71, UtexFormat::AstcHdr12x12),
+        ] {
+            assert_eq!(
+                explicit_android_hdr_block_format(Some(hdr_code)),
+                Some(expected)
+            );
+        }
+
+        // Automatic AstcAuto tiers (matching Unity 6000.0.71f1 AndroidASTC):
+        //   0 (Uncompressed) -> None
+        //   1 (Normal)       -> Astc6x6 (Default, NormalMap, Sprite, Gui, SingleChannel)
+        //   2 (High)         -> Astc4x4
+        //   3 (Low)          -> Astc8x8
+        for tex_type in [
+            TextureType::Default,
+            TextureType::NormalMap,
+            TextureType::Sprite,
+            TextureType::Gui,
+            TextureType::SingleChannel,
+        ] {
+            assert_eq!(
+                select_android_block_format(
+                    AndroidTextureCompression::AstcAuto,
+                    512,
+                    512,
+                    false,
+                    None,
+                    0,
+                    tex_type
+                ),
+                None
+            );
+            assert_eq!(
+                select_android_block_format(
+                    AndroidTextureCompression::AstcAuto,
+                    512,
+                    512,
+                    false,
+                    None,
+                    1,
+                    tex_type
+                ),
+                Some(UtexFormat::Astc6x6)
+            );
+            assert_eq!(
+                select_android_block_format(
+                    AndroidTextureCompression::AstcAuto,
+                    512,
+                    512,
+                    false,
+                    None,
+                    2,
+                    tex_type
+                ),
+                Some(UtexFormat::Astc4x4)
+            );
+            assert_eq!(
+                select_android_block_format(
+                    AndroidTextureCompression::AstcAuto,
+                    512,
+                    512,
+                    false,
+                    None,
+                    3,
+                    tex_type
+                ),
+                Some(UtexFormat::Astc8x8)
+            );
+        }
+
+        // 3. End-to-end project compression under `AndroidTextureCompression::Auto` when
+        //    `ProjectSettings/ProjectSettings.asset` selects ASTC (`03000000`).
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_astc_unity6_parity_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetDefaultTextureCompressionFormat:\n  - serializedVersion: 3\n    m_BuildTarget: Android\n    m_Formats: 03000000\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        let make_grad_png = |path: &Path, w: u32, h: u32, with_alpha: bool| {
+            let mut img = image::RgbaImage::new(w, h);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                let r = ((x * 255) / w.max(1)) as u8;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = (((x + y) * 127) / (w + h).max(1)) as u8;
+                let a = if with_alpha {
+                    (((x * 2 + y) * 200) / (w * 2 + h).max(1) + 40).min(255) as u8
+                } else {
+                    255
+                };
+                *p = image::Rgba([r, g, b, a]);
+            }
+            img.save(path).unwrap();
+        };
+
+        let cases: &[(&str, &str, u32, u32, bool, &str, bool)] = &[
+            (
+                "30303030303030303030303030303001",
+                "Assets/AlbedoNormal.png",
+                128,
+                128,
+                true,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+                true,
+            ),
+            (
+                "30303030303030303030303030303002",
+                "Assets/AlbedoHigh.png",
+                128,
+                128,
+                true,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 2\n",
+                true,
+            ),
+            (
+                "30303030303030303030303030303003",
+                "Assets/AlbedoLow.png",
+                128,
+                128,
+                true,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 3\n",
+                true,
+            ),
+            (
+                "30303030303030303030303030303004",
+                "Assets/NormalNormal.png",
+                128,
+                128,
+                false,
+                "textureType: 1\n  mipmaps:\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+                false,
+            ),
+            (
+                "30303030303030303030303030303005",
+                "Assets/ExplicitAstc5x5.png",
+                128,
+                128,
+                true,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 49\n    textureCompression: 1\n",
+                true,
+            ),
+            (
+                "30303030303030303030303030303006",
+                "Assets/ExplicitAstc10x10.png",
+                128,
+                128,
+                false,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 52\n    textureCompression: 1\n",
+                false,
+            ),
+            (
+                "30303030303030303030303030303007",
+                "Assets/ExplicitAstc12x12.png",
+                128,
+                128,
+                false,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 53\n    textureCompression: 1\n",
+                false,
+            ),
+            (
+                "30303030303030303030303030303008",
+                "Assets/UncompressedData.png",
+                128,
+                128,
+                true,
+                "textureType: 0\n  mipmaps:\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: 0\n",
+                false,
+            ),
+        ];
+
+        let mut packed_assets = Vec::new();
+        let mut asset_index = Vec::new();
+        let mut sources = BTreeMap::new();
+        for &(guid, upath, w, h, alpha, body, _) in cases {
+            let p = root.join(upath);
+            make_grad_png(&p, w, h, alpha);
+            fs::write(
+                format!("{}.meta", p.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  {body}"),
+            )
+            .unwrap();
+            let ppath = format!("assets/{upath}");
+            packed_assets.push(ppath.clone());
+            sources.insert(ppath.clone(), p);
+            asset_index.push(PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: upath.into(),
+                pack_path: ppath,
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            });
+        }
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::Auto,
+        )
+        .unwrap();
+
+        let expected_formats: &[(usize, Option<UtexFormat>, bool)] = &[
+            (0, Some(UtexFormat::Astc6x6), true),
+            (1, Some(UtexFormat::Astc4x4), true),
+            (2, Some(UtexFormat::Astc8x8), true),
+            (3, Some(UtexFormat::Astc6x6), false),
+            (4, Some(UtexFormat::Astc5x5), true),
+            (5, Some(UtexFormat::Astc10x10), false),
+            (6, Some(UtexFormat::Astc12x12), false),
+            (7, None, false), // Uncompressed must NEVER be block-compressed to ASTC!
+        ];
+        for &(idx, exp_fmt, exp_srgb) in expected_formats {
+            let entry = &asset_index[idx];
+            if let Some(fmt) = exp_fmt {
+                assert!(
+                    entry.pack_path.ends_with(".utex"),
+                    "case {idx} ({}) must produce .utex",
+                    entry.unity_path
+                );
+                let dec =
+                    unbound_bundle::utex::decode(&fs::read(&sources[&entry.pack_path]).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    dec.format, fmt,
+                    "case {idx} ({}) format mismatch",
+                    entry.unity_path
+                );
+                assert_eq!(
+                    dec.srgb, exp_srgb,
+                    "case {idx} ({}) sRGB mismatch",
+                    entry.unity_path
+                );
+            } else if entry.pack_path.ends_with(".utex") {
+                let dec =
+                    unbound_bundle::utex::decode(&fs::read(&sources[&entry.pack_path]).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    dec.format,
+                    UtexFormat::Rgba8,
+                    "uncompressed case {idx} must stay lossless Rgba8, never block-compressed"
+                );
+            }
+        }
+
+        // 4. Round-trip encode -> .utex -> decode pixel-accuracy (PSNR / MAE) across all 6 ASTC
+        //    footprints on both POT (128x128) and NPOT (93x71) alpha-gradient images, plus
+        //    ASTC 6x6 vs ETC2 RGBA8 size comparison (~55% smaller at 3.56 bpp vs 8 bpp).
+        let build_rgba_gradient = |w: u32, h: u32| -> Vec<u8> {
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 235) / w.max(1) + 10) as u8;
+                    let g = ((y * 235) / h.max(1) + 10) as u8;
+                    let b = ((((x + y) * 180) / (w + h).max(1)) + 30) as u8;
+                    let a = (((x * 160) / w.max(1)) + ((y * 80) / h.max(1)) + 15).min(255) as u8;
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            rgba
+        };
+        let psnr_and_mae = |orig: &[u8], dec: &[u8]| -> (f64, f64) {
+            assert_eq!(orig.len(), dec.len());
+            let mut mse = 0.0f64;
+            let mut abs_sum = 0.0f64;
+            for (&a, &b) in orig.iter().zip(dec.iter()) {
+                let d = f64::from(a) - f64::from(b);
+                mse += d * d;
+                abs_sum += d.abs();
+            }
+            let n = orig.len() as f64;
+            mse /= n;
+            let mae = abs_sum / n;
+            let psnr = if mse <= 1e-12 {
+                99.0
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            };
+            (psnr, mae)
+        };
+
+        for &(w, h) in &[(128u32, 128u32), (93, 71)] {
+            let rgba = build_rgba_gradient(w, h);
+            for &(fmt, min_psnr, max_mae) in &[
+                (UtexFormat::Astc4x4, 38.0, 3.0),
+                (UtexFormat::Astc5x5, 36.0, 4.0),
+                (UtexFormat::Astc6x6, 34.0, 5.0),
+                (UtexFormat::Astc8x8, 30.0, 7.0),
+                (UtexFormat::Astc10x10, 27.0, 10.0),
+                (UtexFormat::Astc12x12, 24.0, 12.0),
+            ] {
+                let blocks = compress_android_block_slice(fmt, &rgba, w, h, 50)
+                    .unwrap_or_else(|| panic!("encode {fmt:?} {w}x{h} failed"));
+                let utex_raw = unbound_bundle::utex::encode(fmt, true, w, h, &blocks).unwrap();
+                let utex_dec = unbound_bundle::utex::decode(&utex_raw).unwrap();
+                assert_eq!(utex_dec.format, fmt);
+                assert_eq!((utex_dec.width, utex_dec.height), (w, h));
+                let decoded = unbound_bundle::utex::decode_to_rgba8(
+                    utex_dec.format,
+                    utex_dec.width,
+                    utex_dec.height,
+                    utex_dec.blocks(),
+                )
+                .unwrap();
+                let (psnr, mae) = psnr_and_mae(&rgba, &decoded);
+                assert!(
+                    psnr >= min_psnr && mae <= max_mae,
+                    "{fmt:?} {w}x{h} quality regression: PSNR={psnr:.2} dB (min {min_psnr}), MAE={mae:.2} (max {max_mae})"
+                );
+            }
+        }
+
+        // Size comparison: 256x256 RGBA ASTC 6x6 (~3.56 bpp) vs ETC2 RGBA8 (8 bpp).
+        let rgba_256 = build_rgba_gradient(256, 256);
+        let astc6_blocks =
+            compress_android_block_slice(UtexFormat::Astc6x6, &rgba_256, 256, 256, 50).unwrap();
+        let etc2_blocks =
+            compress_android_block_slice(UtexFormat::Etc2Rgba8, &rgba_256, 256, 256, 50).unwrap();
+        // Raw GPU block payload: 43*43*16 = 29,584 B vs 64*64*16 = 65,536 B (~54.9% smaller).
+        assert_eq!(astc6_blocks.len(), 43 * 43 * 16);
+        assert_eq!(etc2_blocks.len(), 64 * 64 * 16);
+        let reduction_pct = (1.0 - (astc6_blocks.len() as f64 / etc2_blocks.len() as f64)) * 100.0;
+        assert!(
+            (53.0..=57.0).contains(&reduction_pct),
+            "ASTC 6x6 block payload must be ~55% smaller than ETC2 RGBA8, got {reduction_pct:.2}%"
+        );
+        let astc6_dec =
+            unbound_bundle::utex::decode_to_rgba8(UtexFormat::Astc6x6, 256, 256, &astc6_blocks)
+                .unwrap();
+        let (astc6_psnr, astc6_mae) = psnr_and_mae(&rgba_256, &astc6_dec);
+        assert!(
+            astc6_psnr >= 35.0 && astc6_mae <= 4.0,
+            "256x256 ASTC 6x6 quality must stay high: PSNR={astc6_psnr:.2} dB, MAE={astc6_mae:.2}"
         );
 
         let _ = fs::remove_dir_all(&root);

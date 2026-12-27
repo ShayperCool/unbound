@@ -455,7 +455,7 @@ fn handle_native_build_player_request(
                     .overrides
                     .texture_compression
                     .clone()
-                    .unwrap_or_else(|| "etc2".into()),
+                    .unwrap_or_else(|| "auto".into()),
                 managed_trim: ctx.overrides.managed_trim.clone().unwrap_or_else(|| {
                     crate::managed_trim::DEFAULT_ANDROID_MANAGED_TRIM_MODE.into()
                 }),

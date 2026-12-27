@@ -864,8 +864,9 @@ enum BuildCommand {
         /// Disable Editor build callbacks even if Editor scripts implement them.
         #[arg(long)]
         no_build_callbacks: bool,
-        /// GPU texture compression format for packed Android textures (`etc2`, `astc`, or `none`).
-        #[arg(long, default_value = "etc2")]
+        /// GPU texture compression format for packed Android textures (`auto`, `etc2`, `astc`, `astc4x4`, `astc5x5`, `astc6x6`, `astc8x8`, `astc10x10`, `astc12x12`, or `none`).
+        /// `auto` follows `ProjectSettings/ProjectSettings.asset` `m_BuildTargetDefaultTextureCompressionFormat` for `"Android"`.
+        #[arg(long, default_value = "auto")]
         texture_compression: String,
         /// Managed BCL & facade size optimization (`auto`, `full`, `assemblies`, `r2r`, or `off`).
         /// `auto` enables assembly pruning and ReadyToRun stripping for `--release` builds.
@@ -2282,7 +2283,7 @@ fn main() -> anyhow::Result<()> {
                                 aab: false,
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
-                                texture_compression: "etc2".into(),
+                                texture_compression: "auto".into(),
                                 managed_trim: "auto".into(),
                                 minify: "auto".into(),
                                 keystore: None,
