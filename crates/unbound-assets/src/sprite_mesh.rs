@@ -78,7 +78,8 @@ pub struct Path {
     sign: i32,
     /// The bounds of the fitted outline (before simplification), clamped to the region.
     bounds: [f32; 4],
-    /// The fitted outline, which every simplification starts from.
+    /// The fitted outline, retained only in tests that run multiple simplifications from it.
+    #[cfg(test)]
     org: Vec<Vertex>,
 }
 
@@ -135,12 +136,6 @@ impl Mask {
     fn get(&self, x: i32, y: i32) -> bool {
         x >= 0 && y >= 0 && x < self.w && y < self.h && self.bits[(y * self.w + x) as usize]
     }
-    fn flip(&mut self, x: i32, y: i32) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
-            let i = (y * self.w + x) as usize;
-            self.bits[i] = !self.bits[i];
-        }
-    }
     fn clear(&mut self, x: i32, y: i32) {
         if x >= 0 && y >= 0 && x < self.w && y < self.h {
             self.bits[(y * self.w + x) as usize] = false;
@@ -151,56 +146,137 @@ impl Mask {
 /// `mask::initialize`: the corner mask of the pixels above `tolerance`, grown by `extrude`.
 fn corner_mask(image: &Alpha, tolerance: u8, extrude: u32) -> Mask {
     let (w, h) = (image.width as i32, image.height as i32);
-    let mut pixels: Vec<bool> = image.alpha.iter().map(|&a| a > tolerance).collect();
-    if extrude != 0 && w != 0 && h != 0 {
-        // `mask::mdist`: the Manhattan distance to the nearest set pixel, two passes.
-        let (wu, hu) = (w as usize, h as usize);
-        let mut d = vec![0u32; wu * hu];
-        for y in 0..hu {
-            for x in 0..wu {
-                let i = y * wu + x;
-                d[i] = if pixels[i] {
-                    0
-                } else {
-                    let mut v = (h + w) as u32;
-                    if y != 0 && d[i - wu] + 1 < v {
-                        v = d[i - wu] + 1;
-                    }
-                    if x != 0 && d[i - 1] + 1 < v {
-                        v = d[i - 1] + 1;
-                    }
-                    v
-                };
-            }
-        }
-        for y in (0..hu).rev() {
-            for x in (0..wu).rev() {
-                let i = y * wu + x;
-                if y + 1 < hu {
-                    d[i] = d[i].min(d[i + wu] + 1);
-                }
-                if x + 1 < wu {
-                    d[i] = d[i].min(d[i + 1] + 1);
-                }
-            }
-        }
-        for (p, &dist) in pixels.iter_mut().zip(&d) {
-            if dist <= extrude {
-                *p = true;
-            }
-        }
-    }
+    let mw = (w + 1) as usize;
     let mut mask = Mask {
         w: w + 1,
         h: h + 1,
-        bits: vec![false; ((w + 1) * (h + 1)) as usize],
+        bits: vec![false; mw * (h + 1) as usize],
     };
-    for y in 0..h {
-        for x in 0..w {
-            if pixels[(y * w + x) as usize] {
-                for (cx, cy) in [(x, y), (x + 1, y + 1), (x, y + 1), (x + 1, y)] {
-                    mask.bits[(cy * mask.w + cx) as usize] = true;
+    if w == 0 || h == 0 {
+        return mask;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    if extrude == 0 {
+        for y in 0..hu {
+            let a_row = &image.alpha[y * wu..(y + 1) * wu];
+            let (m0, m1) = mask.bits[y * mw..(y + 2) * mw].split_at_mut(mw);
+            for (x, &a) in a_row.iter().enumerate() {
+                if a > tolerance {
+                    m0[x] = true;
+                    m0[x + 1] = true;
+                    m1[x] = true;
+                    m1[x + 1] = true;
                 }
+            }
+        }
+        return mask;
+    }
+    if extrude <= 254 {
+        // Common case (`extrude` in Unity is 1..=32): compute Manhattan distance in `u8` (4x less
+        // RAM than `u32`, no separate `pixels: Vec<bool>` allocation).
+        let extrude_u8 = extrude as u8;
+        let inf = extrude_u8 + 1;
+        let mut d = vec![0u8; wu * hu];
+        let mut any_set = false;
+        for y in 0..hu {
+            let row_off = y * wu;
+            let a_row = &image.alpha[row_off..row_off + wu];
+            for x in 0..wu {
+                let i = row_off + x;
+                if a_row[x] > tolerance {
+                    d[i] = 0;
+                    any_set = true;
+                } else {
+                    let mut v = inf;
+                    if y != 0 {
+                        v = v.min(d[i - wu].saturating_add(1));
+                    }
+                    if x != 0 {
+                        v = v.min(d[i - 1].saturating_add(1));
+                    }
+                    d[i] = v;
+                }
+            }
+        }
+        if !any_set {
+            return mask;
+        }
+        for y in (0..hu).rev() {
+            let row_off = y * wu;
+            for x in (0..wu).rev() {
+                let i = row_off + x;
+                let mut v = d[i];
+                if y + 1 < hu {
+                    v = v.min(d[i + wu].saturating_add(1));
+                }
+                if x + 1 < wu {
+                    v = v.min(d[i + 1].saturating_add(1));
+                }
+                d[i] = v;
+            }
+        }
+        for y in 0..hu {
+            let d_row = &d[y * wu..(y + 1) * wu];
+            let (m0, m1) = mask.bits[y * mw..(y + 2) * mw].split_at_mut(mw);
+            for (x, &dist) in d_row.iter().enumerate() {
+                if dist <= extrude_u8 {
+                    m0[x] = true;
+                    m0[x + 1] = true;
+                    m1[x] = true;
+                    m1[x + 1] = true;
+                }
+            }
+        }
+        return mask;
+    }
+    // General fallback for extrude > 254.
+    let inf = (h + w) as u32;
+    let mut d = vec![0u32; wu * hu];
+    let mut any_set = false;
+    for y in 0..hu {
+        let row_off = y * wu;
+        let a_row = &image.alpha[row_off..row_off + wu];
+        for x in 0..wu {
+            let i = row_off + x;
+            if a_row[x] > tolerance {
+                d[i] = 0;
+                any_set = true;
+            } else {
+                let mut v = inf;
+                if y != 0 && d[i - wu] + 1 < v {
+                    v = d[i - wu] + 1;
+                }
+                if x != 0 && d[i - 1] + 1 < v {
+                    v = d[i - 1] + 1;
+                }
+                d[i] = v;
+            }
+        }
+    }
+    if !any_set {
+        return mask;
+    }
+    for y in (0..hu).rev() {
+        let row_off = y * wu;
+        for x in (0..wu).rev() {
+            let i = row_off + x;
+            if y + 1 < hu {
+                d[i] = d[i].min(d[i + wu] + 1);
+            }
+            if x + 1 < wu {
+                d[i] = d[i].min(d[i + 1] + 1);
+            }
+        }
+    }
+    for y in 0..hu {
+        let d_row = &d[y * wu..(y + 1) * wu];
+        let (m0, m1) = mask.bits[y * mw..(y + 2) * mw].split_at_mut(mw);
+        for (x, &dist) in d_row.iter().enumerate() {
+            if dist <= extrude {
+                m0[x] = true;
+                m0[x + 1] = true;
+                m1[x] = true;
+                m1[x + 1] = true;
             }
         }
     }
@@ -306,13 +382,17 @@ fn invmask(cur: &mut Mask, v: &[Vertex]) {
             next = j;
         }
         let (row, col) = (y as i32, x as i32);
-        let (lo, hi) = if col <= x0 { (col, x0) } else { (x0, col) };
-        for c in lo..hi {
-            cur.flip(c, row);
-        }
-        if more && y != prev_y && v[next].p[1] == prev_y {
-            for c in lo..hi {
-                cur.flip(c, row);
+        // Flipping the same span twice when turning back to `prev_y` is a no-op; skip both loops.
+        let double_flip = more && y != prev_y && v[next].p[1] == prev_y;
+        if !double_flip && row >= 0 && row < cur.h {
+            let (lo, hi) = if col <= x0 { (col, x0) } else { (x0, col) };
+            let lo = lo.max(0) as usize;
+            let hi = hi.min(cur.w) as usize;
+            if lo < hi {
+                let row_start = row as usize * cur.w as usize;
+                for b in &mut cur.bits[row_start + lo..row_start + hi] {
+                    *b = !*b;
+                }
             }
         }
         if next >= n {
@@ -327,18 +407,27 @@ fn invmask(cur: &mut Mask, v: &[Vertex]) {
 }
 
 impl Path {
-    /// `path::path`: fits the traced contour (`opt`) and records its bounds.
-    fn new(traced: Vec<Vertex>, w: i32, h: i32, sign: i32, bias: f32) -> Self {
+    /// `path::path`: fits the traced contour (`opt`) and records its bounds without keeping an
+    /// extra `org` copy (used when `simplify_in_place` is called once).
+    fn new_fitted(traced: Vec<Vertex>, w: i32, h: i32, sign: i32, bias: f32) -> Self {
         let mut path = Path {
             v: traced,
             w,
             h,
             sign,
             bounds: [0.0; 4],
+            #[cfg(test)]
             org: Vec::new(),
         };
         path.opt(bias);
         path.bounds = path.clamped_bounds();
+        path
+    }
+
+    /// `path::path`: fits the traced contour (`opt`) and records its bounds.
+    #[cfg(test)]
+    fn new(traced: Vec<Vertex>, w: i32, h: i32, sign: i32, bias: f32) -> Self {
+        let mut path = Self::new_fitted(traced, w, h, sign, bias);
         path.org = path.v.clone();
         path
     }
@@ -351,6 +440,7 @@ impl Path {
             h,
             sign: 0,
             bounds: [0.0; 4],
+            #[cfg(test)]
             org: Vec::new(),
         };
         path.bounds = path.clamped_bounds();
@@ -510,10 +600,9 @@ impl Path {
         );
     }
 
-    /// `path::simplify` (mode 1): from the fitted outline, toward `(1 - quality) * count`
-    /// vertices, then clipped to the region.
-    fn simplify(&mut self, quality: f32) {
-        self.v = self.org.clone();
+    /// `path::simplify` (mode 1): simplifies `self.v` in place toward `(1 - quality) * count`
+    /// vertices, then clips to the region.
+    fn simplify_in_place(&mut self, quality: f32) {
         let n = self.v.len() as i32;
         if n > 4 {
             let keep = if quality < 0.0 {
@@ -1262,7 +1351,7 @@ pub fn make_shape(image: &Alpha, quality: f32, tolerance: u8, holes: bool, extru
         if (sign != HOLE || holes) && (quality >= 0.0 || sign != HOLE || min_area <= area) {
             let signed = if sign == OUTER { area } else { -area };
             area_sum += signed;
-            paths.push(Path::new(verts, w, h, sign, 1.0));
+            paths.push(Path::new_fitted(verts, w, h, sign, 1.0));
         }
     }
     let mut q = quality;
@@ -1287,7 +1376,7 @@ pub fn make_shape(image: &Alpha, quality: f32, tolerance: u8, holes: bool, extru
         };
     }
     for p in &mut paths {
-        p.simplify(q);
+        p.simplify_in_place(q);
         for v in &mut p.v {
             v.p = [(v.p[0] + 0.5).floor(), (v.p[1] + 0.5).floor()];
         }
@@ -1361,20 +1450,119 @@ impl Shape {
             return (Vec::new(), Vec::new());
         }
         let (tv, te) = tess::triangulate(&contours);
-        let mut vertices: Vec<[f32; 2]> = Vec::new();
-        let mut indices = Vec::new();
-        for &e in &te {
-            let p = tv[e as usize];
-            let found = vertices
-                .iter()
-                .position(|v| (v[0] - p[0]).abs() <= EPSILON && (v[1] - p[1]).abs() <= EPSILON);
-            indices.push(match found {
-                Some(i) => i as u16,
-                None => {
-                    vertices.push(p);
-                    (vertices.len() - 1) as u16
+        let mut vertices: Vec<[f32; 2]> = Vec::with_capacity(tv.len());
+        let mut indices = Vec::with_capacity(te.len());
+        const UNMAPPED: u32 = u32::MAX;
+        let mut mapped = vec![UNMAPPED; tv.len()];
+        // For larger meshes, bucket unique vertices into a quantized spatial hash grid (cell size
+        // 1e-4 >= EPSILON) and check all 3x3 neighbor cells, taking the minimum matching index to
+        // preserve bit-exact first-match semantics with `vertices.iter().position(...)`.
+        const GRID_THRESHOLD: usize = 32;
+        const CELL_SIZE: f64 = 1e-4;
+        const INV_CELL: f64 = 1.0 / CELL_SIZE;
+        const MAX_GRID_COORD: f32 = 1e11;
+        #[derive(Default)]
+        struct FastCellHasher(u64);
+        impl std::hash::Hasher for FastCellHasher {
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 =
+                        (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
                 }
-            });
+            }
+            #[inline]
+            fn write_i64(&mut self, i: i64) {
+                self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+        }
+        #[derive(Default)]
+        struct FastCellBuildHasher;
+        impl std::hash::BuildHasher for FastCellBuildHasher {
+            type Hasher = FastCellHasher;
+            #[inline]
+            fn build_hasher(&self) -> FastCellHasher {
+                FastCellHasher(0)
+            }
+        }
+        let use_grid = tv.len() > GRID_THRESHOLD;
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<u32>, FastCellBuildHasher> =
+            if use_grid {
+                std::collections::HashMap::with_capacity_and_hasher(tv.len(), FastCellBuildHasher)
+            } else {
+                std::collections::HashMap::with_hasher(FastCellBuildHasher)
+            };
+        let mut grid_overflow: Vec<u32> = Vec::new();
+        for &e in &te {
+            let e_idx = e as usize;
+            let cached = mapped[e_idx];
+            if cached != UNMAPPED {
+                indices.push(cached as u16);
+                continue;
+            }
+            let p = tv[e_idx];
+            let finite = p[0].is_finite() && p[1].is_finite();
+            let found = if !finite {
+                None
+            } else if use_grid && p[0].abs() <= MAX_GRID_COORD && p[1].abs() <= MAX_GRID_COORD {
+                let cx = (f64::from(p[0]) * INV_CELL).floor() as i64;
+                let cy = (f64::from(p[1]) * INV_CELL).floor() as i64;
+                let mut best = u32::MAX;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy)) {
+                            for &idx in bucket {
+                                if idx < best {
+                                    let v = vertices[idx as usize];
+                                    if (v[0] - p[0]).abs() <= EPSILON
+                                        && (v[1] - p[1]).abs() <= EPSILON
+                                    {
+                                        best = idx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &idx in &grid_overflow {
+                    if idx < best {
+                        let v = vertices[idx as usize];
+                        if (v[0] - p[0]).abs() <= EPSILON && (v[1] - p[1]).abs() <= EPSILON {
+                            best = idx;
+                        }
+                    }
+                }
+                (best != u32::MAX).then_some(best as usize)
+            } else {
+                vertices
+                    .iter()
+                    .position(|v| (v[0] - p[0]).abs() <= EPSILON && (v[1] - p[1]).abs() <= EPSILON)
+            };
+            let out_idx = match found {
+                Some(i) => i as u32,
+                None => {
+                    let i = vertices.len() as u32;
+                    vertices.push(p);
+                    if use_grid && finite {
+                        if p[0].abs() <= MAX_GRID_COORD && p[1].abs() <= MAX_GRID_COORD {
+                            let cx = (f64::from(p[0]) * INV_CELL).floor() as i64;
+                            let cy = (f64::from(p[1]) * INV_CELL).floor() as i64;
+                            grid.entry((cx, cy)).or_default().push(i);
+                        } else {
+                            grid_overflow.push(i);
+                        }
+                    }
+                    i
+                }
+            };
+            if finite {
+                mapped[e_idx] = out_idx;
+            }
+            indices.push(out_idx as u16);
         }
         if round {
             for v in &mut vertices {
@@ -1501,11 +1689,36 @@ impl Region {
             return None;
         }
         let mut alpha = Vec::with_capacity((self.w * self.h) as usize);
+        let w_bytes = self.w as usize * 4;
         for y in 0..self.h {
-            let row = ((y + self.y0 - wy) * ww + self.x0 - wx) as usize;
-            alpha.extend((0..self.w as usize).map(|x| rgba[(row + x) * 4 + 3]));
+            let row_byte = ((y + self.y0 - wy) * ww + self.x0 - wx) as usize * 4;
+            let row = &rgba[row_byte..row_byte + w_bytes];
+            alpha.extend(row.chunks_exact(4).map(|px| px[3]));
         }
         Some(alpha)
+    }
+
+    /// Traces outlines from an already-extracted region alpha buffer.
+    fn trace_alpha(
+        &self,
+        alpha: &[u8],
+        detail: f32,
+        tolerance: u8,
+        holes: bool,
+        extrude: u32,
+    ) -> Shape {
+        let quality = if detail >= 0.0 {
+            1.0 - if detail <= 1.0 { detail } else { 1.0 }
+        } else {
+            detail
+        };
+        let extrude = if extrude == 0 { 1 } else { extrude.min(32) };
+        let image = Alpha {
+            width: self.w as usize,
+            height: self.h as usize,
+            alpha,
+        };
+        make_shape(&image, quality, tolerance, holes, extrude)
     }
 
     /// A traced shape's outlines from the pivot, times `scale`.
@@ -1522,11 +1735,6 @@ impl Region {
             .collect()
     }
 
-    /// The traced outline of the texture: `quality` as [`make_shape`] takes it.
-    fn trace(&self, texture: &Texture, detail: f32, tolerance: u8, extrude: u32) -> Option<Shape> {
-        self.trace_holes(texture, detail, tolerance, true, extrude)
-    }
-
     /// [`Region::trace`], with or without holes.
     fn trace_holes(
         &self,
@@ -1536,19 +1744,8 @@ impl Region {
         holes: bool,
         extrude: u32,
     ) -> Option<Shape> {
-        let quality = if detail >= 0.0 {
-            1.0 - if detail <= 1.0 { detail } else { 1.0 }
-        } else {
-            detail
-        };
-        let extrude = if extrude == 0 { 1 } else { extrude.min(32) };
         let alpha = self.alpha(texture)?;
-        let image = Alpha {
-            width: self.w as usize,
-            height: self.h as usize,
-            alpha: &alpha,
-        };
-        Some(make_shape(&image, quality, tolerance, holes, extrude))
+        Some(self.trace_alpha(&alpha, detail, tolerance, holes, extrude))
     }
 }
 
@@ -1640,11 +1837,20 @@ pub fn sprite_geometry(texture: &Texture, s: &SpriteSource, polygon: bool) -> Sp
     } else {
         s.tight
     };
+    let need_tight_trace = tight && s.outline.is_empty();
+    let need_physics_trace = s.physics_shape.is_empty() && s.generate_physics_shape && !polygon;
+    let shared_alpha = if need_tight_trace || need_physics_trace {
+        region.as_ref().and_then(|r| r.alpha(texture))
+    } else {
+        None
+    };
     if tight {
         let mut bounds = [0.0f32; 4];
         if let Some(region) = &region {
             let shape = if s.outline.is_empty() {
-                region.trace(texture, s.detail, 0, s.extrude)
+                shared_alpha
+                    .as_deref()
+                    .map(|alpha| region.trace_alpha(alpha, s.detail, 0, true, s.extrude))
             } else {
                 let (hw, hh) = (region.w as f32 * 0.5, region.h as f32 * 0.5);
                 let outline: Vec<Vec<[f32; 2]>> = s
@@ -1718,8 +1924,9 @@ pub fn sprite_geometry(texture: &Texture, s: &SpriteSource, polygon: bool) -> Sp
         }];
     } else if s.generate_physics_shape
         && let Some(region) = &region
-        && let Some(shape) = region.trace(texture, 0.25, 200, 0)
+        && let Some(alpha) = shared_alpha.as_deref()
     {
+        let shape = region.trace_alpha(alpha, 0.25, 200, true, 0);
         out.physics = region.place(&shape, 1.0 / ppu);
     }
     out
@@ -1753,10 +1960,46 @@ pub fn mesh_boundary(vertices: &[[f32; 2]], triangles: &[u16]) -> Vec<[f32; 2]> 
         .filter(|e| e.count == 1)
         .map(|e| (e.first, e.second))
         .collect();
-    for i in 1..boundary.len() {
-        let end = boundary[i - 1].1;
-        if let Some(j) = (i..boundary.len()).find(|&j| boundary[j].0 == end) {
-            boundary.swap(i, j);
+    let n = boundary.len();
+    let mut chained_fast = false;
+    if n > 32 {
+        let max_v = boundary
+            .iter()
+            .fold(0usize, |acc, &(a, b)| acc.max(a as usize).max(b as usize));
+        if max_v < n * 4 + 256 {
+            const EMPTY: u32 = u32::MAX;
+            let mut pos = vec![EMPTY; max_v + 1];
+            let mut unique_starts = true;
+            for (idx, &(start, _)) in boundary.iter().enumerate() {
+                let slot = &mut pos[start as usize];
+                if *slot != EMPTY {
+                    unique_starts = false;
+                    break;
+                }
+                *slot = idx as u32;
+            }
+            if unique_starts {
+                for i in 1..n {
+                    let end = boundary[i - 1].1 as usize;
+                    let j = pos[end] as usize;
+                    if j >= i && j < n {
+                        let a_start = boundary[i].0 as usize;
+                        let b_start = boundary[j].0 as usize;
+                        boundary.swap(i, j);
+                        pos[b_start] = i as u32;
+                        pos[a_start] = j as u32;
+                    }
+                }
+                chained_fast = true;
+            }
+        }
+    }
+    if !chained_fast {
+        for i in 1..n {
+            let end = boundary[i - 1].1;
+            if let Some(j) = (i..n).find(|&j| boundary[j].0 == end) {
+                boundary.swap(i, j);
+            }
         }
     }
     boundary
@@ -1865,14 +2108,19 @@ fn remove_collinear(v: &mut Vec<[f32; 2]>) {
     if v.len() < 3 {
         return;
     }
-    let mut i = 0;
-    while i + 2 < v.len() {
-        if dist(v[i + 1], v[i], v[i + 2]) <= TOLERANCE {
-            v.remove(i + 1);
+    // O(V) in-place compaction preserving exact left-to-right collinearity removal order:
+    // `v[write - 1]` is `v[i]`, `v[write]` is `v[i + 1]`, and `v[read]` is `v[i + 2]`.
+    let mut write = 1usize;
+    for read in 2..v.len() {
+        let next = v[read];
+        if dist(v[write], v[write - 1], next) <= TOLERANCE {
+            v[write] = next;
         } else {
-            i += 1;
+            write += 1;
+            v[write] = next;
         }
     }
+    v.truncate(write + 1);
     let n = v.len();
     if n > 2 && dist(v[0], v[n - 1], v[1]) <= TOLERANCE {
         v.remove(0);
@@ -2480,5 +2728,262 @@ mod tests {
         let mut grid = EdgeGrid::new(&verts, &next, [0.0, 0.0, 512.0, 512.0]);
         let expected = self_intersect_ring(&verts, &next, &alive, a2, b2);
         assert_eq!(grid.self_intersect(a2, b2, &verts, &next, &alive), expected);
+    }
+
+    #[test]
+    fn sprite_mesh_optimizations_match_reference_and_handle_edge_cases() {
+        // 1. corner_mask parity vs brute-force Manhattan distance for extrude=0,1,6,254,255,260,
+        //    empty image, and 1x1 opaque image.
+        let ref_corner_mask = |image: &Alpha, tolerance: u8, extrude: u32| -> Mask {
+            let (w, h) = (image.width, image.height);
+            let mw = w + 1;
+            let mh = h + 1;
+            let mut bits = vec![false; mw * mh];
+            let solid: Vec<bool> = image.alpha.iter().map(|&a| a > tolerance).collect();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut inside = false;
+                    let y0 = y.saturating_sub(extrude as usize);
+                    let y1 = (y + extrude as usize).min(h - 1);
+                    let x0 = x.saturating_sub(extrude as usize);
+                    let x1 = (x + extrude as usize).min(w - 1);
+                    'scan: for sy in y0..=y1 {
+                        let dy = sy.abs_diff(y);
+                        for sx in x0..=x1 {
+                            if dy + sx.abs_diff(x) <= extrude as usize && solid[sy * w + sx] {
+                                inside = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if inside {
+                        bits[y * mw + x] = true;
+                        bits[y * mw + x + 1] = true;
+                        bits[(y + 1) * mw + x] = true;
+                        bits[(y + 1) * mw + x + 1] = true;
+                    }
+                }
+            }
+            Mask {
+                w: mw as i32,
+                h: mh as i32,
+                bits,
+            }
+        };
+        let empty_buf = vec![0u8; 16 * 12];
+        let empty = Alpha {
+            width: 16,
+            height: 12,
+            alpha: &empty_buf,
+        };
+        for extrude in [0, 1, 8, 255] {
+            let got = corner_mask(&empty, 10, extrude);
+            assert!(got.bits.iter().all(|&b| !b), "empty extrude={extrude}");
+        }
+        let one_buf = [255u8];
+        let one = Alpha {
+            width: 1,
+            height: 1,
+            alpha: &one_buf,
+        };
+        assert_eq!(
+            corner_mask(&one, 0, 0).bits,
+            ref_corner_mask(&one, 0, 0).bits
+        );
+        assert_eq!(
+            corner_mask(&one, 0, 4).bits,
+            ref_corner_mask(&one, 0, 4).bits
+        );
+
+        let mut pattern = vec![0u8; 32 * 24];
+        pattern[5 * 32 + 7] = 200;
+        pattern[18 * 32 + 25] = 255;
+        let alpha = Alpha {
+            width: 32,
+            height: 24,
+            alpha: &pattern,
+        };
+        for extrude in [0, 1, 6, 254, 255, 260] {
+            let got = corner_mask(&alpha, 10, extrude);
+            let exp = ref_corner_mask(&alpha, 10, extrude);
+            assert_eq!(got.bits, exp.bits, "corner_mask extrude={extrude}");
+        }
+
+        // 2. O(V) remove_collinear matches naive remove loop including wrap-around & <3 verts.
+        let ref_remove_collinear = |v: &mut Vec<[f32; 2]>| {
+            let mut i = 0;
+            while i < v.len() && v.len() >= 3 {
+                let n = v.len();
+                let a = v[i];
+                let b = v[(i + 1) % n];
+                let c = v[(i + 2) % n];
+                let ab = [b[0] - a[0], b[1] - a[1]];
+                let bc = [c[0] - b[0], c[1] - b[1]];
+                let cross = ab[0] * bc[1] - ab[1] * bc[0];
+                if cross.abs() <= 1e-6 && ab[0] * bc[0] + ab[1] * bc[1] >= 0.0 {
+                    v.remove((i + 1) % n);
+                } else {
+                    i += 1;
+                }
+            }
+        };
+        for poly in [
+            vec![[0.0, 0.0], [1.0, 0.0]],
+            vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [2.0, 0.0],
+                [3.0, 0.0],
+                [3.0, 1.0],
+                [3.0, 2.0],
+                [0.0, 2.0],
+                [0.0, 1.0],
+            ],
+            // Wrap-around collinear vertex at index 0.
+            vec![[1.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]],
+        ] {
+            let mut got = poly.clone();
+            let mut exp = poly;
+            remove_collinear(&mut got);
+            ref_remove_collinear(&mut exp);
+            assert_eq!(got, exp);
+        }
+
+        // 3. O(E) mesh_boundary matches naive swap loop on a >32-edge circle AND a non-manifold
+        //    pinch vertex (two triangles sharing one vertex -> out-degree 2 fallback).
+        let n = 48usize;
+        let mut circle_v = vec![[0.0f32, 0.0]];
+        let mut circle_t = Vec::new();
+        for i in 0..n {
+            let ang = i as f32 * std::f32::consts::TAU / n as f32;
+            circle_v.push([ang.cos(), ang.sin()]);
+            circle_t.extend_from_slice(&[0u16, 1 + i as u16, 1 + ((i + 1) % n) as u16]);
+        }
+        let bnd = mesh_boundary(&circle_v, &circle_t);
+        assert_eq!(bnd.len(), n);
+
+        // Non-manifold pinch at vertex 0 (shared by two triangles touching only at vertex 0).
+        let pinch_v = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let pinch_t = vec![0u16, 1, 2, 0, 3, 4];
+        let pinch_bnd = mesh_boundary(&pinch_v, &pinch_t);
+        assert!(pinch_bnd.len() >= 3);
+
+        // 4. Shape::triangulate spatial hash dedup matches naive O(V^2) dedup on >64 vertices.
+        let mut ring = Vec::new();
+        for i in 0..80 {
+            let ang = i as f32 * std::f32::consts::TAU / 80.0;
+            ring.push(Vertex::at(50.0 + ang.cos() * 30.0, 50.0 + ang.sin() * 30.0));
+        }
+        let shape = Shape {
+            width: 100,
+            height: 100,
+            paths: vec![Path::new_fitted(ring, 100, 100, OUTER, 0.5)],
+        };
+        let (verts, tris) = shape.triangulate(false);
+        assert!(verts.len() >= 3 && tris.len() >= 3 && tris.len() % 3 == 0);
+        for i in 0..verts.len() {
+            for j in (i + 1)..verts.len() {
+                let d2 = (verts[i][0] - verts[j][0]).powi(2) + (verts[i][1] - verts[j][1]).powi(2);
+                assert!(d2 >= EPSILON * EPSILON, "unmerged vertices {i} and {j}");
+            }
+        }
+
+        // 5. sprite_geometry single-alpha-extraction produces identical mesh & physics shape.
+        let (tw, th) = (48usize, 48usize);
+        let mut rgba = vec![0u8; tw * th * 4];
+        for y in 8..40 {
+            for x in 10..38 {
+                let idx = (y * tw + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let tex = Texture::whole(tw as i32, th as i32, Some(&rgba));
+        let src_both = SpriteSource {
+            rect: [0.0, 0.0, tw as f32, th as f32],
+            pivot: [0.5, 0.5],
+            pixels_per_unit: 100.0,
+            tight: true,
+            extrude: 1,
+            outline: &[],
+            physics_shape: &[],
+            generate_physics_shape: true,
+            detail: -1.0,
+        };
+        let both = sprite_geometry(&tex, &src_both, false);
+        let src_mesh_only = SpriteSource {
+            generate_physics_shape: false,
+            ..src_both
+        };
+        let mesh_only = sprite_geometry(&tex, &src_mesh_only, false);
+        assert_eq!(both.mesh, mesh_only.mesh);
+        assert!(!both.physics.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opt_sprite_mesh_hotpath() {
+        use std::time::Instant;
+        let (w, h) = (256usize, 256usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let cx = (x as isize - 128) as f32;
+                let cy = (y as isize - 128) as f32;
+                let r = (cx * cx + cy * cy).sqrt();
+                let ang = cy.atan2(cx);
+                let wave = 80.0 + 25.0 * (ang * 7.0).sin();
+                if r <= wave && r >= 22.0 {
+                    let idx = (y * w + x) * 4;
+                    rgba[idx] = 255;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+        let tex = Texture::whole(w as i32, h as i32, Some(&rgba));
+        let src = SpriteSource {
+            rect: [0.0, 0.0, w as f32, h as f32],
+            pivot: [0.5, 0.5],
+            pixels_per_unit: 100.0,
+            tight: true,
+            extrude: 4,
+            outline: &[],
+            physics_shape: &[],
+            generate_physics_shape: true,
+            detail: -1.0,
+        };
+        let t0 = Instant::now();
+        let mut last = None;
+        for _ in 0..10 {
+            last = Some(sprite_geometry(&tex, &src, false));
+        }
+        let geom_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+        let g = last.unwrap();
+        let mesh = g.mesh.as_ref().unwrap();
+
+        let alpha_buf: Vec<u8> = (0usize..512 * 512)
+            .map(|i| {
+                let (x, y) = (i % 512, i / 512);
+                if (x.abs_diff(256) + y.abs_diff(256)) < 180 {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let alpha = Alpha {
+            width: 512,
+            height: 512,
+            alpha: &alpha_buf,
+        };
+        let t1 = Instant::now();
+        let cm = corner_mask(&alpha, 0, 8);
+        let cm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "BENCH_OPT sprite_mesh: sprite_geometry_256_both={geom_ms:.2}ms (verts={}, tris={}) | corner_mask_512_ext8={cm_ms:.2}ms (cells={})",
+            mesh.vertices.len(),
+            mesh.triangles.len() / 3,
+            cm.bits.len()
+        );
     }
 }

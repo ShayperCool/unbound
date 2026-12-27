@@ -157,9 +157,10 @@ impl Layout {
             if texels.len() < tw * th * 4 {
                 continue;
             }
-            // Fast path: unrotated sprite whose mask lies completely within both page and source
-            // texture copies contiguous 1-bit runs via slice `copy_from_slice` and `fill(true)`.
-            if p.rotation == rotation::NONE
+            // Fast path: unrotated or vertically-flipped sprite whose mask lies completely within
+            // both page and source texture copies contiguous 1-bit runs via slice `copy_from_slice`
+            // and `fill(true)`.
+            if matches!(p.rotation, rotation::NONE | rotation::FLIP_VERTICAL)
                 && p.x >= 0
                 && p.y >= 0
                 && (p.x + mask.w) as usize <= w
@@ -174,10 +175,12 @@ impl Layout {
                 let ox0 = p.origin[0] as usize;
                 let oy0 = p.origin[1] as usize;
                 let mw = mask.w as usize;
+                let flip_y = p.rotation == rotation::FLIP_VERTICAL;
                 for row in 0..mask.h {
                     let row_words = mask.row(row);
                     let dy_base = (py0 + row as usize) * w + px0;
-                    let sy_base = (oy0 + row as usize) * tw + ox0;
+                    let src_row = if flip_y { mask.h - 1 - row } else { row };
+                    let sy_base = (oy0 + src_row as usize) * tw + ox0;
                     let mut col = 0usize;
                     while col < mw {
                         let w_idx = col / 64;
@@ -612,28 +615,38 @@ impl Rng {
     }
 }
 
-/// The seed of a sprite's search: the MD4 of the previous seed and the rect's size (each as
-/// thousandths).
-fn seed(previous: u32, width: f32, height: f32) -> u32 {
-    let mut message = Vec::with_capacity(20);
-    message.extend_from_slice(&previous.to_le_bytes());
-    for v in [width, height] {
-        message.extend_from_slice(&float_feed(v));
+/// How a float enters the hash: finite values as thousandths (64-bit), infinities as text.
+#[inline]
+fn float_feed_bytes(v: f32) -> ([u8; 8], usize) {
+    if v == f32::NEG_INFINITY {
+        (*b"-inf\0\0\0\0", 4)
+    } else if v < f32::INFINITY {
+        (((v as f64 * 1000.0) as i64).to_le_bytes(), 8)
+    } else {
+        (*b"+inf\0\0\0\0", 4)
     }
-    let digest = unbound_project::md4::md4(&message);
-    let word = |i: usize| u32::from_le_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap());
-    word(0) ^ word(1) ^ word(2) ^ word(3)
 }
 
-/// How a float enters the hash: finite values as thousandths (64-bit), infinities as text.
+#[cfg(test)]
 fn float_feed(v: f32) -> Vec<u8> {
-    if v == f32::NEG_INFINITY {
-        b"-inf".to_vec()
-    } else if v < f32::INFINITY {
-        ((v as f64 * 1000.0) as i64).to_le_bytes().to_vec()
-    } else {
-        b"+inf".to_vec()
+    let (bytes, len) = float_feed_bytes(v);
+    bytes[..len].to_vec()
+}
+
+/// The seed of a sprite's search: the MD4 of the previous seed and the rect's size (each as
+/// thousandths). Uses a stack buffer to avoid per-sprite heap allocations.
+fn seed(previous: u32, width: f32, height: f32) -> u32 {
+    let mut message = [0u8; 20];
+    message[..4].copy_from_slice(&previous.to_le_bytes());
+    let mut len = 4usize;
+    for v in [width, height] {
+        let (bytes, n) = float_feed_bytes(v);
+        message[len..len + n].copy_from_slice(&bytes[..n]);
+        len += n;
     }
+    let digest = unbound_project::md4::md4(&message[..len]);
+    let word = |i: usize| u32::from_le_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap());
+    word(0) ^ word(1) ^ word(2) ^ word(3)
 }
 
 /// The smallest power of two above `v` (`v` = 2^k - 1 gives 2^k).
@@ -677,6 +690,7 @@ impl Bits {
         self.data[y as usize * self.words + x as usize / 64] >> (x % 64) & 1 != 0
     }
 
+    #[cfg(test)]
     fn set(&mut self, x: i32, y: i32) {
         self.data[y as usize * self.words + x as usize / 64] |= 1 << (x % 64);
     }
@@ -720,19 +734,6 @@ impl Bits {
                 (1u64 << (b1 + 1)) - 1
             };
             row[w1] |= end_mask;
-        }
-    }
-
-    /// Bits `start..start + 64` of row `y` when `start = word * 64 + bit` (`bit < 64`).
-    /// Assumes no bits at or beyond `self.w` are set in `self.data`.
-    #[inline(always)]
-    fn window_word(&self, y: i32, word: usize, bit: u32) -> u64 {
-        let row = self.row(y);
-        let low = row.get(word).copied().unwrap_or(0) >> bit;
-        if bit == 0 {
-            low
-        } else {
-            low | (row.get(word + 1).copied().unwrap_or(0) << (64 - bit))
         }
     }
 
@@ -913,52 +914,147 @@ struct Page {
     bits: Bits,
     /// The highest column and row its sprites use (without their padding).
     used: [i32; 2],
+    /// Per-row lowest set column (`i32::MAX` when row is empty).
+    row_min_x: Vec<i32>,
+    /// Per-row highest set column (`-1` when row is empty).
+    row_max_x: Vec<i32>,
+    /// Highest set column and row anywhere on the page (`-1` when empty).
+    max_set_x: i32,
+    max_set_y: i32,
+}
+
+impl Page {
+    fn new(max: i32) -> Self {
+        Self::with_size(max, max)
+    }
+
+    fn with_size(w: i32, h: i32) -> Self {
+        let hu = h.max(0) as usize;
+        Self {
+            bits: Bits::new(w, h),
+            used: [0, 0],
+            row_min_x: vec![i32::MAX; hu],
+            row_max_x: vec![-1; hu],
+            max_set_x: -1,
+            max_set_y: -1,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_bit(&mut self, x: i32, y: i32) {
+        self.bits.set(x, y);
+        let yu = y as usize;
+        self.row_min_x[yu] = self.row_min_x[yu].min(x);
+        self.row_max_x[yu] = self.row_max_x[yu].max(x);
+        self.max_set_x = self.max_set_x.max(x);
+        self.max_set_y = self.max_set_y.max(y);
+    }
+
+    #[cfg(test)]
+    fn set_span(&mut self, y: i32, x0: i32, x1: i32) {
+        if x0 > x1 {
+            return;
+        }
+        self.bits.set_span(y, x0, x1);
+        let yu = y as usize;
+        self.row_min_x[yu] = self.row_min_x[yu].min(x0);
+        self.row_max_x[yu] = self.row_max_x[yu].max(x1);
+        self.max_set_x = self.max_set_x.max(x1);
+        self.max_set_y = self.max_set_y.max(y);
+    }
+}
+
+/// Checks whether `m_row[w_start..=w_end]` shifted by `(x_word, x_bit)` overlaps `p_row`.
+/// Caller guarantees `x_word + w_end < p_row.len()`.
+#[inline(always)]
+fn rows_overlap(
+    m_row: &[u64],
+    p_row: &[u64],
+    w_start: usize,
+    w_end: usize,
+    x_word: usize,
+    x_bit: u32,
+) -> bool {
+    if x_bit == 0 {
+        for w_idx in w_start..=w_end {
+            if (m_row[w_idx] & p_row[x_word + w_idx]) != 0 {
+                return true;
+            }
+        }
+    } else {
+        let inv_bit = 64 - x_bit;
+        let p_len = p_row.len();
+        for w_idx in w_start..=w_end {
+            let m_word = m_row[w_idx];
+            if m_word != 0 {
+                let p_idx = x_word + w_idx;
+                let mut p_word = p_row[p_idx] >> x_bit;
+                if p_idx + 1 < p_len {
+                    p_word |= p_row[p_idx + 1] << inv_bit;
+                }
+                if (m_word & p_word) != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether `mask` at (`x`, `y`) overlaps the page: an occupied bit, or a bit off the page beyond
 /// the padding's overhang.
-fn overlaps(mask: &PaddedMask, page: &Bits, pad: i32, x: i32, y: i32) -> bool {
+fn overlaps(mask: &PaddedMask, page: &Page, pad: i32, x: i32, y: i32) -> bool {
     if x < 0 || y < 0 {
         return true;
     }
     if mask.min_y > mask.max_y {
         return false;
     }
+    let page_bits = &page.bits;
     let x_word = x as usize / 64;
     let x_bit = (x as u32) % 64;
     // Fast path: every non-empty row lies below `page.h`.
-    if y + mask.max_y < page.h {
-        if x + mask.max_last >= page.w + pad {
+    if y + mask.max_y < page_bits.h {
+        if x + mask.max_last >= page_bits.w + pad {
             return true;
         }
-        let max_col_on_page = page.w - 1 - x;
-        if max_col_on_page < 0 {
+        if y + mask.min_y > page.max_set_y || x > page.max_set_x {
             return false;
         }
-        for row in mask.min_y..=mask.max_y {
+        let row_end = mask.max_y.min(page.max_set_y - y);
+        for row in mask.min_y..=row_end {
+            let py = y + row;
+            let p_max = page.row_max_x[py as usize];
+            if p_max < 0 {
+                continue;
+            }
             let last = mask.row_last[row as usize];
             if last < 0 {
                 continue;
             }
             let first = mask.row_first[row as usize];
-            if first > max_col_on_page {
+            let p_min = page.row_min_x[py as usize];
+            if x + first > p_max || x + last < p_min {
                 continue;
             }
-            let py = y + row;
+            let col_lo = first.max(p_min - x);
+            let col_hi = last.min(p_max - x);
             let m_row = mask.bits.row(row);
-            let w_start = first as usize / 64;
-            let w_end = last.min(max_col_on_page) as usize / 64;
-            for w_idx in w_start..=w_end {
-                let m_word = m_row[w_idx];
-                if m_word != 0 && (m_word & page.window_word(py, x_word + w_idx, x_bit)) != 0 {
-                    return true;
-                }
+            let p_row = page_bits.row(py);
+            if rows_overlap(
+                m_row,
+                p_row,
+                col_lo as usize / 64,
+                col_hi as usize / 64,
+                x_word,
+                x_bit,
+            ) {
+                return true;
             }
         }
         return false;
     }
     // Boundary path: some non-empty rows reach or exceed `page.h`.
-    let max_col_on_page = page.w - 1 - x;
     for row in mask.min_y..=mask.max_y {
         let last = mask.row_last[row as usize];
         if last < 0 {
@@ -966,31 +1062,41 @@ fn overlaps(mask: &PaddedMask, page: &Bits, pad: i32, x: i32, y: i32) -> bool {
         }
         let first = mask.row_first[row as usize];
         let py = y + row;
-        if py >= page.h {
+        if py >= page_bits.h {
             // Rows above the page: only bits within the padding band above it are allowed,
             // except those also within the band to its right.
-            if py - page.h < pad {
+            if py - page_bits.h < pad {
                 continue;
             }
-            if x + first < page.w || x + last >= page.w + pad {
+            if x + first < page_bits.w || x + last >= page_bits.w + pad {
                 return true;
             }
             continue;
         }
-        if x + last >= page.w + pad {
+        if x + last >= page_bits.w + pad {
             return true;
         }
-        if first > max_col_on_page {
+        let p_max = page.row_max_x[py as usize];
+        if p_max < 0 {
             continue;
         }
+        let p_min = page.row_min_x[py as usize];
+        if x + first > p_max || x + last < p_min {
+            continue;
+        }
+        let col_lo = first.max(p_min - x);
+        let col_hi = last.min(p_max - x);
         let m_row = mask.bits.row(row);
-        let w_start = first as usize / 64;
-        let w_end = last.min(max_col_on_page) as usize / 64;
-        for w_idx in w_start..=w_end {
-            let m_word = m_row[w_idx];
-            if m_word != 0 && (m_word & page.window_word(py, x_word + w_idx, x_bit)) != 0 {
-                return true;
-            }
+        let p_row = page_bits.row(py);
+        if rows_overlap(
+            m_row,
+            p_row,
+            col_lo as usize / 64,
+            col_hi as usize / 64,
+            x_word,
+            x_bit,
+        ) {
+            return true;
         }
     }
     false
@@ -1030,6 +1136,7 @@ fn burn(page: &mut Page, mask: &PaddedMask, pad: i32, x: i32, y: i32) {
         let p_row = page.bits.row_mut(py);
         let w_start = first as usize / 64;
         let w_end = last.min(page_w - 1 - x) as usize / 64;
+        let mut row_min_x = i32::MAX;
         let mut row_max_x = -1i32;
         for w_idx in w_start..=w_end {
             let m_word = m_row[w_idx];
@@ -1044,7 +1151,9 @@ fn burn(page: &mut Page, mask: &PaddedMask, pad: i32, x: i32, y: i32) {
                 }
                 if lo != 0 {
                     p_row[dst0] |= lo;
-                    row_max_x = row_max_x.max(dst0 as i32 * 64 + 63 - lo.leading_zeros() as i32);
+                    let base = dst0 as i32 * 64;
+                    row_min_x = row_min_x.min(base + lo.trailing_zeros() as i32);
+                    row_max_x = row_max_x.max(base + 63 - lo.leading_zeros() as i32);
                 }
             }
             if x_bit != 0 {
@@ -1056,13 +1165,23 @@ fn burn(page: &mut Page, mask: &PaddedMask, pad: i32, x: i32, y: i32) {
                     }
                     if hi != 0 {
                         p_row[dst1] |= hi;
-                        row_max_x =
-                            row_max_x.max(dst1 as i32 * 64 + 63 - hi.leading_zeros() as i32);
+                        let base = dst1 as i32 * 64;
+                        row_min_x = row_min_x.min(base + hi.trailing_zeros() as i32);
+                        row_max_x = row_max_x.max(base + 63 - hi.leading_zeros() as i32);
                     }
                 }
             }
         }
         if row_max_x >= 0 {
+            let py_u = py as usize;
+            if row_min_x < page.row_min_x[py_u] {
+                page.row_min_x[py_u] = row_min_x;
+            }
+            if row_max_x > page.row_max_x[py_u] {
+                page.row_max_x[py_u] = row_max_x;
+            }
+            page.max_set_x = page.max_set_x.max(row_max_x);
+            page.max_set_y = page.max_set_y.max(py);
             max_x = max_x.max(row_max_x);
             max_y = max_y.max(py);
         }
@@ -1072,7 +1191,7 @@ fn burn(page: &mut Page, mask: &PaddedMask, pad: i32, x: i32, y: i32) {
 }
 
 /// Tests a position, flipping the mask when rotation is allowed; the fitting flip is kept.
-fn fits(candidate: &mut Candidate, page: &Bits, pad: i32, x: i32, y: i32, rotate: bool) -> bool {
+fn fits(candidate: &mut Candidate, page: &Page, pad: i32, x: i32, y: i32, rotate: bool) -> bool {
     if !overlaps(candidate.variant(rotation::NONE), page, pad, x, y) {
         candidate.rotation = rotation::NONE;
         return true;
@@ -1123,7 +1242,7 @@ fn fit(
             for _ in 0..RANDOM_TRIES {
                 let rx = rng.coordinate(cx, step) * step;
                 let ry = rng.coordinate(cy, step) * step;
-                if fits(candidate, &page.bits, pad, rx, ry, settings.allow_rotation) {
+                if fits(candidate, page, pad, rx, ry, settings.allow_rotation) {
                     found = true;
                     (cx, cy) = (rx, ry);
                 }
@@ -1131,7 +1250,7 @@ fn fit(
         }
         if !found
             && (step == 1 || origin)
-            && fits(candidate, &page.bits, pad, cx, cy, settings.allow_rotation)
+            && fits(candidate, page, pad, cx, cy, settings.allow_rotation)
         {
             found = true;
         }
@@ -1158,11 +1277,11 @@ fn fit(
     let mask = candidate.variant(candidate.rotation);
     let (mut x, mut y) = (x, y);
     loop {
-        if x - step >= 0 && y - step >= 0 && !overlaps(mask, &page.bits, pad, x - step, y - step) {
+        if x - step >= 0 && y - step >= 0 && !overlaps(mask, page, pad, x - step, y - step) {
             (x, y) = (x - step, y - step);
-        } else if x - step >= 0 && !overlaps(mask, &page.bits, pad, x - step, y) {
+        } else if x - step >= 0 && !overlaps(mask, page, pad, x - step, y) {
             x -= step;
-        } else if y - step >= 0 && !overlaps(mask, &page.bits, pad, x, y - step) {
+        } else if y - step >= 0 && !overlaps(mask, page, pad, x, y - step) {
             y -= step;
         } else {
             break;
@@ -1181,17 +1300,155 @@ fn pixel_bounds(rect: [f32; 4], texture: [u32; 2]) -> [i32; 4] {
     [x0, y0, x1, y1]
 }
 
+/// Exact integer scanline x-interval `[lx, rx]` for a triangle's three edge inequalities on row
+/// `y`, clamped to `[min_x, max_x]`. Valid whenever triangle coordinate spans fit within `32767`
+/// so the 32-bit edge-function products cannot overflow.
+#[inline]
+fn triangle_row_span(
+    p0: [i32; 2],
+    p1: [i32; 2],
+    p2: [i32; 2],
+    y: i32,
+    min_x: i32,
+    max_x: i32,
+) -> Option<(i32, i32)> {
+    let mut lx = min_x as i64;
+    let mut rx = max_x as i64;
+    let y = y as i64;
+    for (a, b) in [(p0, p1), (p2, p0), (p1, p2)] {
+        let (ax, ay) = (a[0] as i64, a[1] as i64);
+        let (bx, by) = (b[0] as i64, b[1] as i64);
+        let dy = by - ay;
+        let c = (y - ay) * (bx - ax);
+        if dy == 0 {
+            if c < 0 {
+                return None;
+            }
+        } else if dy > 0 {
+            let hi = ax + c.div_euclid(dy);
+            if hi < rx {
+                rx = hi;
+            }
+        } else {
+            let lo = ax - c.div_euclid(-dy);
+            if lo > lx {
+                lx = lo;
+            }
+        }
+        if lx > rx {
+            return None;
+        }
+    }
+    Some((lx as i32, rx as i32))
+}
+
+#[inline]
+fn triangle_fits_exact_span(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2]) -> bool {
+    let dx = (p0[0].max(p1[0]).max(p2[0]) as i64) - (p0[0].min(p1[0]).min(p2[0]) as i64);
+    let dy = (p0[1].max(p1[1]).max(p2[1]) as i64) - (p0[1].min(p1[1]).min(p2[1]) as i64);
+    dx <= 32_767 && dy <= 32_767
+}
+
 /// The sprite's mask: its mesh's triangles rasterized in texture pixels within its pixel bounds
-/// (each covered pixel counts 8 per triangle in a byte, so 32 overlapping triangles wrap to 0), and the
-/// bounding box of the covered bits; unless packing tightly, the whole box.
+/// (each covered pixel counts 8 per triangle in a byte, so 32 overlapping triangles wrap to 0), and
+/// the bounding box of the covered bits; unless packing tightly, the whole box.
+#[cfg(test)]
 fn sprite_mask(sprite: &PackSprite, tight: bool) -> (Bits, [i32; 2], [i32; 4]) {
+    let mut scratch = Vec::new();
+    sprite_mask_with_scratch(sprite, tight, &mut scratch)
+}
+
+fn sprite_mask_with_scratch(
+    sprite: &PackSprite,
+    tight: bool,
+    coverage: &mut Vec<u8>,
+) -> (Bits, [i32; 2], [i32; 4]) {
     let [x0, y0, x1, y1] = pixel_bounds(sprite.rect, sprite.texture_size);
     let (w, h) = ((x1 - x0).max(0), (y1 - y0).max(0));
-    let mut coverage = vec![0u8; (w * h) as usize];
+    let mut bits = Bits::new(w, h);
+    let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    if w == 0 || h == 0 || sprite.indices.len() < 3 {
+        return (bits, [x0, y0], bbox);
+    }
     let [tw, th] = [sprite.texture_size[0] as i32, sprite.texture_size[1] as i32];
     let t = sprite.uv_transform;
     let pixel =
         |v: [f32; 2]| -> [i32; 2] { [(v[0] * t[0] + t[1]) as i32, (v[1] * t[2] + t[3]) as i32] };
+    let tri_count = sprite.indices.len() / 3;
+    // Fast path: with fewer than 32 triangles, adding 8 per covering triangle can never wrap a u8
+    // counter to 0, so a pixel is covered iff at least one triangle covers it. Solving each
+    // triangle's exact integer scanline interval avoids allocating `coverage` and writes `Bits`
+    // directly at word granularity (or tracks only `bbox` when `!tight`).
+    if tri_count < 32 {
+        let mut all_exact = true;
+        for tri in sprite.indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (
+                sprite.vertices.get(tri[0] as usize),
+                sprite.vertices.get(tri[1] as usize),
+                sprite.vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let (p0, p1, p2) = (pixel(*a), pixel(*b), pixel(*c));
+            if !triangle_fits_exact_span(p0, p1, p2) {
+                all_exact = false;
+                break;
+            }
+        }
+        if all_exact {
+            for tri in sprite.indices.chunks_exact(3) {
+                let (Some(a), Some(b), Some(c)) = (
+                    sprite.vertices.get(tri[0] as usize),
+                    sprite.vertices.get(tri[1] as usize),
+                    sprite.vertices.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                let (p0, mut p1, mut p2) = (pixel(*a), pixel(*b), pixel(*c));
+                if (p2[1] - p0[1]) * (p1[0] - p0[0]) < (p2[0] - p0[0]) * (p1[1] - p0[1]) {
+                    std::mem::swap(&mut p1, &mut p2);
+                }
+                let min_x = p0[0].min(p1[0]).min(p2[0]).max(0).max(x0);
+                let min_y = p0[1].min(p1[1]).min(p2[1]).max(0).max(y0);
+                let max_x = p0[0].max(p1[0]).max(p2[0]).min(tw - 1).min(x0 + w - 1);
+                let max_y = p0[1].max(p1[1]).max(p2[1]).min(th - 1).min(y0 + h - 1);
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+                for y in min_y..=max_y {
+                    if let Some((lx, rx)) = triangle_row_span(p0, p1, p2, y, min_x, max_x) {
+                        let row = y - y0;
+                        let c0 = lx - x0;
+                        let c1 = rx - x0;
+                        if tight {
+                            bits.set_span(row, c0, c1);
+                        }
+                        if c0 < bbox[0] {
+                            bbox[0] = c0;
+                        }
+                        if row < bbox[1] {
+                            bbox[1] = row;
+                        }
+                        if c1 > bbox[2] {
+                            bbox[2] = c1;
+                        }
+                        if row > bbox[3] {
+                            bbox[3] = row;
+                        }
+                    }
+                }
+            }
+            if !tight && bbox[0] <= bbox[2] {
+                for row in bbox[1]..=bbox[3] {
+                    bits.set_span(row, bbox[0], bbox[2]);
+                }
+            }
+            return (bits, [x0, y0], bbox);
+        }
+    }
+    let total = (w as usize) * (h as usize);
+    coverage.clear();
+    coverage.resize(total, 0);
     for tri in sprite.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             sprite.vertices.get(tri[0] as usize),
@@ -1204,20 +1461,53 @@ fn sprite_mask(sprite: &PackSprite, tight: bool) -> (Bits, [i32; 2], [i32; 4]) {
         if (p2[1] - p0[1]) * (p1[0] - p0[0]) < (p2[0] - p0[0]) * (p1[1] - p0[1]) {
             std::mem::swap(&mut p1, &mut p2);
         }
-        rasterize(p0, p1, p2, [tw, th], [x0, y0, w, h], &mut coverage);
+        rasterize(p0, p1, p2, [tw, th], [x0, y0, w, h], coverage);
     }
-    let mut bits = Bits::new(w, h);
-    let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    let wu = w as usize;
     for row in 0..h {
-        for col in 0..w {
-            if coverage[(row * w + col) as usize] != 0 {
-                bits.set(col, row);
-                bbox = [
-                    bbox[0].min(col),
-                    bbox[1].min(row),
-                    bbox[2].max(col),
-                    bbox[3].max(row),
-                ];
+        let cov_row = &coverage[row as usize * wu..(row as usize + 1) * wu];
+        let mut row_first = i32::MAX;
+        let mut row_last = -1i32;
+        if tight {
+            let bit_row = bits.row_mut(row);
+            for (word_idx, chunk) in cov_row.chunks(64).enumerate() {
+                let mut word = 0u64;
+                for (bit, &v) in chunk.iter().enumerate() {
+                    if v != 0 {
+                        word |= 1u64 << bit;
+                    }
+                }
+                if word != 0 {
+                    bit_row[word_idx] = word;
+                    let base = word_idx as i32 * 64;
+                    let f = base + word.trailing_zeros() as i32;
+                    let l = base + 63 - word.leading_zeros() as i32;
+                    if f < row_first {
+                        row_first = f;
+                    }
+                    if l > row_last {
+                        row_last = l;
+                    }
+                }
+            }
+        } else {
+            if let Some(first) = cov_row.iter().position(|&v| v != 0) {
+                row_first = first as i32;
+                row_last = cov_row.iter().rposition(|&v| v != 0).unwrap() as i32;
+            }
+        }
+        if row_last >= 0 {
+            if row_first < bbox[0] {
+                bbox[0] = row_first;
+            }
+            if row < bbox[1] {
+                bbox[1] = row;
+            }
+            if row_last > bbox[2] {
+                bbox[2] = row_last;
+            }
+            if row > bbox[3] {
+                bbox[3] = row;
             }
         }
     }
@@ -1254,6 +1544,23 @@ fn rasterize(
         .max(y2)
         .min(texture[1] - 1)
         .min(window[1] + window[3] - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    if triangle_fits_exact_span(p0, p1, p2) {
+        let ww = window[2] as usize;
+        for y in min_y..=max_y {
+            if let Some((lx, rx)) = triangle_row_span(p0, p1, p2, y, min_x, max_x) {
+                let row_start = (y - window[1]) as usize * ww;
+                let c0 = (lx - window[0]) as usize;
+                let c1 = (rx - window[0]) as usize;
+                for slot in &mut coverage[row_start + c0..=row_start + c1] {
+                    *slot = slot.wrapping_add(8);
+                }
+            }
+        }
+        return;
+    }
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let w0 = (y - y0)
@@ -1314,11 +1621,16 @@ pub fn layout(sprites: &[PackSprite], settings: &PackSettings) -> Result<Layout,
     let mut masks = vec![Bits::new(0, 0); sprites.len()];
     let mut boxes = vec![[0i32; 4]; sprites.len()];
     let mut previous_seed = 0u32;
+    let mut coverage_scratch: Vec<u8> = Vec::new();
     for &i in &order {
         let sprite = &sprites[i];
         previous_seed = seed(previous_seed, sprite.rect[2], sprite.rect[3]);
         let mut rng = Rng::new(previous_seed);
-        let (mask, origin, bbox) = sprite_mask(sprite, settings.tight);
+        let (mask, origin, bbox) =
+            sprite_mask_with_scratch(sprite, settings.tight, &mut coverage_scratch);
+        if coverage_scratch.capacity() > 256 * 1024 {
+            coverage_scratch = Vec::new();
+        }
         let size = [mask.w, mask.h];
         let mut candidate = Candidate {
             padded: [
@@ -1339,10 +1651,7 @@ pub fn layout(sprites: &[PackSprite], settings: &PackSettings) -> Result<Layout,
         let (p, (x, y)) = match placed {
             Some(placed) => placed,
             None => {
-                pages.push(Page {
-                    bits: Bits::new(max, max),
-                    used: [0, 0],
-                });
+                pages.push(Page::new(max));
                 let p = pages.len() - 1;
                 // A first sprite always fits at the origin: the size check came first.
                 let at = fit(&mut rng, &mut candidate, size, &pages[p], settings, true)
@@ -1359,7 +1668,11 @@ pub fn layout(sprites: &[PackSprite], settings: &PackSettings) -> Result<Layout,
             rotation: candidate.rotation,
             origin,
         };
-        masks[i] = mask.rotated(candidate.rotation);
+        masks[i] = if candidate.rotation == rotation::NONE {
+            mask
+        } else {
+            mask.rotated(candidate.rotation)
+        };
         boxes[i] = bbox;
     }
     let page_sizes = (0..pages.len())
@@ -1768,11 +2081,11 @@ mod tests {
         assert!(flipped.get(1, 0) && !flipped.get(0, 0));
         // A mask may hang off the page by less than the padding.
         let padded_mask = PaddedMask::from_bits(padded);
-        let mut page = Bits::new(4, 4);
+        let mut page = Page::with_size(4, 4);
         assert!(!overlaps(&padded_mask, &page, 1, 2, 2));
         assert!(overlaps(&padded_mask, &page, 1, 3, 3));
         assert!(!overlaps(&padded_mask, &page, 2, 3, 3));
-        page.set(2, 2);
+        page.set_bit(2, 2);
         assert!(overlaps(&padded_mask, &page, 2, 0, 0));
         assert!(overlaps(&padded_mask, &page, 2, -1, 0));
     }
@@ -2010,16 +2323,13 @@ mod tests {
             raw_mask.set_span(y, (y * 3) % 20, 60 + (y % 11));
         }
         let pm = PaddedMask::from_bits(raw_mask.clone());
-        let mut page = Page {
-            bits: Bits::new(130, 20),
-            used: [0, 0],
-        };
-        page.bits.set_span(5, 10, 40);
-        page.bits.set_span(12, 80, 129);
+        let mut page = Page::with_size(130, 20);
+        page.set_span(5, 10, 40);
+        page.set_span(12, 80, 129);
         let pad = 4;
         for &y in &[-1, 0, 1, 5, 11, 14, 15, 16, 20] {
             for &x in &[-1, 0, 1, 30, 59, 60, 63, 64, 65, 129] {
-                let got = overlaps(&pm, &page.bits, pad, x, y);
+                let got = overlaps(&pm, &page, pad, x, y);
                 let mut expected = x < 0 || y < 0;
                 if !expected {
                     'outer: for r in 0..raw_mask.h {
@@ -2056,14 +2366,8 @@ mod tests {
             }
         }
         // Burn into a fresh page at an unaligned x that crosses page_w boundary (within pad).
-        let mut p_fast = Page {
-            bits: Bits::new(130, 20),
-            used: [0, 0],
-        };
-        let mut p_slow = Page {
-            bits: Bits::new(130, 20),
-            used: [0, 0],
-        };
+        let mut p_fast = Page::with_size(130, 20);
+        let mut p_slow = Page::with_size(130, 20);
         let (bx, by) = (61, 13);
         burn(&mut p_fast, &pm, pad, bx, by);
         let (mut mx, mut my) = (0, 0);
@@ -2139,5 +2443,315 @@ mod tests {
             }
         }
         assert!(saw_solid && saw_hole, "expected both solid and hole pixels");
+    }
+
+    #[test]
+    fn sprite_mask_scanline_matches_scalar_reference_across_edge_cases() {
+        let reference_mask = |sprite: &PackSprite, tight: bool| -> (Bits, [i32; 2], [i32; 4]) {
+            let [x0, y0, x1, y1] = pixel_bounds(sprite.rect, sprite.texture_size);
+            let (w, h) = ((x1 - x0).max(0), (y1 - y0).max(0));
+            let mut bits = Bits::new(w, h);
+            let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            if w == 0 || h == 0 || sprite.indices.len() < 3 {
+                return (bits, [x0, y0], bbox);
+            }
+            let [tw, th] = [sprite.texture_size[0] as i32, sprite.texture_size[1] as i32];
+            let t = sprite.uv_transform;
+            let pixel = |v: [f32; 2]| -> [i32; 2] {
+                [(v[0] * t[0] + t[1]) as i32, (v[1] * t[2] + t[3]) as i32]
+            };
+            let mut coverage = vec![0u8; (w * h) as usize];
+            for tri in sprite.indices.chunks_exact(3) {
+                let p0 = pixel(sprite.vertices[tri[0] as usize]);
+                let mut p1 = pixel(sprite.vertices[tri[1] as usize]);
+                let mut p2 = pixel(sprite.vertices[tri[2] as usize]);
+                if (p2[1] - p0[1]) * (p1[0] - p0[0]) < (p2[0] - p0[0]) * (p1[1] - p0[1]) {
+                    std::mem::swap(&mut p1, &mut p2);
+                }
+                let [ax, ay] = p0;
+                let [bx, by] = p1;
+                let [cx, cy] = p2;
+                let min_x = ax.min(bx).min(cx).max(0).max(x0);
+                let max_x = ax.max(bx).max(cx).min(tw - 1).min(x0 + w - 1);
+                let min_y = ay.min(by).min(cy).max(0).max(y0);
+                let max_y = ay.max(by).max(cy).min(th - 1).min(y0 + h - 1);
+                for y in min_y..=max_y {
+                    for x in min_x..=max_x {
+                        let w0 = (y - ay)
+                            .wrapping_mul(bx - ax)
+                            .wrapping_sub((by - ay).wrapping_mul(x - ax));
+                        let w1 = (y - cy)
+                            .wrapping_mul(ax - cx)
+                            .wrapping_sub((ay - cy).wrapping_mul(x - cx));
+                        let w2 = (y - by)
+                            .wrapping_mul(cx - bx)
+                            .wrapping_sub((cy - by).wrapping_mul(x - bx));
+                        if (w0 | w1 | w2) >= 0 {
+                            let cell = &mut coverage[((y - y0) * w + (x - x0)) as usize];
+                            *cell = cell.wrapping_add(8);
+                        }
+                    }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    if coverage[(y * w + x) as usize] != 0 {
+                        bbox[0] = bbox[0].min(x);
+                        bbox[1] = bbox[1].min(y);
+                        bbox[2] = bbox[2].max(x);
+                        bbox[3] = bbox[3].max(y);
+                        if tight {
+                            bits.set(x, y);
+                        }
+                    }
+                }
+            }
+            if !tight && bbox[0] <= bbox[2] {
+                for y in bbox[1]..=bbox[3] {
+                    for x in bbox[0]..=bbox[2] {
+                        bits.set(x, y);
+                    }
+                }
+            }
+            (bits, [x0, y0], bbox)
+        };
+
+        // 1. Various triangle orientations (CW, CCW, degenerate collinear/point, out-of-bounds,
+        //    1x1, empty rect, non-zero rect offset) under both tight and non-tight modes.
+        let cases: Vec<(&str, [f32; 4], Vec<[f32; 2]>, Vec<u16>)> = vec![
+            (
+                "empty_rect",
+                [0.0, 0.0, 0.0, 0.0],
+                vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                vec![0, 1, 2],
+            ),
+            (
+                "one_by_one",
+                [3.0, 5.0, 1.0, 1.0],
+                vec![[3.0, 5.0], [4.0, 5.0], [3.0, 6.0]],
+                vec![0, 1, 2],
+            ),
+            (
+                "degenerate_and_oob",
+                [10.0, 20.0, 40.0, 30.0],
+                vec![
+                    [10.0, 20.0],
+                    [20.0, 30.0],
+                    [30.0, 40.0], // collinear
+                    [-5.0, 15.0],
+                    [55.0, 25.0],
+                    [25.0, 55.0], // clips all 4 edges
+                    [12.0, 22.0],
+                    [12.0, 22.0],
+                    [12.0, 22.0], // single point
+                ],
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (
+                "cw_and_ccw_multi",
+                [2.5, 4.5, 70.0, 50.0],
+                vec![
+                    [5.0, 6.0],
+                    [68.0, 12.0],
+                    [34.0, 49.0],
+                    [10.0, 45.0],
+                    [20.0, 10.0],
+                    [65.0, 42.0],
+                    [0.0, 25.0],
+                    [72.0, 25.0],
+                    [36.0, 25.0],
+                ],
+                vec![0, 1, 2, 3, 5, 4, 6, 7, 8],
+            ),
+        ];
+        for (label, rect, verts, indices) in &cases {
+            let sp = PackSprite {
+                name: label,
+                texture_guid: 1,
+                texture: 0,
+                secondary_hash: 0,
+                texture_size: [128, 128],
+                rect: *rect,
+                uv_transform: [1.0, 0.0, 1.0, 0.0],
+                vertices: verts,
+                indices,
+            };
+            for tight in [true, false] {
+                let (got_bits, got_org, got_bbox) = sprite_mask(&sp, tight);
+                let (exp_bits, exp_org, exp_bbox) = reference_mask(&sp, tight);
+                assert_eq!(got_bits.data, exp_bits.data, "case {label} tight={tight}");
+                assert_eq!(got_org, exp_org, "origin {label} tight={tight}");
+                assert_eq!(got_bbox, exp_bbox, "bbox {label} tight={tight}");
+            }
+        }
+
+        // 2. >= 32 triangles (triggers reusable-scratch coverage path) including exact 32-overlap
+        //    wrap-to-0 semantics (32 * 8 == 256 == 0u8)!
+        let verts = vec![
+            [1.0, 1.0],
+            [20.0, 1.0],
+            [10.0, 20.0],
+            [25.0, 5.0],
+            [30.0, 25.0],
+        ];
+        let mut indices = Vec::new();
+        for _ in 0..32 {
+            indices.extend_from_slice(&[0, 1, 2]);
+        }
+        indices.extend_from_slice(&[1, 3, 4]); // non-wrapping triangle
+        let sp_wrap = PackSprite {
+            name: "Wrap32",
+            texture_guid: 2,
+            texture: 0,
+            secondary_hash: 0,
+            texture_size: [64, 64],
+            rect: [0.0, 0.0, 32.0, 32.0],
+            uv_transform: [1.0, 0.0, 1.0, 0.0],
+            vertices: &verts,
+            indices: &indices,
+        };
+        for tight in [true, false] {
+            let (got_bits, got_org, got_bbox) = sprite_mask(&sp_wrap, tight);
+            let (exp_bits, exp_org, exp_bbox) = reference_mask(&sp_wrap, tight);
+            assert_eq!(got_bits.data, exp_bits.data, "wrap32 tight={tight}");
+            assert_eq!(got_org, exp_org, "wrap32 org tight={tight}");
+            assert_eq!(got_bbox, exp_bbox, "wrap32 bbox tight={tight}");
+        }
+    }
+
+    #[test]
+    fn page_pixels_flip_vertical_fast_path_matches_scalar_reference() {
+        let (sw, sh) = (130u32, 16u32);
+        let hx = sw as f32 / 2.0;
+        let hy = sh as f32 / 2.0;
+        let vertices: &[[f32; 2]] = &[
+            [-hx, hy],
+            [-hx + 68.0, hy],
+            [-hx, -hy],
+            [-hx + 68.0, -hy],
+            [-hx + 76.0, hy],
+            [hx, hy],
+            [-hx + 76.0, -hy],
+            [hx, -hy],
+        ];
+        let sprite = PackSprite {
+            name: "FlipVWideHole",
+            texture_guid: 99,
+            texture: 0,
+            secondary_hash: 0,
+            texture_size: [sw, sh],
+            rect: [0.0, 0.0, sw as f32, sh as f32],
+            uv_transform: [1.0, hx, 1.0, hy],
+            vertices,
+            indices: &[0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+        };
+        let s = settings(256, 2, false, true);
+        let mut packed = layout(&[sprite], &s).unwrap();
+        // Force FLIP_VERTICAL placement to directly exercise the FLIP_VERTICAL word-run copy.
+        packed.placements[0].rotation = rotation::FLIP_VERTICAL;
+        let mut texels = vec![0u8; (sw * sh * 4) as usize];
+        for i in 0..(sw * sh) as usize {
+            texels[i * 4] = (i % 251) as u8;
+            texels[i * 4 + 1] = ((i * 5) % 251) as u8;
+            texels[i * 4 + 2] = ((i * 11) % 251) as u8;
+            texels[i * 4 + 3] = 255;
+        }
+        let pixels = packed.page_pixels(0, &s, |_| &texels);
+        let [pw, _ph] = packed.pages[0];
+        let p = &packed.placements[0];
+        let mask = &packed.masks[0];
+        for y in 0..mask.h {
+            for x in 0..mask.w {
+                if !mask.get(x, y) {
+                    continue;
+                }
+                let py = mask.h - 1 - y;
+                let d = ((p.y as i32 + py) as usize * pw as usize + (p.x as i32 + x) as usize) * 4;
+                let s_idx = (y as usize * sw as usize + x as usize) * 4;
+                assert_eq!(&pixels[d..d + 4], &texels[s_idx..s_idx + 4], "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opt_sprite_atlas_pack_and_mask() {
+        use std::time::Instant;
+        // Build 64 tight sprites of varying sizes (24..96px) with octagons (8 triangles each).
+        let mut verts_store: Vec<Vec<[f32; 2]>> = Vec::new();
+        let mut idx_store: Vec<Vec<u16>> = Vec::new();
+        let mut sizes: Vec<[u32; 2]> = Vec::new();
+        for i in 0..64usize {
+            let w = 24 + ((i * 17) % 72) as u32;
+            let h = 24 + ((i * 29) % 72) as u32;
+            sizes.push([w, h]);
+            let (hx, hy) = (w as f32 * 0.5, h as f32 * 0.5);
+            let mut v = vec![[0.0, 0.0]];
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::TAU / 8.0;
+                v.push([ang.cos() * hx * 0.9, ang.sin() * hy * 0.9]);
+            }
+            let mut idx = Vec::new();
+            for k in 0..8u16 {
+                idx.extend_from_slice(&[0, 1 + k, 1 + (k + 1) % 8]);
+            }
+            verts_store.push(v);
+            idx_store.push(idx);
+        }
+        let names: Vec<String> = (0..64).map(|i| format!("Sprite_{i:02}")).collect();
+        let sprites: Vec<PackSprite<'_>> = (0..64)
+            .map(|i| {
+                let [w, h] = sizes[i];
+                PackSprite {
+                    name: &names[i],
+                    texture_guid: 1000 + i as u128,
+                    texture: i,
+                    secondary_hash: 0,
+                    texture_size: [w, h],
+                    rect: [0.0, 0.0, w as f32, h as f32],
+                    uv_transform: [1.0, w as f32 * 0.5, 1.0, h as f32 * 0.5],
+                    vertices: &verts_store[i],
+                    indices: &idx_store[i],
+                }
+            })
+            .collect();
+        let s = PackSettings {
+            max_size: 1024,
+            padding: 4,
+            block_offset: 1,
+            allow_rotation: true,
+            tight: true,
+            square: false,
+            alpha_dilation: true,
+        };
+        let mut scratch = Vec::new();
+        let t_mask = Instant::now();
+        for _ in 0..20 {
+            for sp in &sprites {
+                let (m, _, _) = sprite_mask_with_scratch(sp, true, &mut scratch);
+                std::hint::black_box(m.data.len());
+            }
+        }
+        let mask_ms = t_mask.elapsed().as_secs_f64() * 1000.0;
+
+        let t_layout = Instant::now();
+        let mut last = None;
+        for _ in 0..5 {
+            last = Some(layout(&sprites, &s).unwrap());
+        }
+        let layout_ms = t_layout.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        let packed = last.unwrap();
+        let texels: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&[w, h]| vec![200u8; (w * h * 4) as usize])
+            .collect();
+        let t_px = Instant::now();
+        let px = packed.page_pixels(0, &s, |i| &texels[i]);
+        let px_ms = t_px.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "BENCH_OPT sprite_atlas: mask_1280={mask_ms:.2}ms layout_64={layout_ms:.2}ms page_pixels_dilate={px_ms:.2}ms (pages={}, bytes={})",
+            packed.pages.len(),
+            px.len()
+        );
     }
 }

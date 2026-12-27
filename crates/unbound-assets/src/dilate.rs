@@ -203,40 +203,26 @@ pub fn jump_flood_with<C: ?Sized>(
                             let idx = row + lx;
                             let mut best = cur_slice[idx];
                             if best != (gy_hi | gx_u32) {
+                                let n0 = cur_slice[idx - k];
+                                let n1 = cur_slice[idx + k];
+                                let n2 = cur_slice[idx - k_rows];
+                                let n3 = cur_slice[idx + k_rows];
+                                // Since `PACKED_NONE == u32::MAX`, the bitwise AND equals
+                                // `PACKED_NONE` iff self and all four neighbours are empty.
+                                if (best & n0 & n1 & n2 & n3) == PACKED_NONE {
+                                    next_slice[idx] = PACKED_NONE;
+                                    continue;
+                                }
                                 let mut best_distance = if best == PACKED_NONE {
                                     u32::MAX
                                 } else {
                                     packed_distance(best, gx_u32, gy_u32)
                                 };
                                 // Exact candidate order: (-k, 0), (+k, 0), (0, -k), (0, +k).
-                                consider_seed(
-                                    cur_slice[idx - k],
-                                    gx_u32,
-                                    gy_u32,
-                                    &mut best,
-                                    &mut best_distance,
-                                );
-                                consider_seed(
-                                    cur_slice[idx + k],
-                                    gx_u32,
-                                    gy_u32,
-                                    &mut best,
-                                    &mut best_distance,
-                                );
-                                consider_seed(
-                                    cur_slice[idx - k_rows],
-                                    gx_u32,
-                                    gy_u32,
-                                    &mut best,
-                                    &mut best_distance,
-                                );
-                                consider_seed(
-                                    cur_slice[idx + k_rows],
-                                    gx_u32,
-                                    gy_u32,
-                                    &mut best,
-                                    &mut best_distance,
-                                );
+                                consider_seed(n0, gx_u32, gy_u32, &mut best, &mut best_distance);
+                                consider_seed(n1, gx_u32, gy_u32, &mut best, &mut best_distance);
+                                consider_seed(n2, gx_u32, gy_u32, &mut best, &mut best_distance);
+                                consider_seed(n3, gx_u32, gy_u32, &mut best, &mut best_distance);
                             }
                             next_slice[idx] = best;
                         }
@@ -501,5 +487,34 @@ mod tests {
             let actual = jump_flood(520, 300, 16, |_, _| all_solid);
             assert_eq!(actual, expected, "all_solid={all_solid}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opt_dilate_jump_flood() {
+        use std::time::Instant;
+        let (w, h) = (512, 512);
+        // Realistic sparse sprite atlas mask (~8% solid across scattered islands).
+        let mask: Vec<bool> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let bx = (x / 64) * 64 + 24;
+                let by = (y / 64) * 64 + 24;
+                let dx = x as isize - bx as isize;
+                let dy = y as isize - by as isize;
+                dx * dx + dy * dy <= 10 * 10
+            })
+            .collect();
+        let t_ref = Instant::now();
+        let exp = reference_jump_flood(w, h, 16, |x, y| mask[y * w + x]);
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+        let t_opt = Instant::now();
+        let got = jump_flood(w, h, 16, |x, y| mask[y * w + x]);
+        let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(got, exp);
+        eprintln!(
+            "BENCH_OPT dilate_512x512_sparse: ref={ref_ms:.2}ms opt={opt_ms:.2}ms speedup={:.2}x",
+            ref_ms / opt_ms.max(1e-6)
+        );
     }
 }

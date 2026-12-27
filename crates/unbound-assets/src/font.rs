@@ -12,7 +12,10 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use ttf_parser::Face;
 
@@ -88,6 +91,11 @@ pub struct FontFace {
     face_count: u32,
     glyph_count: u16,
     cmap_range: Option<(usize, usize)>,
+    /// Lock-free ASCII codepoint -> glyph index lookup table, populated once on first ASCII query.
+    ascii_cmap: OnceLock<[u16; 128]>,
+    /// Bounded lock-free direct-mapped cache for non-ASCII codepoints (2 KB; allocated lazily only
+    /// when non-ASCII codepoints are queried). Entry layout: `(cp << 17) | (gid << 1) | 1`.
+    non_ascii_cmap: OnceLock<Box<[AtomicU64; 256]>>,
     metrics: FaceMetrics,
     details: FaceDetails,
 }
@@ -147,6 +155,8 @@ impl FontFace {
             face_count,
             glyph_count,
             cmap_range,
+            ascii_cmap: OnceLock::new(),
+            non_ascii_cmap: OnceLock::new(),
             metrics,
             details,
         })
@@ -278,8 +288,7 @@ impl FontFace {
         Some(f(backend.lock().unwrap().as_mut()?))
     }
 
-    /// The glyph index of `c`; 0 (the missing glyph) when the font lacks it.
-    pub fn glyph_index(&self, c: char) -> u16 {
+    fn lookup_cmap_uncached(&self, cp: u32) -> u16 {
         let Some((start, end)) = self.cmap_range else {
             return 0;
         };
@@ -290,11 +299,50 @@ impl FontFace {
             if !subtable.is_unicode() {
                 continue;
             }
-            if let Some(id) = subtable.glyph_index(u32::from(c)) {
+            if let Some(id) = subtable.glyph_index(cp) {
                 return id.0;
             }
         }
         0
+    }
+
+    /// The glyph index of `c`; 0 (the missing glyph) when the font lacks it.
+    pub fn glyph_index(&self, c: char) -> u16 {
+        let cp = u32::from(c);
+        if cp < 128 {
+            let table = self.ascii_cmap.get_or_init(|| {
+                let mut map = [0u16; 128];
+                if let Some((start, end)) = self.cmap_range
+                    && let Some(cmap) = ttf_parser::cmap::Table::parse(&self.data[start..end])
+                {
+                    for (ch, slot) in map.iter_mut().enumerate() {
+                        for subtable in cmap.subtables {
+                            if !subtable.is_unicode() {
+                                continue;
+                            }
+                            if let Some(id) = subtable.glyph_index(ch as u32) {
+                                *slot = id.0;
+                                break;
+                            }
+                        }
+                    }
+                }
+                map
+            });
+            return table[cp as usize];
+        }
+        let cache = self
+            .non_ascii_cmap
+            .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        let slot_idx = (cp.wrapping_mul(2_654_435_761) >> 24) as usize;
+        let packed = cache[slot_idx].load(Ordering::Relaxed);
+        if (packed & 1) != 0 && (packed >> 17) as u32 == cp {
+            return ((packed >> 1) & 0xffff) as u16;
+        }
+        let gid = self.lookup_cmap_uncached(cp);
+        let new_packed = (u64::from(cp) << 17) | (u64::from(gid) << 1) | 1;
+        cache[slot_idx].store(new_packed, Ordering::Relaxed);
+        gid
     }
 
     /// The number of faces in the font file (a collection has several).
@@ -1002,5 +1050,101 @@ mod tests {
             assert_eq!(a.glyph_index(c), expected, "glyph_index mismatch for {c:?}");
             assert_eq!(a.has_char(c), expected != 0, "has_char mismatch for {c:?}");
         }
+    }
+
+    #[test]
+    fn cmap_cache_matches_ttf_parser_for_ascii_non_ascii_collisions_and_threads() {
+        const SANS: &[u8] =
+            include_bytes!("../../../tests/projects/glyphraster/Assets/Resources/Synthetic.ttf");
+        let face = Arc::new(FontFace::from_bytes(SANS.to_vec(), 0).unwrap());
+        let parsed = face.face();
+
+        // Exhaustive ASCII [0..128) check.
+        for cp in 0u32..128 {
+            let c = char::from_u32(cp).unwrap();
+            let expected = parsed.glyph_index(c).map_or(0, |g| g.0);
+            assert_eq!(face.glyph_index(c), expected, "ASCII U+{cp:04X}");
+        }
+
+        // Non-ASCII BMP, SMP, missing, and deliberate 256-slot collisions (same cp & 255).
+        let probes = [
+            '\u{00A0}',
+            '\u{00E9}',
+            '\u{01E9}', // collides with U+00E9 mod 256
+            '\u{03B1}',
+            '\u{04B1}', // collides with U+03B1 mod 256
+            '\u{20AC}',
+            '\u{21AC}', // collides with U+20AC mod 256
+            '\u{4E2D}',
+            '\u{1F600}',
+            '\u{1F700}', // collides with U+1F600 mod 256
+            '\u{10FFFF}',
+        ];
+        for _ in 0..3 {
+            for &c in &probes {
+                let expected = parsed.glyph_index(c).map_or(0, |g| g.0);
+                assert_eq!(face.glyph_index(c), expected, "non-ASCII {c:?}");
+            }
+        }
+
+        // Concurrent multi-threaded lookups across colliding slots.
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let f = Arc::clone(&face);
+                s.spawn(move || {
+                    let p = f.face();
+                    for round in 0..200 {
+                        let ascii = char::from_u32(((round + t * 13) % 128) as u32).unwrap();
+                        assert_eq!(
+                            f.glyph_index(ascii),
+                            p.glyph_index(ascii).map_or(0, |g| g.0)
+                        );
+                        let non = probes[(round + t) % probes.len()];
+                        assert_eq!(f.glyph_index(non), p.glyph_index(non).map_or(0, |g| g.0));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opt_font_cmap_lookup() {
+        use std::time::Instant;
+        const SANS: &[u8] =
+            include_bytes!("../../../tests/projects/glyphraster/Assets/Resources/Synthetic.ttf");
+        let face = FontFace::from_bytes(SANS.to_vec(), 0).unwrap();
+        let text: Vec<char> =
+            "The quick brown fox jumps over 1234567890 lazy dogs! \u{00E9}\u{20AC}\u{03B1}"
+                .chars()
+                .collect();
+        // Warm the OnceLock caches.
+        for &c in &text {
+            let _ = face.glyph_index(c);
+        }
+        let iters = 2000usize;
+        let t_uncached = Instant::now();
+        let mut sum_u = 0u64;
+        for _ in 0..iters {
+            for &c in &text {
+                sum_u += face.face().glyph_index(c).map_or(0, |g| g.0 as u64);
+            }
+        }
+        let uncached_ms = t_uncached.elapsed().as_secs_f64() * 1000.0;
+
+        let t_cached = Instant::now();
+        let mut sum_c = 0u64;
+        for _ in 0..iters {
+            for &c in &text {
+                sum_c += face.glyph_index(c) as u64;
+            }
+        }
+        let cached_ms = t_cached.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(sum_u, sum_c);
+        eprintln!(
+            "BENCH_OPT font_cmap ({} lookups): uncached={uncached_ms:.2}ms cached={cached_ms:.2}ms speedup={:.2}x",
+            iters * text.len(),
+            uncached_ms / cached_ms.max(1e-6)
+        );
     }
 }

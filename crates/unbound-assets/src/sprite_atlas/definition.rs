@@ -186,6 +186,48 @@ fn master(body: &Value) -> Option<Guid> {
         .map(|r| r.guid)
 }
 
+/// Minimal fields needed to index or trace dependencies of a sprite atlas without building
+/// `texture_meta` or reading a V2 atlas's `.meta` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtlasIndexInfo {
+    /// Sprites, textures and folders, as `(GUID, file_id)`.
+    pub packables: Vec<(Guid, i64)>,
+    /// Master atlas GUID if this is a variant with a non-null `m_MasterAtlas`.
+    pub master: Option<Guid>,
+    /// Whether `m_IsVariant` is set and `m_MasterAtlas` is null.
+    pub variant_without_master: bool,
+}
+
+/// Reads only `packables`, `master`, and `variant_without_master` from an atlas YAML file
+/// (V1 `.spriteatlas` when `!v2`, V2 `.spriteatlasv2` when `v2`), skipping `texture_meta`
+/// construction and `.meta` parsing.
+pub fn read_index_info(text: &str, v2: bool) -> Result<AtlasIndexInfo> {
+    let docs = unbound_yaml::parse_documents(text).context("parsing the sprite atlas")?;
+    let expected_class = if v2 { 612988286 } else { 687078895 };
+    let Some(doc) = docs.into_iter().find(|d| d.class_id == expected_class) else {
+        if v2 {
+            bail!("no SpriteAtlasAsset document");
+        } else {
+            bail!("no SpriteAtlas document");
+        }
+    };
+    let body = &doc.body;
+    let packables_val = if v2 {
+        body.get("m_ImporterData").and_then(|d| d.get("packables"))
+    } else {
+        body.get("m_EditorData")
+            .context("no m_EditorData")?
+            .get("packables")
+    };
+    let is_variant = int(body, "m_IsVariant") == Some(1);
+    let m = if is_variant { master(body) } else { None };
+    Ok(AtlasIndexInfo {
+        packables: packables(packables_val),
+        master: m,
+        variant_without_master: is_variant && m.is_none(),
+    })
+}
+
 /// Reads a V1 atlas (`.spriteatlas`: one SpriteAtlas document).
 pub fn read_v1(text: &str) -> Result<AtlasDefinition> {
     let docs = unbound_yaml::parse_documents(text).context("parsing the sprite atlas")?;
@@ -194,13 +236,14 @@ pub fn read_v1(text: &str) -> Result<AtlasDefinition> {
     };
     let body = &doc.body;
     let data = body.get("m_EditorData").context("no m_EditorData")?;
-    let packing = data.get("packingSettings").cloned().unwrap_or_default();
+    let packing = data.get("packingSettings").unwrap_or(&Value::Null);
     let name = body
         .get("m_Name")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     let is_variant = int(body, "m_IsVariant") == Some(1);
+    let m = if is_variant { master(body) } else { None };
     Ok(AtlasDefinition {
         tag: body
             .get("m_Tag")
@@ -212,17 +255,14 @@ pub fn read_v1(text: &str) -> Result<AtlasDefinition> {
         v2: false,
         packables: packables(data.get("packables")),
         include_in_build: int(data, "bindAsDefault").unwrap_or(1) != 0,
-        variant: is_variant
-            .then(|| master(body))
-            .flatten()
-            .map(|m| (m, float(data, "variantMultiplier").unwrap_or(1.0) as f32)),
-        variant_without_master: is_variant && master(body).is_none(),
-        padding: int(&packing, "padding").unwrap_or(4).max(0) as u32,
-        block_offset: int(&packing, "blockOffset").unwrap_or(1).max(0) as u32,
-        allow_rotation: int(&packing, "enableRotation").unwrap_or(1) != 0,
-        tight: int(&packing, "enableTightPacking").unwrap_or(1) != 0,
-        alpha_dilation: int(&packing, "enableAlphaDilation").unwrap_or(0) != 0,
-        alpha_splitting: int(&packing, "allowAlphaSplitting").unwrap_or(0) != 0,
+        variant: m.map(|m| (m, float(data, "variantMultiplier").unwrap_or(1.0) as f32)),
+        variant_without_master: is_variant && m.is_none(),
+        padding: int(packing, "padding").unwrap_or(4).max(0) as u32,
+        block_offset: int(packing, "blockOffset").unwrap_or(1).max(0) as u32,
+        allow_rotation: int(packing, "enableRotation").unwrap_or(1) != 0,
+        tight: int(packing, "enableTightPacking").unwrap_or(1) != 0,
+        alpha_dilation: int(packing, "enableAlphaDilation").unwrap_or(0) != 0,
+        alpha_splitting: int(packing, "allowAlphaSplitting").unwrap_or(0) != 0,
         secondary_settings: has_entries(data.get("secondaryTextureSettings")),
         texture_meta: texture_meta(
             data.get("textureSettings").unwrap_or(&Value::Null),
@@ -242,27 +282,28 @@ pub fn read_v2(text: &str, meta: &Value, file_name: &str) -> Result<AtlasDefinit
     };
     let body = &doc.body;
     let importer = crate::meta::importer(meta, "SpriteAtlasImporter");
-    let packing = importer.get("packingSettings").cloned().unwrap_or_default();
+    let packing = importer.get("packingSettings").unwrap_or(&Value::Null);
     let is_variant = int(body, "m_IsVariant") == Some(1);
+    let m = if is_variant { master(body) } else { None };
     Ok(AtlasDefinition {
         name: file_name.to_string(),
         tag: file_name.to_string(),
         v2: true,
         packables: packables(body.get("m_ImporterData").and_then(|d| d.get("packables"))),
         include_in_build: int(importer, "bindAsDefault").unwrap_or(1) != 0,
-        variant: is_variant.then(|| master(body)).flatten().map(|m| {
+        variant: m.map(|m| {
             (
                 m,
                 float(importer, "variantMultiplier").unwrap_or(1.0) as f32,
             )
         }),
-        variant_without_master: is_variant && master(body).is_none(),
-        padding: int(&packing, "padding").unwrap_or(4).max(0) as u32,
-        block_offset: int(&packing, "blockOffset").unwrap_or(1).max(0) as u32,
-        allow_rotation: int(&packing, "enableRotation").unwrap_or(1) != 0,
-        tight: int(&packing, "enableTightPacking").unwrap_or(1) != 0,
-        alpha_dilation: int(&packing, "enableAlphaDilation").unwrap_or(0) != 0,
-        alpha_splitting: int(&packing, "allowAlphaSplitting").unwrap_or(0) != 0,
+        variant_without_master: is_variant && m.is_none(),
+        padding: int(packing, "padding").unwrap_or(4).max(0) as u32,
+        block_offset: int(packing, "blockOffset").unwrap_or(1).max(0) as u32,
+        allow_rotation: int(packing, "enableRotation").unwrap_or(1) != 0,
+        tight: int(packing, "enableTightPacking").unwrap_or(1) != 0,
+        alpha_dilation: int(packing, "enableAlphaDilation").unwrap_or(0) != 0,
+        alpha_splitting: int(packing, "allowAlphaSplitting").unwrap_or(0) != 0,
         secondary_settings: has_entries(importer.get("secondaryTextureSettings")),
         texture_meta: texture_meta(
             importer.get("textureSettings").unwrap_or(&Value::Null),

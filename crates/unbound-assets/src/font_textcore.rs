@@ -19,6 +19,8 @@ pub(crate) struct SdfScratch {
     edt_inside: Vec<EdtPixel>,
     set_rows: Vec<f32>,
     clear_rows: Vec<f32>,
+    clear_outside: Vec<f32>,
+    dx2: Vec<f32>,
     set_before: Vec<i32>,
     set_after: Vec<i32>,
     clear_before: Vec<i32>,
@@ -30,7 +32,11 @@ impl SdfScratch {
         self.coverage.capacity() * std::mem::size_of::<u8>()
             + (self.edt_outside.capacity() + self.edt_inside.capacity())
                 * std::mem::size_of::<EdtPixel>()
-            + (self.set_rows.capacity() + self.clear_rows.capacity()) * std::mem::size_of::<f32>()
+            + (self.set_rows.capacity()
+                + self.clear_rows.capacity()
+                + self.clear_outside.capacity()
+                + self.dx2.capacity())
+                * std::mem::size_of::<f32>()
             + (self.set_before.capacity()
                 + self.set_after.capacity()
                 + self.clear_before.capacity()
@@ -54,6 +60,8 @@ impl SdfScratch {
         release_if_large(&mut self.edt_inside, PER_BUF_LIMIT);
         release_if_large(&mut self.set_rows, PER_BUF_LIMIT);
         release_if_large(&mut self.clear_rows, PER_BUF_LIMIT);
+        release_if_large(&mut self.clear_outside, PER_BUF_LIMIT);
+        release_if_large(&mut self.dx2, PER_BUF_LIMIT);
         release_if_large(&mut self.set_before, PER_BUF_LIMIT);
         release_if_large(&mut self.set_after, PER_BUF_LIMIT);
         release_if_large(&mut self.clear_before, PER_BUF_LIMIT);
@@ -424,13 +432,13 @@ struct EdtPixel {
     metric: f32,
     length2: f32,
     edge: f32,
-    gradient: (f32, f32),
     offset: (i32, i32),
 }
 
 /// The distance from a pixel's center to the edge crossing it, for an edge of direction
 /// `(gx, gy)` and the pixel's coverage `alpha` (the edge's area model): linear when the
 /// direction is axis-aligned, else from the triangle or band the covered area makes.
+#[inline(always)]
 fn edge_distance(gx: f32, gy: f32, alpha: f32) -> f32 {
     if gx == 0.0 || gy == 0.0 {
         return 0.5 - alpha;
@@ -452,21 +460,43 @@ fn edge_distance(gx: f32, gy: f32, alpha: f32) -> f32 {
 /// The normalized coverage gradient at flat index `k` of a `width`-wide coverage bitmap of `n`
 /// bytes (a Sobel kernel with diagonal weights 1 and axis weights sqrt 2; bytes outside the
 /// bitmap count as 0, and rows are not separated: the index steps across a row's end).
+#[inline]
 fn coverage_gradient(coverage: &[u8], k: i32, width: i32) -> (f32, f32) {
     let n = coverage.len() as i32;
-    let at = |i: i32| {
-        if (0..n).contains(&i) {
-            coverage[i as usize] as f32
-        } else {
-            0.0
-        }
-    };
     let s = std::f32::consts::SQRT_2;
-    let (below_left, below, below_right) =
-        (at(k + width - 1), at(k + width) * s, at(k + width + 1));
-    let (left, right) = (at(k - 1) * s, at(k + 1) * s);
-    let (above_left, above, above_right) =
-        (at(k - width - 1), at(k - width) * s, at(k - width + 1));
+    let (below_left, below, below_right, left, right, above_left, above, above_right) =
+        if k >= width + 1 && k + width + 1 < n {
+            let ku = k as usize;
+            let wu = width as usize;
+            (
+                coverage[ku + wu - 1] as f32,
+                coverage[ku + wu] as f32 * s,
+                coverage[ku + wu + 1] as f32,
+                coverage[ku - 1] as f32 * s,
+                coverage[ku + 1] as f32 * s,
+                coverage[ku - wu - 1] as f32,
+                coverage[ku - wu] as f32 * s,
+                coverage[ku - wu + 1] as f32,
+            )
+        } else {
+            let at = |i: i32| {
+                if (0..n).contains(&i) {
+                    coverage[i as usize] as f32
+                } else {
+                    0.0
+                }
+            };
+            (
+                at(k + width - 1),
+                at(k + width) * s,
+                at(k + width + 1),
+                at(k - 1) * s,
+                at(k + 1) * s,
+                at(k - width - 1),
+                at(k - width) * s,
+                at(k - width + 1),
+            )
+        };
     let gx = (((((0.0 - below_left) + below_right) - left) + right) - above_left) + above_right;
     let gy = ((((below_left + below) + below_right) - above_left) - above) - above_right;
     let length = (gy * gy + gx * gx).sqrt();
@@ -474,6 +504,37 @@ fn coverage_gradient(coverage: &[u8], k: i32, width: i32) -> (f32, f32) {
         (gx / length, gy / length)
     } else {
         (0.0, 0.0)
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn try_edt_neighbor(
+    pixels: &[EdtPixel],
+    from: usize,
+    step_x: i32,
+    step_y: i32,
+    here: i32,
+    w: i32,
+    far: f32,
+    or_equal: bool,
+    best: &mut EdtPixel,
+) {
+    let neighbour = &pixels[from];
+    if neighbour.metric == far {
+        return;
+    }
+    let dx = neighbour.offset.0 + step_x;
+    let dy = neighbour.offset.1 + step_y;
+    let target = pixels[(here + w * dy + dx) as usize].alpha;
+    let edge = edge_distance(dx as f32, dy as f32, target);
+    let length2 = (dy * dy + dx * dx) as f32;
+    let metric = edge + length2;
+    if metric < best.metric || (or_equal && metric == best.metric) {
+        best.metric = metric;
+        best.length2 = length2;
+        best.edge = edge;
+        best.offset = (dx, dy);
     }
 }
 
@@ -493,41 +554,32 @@ fn distance_transform_into(
     let (w, h) = (width + 2 * padding, height + 2 * padding);
     let far = (h * h + w * w + 1) as f32;
     let total = (w * h) as usize;
+    let wu = w as usize;
+    let pad_pixel = if invert {
+        EdtPixel {
+            alpha: 1.0,
+            ..EdtPixel::default()
+        }
+    } else {
+        EdtPixel {
+            metric: far,
+            length2: far,
+            ..EdtPixel::default()
+        }
+    };
     pixels.clear();
-    pixels.resize(total, EdtPixel::default());
-    let candidate = |pixels: &[EdtPixel], from: usize, step: (i32, i32), here: i32| {
-        let neighbour = pixels[from];
-        if neighbour.metric == far {
-            return None;
-        }
-        let (dx, dy) = (neighbour.offset.0 + step.0, neighbour.offset.1 + step.1);
-        let target = pixels[(here + w * dy + dx) as usize].alpha;
-        let edge = edge_distance(dx as f32, dy as f32, target);
-        let length2 = (dy * dy + dx * dx) as f32;
-        Some(EdtPixel {
-            metric: edge + length2,
-            length2,
-            edge,
-            offset: (dx, dy),
-            ..neighbour
-        })
-    };
-    let better = |best: &mut EdtPixel, found: Option<EdtPixel>, or_equal: bool| {
-        if let Some(found) = found
-            && (found.metric < best.metric || (or_equal && found.metric == best.metric))
-        {
-            best.metric = found.metric;
-            best.length2 = found.length2;
-            best.edge = found.edge;
-            best.offset = found.offset;
-        }
-    };
-    for row in 0..h {
+    pixels.resize(total, pad_pixel);
+    // Rows `0..padding` are pure padding: when `!invert` every neighbour above/left is also `far`,
+    // and when `invert` every pixel has `alpha == 1.0` (metric 0), so `pad_pixel` is already final.
+    // When `invert`, rows `(h - padding)..h` are also pure `alpha == 1.0` and already final.
+    let pass1_end = if invert { h - padding } else { h };
+    for row in padding..pass1_end {
+        let row_in_bitmap = row < h - padding;
+        let source_row_base = (row - padding) * width;
         for column in 0..w {
             let here = row * w + column;
-            let inner =
-                (padding..h - padding).contains(&row) && (padding..w - padding).contains(&column);
-            let source = (row - padding) * width + (column - padding);
+            let inner = row_in_bitmap && column >= padding && column < w - padding;
+            let source = source_row_base + (column - padding);
             let mut alpha = if inner {
                 coverage[source as usize] as f32 / 255.0
             } else {
@@ -536,78 +588,82 @@ fn distance_transform_into(
             if invert {
                 alpha = 1.0 - alpha;
             }
-            let mut pixel = EdtPixel {
-                alpha,
-                ..EdtPixel::default()
-            };
-            if alpha >= 1.0 {
+            let pixel = if alpha >= 1.0 {
                 // Inside: no distance.
+                EdtPixel {
+                    alpha,
+                    ..EdtPixel::default()
+                }
             } else if alpha != 0.0 {
-                pixel.gradient = coverage_gradient(coverage, source, width);
-                pixel.edge = edge_distance(pixel.gradient.0, pixel.gradient.1, alpha);
-                pixel.metric = pixel.edge;
+                let (gx, gy) = coverage_gradient(coverage, source, width);
+                let edge = edge_distance(gx, gy, alpha);
+                EdtPixel {
+                    alpha,
+                    metric: edge,
+                    length2: 0.0,
+                    edge,
+                    offset: (0, 0),
+                }
             } else {
                 let mut best = EdtPixel {
+                    alpha,
                     metric: far,
                     length2: far,
-                    ..pixel
+                    edge: 0.0,
+                    offset: (0, 0),
                 };
                 let p = here as usize;
-                let wu = w as usize;
                 if row > 0 {
-                    better(&mut best, candidate(&pixels, p - wu, (0, -1), here), false);
+                    try_edt_neighbor(pixels, p - wu, 0, -1, here, w, far, false, &mut best);
                 }
                 if column > 0 {
-                    better(&mut best, candidate(&pixels, p - 1, (-1, 0), here), false);
+                    try_edt_neighbor(pixels, p - 1, -1, 0, here, w, far, false, &mut best);
                     if row > 0 {
-                        better(
-                            &mut best,
-                            candidate(&pixels, p - wu - 1, (-1, -1), here),
+                        try_edt_neighbor(
+                            pixels,
+                            p - wu - 1,
+                            -1,
+                            -1,
+                            here,
+                            w,
+                            far,
                             false,
+                            &mut best,
                         );
                     }
                 }
                 if row > 0 && column < w - 1 {
-                    better(
-                        &mut best,
-                        candidate(&pixels, p - wu + 1, (1, -1), here),
-                        false,
-                    );
+                    try_edt_neighbor(pixels, p - wu + 1, 1, -1, here, w, far, false, &mut best);
                 }
-                pixel = best;
-            }
+                best
+            };
             pixels[here as usize] = pixel;
         }
     }
-    for row in (0..h).rev() {
+    let (pass2_start, pass2_end) = if invert {
+        (padding, h - padding)
+    } else {
+        (0, h)
+    };
+    for row in (pass2_start..pass2_end).rev() {
         for column in (0..w).rev() {
             let here = row * w + column;
             let p = here as usize;
-            let wu = w as usize;
             let mut best = pixels[p];
-            let edge_pixel = best.alpha > 0.0 && best.alpha < 1.0;
-            if edge_pixel || best.metric == 0.0 {
+            if (best.alpha > 0.0 && best.alpha < 1.0) || best.metric == 0.0 {
                 continue;
             }
             if row + 1 < h {
-                better(&mut best, candidate(&pixels, p + wu, (0, 1), here), true);
+                try_edt_neighbor(pixels, p + wu, 0, 1, here, w, far, true, &mut best);
             }
             if column < w - 1 {
-                better(&mut best, candidate(&pixels, p + 1, (1, 0), here), false);
+                try_edt_neighbor(pixels, p + 1, 1, 0, here, w, far, false, &mut best);
                 if row + 1 < h {
-                    better(
-                        &mut best,
-                        candidate(&pixels, p + wu + 1, (1, 1), here),
-                        false,
-                    );
+                    try_edt_neighbor(pixels, p + wu + 1, 1, 1, here, w, far, false, &mut best);
                 }
             }
             if column > 0 && row + 1 < h {
-                better(
-                    &mut best,
-                    candidate(&pixels, p + wu - 1, (-1, 1), here),
-                    false,
-                );
+                try_edt_neighbor(pixels, p + wu - 1, -1, 1, here, w, far, false, &mut best);
             }
             pixels[p] = best;
         }
@@ -710,31 +766,90 @@ fn sampled_distance_field_with_scratch(
     let per_pixel = 255.0 / ((padding * 2 + 2) * up) as f32;
     let (upf, reach) = (up as f32, padding + 1);
     let (columns, rows) = (out_width + 2 * padding, out_height + 2 * padding);
-    let first_sample = (-padding - reach) * up;
-    let samples = ((columns + 2 * reach) * up - up + 1) as usize;
-    nearest_rows_into(
-        width,
-        height,
-        first_sample,
-        samples,
-        rows,
-        up,
-        padding,
-        scratch,
-    );
+    nearest_rows_into(width, height, rows, up, padding, scratch);
+    let in_cols = width.max(0) as usize;
+    // Whenever all sample coordinates fit in f32's exact half-integer range, `dx = center_x -
+    // (sx + 0.5)` is translation-invariant in `offset = sx - (x - reach) * up`, so precomputing
+    // `dx2` once turns the inner column loop into a contiguous slice zip.
+    let exact_dx2 = ((out_width.abs() as i64) + 2 * (padding as i64) + (reach as i64) + 1)
+        * (up as i64)
+        < 4_000_000;
+    if exact_dx2 {
+        let win_len = (2 * reach * up + 1).max(0) as usize;
+        scratch.dx2.clear();
+        scratch.dx2.reserve(win_len);
+        let rel_center = (reach as f32 + 0.5) * upf;
+        for off in 0..win_len {
+            let dx = rel_center - (off as f32 + 0.5);
+            scratch.dx2.push(dx * dx);
+        }
+    }
     let set_rows = &scratch.set_rows;
     let clear_rows = &scratch.clear_rows;
+    let clear_outside = &scratch.clear_outside;
+    let dx2_table = &scratch.dx2;
     let mut field = Vec::with_capacity((columns * rows) as usize);
     for row in 0..rows as usize {
+        let out_clear_dy2 = clear_outside[row];
+        let row_base = row * in_cols;
+        let set_row = &set_rows[row_base..row_base + in_cols];
+        let clear_row = &clear_rows[row_base..row_base + in_cols];
         for x in -padding..out_width + padding {
             let center_x = (x as f32 + 0.5) * upf;
+            let sx_lo = (x - reach) * up;
+            let sx_hi = (x + reach) * up;
             let (mut nearest_set, mut nearest_clear) = (FAR, FAR);
-            for sx in (x - reach) * up..=(x + reach) * up {
-                let dx = center_x - (sx as f32 + 0.5);
-                let at = row * samples + (sx - first_sample) as usize;
-                let dx2 = dx * dx;
-                nearest_set = nearest_set.min(dx2 + set_rows[at]);
-                nearest_clear = nearest_clear.min(dx2 + clear_rows[at]);
+            // Out-of-bitmap columns (`sx < 0` or `sx >= width`) are always clear with constant
+            // per-row `out_clear_dy2`, so the minimum over each outside interval occurs at the
+            // nearest endpoint/integer to `center_x - 0.5` (O(1) instead of scanning outside cols).
+            let c0_raw = x * up + (up - 1) / 2;
+            let c1_raw = c0_raw + 1;
+            if sx_lo < 0 {
+                let left_hi = sx_hi.min(-1);
+                let s0 = c0_raw.clamp(sx_lo, left_hi);
+                let d0 = center_x - (s0 as f32 + 0.5);
+                nearest_clear = nearest_clear.min(d0 * d0 + out_clear_dy2);
+                let s1 = c1_raw.clamp(sx_lo, left_hi);
+                if s1 != s0 {
+                    let d1 = center_x - (s1 as f32 + 0.5);
+                    nearest_clear = nearest_clear.min(d1 * d1 + out_clear_dy2);
+                }
+            }
+            if sx_hi >= width {
+                let right_lo = sx_lo.max(width);
+                let s0 = c0_raw.clamp(right_lo, sx_hi);
+                let d0 = center_x - (s0 as f32 + 0.5);
+                nearest_clear = nearest_clear.min(d0 * d0 + out_clear_dy2);
+                let s1 = c1_raw.clamp(right_lo, sx_hi);
+                if s1 != s0 {
+                    let d1 = center_x - (s1 as f32 + 0.5);
+                    nearest_clear = nearest_clear.min(d1 * d1 + out_clear_dy2);
+                }
+            }
+            let in_lo = sx_lo.max(0);
+            let in_hi = sx_hi.min(width - 1);
+            if in_lo <= in_hi {
+                let lo_u = in_lo as usize;
+                let count = (in_hi - in_lo + 1) as usize;
+                let s_slice = &set_row[lo_u..lo_u + count];
+                let c_slice = &clear_row[lo_u..lo_u + count];
+                if exact_dx2 {
+                    let d_start = (in_lo - sx_lo) as usize;
+                    let d_slice = &dx2_table[d_start..d_start + count];
+                    for i in 0..count {
+                        let d2 = d_slice[i];
+                        nearest_set = nearest_set.min(d2 + s_slice[i]);
+                        nearest_clear = nearest_clear.min(d2 + c_slice[i]);
+                    }
+                } else {
+                    for i in 0..count {
+                        let sx = in_lo + i as i32;
+                        let dx = center_x - (sx as f32 + 0.5);
+                        let d2 = dx * dx;
+                        nearest_set = nearest_set.min(d2 + s_slice[i]);
+                        nearest_clear = nearest_clear.min(d2 + c_slice[i]);
+                    }
+                }
             }
             let inside = nearest_set <= nearest_clear;
             let distance = if inside { nearest_clear } else { nearest_set }.sqrt();
@@ -744,16 +859,13 @@ fn sampled_distance_field_with_scratch(
     field
 }
 
-/// For [`sampled_distance_field_with_scratch`]: per output row (rows first) and sample column from
-/// `first_sample`, the squared distance from the row's center to the nearest set and the nearest
-/// clear sample row of the column within the row's window (infinite without one). Rows and
-/// columns outside the bitmap are clear.
-#[allow(clippy::too_many_arguments)]
+/// For [`sampled_distance_field_with_scratch`]: per output row (rows first) and in-bitmap sample
+/// column `0..width`, the squared distance from the row's center to the nearest set and the
+/// nearest clear sample row of the column within the row's window (infinite without one), plus the
+/// per-row squared vertical distance for out-of-bitmap (all-clear) columns.
 fn nearest_rows_into(
     width: i32,
     height: i32,
-    first_sample: i32,
-    samples: usize,
     rows: i32,
     up: i32,
     padding: i32,
@@ -761,14 +873,46 @@ fn nearest_rows_into(
 ) {
     let mono = &scratch.coverage;
     let reach = padding + 1;
-    let total = rows as usize * samples;
+    let in_cols = width.max(0) as usize;
+    let rows_u = rows.max(0) as usize;
+    let total = rows_u * in_cols;
     scratch.set_rows.clear();
     scratch.set_rows.resize(total, f32::INFINITY);
     scratch.clear_rows.clear();
     scratch.clear_rows.resize(total, f32::INFINITY);
+    scratch.clear_outside.clear();
+    scratch.clear_outside.reserve(rows_u);
+    for row in 0..rows {
+        let y = row - padding;
+        let (low, high) = ((y - reach) * up, (y + reach) * up);
+        let center = (y as f32 + 0.5) * up as f32;
+        let below = y * up + (up - 1) / 2;
+        let above = below + 1;
+        let squared = |sample: i32| {
+            if sample < low || sample > high {
+                return f32::INFINITY;
+            }
+            let dy = center - (sample as f32 + 0.5);
+            dy * dy
+        };
+        scratch
+            .clear_outside
+            .push(squared(below).min(squared(above)));
+    }
+    if in_cols == 0 {
+        return;
+    }
     // Per column of the bitmap: the last set/clear row at or before each row and the first at or
     // after it (-1 / height when there is none).
     let h = height.max(0) as usize;
+    if h == 0 {
+        for row in 0..rows_u {
+            let out_d = scratch.clear_outside[row];
+            let base = row * in_cols;
+            scratch.clear_rows[base..base + in_cols].fill(out_d);
+        }
+        return;
+    }
     scratch.set_before.clear();
     scratch.set_before.resize(h, -1);
     scratch.set_after.clear();
@@ -783,31 +927,27 @@ fn nearest_rows_into(
     let set_after = &mut scratch.set_after;
     let clear_before = &mut scratch.clear_before;
     let clear_after = &mut scratch.clear_after;
-    for column in 0..samples {
-        let sx = first_sample + column as i32;
-        let inside = (0..width).contains(&sx);
-        if inside {
-            let is_set = |r: usize| mono[r * width as usize + sx as usize] != 0;
-            let (mut last_set, mut last_clear) = (-1, -1);
-            for r in 0..h {
-                if is_set(r) {
-                    last_set = r as i32
-                } else {
-                    last_clear = r as i32
-                }
-                set_before[r] = last_set;
-                clear_before[r] = last_clear;
+    for sx in 0..in_cols {
+        let is_set = |r: usize| mono[r * in_cols + sx] != 0;
+        let (mut last_set, mut last_clear) = (-1, -1);
+        for r in 0..h {
+            if is_set(r) {
+                last_set = r as i32
+            } else {
+                last_clear = r as i32
             }
-            let (mut next_set, mut next_clear) = (height, height);
-            for r in (0..h).rev() {
-                if is_set(r) {
-                    next_set = r as i32
-                } else {
-                    next_clear = r as i32
-                }
-                set_after[r] = next_set;
-                clear_after[r] = next_clear;
+            set_before[r] = last_set;
+            clear_before[r] = last_clear;
+        }
+        let (mut next_set, mut next_clear) = (height, height);
+        for r in (0..h).rev() {
+            if is_set(r) {
+                next_set = r as i32
+            } else {
+                next_clear = r as i32
             }
+            set_after[r] = next_set;
+            clear_after[r] = next_clear;
         }
         for row in 0..rows {
             let y = row - padding;
@@ -852,13 +992,9 @@ fn nearest_rows_into(
                 };
                 earlier.min(later)
             };
-            let at = row as usize * samples + column;
-            if inside && h > 0 {
-                set_rows[at] = pick(set_before, set_after, false);
-                clear_rows[at] = pick(clear_before, clear_after, true);
-            } else {
-                clear_rows[at] = squared(below).min(squared(above));
-            }
+            let at = row as usize * in_cols + sx;
+            set_rows[at] = pick(set_before, set_after, false);
+            clear_rows[at] = pick(clear_before, clear_after, true);
         }
     }
 }
@@ -1292,5 +1428,119 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(tc_color_2, tc_color_1);
+    }
+
+    #[test]
+    fn sdfaa_and_sampled_sdf_edge_cases_match_reference() {
+        // 1. anti_aliased_distance_field edge cases: 1x1, 2x2, all-zero, all-255, padding=0..5.
+        for &(w, h, pad) in &[
+            (1i32, 1i32, 0i32),
+            (1, 1, 4),
+            (2, 2, 0),
+            (2, 2, 3),
+            (9, 7, 5),
+        ] {
+            let zeros = vec![0u8; (w * h) as usize];
+            let f0 = anti_aliased_distance_field(&zeros, w, h, pad);
+            assert_eq!(f0.len(), ((w + 2 * pad) * (h + 2 * pad)) as usize);
+            assert!(f0.iter().all(|&v| v == 0), "all-zero {w}x{h} pad={pad}");
+
+            let ones = vec![255u8; (w * h) as usize];
+            let f1 = anti_aliased_distance_field(&ones, w, h, pad);
+            assert_eq!(f1.len(), ((w + 2 * pad) * (h + 2 * pad)) as usize);
+            let cw = (w + 2 * pad) as usize;
+            assert!(
+                f1[(pad + h / 2) as usize * cw + (pad + w / 2) as usize] >= 128,
+                "all-255 center {w}x{h} pad={pad}"
+            );
+        }
+
+        // 2. sampled_distance_field_with_scratch parity with reused scratch across growing &
+        //    shrinking glyph sizes, and scratch memory accounting.
+        let mut scratch = SdfScratch::default();
+        for &(w, h, up, pad) in &[
+            (1i32, 1i32, 1i32, 0i32),
+            (1, 1, 1, 3),
+            (16, 16, 8, 4),
+            (96, 80, 16, 5),
+            (12, 15, 4, 2),
+            (64, 64, 32, 3),
+        ] {
+            let mono: Vec<u8> = (0..(w * h) as usize)
+                .map(|i| if (i * 37 + 11) % 7 < 3 { 255 } else { 0 })
+                .collect();
+            let (ow, oh) = ((w + up - 1) / up, (h + up - 1) / up);
+            scratch.coverage.clear();
+            scratch.coverage.extend_from_slice(&mono);
+            let fast = sampled_distance_field_with_scratch(w, h, ow, oh, up, pad, &mut scratch);
+            let slow = sampled_distance_field_by_definition(&mono, w, h, ow, oh, up, pad);
+            assert_eq!(fast, slow, "sampled {w}x{h} up={up} pad={pad}");
+            assert!(scratch.allocated_bytes() > 0);
+        }
+        scratch.trim_if_oversized();
+        assert!(scratch.allocated_bytes() <= MAX_RETAINED_SCRATCH_BYTES);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_opt_font_textcore_sdf() {
+        use std::time::Instant;
+        // 64x64 glyph with padding=8 for SDFAA.
+        let (w, h, pad) = (64i32, 64i32, 8i32);
+        let mut cov = vec![0u8; (w * h) as usize];
+        for y in 4..60 {
+            for x in 4..60 {
+                let edge = x == 4 || x == 59 || y == 4 || y == 59;
+                cov[(y * w + x) as usize] = if edge { 128 } else { 255 };
+            }
+        }
+        let mut scratch = SdfScratch::default();
+        scratch.coverage.extend_from_slice(&cov);
+        let t_sdfaa = Instant::now();
+        for _ in 0..50 {
+            let f = anti_aliased_distance_field_with_scratch(w, h, pad, &mut scratch);
+            std::hint::black_box(f.len());
+        }
+        let sdfaa_ms = t_sdfaa.elapsed().as_secs_f64() * 1000.0;
+
+        // SDF8 benchmark (160x160 mono -> 20x20 output + pad=4) vs definition reference.
+        let (mw, mh, up, spad) = (160i32, 160i32, 8i32, 4i32);
+        let mono: Vec<u8> = (0..(mw * mh) as usize)
+            .map(|i| {
+                let (x, y) = (i % mw as usize, i / mw as usize);
+                if (20..140).contains(&x)
+                    && (20..140).contains(&y)
+                    && !((50..110).contains(&x) && (50..110).contains(&y))
+                {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let t_ref = Instant::now();
+        let exp = sampled_distance_field_by_definition(&mono, mw, mh, mw / up, mh / up, up, spad);
+        let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+        scratch.coverage.clear();
+        scratch.coverage.extend_from_slice(&mono);
+        let t_opt = Instant::now();
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            got = sampled_distance_field_with_scratch(
+                mw,
+                mh,
+                mw / up,
+                mh / up,
+                up,
+                spad,
+                &mut scratch,
+            );
+        }
+        let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        assert_eq!(got, exp);
+        eprintln!(
+            "BENCH_OPT font_textcore: sdfaa_50x64={sdfaa_ms:.2}ms | sdf8_160_ref={ref_ms:.2}ms sdf8_160_opt={opt_ms:.2}ms speedup={:.2}x",
+            ref_ms / opt_ms.max(1e-6)
+        );
     }
 }

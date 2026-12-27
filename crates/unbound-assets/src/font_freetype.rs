@@ -159,25 +159,31 @@ pub(crate) unsafe fn color_rgba(bitmap: &ft::FT_Bitmap) -> Option<Vec<u8>> {
     }
     let width = usize::try_from(bitmap.width).ok()?;
     let height = usize::try_from(bitmap.rows).ok()?;
+    let total = width.checked_mul(height)?.checked_mul(4)?;
     let mut rgba = Vec::new();
-    rgba.try_reserve_exact(width.checked_mul(height)?.checked_mul(4)?)
-        .ok()?;
-    if width == 0 || height == 0 {
+    rgba.try_reserve_exact(total).ok()?;
+    if total == 0 {
         return Some(rgba);
     }
     if bitmap.buffer.is_null() {
         return None;
     }
     let stride = bitmap.pitch.unsigned_abs() as usize;
-    if stride < width * 4 {
+    let row_bytes = width * 4;
+    if stride < row_bytes {
         return None;
     }
+    rgba.resize(total, 0);
     for y in 0..height {
         let row = if bitmap.pitch >= 0 { y } else { height - 1 - y };
         let source =
-            unsafe { std::slice::from_raw_parts(bitmap.buffer.add(row * stride), width * 4) };
-        for bgra in source.chunks_exact(4) {
-            rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
+            unsafe { std::slice::from_raw_parts(bitmap.buffer.add(row * stride), row_bytes) };
+        let dst = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+        for (bgra, out) in source.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            out[0] = bgra[2];
+            out[1] = bgra[1];
+            out[2] = bgra[0];
+            out[3] = bgra[3];
         }
     }
     Some(rgba)
@@ -201,6 +207,11 @@ unsafe fn copy_rows_into(bitmap: &ft::FT_Bitmap, scale: f32, out: &mut Vec<u8>) 
     let stride = bitmap.pitch.unsigned_abs() as usize;
     if stride < width {
         return None;
+    }
+    if scale == 1.0 && bitmap.pitch >= 0 && stride == width {
+        let source = unsafe { std::slice::from_raw_parts(bitmap.buffer, length) };
+        out.extend_from_slice(source);
+        return Some(());
     }
     for y in 0..height {
         let row = if bitmap.pitch >= 0 { y } else { height - 1 - y };

@@ -225,6 +225,13 @@ fn hex_indices(v: Option<&Value>) -> Vec<u32> {
 }
 
 fn bone_weights(v: Option<&Value>) -> Vec<BoneWeightDef> {
+    const WEIGHT_KEYS: [&str; 4] = ["weight[0]", "weight[1]", "weight[2]", "weight[3]"];
+    const BONE_KEYS: [&str; 4] = [
+        "boneIndex[0]",
+        "boneIndex[1]",
+        "boneIndex[2]",
+        "boneIndex[3]",
+    ];
     let Some(seq) = v.and_then(Value::as_seq) else {
         return Vec::new();
     };
@@ -232,14 +239,9 @@ fn bone_weights(v: Option<&Value>) -> Vec<BoneWeightDef> {
         .map(|w| {
             let mut def = BoneWeightDef::default();
             for i in 0..4 {
-                def.weights[i] = w
-                    .get(&format!("weight[{i}]"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0) as f32;
-                def.bones[i] = w
-                    .get(&format!("boneIndex[{i}]"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i32;
+                def.weights[i] =
+                    w.get(WEIGHT_KEYS[i]).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                def.bones[i] = w.get(BONE_KEYS[i]).and_then(Value::as_i64).unwrap_or(0) as i32;
             }
             def
         })
@@ -322,6 +324,7 @@ pub fn read_sprites(
     let max_h = imported.1 as f32;
     let sheet = imp.get("spriteSheet");
     let sheet_field = |key: &str| sheet.and_then(|s| s.get(key));
+    let sheet_secondary_textures = secondary_textures(sheet_field("secondaryTextures"));
     let make = |file_id,
                 file_id_source,
                 name: &str,
@@ -379,7 +382,7 @@ pub fn read_sprites(
             indices: hex_indices(field("indices")),
             weights: bone_weights(field("weights")),
             bones: sprite_bones(field("bones"), scale),
-            secondary_textures: secondary_textures(sheet_field("secondaryTextures")),
+            secondary_textures: sheet_secondary_textures.clone(),
             mesh: None,
             texture_rect_bounds: None,
             physics: Vec::new(),
