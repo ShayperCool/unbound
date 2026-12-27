@@ -7,7 +7,7 @@ description = "Standalone Android runtime library (libunbound.so): winit/wgpu Vu
 
 [lib]
 name = "unbound"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 anyhow.workspace = true

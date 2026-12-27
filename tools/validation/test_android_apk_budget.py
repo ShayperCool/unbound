@@ -702,5 +702,32 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertEqual(payload["apk_budget"]["violations"][0]["code"], "STORED_USHADER_BLOAT")
 
 
+class AndroidProfileLtoGuardTests(unittest.TestCase):
+    """Guard against Cargo settings that silently disable LTO or bloat Android libunbound.so."""
+
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+
+    def test_unbound_android_crate_type_does_not_suppress_lto(self) -> None:
+        manifest = (self.REPO_ROOT / "crates" / "unbound-android" / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        lib_table = manifest.split("[lib]", 1)[1].split("\n[", 1)[0]
+        self.assertIn('"cdylib"', lib_table)
+        # Listing "rlib" alongside "cdylib" causes Cargo to omit `-C lto` from the rustc
+        # invocation, bloating libunbound.so by ~0.5 MiB compressed.
+        self.assertNotIn('"rlib"', lib_table)
+
+    def test_android_release_profile_enables_full_lto_and_size_opts_cold_crates(self) -> None:
+        cargo_toml = (self.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        profile_table = cargo_toml.split("[profile.android-release]", 1)[1].split("\n[", 1)[0]
+        self.assertIn("lto = true", profile_table)
+        self.assertIn('opt-level = "z"', profile_table)
+        self.assertIn("codegen-units = 1", profile_table)
+        self.assertIn('panic = "abort"', profile_table)
+        self.assertIn("strip = true", profile_table)
+        self.assertNotIn("[profile.android-release.package.unbound-shaders]", cargo_toml)
+        self.assertNotIn("[profile.android-release.package.unbound-scene]", cargo_toml)
+
+
 if __name__ == "__main__":
     unittest.main()

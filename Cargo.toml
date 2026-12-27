@@ -165,7 +165,7 @@ opt-level = 3
 [profile.android-release]
 inherits = "release"
 opt-level = "z"
-lto = "thin"
+lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
@@ -186,13 +186,7 @@ opt-level = 3
 [profile.android-release.package.unbound-mobile-runtime]
 opt-level = 3
 
-[profile.android-release.package.unbound-shaders]
-opt-level = 3
-
 [profile.android-release.package.unbound-bundle]
-opt-level = 3
-
-[profile.android-release.package.unbound-scene]
 opt-level = 3
 
 [profile.android-release.package.flate2]
