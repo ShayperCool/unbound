@@ -31,7 +31,6 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.FrameLayout;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -71,6 +70,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
             new ConcurrentHashMap<Integer, IPermissionRequestCallbacks>();
 
     protected UnityPlayer mUnityPlayer;
+    private OverlayWindowHost mOverlayHost;
 
     /**
      * Override in custom UnityPlayerActivity subclasses to adjust command-line arguments
@@ -127,11 +127,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         reportDisplayMetrics(null);
 
         mUnityPlayer = new UnityPlayer(this, this);
-        addContentView(
-                mUnityPlayer,
-                new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
+        mOverlayHost = new OverlayWindowHost(this, mUnityPlayer);
 
         Intent launchIntent = getIntent();
         if (launchIntent != null) {
@@ -144,6 +140,48 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         for (ActivityLifecycleListener l : sListeners) {
             l.onCreate(this, savedInstanceState);
         }
+    }
+
+    @Override
+    public void addContentView(View view, ViewGroup.LayoutParams params) {
+        if (mOverlayHost != null && view != null) {
+            mOverlayHost.addOverlayView(view, params);
+            return;
+        }
+        super.addContentView(view, params);
+    }
+
+    @Override
+    public <T extends View> T findViewById(int id) {
+        T found = super.findViewById(id);
+        if (found != null) {
+            return found;
+        }
+        if (mOverlayHost != null) {
+            return mOverlayHost.findViewById(id);
+        }
+        return null;
+    }
+
+    @Override
+    public void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityAttachedToWindow();
+        }
+    }
+
+    @Override
+    public void onDetachedFromWindow() {
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityDetachedFromWindow();
+        }
+        super.onDetachedFromWindow();
+    }
+
+    void forwardOverlayPassthroughTouch(
+            int pointerId, int phase, float x, float y, int viewWidth, int viewHeight) {
+        nativeOnOverlayTouch(pointerId, phase, x, y, viewWidth, viewHeight);
     }
 
     private boolean mDisplayMetaLoaded = false;
@@ -288,6 +326,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                 decor.setSystemUiVisibility(flags);
             }
         }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityWindowAttributesChanged();
+        }
     }
 
     @Override
@@ -324,6 +365,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         if (mUnityPlayer != null) {
             mUnityPlayer.resume();
         }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityResumed();
+        }
         Window window = getWindow();
         View decor = window != null ? window.getDecorView() : null;
         if (decor != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -341,6 +385,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         nativeOnLifecycleEvent("onPause");
         for (ActivityLifecycleListener l : sListeners) {
             l.onPause(this);
+        }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityPaused();
         }
         if (mUnityPlayer != null) {
             mUnityPlayer.pause();
@@ -363,6 +410,10 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         for (ActivityLifecycleListener l : sListeners) {
             l.onDestroy(this);
         }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityDestroyed();
+            mOverlayHost = null;
+        }
         if (mUnityPlayer != null) {
             mUnityPlayer.destroy();
         }
@@ -377,6 +428,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyImmersiveFullscreen();
+        }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityWindowFocusChanged(hasFocus);
         }
         reportDisplayMetrics(null);
         if (mUnityPlayer != null) {
@@ -394,6 +448,9 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         applyImmersiveFullscreen();
         if (mUnityPlayer != null) {
             mUnityPlayer.configurationChanged(newConfig);
+        }
+        if (mOverlayHost != null) {
+            mOverlayHost.onActivityConfigurationChanged();
         }
         reportDisplayMetrics(null);
         nativeOnLifecycleEvent("onConfigurationChanged");
@@ -526,7 +583,11 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                         @Override
                         public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                             reportDisplayMetrics(insets);
-                            return v.onApplyWindowInsets(insets);
+                            WindowInsets applied = v.onApplyWindowInsets(insets);
+                            if (mOverlayHost != null) {
+                                mOverlayHost.onActivityInsetsChanged();
+                            }
+                            return applied;
                         }
                     });
             decor.requestApplyInsets();
@@ -720,4 +781,6 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
             int[] cutoutLtrbFlat);
     private static native void nativeOnKeyEvent(int unityKeyCode, boolean pressed);
     private static native boolean nativeBackButtonLeavesApp();
+    private static native void nativeOnOverlayTouch(
+            int pointerId, int phase, float x, float y, int viewWidth, int viewHeight);
 }

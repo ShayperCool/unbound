@@ -2116,28 +2116,13 @@ fn remove_xml_attr(tag_header: &str, attr_name: &str) -> String {
 /// Writes the complete `com.unity3d.player.*` and `com.unbound.android.UnboundProxyHandler`
 /// Java compatibility sources into `java_root`.
 pub fn write_full_java_compat_layer(java_root: &Path) -> Result<()> {
-    let unity_pkg = java_root.join("com/unity3d/player");
-    let unbound_pkg = java_root.join("com/unbound/android");
-    fs::create_dir_all(&unity_pkg)?;
-    fs::create_dir_all(&unbound_pkg)?;
-
-    fs::write(
-        unity_pkg.join("IUnityPlayerLifecycleEvents.java"),
-        IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA,
-    )?;
-    fs::write(
-        unity_pkg.join("IPermissionRequestCallbacks.java"),
-        IPERMISSION_REQUEST_CALLBACKS_JAVA,
-    )?;
-    fs::write(unity_pkg.join("UnityPlayer.java"), UNITY_PLAYER_JAVA)?;
-    fs::write(
-        unity_pkg.join("UnityPlayerActivity.java"),
-        UNITY_PLAYER_ACTIVITY_JAVA,
-    )?;
-    fs::write(
-        unbound_pkg.join("UnboundProxyHandler.java"),
-        UNBOUND_PROXY_HANDLER_JAVA,
-    )?;
+    for (rel, content) in ANDROID_COMPAT_JAVA_SOURCES {
+        let dest = java_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, content)?;
+    }
     Ok(())
 }
 
@@ -2147,28 +2132,9 @@ pub(crate) fn stage_full_java_compat_layer_into(
     sync: &mut SurgicalSync,
     prefix: &str,
 ) -> Result<()> {
-    let files = [
-        (
-            "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
-            IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA,
-        ),
-        (
-            "com/unity3d/player/IPermissionRequestCallbacks.java",
-            IPERMISSION_REQUEST_CALLBACKS_JAVA,
-        ),
-        ("com/unity3d/player/UnityPlayer.java", UNITY_PLAYER_JAVA),
-        (
-            "com/unity3d/player/UnityPlayerActivity.java",
-            UNITY_PLAYER_ACTIVITY_JAVA,
-        ),
-        (
-            "com/unbound/android/UnboundProxyHandler.java",
-            UNBOUND_PROXY_HANDLER_JAVA,
-        ),
-    ];
-    for (rel, content) in files {
+    for (rel, content) in ANDROID_COMPAT_JAVA_SOURCES {
         let full = if prefix.is_empty() {
-            rel.to_string()
+            (*rel).to_string()
         } else {
             format!("{prefix}/{rel}")
         };
@@ -2233,11 +2199,46 @@ const IPERMISSION_REQUEST_CALLBACKS_JAVA: &str =
 
 const UNITY_PLAYER_JAVA: &str = include_str!("../templates/android/UnityPlayer.java");
 
+const OVERLAY_WINDOW_HOST_JAVA: &str = include_str!("../templates/android/OverlayWindowHost.java");
+
 const UNITY_PLAYER_ACTIVITY_JAVA: &str =
     include_str!("../templates/android/UnityPlayerActivity.java");
 
 const UNBOUND_PROXY_HANDLER_JAVA: &str =
     include_str!("../templates/android/UnboundProxyHandler.java");
+
+const ANDROID_COMPAT_JAVA_SOURCES: &[(&str, &str)] = &[
+    (
+        "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
+        IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA,
+    ),
+    (
+        "com/unity3d/player/IPermissionRequestCallbacks.java",
+        IPERMISSION_REQUEST_CALLBACKS_JAVA,
+    ),
+    ("com/unity3d/player/UnityPlayer.java", UNITY_PLAYER_JAVA),
+    (
+        "com/unity3d/player/OverlayWindowHost.java",
+        OVERLAY_WINDOW_HOST_JAVA,
+    ),
+    (
+        "com/unity3d/player/UnityPlayerActivity.java",
+        UNITY_PLAYER_ACTIVITY_JAVA,
+    ),
+    (
+        "com/unbound/android/UnboundProxyHandler.java",
+        UNBOUND_PROXY_HANDLER_JAVA,
+    ),
+];
+
+const ANDROID_COMPAT_JAVA_REL_PATHS: &[&str] = &[
+    "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
+    "com/unity3d/player/IPermissionRequestCallbacks.java",
+    "com/unity3d/player/UnityPlayer.java",
+    "com/unity3d/player/OverlayWindowHost.java",
+    "com/unity3d/player/UnityPlayerActivity.java",
+    "com/unbound/android/UnboundProxyHandler.java",
+];
 
 // =============================================================================
 // Shared Mobile App Icon Resolution & PNG Resizing (Android Mipmaps + iOS Icons)
@@ -2716,13 +2717,7 @@ pub fn generate_gradle_project_incremental(
     sync.add_dir(
         "app/src/main/java",
         cfg.java_stage,
-        &[
-            "com/unity3d/player/UnityPlayer.java",
-            "com/unity3d/player/UnityPlayerActivity.java",
-            "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
-            "com/unity3d/player/IPermissionRequestCallbacks.java",
-            "com/unbound/android/UnboundProxyHandler.java",
-        ],
+        ANDROID_COMPAT_JAVA_REL_PATHS,
     )?;
     for kt in &cfg.plugins.kotlin_sources {
         let rel = jvm_source_package_rel_path(kt)?;
@@ -7138,6 +7133,285 @@ android {
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("catch (SecurityException"),
             "UnityPlayerActivity.java must implement getInternetReachability() for API 23+, legacy API < 23, and SecurityException"
         );
+    }
+
+    #[test]
+    fn android_overlay_window_host_wiring_and_compat_staging() {
+        assert_eq!(
+            ANDROID_COMPAT_JAVA_SOURCES.len(),
+            ANDROID_COMPAT_JAVA_REL_PATHS.len(),
+            "ANDROID_COMPAT_JAVA_SOURCES and ANDROID_COMPAT_JAVA_REL_PATHS must stay in sync"
+        );
+        for ((src_rel, _), exclude_rel) in ANDROID_COMPAT_JAVA_SOURCES
+            .iter()
+            .zip(ANDROID_COMPAT_JAVA_REL_PATHS.iter())
+        {
+            assert_eq!(src_rel, exclude_rel);
+        }
+        assert!(
+            ANDROID_COMPAT_JAVA_REL_PATHS.contains(&"com/unity3d/player/OverlayWindowHost.java"),
+            "OverlayWindowHost.java must be included in Android compat Java sources and Gradle exclude list"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_overlay_compat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        write_full_java_compat_layer(&dir).expect("write_full_java_compat_layer");
+        for rel in ANDROID_COMPAT_JAVA_REL_PATHS {
+            assert!(
+                dir.join(rel).is_file(),
+                "expected compat Java template to be written: {rel}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // UnityPlayerActivity must host mUnityPlayer inside OverlayWindowHost (never raw
+        // NativeActivity DecorView addContentView which PhoneWindow.takeSurface skips drawing).
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA
+                .contains("mOverlayHost = new OverlayWindowHost(this, mUnityPlayer)")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains(
+                    "public void addContentView(View view, ViewGroup.LayoutParams params)"
+                )
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.addOverlayView(view, params)")
+                && UNITY_PLAYER_ACTIVITY_JAVA
+                    .contains("public <T extends View> T findViewById(int id)")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityAttachedToWindow()")
+                && UNITY_PLAYER_ACTIVITY_JAVA
+                    .contains("mOverlayHost.onActivityDetachedFromWindow()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityResumed()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityPaused()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityDestroyed()")
+                && UNITY_PLAYER_ACTIVITY_JAVA
+                    .contains("mOverlayHost.onActivityConfigurationChanged()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("mOverlayHost.onActivityInsetsChanged()")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("nativeOnOverlayTouch("),
+            "UnityPlayerActivity.java must wire addContentView, findViewById, lifecycle, insets, and passthrough touches to OverlayWindowHost"
+        );
+
+        // UnityPlayer must notify OverlayWindowHost when SDKs call mUnityPlayer.addView / removeView.
+        assert!(
+            UNITY_PLAYER_JAVA.contains("void setOverlayChangeObserver(Runnable observer)")
+                && UNITY_PLAYER_JAVA.contains("public void onViewAdded(View child)")
+                && UNITY_PLAYER_JAVA.contains("public void onViewRemoved(View child)"),
+            "UnityPlayer.java must notify OverlayWindowHost on child view additions and removals"
+        );
+
+        // OverlayWindowHost must use TYPE_APPLICATION_PANEL, intercept android.R.id.content,
+        // avoid inflating bounds on transparent MATCH_PARENT wrappers, clean up on destroy,
+        // preserve edge-to-edge/cutout alignment, and forward unhandled touches safely.
+        assert!(
+            OVERLAY_WINDOW_HOST_JAVA.contains("TYPE_APPLICATION_PANEL")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("PixelFormat.TRANSLUCENT")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("Gravity.TOP | Gravity.LEFT")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("android.R.id.content")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("setOnHierarchyChangeListener")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("isInitialContentChild")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("FLAG_NOT_TOUCH_MODAL")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("FLAG_NOT_FOCUSABLE")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("FLAG_NOT_TOUCHABLE")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("onCheckIsTextEditor()")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("layoutInDisplayCutoutMode")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("setFitInsetsTypes(0)")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("removeViewImmediate")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("willNotDraw()")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("ColorDrawable")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("instanceof WebView")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("mContentContainer.layout(-offsetX, -offsetY")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("catch (UnsatisfiedLinkError"),
+            "OverlayWindowHost.java missing required sub-window, tight-bounds, inset, lifecycle, or passthrough safeguards"
+        );
+    }
+
+    #[test]
+    fn android_compat_java_templates_compile_and_verify_overlay_bounds_policy() {
+        // Locate a non-Unity JDK and an Android SDK android.jar if present on this machine.
+        let java_home = std::env::var_os("JAVA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.to_string_lossy().contains("/Applications/Unity"))
+            .filter(|p| p.join("bin/javac").is_file() && p.join("bin/java").is_file())
+            .or_else(|| {
+                let home = std::env::var_os("HOME").map(PathBuf::from)?;
+                let jvm_dir = home.join("Library/Java/JavaVirtualMachines");
+                fs::read_dir(jvm_dir).ok()?.find_map(|entry| {
+                    let candidate = entry.ok()?.path().join("Contents/Home");
+                    (candidate.join("bin/javac").is_file() && candidate.join("bin/java").is_file())
+                        .then_some(candidate)
+                })
+            });
+        let sdk_root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+            .into_iter()
+            .find_map(|v| {
+                std::env::var_os(v)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                let home = std::env::var_os("HOME").map(PathBuf::from)?;
+                [home.join("Library/Android/sdk"), home.join("Android/Sdk")]
+                    .into_iter()
+                    .find(|p| p.join("platforms").is_dir())
+            });
+        let android_jar = sdk_root.and_then(|root| {
+            [35u32, 34, 36]
+                .into_iter()
+                .map(|api| root.join(format!("platforms/android-{api}/android.jar")))
+                .find(|jar| jar.is_file())
+        });
+        let (Some(java_home), Some(android_jar)) = (java_home, android_jar) else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_overlay_javac_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let out_dir = dir.join("classes");
+        fs::create_dir_all(&out_dir).expect("create javac output dir");
+        write_full_java_compat_layer(&src_dir).expect("write compat java layer");
+
+        // Also compile a JVM behavioral harness verifying OverlayWindowHost's tight-bounds
+        // wrapper classification and WindowManager flag policy (including MATCH_PARENT wrapper
+        // with bottom 320x50 banner vs full-screen modal vs empty/paused state).
+        let harness_path = src_dir.join("com/unity3d/player/OverlayPolicyTest.java");
+        fs::write(
+            &harness_path,
+            r#"package com.unity3d.player;
+
+import android.view.WindowManager;
+
+public final class OverlayPolicyTest {
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("OverlayPolicyTest failed: " + msg);
+        }
+    }
+
+    public static void main(String[] args) {
+        // 1. Transparent non-clickable MATCH_PARENT RelativeLayout/FrameLayout wrapper
+        //    (e.g. AppLovin MAX / AdMob root container) MUST NOT contribute full-screen bounds.
+        check(
+                !OverlayWindowHost.shouldContributeBounds(
+                        true, false, false, true, false, false, false),
+                "transparent non-clickable ViewGroup wrapper must not inflate overlay bounds");
+
+        // 2. Banner WebView (extends ViewGroup!) MUST contribute bounds.
+        check(
+                OverlayWindowHost.shouldContributeBounds(
+                        true, true, false, true, false, false, false),
+                "WebView ad must contribute overlay bounds");
+
+        // 3. Banner container with visible background (e.g. SetBannerBackgroundColor) MUST contribute.
+        check(
+                OverlayWindowHost.shouldContributeBounds(
+                        true, false, false, true, true, false, false),
+                "ViewGroup with visible background must contribute overlay bounds");
+
+        // 4. Full-screen clickable modal ViewGroup MUST contribute bounds.
+        check(
+                OverlayWindowHost.shouldContributeBounds(
+                        true, false, false, true, false, false, true),
+                "clickable modal ViewGroup must contribute overlay bounds");
+
+        // 5. Leaf concrete Views (Button, TextView, ImageView, SurfaceView) MUST contribute.
+        check(
+                OverlayWindowHost.shouldContributeBounds(
+                        false, false, false, false, false, false, false),
+                "concrete leaf View subclass must contribute overlay bounds");
+
+        // 6. Plain transparent non-clickable View spacer MUST NOT block game touches.
+        check(
+                !OverlayWindowHost.shouldContributeBounds(
+                        false, false, true, false, false, false, false),
+                "plain transparent non-clickable View spacer must not contribute bounds");
+
+        // 7. Plain View with visible background or click listener MUST contribute.
+        check(
+                OverlayWindowHost.shouldContributeBounds(
+                        false, false, true, false, true, false, false),
+                "plain View with visible background must contribute bounds");
+
+        // 8. Window flags: visible non-text banner is touchable, non-focusable, non-touch-modal.
+        int bannerFlags = OverlayWindowHost.computeWindowFlags(false, false, false);
+        check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0,
+                "banner window must set FLAG_NOT_TOUCH_MODAL");
+        check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0,
+                "non-text banner window must set FLAG_NOT_FOCUSABLE so Back/focus stay on NativeActivity");
+        check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0,
+                "visible banner window must be touchable");
+
+        // 9. Window flags: empty bounds or paused activity MUST be non-touchable + non-focusable.
+        int emptyFlags = OverlayWindowHost.computeWindowFlags(true, false, false);
+        check((emptyFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0,
+                "empty overlay window must set FLAG_NOT_TOUCHABLE");
+        int pausedFlags = OverlayWindowHost.computeWindowFlags(false, true, true);
+        check((pausedFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0,
+                "paused overlay window must set FLAG_NOT_TOUCHABLE");
+        check((pausedFlags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0,
+                "paused overlay window must set FLAG_NOT_FOCUSABLE");
+
+        // 10. Window flags: visible text editor clears FLAG_NOT_FOCUSABLE so IME works.
+        int editorFlags = OverlayWindowHost.computeWindowFlags(false, true, false);
+        check((editorFlags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0,
+                "visible text editor overlay must clear FLAG_NOT_FOCUSABLE");
+        check((editorFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0,
+                "visible text editor overlay must remain touchable");
+    }
+}
+"#,
+        )
+        .expect("write OverlayPolicyTest.java");
+
+        let mut java_files: Vec<PathBuf> = ANDROID_COMPAT_JAVA_REL_PATHS
+            .iter()
+            .map(|rel| src_dir.join(rel))
+            .collect();
+        java_files.push(harness_path);
+
+        let javac_out = std::process::Command::new(java_home.join("bin/javac"))
+            .arg("-Xlint:all,-deprecation,-serial,-options")
+            .arg("-Werror")
+            .arg("-source")
+            .arg("11")
+            .arg("-target")
+            .arg("11")
+            .arg("-cp")
+            .arg(&android_jar)
+            .arg("-d")
+            .arg(&out_dir)
+            .args(&java_files)
+            .output()
+            .expect("invoke javac");
+        assert!(
+            javac_out.status.success(),
+            "javac failed on Android compat templates:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&javac_out.stdout),
+            String::from_utf8_lossy(&javac_out.stderr),
+        );
+
+        let runtime_cp = if cfg!(windows) {
+            format!("{};{}", out_dir.display(), android_jar.display())
+        } else {
+            format!("{}:{}", out_dir.display(), android_jar.display())
+        };
+        let java_out = std::process::Command::new(java_home.join("bin/java"))
+            .arg("-cp")
+            .arg(&runtime_cp)
+            .arg("com.unity3d.player.OverlayPolicyTest")
+            .output()
+            .expect("invoke java OverlayPolicyTest");
+        assert!(
+            java_out.status.success(),
+            "OverlayPolicyTest failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&java_out.stdout),
+            String::from_utf8_lossy(&java_out.stderr),
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

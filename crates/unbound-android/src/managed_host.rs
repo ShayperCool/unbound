@@ -243,6 +243,38 @@ pub extern "C" fn unbound_android_display_metrics_version() -> u64 {
     DISPLAY_METRICS_VERSION.load(Ordering::Acquire)
 }
 
+/// Returns the currently recorded Android display/surface pixel size `(width, height)`.
+pub fn android_display_size() -> (u32, u32) {
+    let Ok(slot) = display_metrics_slot().lock() else {
+        return (0, 0);
+    };
+    (
+        slot.screen_width.max(0) as u32,
+        slot.screen_height.max(0) as u32,
+    )
+}
+
+/// Forwards an unhandled touch from the Java overlay sub-window (e.g., an empty gap between two
+/// disjoint overlay banners or a non-clickable overlay label) into the Unity touch queue after
+/// scaling from Activity view coordinates to the active Android surface size.
+pub fn push_android_overlay_passthrough_touch(
+    pointer_id: i32,
+    phase: i32,
+    raw_x: f32,
+    raw_y: f32,
+    view_width: i32,
+    view_height: i32,
+) {
+    let (sw, sh) = android_display_size();
+    let (vw, vh) = (view_width.max(0) as u32, view_height.max(0) as u32);
+    let (tx, ty) = if sw > 0 && sh > 0 && vw > 0 && vh > 0 {
+        unbound_mobile_runtime::input::scale_view_to_surface_pixels(raw_x, raw_y, vw, vh, sw, sh)
+    } else {
+        (raw_x, raw_y)
+    };
+    push_android_touch(pointer_id, phase, tx, ty);
+}
+
 /// Records the live Android surface pixel dimensions `(width, height)` for `display-info`.
 /// Only bumps `DISPLAY_METRICS_VERSION` when the dimensions actually change.
 pub fn set_android_display_size(width: i32, height: i32) {
@@ -4643,8 +4675,16 @@ mod tests {
         assert_eq!(find_json, "\"0123456789abcdef0123456789abcdef\"");
     }
 
+    static TOUCH_QUEUE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn touch_queue_and_target_fps_round_trip() {
+        let _touch_guard = TOUCH_QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut drain = [AndroidTouchEvent::default(); 32];
+        let _ = unsafe { unbound_android_poll_touches(drain.as_mut_ptr(), 32) };
+
         push_android_touch(1, 0, 120.5, 340.25);
         push_android_touch(2, 1, 200.0, 400.0);
         let mut out = [AndroidTouchEvent::default(); 4];
@@ -4668,6 +4708,34 @@ mod tests {
         unbound_android_set_target_frame_rate(-1);
         assert_eq!(target_frame_rate(), -1);
         assert_eq!(unbound_android_effective_target_frame_rate(), 30);
+    }
+
+    #[test]
+    fn overlay_passthrough_touch_scales_view_coords_to_surface_pixels() {
+        let _display_guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _touch_guard = TOUCH_QUEUE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut drain = [AndroidTouchEvent::default(); 32];
+        let _ = unsafe { unbound_android_poll_touches(drain.as_mut_ptr(), 32) };
+
+        set_android_display_size(540, 1200);
+        push_android_overlay_passthrough_touch(7, 0, 540.0, 1200.0, 1080, 2400);
+        push_android_overlay_passthrough_touch(7, 3, 270.0, 600.0, 1080, 2400);
+
+        let mut out = [AndroidTouchEvent::default(); 4];
+        let count = unsafe { unbound_android_poll_touches(out.as_mut_ptr(), 4) };
+        assert_eq!(count, 2);
+        assert_eq!(out[0].finger_id, 7);
+        assert_eq!(out[0].phase, 0);
+        assert!((out[0].x - 270.0).abs() < 1e-3);
+        assert!((out[0].y - 600.0).abs() < 1e-3);
+        assert_eq!(out[1].finger_id, 7);
+        assert_eq!(out[1].phase, 3);
+        assert!((out[1].x - 135.0).abs() < 1e-3);
+        assert!((out[1].y - 300.0).abs() < 1e-3);
     }
 
     #[test]

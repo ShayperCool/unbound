@@ -501,6 +501,30 @@ mod android_impl {
         u8::from(crate::managed_host::back_button_leaves_app())
     }
 
+    /// Invoked by `UnityPlayerActivity` / `OverlayWindowHost` when a touch lands in transparent
+    /// non-interactive space inside the overlay sub-window (e.g., empty gap between two disjoint
+    /// banners or a non-clickable label) and must pass through to Unity's touch queue.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn Java_com_unity3d_player_UnityPlayerActivity_nativeOnOverlayTouch(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        pointer_id: jint,
+        phase: jint,
+        x: jfloat,
+        y: jfloat,
+        view_width: jint,
+        view_height: jint,
+    ) {
+        crate::managed_host::push_android_overlay_passthrough_touch(
+            pointer_id,
+            phase,
+            x,
+            y,
+            view_width,
+            view_height,
+        );
+    }
+
     /// Invoked by `com.unbound.android.UnboundProxyHandler.invoke(...)` to trampoline Java
     /// interface callbacks into C# `AndroidJavaProxy.Invoke(methodName, javaArgs)`.
     #[unsafe(no_mangle)]

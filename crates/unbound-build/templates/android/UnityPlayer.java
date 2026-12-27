@@ -36,6 +36,7 @@ public class UnityPlayer extends FrameLayout {
     }
 
     private final IUnityPlayerLifecycleEvents mLifecycleEvents;
+    private Runnable mOverlayChangeObserver;
 
     public UnityPlayer(Context context) {
         this(context, null);
@@ -103,6 +104,28 @@ public class UnityPlayer extends FrameLayout {
 
     public FrameLayout getFrameLayout() {
         return this;
+    }
+
+    void setOverlayChangeObserver(Runnable observer) {
+        mOverlayChangeObserver = observer;
+    }
+
+    @Override
+    public void onViewAdded(View child) {
+        super.onViewAdded(child);
+        Runnable observer = mOverlayChangeObserver;
+        if (observer != null) {
+            observer.run();
+        }
+    }
+
+    @Override
+    public void onViewRemoved(View child) {
+        super.onViewRemoved(child);
+        Runnable observer = mOverlayChangeObserver;
+        if (observer != null) {
+            observer.run();
+        }
     }
 
     public boolean addViewToPlayer(View child, boolean bringToFront) {
