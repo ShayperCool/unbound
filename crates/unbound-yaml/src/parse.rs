@@ -201,6 +201,7 @@ impl<'a> Parser<'a> {
 
     fn parse_map_inner(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
+        let mut last_value_was_closed_flow = false;
         while let Some(line) = self.peek_content() {
             if line.is_document_end()
                 || (self.tag_manager_lines.is_some() && line.is_document_marker())
@@ -209,6 +210,10 @@ impl<'a> Parser<'a> {
             }
             if line.indent != indent || line.is_seq_item() {
                 if line.indent > indent {
+                    if last_value_was_closed_flow && has_unmatched_flow_closer(line.text) {
+                        self.pos += 1;
+                        continue;
+                    }
                     bail!("line {}: unexpected indentation", line.number + 1);
                 }
                 break;
@@ -241,6 +246,7 @@ impl<'a> Parser<'a> {
                 map.0.push((key, Value::Seq(Vec::new())));
                 break;
             }
+            let mut value_was_closed_flow = false;
             let value = if tabbed_list {
                 // A tab after the key discards an inline value and any following list body.
                 while let Some(next) = self.peek_content() {
@@ -265,8 +271,11 @@ impl<'a> Parser<'a> {
                     _ => Value::Null,
                 }
             } else {
-                self.parse_inline(rest, indent, line.number, None)?
+                let v = self.parse_inline(rest, indent, line.number, None)?;
+                value_was_closed_flow = matches!(rest.as_bytes()[0], b'{' | b'[');
+                v
             };
+            last_value_was_closed_flow = value_was_closed_flow;
             map.0.push((key, value));
         }
         map.0.shrink_to_fit();
@@ -801,6 +810,66 @@ impl<'a> Parser<'a> {
         }
         out
     }
+}
+
+/// Returns true if `text` contains a flow-closing delimiter (`}` or `]`) outside single/double
+/// quotes and comments that is not matched by an earlier opener on the same line.
+fn has_unmatched_flow_closer(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut brace_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match b {
+                b'"' | b'\''
+                    if i == 0
+                        || matches!(bytes[i - 1], b' ' | b'\t' | b':' | b',' | b'{' | b'[') =>
+                {
+                    quote = Some(b);
+                }
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => break,
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        return true;
+                    }
+                }
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth -= 1;
+                    if bracket_depth < 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    false
 }
 
 fn scalar_or_null(text: String, literal_strings: bool) -> Value {

@@ -1363,3 +1363,71 @@ fn plain_scalar_continues_at_same_indent_in_indented_block_mapping() {
     assert_eq!(items[0].as_str(), Some("first"));
     assert_eq!(items[1].as_str(), Some("second"));
 }
+
+#[test]
+fn tolerates_stray_indented_flow_closing_lines_after_closed_flow_values() {
+    // Stray indented continuation line with an unmatched closing brace after a closed inline
+    // flow mapping (e.g. from hand-edited or merge-corrupted Unity prefab YAML).
+    let prefab = concat!(
+        "%YAML 1.1\n",
+        "%TAG !u! tag:unity3d.com,2011:\n",
+        "--- !u!114 &100\n",
+        "MonoBehaviour:\n",
+        "  m_ObjectHideFlags: 0\n",
+        "  m_sharedMaterial: {fileID: 526875496290165865, guid: c34b7ad6c7a370649bbd69d24be6c013, type: 2}\n",
+        "    type: 2}\n",
+        "  m_fontSharedMaterials: []\n",
+        "  m_text: 'Next'\n",
+        "  m_fontSize: 36\n",
+    );
+    let docs = parse_documents(prefab).expect("should skip stray flow-closing line");
+    assert_eq!(docs.len(), 1);
+    let mb = &docs[0].body;
+    let mat = mb.get("m_sharedMaterial").unwrap().as_ref().unwrap();
+    assert_eq!(mat.file_id, 526875496290165865);
+    assert_eq!(mat.guid.to_string(), "c34b7ad6c7a370649bbd69d24be6c013");
+    assert_eq!(mat.kind, 2);
+    assert_eq!(
+        mb.get("m_fontSharedMaterials")
+            .unwrap()
+            .as_seq()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(mb.get("m_text").unwrap().as_str(), Some("Next"));
+    assert_eq!(mb.get("m_fontSize").unwrap().as_i64(), Some(36));
+
+    // Also recovers after a closed flow sequence followed by a stray indented `]` closer.
+    let seq_case = "Root:\n  items: [1, 2]\n    3]\n  after: ok\n";
+    let parsed = parse_value(seq_case).expect("should skip stray bracket-closing line");
+    assert_eq!(
+        parsed.path("Root.items").unwrap().as_seq().unwrap().len(),
+        2
+    );
+    assert_eq!(parsed.path("Root.after").unwrap().as_str(), Some("ok"));
+
+    // Controls: genuine invalid over-indentation MUST still return `unexpected indentation`.
+    let must_fail = [
+        // (a) No preceding closed flow value (quoted scalar, block sequence, nested block map).
+        "Root:\n  m_text: 'Next'\n    type: 2}\n  after: 1\n",
+        "Root:\n  m_list:\n  - '1'\n    type: 2}\n  after: 1\n",
+        "Root:\n  m_nested:\n    a: 1\n   type: 2}\n  after: 1\n",
+        // (b) Preceding closed flow value, but over-indented line has NO unmatched closer.
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: 123\n  after: 1\n",
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: {a: 1}\n  after: 1\n",
+        // (c) Preceding closed flow value, but closer is inside quotes or a comment.
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: \"a}b\"\n  after: 1\n",
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: \"a\\\"}\"\n  after: 1\n",
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: 'a]b'\n  after: 1\n",
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: 'it''s } here'\n  after: 1\n",
+        "Root:\n  m_ref: {fileID: 1}\n    badKey: 123 # comment }\n  after: 1\n",
+    ];
+    for case in must_fail {
+        let err = parse_value(case).unwrap_err();
+        assert!(
+            err.to_string().contains("unexpected indentation"),
+            "expected `unexpected indentation` for:\n{case}\ngot: {err}"
+        );
+    }
+}
