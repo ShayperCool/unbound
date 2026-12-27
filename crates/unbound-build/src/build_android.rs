@@ -6151,7 +6151,7 @@ struct AndroidTextureMeta {
 }
 
 impl AndroidTextureMeta {
-    fn from_meta_bytes(meta_bytes: &[u8]) -> Self {
+    fn from_meta_bytes(meta_bytes: &[u8], oldest_measured: bool) -> Self {
         let parsed = if meta_bytes.is_empty() {
             None
         } else {
@@ -6161,7 +6161,11 @@ impl AndroidTextureMeta {
         };
         let has_meta = parsed.is_some();
         let val = parsed.unwrap_or(unbound_yaml::Value::Null);
-        let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
+        let settings = unbound_assets::texture::TextureSettings::read_measured(
+            &val,
+            "Android",
+            oldest_measured,
+        );
         let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
         let requires_host_import = settings.shape
             != unbound_assets::texture::TextureShape::Texture2D
@@ -6187,9 +6191,14 @@ impl AndroidTextureMeta {
 
     #[cfg(test)]
     fn read(source_path: &Path) -> Self {
+        Self::read_measured(source_path, false)
+    }
+
+    #[cfg(test)]
+    fn read_measured(source_path: &Path, oldest_measured: bool) -> Self {
         let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
         let meta_bytes = fs::read(&meta_path).unwrap_or_default();
-        Self::from_meta_bytes(&meta_bytes)
+        Self::from_meta_bytes(&meta_bytes, oldest_measured)
     }
 
     /// True when Unity's Android import contract discards alpha (normal maps encoded XYZ via
@@ -6296,17 +6305,43 @@ fn explicit_android_hdr_block_format(
     }
 }
 
+/// Matches Unity 6000.0.71f1's Android mipmapped-NPOT eligibility rule: non-power-of-two textures
+/// with mipmaps enabled (`enableMipMap: 1`, `nPOTScale: 0`) remain uncompressed (both LDR and
+/// HDR), while mipless NPOT textures (`enableMipMap: 0`, e.g. Sprites) may block-compress.
+fn android_npot_mipmap_blocks_compression(width: u32, height: u32, mipmaps: bool) -> bool {
+    mipmaps && (!width.is_power_of_two() || !height.is_power_of_two())
+}
+
+/// Maps `TextureSettings` to the ASTC channel swizzle mode expected by `astc::Encoder`:
+/// `1` = SingleChannel Red (`RRR1`), `2` = SingleChannel Alpha (`000A`), `0` = RGBA.
+fn android_astc_channel(settings: &unbound_assets::texture::TextureSettings) -> u8 {
+    if settings.texture_type == unbound_assets::texture::TextureType::SingleChannel {
+        if settings.single_channel_component == 1 {
+            1
+        } else {
+            2
+        }
+    } else {
+        0
+    }
+}
+
 /// Resolves Unity 6000.0.71f1's exact target LDR block format for an Android texture from the
 /// effective build compression mode, explicit Android `.meta` override, `textureCompression`
 /// tier (`0` Uncompressed, `1` Normal, `2` High, `3` Low), opacity, and `textureType`.
 ///
 /// Matches the Unity 6000.0.71f1 Editor (`tests/projects/texturecompression`):
 /// - Explicit `.meta` Android overrides (`ASTC_4x4..12x12`, legacy `ASTC_RGBA_*`, `ETC`/`ETC2`)
-///   are preserved verbatim without upgrading or downgrading the block footprint.
+///   are preserved verbatim without upgrading or downgrading the block footprint; unsupported
+///   explicit formats (e.g. `EAC_R`, `EAC_RG`, or alpha-bearing ETC2 on a `NormalMap`) stay
+///   lossless uncompressed (`None`) rather than falling through to automatic lossy compression.
 /// - Automatic under ASTC (`AstcAuto`): `Compressed` (`1`, including NormalMaps, Sprites, Default,
 ///   SingleChannel) -> `Astc6x6`, `CompressedHQ` (`2`) -> `Astc4x4`, `CompressedLQ` (`3`) ->
-///   `Astc8x8`, `Uncompressed` (`0`) -> `None`.
-/// - Automatic under ETC/ETC2 (`Etc2`): opaque / NormalMap -> `Etc2Rgb8`, alpha -> `Etc2Rgba8`.
+///   `Astc8x8`, `Uncompressed` (`0`) or `Cookie` -> `None`.
+/// - Automatic under ETC/ETC2 (`Etc2`): `SingleChannel` and `Cookie` stay lossless uncompressed
+///   (`None`); opaque / NormalMap -> `Etc2Rgb8`; alpha -> `Etc2Rgba8`.
+/// - Fixed CLI ASTC overrides (`Astc4x4..Astc12x12`) honor `textureCompression: 0` and `Cookie`
+///   when no explicit `.meta` override is authored.
 fn resolve_android_target_block_format(
     mode: AndroidTextureCompression,
     opaque: bool,
@@ -6314,15 +6349,21 @@ fn resolve_android_target_block_format(
     compression_tier: i32,
     texture_type: unbound_assets::texture::TextureType,
 ) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_assets::texture::TextureType;
     use unbound_bundle::utex::UtexFormat;
 
     match mode {
         AndroidTextureCompression::None => None,
         AndroidTextureCompression::Auto | AndroidTextureCompression::Etc2 => {
-            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
-                return Some(fmt);
+            if explicit_format.is_some() {
+                return explicit_android_block_format(explicit_format, texture_type);
             }
-            if compression_tier == 0 {
+            if compression_tier == 0
+                || matches!(
+                    texture_type,
+                    TextureType::SingleChannel | TextureType::Cookie
+                )
+            {
                 return None;
             }
             if opaque {
@@ -6332,8 +6373,11 @@ fn resolve_android_target_block_format(
             }
         }
         AndroidTextureCompression::AstcAuto => {
-            if let Some(fmt) = explicit_android_block_format(explicit_format, texture_type) {
-                return Some(fmt);
+            if explicit_format.is_some() {
+                return explicit_android_block_format(explicit_format, texture_type);
+            }
+            if texture_type == TextureType::Cookie {
+                return None;
             }
             match compression_tier {
                 0 => None,
@@ -6346,12 +6390,27 @@ fn resolve_android_target_block_format(
                 _ => Some(UtexFormat::Astc6x6),
             }
         }
-        AndroidTextureCompression::Astc4x4 => Some(UtexFormat::Astc4x4),
-        AndroidTextureCompression::Astc5x5 => Some(UtexFormat::Astc5x5),
-        AndroidTextureCompression::Astc6x6 => Some(UtexFormat::Astc6x6),
-        AndroidTextureCompression::Astc8x8 => Some(UtexFormat::Astc8x8),
-        AndroidTextureCompression::Astc10x10 => Some(UtexFormat::Astc10x10),
-        AndroidTextureCompression::Astc12x12 => Some(UtexFormat::Astc12x12),
+        AndroidTextureCompression::Astc4x4
+        | AndroidTextureCompression::Astc5x5
+        | AndroidTextureCompression::Astc6x6
+        | AndroidTextureCompression::Astc8x8
+        | AndroidTextureCompression::Astc10x10
+        | AndroidTextureCompression::Astc12x12 => {
+            if (compression_tier == 0 || texture_type == TextureType::Cookie)
+                && explicit_format.is_none()
+            {
+                return None;
+            }
+            Some(match mode {
+                AndroidTextureCompression::Astc4x4 => UtexFormat::Astc4x4,
+                AndroidTextureCompression::Astc5x5 => UtexFormat::Astc5x5,
+                AndroidTextureCompression::Astc6x6 => UtexFormat::Astc6x6,
+                AndroidTextureCompression::Astc8x8 => UtexFormat::Astc8x8,
+                AndroidTextureCompression::Astc10x10 => UtexFormat::Astc10x10,
+                AndroidTextureCompression::Astc12x12 => UtexFormat::Astc12x12,
+                _ => unreachable!(),
+            })
+        }
     }
 }
 
@@ -6428,15 +6487,18 @@ fn select_android_npot_block_format(
     )
 }
 
-/// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format.
+/// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format using the
+/// requested ASTC channel swizzle (`0` = RGBA, `1` = SingleChannel Red `RRR1`,
+/// `2` = SingleChannel Alpha `000A`).
 /// Returns `None` if input dimensions do not match or block encoding fails, so callers never
 /// write raw RGBA bytes under a compressed `.utex` format tag.
-fn compress_android_block_slice(
+fn compress_android_block_slice_channel(
     fmt: unbound_bundle::utex::UtexFormat,
     rgba: &[u8],
     width: u32,
     height: u32,
     compression_quality: i32,
+    astc_channel: u8,
 ) -> Option<Vec<u8>> {
     use unbound_bundle::utex::UtexFormat;
     if width == 0 || height == 0 {
@@ -6455,41 +6517,86 @@ fn compress_android_block_slice(
         UtexFormat::Etc2Rgba8 => Some(unbound_assets::texture::compress_etc2_rgba8(
             rgba, width, height,
         )),
-        UtexFormat::Astc4x4 => Some(
-            unbound_assets::texture::compress_astc_rgba(
-                rgba,
-                width,
-                height,
-                4,
-                compression_quality,
-            )
-            .unwrap_or_else(|| unbound_assets::texture::compress_astc_4x4(rgba, width, height)),
+        UtexFormat::Astc4x4 => {
+            if astc_channel == 0 {
+                Some(
+                    unbound_assets::texture::compress_astc_rgba(
+                        rgba,
+                        width,
+                        height,
+                        4,
+                        compression_quality,
+                    )
+                    .unwrap_or_else(|| {
+                        unbound_assets::texture::compress_astc_4x4(rgba, width, height)
+                    }),
+                )
+            } else {
+                unbound_assets::texture::compress_astc_rgba_channel(
+                    rgba,
+                    width,
+                    height,
+                    4,
+                    compression_quality,
+                    astc_channel,
+                )
+            }
+        }
+        UtexFormat::Astc5x5 => unbound_assets::texture::compress_astc_rgba_channel(
+            rgba,
+            width,
+            height,
+            5,
+            compression_quality,
+            astc_channel,
         ),
-        UtexFormat::Astc5x5 => {
-            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 5, compression_quality)
-        }
-        UtexFormat::Astc6x6 => {
-            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 6, compression_quality)
-        }
-        UtexFormat::Astc8x8 => {
-            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 8, compression_quality)
-        }
-        UtexFormat::Astc10x10 => unbound_assets::texture::compress_astc_rgba(
+        UtexFormat::Astc6x6 => unbound_assets::texture::compress_astc_rgba_channel(
+            rgba,
+            width,
+            height,
+            6,
+            compression_quality,
+            astc_channel,
+        ),
+        UtexFormat::Astc8x8 => unbound_assets::texture::compress_astc_rgba_channel(
+            rgba,
+            width,
+            height,
+            8,
+            compression_quality,
+            astc_channel,
+        ),
+        UtexFormat::Astc10x10 => unbound_assets::texture::compress_astc_rgba_channel(
             rgba,
             width,
             height,
             10,
             compression_quality,
+            astc_channel,
         ),
-        UtexFormat::Astc12x12 => unbound_assets::texture::compress_astc_rgba(
+        UtexFormat::Astc12x12 => unbound_assets::texture::compress_astc_rgba_channel(
             rgba,
             width,
             height,
             12,
             compression_quality,
+            astc_channel,
         ),
         _ => None,
     }
+}
+
+/// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format (RGBA channel
+/// swizzle `0`).
+#[cfg(test)]
+fn compress_android_block_slice(
+    fmt: unbound_bundle::utex::UtexFormat,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compression_quality: i32,
+) -> Option<Vec<u8>> {
+    compress_android_block_slice_channel(fmt, rgba, width, height, compression_quality, 0)
 }
 
 fn resized_image_pack_path(old_pack_path: &str, target_ext: &str) -> String {
@@ -6611,6 +6718,7 @@ pub fn compress_android_textures_incremental(
     let measured_import_encoders =
         unbound_compat::TextureCompressionRules::for_version(project.version)
             .measured_import_encoders;
+    let oldest_measured = unbound_compat::MeasuredFamily::of(project.version).is_some();
 
     fn has_psd_magic(path: &Path) -> bool {
         let Ok(mut f) = fs::File::open(path) else {
@@ -6708,7 +6816,11 @@ pub fn compress_android_textures_incremental(
             .ok()
             .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
             .unwrap_or(unbound_yaml::Value::Null);
-        let mut settings = unbound_assets::texture::TextureSettings::read(&meta_val, "Android");
+        let mut settings = unbound_assets::texture::TextureSettings::read_measured(
+            &meta_val,
+            "Android",
+            oldest_measured,
+        );
         settings.uncompressed = true;
         let is_layered_shape = settings.shape != unbound_assets::texture::TextureShape::Texture2D;
         if !is_layered_shape {
@@ -6757,12 +6869,13 @@ pub fn compress_android_textures_incremental(
 
         if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
             // Honor explicit Android `.meta` `ASTC_HDR_4x4..12x12` overrides (codes 66..=71) when
-            // compression is enabled and the texture is not readable/uncompressed/3D; otherwise
-            // preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
+            // compression is enabled and the texture is not readable/uncompressed/3D/mipmapped-NPOT;
+            // otherwise preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
             let explicit_hdr_astc = if mode != AndroidTextureCompression::None
                 && dim != UtexDimension::Tex3D
                 && !job.meta.settings.uncompressed
                 && !imported.is_readable
+                && !android_npot_mipmap_blocks_compression(tw, th, job.meta.settings.mipmaps)
             {
                 explicit_android_hdr_block_format(job.meta.settings.explicit_format)
             } else {
@@ -6853,6 +6966,7 @@ pub fn compress_android_textures_incremental(
             let target_fmt = if dim != UtexDimension::Tex3D
                 && !job.meta.settings.uncompressed
                 && !imported.is_readable
+                && !android_npot_mipmap_blocks_compression(tw, th, job.meta.settings.mipmaps)
             {
                 select_android_block_format(
                     mode,
@@ -6877,15 +6991,17 @@ pub fn compress_android_textures_incremental(
             } else {
                 None
             };
+            let astc_channel = android_astc_channel(&job.meta.settings);
             let encoded_blocks = target_fmt.and_then(|fmt| {
                 let mut out_subs = Vec::with_capacity(flat_subs.len());
                 for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                    let data = compress_android_block_slice(
+                    let data = compress_android_block_slice_channel(
                         fmt,
                         slice_data,
                         mw,
                         mh,
                         job.meta.settings.compression_quality,
+                        astc_channel,
                     )?;
                     out_subs.push((mw, mh, data));
                 }
@@ -6945,7 +7061,7 @@ pub fn compress_android_textures_incremental(
                 cand.source_path.display()
             )))
             .unwrap_or_default();
-            let meta = AndroidTextureMeta::from_meta_bytes(&meta_bytes);
+            let meta = AndroidTextureMeta::from_meta_bytes(&meta_bytes, oldest_measured);
             let use_importer = cand.ext_requires_host_decode
                 || cand.is_cubemap
                 || meta.requires_host_import
@@ -6982,6 +7098,8 @@ pub fn compress_android_textures_incremental(
                     u8::from(use_importer),
                     u8::from(gamma),
                     u8::from(measured_import_encoders),
+                    u8::from(oldest_measured),
+                    u8::from(job.meta.settings.mipmaps),
                     hdr_encoding_tag(lighting.lightmap),
                     hdr_encoding_tag(lighting.cubemap),
                     job.meta.settings.npot_scale as u8,
@@ -7160,26 +7278,15 @@ pub fn compress_android_textures_incremental(
                         px[3] = 255;
                     }
                 }
-                let target_block_fmt =
-                    if !job.meta.settings.uncompressed && !job.meta.settings.is_readable {
-                        select_android_block_format(
-                            mode,
-                            final_w,
-                            final_h,
-                            opaque,
-                            job.meta.settings.explicit_format,
-                            job.meta.settings.compression,
-                            job.meta.settings.texture_type,
-                        )
-                    } else {
-                        None
-                    };
-                let target_npot_block_fmt = if target_block_fmt.is_none()
-                    && !decoded.jpeg
-                    && !job.meta.settings.uncompressed
+                let block_eligible = !job.meta.settings.uncompressed
                     && !job.meta.settings.is_readable
-                {
-                    select_android_npot_block_format(
+                    && !android_npot_mipmap_blocks_compression(
+                        final_w,
+                        final_h,
+                        job.meta.settings.mipmaps,
+                    );
+                let target_block_fmt = if block_eligible {
+                    select_android_block_format(
                         mode,
                         final_w,
                         final_h,
@@ -7191,6 +7298,20 @@ pub fn compress_android_textures_incremental(
                 } else {
                     None
                 };
+                let target_npot_block_fmt =
+                    if target_block_fmt.is_none() && !decoded.jpeg && block_eligible {
+                        select_android_npot_block_format(
+                            mode,
+                            final_w,
+                            final_h,
+                            opaque,
+                            job.meta.settings.explicit_format,
+                            job.meta.settings.compression,
+                            job.meta.settings.texture_type,
+                        )
+                    } else {
+                        None
+                    };
                 let stripped_png = if target_block_fmt.is_none() && cand.ext_lower == "png" {
                     crate::png_strip::strip_png_metadata(&source_bytes)
                 } else {
@@ -7238,26 +7359,11 @@ pub fn compress_android_textures_incremental(
                     }
                 }
                 opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
-                let target_block_fmt =
-                    if !job.meta.settings.uncompressed && !job.meta.settings.is_readable {
-                        select_android_block_format(
-                            mode,
-                            w,
-                            h,
-                            opaque,
-                            job.meta.settings.explicit_format,
-                            job.meta.settings.compression,
-                            job.meta.settings.texture_type,
-                        )
-                    } else {
-                        None
-                    };
-                let target_npot_block_fmt = if target_block_fmt.is_none()
-                    && !decoded.jpeg
-                    && !job.meta.settings.uncompressed
+                let block_eligible = !job.meta.settings.uncompressed
                     && !job.meta.settings.is_readable
-                {
-                    select_android_npot_block_format(
+                    && !android_npot_mipmap_blocks_compression(w, h, job.meta.settings.mipmaps);
+                let target_block_fmt = if block_eligible {
+                    select_android_block_format(
                         mode,
                         w,
                         h,
@@ -7269,19 +7375,35 @@ pub fn compress_android_textures_incremental(
                 } else {
                     None
                 };
+                let target_npot_block_fmt =
+                    if target_block_fmt.is_none() && !decoded.jpeg && block_eligible {
+                        select_android_npot_block_format(
+                            mode,
+                            w,
+                            h,
+                            opaque,
+                            job.meta.settings.explicit_format,
+                            job.meta.settings.compression,
+                            job.meta.settings.texture_type,
+                        )
+                    } else {
+                        None
+                    };
                 let rgba = decoded.rgba;
                 let wrap_u = job.meta.settings.wrap_u as u32;
                 let wrap_v = job.meta.settings.wrap_v as u32;
                 let wrap_w = job.meta.settings.wrap_w as u32;
                 let filter_mode = job.meta.settings.filter as u32;
+                let astc_channel = android_astc_channel(&job.meta.settings);
 
                 if let Some((fmt, blocks)) = target_block_fmt.and_then(|fmt| {
-                    compress_android_block_slice(
+                    compress_android_block_slice_channel(
                         fmt,
                         &rgba,
                         w,
                         h,
                         job.meta.settings.compression_quality,
+                        astc_channel,
                     )
                     .map(|blocks| (fmt, blocks))
                 }) {
@@ -7317,12 +7439,13 @@ pub fn compress_android_textures_incremental(
                         }
                     }
                 } else if let Some((fmt, blocks)) = target_npot_block_fmt.and_then(|fmt| {
-                    compress_android_block_slice(
+                    compress_android_block_slice_channel(
                         fmt,
                         &rgba,
                         w,
                         h,
                         job.meta.settings.compression_quality,
+                        astc_channel,
                     )
                     .map(|blocks| (fmt, blocks))
                 }) {
@@ -11338,12 +11461,12 @@ mod tests {
         make_png(&small_png, 10, 10, [50, 100, 200, 255]);
         fs::write(
             root.join("Assets/Big.png.meta"),
-            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nTextureImporter:\n  sRGBTexture: 1\n",
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nTextureImporter:\n  serializedVersion: 12\n  sRGBTexture: 1\n",
         )
         .unwrap();
         fs::write(
             root.join("Assets/Small.png.meta"),
-            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nTextureImporter:\n  sRGBTexture: 1\n",
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nTextureImporter:\n  serializedVersion: 12\n  sRGBTexture: 1\n",
         )
         .unwrap();
 
@@ -11537,7 +11660,7 @@ mod tests {
         );
         fs::write(
             root.join("Assets/TallBanner.png.meta"),
-            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nTextureImporter:\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 1\n",
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  alphaIsTransparency: 1\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 1\n",
         )
         .unwrap();
 
@@ -13533,19 +13656,33 @@ mod tests {
             ),
             Some(UtexFormat::Astc8x8)
         );
-        // Consistent with Etc2: explicit ETC2_RGBA8 (47) on a NormalMap must not emit Etc2Rgba8.
-        assert_eq!(
-            select_android_block_format(
+        // Unsupported explicit Android overrides (e.g. ETC2_RGBA8 (47) on a NormalMap, EAC_R (41),
+        // EAC_RG (43)) must return None (lossless uncompressed) rather than falling through to
+        // automatic Astc6x6 / Etc2Rgb8.
+        for (explicit_code, tex_type) in [
+            (47i64, TextureType::NormalMap),
+            (41, TextureType::SingleChannel),
+            (43, TextureType::Default),
+        ] {
+            for mode in [
                 AndroidTextureCompression::AstcAuto,
-                64,
-                64,
-                true,
-                Some(47),
-                1,
-                TextureType::NormalMap
-            ),
-            Some(UtexFormat::Astc6x6)
-        );
+                AndroidTextureCompression::Etc2,
+            ] {
+                assert_eq!(
+                    select_android_block_format(
+                        mode,
+                        64,
+                        64,
+                        true,
+                        Some(explicit_code),
+                        1,
+                        tex_type
+                    ),
+                    None,
+                    "unsupported explicit format {explicit_code} on {tex_type:?} under {mode:?} must stay uncompressed"
+                );
+            }
+        }
 
         // End-to-end AstcAuto encode of a 64x64 albedo (downscaled from 128x128 via Android maxTextureSize)
         // plus a legacy ASTC_RGBA_4x4 (textureFormat: 54) transparent sprite preserving alpha.
@@ -14153,6 +14290,501 @@ mod tests {
         assert!(
             astc6_psnr >= 35.0 && astc6_mae <= 4.0,
             "256x256 ASTC 6x6 quality must stay high: PSNR={astc6_psnr:.2} dB, MAE={astc6_mae:.2}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_astc_review_controls_single_channel_hdr_npot_and_cache() {
+        use unbound_assets::texture::TextureType;
+        use unbound_bundle::utex::UtexFormat;
+
+        // 1. Unit selector controls:
+        //    - Fixed CLI ASTC modes must honor `textureCompression: 0` (Uncompressed) and
+        //      `TextureType::Cookie` when no explicit `.meta` override is authored.
+        //    - Automatic ETC2 must keep `SingleChannel` and `Cookie` uncompressed (None).
+        //    - Automatic ASTC must keep `Cookie` uncompressed (None).
+        for cli_mode in [
+            AndroidTextureCompression::Astc4x4,
+            AndroidTextureCompression::Astc5x5,
+            AndroidTextureCompression::Astc6x6,
+            AndroidTextureCompression::Astc8x8,
+            AndroidTextureCompression::Astc10x10,
+            AndroidTextureCompression::Astc12x12,
+        ] {
+            assert_eq!(
+                select_android_block_format(cli_mode, 64, 64, true, None, 0, TextureType::Default),
+                None,
+                "fixed CLI {cli_mode:?} must honor textureCompression: 0"
+            );
+            assert_eq!(
+                select_android_block_format(cli_mode, 64, 64, false, None, 1, TextureType::Cookie),
+                None,
+                "fixed CLI {cli_mode:?} must keep TextureType::Cookie uncompressed"
+            );
+        }
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                64,
+                64,
+                true,
+                None,
+                1,
+                TextureType::SingleChannel
+            ),
+            None,
+            "automatic ETC2 must keep SingleChannel lossless uncompressed"
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Etc2,
+                64,
+                64,
+                false,
+                None,
+                1,
+                TextureType::Cookie
+            ),
+            None,
+            "automatic ETC2 must keep Cookie uncompressed"
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                false,
+                None,
+                1,
+                TextureType::Cookie
+            ),
+            None,
+            "automatic ASTC must keep Cookie uncompressed"
+        );
+
+        // 2. End-to-end project setup on Unity 6000.0.71f1 with ASTC default (`03000000`).
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_astc_review_controls_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        let write_project_settings = |formats_hex: &str| {
+            fs::write(
+                root.join("ProjectSettings/ProjectSettings.asset"),
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ActiveColorSpace: 1\n  m_BuildTargetDefaultTextureCompressionFormat:\n  - serializedVersion: 3\n    m_BuildTarget: Android\n    m_Formats: {formats_hex}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_project_settings("03000000"); // ASTC
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        let write_png = |rel: &str, w: u32, h: u32, px: [u8; 4]| {
+            let p = root.join(rel);
+            let mut img = image::RgbaImage::new(w, h);
+            for (x, y, out) in img.enumerate_pixels_mut() {
+                // Add slight spatial variation so PNG stays larger than block compression where applicable.
+                let dx = ((x * 3 + y * 5) % 17) as u8;
+                *out = image::Rgba([
+                    px[0].saturating_sub(dx),
+                    px[1].saturating_sub(dx / 2),
+                    px[2].saturating_sub(dx / 3),
+                    px[3],
+                ]);
+            }
+            img.save(&p).unwrap();
+            p
+        };
+        let write_flat_png = |rel: &str, w: u32, h: u32, px: [u8; 4]| {
+            let p = root.join(rel);
+            let img = image::RgbaImage::from_pixel(w, h, image::Rgba(px));
+            img.save(&p).unwrap();
+            p
+        };
+        let write_exr = |rel: &str, w: u32, h: u32, px: [f32; 4]| {
+            let p = root.join(rel);
+            let pixels: Vec<f32> = px.repeat((w * h) as usize);
+            let bytes = unbound_assets::image_io::encode_rgba_f32(w, h, &pixels, false).unwrap();
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let mut fixture_specs: Vec<(&str, &str, PathBuf, String)> = Vec::new();
+        let mut add = |guid: &'static str, rel: &'static str, p: PathBuf, meta: String| {
+            fs::write(format!("{}.meta", p.display()), &meta).unwrap();
+            fixture_specs.push((guid, rel, p, meta));
+        };
+
+        // (0..=5) Explicit ASTC_HDR_4x4..12x12 (codes 66..=71) EXR round-trip.
+        let hdr_cases: &[(i64, &str, &str, UtexFormat)] = &[
+            (
+                66,
+                "40404040404040404040404040404001",
+                "Assets/Hdr4x4.exr",
+                UtexFormat::AstcHdr4x4,
+            ),
+            (
+                67,
+                "40404040404040404040404040404002",
+                "Assets/Hdr5x5.exr",
+                UtexFormat::AstcHdr5x5,
+            ),
+            (
+                68,
+                "40404040404040404040404040404003",
+                "Assets/Hdr6x6.exr",
+                UtexFormat::AstcHdr6x6,
+            ),
+            (
+                69,
+                "40404040404040404040404040404004",
+                "Assets/Hdr8x8.exr",
+                UtexFormat::AstcHdr8x8,
+            ),
+            (
+                70,
+                "40404040404040404040404040404005",
+                "Assets/Hdr10x10.exr",
+                UtexFormat::AstcHdr10x10,
+            ),
+            (
+                71,
+                "40404040404040404040404040404006",
+                "Assets/Hdr12x12.exr",
+                UtexFormat::AstcHdr12x12,
+            ),
+        ];
+        for &(code, guid, rel, _) in hdr_cases {
+            let p = write_exr(rel, 32, 32, [3.25, 0.5, 5.5, 1.0]);
+            add(
+                guid,
+                rel,
+                p,
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: {code}\n    textureCompression: 1\n"
+                ),
+            );
+        }
+
+        // (6) Disabled Android override (`overridden: 0`, textureFormat: 53) must fall back to
+        //     DefaultTexturePlatform (`textureCompression: 2` -> Astc4x4).
+        let p = write_png("Assets/DisabledOverride.png", 64, 64, [200, 140, 80, 255]);
+        add(
+            "40404040404040404040404040404007",
+            "Assets/DisabledOverride.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404007\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 2\n  - buildTarget: Android\n    overridden: 0\n    maxTextureSize: 2048\n    textureFormat: 53\n    textureCompression: 3\n"
+                .into(),
+        );
+
+        // (7) `isReadable: 1` must stay uncompressed under `Auto` (ASTC project).
+        let p = write_png("Assets/ReadableTex.png", 64, 64, [180, 120, 60, 255]);
+        add(
+            "40404040404040404040404040404008",
+            "Assets/ReadableTex.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404008\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (8) SingleChannel Red (`singleChannelComponent: 1` -> RRR1 under ASTC, Rgba8 under ETC2).
+        let p = write_flat_png("Assets/SingleRed.png", 64, 64, [210, 40, 20, 90]);
+        add(
+            "40404040404040404040404040404009",
+            "Assets/SingleRed.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404009\nTextureImporter:\n  serializedVersion: 12\n  textureType: 10\n  singleChannelComponent: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (9) SingleChannel Alpha (`singleChannelComponent: 0` -> 000A under ASTC, Rgba8 under ETC2).
+        let p = write_flat_png("Assets/SingleAlpha.png", 64, 64, [200, 150, 100, 175]);
+        add(
+            "40404040404040404040404040404010",
+            "Assets/SingleAlpha.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404010\nTextureImporter:\n  serializedVersion: 12\n  textureType: 10\n  singleChannelComponent: 0\n  alphaUsage: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (10) Mipmapped NPOT LDR (`enableMipMap: 1`, `nPOTScale: 0`, 93x71) -> stays uncompressed!
+        let p = write_png("Assets/NpotMipLdr.png", 93, 71, [220, 130, 90, 255]);
+        add(
+            "40404040404040404040404040404011",
+            "Assets/NpotMipLdr.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404011\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (11) Mipless NPOT LDR (`enableMipMap: 0`, `nPOTScale: 0`, 93x71) -> compresses to Astc6x6!
+        let p = write_png("Assets/NpotNoMipLdr.png", 93, 71, [220, 130, 90, 255]);
+        add(
+            "40404040404040404040404040404012",
+            "Assets/NpotNoMipLdr.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404012\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (12) Mipmapped NPOT HDR EXR (`enableMipMap: 1`, `nPOTScale: 0`, 37x29, textureFormat: 68)
+        //      -> stays Rgba16F (uncompressed)!
+        let p = write_exr("Assets/NpotMipHdr.exr", 37, 29, [2.75, 1.25, 0.5, 1.0]);
+        add(
+            "40404040404040404040404040404013",
+            "Assets/NpotMipHdr.exr",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404013\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 68\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (13) Mipless NPOT HDR EXR (`enableMipMap: 0`, `nPOTScale: 0`, 37x29, textureFormat: 68)
+        //      -> compresses to AstcHdr6x6!
+        let p = write_exr("Assets/NpotNoMipHdr.exr", 37, 29, [2.75, 1.25, 0.5, 1.0]);
+        add(
+            "40404040404040404040404040404014",
+            "Assets/NpotNoMipHdr.exr",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404014\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 68\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (14) Unsupported explicit Android override (`textureFormat: 41` EAC_R) -> stays lossless!
+        let p = write_png("Assets/ExplicitEacR.png", 64, 64, [200, 100, 50, 255]);
+        add(
+            "40404040404040404040404040404015",
+            "Assets/ExplicitEacR.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404015\nTextureImporter:\n  serializedVersion: 12\n  textureType: 10\n  singleChannelComponent: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 41\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (15) TextureType::Cookie (`textureType: 4`) -> stays lossless uncompressed!
+        let p = write_png("Assets/SpotCookie.png", 64, 64, [255, 255, 255, 180]);
+        add(
+            "40404040404040404040404040404016",
+            "Assets/SpotCookie.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404016\nTextureImporter:\n  serializedVersion: 12\n  textureType: 4\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (16) Unversioned legacy `.meta` (no `serializedVersion` under TextureImporter) on
+        //      measured 6000.0.71f1 must stay uncompressed via `read_measured(..., true)`.
+        let p = write_png("Assets/LegacyUnversioned.png", 64, 64, [170, 120, 90, 255]);
+        add(
+            "40404040404040404040404040404017",
+            "Assets/LegacyUnversioned.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404017\nTextureImporter:\n  textureType: 0\n"
+                .into(),
+        );
+
+        // (17) Plain default albedo for ProjectSettings.asset cache invalidation check.
+        let p = write_png("Assets/CacheSwitchAlbedo.png", 64, 64, [160, 190, 210, 255]);
+        add(
+            "40404040404040404040404040404018",
+            "Assets/CacheSwitchAlbedo.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404018\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        let run_pass = || {
+            let mut packed_assets = Vec::new();
+            let mut asset_index = Vec::new();
+            let mut sources = BTreeMap::new();
+            for (guid, rel, p, _) in &fixture_specs {
+                let ppath = format!("assets/{rel}");
+                packed_assets.push(ppath.clone());
+                sources.insert(ppath.clone(), p.clone());
+                asset_index.push(PackedAssetEntry {
+                    guid: (*guid).into(),
+                    unity_path: (*rel).into(),
+                    pack_path: ppath,
+                    kind: "texture".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                });
+            }
+            let project = Project::open_with_options(
+                &root,
+                &unbound_project::OpenOptions {
+                    allow_unreplaced_unity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            compress_android_textures_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+                AndroidTextureCompression::Auto,
+            )
+            .unwrap();
+            (asset_index, sources)
+        };
+
+        // Pass A: ProjectSettings selects ASTC (`03000000`).
+        let (idx_astc, src_astc) = run_pass();
+        let read_utex = |idx: &[PackedAssetEntry], src: &BTreeMap<String, PathBuf>, i: usize| {
+            let entry = &idx[i];
+            assert!(
+                entry.pack_path.ends_with(".utex"),
+                "case {i} ({}) expected .utex, got {}",
+                entry.unity_path,
+                entry.pack_path
+            );
+            unbound_bundle::utex::decode(&fs::read(&src[&entry.pack_path]).unwrap()).unwrap()
+        };
+        let assert_uncompressed = |idx: &[PackedAssetEntry],
+                                   src: &BTreeMap<String, PathBuf>,
+                                   i: usize| {
+            let entry = &idx[i];
+            if entry.pack_path.ends_with(".utex") {
+                let dec = unbound_bundle::utex::decode(&fs::read(&src[&entry.pack_path]).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    dec.format,
+                    UtexFormat::Rgba8,
+                    "case {i} ({}) must stay lossless Rgba8, got {:?}",
+                    entry.unity_path,
+                    dec.format
+                );
+            }
+        };
+
+        // Verify all 6 HDR ASTC footprints preserve unclamped radiance > 1.0.
+        for (i, &(_, _, _, exp_fmt)) in hdr_cases.iter().enumerate() {
+            let dec = read_utex(&idx_astc, &src_astc, i);
+            assert_eq!(dec.format, exp_fmt);
+            assert!(!dec.srgb);
+            let f32_bytes = unbound_bundle::utex::decode_to_rgba32f(
+                dec.format,
+                dec.width,
+                dec.height,
+                dec.blocks(),
+            )
+            .unwrap();
+            let r = f32::from_le_bytes(f32_bytes[0..4].try_into().unwrap());
+            let b = f32::from_le_bytes(f32_bytes[8..12].try_into().unwrap());
+            assert!(
+                (r - 3.25).abs() < 0.25 && (b - 5.5).abs() < 0.35,
+                "{exp_fmt:?} HDR radiance mismatch: r={r}, b={b}"
+            );
+        }
+
+        // Disabled Android override -> falls back to DefaultTexturePlatform High (Astc4x4).
+        assert_eq!(
+            read_utex(&idx_astc, &src_astc, 6).format,
+            UtexFormat::Astc4x4
+        );
+        // isReadable: 1 -> stays uncompressed.
+        assert_uncompressed(&idx_astc, &src_astc, 7);
+
+        // SingleChannel Red under ASTC -> Astc6x6 with RRR1 swizzle!
+        let sc_red = read_utex(&idx_astc, &src_astc, 8);
+        assert_eq!(sc_red.format, UtexFormat::Astc6x6);
+        let sc_red_px = unbound_bundle::utex::decode_to_rgba8(
+            sc_red.format,
+            sc_red.width,
+            sc_red.height,
+            sc_red.blocks(),
+        )
+        .unwrap();
+        assert!(
+            (i32::from(sc_red_px[0]) - 210).abs() <= 4
+                && (i32::from(sc_red_px[1]) - 210).abs() <= 4
+                && (i32::from(sc_red_px[2]) - 210).abs() <= 4
+                && sc_red_px[3] >= 250,
+            "SingleChannel Red ASTC must encode RRR1 swizzle, got {:?}",
+            &sc_red_px[0..4]
+        );
+
+        // SingleChannel Alpha under ASTC -> Astc6x6 with 000A swizzle!
+        let sc_alpha = read_utex(&idx_astc, &src_astc, 9);
+        assert_eq!(sc_alpha.format, UtexFormat::Astc6x6);
+        let sc_alpha_px = unbound_bundle::utex::decode_to_rgba8(
+            sc_alpha.format,
+            sc_alpha.width,
+            sc_alpha.height,
+            sc_alpha.blocks(),
+        )
+        .unwrap();
+        assert!(
+            sc_alpha_px[0] <= 4
+                && sc_alpha_px[1] <= 4
+                && sc_alpha_px[2] <= 4
+                && (i32::from(sc_alpha_px[3]) - 175).abs() <= 4,
+            "SingleChannel Alpha ASTC must encode 000A swizzle, got {:?}",
+            &sc_alpha_px[0..4]
+        );
+
+        // Mipmapped NPOT LDR -> uncompressed; Mipless NPOT LDR -> Astc6x6.
+        assert_uncompressed(&idx_astc, &src_astc, 10);
+        assert_eq!(
+            read_utex(&idx_astc, &src_astc, 11).format,
+            UtexFormat::Astc6x6
+        );
+
+        // Mipmapped NPOT HDR -> Rgba16F; Mipless NPOT HDR -> AstcHdr6x6.
+        assert_eq!(
+            read_utex(&idx_astc, &src_astc, 12).format,
+            UtexFormat::Rgba16F
+        );
+        assert_eq!(
+            read_utex(&idx_astc, &src_astc, 13).format,
+            UtexFormat::AstcHdr6x6
+        );
+
+        // Unsupported explicit EAC_R (41), Cookie, and unversioned legacy .meta -> uncompressed!
+        assert_uncompressed(&idx_astc, &src_astc, 14);
+        assert_uncompressed(&idx_astc, &src_astc, 15);
+        assert_uncompressed(&idx_astc, &src_astc, 16);
+        assert_eq!(
+            read_utex(&idx_astc, &src_astc, 17).format,
+            UtexFormat::Astc6x6
+        );
+
+        // Pass B: Switch `ProjectSettings/ProjectSettings.asset` to ETC2 (`02000000`) in-place
+        //         and re-run against the SAME incremental cache dir!
+        write_project_settings("02000000"); // ETC2
+        let (idx_etc2, src_etc2) = run_pass();
+        // Cache must invalidate cleanly: default albedo switches from Astc6x6 to Etc2Rgb8!
+        assert_eq!(
+            read_utex(&idx_etc2, &src_etc2, 17).format,
+            UtexFormat::Etc2Rgb8,
+            "ProjectSettings.asset switch 03000000 -> 02000000 must invalidate android-tex-cache"
+        );
+        // SingleChannel Red & Alpha must stay lossless uncompressed Rgba8 under ETC2 (never ETC2)!
+        assert_uncompressed(&idx_etc2, &src_etc2, 8);
+        assert_uncompressed(&idx_etc2, &src_etc2, 9);
+        // Cookie, unsupported EAC_R, mipmapped NPOT, and legacy unversioned stay uncompressed.
+        assert_uncompressed(&idx_etc2, &src_etc2, 10);
+        assert_uncompressed(&idx_etc2, &src_etc2, 14);
+        assert_uncompressed(&idx_etc2, &src_etc2, 15);
+        assert_uncompressed(&idx_etc2, &src_etc2, 16);
+
+        // Pass C: Switch back to ASTC (`03000000`) -> cache restores Astc6x6 cleanly!
+        write_project_settings("03000000");
+        let (idx_back, src_back) = run_pass();
+        assert_eq!(
+            read_utex(&idx_back, &src_back, 17).format,
+            UtexFormat::Astc6x6
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -15323,7 +15955,7 @@ mod tests {
         let ui_panel_png_len = fs::metadata(&ui_panel_path).unwrap().len() as usize;
         fs::write(
             root.join("Assets/UI/DetailPanel.png.meta"),
-            "fileFormatVersion: 2\nguid: 71000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 12, y: 14, z: 16, w: 18}\n  nPOTScale: 0\n  alphaIsTransparency: 1\n  isReadable: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 12, y: 14, z: 16, w: 18}\n  nPOTScale: 0\n  alphaIsTransparency: 1\n  isReadable: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
         )
         .unwrap();
 
@@ -15334,7 +15966,7 @@ mod tests {
         let astc_png_len = fs::metadata(&astc_override_path).unwrap().len() as usize;
         fs::write(
             root.join("Assets/UI/OverrideAstc6x6.png.meta"),
-            "fileFormatVersion: 2\nguid: 71000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 50\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 71000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 50\n    textureCompression: 1\n",
         )
         .unwrap();
 

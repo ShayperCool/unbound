@@ -58,9 +58,9 @@ pub use decoder::{
     inspect_image_header, is_git_lfs_pointer, is_git_lfs_pointer_error,
 };
 pub use encode::{
-    compress_astc_4x4, compress_astc_hdr_rgba_f32, compress_astc_rgba, compress_bc7,
-    compress_bcn_level, compress_etc2_rgb8, compress_etc2_rgba8, compress_ldr_block_level,
-    decode_block_texel, encode_lighting,
+    compress_astc_4x4, compress_astc_hdr_rgba_f32, compress_astc_rgba, compress_astc_rgba_channel,
+    compress_bc7, compress_bcn_level, compress_etc2_rgb8, compress_etc2_rgba8,
+    compress_ldr_block_level, decode_block_texel, encode_lighting,
 };
 pub use imported::{
     Blocks, Crunched, GpuChannel, ImportedTexture, MipLevel, Storage, TEXTURE_MIPS_BLOB_KIND,

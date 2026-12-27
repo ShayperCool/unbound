@@ -171,15 +171,18 @@ pub(super) fn compress_blocks(
 }
 
 /// Encodes an RGBA8 2D image into LDR ASTC blocks (`block_side` in `{4, 5, 6, 8, 10, 12}`),
-/// clamping partial edge blocks when dimensions are not multiples of `block_side`.
+/// clamping partial edge blocks when dimensions are not multiples of `block_side`, using the
+/// requested ASTC channel swizzle (`0` = RGBA, `1` = SingleChannel Red `RRR1`,
+/// `2` = SingleChannel Alpha `000A`).
 /// Used by standalone mobile player packers (`unbound build ios`, `unbound build android`) on the
 /// host.
-pub fn compress_astc_rgba(
+pub fn compress_astc_rgba_channel(
     rgba: &[u8],
     width: u32,
     height: u32,
     block_side: u32,
     quality: i32,
+    channel: u8,
 ) -> Option<Vec<u8>> {
     let format = match block_side {
         4 => BlockFormat::Astc4x4,
@@ -196,7 +199,24 @@ pub fn compress_astc_rgba(
     if rgba.len() < expected {
         return None;
     }
-    Some(astc::Encoder::new(format, quality.clamp(0, 100), 0).compress(rgba, width, height))
+    Some(
+        astc::Encoder::new(format, quality.clamp(0, 100), u32::from(channel))
+            .compress(rgba, width, height),
+    )
+}
+
+/// Encodes an RGBA8 2D image into LDR ASTC blocks (`block_side` in `{4, 5, 6, 8, 10, 12}`),
+/// clamping partial edge blocks when dimensions are not multiples of `block_side`.
+/// Used by standalone mobile player packers (`unbound build ios`, `unbound build android`) on the
+/// host.
+pub fn compress_astc_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    block_side: u32,
+    quality: i32,
+) -> Option<Vec<u8>> {
+    compress_astc_rgba_channel(rgba, width, height, block_side, quality, 0)
 }
 
 /// Encodes an RGBA32F 2D image (packed little-endian `f32` RGBA bytes) into HDR ASTC blocks
