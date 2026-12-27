@@ -3640,7 +3640,8 @@ fn bake_desktop_yaml_documents_inner(
         .into_par_iter()
         .map(|phase| match phase {
             DesktopScenePhase1::Done(done) => done,
-            DesktopScenePhase1::Pending(p) => {
+            DesktopScenePhase1::Pending(mut p) => {
+                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
                 let encoded =
                     unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&p.docs))
                         .ok()?;
@@ -3680,12 +3681,13 @@ fn bake_desktop_yaml_documents_inner(
         .into_par_iter()
         .map(|phase| match phase {
             DesktopAssetPhase1::Done(done) => done,
-            DesktopAssetPhase1::Pending(p) => {
+            DesktopAssetPhase1::Pending(mut p) => {
                 let (prefab_root_id, prefab_root_name) = if p.kind == "prefab" {
                     extract_prefab_root_info(&p.unity_path, &p.docs)
                 } else {
                     (0, None)
                 };
+                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
                 let encoded =
                     unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&p.docs))
                         .ok()?;

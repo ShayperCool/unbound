@@ -2869,6 +2869,7 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
+        noCompress += ['udocpack']
     }}
 }}
 
@@ -3317,6 +3318,7 @@ android {{
 
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
+        noCompress += ['udocpack']
     }}
 
     packaging {{

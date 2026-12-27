@@ -338,6 +338,44 @@ pub fn read_android_asset(
     asset.buffer().ok().map(|slice| slice.to_vec())
 }
 
+/// Opens a `UDP1` `.udocpack` archive directly from APK `assets/` using `AAsset_openFileDescriptor64`
+/// (`pread` over the `Stored` APK entry with zero full-file RAM copy), falling back to an
+/// in-memory buffer only if the APK entry was compressed.
+#[cfg(target_os = "android")]
+pub fn open_android_udoc_pack(
+    app: &winit::platform::android::activity::AndroidApp,
+    asset_path: &str,
+) -> Option<unbound_bundle::udocpack::UdocPackReader> {
+    use std::ffi::CString;
+    let c_path = CString::new(asset_path).ok()?;
+    let mut asset = app.asset_manager().open(&c_path)?;
+    if let Ok(opened) = asset.open_file_descriptor() {
+        let file = std::fs::File::from(opened.fd);
+        match unbound_bundle::udocpack::UdocPackReader::open_file_slice(
+            file,
+            opened.offset as u64,
+            opened.size as u64,
+        ) {
+            Ok(reader) => return Some(reader),
+            Err(err) => {
+                crate::android_log_warn(&format!(
+                    "Unbound: failed opening {asset_path} via fd slice: {err:#}"
+                ));
+            }
+        }
+    }
+    let bytes = asset.buffer().ok()?.to_vec();
+    match unbound_bundle::udocpack::UdocPackReader::from_bytes(bytes) {
+        Ok(reader) => Some(reader),
+        Err(err) => {
+            crate::android_log_warn(&format!(
+                "Unbound: failed opening {asset_path} from buffer: {err:#}"
+            ));
+            None
+        }
+    }
+}
+
 /// Streams a file from APK `assets/` to `dst` via a temporary sibling file and atomic rename,
 /// avoiding large whole-file RAM buffers for multi-megabyte bundles.
 #[cfg(target_os = "android")]

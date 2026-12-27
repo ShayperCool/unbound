@@ -342,6 +342,26 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
             !lower_all.contains("ushader"),
             "{label} must never reference ushader (including single- or multi-line noCompress rules)"
         );
+        assert!(
+            content.contains("noCompress += ['udocpack']"),
+            "{label} must keep docs.udocpack Stored (noCompress += ['udocpack']) for zero-copy pread"
+        );
+    }
+
+    // Stage a small UDP1 docs.udocpack alongside shaders.ushader to verify direct APK ZIP
+    // packaging stores `.udocpack` uncompressed (`Stored`) while DEFLATE-compressing `shaders.ushader`.
+    {
+        let mut pb = unbound_bundle::udocpack::UdocPackBuilder::new(
+            unbound_bundle::udocpack::UdocPackConfig::default(),
+        );
+        let doc = unbound_yaml::parse_documents(
+            "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: BudgetCheck\n",
+        )
+        .unwrap();
+        pb.add_entry("scenes/0.unity.udoc", unbound_scene::encode_documents(&doc))
+            .unwrap();
+        pb.write_to_file(&stage_assets.join("unbound/docs.udocpack"))
+            .unwrap();
     }
 
     // Verify direct APK ZIP packaging also DEFLATE-compresses `assets/unbound/shaders.ushader`.
@@ -375,20 +395,32 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
     .unwrap();
 
     let mut archive = ZipArchive::new(fs::File::open(&out_apk).unwrap()).unwrap();
-    let entry = archive
-        .by_name("assets/unbound/shaders.ushader")
-        .expect("shaders.ushader must be present in APK");
-    assert_eq!(
-        entry.compression(),
-        CompressionMethod::Deflated,
-        "assets/unbound/shaders.ushader must be DEFLATE-compressed in APK, never Stored"
-    );
-    assert!(
-        entry.compressed_size() < entry.size() / 2,
-        "expected shaders.ushader to compress >50% under APK DEFLATE (compressed={}, raw={})",
-        entry.compressed_size(),
-        entry.size()
-    );
+    {
+        let entry = archive
+            .by_name("assets/unbound/shaders.ushader")
+            .expect("shaders.ushader must be present in APK");
+        assert_eq!(
+            entry.compression(),
+            CompressionMethod::Deflated,
+            "assets/unbound/shaders.ushader must be DEFLATE-compressed in APK, never Stored"
+        );
+        assert!(
+            entry.compressed_size() < entry.size() / 2,
+            "expected shaders.ushader to compress >50% under APK DEFLATE (compressed={}, raw={})",
+            entry.compressed_size(),
+            entry.size()
+        );
+    }
+    {
+        let pack_entry = archive
+            .by_name("assets/unbound/docs.udocpack")
+            .expect("docs.udocpack must be present in APK");
+        assert_eq!(
+            pack_entry.compression(),
+            CompressionMethod::Stored,
+            "assets/unbound/docs.udocpack must be Stored in APK for zero-copy pread"
+        );
+    }
 }
 
 #[test]
@@ -831,7 +863,8 @@ Transform:\n\
     )
     .unwrap();
 
-    // 1. `.udoc` must emit raw UYB2 (never UDZ1 LZ4) and achieve real outer ZIP DEFLATE compression.
+    // 1. `.udoc` must emit raw UYB3 (never UDZ1 LZ4), shrink dramatically vs legacy UYB2, and
+    //    pack even smaller into `docs.udocpack`.
     for (label, pack_key) in [
         ("scene", "scenes/0.unity.udoc"),
         ("asset", "assets/Assets/Data/ItemTable.asset.udoc"),
@@ -845,7 +878,7 @@ Transform:\n\
         assert_eq!(
             &udoc_bytes[..4],
             unbound_bundle::udoc::UDOC_RAW_MAGIC,
-            "Android {label} .udoc must emit raw UYB2 (not UDZ1 double-compression)"
+            "Android {label} .udoc must emit raw UYB3 (not UDZ1 double-compression)"
         );
         assert_ne!(&udoc_bytes[..4], unbound_bundle::udoc::UDOC_LZ4_MAGIC);
 
@@ -857,14 +890,23 @@ Transform:\n\
 
         let raw_zip_len = zip_deflate_len(pack_key, &udoc_bytes);
         let double_zip_len = zip_deflate_len(pack_key, &double_compressed);
+        let legacy_uyb2 = unbound_scene::encode_documents_v2(
+            &unbound_scene::decode_documents(&udoc_bytes).unwrap(),
+        );
+        let legacy_uyb2_zip_len = zip_deflate_len(pack_key, &legacy_uyb2);
         assert!(
-            raw_zip_len * 100 < udoc_bytes.len() * 45,
-            "raw UYB2 {label} .udoc must achieve >55% outer ZIP DEFLATE compression ({raw_zip_len} vs raw {})",
-            udoc_bytes.len()
+            udoc_bytes.len() * 100 < legacy_uyb2.len() * 55,
+            "raw UYB3 {label} .udoc must shrink raw payload by >45% vs UYB2 ({} vs {})",
+            udoc_bytes.len(),
+            legacy_uyb2.len()
+        );
+        assert!(
+            raw_zip_len < legacy_uyb2_zip_len,
+            "raw UYB3 {label} .udoc inside ZIP DEFLATE must beat legacy UYB2 ZIP DEFLATE ({raw_zip_len} vs {legacy_uyb2_zip_len})"
         );
         assert!(
             raw_zip_len < double_zip_len,
-            "raw UYB2 {label} .udoc inside ZIP DEFLATE must beat double-compressed DEFLATE(UDZ1): {raw_zip_len} vs {double_zip_len}"
+            "raw UYB3 {label} .udoc inside ZIP DEFLATE must beat double-compressed DEFLATE(UDZ1): {raw_zip_len} vs {double_zip_len}"
         );
     }
 

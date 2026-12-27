@@ -475,6 +475,61 @@ const UMESH_MRU_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 static LAST_UMESH_BYTES: OnceLock<Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>> =
     OnceLock::new();
 
+static UDOC_PACK: OnceLock<
+    Mutex<Option<std::sync::Arc<unbound_bundle::udocpack::UdocPackReader>>>,
+> = OnceLock::new();
+
+fn udoc_pack_slot()
+-> &'static Mutex<Option<std::sync::Arc<unbound_bundle::udocpack::UdocPackReader>>> {
+    UDOC_PACK.get_or_init(|| Mutex::new(None))
+}
+
+fn current_udoc_pack() -> Option<std::sync::Arc<unbound_bundle::udocpack::UdocPackReader>> {
+    udoc_pack_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().cloned())
+}
+
+fn refresh_udoc_pack(data_dir: &std::path::Path) {
+    let local_pack = data_dir.join("docs.udocpack");
+    let opened = if local_pack.is_file() {
+        unbound_bundle::udocpack::UdocPackReader::open_file(&local_pack).ok()
+    } else {
+        #[cfg(target_os = "android")]
+        {
+            ANDROID_APP_HANDLE.get().and_then(|app| {
+                crate::asset_pack::open_android_udoc_pack(app, "unbound/docs.udocpack")
+            })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
+    };
+    if let Ok(mut slot) = udoc_pack_slot().lock() {
+        *slot = opened.map(std::sync::Arc::new);
+    }
+}
+
+/// Reads a `.udoc` payload directly from `docs.udocpack` when present, otherwise falling back to
+/// a loose `.udoc` file on disk or in APK `assets/unbound/`. Returns raw `UYB3`/`UYB2` bytes.
+fn read_udoc_raw_bytes(
+    pack_path: &str,
+    local_file: &std::path::Path,
+) -> Option<anyhow::Result<Vec<u8>>> {
+    if !pack_path.is_empty()
+        && let Some(pack) = current_udoc_pack()
+    {
+        match pack.read_entry(pack_path) {
+            Ok(Some(raw)) => return Some(Ok(raw)),
+            Ok(None) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+    read_asset_bytes(pack_path, local_file).map(unbound_bundle::udoc::decode_owned)
+}
+
 /// Maximum total byte budget for parsed UYB2 sub-document indexes retained in native RAM.
 const SUBDOC_INDEX_CACHE_MAX_ENTRIES: usize = 4;
 const SUBDOC_INDEX_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -497,14 +552,15 @@ pub struct NativeCacheTrimStats {
     pub cleared_umesh_bytes: usize,
     pub cleared_sprite_texel_bytes: usize,
     pub cleared_bundle_block_cache_bytes: usize,
+    pub cleared_udocpack_bytes: usize,
     pub cleared_subdoc_cache: bool,
     pub cleared_editor_resources: bool,
 }
 
-/// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2 sub-document
-/// index cache, traced sprite texel cache, global UnityFS AssetBundle decoded-block LRU cache,
-/// `DocumentLoader` prefab cache, and baked editor resources cache) so Android `LowMemory` and
-/// scene transitions return RAM to the OS promptly.
+/// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2/UYB3 sub-document
+/// index cache, `.udocpack` chunk LRU cache, traced sprite texel cache, global UnityFS AssetBundle
+/// decoded-block LRU cache, `DocumentLoader` prefab cache, and baked editor resources cache) so
+/// Android `LowMemory` and scene transitions return RAM to the OS promptly.
 pub fn trim_native_caches() -> NativeCacheTrimStats {
     let mut stats = NativeCacheTrimStats::default();
     if let Some(cache) = LAST_UMESH_BYTES.get()
@@ -525,6 +581,11 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
     let cleared_bundle_blocks = unbound_bundle::bundle::evict_global_block_cache();
     stats.cleared_bundle_block_cache_bytes = cleared_bundle_blocks;
     stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_bundle_blocks);
+    if let Some(pack) = current_udoc_pack() {
+        let cleared_pack = pack.clear_cache();
+        stats.cleared_udocpack_bytes = cleared_pack;
+        stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_pack);
+    }
     if let Some(cache) = SUBDOC_INDEX_CACHE.get()
         && let Ok(mut guard) = cache.lock()
     {
@@ -559,9 +620,8 @@ fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
             {
-                let bytes = read_asset_bytes(&pack_path, &local_file)
-                    .ok_or_else(|| anyhow::anyhow!("missing .udoc asset {pack_path}"))?;
-                unbound_bundle::udoc::decode_owned(bytes)?
+                read_udoc_raw_bytes(&pack_path, &local_file)
+                    .ok_or_else(|| anyhow::anyhow!("missing .udoc asset {pack_path}"))??
             } else {
                 return Ok(unbound_scene::empty_uyb2());
             }
@@ -770,6 +830,12 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
     if let Some(cache) = TRACED_SPRITE_TEXELS.get() {
         *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    if let Some(cache) = SUBDOC_INDEX_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+    }
+    refresh_udoc_pack(&data_dir);
     if let Ok(mut table) = extracted_assets().lock() {
         table.data_dir = data_dir.clone();
         table.unity_to_local.clear();
@@ -1061,6 +1127,10 @@ fn resolve_document_candidate(req_path: &str) -> Option<(String, PathBuf)> {
         if let Some(p) = table.unity_to_local.get(&normalized) {
             let pack = table.pack_path_by_local.get(p).cloned().unwrap_or_default();
             return Some((pack, p.clone()));
+        }
+        let as_local = PathBuf::from(&normalized);
+        if let Some(pack) = table.pack_path_by_local.get(&as_local) {
+            return Some((pack.clone(), as_local));
         }
         let direct = table.data_dir.join(&normalized);
         if direct.is_file() || table.pack_path_by_local.contains_key(&direct) {
@@ -2663,18 +2733,16 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
         {
-            match read_asset_bytes(&pack_path, &local_file) {
-                Some(bytes) => match unbound_bundle::udoc::decode_owned(bytes) {
-                    Ok(decoded) => {
-                        unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
-                        return 0;
-                    }
-                    Err(e) => {
-                        let err = format!("invalid .udoc in {}: {e:#}", local_file.display());
-                        unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-                        return 1;
-                    }
-                },
+            match read_udoc_raw_bytes(&pack_path, &local_file) {
+                Some(Ok(decoded)) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
+                    return 0;
+                }
+                Some(Err(e)) => {
+                    let err = format!("invalid .udoc in {}: {e:#}", local_file.display());
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    return 1;
+                }
                 None => {
                     let err = format!("failed reading .udoc {}", local_file.display());
                     unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
@@ -7378,5 +7446,128 @@ InputManager:
 
         drop(archive);
         let _ = trim_native_caches();
+    }
+
+    #[test]
+    fn load_documents_and_subdoc_read_from_udocpack_and_trim_cache() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_udocpack_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let scene_yaml =
+            "%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: PackedHero\n  m_IsActive: 1\n";
+        let asset_yaml = "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: PackedMat\n--- !u!74 &7400000\nAnimationClip:\n  m_Name: PackedClip\n";
+        let scene_docs = unbound_yaml::parse_documents(scene_yaml).unwrap();
+        let asset_docs = unbound_yaml::parse_documents(asset_yaml).unwrap();
+        let scene_uyb3 = unbound_scene::encode_documents(&scene_docs);
+        let asset_uyb3 = unbound_scene::encode_documents(&asset_docs);
+
+        let mut builder = unbound_bundle::udocpack::UdocPackBuilder::new(
+            unbound_bundle::udocpack::UdocPackConfig {
+                asset_chunk_target_bytes: 64 * 1024,
+                scene_chunk_target_bytes: 64 * 1024,
+                asset_codec: unbound_bundle::udocpack::ChunkCodec::Deflate,
+                scene_codec: unbound_bundle::udocpack::ChunkCodec::Deflate,
+                ..Default::default()
+            },
+        );
+        builder
+            .add_entry("scenes/0.unity.udoc", scene_uyb3.clone())
+            .unwrap();
+        builder
+            .add_entry("assets/Assets/Mat.mat.udoc", asset_uyb3.clone())
+            .unwrap();
+        // Add a second small asset so the asset chunk has entry_count > 1 and exercises LRU caching.
+        builder
+            .add_entry("assets/Assets/Mat2.mat.udoc", asset_uyb3.clone())
+            .unwrap();
+        let pack_path = tmp.join("docs.udocpack");
+        builder.write_to_file(&pack_path).unwrap();
+
+        let mut manifest = AndroidPackManifest::default();
+        manifest.scenes.push(crate::asset_pack::PackedSceneEntry {
+            build_index: 0,
+            unity_path: "Assets/Scenes/Main.unity".into(),
+            pack_path: "scenes/0.unity.udoc".into(),
+        });
+        manifest.assets.push("assets/Assets/Mat.mat.udoc".into());
+        manifest.assets.push("assets/Assets/Mat2.mat.udoc".into());
+        manifest
+            .asset_index
+            .push(crate::asset_pack::PackedAssetEntry {
+                guid: "00112233445566778899aabbccddeeff".into(),
+                unity_path: "Assets/Mat.mat".into(),
+                pack_path: "assets/Assets/Mat.mat.udoc".into(),
+                kind: "yaml".into(),
+                main_file_id: 2100000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            });
+        register_extracted_assets(tmp.clone(), &manifest);
+
+        // Verify loading by Unity path, pack path, GUID, AND absolute data_dir path — with NO
+        // loose `.udoc` files present on disk!
+        let abs_scene = tmp
+            .join("scenes/0.unity.udoc")
+            .to_string_lossy()
+            .into_owned();
+        for (req, expected) in [
+            ("Assets/Scenes/Main.unity", scene_uyb3.as_slice()),
+            ("scenes/0.unity.udoc", scene_uyb3.as_slice()),
+            (abs_scene.as_str(), scene_uyb3.as_slice()),
+            ("00112233445566778899aabbccddeeff", asset_uyb3.as_slice()),
+            ("Assets/Mat.mat", asset_uyb3.as_slice()),
+        ] {
+            let mut buf = NativeBuffer::empty();
+            let rc =
+                unsafe { unbound_android_load_documents(req.as_ptr(), req.len() as i32, &mut buf) };
+            assert_eq!(
+                rc, 0,
+                "expected load from docs.udocpack to succeed for {req}"
+            );
+            let got = unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) }.to_vec();
+            unsafe { unbound_android_free_buffer(buf) };
+            assert_eq!(got.as_slice(), expected, "payload mismatch for {req}");
+        }
+
+        // Verify `subdoc:` extraction works directly against `docs.udocpack`.
+        let subdoc_req = "subdoc:7400000:Assets/Mat.mat";
+        let mut sub_buf = NativeBuffer::empty();
+        let sub_rc = unsafe {
+            unbound_android_load_documents(
+                subdoc_req.as_ptr(),
+                subdoc_req.len() as i32,
+                &mut sub_buf,
+            )
+        };
+        assert_eq!(sub_rc, 0, "expected subdoc from docs.udocpack to succeed");
+        let sub_got =
+            unsafe { std::slice::from_raw_parts(sub_buf.data, sub_buf.length as usize) }.to_vec();
+        unsafe { unbound_android_free_buffer(sub_buf) };
+        let decoded_sub = unbound_scene::decode_documents(&sub_got).unwrap();
+        assert_eq!(decoded_sub.len(), 1);
+        assert_eq!(decoded_sub[0].file_id, 7400000);
+        assert_eq!(decoded_sub[0].class_id, 74);
+
+        // Verify `trim_native_caches()` evicts the multi-entry `.udocpack` chunk LRU cache.
+        let trim_stats = trim_native_caches();
+        assert!(
+            trim_stats.cleared_udocpack_bytes > 0,
+            "expected trim_native_caches to free cached .udocpack chunk bytes"
+        );
+        let second_trim = trim_native_caches();
+        assert_eq!(second_trim.cleared_udocpack_bytes, 0);
+
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

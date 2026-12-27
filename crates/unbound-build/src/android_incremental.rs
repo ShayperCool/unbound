@@ -38,7 +38,7 @@ pub const ANDROID_STAGE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever [`StageManifest`] serialization or semantics change.
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
-pub const UDOC_CACHE_FORMAT_VERSION: u32 = 5;
+pub const UDOC_CACHE_FORMAT_VERSION: u32 = 6;
 /// Bump whenever ScriptedImporter cache layout changes.
 pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever Cecil IL rewrite + PE normalization cache layout changes.
@@ -50,7 +50,7 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 3;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 4;
 /// Bump whenever Gradle no-op output cache layout changes.
 pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 6;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
@@ -836,7 +836,7 @@ pub fn package_apk_incremental(
             let rel = entry.path().strip_prefix(assets_stage)?;
             let rel_slash = rel.to_string_lossy().replace('\\', "/");
             let zip_path = format!("assets/{rel_slash}");
-            let is_stored = false;
+            let is_stored = zip_path.ends_with(".udocpack");
             let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
             asset_files.push((zip_path, entry.path().to_path_buf(), is_stored, known));
         }

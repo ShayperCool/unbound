@@ -28,7 +28,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 8;
 const IOS_UMESH_CACHE_VERSION: u32 = 6;
-const IOS_UDOC_CACHE_VERSION: u32 = 4;
+const IOS_UDOC_CACHE_VERSION: u32 = 5;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1797,7 +1797,7 @@ pub(crate) fn pack_ios_assets_incremental(
             let mut main_file_id = 0i64;
 
             if let Some((fid, yaml)) = imported_map.get(&guid)
-                && let Ok(docs) = unbound_yaml::parse_documents(yaml)
+                && let Ok(mut docs) = unbound_yaml::parse_documents(yaml)
                 && !docs.is_empty()
             {
                 extra_guids.clear();
@@ -1808,6 +1808,7 @@ pub(crate) fn pack_ios_assets_incremental(
                         .insert(eg.to_string().to_ascii_lowercase());
                 }
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
+                unbound_scene::strip_standalone_editor_fields(&mut docs);
                 let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
                 let _ = write_bytes_if_changed(&docs_out.join(format!("{guid}.udoc")), &bin)?;
                 expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
@@ -2683,7 +2684,9 @@ fn finalize_cached_yaml_doc(
     }
     let serialize_reference_types: Vec<(String, String)> = sr_set.into_iter().collect();
 
-    let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&pending.docs))?;
+    let mut docs = pending.docs;
+    unbound_scene::strip_standalone_editor_fields(&mut docs);
+    let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
     let udoc_blake3 = blake3_hex(&bin);
     let _ = write_bytes_if_changed(&pending.out_file, &bin)?;
 

@@ -1635,10 +1635,30 @@ pub(crate) fn build_android_with_runtime(
         &shader_headers,
     );
 
-    // Schedule all finalized scenes & assets (baked `.udoc`/`.umesh`/`.utex` or raw passthrough)
-    // directly into `stage_sync` — zero raw-file-then-delete disk churn.
+    // Schedule all finalized scenes & assets into `stage_sync` — zero raw-file-then-delete disk
+    // churn. All baked `.udoc` scenes and YAML assets are packed into a single cached `Stored`
+    // `UDP1` solid archive (`assets/unbound/docs.udocpack`) so cross-scene repeated prefabs and
+    // thousands of small YAML assets share chunk dictionaries without per-file ZIP window resets.
+    let mut udoc_sources: Vec<(String, PathBuf)> = Vec::new();
     for (pack_rel, src_path) in &staged_asset_sources {
-        stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), src_path)?;
+        if pack_rel.ends_with(".udoc") {
+            udoc_sources.push((pack_rel.clone(), src_path.clone()));
+        } else {
+            stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), src_path)?;
+        }
+    }
+    if !udoc_sources.is_empty() {
+        let (pack_path, stats, from_cache) =
+            pack_android_udoc_archive_cached(&cache_dir, &udoc_sources)?;
+        stage_sync.add_file("assets/unbound/docs.udocpack", &pack_path)?;
+        println!(
+            "Packed {} .udoc document(s) into docs.udocpack: {:.2} MiB raw -> {:.2} MiB compressed ({} chunk(s)){}",
+            stats.entry_count,
+            stats.total_uncompressed_bytes as f64 / (1024.0 * 1024.0),
+            stats.total_archive_bytes as f64 / (1024.0 * 1024.0),
+            stats.chunk_count,
+            if from_cache { " (cached)" } else { "" },
+        );
     }
 
     // 4a4. Append `unbound-compat.json` GUID alias rows AFTER all host baking and texture
@@ -5543,8 +5563,9 @@ fn bake_android_yaml_documents_incremental_inner(
         .into_par_iter()
         .map(|phase| match phase {
             ScenePhase1::Done(done) => done,
-            ScenePhase1::Pending(p) => {
+            ScenePhase1::Pending(mut p) => {
                 let class_ids = collect_doc_class_ids(&p.docs);
+                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
                 let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
                     unbound_scene::encode_documents(&p.docs),
                 ) else {
@@ -5613,13 +5634,14 @@ fn bake_android_yaml_documents_incremental_inner(
         .into_par_iter()
         .map(|phase| match phase {
             AssetPhase1::Done(done) => done,
-            AssetPhase1::Pending(p) => {
+            AssetPhase1::Pending(mut p) => {
                 let class_ids = collect_doc_class_ids(&p.docs);
                 let (prefab_root_id, prefab_root_name) = if p.kind == "prefab" {
                     extract_prefab_root_info(&p.unity_path, &p.docs)
                 } else {
                     (0, None)
                 };
+                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
                 let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
                     unbound_scene::encode_documents(&p.docs),
                 ) else {
@@ -9105,6 +9127,111 @@ fn print_size_report(
         dex_compressed, dex_raw
     );
     Ok(())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CachedUdocPackMeta {
+    key: String,
+    entry_count: usize,
+    chunk_count: usize,
+    total_uncompressed_bytes: u64,
+    total_archive_bytes: u64,
+}
+
+/// Packs all staged Android `.udoc` documents into a content-addressed cached `UDP1` solid
+/// archive (`<cache_dir>/docs.udocpack`). Warm rebuilds reuse the cached archive without
+/// re-compressing when all `.udoc` paths, hashes, and container format versions match.
+pub fn pack_android_udoc_archive_cached(
+    cache_dir: &Path,
+    udoc_sources: &[(String, PathBuf)],
+) -> Result<(PathBuf, unbound_bundle::udocpack::UdocPackStats, bool)> {
+    use rayon::prelude::*;
+    fs::create_dir_all(cache_dir)?;
+    let mut hashed: Vec<(&str, &Path, String)> = udoc_sources
+        .par_iter()
+        .map(|(pack_rel, src_path)| {
+            let h = android_incremental::hash_file_blake3(src_path).with_context(|| {
+                format!(
+                    "hashing baked .udoc {} for docs.udocpack",
+                    src_path.display()
+                )
+            })?;
+            Ok((pack_rel.as_str(), src_path.as_path(), h))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    hashed.sort_by(|a, b| a.0.cmp(b.0));
+
+    let pack_config = unbound_bundle::udocpack::UdocPackConfig::default();
+    let mut key_hasher = blake3::Hasher::new();
+    key_hasher.update(b"android-udocpack-v1\0");
+    key_hasher.update(&unbound_bundle::udocpack::UDOCPACK_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(&UDOC_CACHE_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(&unbound_bundle::udoc::UDOC_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(&(pack_config.asset_chunk_target_bytes as u64).to_le_bytes());
+    key_hasher.update(&(pack_config.scene_chunk_target_bytes as u64).to_le_bytes());
+    key_hasher.update(&[pack_config.asset_codec as u8, pack_config.scene_codec as u8]);
+    key_hasher.update(&pack_config.lzma_dict_bytes.to_le_bytes());
+    key_hasher.update(&pack_config.lzma_preset.to_le_bytes());
+    key_hasher.update(&pack_config.deflate_level.to_le_bytes());
+    for (pack_rel, _, h) in &hashed {
+        key_hasher.update(pack_rel.as_bytes());
+        key_hasher.update(b"\0");
+        key_hasher.update(h.as_bytes());
+        key_hasher.update(b"\0");
+    }
+    let key = key_hasher.finalize().to_hex().to_string();
+
+    let pack_path = cache_dir.join("docs.udocpack");
+    let meta_path = cache_dir.join("docs.udocpack.meta.json");
+    if pack_path.is_file()
+        && let Ok(meta_bytes) = fs::read(&meta_path)
+        && let Ok(meta) = serde_json::from_slice::<CachedUdocPackMeta>(&meta_bytes)
+        && meta.key == key
+        && fs::metadata(&pack_path)
+            .map(|m| m.len() == meta.total_archive_bytes)
+            .unwrap_or(false)
+    {
+        return Ok((
+            pack_path,
+            unbound_bundle::udocpack::UdocPackStats {
+                entry_count: meta.entry_count,
+                chunk_count: meta.chunk_count,
+                total_uncompressed_bytes: meta.total_uncompressed_bytes,
+                total_archive_bytes: meta.total_archive_bytes,
+            },
+            true,
+        ));
+    }
+
+    let loaded: Vec<(String, Vec<u8>)> = hashed
+        .par_iter()
+        .map(|(pack_rel, src_path, _)| {
+            let bytes = fs::read(src_path).with_context(|| {
+                format!(
+                    "reading baked .udoc {} for docs.udocpack",
+                    src_path.display()
+                )
+            })?;
+            Ok(((*pack_rel).to_string(), bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut builder = unbound_bundle::udocpack::UdocPackBuilder::new(pack_config);
+    for (pack_rel, bytes) in loaded {
+        builder.add_entry(pack_rel, bytes)?;
+    }
+    let stats = builder.write_to_file(&pack_path)?;
+    let meta = CachedUdocPackMeta {
+        key,
+        entry_count: stats.entry_count,
+        chunk_count: stats.chunk_count,
+        total_uncompressed_bytes: stats.total_uncompressed_bytes,
+        total_archive_bytes: stats.total_archive_bytes,
+    };
+    let meta_bytes = serde_json::to_vec(&meta)?;
+    let _ = android_incremental::atomic_write_bytes(&meta_path, &meta_bytes);
+    Ok((pack_path, stats, false))
 }
 
 #[cfg(test)]
@@ -13788,18 +13915,26 @@ mod tests {
             );
             assert_ne!(&baked_bytes[..4], unbound_bundle::udoc::UDOC_LZ4_MAGIC);
 
-            let legacy_udz1 = unbound_bundle::udoc::encode(&baked_bytes).unwrap();
+            let expected_unstripped = unbound_scene::read_documents(expected_src).unwrap();
+            let legacy_uyb2 = unbound_scene::encode_documents_v2(&expected_unstripped);
+            let legacy_udz1 = unbound_bundle::udoc::encode(&legacy_uyb2).unwrap();
             assert_eq!(
                 &legacy_udz1[..4],
                 unbound_bundle::udoc::UDOC_LZ4_MAGIC,
-                "control: legacy udoc::encode must emit UDZ1 on {label} payload"
+                "control: legacy udoc::encode must emit UDZ1 on legacy UYB2 {label} payload"
             );
 
             let new_zip_len = zip_deflate_size(pack_key, &baked_bytes);
             let legacy_zip_len = zip_deflate_size(pack_key, &legacy_udz1);
             assert!(
+                baked_bytes.len() < legacy_uyb2.len(),
+                "Android raw UYB3 {label} .udoc must shrink raw payload vs legacy UYB2: {} vs {}",
+                baked_bytes.len(),
+                legacy_uyb2.len()
+            );
+            assert!(
                 new_zip_len < legacy_zip_len,
-                "Android raw UYB2 {label} .udoc must shrink ZIP_DEFLATE vs legacy DEFLATE(UDZ1): {new_zip_len} vs {legacy_zip_len}"
+                "Android raw UYB3 {label} .udoc must shrink ZIP_DEFLATE vs legacy DEFLATE(UDZ1(UYB2)): {new_zip_len} vs {legacy_zip_len}"
             );
 
             let orig_ptr = baked_bytes.as_ptr();
@@ -13807,14 +13942,38 @@ mod tests {
             assert_eq!(
                 decoded.as_ptr(),
                 orig_ptr,
-                "udoc::decode_owned must be zero-copy for raw UYB2 {label} .udoc"
+                "udoc::decode_owned must be zero-copy for raw UYB3 {label} .udoc"
             );
             let roundtrip_docs = unbound_scene::decode_documents(&decoded).unwrap();
-            let expected_docs = unbound_scene::read_documents(expected_src).unwrap();
+            let mut expected_docs = expected_unstripped;
+            unbound_scene::strip_standalone_editor_fields(&mut expected_docs);
             assert_eq!(roundtrip_docs.len(), expected_docs.len());
             assert_eq!(
                 unbound_scene::encode_documents(&roundtrip_docs),
                 unbound_scene::encode_documents(&expected_docs)
+            );
+        }
+
+        // Verify packing baked `.udoc` entries into cached `docs.udocpack` works, hits cache on
+        // second call, and round-trips every entry losslessly.
+        let udoc_inputs: Vec<(String, PathBuf)> = staged_sources
+            .iter()
+            .filter(|(k, _)| k.ends_with(".udoc"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let (pack_path, stats, cached1) =
+            pack_android_udoc_archive_cached(&cache_dir, &udoc_inputs).unwrap();
+        assert!(!cached1);
+        assert_eq!(stats.entry_count, 2);
+        let (_, stats2, cached2) =
+            pack_android_udoc_archive_cached(&cache_dir, &udoc_inputs).unwrap();
+        assert!(cached2);
+        assert_eq!(stats2.total_archive_bytes, stats.total_archive_bytes);
+        let reader = unbound_bundle::udocpack::UdocPackReader::open_file(&pack_path).unwrap();
+        for (pack_rel, src_path) in &udoc_inputs {
+            assert_eq!(
+                reader.read_entry(pack_rel).unwrap().as_deref(),
+                Some(fs::read(src_path).unwrap().as_slice())
             );
         }
 

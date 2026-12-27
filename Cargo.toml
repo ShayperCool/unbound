@@ -189,6 +189,24 @@ opt-level = 3
 [profile.android-release.package.unbound-shaders]
 opt-level = 3
 
+[profile.android-release.package.unbound-bundle]
+opt-level = 3
+
+[profile.android-release.package.unbound-scene]
+opt-level = 3
+
+[profile.android-release.package.flate2]
+opt-level = 3
+
+[profile.android-release.package.zlib-rs]
+opt-level = 3
+
+[profile.android-release.package.lzma-rs]
+opt-level = 3
+
+[profile.android-release.package.lz4_flex]
+opt-level = 3
+
 [profile.android-release.package.wgpu]
 opt-level = 3
 
@@ -227,6 +245,24 @@ opt-level = 3
 opt-level = 3
 
 [profile.ios-release.package.unbound-shaders]
+opt-level = 3
+
+[profile.ios-release.package.unbound-bundle]
+opt-level = 3
+
+[profile.ios-release.package.unbound-scene]
+opt-level = 3
+
+[profile.ios-release.package.flate2]
+opt-level = 3
+
+[profile.ios-release.package.zlib-rs]
+opt-level = 3
+
+[profile.ios-release.package.lzma-rs]
+opt-level = 3
+
+[profile.ios-release.package.lz4_flex]
 opt-level = 3
 
 [profile.ios-release.package.wgpu]
