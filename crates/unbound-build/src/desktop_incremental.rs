@@ -43,7 +43,7 @@ use walkdir::WalkDir;
 pub(crate) const DESKTOP_INCREMENTAL_FORMAT_VERSION: u32 = 1;
 
 /// Cache format version for per-asset `.udoc` scene/YAML/prefab cache entries.
-pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 4;
+pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 5;
 
 /// Cache format version for `ProjectSettings/*.asset.udoc` cache entries.
 pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 2;

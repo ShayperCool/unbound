@@ -45,9 +45,9 @@ use crate::desktop_templates::{
     resolve_playback_engine,
 };
 use crate::pack::docs::{
-    DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
-    is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
-    scan_yaml_guid_references,
+    DocumentLoadOutcome, build_umesh_document_loader, compact_lighting_data_file_cached,
+    extract_prefab_root_info, is_lighting_or_probes_doc, load_documents_with_fallback,
+    looks_like_lighting_or_probes_asset, read_yaml_first_file_id, scan_yaml_guid_references,
 };
 use crate::pack::mesh_strip::MeshChannelStripPlan;
 use crate::pack::models::{ModelPackOptions, encode_imported_model_umesh_with_options};
@@ -1128,7 +1128,13 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     // Sync all remaining non-baked runtime assets (fonts, UXML/USS/TSS, TextAssets, LightingData,
     // LightProbes, etc.) directly from their project/cached sources into `<Data>/`.
-    sync_remaining_raw_desktop_assets(&pack_result, &paths.data_dir, &cache.utex_dir, &mut sync)?;
+    sync_remaining_raw_desktop_assets(
+        &pack_result,
+        &paths.data_dir,
+        &cache.utex_dir,
+        &cache.udoc_dir,
+        &mut sync,
+    )?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
     //      package assets and shaders resolve by their original Unity GUIDs at runtime.
@@ -3565,6 +3571,40 @@ fn bake_desktop_yaml_documents_inner(
                 }));
             }
 
+            // Fast-path binary SerializedFile or YAML lighting `.asset` files (e.g.
+            // `LightingData.asset`) before document flattening: warm the compact `ULGD` cache and
+            // skip `.udoc` generation so multi-MB Enlighten blobs are never expanded into YAML docs.
+            if let Some(udoc_dir) = udoc_cache_dir
+                && src
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+                && looks_like_lighting_or_probes_asset(&src)
+                && compact_lighting_data_file_cached(
+                    &src,
+                    udoc_dir,
+                    file_hashes.get(&src).map(String::as_str),
+                )
+                .is_some()
+            {
+                if let Some((_, ref cache_file)) = cache_info {
+                    let header = UdocCacheHeader {
+                        format_version: DESKTOP_UDOC_CACHE_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        is_lighting_skip: true,
+                        is_empty_skip: false,
+                        prefab_root_id: 0,
+                        prefab_root_name: None,
+                        deps: Vec::new(),
+                    };
+                    if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                        let _ = write_bytes_atomic(cache_file, &entry);
+                    }
+                }
+                return DesktopAssetPhase1::Done(None);
+            }
+
             let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
             {
                 DocumentLoadOutcome::Loaded {
@@ -4559,6 +4599,7 @@ fn sync_remaining_raw_desktop_assets(
     pack_result: &DesktopPackResult,
     data_dir: &Path,
     png_strip_cache_dir: &Path,
+    lighting_cache_dir: &Path,
     sync: &mut BundleSyncSession,
 ) -> Result<()> {
     let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -4566,6 +4607,9 @@ fn sync_remaining_raw_desktop_assets(
     let mut stripped_png_count = 0usize;
     let mut stripped_src_bytes = 0u64;
     let mut stripped_out_bytes = 0u64;
+    let mut compacted_lighting_count = 0usize;
+    let mut compacted_lighting_src_bytes = 0u64;
+    let mut compacted_lighting_out_bytes = 0u64;
 
     for scene in &pack_result.scenes {
         if scene.pack_path.is_empty() {
@@ -4603,6 +4647,18 @@ fn sync_remaining_raw_desktop_assets(
                     stripped_src_bytes += stripped.source_bytes;
                     stripped_out_bytes += stripped.stripped_bytes;
                     stripped.path
+                } else if !crate::asset_discovery::is_streaming_assets_unity_path(&asset.unity_path)
+                    && src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+                    && let Some(compacted) =
+                        compact_lighting_data_file_cached(&src, lighting_cache_dir, None)
+                {
+                    compacted_lighting_count += 1;
+                    compacted_lighting_src_bytes += compacted.source_bytes;
+                    compacted_lighting_out_bytes += compacted.compacted_bytes;
+                    compacted.path
                 } else {
                     src
                 };
@@ -4615,6 +4671,13 @@ fn sync_remaining_raw_desktop_assets(
         let out_mb = stripped_out_bytes as f64 / (1024.0 * 1024.0);
         println!(
             "Stripped metadata from {stripped_png_count} PNG(s) ({src_mb:.2} MB -> {out_mb:.2} MB)"
+        );
+    }
+    if compacted_lighting_count > 0 {
+        let src_mb = compacted_lighting_src_bytes as f64 / (1024.0 * 1024.0);
+        let out_mb = compacted_lighting_out_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "Compacted {compacted_lighting_count} desktop lighting data asset(s) to ULGD ({src_mb:.2} MB -> {out_mb:.2} MB)"
         );
     }
 
@@ -9640,8 +9703,14 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             true,
         )
         .unwrap();
-        sync_remaining_raw_desktop_assets(&pack_result, &data_dir, &cache.utex_dir, &mut sync)
-            .unwrap();
+        sync_remaining_raw_desktop_assets(
+            &pack_result,
+            &data_dir,
+            &cache.utex_dir,
+            &cache.udoc_dir,
+            &mut sync,
+        )
+        .unwrap();
 
         let staged_regular = fs::read(data_dir.join("assets/Assets/Strip.png")).unwrap();
         let staged_streaming =
@@ -9653,6 +9722,125 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         assert_eq!(
             staged_streaming, bloated,
             "StreamingAssets PNG must stay byte-identical"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_remaining_raw_desktop_assets_compacts_non_streaming_lighting_data_to_ulgd() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound_desktop_ulgd_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let bundle_root = base.join("bundle");
+        let data_dir = bundle_root.join("data");
+        let cache = DesktopCacheLayout::new(&base.join("unbound_cache"), DesktopTarget::Linux);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&cache.utex_dir).unwrap();
+        fs::create_dir_all(&cache.udoc_dir).unwrap();
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/realtimegi/Assets/Scenes/RoomTurned/LightingData.asset");
+        let raw = fs::read(&fixture).unwrap();
+        let regular_src = src_dir.join("LightingData.asset");
+        let sa_src = src_dir.join("StreamingLightingData.asset");
+        fs::write(&regular_src, &raw).unwrap();
+        fs::write(&sa_src, &raw).unwrap();
+
+        let mut staged_sources = HashMap::new();
+        staged_sources.insert(
+            "assets/Assets/Scenes/RoomTurned/LightingData.asset".to_string(),
+            regular_src,
+        );
+        staged_sources.insert(
+            "assets/Assets/StreamingAssets/LightingData.asset".to_string(),
+            sa_src,
+        );
+        let pack_result = DesktopPackResult {
+            scenes: Vec::new(),
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: "1".into(),
+                    unity_path: "Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                    pack_path: "assets/Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+                DesktopPackedAsset {
+                    guid: "2".into(),
+                    unity_path: "Assets/StreamingAssets/LightingData.asset".into(),
+                    pack_path: "assets/Assets/StreamingAssets/LightingData.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            shader_guids: BTreeMap::new(),
+            shader_headers: BTreeMap::new(),
+            staged_sources,
+        };
+
+        let mut sync = BundleSyncSession::open(
+            &cache,
+            &bundle_root,
+            &bundle_root,
+            DesktopTarget::Linux,
+            "Test",
+            "Test",
+            false,
+            "6000.0.71f1",
+            true,
+        )
+        .unwrap();
+        sync_remaining_raw_desktop_assets(
+            &pack_result,
+            &data_dir,
+            &cache.utex_dir,
+            &cache.udoc_dir,
+            &mut sync,
+        )
+        .unwrap();
+
+        let staged_regular =
+            fs::read(data_dir.join("assets/Assets/Scenes/RoomTurned/LightingData.asset")).unwrap();
+        let staged_streaming =
+            fs::read(data_dir.join("assets/Assets/StreamingAssets/LightingData.asset")).unwrap();
+        assert!(unbound_bundle::lighting::is_ulgd_bytes(&staged_regular));
+        assert!(staged_regular.len() * 20 < raw.len());
+        assert_eq!(
+            unbound_bundle::lighting::lighting_data_to_json(
+                &unbound_bundle::lighting::try_read_lighting_data_bytes(&raw, 112_000_000)
+                    .unwrap()
+                    .unwrap(),
+                "11111111111111111111111111111111",
+                None
+            )
+            .to_string(),
+            unbound_bundle::lighting::lighting_data_to_json(
+                &unbound_bundle::lighting::try_read_lighting_data_bytes(
+                    &staged_regular,
+                    112_000_000
+                )
+                .unwrap()
+                .unwrap(),
+                "11111111111111111111111111111111",
+                None
+            )
+            .to_string()
+        );
+        assert_eq!(
+            staged_streaming, raw,
+            "StreamingAssets LightingData.asset must stay byte-identical"
         );
 
         let _ = fs::remove_dir_all(&base);

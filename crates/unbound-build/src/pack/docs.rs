@@ -89,6 +89,158 @@ pub(crate) fn is_lighting_or_probes_doc(docs: &[unbound_yaml::Document]) -> bool
     })
 }
 
+/// Format version for cached compacted `ULGD` lighting data files on disk.
+/// Bump whenever compaction eligibility or cache layout changes.
+pub(crate) const LIGHTING_COMPACT_CACHE_VERSION: u32 = 1;
+
+/// Cached result of [`compact_lighting_data_file_cached`].
+#[derive(Debug, Clone)]
+pub(crate) struct CompactedLightingDataFile {
+    pub(crate) path: PathBuf,
+    pub(crate) source_bytes: u64,
+    pub(crate) compacted_bytes: u64,
+    pub(crate) class_ids: Vec<i32>,
+    #[allow(dead_code)]
+    pub(crate) cache_hit: bool,
+}
+
+/// Compacts a raw Unity YAML or binary `SerializedFile` lighting asset (`LightingData.asset` or
+/// `LightProbes.asset`) into a lossless `ULGD` v1 binary buffer, stripping Editor-only Enlighten
+/// caches and `uvMesh` geometry while preserving every runtime field consumed by
+/// `try_read_lighting_data_bytes` / `try_read_light_probes_bytes`.
+///
+/// Returns `None` if `src_bytes` is not a pure lighting/probes asset, references local textures or
+/// cubemaps, fails to parse, is already `ULGD`, or does not strictly shrink (`ulgd.len() >= src_bytes.len()`).
+pub(crate) fn try_compact_lighting_data_asset(src_bytes: &[u8]) -> Option<Vec<u8>> {
+    let ulgd = unbound_bundle::lighting::encode_ulgd_from_raw_bytes(src_bytes).ok()??;
+    if ulgd.len() >= src_bytes.len() {
+        return None;
+    }
+    Some(ulgd)
+}
+
+/// Returns `true` when `path` begins with either a Unity binary `SerializedFile` header or a
+/// Unity YAML header declaring a `LightingDataAsset` (class 1120) or `LightProbes` (class 258),
+/// inspecting at most the first 256 bytes.
+pub(crate) fn looks_like_lighting_or_probes_asset(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let mut head = [0u8; 256];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let slice = &head[..n];
+    if unbound_bundle::serialized::looks_like_binary_header(slice, meta.len()) {
+        return true;
+    }
+    slice.windows(12).any(|w| w == b"--- !u!1120 ")
+        || slice.windows(11).any(|w| w == b"--- !u!258 ")
+}
+
+fn is_valid_ulgd_cache_file(path: &Path) -> Option<(u64, Vec<i32>)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= 16 {
+        return None;
+    }
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).ok()?;
+    let class_ids = unbound_bundle::lighting::ulgd_header_class_ids(&header)?;
+    if class_ids.is_empty() {
+        return None;
+    }
+    Some((len, class_ids))
+}
+
+/// Content-hash-cached `ULGD` lighting data compactor on disk under `cache_dir`.
+///
+/// Keyed by `(LIGHTING_COMPACT_CACHE_VERSION, ULGD_FORMAT_VERSION, blake3(source_path))` with
+/// negative `.skip` markers so non-lighting `.asset` files or uncompactable assets skip
+/// re-parsing on repeat builds.
+pub(crate) fn compact_lighting_data_file_cached(
+    source_path: &Path,
+    cache_dir: &Path,
+    precomputed_source_hash: Option<&str>,
+) -> Option<CompactedLightingDataFile> {
+    let owned_hash;
+    let source_hash = match precomputed_source_hash {
+        Some(h) => h,
+        None => {
+            owned_hash = crate::incremental::blake3_file_hex(source_path).ok()?;
+            owned_hash.as_str()
+        }
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-lighting-ulgd\0");
+    hasher.update(&LIGHTING_COMPACT_CACHE_VERSION.to_le_bytes());
+    hasher.update(&unbound_bundle::lighting::ULGD_FORMAT_VERSION.to_le_bytes());
+    hasher.update(source_hash.as_bytes());
+    let key = hasher.finalize().to_hex().to_string();
+
+    let skip_marker_bytes = format!(
+        "v{}-{}-skip",
+        LIGHTING_COMPACT_CACHE_VERSION,
+        unbound_bundle::lighting::ULGD_FORMAT_VERSION
+    );
+    let skip_marker = cache_dir.join(format!("ulgd-{key}.skip"));
+    let ulgd_file = cache_dir.join(format!("ulgd-{key}.ulgd"));
+
+    if fs::read(&skip_marker)
+        .ok()
+        .is_some_and(|b| b == skip_marker_bytes.as_bytes())
+    {
+        return None;
+    }
+
+    if let Some((compacted_bytes, class_ids)) = is_valid_ulgd_cache_file(&ulgd_file) {
+        let source_bytes = fs::metadata(source_path)
+            .map(|m| m.len())
+            .unwrap_or(compacted_bytes);
+        return Some(CompactedLightingDataFile {
+            path: ulgd_file,
+            source_bytes,
+            compacted_bytes,
+            class_ids,
+            cache_hit: true,
+        });
+    }
+
+    let source_bytes = fs::read(source_path).ok()?;
+    match try_compact_lighting_data_asset(&source_bytes) {
+        Some(ulgd) => {
+            let class_ids = unbound_bundle::lighting::ulgd_header_class_ids(&ulgd)?;
+            fs::create_dir_all(cache_dir).ok()?;
+            crate::incremental::write_cache_bytes_atomic(&ulgd_file, &ulgd).ok()?;
+            Some(CompactedLightingDataFile {
+                path: ulgd_file,
+                source_bytes: source_bytes.len() as u64,
+                compacted_bytes: ulgd.len() as u64,
+                class_ids,
+                cache_hit: false,
+            })
+        }
+        None => {
+            if fs::create_dir_all(cache_dir).is_ok() {
+                let _ = crate::incremental::write_cache_bytes_atomic(
+                    &skip_marker,
+                    skip_marker_bytes.as_bytes(),
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Extracts `(root_file_id, custom_root_name)` for a prefab document list, omitting `root_name`
 /// when it is empty or matches the prefab asset's file stem.
 pub(crate) fn extract_prefab_root_info(
@@ -300,6 +452,107 @@ mod tests {
         ));
         fs::write(&binary, &bin_bytes).unwrap();
         assert_eq!(read_yaml_first_file_id(&binary), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_compact_lighting_data_asset_compacts_real_fixtures_and_caches_hits_and_skips() {
+        let baked_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/baked/Assets/Scenes/Baked/LightingData.asset");
+        let rt_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/realtimegi/Assets/Scenes/RoomTurned/LightingData.asset");
+
+        for fixture in [&baked_path, &rt_path] {
+            let raw = fs::read(fixture).unwrap();
+            let ulgd = try_compact_lighting_data_asset(&raw)
+                .unwrap_or_else(|| panic!("expected ULGD compaction for {}", fixture.display()));
+            assert!(unbound_bundle::lighting::is_ulgd_bytes(&ulgd));
+            assert!(ulgd.len() < raw.len());
+
+            let raw_ld = unbound_bundle::lighting::try_read_lighting_data_bytes(&raw, 112_000_000)
+                .unwrap()
+                .unwrap();
+            let ulgd_ld =
+                unbound_bundle::lighting::try_read_lighting_data_bytes(&ulgd, 112_000_000)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                unbound_bundle::lighting::lighting_data_to_json(
+                    &raw_ld,
+                    "11111111111111111111111111111111",
+                    None
+                )
+                .to_string(),
+                unbound_bundle::lighting::lighting_data_to_json(
+                    &ulgd_ld,
+                    "11111111111111111111111111111111",
+                    None
+                )
+                .to_string()
+            );
+            // Already-compacted ULGD must return None (idempotent).
+            assert!(try_compact_lighting_data_asset(&ulgd).is_none());
+        }
+
+        // Negative controls: corrupt bytes, non-lighting YAML, and tiny/incomplete LightingData
+        // all fall back cleanly to None.
+        assert!(try_compact_lighting_data_asset(b"not a lighting file").is_none());
+        assert!(
+            try_compact_lighting_data_asset(
+                b"%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Cfg\n"
+            )
+            .is_none()
+        );
+        assert!(
+            try_compact_lighting_data_asset(
+                b"%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1120 &11200000\nLightingDataAsset:\n  m_Name: Incomplete\n"
+            )
+            .is_none()
+        );
+
+        // Disk cache hit/miss + negative .skip marker test.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_lighting_compact_cache_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cache_dir = dir.join("cache");
+
+        let miss = compact_lighting_data_file_cached(&rt_path, &cache_dir, None)
+            .expect("first run must compact");
+        assert!(!miss.cache_hit);
+        assert!(miss.compacted_bytes * 20 < miss.source_bytes);
+        assert!(
+            miss.class_ids
+                .contains(&unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID)
+        );
+
+        let hit = compact_lighting_data_file_cached(&rt_path, &cache_dir, None)
+            .expect("second run must hit cache");
+        assert!(hit.cache_hit);
+        assert_eq!(hit.path, miss.path);
+        assert_eq!(hit.compacted_bytes, miss.compacted_bytes);
+        assert_eq!(hit.class_ids, miss.class_ids);
+
+        let non_lighting = dir.join("Config.asset");
+        fs::write(
+            &non_lighting,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Cfg\n",
+        )
+        .unwrap();
+        assert!(compact_lighting_data_file_cached(&non_lighting, &cache_dir, None).is_none());
+        assert!(compact_lighting_data_file_cached(&non_lighting, &cache_dir, None).is_none());
+        assert!(looks_like_lighting_or_probes_asset(&baked_path));
+        assert!(!looks_like_lighting_or_probes_asset(&non_lighting));
+
+        let yaml_lighting = dir.join("YamlLighting.asset");
+        fs::write(
+            &yaml_lighting,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1120 &112000000\nLightingDataAsset:\n  m_Name: Test\n",
+        )
+        .unwrap();
+        assert!(looks_like_lighting_or_probes_asset(&yaml_lighting));
 
         let _ = fs::remove_dir_all(&dir);
     }

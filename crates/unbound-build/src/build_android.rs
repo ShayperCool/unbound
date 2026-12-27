@@ -15,8 +15,9 @@ use crate::build_android_gradle::{
     ManifestMergeOptions,
 };
 use crate::pack::docs::{
-    DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
-    is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
+    DocumentLoadOutcome, build_umesh_document_loader, compact_lighting_data_file_cached,
+    extract_prefab_root_info, is_lighting_or_probes_doc, load_documents_with_fallback,
+    looks_like_lighting_or_probes_asset, read_yaml_first_file_id,
 };
 use crate::pack::mesh_strip::MeshChannelStripPlan;
 use crate::pack::models::{
@@ -5461,6 +5462,7 @@ fn bake_android_yaml_documents_incremental_inner(
 
     struct AssetBakeOutcome {
         baked: Option<BakedAssetResult>,
+        compacted: Option<(String, PathBuf, u64, u64)>,
         class_ids: Vec<i32>,
     }
 
@@ -5492,9 +5494,14 @@ fn bake_android_yaml_documents_incremental_inner(
             else {
                 return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
+                    compacted: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
                 });
             };
+            let is_asset_ext = Path::new(&unity_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("asset"));
             let key = android_udoc_cache_key(&kind, &unity_path, &source_hash, validate_fp_ref);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
@@ -5503,6 +5510,17 @@ fn bake_android_yaml_documents_incremental_inner(
                 &current_guid_hashes,
             ) {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
+                let compacted = (!hit.meta.produced_udoc
+                    && is_asset_ext
+                    && hit.meta.class_ids.iter().any(|&c| {
+                        c == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                            || c == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+                    }))
+                .then(|| {
+                    compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
+                })
+                .flatten()
+                .map(|c| (old_pack.clone(), c.path, c.source_bytes, c.compacted_bytes));
                 let baked = hit.meta.produced_udoc.then(|| BakedAssetResult {
                     idx,
                     old_pack: old_pack.clone(),
@@ -5513,7 +5531,36 @@ fn bake_android_yaml_documents_incremental_inner(
                 });
                 return AssetPhase1::Done(AssetBakeOutcome {
                     baked,
+                    compacted,
                     class_ids: hit.meta.class_ids,
+                });
+            }
+
+            // Fast-path binary SerializedFile or YAML `.asset` lighting assets (e.g.
+            // `LightingData.asset`) directly into compact `ULGD` without expanding multi-MB
+            // Enlighten blobs into YAML documents.
+            if is_asset_ext
+                && looks_like_lighting_or_probes_asset(&src)
+                && let Some(c) =
+                    compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
+            {
+                let meta = UdocCacheEntryMeta {
+                    format_version: UDOC_CACHE_FORMAT_VERSION,
+                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                    deps: Vec::new(),
+                    produced_udoc: false,
+                    udoc_hash: None,
+                    prefab_root_id: 0,
+                    prefab_root_name: None,
+                    class_ids: c.class_ids.clone(),
+                };
+                let _ =
+                    android_incremental::store_udoc_cache_entry(&udoc_cache_dir, &key, &meta, None);
+                return AssetPhase1::Done(AssetBakeOutcome {
+                    baked: None,
+                    compacted: Some((old_pack, c.path, c.source_bytes, c.compacted_bytes)),
+                    class_ids: c.class_ids,
                 });
             }
 
@@ -5525,6 +5572,7 @@ fn bake_android_yaml_documents_incremental_inner(
             else {
                 return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
+                    compacted: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
                 });
             };
@@ -5535,10 +5583,17 @@ fn bake_android_yaml_documents_incremental_inner(
             deps.sort_by(|a, b| a.0.cmp(&b.0));
             deps.dedup_by(|a, b| a.0 == b.0);
 
-            // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML so the
-            // `lighting-data` native RPC can read them with the shared YAML/binary parser.
+            // Keep LightingDataAsset (1120) and LightProbes (258) at their original pack_path
+            // (compacting to lossless `ULGD` when smaller) so the `lighting-data` native RPC can
+            // decode them directly.
             if is_lighting_or_probes_doc(&docs) {
                 let class_ids = collect_doc_class_ids(&docs);
+                let compacted = is_asset_ext
+                    .then(|| {
+                        compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
+                    })
+                    .flatten()
+                    .map(|c| (old_pack, c.path, c.source_bytes, c.compacted_bytes));
                 if cacheable {
                     let meta = UdocCacheEntryMeta {
                         format_version: UDOC_CACHE_FORMAT_VERSION,
@@ -5560,6 +5615,7 @@ fn bake_android_yaml_documents_incremental_inner(
                 }
                 return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
+                    compacted,
                     class_ids,
                 });
             }
@@ -5707,6 +5763,7 @@ fn bake_android_yaml_documents_incremental_inner(
                 ) else {
                     return AssetBakeOutcome {
                         baked: None,
+                        compacted: None,
                         class_ids,
                     };
                 };
@@ -5732,6 +5789,7 @@ fn bake_android_yaml_documents_incremental_inner(
                     {
                         return AssetBakeOutcome {
                             baked: None,
+                            compacted: None,
                             class_ids,
                         };
                     }
@@ -5741,6 +5799,7 @@ fn bake_android_yaml_documents_incremental_inner(
                     if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
                         return AssetBakeOutcome {
                             baked: None,
+                            compacted: None,
                             class_ids,
                         };
                     }
@@ -5755,6 +5814,7 @@ fn bake_android_yaml_documents_incremental_inner(
                         prefab_root_id,
                         prefab_root_name,
                     }),
+                    compacted: None,
                     class_ids,
                 }
             }
@@ -5780,6 +5840,9 @@ fn bake_android_yaml_documents_incremental_inner(
 
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     let mut baked_assets = 0usize;
+    let mut compacted_lighting_count = 0usize;
+    let mut compacted_lighting_src_bytes = 0u64;
+    let mut compacted_lighting_out_bytes = 0u64;
     for outcome in asset_results {
         all_class_ids.extend(outcome.class_ids);
         if let Some(item) = outcome.baked {
@@ -5792,6 +5855,11 @@ fn bake_android_yaml_documents_incremental_inner(
             }
             replaced.insert(item.old_pack, item.new_pack);
             baked_assets += 1;
+        } else if let Some((pack_path, cache_path, src_bytes, out_bytes)) = outcome.compacted {
+            staged_asset_sources.insert(pack_path, cache_path);
+            compacted_lighting_count += 1;
+            compacted_lighting_src_bytes += src_bytes;
+            compacted_lighting_out_bytes += out_bytes;
         }
     }
     for ids in unbaked_class_ids {
@@ -5802,6 +5870,13 @@ fn bake_android_yaml_documents_incremental_inner(
         println!(
             "Baked {baked_scenes} scene(s) and {baked_assets} YAML asset(s) into Android .udoc binaries ({} cached)",
             cached_hits.load(Ordering::Relaxed)
+        );
+    }
+    if compacted_lighting_count > 0 {
+        let src_mb = compacted_lighting_src_bytes as f64 / (1024.0 * 1024.0);
+        let out_mb = compacted_lighting_out_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "Compacted {compacted_lighting_count} Android lighting data asset(s) to ULGD ({src_mb:.2} MB -> {out_mb:.2} MB)"
         );
     }
     Ok(all_class_ids)
@@ -15038,5 +15113,195 @@ mod tests {
         assert_eq!(iccp_dec.format, UtexFormat::Rgba8);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bake_android_yaml_documents_compacts_binary_and_yaml_lighting_data_to_ulgd_and_caches() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_ulgd_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes/RoomTurned")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Scenes/YamlScene")).unwrap();
+        fs::create_dir_all(dir.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let rt_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/realtimegi/Assets/Scenes/RoomTurned/LightingData.asset");
+        let rt_raw = fs::read(&rt_fixture).unwrap();
+        let bin_path = dir.join("Assets/Scenes/RoomTurned/LightingData.asset");
+        let sa_path = dir.join("Assets/StreamingAssets/LightingData.asset");
+        fs::write(&bin_path, &rt_raw).unwrap();
+        fs::write(&sa_path, &rt_raw).unwrap();
+
+        let mut sh_lines = String::new();
+        for k in 0..27 {
+            sh_lines.push_str(&format!("    sh[{k:2}]: {}\n", (k as f32) * 0.05));
+        }
+        let yaml_lighting = format!(
+            "%YAML 1.1\n\
+%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1120 &112000000\n\
+LightingDataAsset:\n\
+{ind}m_Name: YamlBaked\n\
+{ind}m_LightmapsMode: 1\n\
+{ind}m_BakedAmbientProbeInLinear:\n\
+{sh_lines}\
+{ind}m_EnlightenData: {}\n",
+            "cd".repeat(16 * 1024),
+            ind = "  "
+        );
+        let yaml_path = dir.join("Assets/Scenes/YamlScene/LightingData.asset");
+        fs::write(&yaml_path, &yaml_lighting).unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let cache_dir = project.unbound_dir().join("android-build/cache");
+
+        let run_once = || {
+            let mut packed_scenes = Vec::new();
+            let mut packed_assets = vec![
+                "assets/Assets/Scenes/RoomTurned/LightingData.asset".to_string(),
+                "assets/Assets/Scenes/YamlScene/LightingData.asset".to_string(),
+                "assets/Assets/StreamingAssets/LightingData.asset".to_string(),
+            ];
+            let mut asset_index = vec![
+                PackedAssetEntry {
+                    guid: "11111111111111111111111111111111".into(),
+                    unity_path: "Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                    pack_path: "assets/Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+                PackedAssetEntry {
+                    guid: "22222222222222222222222222222222".into(),
+                    unity_path: "Assets/Scenes/YamlScene/LightingData.asset".into(),
+                    pack_path: "assets/Assets/Scenes/YamlScene/LightingData.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 112_000_000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+                PackedAssetEntry {
+                    guid: "33333333333333333333333333333333".into(),
+                    unity_path: "Assets/StreamingAssets/LightingData.asset".into(),
+                    pack_path: "assets/Assets/StreamingAssets/LightingData.asset".into(),
+                    kind: "yaml".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+            ];
+            let mut staged = BTreeMap::new();
+            staged.insert(
+                "assets/Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                bin_path.clone(),
+            );
+            staged.insert(
+                "assets/Assets/Scenes/YamlScene/LightingData.asset".into(),
+                yaml_path.clone(),
+            );
+            staged.insert(
+                "assets/Assets/StreamingAssets/LightingData.asset".into(),
+                sa_path.clone(),
+            );
+            let class_ids = bake_android_yaml_documents_incremental(
+                &asset_db,
+                &cache_dir,
+                &mut packed_scenes,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut staged,
+            )
+            .unwrap();
+            (asset_index, staged, class_ids)
+        };
+
+        // Run 1: clean build compacts both binary and YAML LightingData.asset while keeping
+        // identical pack_paths, and leaves StreamingAssets untouched.
+        let (index_1, staged_1, class_ids_1) = run_once();
+        assert_eq!(
+            index_1[0].pack_path,
+            "assets/Assets/Scenes/RoomTurned/LightingData.asset"
+        );
+        assert_eq!(
+            index_1[1].pack_path,
+            "assets/Assets/Scenes/YamlScene/LightingData.asset"
+        );
+        assert!(class_ids_1.contains(&unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID));
+        assert!(class_ids_1.contains(&unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID));
+
+        let compacted_bin_path = &staged_1["assets/Assets/Scenes/RoomTurned/LightingData.asset"];
+        assert_ne!(compacted_bin_path, &bin_path);
+        let compacted_bin = fs::read(compacted_bin_path).unwrap();
+        assert!(unbound_bundle::lighting::is_ulgd_bytes(&compacted_bin));
+        assert!(
+            compacted_bin.len() * 20 < rt_raw.len(),
+            "expected >95% reduction ({} -> {})",
+            rt_raw.len(),
+            compacted_bin.len()
+        );
+        let raw_json = unbound_bundle::lighting::lighting_data_to_json(
+            &unbound_bundle::lighting::try_read_lighting_data_bytes(&rt_raw, 112_000_000)
+                .unwrap()
+                .unwrap(),
+            "11111111111111111111111111111111",
+            None,
+        )
+        .to_string();
+        let ulgd_json = unbound_bundle::lighting::lighting_data_to_json(
+            &unbound_bundle::lighting::try_read_lighting_data_bytes(&compacted_bin, 112_000_000)
+                .unwrap()
+                .unwrap(),
+            "11111111111111111111111111111111",
+            None,
+        )
+        .to_string();
+        assert_eq!(raw_json, ulgd_json);
+
+        let compacted_yaml_path = &staged_1["assets/Assets/Scenes/YamlScene/LightingData.asset"];
+        assert_ne!(compacted_yaml_path, &yaml_path);
+        let compacted_yaml = fs::read(compacted_yaml_path).unwrap();
+        assert!(unbound_bundle::lighting::is_ulgd_bytes(&compacted_yaml));
+        assert!(compacted_yaml.len() < yaml_lighting.len() / 10);
+
+        // Control: StreamingAssets copy stays untouched.
+        assert_eq!(
+            &staged_1["assets/Assets/StreamingAssets/LightingData.asset"],
+            &sa_path
+        );
+
+        // Run 2: incremental cache hit returns the exact same cached ULGD paths without rewriting.
+        let mtime_bin =
+            android_incremental::mtime_nanos(&fs::metadata(compacted_bin_path).unwrap());
+        let (_index_2, staged_2, class_ids_2) = run_once();
+        assert_eq!(
+            &staged_2["assets/Assets/Scenes/RoomTurned/LightingData.asset"],
+            compacted_bin_path
+        );
+        assert_eq!(
+            &staged_2["assets/Assets/Scenes/YamlScene/LightingData.asset"],
+            compacted_yaml_path
+        );
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(compacted_bin_path).unwrap()),
+            mtime_bin
+        );
+        assert_eq!(class_ids_1, class_ids_2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

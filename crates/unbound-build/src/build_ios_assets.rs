@@ -8,7 +8,10 @@ use crate::ios_incremental::{
     sync_file_from_cache_if_changed, write_bytes_if_changed, write_file_atomic,
     write_str_if_changed,
 };
-use crate::pack::docs::{extract_prefab_root_info, is_lighting_or_probes_doc};
+use crate::pack::docs::{
+    compact_lighting_data_file_cached, extract_prefab_root_info, is_lighting_or_probes_doc,
+    looks_like_lighting_or_probes_asset,
+};
 use crate::pack::mesh_strip::{MeshChannelStripPlan, ModelStripDecision};
 use crate::pack::models::{
     ModelPackOptions, collect_scoped_model_db_entries, encode_imported_model_umesh_with_options,
@@ -31,7 +34,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 8;
 const IOS_UMESH_CACHE_VERSION: u32 = 7;
-const IOS_UDOC_CACHE_VERSION: u32 = 5;
+const IOS_UDOC_CACHE_VERSION: u32 = 6;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1432,10 +1435,27 @@ pub(crate) fn pack_ios_assets_incremental(
                 outcome.packed_kind = Some("yaml");
                 if doc_res.is_lighting_data {
                     let raw_file = raw_out.join(format!("{}.bin", job.guid));
-                    if copy_file_if_changed(&job.path, &raw_file).is_ok() {
+                    let compacted = compact_lighting_data_file_cached(
+                        &job.path,
+                        &doc_cache_dir,
+                        file_hash_memo.get_or_hash(&job.path).as_deref(),
+                    );
+                    let src_for_raw = compacted
+                        .as_ref()
+                        .map(|c| c.path.as_path())
+                        .unwrap_or(job.path.as_path());
+                    if copy_file_if_changed(src_for_raw, &raw_file).is_ok() {
                         outcome.expected_raw_file =
                             Some(PathBuf::from(format!("{}.bin", job.guid)));
                         outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                        if compacted.is_some() {
+                            // Pure LightingData/LightProbes compacted to ULGD: do not also ship a
+                            // bloated `.udoc` copy in the iOS app bundle.
+                            outcome.packed_doc = false;
+                            outcome.expected_doc_file = None;
+                            outcome.doc_rel.clear();
+                            outcome.packed_kind = Some("binary-asset");
+                        }
                     }
                 }
             }
@@ -1464,6 +1484,24 @@ pub(crate) fn pack_ios_assets_incremental(
                 packed_doc: false,
                 doc_cache_hit: false,
             };
+
+            // Fast-path binary SerializedFile or YAML lighting assets (e.g. `LightingData.asset`)
+            // directly into compact `ULGD` raw payloads without emitting a bloated `.udoc` copy.
+            if job.ext == "asset"
+                && looks_like_lighting_or_probes_asset(&job.path)
+                && let Some(compacted) = compact_lighting_data_file_cached(
+                    &job.path,
+                    &doc_cache_dir,
+                    file_hash_memo.get_or_hash(&job.path).as_deref(),
+                )
+            {
+                let raw_file = raw_out.join(format!("{}.bin", job.guid));
+                let _ = copy_file_if_changed(&compacted.path, &raw_file)?;
+                outcome.expected_raw_file = Some(PathBuf::from(format!("{}.bin", job.guid)));
+                outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                outcome.packed_kind = Some("binary-asset");
+                return Ok(YamlJobPhase1::Ready(job, outcome));
+            }
 
             match prepare_cached_yaml_doc(
                 &doc_loader,
@@ -1497,10 +1535,12 @@ pub(crate) fn pack_ios_assets_incremental(
                         && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
                     {
                         // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary
-                        // `LightProbes`) cannot parse as YAML; pack raw bytes so iOS
-                        // `lighting-data` decodes them at runtime.
+                        // `LightProbes`) cannot parse as YAML; compact to `ULGD` when lossless
+                        // and smaller, else pack raw bytes so iOS `lighting-data` decodes them.
                         let raw_file = raw_out.join(format!("{}.bin", job.guid));
-                        let _ = write_bytes_if_changed(&raw_file, &bytes)?;
+                        let compacted = crate::pack::docs::try_compact_lighting_data_asset(&bytes);
+                        let packed_bytes = compacted.as_deref().unwrap_or(&bytes);
+                        let _ = write_bytes_if_changed(&raw_file, packed_bytes)?;
                         outcome.expected_raw_file =
                             Some(PathBuf::from(format!("{}.bin", job.guid)));
                         outcome.raw_rel = format!("raw/{}.bin", job.guid);
@@ -6794,6 +6834,129 @@ InputManager:
             fs::read_to_string(out_a.join("resources.json")).unwrap(),
             fs::read_to_string(out_b.join("resources.json")).unwrap()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pack_ios_assets_compacts_binary_and_yaml_lighting_data_to_ulgd_without_udoc() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-ios-ulgd-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("proj");
+        let out = base.join("out");
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let bin_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/realtimegi/Assets/Scenes/RoomTurned/LightingData.asset");
+        let bin_raw = fs::read(&bin_fixture).unwrap();
+        let bin_guid = "11111111111111111111111111111111";
+        fs::write(root.join("Assets/Scenes/BinLightingData.asset"), &bin_raw).unwrap();
+        fs::write(
+            root.join("Assets/Scenes/BinLightingData.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {bin_guid}\n"),
+        )
+        .unwrap();
+
+        let yaml_guid = "22222222222222222222222222222222";
+        let sh_lines: String = (0..27)
+            .map(|i| format!("    sh[{i:2}]: {:.3}\n", i as f32 * 0.1))
+            .collect();
+        let huge_hex = "ab".repeat(65536);
+        let ind = "  ";
+        let yaml_raw = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1120 &112000000\n\
+             LightingDataAsset:\n\
+             {ind}m_Name: YamlIosLighting\n\
+             {ind}m_LightmapsMode: 1\n\
+             {ind}m_BakedAmbientProbeInLinear:\n\
+             {sh_lines}\
+             {ind}m_EnlightenData: {huge_hex}\n\
+             {ind}m_EnlightenDataVersion: 112\n"
+        );
+        fs::write(root.join("Assets/Scenes/YamlLightingData.asset"), &yaml_raw).unwrap();
+        fs::write(
+            root.join("Assets/Scenes/YamlLightingData.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {yaml_guid}\n"),
+        )
+        .unwrap();
+
+        let scene_guid = "33333333333333333333333333333333";
+        fs::write(
+            root.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!157 &3\nLightmapSettings:\n  m_LightingDataAsset: {{fileID: 112000000, guid: {bin_guid}, type: 2}}\n\
+                 --- !u!114 &4\nMonoBehaviour:\n  extraRef: {{fileID: 112000000, guid: {yaml_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/EditorBuildSettings.asset"),
+            "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&root).unwrap();
+        let _summary = pack_ios_assets(&project, &out).unwrap();
+
+        for (label, guid, raw) in [
+            ("binary", bin_guid, bin_raw.as_slice()),
+            ("yaml", yaml_guid, yaml_raw.as_bytes()),
+        ] {
+            let packed_raw_path = out.join(format!("raw/{guid}.bin"));
+            assert!(
+                packed_raw_path.is_file(),
+                "{label} LightingData must be packed to raw/{guid}.bin"
+            );
+            assert!(
+                !out.join(format!("docs/{guid}.udoc")).exists(),
+                "{label} compacted LightingData must not also ship a bloated docs/{guid}.udoc"
+            );
+            let packed = fs::read(&packed_raw_path).unwrap();
+            assert!(
+                unbound_bundle::lighting::is_ulgd_bytes(&packed),
+                "{label} LightingData must be compacted to ULGD"
+            );
+            assert!(
+                packed.len() < raw.len(),
+                "{label} ULGD ({} B) must be strictly smaller than raw ({} B)",
+                packed.len(),
+                raw.len()
+            );
+
+            let orig_ld = unbound_bundle::lighting::try_read_lighting_data_bytes(raw, 112000000)
+                .unwrap()
+                .unwrap();
+            let ulgd_ld =
+                unbound_bundle::lighting::try_read_lighting_data_bytes(&packed, 112000000)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                unbound_bundle::lighting::lighting_data_to_json(&orig_ld, guid, None),
+                unbound_bundle::lighting::lighting_data_to_json(&ulgd_ld, guid, None),
+                "{label} LightingData JSON must match raw byte-for-byte"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
