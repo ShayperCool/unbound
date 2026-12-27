@@ -20,7 +20,13 @@ pub(crate) fn has_copy_partial_init_tracker_coverage<T>(
     copy_info: &wgt::TexelCopyTextureInfo<T>,
     desc: &wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>>,
 ) -> bool {
-    let target_size = desc.mip_level_size(copy_info.mip_level).unwrap();
+    // Unbound: compressed whole-mip uploads pass physical block-aligned copy sizes
+    // (including for non-block-multiple ASTC mip 0 and small mips of all compressed formats),
+    // which cover the entire mip without needing a prior zero-clear.
+    let target_size = desc
+        .mip_level_size(copy_info.mip_level)
+        .unwrap()
+        .physical_size(desc.format);
     copy_size.width != target_size.width
         || copy_size.height != target_size.height
         || (desc.dimension == wgt::TextureDimension::D3

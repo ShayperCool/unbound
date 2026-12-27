@@ -1506,24 +1506,31 @@ impl Device {
         if desc.format.is_compressed() {
             let (block_width, block_height) = desc.format.block_dimensions();
 
-            if !desc.size.width.is_multiple_of(block_width) {
-                return Err(CreateTextureError::InvalidDimension(
-                    TextureDimensionError::NotMultipleOfBlockWidth {
-                        width: desc.size.width,
-                        block_width,
-                        format: desc.format,
-                    },
-                ));
-            }
+            // Unbound: ASTC natively supports arbitrary texture dimensions on Vulkan, Metal,
+            // and OpenGL ES (including power-of-two textures with 5x5, 6x6, 10x10, and 12x12
+            // block footprints and mipless NPOT sprites); partial edge blocks are handled by
+            // hardware and transfers pad to physical block multiples, clamped to virtual mip
+            // extents by each HAL backend.
+            if !desc.format.is_astc() {
+                if !desc.size.width.is_multiple_of(block_width) {
+                    return Err(CreateTextureError::InvalidDimension(
+                        TextureDimensionError::NotMultipleOfBlockWidth {
+                            width: desc.size.width,
+                            block_width,
+                            format: desc.format,
+                        },
+                    ));
+                }
 
-            if !desc.size.height.is_multiple_of(block_height) {
-                return Err(CreateTextureError::InvalidDimension(
-                    TextureDimensionError::NotMultipleOfBlockHeight {
-                        height: desc.size.height,
-                        block_height,
-                        format: desc.format,
-                    },
-                ));
+                if !desc.size.height.is_multiple_of(block_height) {
+                    return Err(CreateTextureError::InvalidDimension(
+                        TextureDimensionError::NotMultipleOfBlockHeight {
+                            height: desc.size.height,
+                            block_height,
+                            format: desc.format,
+                        },
+                    ));
+                }
             }
 
             if desc.dimension == wgt::TextureDimension::D3 {
@@ -1553,7 +1560,12 @@ impl Device {
         }
 
         {
-            let (mut width_multiple, mut height_multiple) = desc.format.size_multiple_requirement();
+            // Unbound: ASTC textures have no base-dimension block-multiple requirement.
+            let (mut width_multiple, mut height_multiple) = if desc.format.is_astc() {
+                (1, 1)
+            } else {
+                desc.format.size_multiple_requirement()
+            };
 
             if desc.format.is_multi_planar_format() {
                 // TODO(https://github.com/gfx-rs/wgpu/issues/8491): fix
@@ -5820,3 +5832,196 @@ impl Device {
 crate::impl_resource_type!(Device);
 crate::impl_labeled!(Device);
 crate::impl_storage_item!(Device);
+
+#[cfg(all(test, feature = "noop", feature = "wgsl"))]
+mod astc_non_block_multiple_tests {
+    use crate::{
+        global::Global,
+        resource::{CreateTextureError, TextureDimensionError},
+    };
+
+    #[test]
+    fn astc_non_block_multiple_create_and_write_all_mips_succeeds_while_etc2_and_bc_reject() {
+        let global = Global::new(
+            "astc-test",
+            wgt::InstanceDescriptor {
+                backends: wgt::Backends::NOOP,
+                backend_options: wgt::BackendOptions {
+                    noop: wgt::NoopBackendOptions::enabled(),
+                    ..Default::default()
+                },
+                ..wgt::InstanceDescriptor::new_without_display_handle()
+            },
+            None,
+        );
+        let adapter = global
+            .request_adapter(
+                &wgt::RequestAdapterOptions::default(),
+                wgt::Backends::NOOP,
+                None,
+            )
+            .expect("noop adapter");
+        let features = wgt::Features::TEXTURE_COMPRESSION_ASTC
+            | wgt::Features::TEXTURE_COMPRESSION_ASTC_HDR
+            | wgt::Features::TEXTURE_COMPRESSION_ETC2
+            | wgt::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = global
+            .adapter_request_device(
+                adapter,
+                &wgt::DeviceDescriptor {
+                    required_features: features,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .expect("noop device");
+
+        // 1. POT 1024x1024 ASTC 6x6 with full 11-mip chain down to 1x1.
+        let fmt_6x6 = wgt::TextureFormat::Astc {
+            block: wgt::AstcBlock::B6x6,
+            channel: wgt::AstcChannel::Unorm,
+        };
+        let (tex_id, err) = global.device_create_texture(
+            device,
+            &wgt::TextureDescriptor {
+                label: Some("pot-astc-6x6".into()),
+                size: wgt::Extent3d {
+                    width: 1024,
+                    height: 1024,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 11,
+                sample_count: 1,
+                dimension: wgt::TextureDimension::D2,
+                format: fmt_6x6,
+                usage: wgt::TextureUsages::TEXTURE_BINDING | wgt::TextureUsages::COPY_DST,
+                view_formats: alloc::vec::Vec::new(),
+            },
+            None,
+        );
+        assert!(err.is_none(), "1024x1024 ASTC 6x6 creation failed: {err:?}");
+        for level in 0..11u32 {
+            let bw = (1024u32 >> level).max(1).div_ceil(6);
+            let bh = (1024u32 >> level).max(1).div_ceil(6);
+            let data = alloc::vec![0u8; (bw * bh * 16) as usize];
+            global
+                .queue_write_texture(
+                    queue,
+                    &wgt::TexelCopyTextureInfo {
+                        texture: tex_id,
+                        mip_level: level,
+                        origin: wgt::Origin3d::ZERO,
+                        aspect: wgt::TextureAspect::All,
+                    },
+                    &data,
+                    &wgt::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bw * 16),
+                        rows_per_image: Some(bh),
+                    },
+                    &wgt::Extent3d {
+                        width: bw * 6,
+                        height: bh * 6,
+                        depth_or_array_layers: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("ASTC 6x6 write_texture mip {level} failed: {e:?}"));
+        }
+
+        // 2. All non-POT-aligned square ASTC footprints (5x5, 6x6, 10x10, 12x12) LDR + HDR
+        //    at 64x64 and mipless NPOT 37x29.
+        for block in [
+            wgt::AstcBlock::B5x5,
+            wgt::AstcBlock::B6x6,
+            wgt::AstcBlock::B10x10,
+            wgt::AstcBlock::B12x12,
+        ] {
+            for channel in [wgt::AstcChannel::Unorm, wgt::AstcChannel::Hdr] {
+                let format = wgt::TextureFormat::Astc { block, channel };
+                let (block_w, block_h) = format.block_dimensions();
+                for (w, h) in [(64u32, 64u32), (37, 29)] {
+                    let (id, err) = global.device_create_texture(
+                        device,
+                        &wgt::TextureDescriptor {
+                            label: None,
+                            size: wgt::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgt::TextureDimension::D2,
+                            format,
+                            usage: wgt::TextureUsages::TEXTURE_BINDING
+                                | wgt::TextureUsages::COPY_DST,
+                            view_formats: alloc::vec::Vec::new(),
+                        },
+                        None,
+                    );
+                    assert!(err.is_none(), "{format:?} {w}x{h} creation failed: {err:?}");
+                    let bw = w.div_ceil(block_w);
+                    let bh = h.div_ceil(block_h);
+                    let data = alloc::vec![0u8; (bw * bh * 16) as usize];
+                    global
+                        .queue_write_texture(
+                            queue,
+                            &wgt::TexelCopyTextureInfo {
+                                texture: id,
+                                mip_level: 0,
+                                origin: wgt::Origin3d::ZERO,
+                                aspect: wgt::TextureAspect::All,
+                            },
+                            &data,
+                            &wgt::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(bw * 16),
+                                rows_per_image: Some(bh),
+                            },
+                            &wgt::Extent3d {
+                                width: bw * block_w,
+                                height: bh * block_h,
+                                depth_or_array_layers: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{format:?} {w}x{h} write failed: {e:?}"));
+                }
+            }
+        }
+
+        // 3. Negative controls: ETC2 and BC7 must still reject non-block-multiple dimensions.
+        for format in [
+            wgt::TextureFormat::Etc2Rgb8Unorm,
+            wgt::TextureFormat::Bc7RgbaUnorm,
+        ] {
+            let (_, err) = global.device_create_texture(
+                device,
+                &wgt::TextureDescriptor {
+                    label: None,
+                    size: wgt::Extent3d {
+                        width: 37,
+                        height: 29,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgt::TextureDimension::D2,
+                    format,
+                    usage: wgt::TextureUsages::TEXTURE_BINDING | wgt::TextureUsages::COPY_DST,
+                    view_formats: alloc::vec::Vec::new(),
+                },
+                None,
+            );
+            assert!(
+                matches!(
+                    err,
+                    Some(CreateTextureError::InvalidDimension(
+                        TextureDimensionError::NotMultipleOfBlockWidth { .. }
+                    ))
+                ),
+                "{format:?} 37x29 must still be rejected as non-multiple of block width, got {err:?}"
+            );
+        }
+    }
+}

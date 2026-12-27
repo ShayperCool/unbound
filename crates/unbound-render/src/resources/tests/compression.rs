@@ -143,19 +143,25 @@ fn astc_upload_checks_the_actual_footprint_and_channel_feature() {
             bh as i32 * 2,
             feature
         ));
-        assert!(!can_upload_blocks(
+        // ASTC natively uploads non-block-multiple dimensions (POT 64x64/1024x1024 with 5x5, 6x6,
+        // 10x10, 12x12 footprints and mipless NPOT sprites) when the device supports ASTC.
+        assert!(can_upload_blocks(
             code,
             bw as i32 * 3 + 1,
             bh as i32 * 2,
             feature
         ));
+        assert!(can_upload_blocks(code, 1024, 1024, feature));
+        assert!(can_upload_blocks(code, 64, 64, feature));
         assert!(!can_upload_blocks(
             code,
             bw as i32 * 3,
             bh as i32 * 2,
             F::TEXTURE_COMPRESSION_BC
         ));
+        assert!(!can_upload_blocks(code, 1024, 1024, F::empty()));
         assert!(!can_upload_blocks(code, 0, bh as i32, feature));
+        assert!(!can_upload_blocks(code, bw as i32, 0, feature));
     }
 }
 
@@ -541,15 +547,21 @@ fn compressed_volumes_decode_every_depth_slice() {
     assert!(!volume_blocks(texture_format::ETC_RGB_DATA, F::all()));
 }
 
-/// Non-block-aligned (NPOT) ETC2 and ASTC packets must NEVER attempt native compressed
+/// Non-block-aligned (NPOT) ETC2 packets must NEVER attempt native compressed
 /// `wgpu::Device::create_texture` upload (`can_upload_blocks == false`), and both
 /// `resolve_block_packet` and `decode_blocks_mobile` must decode them cleanly to exact logical
 /// `(width, height)` RGBA8 regardless of GPU features.
+///
+/// Non-block-multiple ASTC packets (including POT `1024x1024` with `6x6`/`5x5`/`10x10`/`12x12`
+/// footprints and mipless NPOT sprites like `750x1334`) upload natively when the device supports
+/// `TEXTURE_COMPRESSION_ASTC` (`can_upload_blocks == true`, `resolve_block_packet == None`) and
+/// decode cleanly to exact logical `(width, height)` RGBA8 when ASTC is unavailable.
 #[test]
 fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
     use wgpu::Features as F;
     let all_mobile_features = F::TEXTURE_COMPRESSION_ETC2 | F::TEXTURE_COMPRESSION_ASTC;
 
+    // 1. NPOT ETC2 must never pass `can_upload_blocks`, even when ETC2 is advertised.
     for (code, bw, bh, bpb, expected_rgba_fmt, w, h) in [
         (
             texture_format::ETC_RGB_COLOR,
@@ -578,39 +590,10 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
             1337,
             1789,
         ),
-        (
-            texture_format::ASTC_COLOR_FIRST, // 4x4
-            4,
-            4,
-            16,
-            texture_format::SRGB_RGBA8,
-            137,
-            94,
-        ),
-        (
-            texture_format::ASTC_COLOR_FIRST + 2, // 6x6
-            6,
-            6,
-            16,
-            texture_format::SRGB_RGBA8,
-            750,
-            1334,
-        ),
-        (
-            texture_format::ASTC_COLOR_FIRST + 3, // 8x8
-            8,
-            8,
-            16,
-            texture_format::SRGB_RGBA8,
-            137,
-            94,
-        ),
     ] {
-        // Critical wgpu GLES3/Vulkan/Metal safety invariant: NPOT dimensions must NEVER pass
-        // `can_upload_blocks`, even when the device advertises ETC2 + ASTC.
         assert!(
             !can_upload_blocks(code, w as i32, h as i32, all_mobile_features),
-            "NPOT {w}x{h} format code {code} must never pass can_upload_blocks"
+            "NPOT ETC2 {w}x{h} format code {code} must never pass can_upload_blocks"
         );
 
         let block_bytes = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * bpb;
@@ -625,14 +608,87 @@ fn npot_mobile_etc2_and_astc_packets_bypass_native_upload_and_decode_safely() {
             ..owned::Texture::default()
         };
 
-        // Desktop/shared resolver must decode NPOT packets to RGBA8 with exact logical size.
         let resolved = resolve_block_packet(&pkt, all_mobile_features)
-            .expect("NPOT compressed packet must be decoded by resolve_block_packet");
+            .expect("NPOT ETC2 packet must be decoded by resolve_block_packet");
         assert_eq!(resolved.format, expected_rgba_fmt);
         assert_eq!((resolved.width, resolved.height), (w as i32, h as i32));
         assert_eq!(resolved.data.len(), (w as usize) * (h as usize) * 4);
 
-        // Mobile decoder path (used on Android builds without `desktop` feature) must also succeed.
+        let mobile = decode_blocks_mobile(&pkt)
+            .unwrap_or_else(|e| panic!("decode_blocks_mobile failed for code {code} {w}x{h}: {e}"));
+        assert_eq!(mobile.format, expected_rgba_fmt);
+        assert_eq!((mobile.width, mobile.height), (w as i32, h as i32));
+        assert_eq!(mobile.data.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    // 2. Non-block-multiple ASTC (both POT 1024x1024 and NPOT sprites) uploads natively when
+    //    TEXTURE_COMPRESSION_ASTC is present and decodes cleanly to exact logical dimensions
+    //    when ASTC is absent.
+    for (code, bw, bh, expected_rgba_fmt, w, h) in [
+        (
+            texture_format::ASTC_COLOR_FIRST, // 4x4
+            4u32,
+            4u32,
+            texture_format::SRGB_RGBA8,
+            137u32,
+            94u32,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST + 2, // 6x6
+            6,
+            6,
+            texture_format::SRGB_RGBA8,
+            1024,
+            1024,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST + 2, // 6x6
+            6,
+            6,
+            texture_format::SRGB_RGBA8,
+            750,
+            1334,
+        ),
+        (
+            texture_format::ASTC_COLOR_FIRST + 3, // 8x8
+            8,
+            8,
+            texture_format::SRGB_RGBA8,
+            137,
+            94,
+        ),
+    ] {
+        assert!(
+            can_upload_blocks(code, w as i32, h as i32, all_mobile_features),
+            "ASTC {w}x{h} format code {code} must upload natively when ASTC is supported"
+        );
+        assert!(
+            !can_upload_blocks(code, w as i32, h as i32, F::TEXTURE_COMPRESSION_ETC2),
+            "ASTC {w}x{h} format code {code} must fall back to software decode without ASTC"
+        );
+
+        let block_bytes = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * 16;
+        let pkt = owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: code,
+            mip_count: 1,
+            layers: 1,
+            dimension: 2,
+            data: vec![0u8; block_bytes],
+            ..owned::Texture::default()
+        };
+
+        assert!(
+            resolve_block_packet(&pkt, all_mobile_features).is_none(),
+            "ASTC {w}x{h} must stay native when TEXTURE_COMPRESSION_ASTC is supported"
+        );
+        let fallback = resolve_block_packet(&pkt, F::TEXTURE_COMPRESSION_ETC2)
+            .expect("ASTC packet must software-decode when TEXTURE_COMPRESSION_ASTC is absent");
+        assert_eq!(fallback.format, expected_rgba_fmt);
+        assert_eq!((fallback.width, fallback.height), (w as i32, h as i32));
+        assert_eq!(fallback.data.len(), (w as usize) * (h as usize) * 4);
+
         let mobile = decode_blocks_mobile(&pkt)
             .unwrap_or_else(|e| panic!("decode_blocks_mobile failed for code {code} {w}x{h}: {e}"));
         assert_eq!(mobile.format, expected_rgba_fmt);
@@ -737,8 +793,10 @@ fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
                 "ASTC {side}x{side} aligned software decode MAE too high: {mae:.2}"
             );
 
-            // 2. POT 64x64 and NPOT 37x29: non-block-aligned dimensions must decode cleanly on
-            //    both desktop and mobile fallback paths with exact logical dimensions and low MAE.
+            // 2. POT 64x64 (not divisible by 5, 6, 10, 12) and NPOT 37x29: MUST upload natively
+            //    to GPU VRAM when TEXTURE_COMPRESSION_ASTC is supported (`can_upload_blocks == true`,
+            //    `resolve_block_packet == None`), and decode cleanly on software fallback paths
+            //    when ASTC is absent.
             for &(w, h) in &[(64u32, 64u32), (37, 29)] {
                 let src = build_rgba(w, h);
                 let blocks = unbound_assets::texture::compress_astc_rgba(&src, w, h, side, 50)
@@ -753,14 +811,25 @@ fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
                     data: blocks,
                     ..owned::Texture::default()
                 };
-                if w % side != 0 || h % side != 0 {
-                    assert!(!can_upload_blocks(code, w as i32, h as i32, astc_ldr));
-                    let dec = resolve_block_packet(&pkt, astc_ldr)
-                        .expect("non-multiple ASTC must software-decode cleanly");
-                    assert_eq!(dec.format, expected_rgba_fmt);
-                    assert_eq!((dec.width, dec.height), (w as i32, h as i32));
-                    assert_eq!(dec.data.len(), src.len());
-                }
+                assert!(
+                    can_upload_blocks(code, w as i32, h as i32, astc_ldr),
+                    "ASTC {side}x{side} {w}x{h} must upload natively when GPU supports ASTC"
+                );
+                assert!(
+                    resolve_block_packet(&pkt, astc_ldr).is_none(),
+                    "ASTC {side}x{side} {w}x{h} must not software-decode when GPU supports ASTC"
+                );
+                assert!(!can_upload_blocks(
+                    code,
+                    w as i32,
+                    h as i32,
+                    wgpu::Features::empty()
+                ));
+                let dec = resolve_block_packet(&pkt, wgpu::Features::empty())
+                    .expect("ASTC must software-decode cleanly when GPU lacks ASTC");
+                assert_eq!(dec.format, expected_rgba_fmt);
+                assert_eq!((dec.width, dec.height), (w as i32, h as i32));
+                assert_eq!(dec.data.len(), src.len());
                 let mob = decode_blocks_mobile(&pkt)
                     .unwrap_or_else(|e| panic!("mobile decode ASTC {side}x{side} {w}x{h}: {e}"));
                 assert_eq!(mob.format, expected_rgba_fmt);
@@ -779,39 +848,42 @@ fn astc_all_six_footprints_hardware_and_software_fallback_decode_cleanly() {
             }
         }
 
-        // 3. HDR ASTC software fallback preserves unclamped radiance > 1.0 in RGBA_HALF.
+        // 3. HDR ASTC native upload (including POT 64x64 non-multiple footprints) + software
+        //    fallback preserving unclamped radiance > 1.0 in RGBA_HALF.
         let hdr_code = texture_format::ASTC_HDR_FIRST + idx as i32;
-        let (hw, hh) = (side * 2, side * 2);
-        let mut hdr_f32 = Vec::with_capacity((hw * hh * 16) as usize);
-        for _ in 0..(hw * hh) {
-            for ch in [2.5f32, 0.75, 4.0, 1.0] {
-                hdr_f32.extend_from_slice(&ch.to_le_bytes());
+        for &(hw, hh) in &[(side * 2, side * 2), (64u32, 64u32)] {
+            let mut hdr_f32 = Vec::with_capacity((hw * hh * 16) as usize);
+            for _ in 0..(hw * hh) {
+                for ch in [2.5f32, 0.75, 4.0, 1.0] {
+                    hdr_f32.extend_from_slice(&ch.to_le_bytes());
+                }
             }
+            let hdr_blocks =
+                unbound_assets::texture::compress_astc_hdr_rgba_f32(&hdr_f32, hw, hh, side, 50)
+                    .expect("encode HDR ASTC blocks");
+            let hdr_pkt = owned::Texture {
+                width: hw as i32,
+                height: hh as i32,
+                format: hdr_code,
+                mip_count: 1,
+                layers: 1,
+                dimension: 2,
+                data: hdr_blocks,
+                ..owned::Texture::default()
+            };
+            assert!(can_upload_blocks(hdr_code, hw as i32, hh as i32, astc_hdr));
+            assert!(resolve_block_packet(&hdr_pkt, astc_hdr).is_none());
+            assert!(!can_upload_blocks(hdr_code, hw as i32, hh as i32, astc_ldr));
+            let hdr_mob = decode_blocks_mobile(&hdr_pkt)
+                .unwrap_or_else(|e| panic!("mobile decode HDR ASTC {side}x{side} {hw}x{hh}: {e}"));
+            assert_eq!(hdr_mob.format, texture_format::RGBA_HALF);
+            assert_eq!(hdr_mob.data.len(), hdr_f32.len());
+            let r0 = f32::from_le_bytes(hdr_mob.data[0..4].try_into().unwrap());
+            let b0 = f32::from_le_bytes(hdr_mob.data[8..12].try_into().unwrap());
+            assert!(
+                (r0 - 2.5).abs() < 0.2 && (b0 - 4.0).abs() < 0.3,
+                "HDR ASTC {side}x{side} {hw}x{hh} fallback must preserve radiance > 1.0, got r={r0}, b={b0}"
+            );
         }
-        let hdr_blocks =
-            unbound_assets::texture::compress_astc_hdr_rgba_f32(&hdr_f32, hw, hh, side, 50)
-                .expect("encode HDR ASTC blocks");
-        let hdr_pkt = owned::Texture {
-            width: hw as i32,
-            height: hh as i32,
-            format: hdr_code,
-            mip_count: 1,
-            layers: 1,
-            dimension: 2,
-            data: hdr_blocks,
-            ..owned::Texture::default()
-        };
-        assert!(can_upload_blocks(hdr_code, hw as i32, hh as i32, astc_hdr));
-        assert!(!can_upload_blocks(hdr_code, hw as i32, hh as i32, astc_ldr));
-        let hdr_mob = decode_blocks_mobile(&hdr_pkt)
-            .unwrap_or_else(|e| panic!("mobile decode HDR ASTC {side}x{side}: {e}"));
-        assert_eq!(hdr_mob.format, texture_format::RGBA_HALF);
-        assert_eq!(hdr_mob.data.len(), hdr_f32.len());
-        let r0 = f32::from_le_bytes(hdr_mob.data[0..4].try_into().unwrap());
-        let b0 = f32::from_le_bytes(hdr_mob.data[8..12].try_into().unwrap());
-        assert!(
-            (r0 - 2.5).abs() < 0.2 && (b0 - 4.0).abs() < 0.3,
-            "HDR ASTC {side}x{side} fallback must preserve radiance > 1.0, got r={r0}, b={b0}"
-        );
     }
 }

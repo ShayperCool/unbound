@@ -337,14 +337,19 @@ pub fn block_format(code: i32) -> Option<wgpu::TextureFormat> {
 }
 
 /// Whether native blocks can retain their logical dimensions on this device.
+///
+/// ASTC natively supports arbitrary positive texture dimensions on Vulkan, Metal, and OpenGL ES
+/// (including POT sizes like 64x64 / 1024x1024 with 5x5, 6x6, 10x10, and 12x12 block footprints,
+/// as well as mipless NPOT sprites), while BCn and ETC2 still require block-aligned dimensions.
 pub fn can_upload_blocks(code: i32, width: i32, height: i32, features: wgpu::Features) -> bool {
     block_format(code).is_some_and(|format| {
-        let (bw, bh) = format.block_dimensions();
-        width > 0
-            && height > 0
-            && width % bw as i32 == 0
-            && height % bh as i32 == 0
-            && features.contains(format.required_features())
+        let aligned = if format.is_astc() {
+            true
+        } else {
+            let (bw, bh) = format.block_dimensions();
+            width % bw as i32 == 0 && height % bh as i32 == 0
+        };
+        width > 0 && height > 0 && aligned && features.contains(format.required_features())
     })
 }
 

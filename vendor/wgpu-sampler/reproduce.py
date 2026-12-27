@@ -79,5 +79,7 @@ PATCHES.append('native-metal-lib-disk-cache.patch')
 PATCHES.append('native-metal-pso-flush-and-lib-optin.patch')
 # Probe OpenGL ES TEXTURE_2D_MULTISAMPLE FBO completeness before advertising MSAA sample counts.
 PATCHES.append('gles-msaa-texture-fbo-probe.patch')
+# Allow arbitrary positive dimensions on ASTC textures and treat physical block-padded whole-mip copies as full init coverage.
+PATCHES.append('native-astc-non-block-multiple.patch')
 
 if __name__ == '__main__': main()

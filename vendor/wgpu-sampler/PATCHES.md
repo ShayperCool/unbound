@@ -663,6 +663,27 @@ color and depth/stencil textures (or mixed RBO/texture attachments) and issuing 
     `multisample_texture_mask` so `wgpu` and `SystemInfo.GetRenderTextureSupportedMSAASampleCount`
     only report MSAA sample counts the active GLES driver can actually render into.
 
+## Non-block-multiple ASTC texture dimensions (`native-astc-non-block-multiple.patch`)
+
+WebGPU restricts every compressed texture's base width and height to exact multiples of its block
+footprint, which rejects standard power-of-two textures (e.g. `64x64`, `512x512`, `1024x1024`)
+encoded as `ASTC_5x5`, `ASTC_6x6`, `ASTC_10x10`, or `ASTC_12x12` as well as mipless NPOT ASTC
+sprites, even though Vulkan, Metal, and OpenGL ES natively support arbitrary ASTC dimensions and
+each HAL backend already clamps padded block copies to virtual mip extents.
+
+- `wgpu-core/src/device/resource.rs`:
+  - Skips the base-dimension `block_width`/`block_height` and `size_multiple_requirement` checks
+    for `wgt::TextureFormat::Astc { .. }` while keeping strict block-multiple validation for BCn,
+    ETC2, and multi-planar formats.
+  - Adds a `noop`+`wgsl` unit test verifying `1024x1024` `ASTC_6x6` (full 11-mip chain down to
+    `1x1`), `64x64` and `37x29` `5x5`/`6x6`/`10x10`/`12x12` (LDR + HDR), and negative controls
+    for non-block-multiple ETC2/BC7.
+- `wgpu-core/src/init_tracker/texture.rs` + `mod.rs`:
+  - Compares `copy_size` against `mip_level_size(..).physical_size(desc.format)` in
+    `has_copy_partial_init_tracker_coverage` so whole-mip physical block uploads do not trigger a
+    redundant zero-fill clear pass before `write_texture`.
+
+
 
 
 

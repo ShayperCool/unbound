@@ -432,4 +432,61 @@ mod test {
         assert_eq!(tracker.uninitialized_ranges.len(), 1);
         assert_eq!(tracker.uninitialized_ranges[0], 0..10);
     }
+
+    #[test]
+    fn astc_non_block_multiple_whole_mip_copy_has_full_init_coverage() {
+        let format = wgt::TextureFormat::Astc {
+            block: wgt::AstcBlock::B6x6,
+            channel: wgt::AstcChannel::Unorm,
+        };
+        let desc = wgt::TextureDescriptor {
+            label: alloc::string::String::from("astc6x6-pot"),
+            size: wgt::Extent3d {
+                width: 1024,
+                height: 1024,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 11,
+            sample_count: 1,
+            dimension: wgt::TextureDimension::D2,
+            format,
+            usage: wgt::TextureUsages::TEXTURE_BINDING | wgt::TextureUsages::COPY_DST,
+            view_formats: Vec::new(),
+        };
+        let (bw, bh) = format.block_dimensions();
+        for level in 0..desc.mip_level_count {
+            let logical_w = (1024u32 >> level).max(1);
+            let logical_h = (1024u32 >> level).max(1);
+            let whole = wgt::Extent3d {
+                width: logical_w.div_ceil(bw) * bw,
+                height: logical_h.div_ceil(bh) * bh,
+                depth_or_array_layers: 1,
+            };
+            let dst = wgt::TexelCopyTextureInfo {
+                texture: (),
+                mip_level: level,
+                origin: wgt::Origin3d::ZERO,
+                aspect: wgt::TextureAspect::All,
+            };
+            assert!(
+                !super::has_copy_partial_init_tracker_coverage(&whole, &dst, &desc),
+                "whole-mip padded ASTC 6x6 copy at mip {level} must have full init coverage"
+            );
+        }
+        // Partial sub-rect on mip 0 must still be detected as partial.
+        let partial = wgt::Extent3d {
+            width: bw * 4,
+            height: bh * 4,
+            depth_or_array_layers: 1,
+        };
+        let dst = wgt::TexelCopyTextureInfo {
+            texture: (),
+            mip_level: 0,
+            origin: wgt::Origin3d::ZERO,
+            aspect: wgt::TextureAspect::All,
+        };
+        assert!(super::has_copy_partial_init_tracker_coverage(
+            &partial, &dst, &desc
+        ));
+    }
 }
