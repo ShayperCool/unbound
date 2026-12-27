@@ -1037,6 +1037,7 @@ pub(crate) fn build_desktop_with_runtime(
             target_name: "Standalone",
             device,
             extra_shader_files,
+            reachable_files: None,
         },
         &tmp_shader_bundle,
     );

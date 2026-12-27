@@ -668,6 +668,7 @@ pub(crate) fn generate_ios_xcode_project(
             target_name: "ios",
             device: unbound_graphics::GraphicsDevice::Metal,
             extra_shader_files: Vec::new(),
+            reachable_files: None,
         },
         &shader_stage_path,
     )?;

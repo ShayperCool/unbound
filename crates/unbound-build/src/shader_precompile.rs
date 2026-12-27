@@ -35,6 +35,13 @@ pub struct PrecompileTarget {
     pub device: GraphicsDevice,
     /// Optional explicit list of `.shader` / `.shadergraph` paths discovered for this build.
     pub extra_shader_files: Vec<PathBuf>,
+    /// Optional reachable project/package asset files computed by asset discovery (enabled build
+    /// scenes, `Resources/`, `StreamingAssets/`, `ProjectSettings/`, transitive refs). When `Some`,
+    /// shader and material selection is restricted to reachable assets plus `GraphicsSettings`
+    /// (`m_AlwaysIncludedShaders` / `m_PreloadedShaders`), Addressables groups/catalogs,
+    /// `Resources/` shaders, static `Shader.Find` literals, and active-pipeline essentials. When
+    /// `None`, falls back to unfiltered scanning of all project shaders and materials.
+    pub reachable_files: Option<BTreeSet<PathBuf>>,
 }
 
 /// Summary metrics returned by [`precompile_project_shaders`].
@@ -47,8 +54,8 @@ pub struct PrecompileSummary {
     pub from_cache: bool,
 }
 
-/// Built-in shaders always included when present in the scanned Unity / package shader roots.
-const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
+/// Engine, UI, Sprite, TMP, Blit, and Skybox shaders needed across both Built-in RP and URP.
+const ESSENTIAL_COMMON_SHADERS: &[&str] = &[
     "Hidden/InternalErrorShader",
     "Hidden/InternalClear",
     "Hidden/Internal-Colored",
@@ -56,10 +63,6 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Hidden/BlitCopy",
     "Hidden/BlitCopyDepth",
     "Hidden/BlitCopyWithDepth",
-    "Hidden/Internal-ScreenSpaceShadows",
-    "Hidden/Internal-DepthNormalsTexture",
-    "Hidden/Internal-DeferredShading",
-    "Hidden/Internal-DeferredReflections",
     "Hidden/Internal-GUITexture",
     "Hidden/Internal-GUITextureClip",
     "Hidden/Internal-GUITextureClipText",
@@ -73,23 +76,38 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Hidden/CubeBlend",
     "Hidden/CubeBlur",
     "Hidden/CubeCopy",
-    "Standard",
-    "Standard (Specular setup)",
     "Unlit/Texture",
     "Unlit/Color",
-    "Unlit/Transparent",
-    "Unlit/Transparent Cutout",
     "Sprites/Default",
-    "Sprites/Diffuse",
     "Sprites/Mask",
     "UI/Default",
     "UI/DefaultETC1",
     "UI/Default Font",
-    "UI/Lit/Transparent",
     "Skybox/Procedural",
     "Skybox/6 Sided",
     "Skybox/Cubemap",
     "Skybox/Panoramic",
+    "TextMeshPro/Distance Field",
+    "TextMeshPro/Mobile/Distance Field",
+    "TextMeshPro/Bitmap",
+    "TextMeshPro/Mobile/Bitmap",
+    "TextMeshPro/Sprite",
+];
+
+/// Built-in RP shaders injected only when Built-in RP is active (`active_pipeline != "UniversalPipeline"`),
+/// or when explicitly referenced by a reachable material, asset, `GraphicsSettings`, Addressables,
+/// or `Shader.Find`.
+const ESSENTIAL_BUILTIN_ONLY_SHADERS: &[&str] = &[
+    "Hidden/Internal-ScreenSpaceShadows",
+    "Hidden/Internal-DepthNormalsTexture",
+    "Hidden/Internal-DeferredShading",
+    "Hidden/Internal-DeferredReflections",
+    "Standard",
+    "Standard (Specular setup)",
+    "Unlit/Transparent",
+    "Unlit/Transparent Cutout",
+    "Sprites/Diffuse",
+    "UI/Lit/Transparent",
     "Particles/Standard Unlit",
     "Particles/Standard Surface",
     "Mobile/Particles/Additive",
@@ -102,59 +120,46 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Legacy Shaders/Specular",
     "Legacy Shaders/Bumped Diffuse",
     "Legacy Shaders/VertexLit",
-    "TextMeshPro/Distance Field",
-    "TextMeshPro/Mobile/Distance Field",
-    "TextMeshPro/Bitmap",
-    "TextMeshPro/Mobile/Bitmap",
-    "TextMeshPro/Sprite",
 ];
 
-/// URP shaders included automatically whenever `com.unity.render-pipelines.universal` is installed.
-const ESSENTIAL_URP_SHADERS: &[&str] = &[
+/// Core URP runtime shaders always required when URP is the active render pipeline.
+const ESSENTIAL_URP_CORE_SHADERS: &[&str] = &[
     "Universal Render Pipeline/Lit",
     "Universal Render Pipeline/Simple Lit",
-    "Universal Render Pipeline/Complex Lit",
-    "Universal Render Pipeline/Baked Lit",
     "Universal Render Pipeline/Unlit",
-    "Universal Render Pipeline/Terrain/Lit",
     "Universal Render Pipeline/Particles/Unlit",
-    "Universal Render Pipeline/Particles/Lit",
-    "Universal Render Pipeline/Particles/Simple Lit",
-    "Universal Render Pipeline/2D/Sprite-Lit-Default",
-    "Universal Render Pipeline/2D/Sprite-Unlit-Default",
-    "Universal Render Pipeline/2D/Sprite-Mask",
     "Hidden/CoreSRP/CoreCopy",
     "Hidden/Core/FallbackError",
     "Hidden/Core/Blit",
     "Hidden/Universal/CoreBlit",
     "Hidden/Universal/CoreBlitColorAndDepth",
-    "Hidden/Universal/BlitHDROverlay",
     "Hidden/Universal/FallbackError",
     "Hidden/Universal Render Pipeline/Blit",
     "Hidden/Universal Render Pipeline/CopyColor",
     "Hidden/Universal Render Pipeline/CopyDepth",
     "Hidden/Universal Render Pipeline/Sampling",
     "Hidden/Universal Render Pipeline/Scaling Setup",
-    "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
-    "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
-    "Hidden/Universal Render Pipeline/StencilDeferred",
-    "Hidden/Universal Render Pipeline/FinalPost",
-    "Hidden/Universal Render Pipeline/UberPost",
-    "Hidden/Universal Render Pipeline/Bloom",
-    "Hidden/Universal Render Pipeline/GaussianDepthOfField",
-    "Hidden/Universal Render Pipeline/BokehDepthOfField",
-    "Hidden/Universal Render Pipeline/PaniniProjection",
-    "Hidden/Universal Render Pipeline/CameraMotionBlur",
-    "Hidden/Universal Render Pipeline/SubpixelMorphologicalAntialiasing",
-    "Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling",
-    "Hidden/Universal Render Pipeline/TemporalAA",
-    "Hidden/Universal Render Pipeline/LensFlareScreenSpace",
-    "Hidden/Universal Render Pipeline/LensFlareDataDriven",
-    "Hidden/Universal Render Pipeline/LutBuilderLdr",
-    "Hidden/Universal Render Pipeline/LutBuilderHdr",
-    "Hidden/Universal Render Pipeline/Stop NaN",
     "Hidden/Universal Render Pipeline/FallbackError",
     "Hidden/Universal Render Pipeline/MaterialError",
+];
+
+/// Feature-gated URP Deferred rendering shaders.
+const ESSENTIAL_URP_DEFERRED_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/StencilDeferred"];
+
+/// Feature-gated URP SSAO shaders.
+const ESSENTIAL_URP_SSAO_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion"];
+
+/// Feature-gated URP screen-space shadow collector shader.
+const ESSENTIAL_URP_SCREEN_SPACE_SHADOWS_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/ScreenSpaceShadows"];
+
+/// Feature-gated URP 2D Renderer shaders.
+const ESSENTIAL_URP_2D_SHADERS: &[&str] = &[
+    "Universal Render Pipeline/2D/Sprite-Lit-Default",
+    "Universal Render Pipeline/2D/Sprite-Unlit-Default",
+    "Universal Render Pipeline/2D/Sprite-Mask",
     "Hidden/Light2D",
     "Hidden/ShadowProjected2D",
     "Hidden/Shadow2DShadowGeometry",
@@ -162,6 +167,47 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
     "Hidden/Shadow2DUnshadowGeometry",
     "Hidden/Shadow2DUnshadowSprite",
 ];
+
+/// Feature-gated URP Terrain shader (dependencies pull in AddPass/BaseMap shaders automatically).
+const ESSENTIAL_URP_TERRAIN_SHADERS: &[&str] = &["Universal Render Pipeline/Terrain/Lit"];
+
+/// Feature-gated URP HDR overlay blit shader.
+const ESSENTIAL_URP_HDR_SHADERS: &[&str] = &["Hidden/Universal/BlitHDROverlay"];
+
+/// Feature-gated URP HDR color grading LUT builder shader.
+const ESSENTIAL_URP_HDR_POST_SHADERS: &[&str] = &["Hidden/Universal Render Pipeline/LutBuilderHdr"];
+
+/// Feature-gated URP Post-Processing stack shaders.
+const ESSENTIAL_URP_POST_SHADERS: &[&str] = &[
+    "Hidden/Universal Render Pipeline/FinalPost",
+    "Hidden/Universal Render Pipeline/UberPost",
+    "Hidden/Universal Render Pipeline/Bloom",
+    "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+    "Hidden/Universal Render Pipeline/BokehDepthOfField",
+    "Hidden/Universal Render Pipeline/PaniniProjection",
+    "Hidden/Universal Render Pipeline/CameraMotionBlur",
+    "Hidden/Universal Render Pipeline/LutBuilderLdr",
+    "Hidden/Universal Render Pipeline/Stop NaN",
+];
+
+/// Feature-gated URP SMAA anti-aliasing shader.
+const ESSENTIAL_URP_SMAA_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/SubpixelMorphologicalAntialiasing"];
+
+/// Feature-gated URP Temporal AA shader.
+const ESSENTIAL_URP_TAA_SHADERS: &[&str] = &["Hidden/Universal Render Pipeline/TemporalAA"];
+
+/// Feature-gated URP FSR/EASU upscaling shader.
+const ESSENTIAL_URP_EASU_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling"];
+
+/// Feature-gated URP screen-space lens flare shader.
+const ESSENTIAL_URP_LENS_FLARE_SS_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/LensFlareScreenSpace"];
+
+/// Feature-gated URP data-driven lens flare shader.
+const ESSENTIAL_URP_LENS_FLARE_DD_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/LensFlareDataDriven"];
 
 /// Post-Processing Stack v2 shaders included automatically whenever `com.unity.postprocessing`
 /// is installed (referenced from `PostProcessResources.asset` outside any `Resources/` folder).
@@ -186,54 +232,285 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
     "Hidden/PostProcessing/TemporalAntialiasing",
 ];
 
+/// Collects the essential shaders for the active render pipeline and detected URP feature profile.
+fn collect_essential_shaders(
+    active_pipeline: &str,
+    has_urp: bool,
+    has_postprocessing: bool,
+    urp_profile: UrpPrecompileProfile,
+) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::with_capacity(64);
+    out.extend_from_slice(ESSENTIAL_COMMON_SHADERS);
+    if active_pipeline != "UniversalPipeline" {
+        out.extend_from_slice(ESSENTIAL_BUILTIN_ONLY_SHADERS);
+    }
+    if has_urp && active_pipeline == "UniversalPipeline" {
+        out.extend_from_slice(ESSENTIAL_URP_CORE_SHADERS);
+        if urp_profile.effective_deferred() {
+            out.extend_from_slice(ESSENTIAL_URP_DEFERRED_SHADERS);
+        }
+        if urp_profile.effective_ssao() {
+            out.extend_from_slice(ESSENTIAL_URP_SSAO_SHADERS);
+        }
+        if urp_profile.effective_main_light_shadows() || urp_profile.screen_space_shadows {
+            out.extend_from_slice(ESSENTIAL_URP_SCREEN_SPACE_SHADOWS_SHADERS);
+        }
+        if urp_profile.effective_is_2d_renderer() {
+            out.extend_from_slice(ESSENTIAL_URP_2D_SHADERS);
+        }
+        if urp_profile.effective_has_terrain() {
+            out.extend_from_slice(ESSENTIAL_URP_TERRAIN_SHADERS);
+        }
+        if urp_profile.effective_supports_hdr() {
+            out.extend_from_slice(ESSENTIAL_URP_HDR_SHADERS);
+        }
+        if urp_profile.effective_has_post_processing() {
+            out.extend_from_slice(ESSENTIAL_URP_POST_SHADERS);
+            if urp_profile.effective_supports_hdr() {
+                out.extend_from_slice(ESSENTIAL_URP_HDR_POST_SHADERS);
+            }
+            if urp_profile.effective_lens_flare_screen_space() {
+                out.extend_from_slice(ESSENTIAL_URP_LENS_FLARE_SS_SHADERS);
+            }
+        } else if urp_profile.effective_needs_final_post() {
+            out.push("Hidden/Universal Render Pipeline/FinalPost");
+        }
+        if urp_profile.effective_has_smaa() {
+            out.extend_from_slice(ESSENTIAL_URP_SMAA_SHADERS);
+        }
+        if urp_profile.effective_has_taa() {
+            out.extend_from_slice(ESSENTIAL_URP_TAA_SHADERS);
+        }
+        if urp_profile.effective_upscaling_fsr() {
+            out.extend_from_slice(ESSENTIAL_URP_EASU_SHADERS);
+        }
+        if urp_profile.effective_lens_flare_data_driven() {
+            out.extend_from_slice(ESSENTIAL_URP_LENS_FLARE_DD_SHADERS);
+        }
+    }
+    if has_postprocessing {
+        out.extend_from_slice(ESSENTIAL_POSTPROCESSING_SHADERS);
+    }
+    out
+}
+
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 36;
+const PRECOMPILE_CACHE_VERSION: u32 = 37;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unbound's `com.unbound.render-pipelines.universal` package.
 const UNBOUND_URP_SSAO_SCRIPT_GUID: &str = "424d9f4c96b84b3d988183c8413bb640";
+/// Script GUID of `Renderer2DData.cs` in Unity's `com.unity.render-pipelines.universal` package.
+const UNITY_URP_RENDERER2D_SCRIPT_GUID: &str = "11145981673336645838492a2d98e247";
+/// Script GUID of `ScreenSpaceShadows.cs` in Unity's `com.unity.render-pipelines.universal` package.
+const UNITY_URP_SCREEN_SPACE_SHADOWS_SCRIPT_GUID: &str = "f710d853a60e49e46958e52d85a98b13";
 
-/// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
-/// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
-/// Forward+, Adaptive Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO,
-/// additional lights & additional light shadows) without unnecessary variant explosion on projects
-/// that do not enable them.
+/// URP render-pipeline, renderer-asset, and scene/material features detected in the project so
+/// standalone precompilation includes the exact runtime shaders & keyword combinations (GPU
+/// Resident Drawer, Forward/Deferred/Forward+, 2D vs 3D renderer, shadows, HDR, MSAA, Adaptive
+/// Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO, additional lights,
+/// fog, lightmaps, terrain, post-processing) without variant explosion for disabled subsystems.
+///
+/// When `parsed == false` (no active URP pipeline/renderer asset could be parsed) or
+/// `scene_signals_scanned == false`, all corresponding `effective_*` queries conservatively
+/// return `true` so no required shader or variant is stripped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct UrpPrecompileProfile {
+    parsed: bool,
     gpu_resident_drawer: bool,
     forward: bool,
     deferred: bool,
     forward_plus: bool,
-    probe_volumes_l1: bool,
-    probe_volumes_l2: bool,
-    reflection_probe_blending: bool,
-    reflection_probe_box_projection: bool,
+    is_2d_renderer: bool,
+    renderer_seen: bool,
+    main_light_shadows: bool,
+    main_light_shadows_seen: bool,
+    soft_shadows: bool,
+    soft_shadows_seen: bool,
     soft_shadows_low: bool,
     soft_shadows_medium: bool,
     soft_shadows_high: bool,
+    supports_hdr: bool,
+    supports_hdr_seen: bool,
+    msaa_samples: u8,
+    render_scale_non_one: bool,
+    probe_volumes_l1: bool,
+    probe_volumes_l2: bool,
+    reflection_probe_blending: bool,
+    reflection_probe_blending_seen: bool,
+    reflection_probe_box_projection: bool,
+    reflection_probe_box_projection_seen: bool,
     ssao: bool,
+    screen_space_shadows: bool,
     additional_lights: bool,
+    additional_lights_vertex: bool,
+    additional_lights_seen: bool,
     additional_light_shadows: bool,
+    additional_light_shadows_seen: bool,
+    upscaling_fsr: bool,
+    upscaling_seen: bool,
+    lens_flare_screen_space: bool,
+    lens_flare_data_driven: bool,
+    lens_flare_seen: bool,
+    scene_signals_scanned: bool,
+    has_fog: bool,
+    has_lightmaps: bool,
+    has_terrain: bool,
+    has_post_processing: bool,
+    has_fxaa: bool,
+    has_smaa: bool,
+    has_taa: bool,
+    has_lens_flare: bool,
 }
 
 impl UrpPrecompileProfile {
+    fn effective_main_light_shadows(&self) -> bool {
+        !self.parsed || !self.main_light_shadows_seen || self.main_light_shadows
+    }
+
+    fn effective_soft_shadows(&self) -> bool {
+        !self.parsed
+            || !self.soft_shadows_seen
+            || self.soft_shadows
+            || self.soft_shadows_low
+            || self.soft_shadows_medium
+            || self.soft_shadows_high
+    }
+
+    fn effective_additional_lights(&self) -> bool {
+        !self.parsed || !self.additional_lights_seen || self.additional_lights
+    }
+
+    fn effective_additional_light_shadows(&self) -> bool {
+        !self.parsed || !self.additional_light_shadows_seen || self.additional_light_shadows
+    }
+
+    fn effective_deferred(&self) -> bool {
+        !self.parsed || !self.renderer_seen || self.deferred
+    }
+
+    fn effective_forward_plus(&self) -> bool {
+        !self.parsed || !self.renderer_seen || self.forward_plus
+    }
+
+    fn effective_is_2d_renderer(&self) -> bool {
+        !self.parsed || !self.renderer_seen || self.is_2d_renderer
+    }
+
+    fn effective_ssao(&self) -> bool {
+        !self.parsed || !self.renderer_seen || self.ssao
+    }
+
+    fn effective_supports_hdr(&self) -> bool {
+        !self.parsed || !self.supports_hdr_seen || self.supports_hdr
+    }
+
+    fn effective_reflection_probe_blending(&self) -> bool {
+        !self.parsed || !self.reflection_probe_blending_seen || self.reflection_probe_blending
+    }
+
+    fn effective_reflection_probe_box_projection(&self) -> bool {
+        !self.parsed
+            || !self.reflection_probe_box_projection_seen
+            || self.reflection_probe_box_projection
+    }
+
+    fn effective_has_fog(&self) -> bool {
+        !self.scene_signals_scanned || self.has_fog
+    }
+
+    fn effective_has_lightmaps(&self) -> bool {
+        !self.scene_signals_scanned || self.has_lightmaps
+    }
+
+    fn effective_has_terrain(&self) -> bool {
+        !self.scene_signals_scanned || self.has_terrain
+    }
+
+    fn effective_has_post_processing(&self) -> bool {
+        !self.scene_signals_scanned || self.has_post_processing
+    }
+
+    fn effective_has_smaa(&self) -> bool {
+        !self.scene_signals_scanned || self.has_smaa
+    }
+
+    fn effective_has_taa(&self) -> bool {
+        !self.scene_signals_scanned || self.has_taa
+    }
+
+    fn effective_needs_final_post(&self) -> bool {
+        self.effective_has_post_processing()
+            || !self.scene_signals_scanned
+            || self.has_fxaa
+            || self.has_smaa
+            || self.has_taa
+            || self.effective_upscaling_fsr()
+            || self.render_scale_non_one
+    }
+
+    fn effective_upscaling_fsr(&self) -> bool {
+        !self.parsed || !self.upscaling_seen || self.upscaling_fsr
+    }
+
+    fn effective_lens_flare_screen_space(&self) -> bool {
+        (!self.parsed || !self.lens_flare_seen || self.lens_flare_screen_space)
+            && self.effective_has_post_processing()
+    }
+
+    fn effective_lens_flare_data_driven(&self) -> bool {
+        (!self.parsed || !self.lens_flare_seen || self.lens_flare_data_driven)
+            && (!self.scene_signals_scanned || self.has_lens_flare)
+    }
+
     fn fold_into(&self, hasher: &mut blake3::Hasher) {
         hasher.update(&[
+            u8::from(self.parsed),
             u8::from(self.gpu_resident_drawer),
             u8::from(self.forward),
             u8::from(self.deferred),
             u8::from(self.forward_plus),
-            u8::from(self.probe_volumes_l1),
-            u8::from(self.probe_volumes_l2),
-            u8::from(self.reflection_probe_blending),
-            u8::from(self.reflection_probe_box_projection),
+            u8::from(self.is_2d_renderer),
+            u8::from(self.renderer_seen),
+            u8::from(self.main_light_shadows),
+            u8::from(self.main_light_shadows_seen),
+            u8::from(self.soft_shadows),
+            u8::from(self.soft_shadows_seen),
             u8::from(self.soft_shadows_low),
             u8::from(self.soft_shadows_medium),
             u8::from(self.soft_shadows_high),
+            u8::from(self.supports_hdr),
+            u8::from(self.supports_hdr_seen),
+            self.msaa_samples,
+            u8::from(self.render_scale_non_one),
+            u8::from(self.probe_volumes_l1),
+            u8::from(self.probe_volumes_l2),
+            u8::from(self.reflection_probe_blending),
+            u8::from(self.reflection_probe_blending_seen),
+            u8::from(self.reflection_probe_box_projection),
+            u8::from(self.reflection_probe_box_projection_seen),
             u8::from(self.ssao),
+            u8::from(self.screen_space_shadows),
             u8::from(self.additional_lights),
+            u8::from(self.additional_lights_vertex),
+            u8::from(self.additional_lights_seen),
             u8::from(self.additional_light_shadows),
+            u8::from(self.additional_light_shadows_seen),
+            u8::from(self.upscaling_fsr),
+            u8::from(self.upscaling_seen),
+            u8::from(self.lens_flare_screen_space),
+            u8::from(self.lens_flare_data_driven),
+            u8::from(self.lens_flare_seen),
+            u8::from(self.scene_signals_scanned),
+            u8::from(self.has_fog),
+            u8::from(self.has_lightmaps),
+            u8::from(self.has_terrain),
+            u8::from(self.has_post_processing),
+            u8::from(self.has_fxaa),
+            u8::from(self.has_smaa),
+            u8::from(self.has_taa),
+            u8::from(self.has_lens_flare),
         ]);
     }
 
@@ -242,44 +519,124 @@ impl UrpPrecompileProfile {
         let mut sh_bands: Option<i32> = None;
         let mut soft_shadows_supported = false;
         let mut soft_shadow_quality: Option<i32> = None;
+        let mut matched_urp_field = false;
         for line in text.lines() {
             let trimmed = line.trim();
             if let Some(val) = trimmed.strip_prefix("m_GPUResidentDrawerMode:") {
+                matched_urp_field = true;
                 if matches!(val.trim(), "1" | "2") {
                     self.gpu_resident_drawer = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_RenderingMode:") {
+                matched_urp_field = true;
+                self.renderer_seen = true;
                 match val.trim() {
                     "0" => self.forward = true,
                     "1" => self.deferred = true,
                     "2" => self.forward_plus = true,
                     _ => {}
                 }
+            } else if let Some(val) = trimmed.strip_prefix("m_RendererType:") {
+                matched_urp_field = true;
+                if val.trim() == "2" {
+                    self.is_2d_renderer = true;
+                    self.renderer_seen = true;
+                }
+            } else if trimmed.starts_with("m_LightBlendStyles:")
+                || trimmed.starts_with("m_MaxLightRenderTextureCount:")
+                || trimmed.starts_with("m_LightRenderTextureScale:")
+                || trimmed.contains(UNITY_URP_RENDERER2D_SCRIPT_GUID)
+            {
+                matched_urp_field = true;
+                self.is_2d_renderer = true;
+                self.renderer_seen = true;
+            } else if trimmed.starts_with("m_RendererFeatures:") {
+                matched_urp_field = true;
+                self.renderer_seen = true;
+            } else if let Some(val) = trimmed.strip_prefix("m_MainLightShadowsSupported:") {
+                matched_urp_field = true;
+                self.main_light_shadows_seen = true;
+                if val.trim() == "1" {
+                    self.main_light_shadows = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_SupportsHDR:") {
+                matched_urp_field = true;
+                self.supports_hdr_seen = true;
+                if val.trim() == "1" {
+                    self.supports_hdr = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_MSAA:") {
+                matched_urp_field = true;
+                if let Ok(samples) = val.trim().parse::<u8>() {
+                    let normalized = if samples == 0 { 1 } else { samples };
+                    self.msaa_samples = self.msaa_samples.max(normalized);
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_RenderScale:") {
+                matched_urp_field = true;
+                if let Ok(scale) = val.trim().parse::<f32>()
+                    && (scale - 1.0).abs() > 1e-4
+                {
+                    self.render_scale_non_one = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_UpscalingFilter:") {
+                matched_urp_field = true;
+                self.upscaling_seen = true;
+                if matches!(val.trim(), "3" | "4") {
+                    self.upscaling_fsr = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_SupportScreenSpaceLensFlare:") {
+                matched_urp_field = true;
+                self.lens_flare_seen = true;
+                if val.trim() == "1" {
+                    self.lens_flare_screen_space = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_SupportDataDrivenLensFlare:") {
+                matched_urp_field = true;
+                self.lens_flare_seen = true;
+                if val.trim() == "1" {
+                    self.lens_flare_data_driven = true;
+                }
             } else if let Some(val) = trimmed.strip_prefix("m_LightProbeSystem:") {
+                matched_urp_field = true;
                 if val.trim() == "1" {
                     has_probe_volumes = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_ProbeVolumeSHBands:") {
+                matched_urp_field = true;
                 sh_bands = val.trim().parse::<i32>().ok();
             } else if let Some(val) = trimmed.strip_prefix("m_ReflectionProbeBlending:") {
+                matched_urp_field = true;
+                self.reflection_probe_blending_seen = true;
                 if val.trim() == "1" {
                     self.reflection_probe_blending = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_ReflectionProbeBoxProjection:") {
+                matched_urp_field = true;
+                self.reflection_probe_box_projection_seen = true;
                 if val.trim() == "1" {
                     self.reflection_probe_box_projection = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_SoftShadowsSupported:") {
+                matched_urp_field = true;
+                self.soft_shadows_seen = true;
                 if val.trim() == "1" {
                     soft_shadows_supported = true;
+                    self.soft_shadows = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_SoftShadowQuality:") {
+                matched_urp_field = true;
                 soft_shadow_quality = val.trim().parse::<i32>().ok();
             } else if let Some(val) = trimmed.strip_prefix("m_AdditionalLightsRenderingMode:") {
-                if val.trim() == "1" {
-                    self.additional_lights = true;
+                matched_urp_field = true;
+                self.additional_lights_seen = true;
+                match val.trim() {
+                    "1" => self.additional_lights = true,
+                    "2" => self.additional_lights_vertex = true,
+                    _ => {}
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_AdditionalLightShadowsSupported:") {
+                matched_urp_field = true;
+                self.additional_light_shadows_seen = true;
                 if val.trim() == "1" {
                     self.additional_light_shadows = true;
                 }
@@ -289,8 +646,17 @@ impl UrpPrecompileProfile {
                 || trimmed.contains(UNBOUND_URP_SSAO_SCRIPT_GUID)
                 || trimmed.starts_with("AOMethod:")
             {
+                matched_urp_field = true;
                 self.ssao = true;
+            } else if (trimmed.starts_with("m_Name:") && trimmed.contains("ScreenSpaceShadows"))
+                || trimmed.contains(UNITY_URP_SCREEN_SPACE_SHADOWS_SCRIPT_GUID)
+            {
+                matched_urp_field = true;
+                self.screen_space_shadows = true;
             }
+        }
+        if matched_urp_field {
+            self.parsed = true;
         }
         if has_probe_volumes {
             match sh_bands {
@@ -477,11 +843,18 @@ enum ScanRootKind<'a> {
 /// built-in shader roots, `CGIncludes/`, and project-root includes.
 struct ProjectShaderScan {
     guid_to_shader_name: HashMap<String, String>,
+    guid_to_shadervariants_path: HashMap<String, PathBuf>,
     material_files: Vec<PathBuf>,
     shader_variant_files: Vec<PathBuf>,
+    scene_files: Vec<PathBuf>,
     urp_asset_guids: HashMap<String, PathBuf>,
     urp_fallback_assets: Vec<PathBuf>,
     wanted_shader_names: BTreeSet<String>,
+    resources_shader_names: BTreeSet<String>,
+    assets_shader_names: BTreeSet<String>,
+    shadergraph_names: BTreeSet<String>,
+    generated_shader_names: BTreeSet<String>,
+    extra_shader_names: BTreeSet<String>,
     include_files: BTreeMap<String, PathBuf>,
     compute_files: Vec<(String, PathBuf, Vec<u8>)>,
 }
@@ -532,11 +905,18 @@ impl ProjectShaderScan {
         has_urp: bool,
     ) -> Self {
         let mut guid_to_shader_name = HashMap::new();
+        let mut guid_to_shadervariants_path = HashMap::new();
         let mut material_files = Vec::new();
         let mut shader_variant_files = Vec::new();
+        let mut scene_files = Vec::new();
         let mut urp_asset_guids = HashMap::new();
         let mut urp_fallback_assets = Vec::new();
         let mut wanted_shader_names = BTreeSet::new();
+        let mut resources_shader_names = BTreeSet::new();
+        let mut assets_shader_names = BTreeSet::new();
+        let mut shadergraph_names = BTreeSet::new();
+        let mut generated_shader_names = BTreeSet::new();
+        let mut extra_shader_names = BTreeSet::new();
         let mut include_files: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut compute_by_key: BTreeMap<String, (PathBuf, Vec<u8>)> = BTreeMap::new();
         let virtual_aliases: HashMap<&str, &str> = project
@@ -588,11 +968,15 @@ impl ProjectShaderScan {
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                 if ext.eq_ignore_ascii_case("shader") {
                     if !matches!(kind, ScanRootKind::CgIncludes) {
-                        let wants_name = match kind {
-                            ScanRootKind::Assets | ScanRootKind::Generated => true,
-                            ScanRootKind::Package(_) => path
+                        let is_resources_shader = match kind {
+                            ScanRootKind::Assets | ScanRootKind::Package(_) => path
                                 .strip_prefix(root)
                                 .is_ok_and(is_package_resources_shader_rel),
+                            _ => false,
+                        };
+                        let wants_name = match kind {
+                            ScanRootKind::Assets | ScanRootKind::Generated => true,
+                            ScanRootKind::Package(_) => is_resources_shader,
                             ScanRootKind::BuiltinShaders | ScanRootKind::CgIncludes => false,
                         };
                         let meta_path = PathBuf::from(format!("{}.meta", path.display()));
@@ -612,6 +996,14 @@ impl ProjectShaderScan {
                                     if wants_name {
                                         wanted_shader_names.insert(name.to_string());
                                     }
+                                    if is_resources_shader {
+                                        resources_shader_names.insert(name.to_string());
+                                    }
+                                    if matches!(kind, ScanRootKind::Assets) {
+                                        assets_shader_names.insert(name.to_string());
+                                    } else if matches!(kind, ScanRootKind::Generated) {
+                                        generated_shader_names.insert(name.to_string());
+                                    }
                                 }
                             }
                         }
@@ -621,24 +1013,55 @@ impl ProjectShaderScan {
                 if ext.eq_ignore_ascii_case("shadergraph") {
                     if !matches!(kind, ScanRootKind::CgIncludes) {
                         let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-                        if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                            && let Some(guid) = extract_meta_guid(&meta_text)
-                            && let Some(name) = declared_shadergraph_name(path)
-                        {
-                            guid_to_shader_name.insert(guid.to_ascii_lowercase(), name);
+                        let is_resources_sg = match kind {
+                            ScanRootKind::Assets | ScanRootKind::Package(_) => path
+                                .strip_prefix(root)
+                                .is_ok_and(is_package_resources_shader_rel),
+                            _ => false,
+                        };
+                        if let Some(name) = declared_shadergraph_name(path) {
+                            shadergraph_names.insert(name.clone());
+                            if is_resources_sg {
+                                resources_shader_names.insert(name.clone());
+                            }
+                            if matches!(kind, ScanRootKind::Assets) {
+                                assets_shader_names.insert(name.clone());
+                            }
+                            if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                                && let Some(guid) = extract_meta_guid(&meta_text)
+                            {
+                                guid_to_shader_name.insert(guid.to_ascii_lowercase(), name);
+                            }
                         }
-                    }
-                    continue;
-                }
-                if ext.eq_ignore_ascii_case("mat") {
-                    if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
-                        material_files.push(path.to_path_buf());
                     }
                     continue;
                 }
                 if ext.eq_ignore_ascii_case("shadervariants") {
                     if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
                         shader_variant_files.push(path.to_path_buf());
+                        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                        if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                            && let Some(guid) = extract_meta_guid(&meta_text)
+                        {
+                            guid_to_shadervariants_path
+                                .insert(guid.to_ascii_lowercase(), path.to_path_buf());
+                        }
+                    }
+                    continue;
+                }
+                if ext.eq_ignore_ascii_case("unity") {
+                    if matches!(kind, ScanRootKind::Assets)
+                        && path
+                            .strip_prefix(root)
+                            .is_ok_and(|rel| !is_compute_excluded_rel(rel))
+                    {
+                        scene_files.push(path.to_path_buf());
+                    }
+                    continue;
+                }
+                if ext.eq_ignore_ascii_case("mat") {
+                    if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
+                        material_files.push(path.to_path_buf());
                     }
                     continue;
                 }
@@ -683,10 +1106,11 @@ impl ProjectShaderScan {
                     }
                     continue;
                 }
-                if has_urp && matches!(kind, ScanRootKind::Assets) {
+                if has_urp && matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
                     if ext.eq_ignore_ascii_case("meta") {
                         maybe_record_urp_asset_guid(path, &mut urp_asset_guids);
-                    } else if ext.eq_ignore_ascii_case("asset")
+                    } else if matches!(kind, ScanRootKind::Assets)
+                        && ext.eq_ignore_ascii_case("asset")
                         && !entry
                             .metadata()
                             .is_ok_and(|m| m.len() > MAX_URP_ASSET_SCAN_BYTES)
@@ -749,17 +1173,25 @@ impl ProjectShaderScan {
                 let text = String::from_utf8_lossy(&bytes);
                 if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
                     wanted_shader_names.insert(name.to_string());
+                    extra_shader_names.insert(name.to_string());
                 }
             }
         }
 
         Self {
             guid_to_shader_name,
+            guid_to_shadervariants_path,
             material_files,
             shader_variant_files,
+            scene_files,
             urp_asset_guids,
             urp_fallback_assets,
             wanted_shader_names,
+            resources_shader_names,
+            assets_shader_names,
+            shadergraph_names,
+            generated_shader_names,
+            extra_shader_names,
             include_files,
             compute_files: compute_by_key
                 .into_iter()
@@ -852,51 +1284,204 @@ pub fn precompile_project_shaders(
     );
     add_compat_shader_guid_aliases(project, &mut scan.guid_to_shader_name);
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
+    // 2b. Resolve Addressables reachability (groups, catalogs, prebuilt bundles) when the caller
+    //     supplied build-scene reachability. If an Addressables group/catalog/bundle cannot be
+    //     parsed cleanly, fall back conservatively to unfiltered scanning so Addressables assets
+    //     never lose a shader.
+    let mut addressables_shader_names: BTreeSet<String> = BTreeSet::new();
+    let effective_reachable: Option<HashSet<PathBuf>> = if let Some(reachable) =
+        target.reachable_files.as_ref()
+    {
+        match collect_addressables_reachability(project) {
+            AddressablesReachability::Resolved {
+                extra_files,
+                extra_shader_names,
+            } => {
+                addressables_shader_names = extra_shader_names;
+                let mut set = HashSet::with_capacity((reachable.len() + extra_files.len()) * 2);
+                for p in reachable.iter().chain(extra_files.iter()) {
+                    insert_normalized_path(&mut set, p);
+                }
+                Some(set)
+            }
+            AddressablesReachability::ConservativeFallback => {
+                tracing::debug!(
+                    "precompile_project_shaders: Addressables fallback active; preserving all project shaders/materials"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let active_material_files: Vec<PathBuf> = match effective_reachable.as_ref() {
+        Some(reachable_set) => scan
+            .material_files
+            .iter()
+            .filter(|p| path_in_normalized_set(reachable_set, p))
+            .cloned()
+            .collect(),
+        None => scan.material_files.clone(),
+    };
     let (mut material_usage, instanced_shaders) = harvest_material_keywords_from_paths(
-        &scan.material_files,
+        &active_material_files,
         &scan.guid_to_shader_name,
         &builtin_file_ids,
     );
-    harvest_shader_variant_collection_keywords(
-        &scan.shader_variant_files,
-        &scan.guid_to_shader_name,
-        &builtin_file_ids,
-        &mut material_usage,
-    );
-    let urp_profile = detect_urp_precompile_profile_from_assets(
+
+    // 2c. Detect URP pipeline/renderer features, scan C# `Shader.Find` literals + dynamic runtime
+    //     signals, scan reachable scenes/prefabs/assets for fog/lightmaps/terrain/post-processing
+    //     + direct shader GUID references, and parse `m_PreloadedShaders` `.shadervariants`.
+    let mut urp_profile = detect_urp_precompile_profile_from_assets(
         project,
         target.target_name,
         has_urp,
         &scan.urp_asset_guids,
         &scan.urp_fallback_assets,
     );
+    let cs_scan = scan_cs_shader_find_and_runtime_signals(project, &scan.assets_shader_names);
+    if cs_scan.has_fog {
+        urp_profile.has_fog = true;
+    }
+    if cs_scan.has_post_processing {
+        urp_profile.has_post_processing = true;
+    }
+    if cs_scan.has_fxaa {
+        urp_profile.has_fxaa = true;
+    }
+    if cs_scan.has_smaa {
+        urp_profile.has_smaa = true;
+    }
+    if cs_scan.has_taa {
+        urp_profile.has_taa = true;
+    }
+    if cs_scan.has_lens_flare {
+        urp_profile.has_lens_flare = true;
+    }
+
+    let mut direct_asset_shader_names: BTreeSet<String> = BTreeSet::new();
+    let mut shadervariants_to_parse: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(reachable_set) = effective_reachable.as_ref() {
+        // Deduplicate raw paths before scanning (effective_reachable may contain both raw and
+        // canonicalized aliases for symlinks like `/var` vs `/private/var`).
+        let mut unique_files: Vec<PathBuf> = target
+            .reachable_files
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect();
+        // Also include any Addressables-discovered files that were added to `reachable_set`.
+        let mut seen_canon: HashSet<PathBuf> = unique_files
+            .iter()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        for p in reachable_set {
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            if seen_canon.insert(canon) {
+                unique_files.push(p.clone());
+            }
+        }
+        scan_reachable_scene_and_asset_signals(
+            &unique_files,
+            &scan.guid_to_shader_name,
+            &mut urp_profile,
+            &mut direct_asset_shader_names,
+            &mut shadervariants_to_parse,
+        );
+    } else {
+        // Unfiltered fallback: still scan project scenes for scene-level URP signals when
+        // Addressables did not force a conservative bypass.
+        if target.reachable_files.is_none() && !scan.scene_files.is_empty() {
+            scan_reachable_scene_and_asset_signals(
+                &scan.scene_files,
+                &scan.guid_to_shader_name,
+                &mut urp_profile,
+                &mut direct_asset_shader_names,
+                &mut shadervariants_to_parse,
+            );
+        }
+    }
+
+    // Parse `GraphicsSettings.asset` `m_PreloadedShaders` and any reachable (or all, when
+    // unfiltered) `.shadervariants` collections, merging both shader names and their preloaded
+    // keyword combinations.
+    if effective_reachable.is_none() {
+        for path in &scan.shader_variant_files {
+            shadervariants_to_parse.insert(path.clone());
+        }
+    }
+    for path in
+        collect_preloaded_shadervariants_paths(&project.root, &scan.guid_to_shadervariants_path)
+    {
+        shadervariants_to_parse.insert(path);
+    }
+    let preloaded_sv_shaders = harvest_shader_variant_collections(
+        &shadervariants_to_parse,
+        &scan.guid_to_shader_name,
+        &builtin_file_ids,
+        &mut material_usage,
+    );
+
+    // Material-driven URP subsystem signals ensure that an explicit Terrain or 2D material keeps
+    // its corresponding URP feature flags enabled even if a scene scan missed a component.
+    for mat_shader in material_usage.keys() {
+        if mat_shader.contains("Terrain") || mat_shader.contains("terrain") {
+            urp_profile.has_terrain = true;
+        }
+        if mat_shader.contains("2D/Sprite-")
+            || mat_shader == "Hidden/Light2D"
+            || mat_shader.starts_with("Hidden/Shadow2D")
+        {
+            urp_profile.is_2d_renderer = true;
+        }
+    }
 
     // 3. Build the closed set of shader names to pack and precompile.
     let mut wanted: BTreeSet<String> = BTreeSet::new();
-    for &name in ESSENTIAL_BUILTIN_SHADERS {
+    for name in
+        collect_essential_shaders(&active_pipeline, has_urp, has_postprocessing, urp_profile)
+    {
         if index.path_of(name).is_some() {
             wanted.insert(name.to_string());
         }
     }
-    if has_urp {
-        for &name in ESSENTIAL_URP_SHADERS {
-            if index.path_of(name).is_some() {
-                wanted.insert(name.to_string());
+    if effective_reachable.is_some() {
+        // Reachability-scoped mode: include `Resources/` shaders, explicitly requested extra
+        // shaders, non-ShaderGraph generated shaders (e.g. VFX outputs for reachable `.vfx`
+        // assets), Addressables shader names, direct asset GUID shader refs, and `Shader.Find`
+        // string literals from C# / plugin DLLs.
+        wanted.extend(scan.resources_shader_names);
+        wanted.extend(scan.extra_shader_names);
+        for gen_name in scan.generated_shader_names {
+            if !scan.shadergraph_names.contains(&gen_name) {
+                wanted.insert(gen_name);
             }
         }
-    }
-    if has_postprocessing {
-        for &name in ESSENTIAL_POSTPROCESSING_SHADERS {
-            if index.path_of(name).is_some() {
-                wanted.insert(name.to_string());
+        for name in addressables_shader_names {
+            if index.path_of(&name).is_some() {
+                wanted.insert(name);
             }
         }
+        for name in direct_asset_shader_names {
+            if index.path_of(&name).is_some() {
+                wanted.insert(name);
+            }
+        }
+    } else {
+        // Unfiltered fallback: include every `.shader` authored under Assets/, under any resolved
+        // package's `Resources/` directory (excluding Editor/Tests/hidden `~` folders), generated
+        // from ShaderGraph, or explicitly discovered.
+        wanted.extend(scan.wanted_shader_names);
     }
-    // Include every `.shader` authored under Assets/, under any resolved package's `Resources/`
-    // directory (excluding Editor/Tests/hidden `~` folders), generated from ShaderGraph, or
-    // explicitly discovered.
-    wanted.extend(scan.wanted_shader_names);
-    // Include every shader listed in ProjectSettings/GraphicsSettings.asset `m_AlwaysIncludedShaders`.
+    // Always include static `Shader.Find("...")` literals discovered in C# / plugin DLLs.
+    for name in cs_scan.shader_find_names {
+        if index.path_of(&name).is_some() {
+            wanted.insert(name);
+        }
+    }
+    // Include every shader listed in ProjectSettings/GraphicsSettings.asset `m_AlwaysIncludedShaders`
+    // and `m_PreloadedShaders` (`.shadervariants` collections).
     for name in
         collect_always_included_shaders(&project.root, &scan.guid_to_shader_name, &builtin_file_ids)
     {
@@ -904,13 +1489,18 @@ pub fn precompile_project_shaders(
             wanted.insert(name);
         }
     }
-    // Include every shader referenced by a project material.
+    for name in preloaded_sv_shaders {
+        if index.path_of(&name).is_some() {
+            wanted.insert(name);
+        }
+    }
+    // Include every shader referenced by a harvested material.
     for name in material_usage.keys() {
         if index.path_of(name).is_some() {
             wanted.insert(name.clone());
         }
     }
-    // Expand transitive `Fallback` and `UsePass` dependencies under both Built-in and active RP.
+    // Expand transitive `Fallback`, `Dependency`, and `UsePass` dependencies under the active RP.
     let closed_shaders =
         expand_shader_closure(&mut index, &wanted, &active_pipeline, target.device, rules);
 
@@ -939,6 +1529,7 @@ pub fn precompile_project_shaders(
         u8::from(linear),
         u8::from(has_urp),
         u8::from(has_postprocessing),
+        u8::from(effective_reachable.is_some()),
     ]);
     urp_profile.fold_into(&mut cache_hasher);
     cache_hasher.update(active_pipeline.as_bytes());
@@ -1168,10 +1759,13 @@ fn build_compile_jobs(
             continue;
         };
 
-        // Select passes under the active pipeline (and built-in fallback if URP is active, since
-        // UI/Sprites/Blit/Skybox shaders have untagged SubShaders).
+        // Select passes under the active pipeline. `ShaderLab::select("UniversalPipeline")`
+        // already matches untagged SubShaders (UI/Sprites/Blit/Skybox), so only fall back to
+        // `""` when the active pipeline matched no passes at all — never compile Built-in
+        // fallback SubShaders when a `UniversalPipeline` SubShader already matched.
+        lab.select(active_pipeline);
         let mut pipelines_to_scan = vec![active_pipeline];
-        if !active_pipeline.is_empty() {
+        if !active_pipeline.is_empty() && lab.passes.is_empty() {
             pipelines_to_scan.push("");
         }
 
@@ -1194,6 +1788,19 @@ fn build_compile_jobs(
                     continue;
                 }
                 let raw_light_mode = pass.states.tags.get("LightMode").cloned();
+                if has_urp && active_pipeline == "UniversalPipeline" && urp_profile.parsed {
+                    let lm_lower = raw_light_mode.as_deref().unwrap_or("").to_ascii_lowercase();
+                    if (lm_lower == "universalgbuffer" && !urp_profile.effective_deferred())
+                        || ((lm_lower == "universal2d" || lm_lower == "normalsrendering")
+                            && !urp_profile.effective_is_2d_renderer())
+                        || (lm_lower == "shadowcaster"
+                            && !urp_profile.effective_main_light_shadows()
+                            && !urp_profile.effective_additional_light_shadows())
+                        || matches!(lm_lower.as_str(), "meta" | "sceneselectionpass" | "picking")
+                    {
+                        continue;
+                    }
+                }
                 let (cg, source, light_mode) = match pass.program.as_ref() {
                     Some(pass_prog) => {
                         let lm = if pass_prog.surface {
@@ -1340,25 +1947,32 @@ fn build_candidate_keyword_sets_with_profile(
     }
 
     let mut dynamic_extras: Vec<&[&str]> = Vec::new();
+    let include_ui_fog = !has_urp || urp_profile.effective_has_fog();
     if is_ui {
-        dynamic_extras.push(&["FOG_LINEAR"]);
+        if include_ui_fog {
+            dynamic_extras.push(&["FOG_LINEAR"]);
+        }
         dynamic_extras.push(&["PIXELSNAP_ON"]);
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT"]);
         dynamic_extras.push(&["UNITY_UI_ALPHACLIP"]);
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP"]);
-        dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "FOG_LINEAR"]);
-        dynamic_extras.push(&["UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
-        dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
+        if include_ui_fog {
+            dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "FOG_LINEAR"]);
+            dynamic_extras.push(&["UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
+            dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
+        }
     }
     if shader_name.starts_with("TextMeshPro/") {
         dynamic_extras.push(&["OUTLINE_ON"]);
         dynamic_extras.push(&["UNDERLAY_ON"]);
         dynamic_extras.push(&["OUTLINE_ON", "UNDERLAY_ON"]);
-        dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON"]);
-        dynamic_extras.push(&["FOG_LINEAR", "UNDERLAY_ON"]);
-        dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON", "UNDERLAY_ON"]);
+        if include_ui_fog {
+            dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON"]);
+            dynamic_extras.push(&["FOG_LINEAR", "UNDERLAY_ON"]);
+            dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON", "UNDERLAY_ON"]);
+        }
     }
-    if mode_lower == "forwardbase" || mode_lower.is_empty() {
+    if mode_lower == "forwardbase" || (mode_lower.is_empty() && !(has_urp && urp_profile.parsed)) {
         dynamic_extras.push(&["SHADOWS_SCREEN"]);
         dynamic_extras.push(&["FOG_LINEAR"]);
         dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_SCREEN"]);
@@ -1425,6 +2039,21 @@ fn build_candidate_keyword_sets_with_profile(
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_EXP2"]);
+    } else if mode_lower.is_empty() && has_urp && urp_profile.parsed {
+        // Untagged passes under a parsed URP profile (UI/Sprites/Blit/Skybox/Unlit) never run
+        // Built-in ForwardBase `DIRECTIONAL`/`SHADOWS_SCREEN`/`LIGHTMAP_SHADOW_MIXING` matrices.
+        if !shader_name.starts_with("Hidden/") && !shader_name.starts_with("Skybox/") {
+            dynamic_extras.push(&["PIXELSNAP_ON"]);
+        }
+        if urp_profile.effective_has_fog() {
+            dynamic_extras.push(&["FOG_LINEAR"]);
+            dynamic_extras.push(&["FOG_EXP"]);
+            dynamic_extras.push(&["FOG_EXP2"]);
+        }
+        if urp_profile.effective_has_lightmaps() {
+            dynamic_extras.push(&["LIGHTMAP_ON"]);
+            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
+        }
     }
     if mode_lower == "forwardadd" {
         dynamic_extras.push(&["POINT"]);
@@ -1437,11 +2066,15 @@ fn build_candidate_keyword_sets_with_profile(
         dynamic_extras.push(&["SPOT", "SHADOWS_DEPTH"]);
     }
     if mode_lower == "shadowcaster" {
-        dynamic_extras.push(&["SHADOWS_DEPTH"]);
-        dynamic_extras.push(&["SHADOWS_CUBE"]);
-        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_DEPTH"]);
-        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_CUBE"]);
-        if has_urp {
+        if !(has_urp && urp_profile.parsed) {
+            dynamic_extras.push(&["SHADOWS_DEPTH"]);
+            dynamic_extras.push(&["SHADOWS_CUBE"]);
+            dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_DEPTH"]);
+            dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_CUBE"]);
+            if has_urp {
+                dynamic_extras.push(&["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
+            }
+        } else if urp_profile.effective_additional_light_shadows() {
             dynamic_extras.push(&["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
         }
     }
@@ -1531,77 +2164,114 @@ fn build_candidate_keyword_sets_with_profile(
         dynamic_extras.push(&["_MAPPING_LATITUDE_LONGITUDE_LAYOUT"]);
     }
     if has_urp {
+        let main_sh = urp_profile.effective_main_light_shadows();
+        let soft_sh = main_sh && urp_profile.effective_soft_shadows();
+        let add_lights = urp_profile.effective_additional_lights();
+        let add_sh = add_lights && urp_profile.effective_additional_light_shadows();
+        let fplus = urp_profile.effective_forward_plus();
+        let ssao = urp_profile.effective_ssao();
+        let refl_blend = urp_profile.effective_reflection_probe_blending();
+        let refl_box = urp_profile.effective_reflection_probe_box_projection();
+        let fog = urp_profile.effective_has_fog();
+        let lm = urp_profile.effective_has_lightmaps();
+        let hdr = urp_profile.effective_supports_hdr();
+
         if shader_name.contains("Blit")
             || shader_name == "Hidden/Universal Render Pipeline/FinalPost"
         {
             dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION"]);
-            dynamic_extras.push(&["BLIT_DECODE_HDR"]);
-            dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION", "BLIT_DECODE_HDR"]);
+            if hdr {
+                dynamic_extras.push(&["BLIT_DECODE_HDR"]);
+                dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION", "BLIT_DECODE_HDR"]);
+            }
         }
         if shader_name == "Hidden/Universal Render Pipeline/StencilDeferred" {
-            for render_pass in [false, true] {
-                for ssao in [false, true] {
-                    let mut append = |kws: &[&str]| {
-                        let mut v: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
-                        if ssao {
-                            v.push("_SCREEN_SPACE_OCCLUSION".to_string());
+            if urp_profile.effective_deferred() {
+                let ssao_opts: &[bool] = if ssao { &[false, true] } else { &[false] };
+                for render_pass in [false, true] {
+                    for &with_ssao in ssao_opts {
+                        let mut append = |kws: &[&str]| {
+                            let mut v: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
+                            if with_ssao {
+                                v.push("_SCREEN_SPACE_OCCLUSION".to_string());
+                            }
+                            if render_pass {
+                                v.push("_RENDER_PASS_ENABLED".to_string());
+                            }
+                            push(v);
+                        };
+                        // Punctual point & spot deferred lighting passes.
+                        if add_lights {
+                            for kind in ["_POINT", "_SPOT"] {
+                                append(&[kind]);
+                                if add_sh {
+                                    append(&[kind, "_ADDITIONAL_LIGHT_SHADOWS"]);
+                                    if urp_profile.effective_soft_shadows() {
+                                        append(&[
+                                            kind,
+                                            "_ADDITIONAL_LIGHT_SHADOWS",
+                                            "_SHADOWS_SOFT",
+                                        ]);
+                                    }
+                                }
+                                if urp_profile.effective_soft_shadows() {
+                                    append(&[kind, "_SHADOWS_SOFT"]);
+                                }
+                            }
                         }
-                        if render_pass {
-                            v.push("_RENDER_PASS_ENABLED".to_string());
-                        }
-                        push(v);
-                    };
-                    // Punctual point & spot deferred lighting passes.
-                    for kind in ["_POINT", "_SPOT"] {
-                        append(&[kind]);
-                        append(&[kind, "_ADDITIONAL_LIGHT_SHADOWS"]);
-                        append(&[kind, "_ADDITIONAL_LIGHT_SHADOWS", "_SHADOWS_SOFT"]);
-                        append(&[kind, "_SHADOWS_SOFT"]);
-                    }
-                    // Directional deferred lighting passes (main & additional, first light & subsequent).
-                    for dir_flags in [
-                        &["_DIRECTIONAL"][..],
-                        &["_DIRECTIONAL", "_DEFERRED_MAIN_LIGHT"],
-                        &["_DIRECTIONAL", "_DEFERRED_FIRST_LIGHT"],
-                        &[
-                            "_DIRECTIONAL",
-                            "_DEFERRED_MAIN_LIGHT",
-                            "_DEFERRED_FIRST_LIGHT",
-                        ],
-                    ] {
-                        append(dir_flags);
-                        for shadow_flags in [
-                            &["_MAIN_LIGHT_SHADOWS"][..],
-                            &["_MAIN_LIGHT_SHADOWS_CASCADE"],
-                            &["_MAIN_LIGHT_SHADOWS", "_SHADOWS_SOFT"],
-                            &["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"],
+                        // Directional deferred lighting passes (main & additional, first light & subsequent).
+                        for dir_flags in [
+                            &["_DIRECTIONAL"][..],
+                            &["_DIRECTIONAL", "_DEFERRED_MAIN_LIGHT"],
+                            &["_DIRECTIONAL", "_DEFERRED_FIRST_LIGHT"],
+                            &[
+                                "_DIRECTIONAL",
+                                "_DEFERRED_MAIN_LIGHT",
+                                "_DEFERRED_FIRST_LIGHT",
+                            ],
                         ] {
-                            let mut combined: Vec<&str> = dir_flags.to_vec();
-                            combined.extend_from_slice(shadow_flags);
-                            append(&combined);
+                            append(dir_flags);
+                            if main_sh {
+                                for shadow_flags in [
+                                    &["_MAIN_LIGHT_SHADOWS"][..],
+                                    &["_MAIN_LIGHT_SHADOWS_CASCADE"],
+                                ] {
+                                    let mut combined: Vec<&str> = dir_flags.to_vec();
+                                    combined.extend_from_slice(shadow_flags);
+                                    append(&combined);
+                                    if soft_sh {
+                                        combined.push("_SHADOWS_SOFT");
+                                        append(&combined);
+                                    }
+                                }
+                            }
+                        }
+                        // ClearStencil / SSAO & Fog passes.
+                        append(&[]);
+                        if fog {
+                            append(&["FOG_LINEAR"]);
+                            append(&["FOG_EXP"]);
+                            append(&["FOG_EXP2"]);
                         }
                     }
-                    // ClearStencil / SSAO & Fog passes.
-                    append(&[]);
-                    append(&["FOG_LINEAR"]);
-                    append(&["FOG_EXP"]);
-                    append(&["FOG_EXP2"]);
                 }
             }
         } else if shader_name == "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion" {
-            for noise in ["_INTERLEAVED_GRADIENT", "_BLUE_NOISE"] {
-                for count in ["_SAMPLE_COUNT_LOW", "_SAMPLE_COUNT_MEDIUM"] {
-                    for source in [
-                        "_SOURCE_DEPTH_LOW",
-                        "_SOURCE_DEPTH_MEDIUM",
-                        "_SOURCE_DEPTH_HIGH",
-                        "_SOURCE_DEPTH_NORMALS",
-                    ] {
-                        push(vec![
-                            noise.to_string(),
-                            count.to_string(),
-                            source.to_string(),
-                        ]);
+            if ssao {
+                for noise in ["_INTERLEAVED_GRADIENT", "_BLUE_NOISE"] {
+                    for count in ["_SAMPLE_COUNT_LOW", "_SAMPLE_COUNT_MEDIUM"] {
+                        for source in [
+                            "_SOURCE_DEPTH_LOW",
+                            "_SOURCE_DEPTH_MEDIUM",
+                            "_SOURCE_DEPTH_HIGH",
+                            "_SOURCE_DEPTH_NORMALS",
+                        ] {
+                            push(vec![
+                                noise.to_string(),
+                                count.to_string(),
+                                source.to_string(),
+                            ]);
+                        }
                     }
                 }
             }
@@ -1611,64 +2281,80 @@ fn build_candidate_keyword_sets_with_profile(
             dynamic_extras.push(&["_TONEMAP_ACES"]);
             dynamic_extras.push(&["_TONEMAP_NEUTRAL"]);
         } else if shader_name == "Hidden/Light2D" {
-            for shape in [
-                "USE_SHAPE_LIGHT_TYPE_0",
-                "USE_SHAPE_LIGHT_TYPE_1",
-                "USE_SHAPE_LIGHT_TYPE_2",
-                "USE_SHAPE_LIGHT_TYPE_3",
-            ] {
-                push(vec![shape.to_string()]);
-                push(vec![shape.to_string(), "USE_ADDITIVE_BLENDING".to_string()]);
-                push(vec![shape.to_string(), "USE_SHADOW_MAP".to_string()]);
+            if urp_profile.effective_is_2d_renderer() {
+                for shape in [
+                    "USE_SHAPE_LIGHT_TYPE_0",
+                    "USE_SHAPE_LIGHT_TYPE_1",
+                    "USE_SHAPE_LIGHT_TYPE_2",
+                    "USE_SHAPE_LIGHT_TYPE_3",
+                ] {
+                    push(vec![shape.to_string()]);
+                    push(vec![shape.to_string(), "USE_ADDITIVE_BLENDING".to_string()]);
+                    push(vec![shape.to_string(), "USE_SHADOW_MAP".to_string()]);
+                    push(vec![
+                        shape.to_string(),
+                        "USE_ADDITIVE_BLENDING".to_string(),
+                        "USE_SHADOW_MAP".to_string(),
+                    ]);
+                    push(vec![shape.to_string(), "USE_NORMAL_MAP".to_string()]);
+                    push(vec![
+                        shape.to_string(),
+                        "USE_ADDITIVE_BLENDING".to_string(),
+                        "USE_NORMAL_MAP".to_string(),
+                    ]);
+                    push(vec![
+                        shape.to_string(),
+                        "USE_ADDITIVE_BLENDING".to_string(),
+                        "USE_NORMAL_MAP".to_string(),
+                        "USE_SHADOW_MAP".to_string(),
+                    ]);
+                    push(vec![
+                        shape.to_string(),
+                        "USE_NORMAL_MAP".to_string(),
+                        "USE_SHADOW_MAP".to_string(),
+                    ]);
+                }
+                push(vec!["USE_VOLUMETRIC".to_string()]);
                 push(vec![
-                    shape.to_string(),
-                    "USE_ADDITIVE_BLENDING".to_string(),
                     "USE_SHADOW_MAP".to_string(),
+                    "USE_VOLUMETRIC".to_string(),
                 ]);
-                push(vec![shape.to_string(), "USE_NORMAL_MAP".to_string()]);
                 push(vec![
-                    shape.to_string(),
-                    "USE_ADDITIVE_BLENDING".to_string(),
                     "USE_NORMAL_MAP".to_string(),
+                    "USE_VOLUMETRIC".to_string(),
                 ]);
                 push(vec![
-                    shape.to_string(),
-                    "USE_ADDITIVE_BLENDING".to_string(),
                     "USE_NORMAL_MAP".to_string(),
                     "USE_SHADOW_MAP".to_string(),
-                ]);
-                push(vec![
-                    shape.to_string(),
-                    "USE_NORMAL_MAP".to_string(),
-                    "USE_SHADOW_MAP".to_string(),
+                    "USE_VOLUMETRIC".to_string(),
                 ]);
             }
-            push(vec!["USE_VOLUMETRIC".to_string()]);
-            push(vec![
-                "USE_SHADOW_MAP".to_string(),
-                "USE_VOLUMETRIC".to_string(),
-            ]);
-            push(vec![
-                "USE_NORMAL_MAP".to_string(),
-                "USE_VOLUMETRIC".to_string(),
-            ]);
-            push(vec![
-                "USE_NORMAL_MAP".to_string(),
-                "USE_SHADOW_MAP".to_string(),
-                "USE_VOLUMETRIC".to_string(),
-            ]);
         } else if shader_name == "Hidden/Universal Render Pipeline/Bloom" {
             dynamic_extras.push(&["_BLOOM_HQ"]);
             dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
             dynamic_extras.push(&["_BLOOM_HQ", "_ENABLE_ALPHA_OUTPUT"]);
         } else if shader_name == "Hidden/Universal Render Pipeline/CopyDepth" {
-            dynamic_extras.push(&["_DEPTH_MSAA_2"]);
-            dynamic_extras.push(&["_DEPTH_MSAA_4"]);
-            dynamic_extras.push(&["_DEPTH_MSAA_8"]);
             dynamic_extras.push(&["_OUTPUT_DEPTH"]);
-            dynamic_extras.push(&["_DEPTH_MSAA_2", "_OUTPUT_DEPTH"]);
-            dynamic_extras.push(&["_DEPTH_MSAA_4", "_OUTPUT_DEPTH"]);
-            dynamic_extras.push(&["_DEPTH_MSAA_8", "_OUTPUT_DEPTH"]);
+            let msaa = urp_profile.msaa_samples;
+            if !urp_profile.parsed || msaa == 0 {
+                dynamic_extras.push(&["_DEPTH_MSAA_2"]);
+                dynamic_extras.push(&["_DEPTH_MSAA_4"]);
+                dynamic_extras.push(&["_DEPTH_MSAA_8"]);
+                dynamic_extras.push(&["_DEPTH_MSAA_2", "_OUTPUT_DEPTH"]);
+                dynamic_extras.push(&["_DEPTH_MSAA_4", "_OUTPUT_DEPTH"]);
+                dynamic_extras.push(&["_DEPTH_MSAA_8", "_OUTPUT_DEPTH"]);
+            } else {
+                if msaa == 2 {
+                    dynamic_extras.push(&["_DEPTH_MSAA_2"]);
+                    dynamic_extras.push(&["_DEPTH_MSAA_2", "_OUTPUT_DEPTH"]);
+                } else if msaa == 4 {
+                    dynamic_extras.push(&["_DEPTH_MSAA_4"]);
+                    dynamic_extras.push(&["_DEPTH_MSAA_4", "_OUTPUT_DEPTH"]);
+                } else if msaa >= 8 {
+                    dynamic_extras.push(&["_DEPTH_MSAA_8"]);
+                    dynamic_extras.push(&["_DEPTH_MSAA_8", "_OUTPUT_DEPTH"]);
+                }
+            }
         } else if shader_name == "Hidden/Universal Render Pipeline/GaussianDepthOfField" {
             dynamic_extras.push(&["_HIGH_QUALITY_SAMPLING"]);
             dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
@@ -1695,251 +2381,308 @@ fn build_candidate_keyword_sets_with_profile(
         {
             dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
         } else if shader_name == "Hidden/Universal Render Pipeline/UberPost" {
-            for bloom in ["", "_BLOOM_LQ", "_BLOOM_HQ"] {
-                for grade in ["", "_HDR_GRADING", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"] {
-                    for distort in ["", "_DISTORTION"] {
-                        for srgb in [
-                            "",
-                            "_LINEAR_TO_SRGB_CONVERSION",
-                            "_USE_FAST_SRGB_LINEAR_CONVERSION",
-                        ] {
-                            let mut v = Vec::new();
-                            for k in [bloom, grade, distort, srgb] {
-                                if !k.is_empty() {
-                                    v.push(k.to_string());
+            if urp_profile.effective_has_post_processing() {
+                let grade_opts: &[&str] = if hdr {
+                    &["", "_HDR_GRADING", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"]
+                } else {
+                    &["", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"]
+                };
+                for bloom in ["", "_BLOOM_LQ", "_BLOOM_HQ"] {
+                    for &grade in grade_opts {
+                        for distort in ["", "_DISTORTION"] {
+                            for srgb in [
+                                "",
+                                "_LINEAR_TO_SRGB_CONVERSION",
+                                "_USE_FAST_SRGB_LINEAR_CONVERSION",
+                            ] {
+                                let mut v = Vec::new();
+                                for k in [bloom, grade, distort, srgb] {
+                                    if !k.is_empty() {
+                                        v.push(k.to_string());
+                                    }
                                 }
+                                push(v);
                             }
-                            push(v);
                         }
                     }
                 }
             }
         }
-        if mode_lower == "universalgbuffer" {
-            dynamic_extras.push(&["_RENDER_PASS_ENABLED"]);
-            dynamic_extras.push(&["_REFLECTION_PROBE_BLENDING"]);
-            dynamic_extras.push(&["_RENDER_PASS_ENABLED", "_REFLECTION_PROBE_BLENDING"]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_RENDER_PASS_ENABLED",
-            ]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_RENDER_PASS_ENABLED",
-            ]);
-            dynamic_extras.push(&["LIGHTMAP_ON"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "_RENDER_PASS_ENABLED"]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_RENDER_PASS_ENABLED",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_RENDER_PASS_ENABLED",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_RENDER_PASS_ENABLED",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "SHADOWS_SHADOWMASK",
-                "_RENDER_PASS_ENABLED",
-            ]);
+        let urp_combo_allowed = |combo: &[&str]| -> bool {
+            for &kw in combo {
+                let ok = match kw {
+                    "_MAIN_LIGHT_SHADOWS" | "_MAIN_LIGHT_SHADOWS_CASCADE" => main_sh,
+                    "_SHADOWS_SOFT" => soft_sh,
+                    "_ADDITIONAL_LIGHTS" => add_lights,
+                    "_ADDITIONAL_LIGHTS_VERTEX" => urp_profile.additional_lights_vertex,
+                    "_ADDITIONAL_LIGHT_SHADOWS" => add_sh,
+                    "_FORWARD_PLUS" => fplus,
+                    "_SCREEN_SPACE_OCCLUSION" => ssao,
+                    "_REFLECTION_PROBE_BLENDING" => refl_blend,
+                    "_REFLECTION_PROBE_BOX_PROJECTION" => refl_box,
+                    "FOG_LINEAR" | "FOG_EXP" | "FOG_EXP2" => fog,
+                    "LIGHTMAP_ON"
+                    | "DIRLIGHTMAP_COMBINED"
+                    | "SHADOWS_SHADOWMASK"
+                    | "LIGHTMAP_SHADOW_MIXING"
+                    | "DYNAMICLIGHTMAP_ON" => lm,
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        };
+        if mode_lower == "universalgbuffer" && urp_profile.effective_deferred() {
+            for combo in [
+                &["_RENDER_PASS_ENABLED"][..],
+                &["_REFLECTION_PROBE_BLENDING"],
+                &["_RENDER_PASS_ENABLED", "_REFLECTION_PROBE_BLENDING"],
+                &[
+                    "_MAIN_LIGHT_SHADOWS",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_RENDER_PASS_ENABLED",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_RENDER_PASS_ENABLED",
+                ],
+                &["LIGHTMAP_ON"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"],
+                &["LIGHTMAP_ON", "_RENDER_PASS_ENABLED"],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_RENDER_PASS_ENABLED",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_RENDER_PASS_ENABLED",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_RENDER_PASS_ENABLED",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "SHADOWS_SHADOWMASK",
+                    "_RENDER_PASS_ENABLED",
+                ],
+            ] {
+                if urp_combo_allowed(combo) {
+                    dynamic_extras.push(combo);
+                }
+            }
         }
-        if mode_lower == "srpdefaultunlit" {
+        if mode_lower == "srpdefaultunlit" && fog {
             dynamic_extras.push(&["FOG_LINEAR"]);
             dynamic_extras.push(&["FOG_EXP2"]);
         }
         if mode_lower == "universalforward"
             || mode_lower == "universalforwardonly"
-            || mode_lower == "universal2d"
+            || (mode_lower == "universal2d" && urp_profile.effective_is_2d_renderer())
         {
-            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS"]);
-            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE"]);
-            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
-            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE", "_ADDITIONAL_LIGHTS"]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-            ]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_ADDITIONAL_LIGHT_SHADOWS",
-                "_SHADOWS_SOFT",
-                "_SCREEN_SPACE_OCCLUSION",
-                "_REFLECTION_PROBE_BLENDING",
-            ]);
-            dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
-            dynamic_extras.push(&["_FORWARD_PLUS"]);
-            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_FORWARD_PLUS",
-            ]);
-            // URP forward fog variants (scenes using RenderSettings.fog enable FOG_LINEAR /
-            // FOG_EXP / FOG_EXP2 globally alongside main/additional light & Forward+ keywords).
-            dynamic_extras.push(&["FOG_LINEAR"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_ADDITIONAL_LIGHTS"]);
-            dynamic_extras.push(&["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
-            dynamic_extras.push(&[
-                "FOG_LINEAR",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-            ]);
-            dynamic_extras.push(&[
-                "FOG_LINEAR",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-            ]);
-            dynamic_extras.push(&[
-                "FOG_LINEAR",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_FORWARD_PLUS",
-            ]);
-            dynamic_extras.push(&["FOG_EXP"]);
-            dynamic_extras.push(&["FOG_EXP", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["FOG_EXP2"]);
-            dynamic_extras.push(&["FOG_EXP2", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE"]);
-            dynamic_extras.push(&["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&[
-                "FOG_EXP2",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-            ]);
-            // URP baked & directional lightmap variants (scenes with baked LightingData enable
-            // LIGHTMAP_ON and optionally DIRLIGHTMAP_COMBINED / SHADOWS_SHADOWMASK /
-            // LIGHTMAP_SHADOW_MIXING / DYNAMICLIGHTMAP_ON alongside fog, shadows, and Forward+).
-            dynamic_extras.push(&["LIGHTMAP_ON"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_LINEAR"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_LINEAR"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_LINEAR", "_FORWARD_PLUS"]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "FOG_LINEAR",
-                "_FORWARD_PLUS",
-            ]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_EXP"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "FOG_EXP2"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP2"]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "FOG_EXP2",
-                "_FORWARD_PLUS",
-            ]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "SHADOWS_SHADOWMASK"]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK"]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "LIGHTMAP_SHADOW_MIXING",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "LIGHTMAP_SHADOW_MIXING",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "FOG_LINEAR",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "SHADOWS_SHADOWMASK",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "FOG_LINEAR",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_REFLECTION_PROBE_BOX_PROJECTION",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_FORWARD_PLUS",
-            ]);
-            dynamic_extras.push(&[
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-                "_REFLECTION_PROBE_BLENDING",
-                "_REFLECTION_PROBE_BOX_PROJECTION",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_ADDITIONAL_LIGHTS",
-                "_SHADOWS_SOFT",
-                "FOG_LINEAR",
-            ]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_FORWARD_PLUS",
-                "FOG_LINEAR",
-            ]);
-            dynamic_extras.push(&["LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"]);
-            dynamic_extras.push(&[
-                "LIGHTMAP_ON",
-                "DIRLIGHTMAP_COMBINED",
-                "DYNAMICLIGHTMAP_ON",
-                "FOG_LINEAR",
-            ]);
-            if mode_lower == "universal2d" {
+            for combo in [
+                &["_MAIN_LIGHT_SHADOWS"][..],
+                &["_MAIN_LIGHT_SHADOWS", "_SHADOWS_SOFT"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"],
+                &["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE", "_ADDITIONAL_LIGHTS"],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_ADDITIONAL_LIGHT_SHADOWS",
+                    "_SHADOWS_SOFT",
+                    "_SCREEN_SPACE_OCCLUSION",
+                    "_REFLECTION_PROBE_BLENDING",
+                ],
+                &["_ADDITIONAL_LIGHTS"],
+                &["_ADDITIONAL_LIGHTS_VERTEX"],
+                &["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS_VERTEX"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE", "_ADDITIONAL_LIGHTS_VERTEX"],
+                &["_FORWARD_PLUS"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+                // URP forward fog variants (scenes using RenderSettings.fog enable FOG_LINEAR /
+                // FOG_EXP / FOG_EXP2 globally alongside main/additional light & Forward+ keywords).
+                &["FOG_LINEAR"],
+                &["FOG_LINEAR", "_FORWARD_PLUS"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_FORWARD_PLUS"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"],
+                &["FOG_LINEAR", "_ADDITIONAL_LIGHTS"],
+                &["FOG_LINEAR", "_ADDITIONAL_LIGHTS_VERTEX"],
+                &["FOG_LINEAR", "_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"],
+                &[
+                    "FOG_LINEAR",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                ],
+                &[
+                    "FOG_LINEAR",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                ],
+                &[
+                    "FOG_LINEAR",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+                &["FOG_EXP"],
+                &["FOG_EXP", "_FORWARD_PLUS"],
+                &["FOG_EXP2"],
+                &["FOG_EXP2", "_FORWARD_PLUS"],
+                &["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE"],
+                &["FOG_EXP2", "_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"],
+                &[
+                    "FOG_EXP2",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                ],
+                // URP baked & directional lightmap variants (scenes with baked LightingData enable
+                // LIGHTMAP_ON and optionally DIRLIGHTMAP_COMBINED / SHADOWS_SHADOWMASK /
+                // LIGHTMAP_SHADOW_MIXING / DYNAMICLIGHTMAP_ON alongside fog, shadows, and Forward+).
+                &["LIGHTMAP_ON"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"],
+                &["LIGHTMAP_ON", "_FORWARD_PLUS"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "_FORWARD_PLUS"],
+                &["LIGHTMAP_ON", "FOG_LINEAR"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_LINEAR"],
+                &["LIGHTMAP_ON", "FOG_LINEAR", "_FORWARD_PLUS"],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "FOG_LINEAR",
+                    "_FORWARD_PLUS",
+                ],
+                &["LIGHTMAP_ON", "FOG_EXP"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP"],
+                &["LIGHTMAP_ON", "FOG_EXP2"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "FOG_EXP2"],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "FOG_EXP2",
+                    "_FORWARD_PLUS",
+                ],
+                &["LIGHTMAP_ON", "SHADOWS_SHADOWMASK"],
+                &["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED", "SHADOWS_SHADOWMASK"],
+                &[
+                    "LIGHTMAP_ON",
+                    "LIGHTMAP_SHADOW_MIXING",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "LIGHTMAP_SHADOW_MIXING",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "FOG_LINEAR",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "SHADOWS_SHADOWMASK",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "FOG_LINEAR",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_REFLECTION_PROBE_BOX_PROJECTION",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_REFLECTION_PROBE_BOX_PROJECTION",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                    "FOG_LINEAR",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                    "FOG_LINEAR",
+                ],
+                &["LIGHTMAP_ON", "DYNAMICLIGHTMAP_ON"],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "DYNAMICLIGHTMAP_ON",
+                    "FOG_LINEAR",
+                ],
+            ] {
+                if urp_combo_allowed(combo) {
+                    dynamic_extras.push(combo);
+                }
+            }
+            if mode_lower == "universal2d" && urp_profile.effective_is_2d_renderer() {
                 dynamic_extras.push(&["PIXELSNAP_ON"]);
                 // URP 2D Light2D blend-style channel combinations (4 blend styles, bitmask 1..15).
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
@@ -2052,16 +2795,22 @@ fn build_candidate_keyword_sets_with_profile(
                 &[false]
             };
             // Include both the configured cascade+soft-shadow tier AND single-cascade
-            // `_MAIN_LIGHT_SHADOWS` + `_SHADOWS_SOFT` + shadowless combinations so URP 6000.0
-            // Forward+/APV scenes hit exact variants across shadow and pre-shadow passes.
-            let mut shadow_pairs: Vec<(Option<&str>, Option<&str>)> = vec![
-                (None, None),
-                (Some("_MAIN_LIGHT_SHADOWS"), Some("_SHADOWS_SOFT")),
-                (Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some("_SHADOWS_SOFT")),
-            ];
-            for &soft in &soft_tiers {
-                if soft != "_SHADOWS_SOFT" {
-                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some(soft)));
+            // `_MAIN_LIGHT_SHADOWS` + `_SHADOWS_SOFT` + shadowless combinations when main-light
+            // shadows are enabled so URP 6000.0 Forward+/APV scenes hit exact variants across
+            // shadow and pre-shadow passes.
+            let mut shadow_pairs: Vec<(Option<&str>, Option<&str>)> = vec![(None, None)];
+            if urp_profile.effective_main_light_shadows() {
+                if urp_profile.effective_soft_shadows() {
+                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS"), Some("_SHADOWS_SOFT")));
+                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some("_SHADOWS_SOFT")));
+                    for &soft in &soft_tiers {
+                        if soft != "_SHADOWS_SOFT" {
+                            shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some(soft)));
+                        }
+                    }
+                } else {
+                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS"), None));
+                    shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), None));
                 }
             }
             // Forward & Deferred-transparent (`UniversalForward` / `UniversalForwardOnly`)
@@ -2103,7 +2852,10 @@ fn build_candidate_keyword_sets_with_profile(
                             let mut with_rp = kws.clone();
                             with_rp.push("_RENDER_PASS_ENABLED");
                             active_profile_extras.push(with_rp.clone());
-                            if probe.is_none() && sh.is_some() {
+                            if probe.is_none()
+                                && sh.is_some()
+                                && urp_profile.effective_has_lightmaps()
+                            {
                                 let mut with_lm_rp = with_rp;
                                 with_lm_rp.push("LIGHTMAP_ON");
                                 with_lm_rp.push("DIRLIGHTMAP_COMBINED");
@@ -2118,12 +2870,18 @@ fn build_candidate_keyword_sets_with_profile(
                             }
                             active_profile_extras.push(with_legacy_lm);
                         }
-                        if !with_ssao && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
+                        if !with_ssao
+                            && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE")
+                            && urp_profile.effective_has_fog()
+                        {
                             let mut with_fog = kws.clone();
                             with_fog.push("FOG_LINEAR");
                             active_profile_extras.push(with_fog);
                         }
-                        if probe.is_none() && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
+                        if probe.is_none()
+                            && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE")
+                            && urp_profile.effective_has_lightmaps()
+                        {
                             let mut with_lm = kws.clone();
                             with_lm.push("LIGHTMAP_ON");
                             active_profile_extras.push(with_lm);
@@ -2131,15 +2889,18 @@ fn build_candidate_keyword_sets_with_profile(
                         // Forward & Deferred-transparent (`UniversalForward` / `UniversalForwardOnly`)
                         // passes evaluate per-pixel punctual lights and their shadows directly when
                         // Forward+ is not active. Precompile those combinations (including directional
-                        // lightmaps) for the primary `_SHADOWS_SOFT` pairs so `pick_best_variant`
-                        // never drops `_ADDITIONAL_LIGHTS` or `LIGHTMAP_ON` on transparent/forward
-                        // surfaces while keeping variant counts compact.
+                        // lightmaps) for the primary shadow pairs so `pick_best_variant` never drops
+                        // `_ADDITIONAL_LIGHTS` or `LIGHTMAP_ON` on transparent/forward surfaces while
+                        // keeping variant counts compact.
+                        let is_primary_add_light_pair = (sh.is_some()
+                            && soft == Some("_SHADOWS_SOFT"))
+                            || (sh.is_some() && !urp_profile.effective_soft_shadows())
+                            || (sh.is_none() && !urp_profile.effective_main_light_shadows());
                         if (mode_lower == "universalforward"
                             || mode_lower == "universalforwardonly")
                             && urp_profile.additional_lights
                             && !urp_profile.forward_plus
-                            && sh.is_some()
-                            && soft == Some("_SHADOWS_SOFT")
+                            && is_primary_add_light_pair
                         {
                             let mut with_add = kws;
                             with_add.push("_ADDITIONAL_LIGHTS");
@@ -2147,7 +2908,7 @@ fn build_candidate_keyword_sets_with_profile(
                                 with_add.push("_ADDITIONAL_LIGHT_SHADOWS");
                             }
                             forward_add_light_extras.push(with_add.clone());
-                            if probe.is_none() {
+                            if probe.is_none() && urp_profile.effective_has_lightmaps() {
                                 let mut with_add_lm = with_add;
                                 with_add_lm.push("LIGHTMAP_ON");
                                 with_add_lm.push("DIRLIGHTMAP_COMBINED");
@@ -2295,24 +3056,39 @@ fn build_candidate_keyword_sets_with_profile(
         )
     {
         let mut inst_extras: Vec<Vec<&str>> = vec![Vec::new()];
-        if mode_lower == "forwardbase" || mode_lower.is_empty() {
+        if mode_lower == "forwardbase"
+            || (mode_lower.is_empty() && !(has_urp && urp_profile.parsed))
+        {
             inst_extras.push(vec!["SHADOWS_SCREEN"]);
             inst_extras.push(vec!["DIRECTIONAL"]);
             inst_extras.push(vec!["DIRECTIONAL", "SHADOWS_SCREEN"]);
         } else if mode_lower == "shadowcaster" {
-            inst_extras.push(vec!["SHADOWS_DEPTH"]);
-            if has_urp {
+            if !(has_urp && urp_profile.parsed) {
+                inst_extras.push(vec!["SHADOWS_DEPTH"]);
+                if has_urp {
+                    inst_extras.push(vec!["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
+                }
+            } else if urp_profile.effective_additional_light_shadows() {
                 inst_extras.push(vec!["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
             }
         } else if !active_profile_extras.is_empty() {
             inst_extras.extend(active_profile_extras.iter().cloned());
-        } else if has_urp {
-            inst_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"]);
-            inst_extras.push(vec![
-                "_MAIN_LIGHT_SHADOWS_CASCADE",
-                "_SHADOWS_SOFT",
-                "_FORWARD_PLUS",
-            ]);
+        } else if has_urp && urp_profile.effective_main_light_shadows() {
+            if urp_profile.effective_soft_shadows() {
+                inst_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"]);
+                if urp_profile.effective_forward_plus() {
+                    inst_extras.push(vec![
+                        "_MAIN_LIGHT_SHADOWS_CASCADE",
+                        "_SHADOWS_SOFT",
+                        "_FORWARD_PLUS",
+                    ]);
+                }
+            } else {
+                inst_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE"]);
+                if urp_profile.effective_forward_plus() {
+                    inst_extras.push(vec!["_MAIN_LIGHT_SHADOWS_CASCADE", "_FORWARD_PLUS"]);
+                }
+            }
         }
         for base in &base_sets {
             for extra in &inst_extras {
@@ -2329,7 +3105,8 @@ fn build_candidate_keyword_sets_with_profile(
         }
     }
 
-    let is_terrain = shader_name.contains("Terrain") || shader_name.contains("terrain");
+    let is_terrain = (shader_name.contains("Terrain") || shader_name.contains("terrain"))
+        && (!has_urp || urp_profile.effective_has_terrain());
     if is_terrain {
         // TerrainRenderer dynamically toggles `_NORMALMAP`, `_MASKMAP`, and `_ALPHATEST_ON` (holes)
         // on cloned terrain materials and generates `AddPass`/`BasePass` materials that have no
@@ -3175,6 +3952,26 @@ fn compile_compute_file_kernels(
     out
 }
 
+fn is_builtin_only_fallback_shader(name: &str) -> bool {
+    ESSENTIAL_BUILTIN_ONLY_SHADERS.contains(&name)
+        || name.starts_with("Legacy Shaders/")
+        || name.starts_with("Mobile/")
+        || matches!(
+            name,
+            "Diffuse"
+                | "Specular"
+                | "Bumped Diffuse"
+                | "Bumped Specular"
+                | "VertexLit"
+                | "Parallax Diffuse"
+                | "Parallax Specular"
+                | "Self-Illumin/Diffuse"
+                | "Reflective/Diffuse"
+                | "Transparent/Diffuse"
+                | "Transparent/Cutout/Diffuse"
+        )
+}
+
 fn expand_shader_closure(
     index: &mut ShaderIndex,
     seed: &BTreeSet<String>,
@@ -3201,19 +3998,33 @@ fn expand_shader_closure(
         else {
             continue;
         };
+        lab.select(active_pipeline);
+        let matched_active = lab.has_subshader && !lab.passes.is_empty();
         if let Some(fb) = &lab.fallback
             && !fb.eq_ignore_ascii_case("off")
             && index.path_of(fb).is_some()
             && !closed.contains(fb)
         {
-            queue.push(fb.clone());
+            // When URP is active and a SubShader already matched under `active_pipeline`, do not
+            // pull in Built-in RP fallback chains (`Fallback "Diffuse"`, `Fallback "VertexLit"`,
+            // `Fallback "Standard"`, `Legacy Shaders/*`, `Mobile/*`) that never run under URP.
+            let skip_builtin_fb = active_pipeline == "UniversalPipeline"
+                && matched_active
+                && is_builtin_only_fallback_shader(fb);
+            if !skip_builtin_fb {
+                queue.push(fb.clone());
+            }
         }
         for (_, dep) in &lab.dependencies {
             if index.path_of(dep).is_some() && !closed.contains(dep) {
                 queue.push(dep.clone());
             }
         }
-        for pipe in [active_pipeline, ""] {
+        let mut pipes = vec![active_pipeline];
+        if !active_pipeline.is_empty() && !matched_active {
+            pipes.push("");
+        }
+        for pipe in pipes {
             lab.select(pipe);
             for pass in &lab.passes {
                 if let Some(use_pass) = &pass.use_pass
@@ -3227,6 +4038,964 @@ fn expand_shader_closure(
         }
     }
     closed
+}
+
+fn insert_normalized_path(set: &mut HashSet<PathBuf>, path: &Path) {
+    set.insert(path.to_path_buf());
+    if let Ok(canon) = fs::canonicalize(path) {
+        set.insert(canon);
+    }
+}
+
+fn path_in_normalized_set(set: &HashSet<PathBuf>, path: &Path) -> bool {
+    if set.contains(path) {
+        return true;
+    }
+    fs::canonicalize(path).is_ok_and(|canon| set.contains(&canon))
+}
+
+fn is_urp_internal_shader_name(name: &str) -> bool {
+    name.starts_with("Universal Render Pipeline/")
+        || name.starts_with("Hidden/Universal Render Pipeline/")
+        || name.starts_with("Hidden/Universal/")
+        || name.starts_with("Hidden/Core/")
+        || name.starts_with("Hidden/CoreSRP/")
+        || name == "Hidden/Light2D"
+        || name.starts_with("Hidden/Shadow")
+}
+
+fn is_urp_config_asset(path: &Path, text: &str) -> bool {
+    let path_str = path.to_string_lossy().replace('\\', "/");
+    if path_str.contains("/com.unity.render-pipelines.")
+        || path_str.contains("/com.unbound.render-pipelines.")
+        || path_str.ends_with("/ProjectSettings/GraphicsSettings.asset")
+        || path_str.ends_with("/ProjectSettings/QualitySettings.asset")
+    {
+        return true;
+    }
+    let is_svc = text.contains("ShaderVariantCollection:");
+    if is_svc {
+        return false;
+    }
+    text.contains("m_RendererDataList:")
+        || text.contains("m_RenderingMode:")
+        || text.contains("m_LightBlendStyles:")
+        || text.contains("m_RendererFeatures:")
+        || text.contains("debugShaders:")
+        || text.contains("m_PostProcessData:")
+        || text.contains("postProcessData:")
+        || text.contains("m_RenderPipelineResources:")
+        || text.contains("m_SettingsList:")
+        || text.contains("m_ShaderVariantLogLevel:")
+        || text.contains("m_StripDebugVariants:")
+        || text.contains("UniversalRenderPipelineGlobalSettings")
+}
+
+fn yaml_ref_has_non_zero_guid(line_value: &str) -> bool {
+    line_value.contains("guid:")
+        && !line_value.contains("fileID: 0")
+        && !line_value.contains("00000000000000000000000000000000")
+}
+
+/// Scans reachable scenes, prefabs, ScriptableObjects, and terrain layers to detect scene-level
+/// URP signals (`has_fog`, `has_lightmaps`, `has_terrain`, `has_post_processing`, AA, lens flare),
+/// direct shader GUID references, and reachable `.shadervariants` collections.
+fn scan_reachable_scene_and_asset_signals(
+    files: &[PathBuf],
+    guid_to_shader_name: &HashMap<String, String>,
+    urp_profile: &mut UrpPrecompileProfile,
+    direct_shader_names: &mut BTreeSet<String>,
+    shadervariants_paths: &mut BTreeSet<PathBuf>,
+) {
+    let mut found_any_scene = false;
+    let mut guid_buf: Vec<unbound_yaml::Guid> = Vec::new();
+    for path in files {
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "terrainlayer" {
+            urp_profile.has_terrain = true;
+            continue;
+        }
+        if ext == "shadervariants" {
+            shadervariants_paths.insert(path.clone());
+            continue;
+        }
+        let is_scene = ext == "unity";
+        let is_prefab_or_asset = matches!(
+            ext.as_str(),
+            "prefab"
+                | "asset"
+                | "controller"
+                | "overridecontroller"
+                | "playable"
+                | "anim"
+                | "guiskin"
+                | "fontsettings"
+        );
+        if !is_scene && !is_prefab_or_asset {
+            continue;
+        }
+        if is_scene {
+            found_any_scene = true;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let urp_config = ext == "asset" && is_urp_config_asset(path, &text);
+
+        if !urp_config {
+            let mut prev_was_lightmaps_key = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if prev_was_lightmaps_key {
+                    prev_was_lightmaps_key = false;
+                    if trimmed.starts_with('-') {
+                        urp_profile.has_lightmaps = true;
+                    }
+                }
+                if is_scene {
+                    if let Some(val) = trimmed.strip_prefix("m_Fog:") {
+                        if val.trim() == "1" {
+                            urp_profile.has_fog = true;
+                        }
+                    } else if let Some(val) = trimmed.strip_prefix("m_LightingDataAsset:") {
+                        if yaml_ref_has_non_zero_guid(val) {
+                            urp_profile.has_lightmaps = true;
+                        }
+                    } else if trimmed == "m_Lightmaps:" {
+                        prev_was_lightmaps_key = true;
+                    }
+                }
+                if let Some(val) = trimmed.strip_prefix("m_TerrainData:") {
+                    if !val.trim().contains("fileID: 0") {
+                        urp_profile.has_terrain = true;
+                    }
+                } else if trimmed == "TerrainData:" || trimmed == "Terrain:" {
+                    urp_profile.has_terrain = true;
+                } else if let Some(val) = trimmed.strip_prefix("m_RenderPostProcessing:") {
+                    if val.trim() == "1" {
+                        urp_profile.has_post_processing = true;
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("m_Antialiasing:") {
+                    match val.trim() {
+                        "1" => urp_profile.has_fxaa = true,
+                        "2" => urp_profile.has_smaa = true,
+                        "3" => urp_profile.has_taa = true,
+                        _ => {}
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("sharedProfile:") {
+                    if yaml_ref_has_non_zero_guid(val) {
+                        urp_profile.has_post_processing = true;
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("m_VolumeProfile:") {
+                    if yaml_ref_has_non_zero_guid(val) {
+                        urp_profile.has_post_processing = true;
+                    }
+                } else if trimmed.starts_with("m_EditorClassIdentifier:")
+                    && (trimmed.contains("VolumeProfile")
+                        || trimmed.contains("UnityEngine.Rendering.Volume"))
+                {
+                    urp_profile.has_post_processing = true;
+                } else if let Some(val) = trimmed.strip_prefix("m_LensFlareData:") {
+                    if yaml_ref_has_non_zero_guid(val) {
+                        urp_profile.has_lens_flare = true;
+                    }
+                } else if trimmed.starts_with("m_EditorClassIdentifier:")
+                    && (trimmed.contains("LensFlareComponentSRP")
+                        || trimmed.contains("LensFlareDataSRP"))
+                {
+                    urp_profile.has_lens_flare = true;
+                }
+            }
+        }
+
+        // Harvest direct shader GUID references (e.g. `[SerializeField] Shader` fields or custom
+        // `ScriptableRendererFeature` shader references). For URP-internal config assets
+        // (`UniversalRendererData`, `PostProcessData`, `UniversalRenderPipelineAsset`), keep only
+        // non-URP custom shader references so debug/disabled URP subsystem shaders stay governed
+        // by `UrpPrecompileProfile`.
+        guid_buf.clear();
+        crate::asset_discovery::scan_guid_references(&bytes, &mut guid_buf);
+        for g in &guid_buf {
+            let key = g.to_string();
+            if let Some(shader_name) = guid_to_shader_name.get(&key) {
+                if !urp_config || !is_urp_internal_shader_name(shader_name) {
+                    direct_shader_names.insert(shader_name.clone());
+                }
+            }
+        }
+    }
+    if found_any_scene {
+        urp_profile.scene_signals_scanned = true;
+    }
+}
+
+/// Resolves `.shadervariants` paths referenced in `ProjectSettings/GraphicsSettings.asset`
+/// under `m_PreloadedShaders:`.
+fn collect_preloaded_shadervariants_paths(
+    project_root: &Path,
+    guid_to_shadervariants_path: &HashMap<String, PathBuf>,
+) -> Vec<PathBuf> {
+    let gs = project_root
+        .join("ProjectSettings")
+        .join("GraphicsSettings.asset");
+    let Ok(text) = fs::read_to_string(gs) else {
+        return Vec::new();
+    };
+    let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for doc in docs {
+        let Some(entries) = doc.body.get("m_PreloadedShaders").and_then(|v| v.as_seq()) else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(guid) = entry.get("guid").and_then(|v| v.as_str())
+                && let Some(path) = guid_to_shadervariants_path.get(&guid.to_ascii_lowercase())
+            {
+                out.push(path.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Parses `.shadervariants` (`ShaderVariantCollection`) YAML files, returning referenced shader
+/// names and merging each collection's keyword sets into `material_usage`.
+fn harvest_shader_variant_collections(
+    paths: &BTreeSet<PathBuf>,
+    guid_to_shader_name: &HashMap<String, String>,
+    builtin_file_ids: &HashMap<(String, i64), String>,
+    material_usage: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
+) -> BTreeSet<String> {
+    let mut shaders = BTreeSet::new();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+            continue;
+        };
+        for doc in docs {
+            let Some(entries) = doc.body.get("m_Shaders").and_then(|v| v.as_seq()) else {
+                continue;
+            };
+            for entry in entries {
+                let Some(first) = entry.get("first") else {
+                    continue;
+                };
+                let Some(shader_name) =
+                    resolve_material_shader_name(first, guid_to_shader_name, builtin_file_ids)
+                else {
+                    continue;
+                };
+                shaders.insert(shader_name.clone());
+                let kw_entry = material_usage.entry(shader_name).or_default();
+                if let Some(variants) = entry
+                    .get("second")
+                    .and_then(|s| s.get("variants"))
+                    .and_then(|v| v.as_seq())
+                {
+                    for variant in variants {
+                        let mut kws: Vec<String> = variant
+                            .get("keywords")
+                            .and_then(|k| k.as_str())
+                            .map(|s| {
+                                s.split_whitespace()
+                                    .filter(|w| !w.is_empty())
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        kws.sort();
+                        kws.dedup();
+                        kw_entry.insert(kws);
+                    }
+                }
+            }
+        }
+    }
+    shaders
+}
+
+enum AddressablesReachability {
+    Resolved {
+        extra_files: BTreeSet<PathBuf>,
+        extra_shader_names: BTreeSet<String>,
+    },
+    ConservativeFallback,
+}
+
+fn is_hex_32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn collect_addressables_reachability(project: &Project) -> AddressablesReachability {
+    let aa_data_dir = project.assets.join("AddressableAssetsData");
+    let prebuilt_aa_roots = [
+        project
+            .unbound_dir()
+            .join("Library/com.unity.addressables/aa"),
+        project.root.join("Library/com.unity.addressables/aa"),
+        project.assets.join("StreamingAssets/aa"),
+    ];
+
+    let has_aa_data = aa_data_dir.is_dir();
+    let existing_aa_roots: Vec<&Path> = prebuilt_aa_roots
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| p.is_dir())
+        .collect();
+    if !has_aa_data && existing_aa_roots.is_empty() {
+        return AddressablesReachability::Resolved {
+            extra_files: BTreeSet::new(),
+            extra_shader_names: BTreeSet::new(),
+        };
+    }
+
+    let mut seed_guids: BTreeSet<String> = BTreeSet::new();
+    let mut seed_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut extra_shader_names: BTreeSet<String> = BTreeSet::new();
+    let mut found_authoring_entries = false;
+
+    // 1. Parse authoring Addressables groups/settings under `Assets/AddressableAssetsData/`.
+    if has_aa_data {
+        let mut guid_buf = Vec::new();
+        for entry in WalkDir::new(&aa_data_dir)
+            .into_iter()
+            .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .strip_prefix(&aa_data_dir)
+                .is_ok_and(is_compute_excluded_rel)
+            {
+                continue;
+            }
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return AddressablesReachability::ConservativeFallback;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let candidate = trimmed
+                    .strip_prefix("- m_GUID:")
+                    .or_else(|| trimmed.strip_prefix("m_GUID:"))
+                    .or_else(|| trimmed.strip_prefix("m_AssetGUID:"));
+                if let Some(raw) = candidate {
+                    let g = raw.trim().trim_matches('"').trim_matches('\'');
+                    if is_hex_32(g) {
+                        seed_guids.insert(g.to_ascii_lowercase());
+                        found_authoring_entries = true;
+                    }
+                }
+            }
+            guid_buf.clear();
+            crate::asset_discovery::scan_guid_references(&bytes, &mut guid_buf);
+            for g in &guid_buf {
+                seed_guids.insert(g.to_string());
+            }
+        }
+    }
+
+    // 2. Inspect prebuilt Addressables catalogs (`catalog*.json`) and bundles (`*.bundle`).
+    let mut bundle_files: Vec<PathBuf> = Vec::new();
+    for aa_root in existing_aa_roots {
+        for entry in WalkDir::new(aa_root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname.starts_with("catalog") && fname.ends_with(".json") {
+                let Ok(text) = fs::read_to_string(path) else {
+                    return AddressablesReachability::ConservativeFallback;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return AddressablesReachability::ConservativeFallback;
+                };
+                if let Some(ids) = val.get("m_InternalIds").and_then(|v| v.as_array()) {
+                    for id_val in ids {
+                        let Some(id_str) = id_val.as_str() else {
+                            continue;
+                        };
+                        let norm = id_str.replace('\\', "/");
+                        if norm.starts_with("Assets/") {
+                            let p = project.root.join(&norm);
+                            if p.is_file() {
+                                seed_files.insert(p);
+                            }
+                        } else if let Some(rest) = norm.strip_prefix("Packages/")
+                            && let Some((pkg_name, rel)) = rest.split_once('/')
+                        {
+                            for pkg in &project.packages {
+                                if pkg.matches_name(pkg_name) {
+                                    let p = pkg.root.join(rel);
+                                    if p.is_file() {
+                                        seed_files.insert(p);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if fname.ends_with(".bundle") {
+                bundle_files.push(path.to_path_buf());
+            }
+        }
+    }
+
+    // If prebuilt `.bundle` files exist without authoring `AddressableAssetsData` entries, try
+    // inspecting them directly; if any bundle fails to parse or contains materials referencing
+    // external shaders we cannot resolve, fall back conservatively.
+    if !bundle_files.is_empty() && !found_authoring_entries {
+        for bundle_path in &bundle_files {
+            let Ok(bytes) = fs::read(bundle_path) else {
+                return AddressablesReachability::ConservativeFallback;
+            };
+            let Ok(bundle) = unbound_bundle::bundle::Bundle::parse(&bytes) else {
+                return AddressablesReachability::ConservativeFallback;
+            };
+            for bf in &bundle.files {
+                if (bf.flags & unbound_bundle::bundle::NODE_SERIALIZED) == 0 {
+                    continue;
+                }
+                let Ok(file) = unbound_bundle::serialized::SerializedFile::parse(&bf.data) else {
+                    return AddressablesReachability::ConservativeFallback;
+                };
+                let mut local_shaders: HashSet<i64> = HashSet::new();
+                for obj in file.objects.iter().filter(|o| o.class_id == 48) {
+                    if let Ok(shader) = file.read(obj.path_id) {
+                        let name = shader
+                            .get("m_ParsedForm")
+                            .and_then(|p| p.get("m_Name"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| shader.get("m_Name").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        if !name.is_empty() {
+                            extra_shader_names.insert(name.to_string());
+                            local_shaders.insert(obj.path_id);
+                        }
+                    }
+                }
+                for obj in file.objects.iter().filter(|o| o.class_id == 21) {
+                    let Ok(mat) = file.read(obj.path_id) else {
+                        return AddressablesReachability::ConservativeFallback;
+                    };
+                    let shader_pptr = mat.get("m_Shader");
+                    let file_id = shader_pptr
+                        .and_then(|p| p.get("m_FileID"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let path_id = shader_pptr
+                        .and_then(|p| p.get("m_PathID"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if file_id != 0 || (path_id != 0 && !local_shaders.contains(&path_id)) {
+                        return AddressablesReachability::ConservativeFallback;
+                    }
+                }
+            }
+        }
+    }
+
+    if seed_guids.is_empty() && seed_files.is_empty() {
+        return AddressablesReachability::Resolved {
+            extra_files: BTreeSet::new(),
+            extra_shader_names,
+        };
+    }
+
+    // 3. Build a GUID -> file/folder map across Assets/ and Packages/ (including folder `.meta`
+    //    files so folder-level Addressables entries expand completely) and run a transitive GUID BFS.
+    let mut guid_to_path: HashMap<String, PathBuf> = HashMap::new();
+    let mut roots: Vec<&Path> = vec![project.assets.as_path()];
+    for pkg in &project.packages {
+        roots.push(pkg.root.as_path());
+    }
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+            {
+                continue;
+            }
+            if let Ok(meta_text) = fs::read_to_string(path)
+                && let Some(guid) = extract_meta_guid(&meta_text)
+            {
+                let asset_path = path.with_extension("");
+                if asset_path.exists() {
+                    guid_to_path.insert(guid.to_ascii_lowercase(), asset_path);
+                }
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut frontier: Vec<PathBuf> = Vec::new();
+    let push_seed = |p: PathBuf, visited: &mut BTreeSet<PathBuf>, frontier: &mut Vec<PathBuf>| {
+        if p.is_dir() {
+            for entry in WalkDir::new(&p)
+                .into_iter()
+                .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let fp = entry.path();
+                if fp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+                {
+                    continue;
+                }
+                if fp.strip_prefix(&p).is_ok_and(is_compute_excluded_rel) {
+                    continue;
+                }
+                if visited.insert(fp.to_path_buf()) {
+                    frontier.push(fp.to_path_buf());
+                }
+            }
+        } else if p.is_file() && visited.insert(p.clone()) {
+            frontier.push(p);
+        }
+    };
+
+    for f in seed_files {
+        push_seed(f, &mut visited, &mut frontier);
+    }
+    for g in seed_guids {
+        if let Some(p) = guid_to_path.get(&g).cloned() {
+            push_seed(p, &mut visited, &mut frontier);
+        }
+    }
+
+    let mut guid_buf = Vec::new();
+    while let Some(path) = frontier.pop() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "unity"
+                | "prefab"
+                | "mat"
+                | "asset"
+                | "shadervariants"
+                | "controller"
+                | "overridecontroller"
+                | "playable"
+                | "anim"
+                | "terrainlayer"
+                | "guiskin"
+                | "fontsettings"
+        ) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        guid_buf.clear();
+        crate::asset_discovery::scan_guid_references(&bytes, &mut guid_buf);
+        for g in &guid_buf {
+            let key = g.to_string();
+            if let Some(target_path) = guid_to_path.get(&key).cloned()
+                && target_path.is_file()
+                && visited.insert(target_path.clone())
+            {
+                frontier.push(target_path);
+            }
+        }
+    }
+
+    AddressablesReachability::Resolved {
+        extra_files: visited,
+        extra_shader_names,
+    }
+}
+
+#[derive(Default)]
+struct CsShaderScan {
+    shader_find_names: BTreeSet<String>,
+    has_fog: bool,
+    has_post_processing: bool,
+    has_fxaa: bool,
+    has_smaa: bool,
+    has_taa: bool,
+    has_lens_flare: bool,
+}
+
+fn is_unity_rp_or_module_package(pkg: &unbound_project::Package) -> bool {
+    let n = pkg.name.as_str();
+    n.starts_with("com.unity.render-pipelines.")
+        || n.starts_with("com.unbound.render-pipelines.")
+        || n == "com.unity.postprocessing"
+        || n.starts_with("com.unity.modules.")
+}
+
+fn is_cs_excluded_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        s.starts_with('.')
+            || s.ends_with('~')
+            || s.eq_ignore_ascii_case("Editor")
+            || s.eq_ignore_ascii_case("Tests")
+            || s.eq_ignore_ascii_case("Test")
+    })
+}
+
+/// Strips C# `//` line comments and `/* ... */` block comments while preserving string literals.
+fn strip_cs_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push(' ');
+            continue;
+        }
+        if b[i] == b'@' && i + 1 < b.len() && b[i + 1] == b'"' {
+            out.push('@');
+            out.push('"');
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    if i < b.len() && b[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < b.len() {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < b.len() {
+                    let esc = src[i..].chars().next().unwrap();
+                    out.push(esc);
+                    i += esc.len_utf8();
+                    continue;
+                }
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_cs_string_literal(s: &str) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if let Some(rest) = s.strip_prefix("@\"") {
+        let mut out = String::new();
+        let mut i = 0;
+        let rb = rest.as_bytes();
+        while i < rb.len() {
+            if rb[i] == b'"' {
+                if i + 1 < rb.len() && rb[i + 1] == b'"' {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                return Some((out, 2 + i + 1));
+            }
+            let ch = rest[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    if bytes.first() == Some(&b'"') {
+        let mut out = String::new();
+        let mut i = 1;
+        while i < bytes.len() {
+            let ch = s[i..].chars().next()?;
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let esc = s[i..].chars().next()?;
+                i += esc.len_utf8();
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                continue;
+            }
+            if ch == '"' {
+                return Some((out, i));
+            }
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_cs_shader_find_from_source(src: &str, out: &mut CsShaderScan) {
+    let cleaned = strip_cs_comments(src);
+    if cleaned.contains("RenderSettings.fog") {
+        out.has_fog = true;
+    }
+    if cleaned.contains("renderPostProcessing") {
+        out.has_post_processing = true;
+    }
+    if cleaned.contains("SubpixelMorphologicalAntiAliasing") {
+        out.has_smaa = true;
+    }
+    if cleaned.contains("TemporalAntiAliasing") {
+        out.has_taa = true;
+    }
+    if cleaned.contains("FastApproximateAntialiasing") {
+        out.has_fxaa = true;
+    }
+    if cleaned.contains("LensFlareComponentSRP") {
+        out.has_lens_flare = true;
+    }
+    if !cleaned.contains("Shader") || !cleaned.contains("Find") {
+        return;
+    }
+
+    let bytes = cleaned.as_bytes();
+    let mut pending_idents: BTreeSet<String> = BTreeSet::new();
+    let mut search_pos = 0;
+    while let Some(rel) = cleaned[search_pos..].find("Shader") {
+        let start = search_pos + rel;
+        search_pos = start + "Shader".len();
+        // Ensure `Shader` is not part of a longer identifier like `MyShader`.
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            continue;
+        }
+        let mut p = search_pos;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'.') {
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if !cleaned[p..].starts_with("Find") {
+            continue;
+        }
+        p += "Find".len();
+        if p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            continue;
+        }
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'(') {
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if let Some((lit, _)) = parse_cs_string_literal(&cleaned[p..]) {
+            if !lit.is_empty() {
+                out.shader_find_names.insert(lit);
+            }
+        } else if p < bytes.len() && (bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+            let ident_start = p;
+            while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+                p += 1;
+            }
+            let ident = &cleaned[ident_start..p];
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b')') {
+                pending_idents.insert(ident.to_string());
+            }
+        }
+    }
+
+    // Resolve same-file `const`/`readonly`/local string assignments for `Shader.Find(IDENT)`.
+    for ident in pending_idents {
+        let mut pos = 0;
+        while let Some(rel) = cleaned[pos..].find(&ident) {
+            let start = pos + rel;
+            let end = start + ident.len();
+            pos = end;
+            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                continue;
+            }
+            if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                continue;
+            }
+            let mut p = end;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) != Some(&b'=') || bytes.get(p + 1) == Some(&b'=') {
+                continue;
+            }
+            p += 1;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if let Some((lit, _)) = parse_cs_string_literal(&cleaned[p..])
+                && !lit.is_empty()
+            {
+                out.shader_find_names.insert(lit);
+            }
+        }
+    }
+}
+
+/// Scans a precompiled `.dll` plugin's UTF-16LE bytes for any custom project-authored shader name
+/// (so third-party managed DLL plugins under `Assets/` that call `Shader.Find(...)` retain their
+/// shaders).
+fn scan_dll_for_project_shader_names(
+    bytes: &[u8],
+    project_shader_utf16: &[(String, Vec<u8>)],
+    out: &mut BTreeSet<String>,
+) {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" || project_shader_utf16.is_empty() {
+        return;
+    }
+    for (name, needle) in project_shader_utf16 {
+        if out.contains(name) || needle.is_empty() || needle.len() > bytes.len() {
+            continue;
+        }
+        if bytes.windows(needle.len()).any(|w| w == needle.as_slice()) {
+            out.insert(name.clone());
+        }
+    }
+}
+
+fn scan_cs_shader_find_and_runtime_signals(
+    project: &Project,
+    assets_shader_names: &BTreeSet<String>,
+) -> CsShaderScan {
+    let mut out = CsShaderScan::default();
+    let project_shader_utf16: Vec<(String, Vec<u8>)> = assets_shader_names
+        .iter()
+        .filter(|n| n.len() >= 4)
+        .map(|n| {
+            let utf16_bytes: Vec<u8> = n.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            (n.clone(), utf16_bytes)
+        })
+        .collect();
+
+    let mut roots: Vec<(&Path, bool)> = vec![(project.assets.as_path(), true)];
+    for pkg in &project.packages {
+        if !is_unity_rp_or_module_package(pkg) {
+            roots.push((pkg.root.as_path(), false));
+        }
+    }
+
+    for (root, scan_dlls) in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                !unbound_project::is_unbound_dir(e.path())
+                    && !(e.depth() > 0
+                        && e.file_type().is_dir()
+                        && is_cs_excluded_dir(e.file_name()))
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("cs") {
+                if let Ok(text) = fs::read_to_string(path) {
+                    extract_cs_shader_find_from_source(&text, &mut out);
+                }
+            } else if scan_dlls
+                && ext.eq_ignore_ascii_case("dll")
+                && !project_shader_utf16.is_empty()
+                && entry.metadata().is_ok_and(|m| m.len() <= 16 * 1024 * 1024)
+                && let Ok(bytes) = fs::read(path)
+            {
+                scan_dll_for_project_shader_names(
+                    &bytes,
+                    &project_shader_utf16,
+                    &mut out.shader_find_names,
+                );
+            }
+        }
+    }
+    out
 }
 
 fn is_shader_include_file(path: &Path) -> bool {
@@ -3556,64 +5325,6 @@ fn harvest_material_keywords_from_paths(
         out.entry(shader_name).or_default().insert(kws);
     }
     (out, instanced_shaders)
-}
-
-/// Harvests shader variant keyword sets declared in `.shadervariants` (`ShaderVariantCollection`)
-/// YAML assets and merges them into `material_usage` so every authored collection variant is
-/// precompiled into the bundle.
-fn harvest_shader_variant_collection_keywords(
-    variant_files: &[PathBuf],
-    guid_to_shader_name: &HashMap<String, String>,
-    builtin_file_ids: &HashMap<(String, i64), String>,
-    material_usage: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
-) {
-    for path in variant_files {
-        let Ok(text) = fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(docs) = unbound_yaml::parse_documents(&text) else {
-            continue;
-        };
-        for doc in docs {
-            if doc.type_name != "ShaderVariantCollection" {
-                continue;
-            }
-            let Some(entries) = doc.body.get("m_Shaders").and_then(|v| v.as_seq()) else {
-                continue;
-            };
-            for entry in entries {
-                let Some(shader_ref) = entry.get("first") else {
-                    continue;
-                };
-                let Some(shader_name) =
-                    resolve_material_shader_name(shader_ref, guid_to_shader_name, builtin_file_ids)
-                else {
-                    continue;
-                };
-                let Some(variants) = entry
-                    .get("second")
-                    .and_then(|s| s.get("variants"))
-                    .and_then(|v| v.as_seq())
-                else {
-                    continue;
-                };
-                let set = material_usage.entry(shader_name).or_default();
-                for variant in variants {
-                    let mut kws: Vec<String> = variant
-                        .get("keywords")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect();
-                    kws.sort();
-                    kws.dedup();
-                    set.insert(kws);
-                }
-            }
-        }
-    }
 }
 
 fn resolve_material_shader_name(
@@ -4222,6 +5933,12 @@ GraphicsSettings:
 
     #[test]
     fn urp_post_processing_and_copy_depth_precompile_coverage() {
+        let urp_default_essentials = collect_essential_shaders(
+            "UniversalPipeline",
+            true,
+            false,
+            UrpPrecompileProfile::default(),
+        );
         for required in [
             "Hidden/Universal Render Pipeline/GaussianDepthOfField",
             "Hidden/Universal Render Pipeline/BokehDepthOfField",
@@ -4234,8 +5951,8 @@ GraphicsSettings:
             "Hidden/Universal Render Pipeline/LensFlareDataDriven",
         ] {
             assert!(
-                ESSENTIAL_URP_SHADERS.contains(&required),
-                "missing essential URP post-processing shader: {required}"
+                urp_default_essentials.contains(&required),
+                "missing essential URP post-processing shader in conservative default profile: {required}"
             );
         }
 
@@ -4390,8 +6107,10 @@ GraphicsSettings:
 
     #[test]
     fn deferred_and_postprocessing_shaders_include_hdr_and_effect_variants() {
-        assert!(ESSENTIAL_BUILTIN_SHADERS.contains(&"Hidden/Internal-DeferredShading"));
-        assert!(ESSENTIAL_BUILTIN_SHADERS.contains(&"Hidden/Internal-DeferredReflections"));
+        let builtin_essentials =
+            collect_essential_shaders("", false, true, UrpPrecompileProfile::default());
+        assert!(builtin_essentials.contains(&"Hidden/Internal-DeferredShading"));
+        assert!(builtin_essentials.contains(&"Hidden/Internal-DeferredReflections"));
         assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/CopyStd"));
         assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/Uber"));
         assert!(ESSENTIAL_POSTPROCESSING_SHADERS.contains(&"Hidden/PostProcessing/FinalPass"));
@@ -6903,8 +8622,8 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
             ),
         )
         .unwrap();
-        harvest_shader_variant_collection_keywords(
-            &[svc_path],
+        harvest_shader_variant_collections(
+            &BTreeSet::from([svc_path]),
             &guid_to_name,
             &HashMap::new(),
             &mut mat_usage,
@@ -7152,6 +8871,1438 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
             both_non_default.keywords,
             vec!["ALT_Y".to_string(), "MODE_B".to_string()],
             "combined non-default MODE_B + ALT_Y must compile on primary base even with >64 material sets"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Writes a `.shader` file and its `.meta` with `guid` under `path`.
+    fn write_test_shader(path: &Path, guid: &str, source: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, source).unwrap();
+        fs::write(
+            PathBuf::from(format!("{}.meta", path.display())),
+            format!("fileFormatVersion: 2\nguid: {guid}\n"),
+        )
+        .unwrap();
+    }
+
+    fn minimal_hlsl_pass(light_mode: Option<&str>, pragmas: &str, body_extra: &str) -> String {
+        let tag_line = match light_mode {
+            Some(lm) => format!(r#"Tags {{ "LightMode"="{lm}" }}"#),
+            None => String::new(),
+        };
+        format!(
+            r#"Pass {{
+                {tag_line}
+                HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                {pragmas}
+                float4 vert(float4 p : POSITION) : SV_POSITION {{ return p; }}
+                float4 frag() : SV_Target {{
+                    float4 c = float4(1.0, 1.0, 1.0, 1.0);
+                    {body_extra}
+                    return c;
+                }}
+                ENDHLSL
+            }}"#
+        )
+    }
+
+    fn minimal_shader(
+        name: &str,
+        pipeline_tag: Option<&str>,
+        passes: &[String],
+        fallback: Option<&str>,
+    ) -> String {
+        let sub_tag = match pipeline_tag {
+            Some(p) => format!(r#"Tags {{ "RenderPipeline"="{p}" }}"#),
+            None => String::new(),
+        };
+        let fb = match fallback {
+            Some(f) => format!(r#"Fallback "{f}""#),
+            None => String::new(),
+        };
+        format!(
+            "Shader \"{name}\" {{\n  SubShader {{\n    {sub_tag}\n    {}\n  }}\n  {fb}\n}}\n",
+            passes.join("\n")
+        )
+    }
+
+    /// Builds a mock Unity 6000.0 URP project on disk with real compilable HLSL shaders for core
+    /// URP, URP optional subsystems, Built-in RP shaders, a dual-RP shader, and an unreferenced
+    /// demo shader.
+    fn create_mock_urp_project(
+        tmp: &Path,
+        urp_asset_yaml: &str,
+        renderer_asset_yaml: &str,
+        include_urp_package: bool,
+    ) -> (Project, BTreeSet<PathBuf>) {
+        let root = tmp.join("Project");
+        let assets = root.join("Assets");
+        let ps = root.join("ProjectSettings");
+        let urp_pkg_root = root.join("Packages/com.unity.render-pipelines.universal");
+        fs::create_dir_all(assets.join("Settings")).unwrap();
+        fs::create_dir_all(assets.join("Scenes")).unwrap();
+        fs::create_dir_all(assets.join("Materials")).unwrap();
+        fs::create_dir_all(assets.join("Shaders")).unwrap();
+        fs::create_dir_all(assets.join("UnusedDemo")).unwrap();
+        fs::create_dir_all(&ps).unwrap();
+        if include_urp_package {
+            fs::create_dir_all(urp_pkg_root.join("Shaders")).unwrap();
+        }
+
+        // Mock URP package shaders (each with real `#pragma multi_compile` keywords referenced in
+        // fragment code so variants are genuinely distinct).
+        let urp_lit_fwd = minimal_hlsl_pass(
+            Some("UniversalForward"),
+            concat!(
+                "#pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE\n",
+                "#pragma multi_compile _ _ADDITIONAL_LIGHTS _ADDITIONAL_LIGHTS_VERTEX\n",
+                "#pragma multi_compile _ _SHADOWS_SOFT\n",
+                "#pragma multi_compile _ _FORWARD_PLUS\n",
+                "#pragma multi_compile _ _SCREEN_SPACE_OCCLUSION\n",
+                "#pragma multi_compile _ _REFLECTION_PROBE_BLENDING\n",
+                "#pragma multi_compile_fog\n",
+                "#pragma multi_compile _ LIGHTMAP_ON\n",
+            ),
+            concat!(
+                "#ifdef _MAIN_LIGHT_SHADOWS\n c.r *= 0.9;\n #endif\n",
+                "#ifdef _MAIN_LIGHT_SHADOWS_CASCADE\n c.r *= 0.8;\n #endif\n",
+                "#ifdef _ADDITIONAL_LIGHTS\n c.g *= 0.7;\n #endif\n",
+                "#ifdef _SHADOWS_SOFT\n c.b *= 0.6;\n #endif\n",
+                "#ifdef _FORWARD_PLUS\n c.r += 0.1;\n #endif\n",
+                "#ifdef _SCREEN_SPACE_OCCLUSION\n c.g += 0.1;\n #endif\n",
+                "#ifdef _REFLECTION_PROBE_BLENDING\n c.b += 0.1;\n #endif\n",
+                "#ifdef FOG_LINEAR\n c.rgb *= 0.5;\n #endif\n",
+                "#ifdef LIGHTMAP_ON\n c.rgb += 0.2;\n #endif\n",
+            ),
+        );
+        let urp_lit_shadow = minimal_hlsl_pass(
+            Some("ShadowCaster"),
+            "#pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW\n",
+            "#ifdef _CASTING_PUNCTUAL_LIGHT_SHADOW\n c.r = 0.25;\n #endif\n",
+        );
+        let urp_lit_gbuffer = minimal_hlsl_pass(
+            Some("UniversalGBuffer"),
+            "#pragma multi_compile _ _RENDER_PASS_ENABLED\n#pragma multi_compile _ LIGHTMAP_ON\n",
+            "#ifdef _RENDER_PASS_ENABLED\n c.g = 0.5;\n #endif\n",
+        );
+        let urp_lit_meta = minimal_hlsl_pass(Some("Meta"), "", "");
+        let urp_lit_src = minimal_shader(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalPipeline"),
+            &[urp_lit_fwd, urp_lit_shadow, urp_lit_gbuffer, urp_lit_meta],
+            Some("Hidden/Universal Render Pipeline/FallbackError"),
+        );
+
+        let urp_simple_src = minimal_shader(
+            "Universal Render Pipeline/Simple Lit",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                Some("UniversalForward"),
+                "#pragma multi_compile _ _MAIN_LIGHT_SHADOWS\n#pragma multi_compile_fog\n",
+                "#ifdef _MAIN_LIGHT_SHADOWS\n c.r = 0.5;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_unlit_src = minimal_shader(
+            "Universal Render Pipeline/Unlit",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                Some("UniversalForward"),
+                "#pragma multi_compile_fog\n",
+                "",
+            )],
+            None,
+        );
+        let urp_blit_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/Blit",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _LINEAR_TO_SRGB_CONVERSION\n#pragma multi_compile _ BLIT_DECODE_HDR\n",
+                "#ifdef BLIT_DECODE_HDR\n c.r = 0.3;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_copy_depth_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/CopyDepth",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _DEPTH_MSAA_2 _DEPTH_MSAA_4 _DEPTH_MSAA_8\n#pragma multi_compile _ _OUTPUT_DEPTH\n",
+                "#ifdef _DEPTH_MSAA_2\n c.r = 0.2;\n #endif\n#ifdef _DEPTH_MSAA_4\n c.r = 0.4;\n #endif\n#ifdef _DEPTH_MSAA_8\n c.r = 0.8;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_fallback_err_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/FallbackError",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(None, "", "")],
+            None,
+        );
+        let urp_stencil_deferred_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/StencilDeferred",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                concat!(
+                    "#pragma multi_compile _ _POINT _SPOT _DIRECTIONAL\n",
+                    "#pragma multi_compile _ _DEFERRED_MAIN_LIGHT\n",
+                    "#pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE\n",
+                    "#pragma multi_compile _ _SHADOWS_SOFT\n",
+                    "#pragma multi_compile _ _SCREEN_SPACE_OCCLUSION\n",
+                    "#pragma multi_compile _ _RENDER_PASS_ENABLED\n",
+                ),
+                "#ifdef _DIRECTIONAL\n c.r = 0.4;\n #endif\n#ifdef _POINT\n c.g = 0.4;\n #endif\n#ifdef _SCREEN_SPACE_OCCLUSION\n c.b = 0.4;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_ssao_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _INTERLEAVED_GRADIENT _BLUE_NOISE\n#pragma multi_compile _SAMPLE_COUNT_LOW _SAMPLE_COUNT_MEDIUM\n#pragma multi_compile _SOURCE_DEPTH_LOW _SOURCE_DEPTH_MEDIUM _SOURCE_DEPTH_HIGH _SOURCE_DEPTH_NORMALS\n",
+                "#ifdef _BLUE_NOISE\n c.r = 0.5;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_ss_shadows_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(None, "", "")],
+            None,
+        );
+        let urp_uber_post_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/UberPost",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _BLOOM_LQ _BLOOM_HQ\n#pragma multi_compile _ _HDR_GRADING _TONEMAP_ACES _TONEMAP_NEUTRAL\n#pragma multi_compile _ _DISTORTION\n#pragma multi_compile _ _LINEAR_TO_SRGB_CONVERSION _USE_FAST_SRGB_LINEAR_CONVERSION\n",
+                "#ifdef _BLOOM_HQ\n c.r = 0.7;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_bokeh_dof_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _ENABLE_ALPHA_OUTPUT\n",
+                "",
+            )],
+            None,
+        );
+        let urp_terrain_src = minimal_shader(
+            "Universal Render Pipeline/Terrain/Lit",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                Some("UniversalForward"),
+                "#pragma multi_compile _ _NORMALMAP\n#pragma multi_compile _ _ALPHATEST_ON\n#pragma multi_compile _ _MAIN_LIGHT_SHADOWS\n",
+                "#ifdef _NORMALMAP\n c.g = 0.6;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_sprite2d_src = minimal_shader(
+            "Universal Render Pipeline/2D/Sprite-Lit-Default",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                Some("Universal2D"),
+                "#pragma multi_compile _ USE_SHAPE_LIGHT_TYPE_0\n#pragma multi_compile _ USE_SHAPE_LIGHT_TYPE_1\n",
+                "#ifdef USE_SHAPE_LIGHT_TYPE_0\n c.r = 0.6;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_light2d_src = minimal_shader(
+            "Hidden/Light2D",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ USE_SHAPE_LIGHT_TYPE_0 USE_SHAPE_LIGHT_TYPE_1 USE_SHAPE_LIGHT_TYPE_2 USE_SHAPE_LIGHT_TYPE_3\n#pragma multi_compile _ USE_ADDITIVE_BLENDING\n#pragma multi_compile _ USE_SHADOW_MAP\n#pragma multi_compile _ USE_NORMAL_MAP\n",
+                "#ifdef USE_SHADOW_MAP\n c.b = 0.6;\n #endif\n",
+            )],
+            None,
+        );
+
+        if include_urp_package {
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Lit.shader"),
+                "11111111111111111111111111111101",
+                &urp_lit_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/SimpleLit.shader"),
+                "11111111111111111111111111111102",
+                &urp_simple_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Unlit.shader"),
+                "11111111111111111111111111111103",
+                &urp_unlit_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Blit.shader"),
+                "11111111111111111111111111111104",
+                &urp_blit_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/CopyDepth.shader"),
+                "11111111111111111111111111111105",
+                &urp_copy_depth_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/FallbackError.shader"),
+                "11111111111111111111111111111106",
+                &urp_fallback_err_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/StencilDeferred.shader"),
+                "11111111111111111111111111111107",
+                &urp_stencil_deferred_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/SSAO.shader"),
+                "11111111111111111111111111111108",
+                &urp_ssao_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/ScreenSpaceShadows.shader"),
+                "11111111111111111111111111111109",
+                &urp_ss_shadows_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/UberPost.shader"),
+                "11111111111111111111111111111110",
+                &urp_uber_post_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/BokehDOF.shader"),
+                "11111111111111111111111111111111",
+                &urp_bokeh_dof_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/TerrainLit.shader"),
+                "11111111111111111111111111111112",
+                &urp_terrain_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Sprite2DLit.shader"),
+                "11111111111111111111111111111113",
+                &urp_sprite2d_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Light2D.shader"),
+                "11111111111111111111111111111114",
+                &urp_light2d_src,
+            );
+        }
+
+        // Mock Built-in RP shaders in a sibling package (so they're in `ShaderIndex` like Unity's
+        // built-in shader roots, without being in `Assets/`).
+        let builtin_pkg_root = root.join("Packages/com.mock.builtin-shaders");
+        fs::create_dir_all(builtin_pkg_root.join("Shaders")).unwrap();
+        write_test_shader(
+            &builtin_pkg_root.join("Shaders/Standard.shader"),
+            "22222222222222222222222222222201",
+            &minimal_shader(
+                "Standard",
+                None,
+                &[minimal_hlsl_pass(
+                    Some("ForwardBase"),
+                    "#pragma multi_compile _ DIRECTIONAL\n#pragma multi_compile _ SHADOWS_SCREEN\n#pragma multi_compile_fog\n",
+                    "#ifdef DIRECTIONAL\n c.r = 0.5;\n #endif\n",
+                )],
+                Some("Legacy Shaders/Diffuse"),
+            ),
+        );
+        write_test_shader(
+            &builtin_pkg_root.join("Shaders/InternalDeferred.shader"),
+            "22222222222222222222222222222202",
+            &minimal_shader(
+                "Hidden/Internal-DeferredShading",
+                None,
+                &[minimal_hlsl_pass(
+                    None,
+                    "#pragma multi_compile _ UNITY_HDR_ON\n#pragma multi_compile _ DIRECTIONAL POINT SPOT\n",
+                    "#ifdef UNITY_HDR_ON\n c.g = 0.5;\n #endif\n",
+                )],
+                None,
+            ),
+        );
+        write_test_shader(
+            &builtin_pkg_root.join("Shaders/LegacyDiffuse.shader"),
+            "22222222222222222222222222222203",
+            &minimal_shader(
+                "Legacy Shaders/Diffuse",
+                None,
+                &[minimal_hlsl_pass(
+                    Some("ForwardBase"),
+                    "#pragma multi_compile _ DIRECTIONAL\n",
+                    "",
+                )],
+                None,
+            ),
+        );
+        write_test_shader(
+            &builtin_pkg_root.join("Shaders/UIDefault.shader"),
+            "22222222222222222222222222222204",
+            &minimal_shader(
+                "UI/Default",
+                None,
+                &[minimal_hlsl_pass(
+                    None,
+                    "#pragma multi_compile _ UNITY_UI_CLIP_RECT\n#pragma multi_compile _ UNITY_UI_ALPHACLIP\n#pragma multi_compile_fog\n",
+                    "#ifdef UNITY_UI_CLIP_RECT\n c.a *= 0.5;\n #endif\n",
+                )],
+                None,
+            ),
+        );
+        write_test_shader(
+            &builtin_pkg_root.join("Shaders/BlitCopy.shader"),
+            "22222222222222222222222222222205",
+            &minimal_shader(
+                "Hidden/BlitCopy",
+                None,
+                &[minimal_hlsl_pass(None, "", "")],
+                None,
+            ),
+        );
+
+        // Dual-RP project shader: has BOTH a URP SubShader AND an untagged Built-in fallback
+        // SubShader + `Fallback "Legacy Shaders/Diffuse"`.
+        let dual_rp_src = format!(
+            "Shader \"Custom/DualRP\" {{\n\
+             SubShader {{\n  Tags {{ \"RenderPipeline\"=\"UniversalPipeline\" }}\n  {}\n}}\n\
+             SubShader {{\n  {}\n}}\n\
+             Fallback \"Legacy Shaders/Diffuse\"\n}}\n",
+            minimal_hlsl_pass(
+                Some("UniversalForward"),
+                "#pragma multi_compile _ _MAIN_LIGHT_SHADOWS\n#pragma multi_compile _ _CUSTOM_TINT\n",
+                "#ifdef _CUSTOM_TINT\n c.r = 0.2;\n #endif\n",
+            ),
+            minimal_hlsl_pass(
+                Some("ForwardBase"),
+                "#pragma multi_compile _ DIRECTIONAL\n#pragma multi_compile _ SHADOWS_SCREEN\n",
+                "#ifdef DIRECTIONAL\n c.b = 0.2;\n #endif\n",
+            ),
+        );
+        let dual_rp_path = assets.join("Shaders/DualRP.shader");
+        write_test_shader(
+            &dual_rp_path,
+            "33333333333333333333333333333301",
+            &dual_rp_src,
+        );
+
+        // Unreferenced AssetStore/demo shader + material (NOT in `reachable_files`).
+        let demo_shader_path = assets.join("UnusedDemo/Demo.shader");
+        write_test_shader(
+            &demo_shader_path,
+            "33333333333333333333333333333302",
+            &minimal_shader(
+                "Custom/UnusedDemo",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        let demo_mat_path = assets.join("UnusedDemo/Demo.mat");
+        fs::write(
+            &demo_mat_path,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Demo\n  m_Shader: {fileID: 4800000, guid: 33333333333333333333333333333302, type: 3}\n",
+        )
+        .unwrap();
+
+        // Reachable materials (`Hero.mat` -> `Custom/DualRP`, `UrpLit.mat` -> `URP/Lit`).
+        let hero_mat_path = assets.join("Materials/Hero.mat");
+        fs::write(
+            &hero_mat_path,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Hero\n  m_Shader: {fileID: 4800000, guid: 33333333333333333333333333333301, type: 3}\n  m_ValidKeywords: [_CUSTOM_TINT]\n",
+        )
+        .unwrap();
+        let urp_lit_mat_path = assets.join("Materials/UrpLit.mat");
+        fs::write(
+            &urp_lit_mat_path,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: UrpLit\n  m_Shader: {fileID: 4800000, guid: 11111111111111111111111111111101, type: 3}\n",
+        )
+        .unwrap();
+
+        // Reachable scene with fog=0, post-processing=0, no lightmaps, no terrain.
+        let scene_path = assets.join("Scenes/Main.unity");
+        fs::write(
+            &scene_path,
+            "%YAML 1.1\n--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n  m_LightingDataAsset: {fileID: 0}\n--- !u!114 &10\nMonoBehaviour:\n  m_RenderPostProcessing: 0\n  m_Antialiasing: 0\n",
+        )
+        .unwrap();
+
+        // URP pipeline + renderer assets + GlobalSettings (referencing StencilDeferred &
+        // DefaultVolumeProfile to verify config-asset filtering).
+        let urp_asset_path = assets.join("Settings/TestURP.asset");
+        fs::write(&urp_asset_path, urp_asset_yaml).unwrap();
+        fs::write(
+            assets.join("Settings/TestURP.asset.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444401\n",
+        )
+        .unwrap();
+        let renderer_asset_path = assets.join("Settings/TestRenderer.asset");
+        fs::write(&renderer_asset_path, renderer_asset_yaml).unwrap();
+        fs::write(
+            assets.join("Settings/TestRenderer.asset.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444402\n",
+        )
+        .unwrap();
+        let global_settings_path =
+            assets.join("Settings/UniversalRenderPipelineGlobalSettings.asset");
+        fs::write(
+            &global_settings_path,
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: UniversalRenderPipelineGlobalSettings\n  m_SettingsList:\n    - m_StencilDeferred: {fileID: 4800000, guid: 11111111111111111111111111111107, type: 3}\n    - m_VolumeProfile: {fileID: 11400000, guid: 99999999999999999999999999999999, type: 2}\n",
+        )
+        .unwrap();
+
+        let gs_path = ps.join("GraphicsSettings.asset");
+        let custom_rp = if include_urp_package {
+            "{fileID: 11400000, guid: 44444444444444444444444444444401, type: 2}"
+        } else {
+            "{fileID: 0}"
+        };
+        fs::write(
+            &gs_path,
+            format!(
+                "%YAML 1.1\n--- !u!30 &1\nGraphicsSettings:\n  m_AlwaysIncludedShaders: []\n  m_PreloadedShaders: []\n  m_CustomRenderPipeline: {custom_rp}\n"
+            ),
+        )
+        .unwrap();
+        let qs_path = ps.join("QualitySettings.asset");
+        fs::write(
+            &qs_path,
+            format!(
+                "%YAML 1.1\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 0\n  m_PerPlatformDefaultQuality:\n    Android: 0\n  m_QualitySettings:\n  - name: Mobile\n    customRenderPipeline: {custom_rp}\n"
+            ),
+        )
+        .unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let mut packages = vec![unbound_project::Package {
+            name: "com.mock.builtin-shaders".into(),
+            version: "1.0.0".into(),
+            source: unbound_project::PackageSource::Local,
+            root: builtin_pkg_root,
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        }];
+        if include_urp_package {
+            packages.push(unbound_project::Package {
+                name: "com.unity.render-pipelines.universal".into(),
+                version: "17.0.3".into(),
+                source: unbound_project::PackageSource::Registry,
+                root: urp_pkg_root,
+                testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            });
+        }
+
+        let project = Project {
+            root: root.clone(),
+            assets: assets.clone(),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: tmp.join("missing-install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages,
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let mut reachable = BTreeSet::new();
+        reachable.insert(scene_path);
+        reachable.insert(hero_mat_path);
+        reachable.insert(urp_lit_mat_path);
+        reachable.insert(urp_asset_path);
+        reachable.insert(renderer_asset_path);
+        reachable.insert(global_settings_path);
+        reachable.insert(gs_path);
+        reachable.insert(qs_path);
+        // Simulate `build_android.rs` `seed_shaders: true` putting all `.shader` paths into
+        // `reachable_files`: `Demo.shader` being in `reachable_files` must NOT force it into
+        // the compiled bundle when no reachable material/asset references it.
+        reachable.insert(dual_rp_path);
+        reachable.insert(demo_shader_path);
+
+        (project, reachable)
+    }
+
+    const FORWARD_ONLY_URP_YAML: &str = "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: ForwardURP
+  m_RendererDataList:
+  - {fileID: 11400000, guid: 44444444444444444444444444444402, type: 2}
+  m_RendererType: 1
+  m_MainLightShadowsSupported: 0
+  m_AdditionalLightsRenderingMode: 0
+  m_AdditionalLightShadowsSupported: 0
+  m_SoftShadowsSupported: 0
+  m_SupportsHDR: 0
+  m_MSAA: 1
+  m_RenderScale: 1
+  m_UpscalingFilter: 0
+  m_ReflectionProbeBlending: 0
+  m_ReflectionProbeBoxProjection: 0
+  m_SupportScreenSpaceLensFlare: 0
+  m_SupportDataDrivenLensFlare: 0
+";
+
+    const FORWARD_ONLY_RENDERER_YAML: &str = "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: ForwardRenderer
+  m_RenderingMode: 0
+  m_RendererFeatures: []
+  debugShaders:
+    m_DebugStencil: {fileID: 4800000, guid: 11111111111111111111111111111107, type: 3}
+";
+
+    #[test]
+    fn urp_forward_only_stripping_eliminates_unused_subsystems_builtin_and_unreachable_shaders() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_urp_forward_strip_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let (project, reachable) = create_mock_urp_project(
+            &tmp,
+            FORWARD_ONLY_URP_YAML,
+            FORWARD_ONLY_RENDERER_YAML,
+            true,
+        );
+
+        let stripped_path = tmp.join("stripped.ushader");
+        let stripped_summary = precompile_project_shaders(
+            &project,
+            &PrecompileTarget {
+                target_name: "Android",
+                device: GraphicsDevice::Vulkan,
+                extra_shader_files: Vec::new(),
+                reachable_files: Some(reachable),
+            },
+            &stripped_path,
+        )
+        .expect("stripped precompile");
+        let stripped_bytes = fs::read(&stripped_path).unwrap();
+        let stripped_bundle = PrecompiledShaderBundle::decode(&stripped_bytes).unwrap();
+        let stripped_names: BTreeSet<&str> = stripped_bundle
+            .shaders
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+
+        // 1. Disabled URP subsystems, Built-in-only shaders, and unreferenced Assets shaders must
+        //    all be stripped.
+        for must_strip in [
+            "Hidden/Universal Render Pipeline/StencilDeferred",
+            "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
+            "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
+            "Hidden/Universal Render Pipeline/UberPost",
+            "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            "Universal Render Pipeline/Terrain/Lit",
+            "Universal Render Pipeline/2D/Sprite-Lit-Default",
+            "Hidden/Light2D",
+            "Standard",
+            "Hidden/Internal-DeferredShading",
+            "Legacy Shaders/Diffuse",
+            "Custom/UnusedDemo",
+        ] {
+            assert!(
+                !stripped_names.contains(must_strip),
+                "expected `{must_strip}` to be stripped on Forward-only 3D URP fixture; got {stripped_names:?}"
+            );
+        }
+
+        // 2. Reachable & core shaders must remain present.
+        for must_keep in [
+            "Universal Render Pipeline/Lit",
+            "Universal Render Pipeline/Simple Lit",
+            "Universal Render Pipeline/Unlit",
+            "Hidden/Universal Render Pipeline/Blit",
+            "Hidden/Universal Render Pipeline/CopyDepth",
+            "Hidden/Universal Render Pipeline/FallbackError",
+            "UI/Default",
+            "Hidden/BlitCopy",
+            "Custom/DualRP",
+        ] {
+            assert!(
+                stripped_names.contains(must_keep),
+                "expected `{must_keep}` to be kept; got {stripped_names:?}"
+            );
+        }
+
+        // 3. Dual-RP shader compiled ONLY its URP `UniversalForward` pass (never Built-in
+        //    `ForwardBase`), with its material keyword `_CUSTOM_TINT` preserved.
+        let dual_variants: Vec<&PrecompiledVariant> = stripped_bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Custom/DualRP")
+            .collect();
+        assert!(!dual_variants.is_empty());
+        assert!(
+            dual_variants
+                .iter()
+                .all(|v| !v.program_key.ends_with(":forwardbase")
+                    && !v
+                        .keywords
+                        .iter()
+                        .any(|k| k == "DIRECTIONAL" || k == "SHADOWS_SCREEN")),
+            "dual-RP shader must not compile Built-in ForwardBase SubShader under URP: {dual_variants:?}"
+        );
+        assert!(
+            dual_variants
+                .iter()
+                .any(|v| v.keywords == vec!["_CUSTOM_TINT".to_string()]),
+            "reachable Hero.mat `_CUSTOM_TINT` keyword must be preserved on Custom/DualRP"
+        );
+
+        // 4. `Universal Render Pipeline/Lit` must skip ShadowCaster, UniversalGBuffer, Meta,
+        //    shadows, additional lights, soft shadows, fog, and lightmaps.
+        let lit_variants: Vec<&PrecompiledVariant> = stripped_bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Universal Render Pipeline/Lit")
+            .collect();
+        assert_eq!(
+            lit_variants.len(),
+            1,
+            "Forward-only shadowless/fogless/lightmapless URP/Lit should compile only the base variant, got: {:?}",
+            lit_variants
+                .iter()
+                .map(|v| (&v.program_key, &v.keywords))
+                .collect::<Vec<_>>()
+        );
+        assert!(lit_variants[0].keywords.is_empty());
+
+        // 5. `CopyDepth` must not emit `_DEPTH_MSAA_*` when `m_MSAA: 1`.
+        let copy_depth_variants: Vec<&PrecompiledVariant> = stripped_bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Hidden/Universal Render Pipeline/CopyDepth")
+            .collect();
+        assert!(
+            copy_depth_variants
+                .iter()
+                .all(|v| !v.keywords.iter().any(|k| k.starts_with("_DEPTH_MSAA_"))),
+            "CopyDepth must strip MSAA variants when m_MSAA == 1"
+        );
+
+        // 6. Compare against unparsed/unfiltered baseline on the exact same project (simulating
+        //    unparsed URP profile + unfiltered project scan).
+        let tmp_base = tmp.join("baseline");
+        let (base_project, _) = create_mock_urp_project(
+            &tmp_base,
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Unparsed\n",
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: UnparsedRenderer\n",
+            true,
+        );
+        let base_path = tmp.join("baseline.ushader");
+        let base_summary = precompile_project_shaders(
+            &base_project,
+            &PrecompileTarget {
+                target_name: "Android",
+                device: GraphicsDevice::Vulkan,
+                extra_shader_files: Vec::new(),
+                reachable_files: None,
+            },
+            &base_path,
+        )
+        .expect("baseline precompile");
+
+        let reduction_pct = 100.0
+            * (1.0 - (stripped_summary.variant_count as f64 / base_summary.variant_count as f64));
+        println!(
+            "URP Forward-only fixture: shaders {} -> {}, variants {} -> {} ({:.1}% drop), bundle {} B -> {} B ({:.1}% drop)",
+            base_summary.shader_count,
+            stripped_summary.shader_count,
+            base_summary.variant_count,
+            stripped_summary.variant_count,
+            reduction_pct,
+            base_summary.bundle_bytes,
+            stripped_summary.bundle_bytes,
+            100.0
+                * (1.0 - (stripped_summary.bundle_bytes as f64 / base_summary.bundle_bytes as f64)),
+        );
+        assert!(
+            reduction_pct >= 65.0,
+            "expected >= 65% variant reduction on Forward-only 3D URP fixture, got {:.1}% ({} -> {} variants, {} -> {} bytes, {} -> {} shaders)",
+            reduction_pct,
+            base_summary.variant_count,
+            stripped_summary.variant_count,
+            base_summary.bundle_bytes,
+            stripped_summary.bundle_bytes,
+            base_summary.shader_count,
+            stripped_summary.shader_count,
+        );
+        assert!(
+            stripped_summary.bundle_bytes < base_summary.bundle_bytes,
+            "expected stripped bundle ({} B) to be smaller than baseline ({} B)",
+            stripped_summary.bundle_bytes,
+            base_summary.bundle_bytes
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn urp_feature_positive_controls_preserve_deferred_ssao_2d_shadows_and_unparsed_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_urp_pos_controls_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Control 1: Deferred (`m_RenderingMode: 1`) preserves `StencilDeferred` and GBuffer pass.
+        {
+            let dir = tmp.join("deferred");
+            let renderer_yaml = "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: DeferredRenderer
+  m_RenderingMode: 1
+  m_RendererFeatures: []
+";
+            let (proj, reach) =
+                create_mock_urp_project(&dir, FORWARD_ONLY_URP_YAML, renderer_yaml, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name == "Hidden/Universal Render Pipeline/StencilDeferred"),
+                "Deferred control must preserve StencilDeferred"
+            );
+            assert!(
+                bundle
+                    .variants
+                    .iter()
+                    .any(|v| v.shader_name == "Universal Render Pipeline/Lit"
+                        && v.program_key.ends_with(":universalgbuffer")),
+                "Deferred control must preserve UniversalGBuffer pass on URP/Lit"
+            );
+        }
+
+        // Control 2: SSAO renderer feature preserves SSAO shader and `_SCREEN_SPACE_OCCLUSION`.
+        {
+            let dir = tmp.join("ssao");
+            let renderer_yaml = format!(
+                "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: ForwardRenderer
+  m_RenderingMode: 0
+  m_RendererFeatures:
+  - {{fileID: 11400000, guid: {UNITY_URP_SSAO_SCRIPT_GUID}, type: 3}}
+"
+            );
+            let (proj, reach) =
+                create_mock_urp_project(&dir, FORWARD_ONLY_URP_YAML, &renderer_yaml, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name
+                        == "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion"),
+                "SSAO control must preserve ScreenSpaceAmbientOcclusion"
+            );
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Universal Render Pipeline/Lit"
+                        && v.keywords.iter().any(|k| k == "_SCREEN_SPACE_OCCLUSION")
+                }),
+                "SSAO control must preserve _SCREEN_SPACE_OCCLUSION variant on URP/Lit"
+            );
+        }
+
+        // Control 3: 2D Renderer via Unity 6000.0 `m_RendererType: 1` + `Renderer2DData`
+        // (`m_LightBlendStyles:`) preserves `Hidden/Light2D`, `2D/Sprite-Lit-Default`, and
+        // `Universal2D` variants.
+        {
+            let dir = tmp.join("urp2d");
+            let renderer_2d_yaml = "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: Renderer2D
+  m_LightBlendStyles:
+  - name: Multiply
+";
+            let (proj, reach) =
+                create_mock_urp_project(&dir, FORWARD_ONLY_URP_YAML, renderer_2d_yaml, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle.shaders.iter().any(|s| s.name == "Hidden/Light2D"),
+                "2D Renderer control must preserve Hidden/Light2D"
+            );
+            assert!(
+                bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name == "Universal Render Pipeline/2D/Sprite-Lit-Default"),
+                "2D Renderer control must preserve 2D/Sprite-Lit-Default"
+            );
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Universal Render Pipeline/2D/Sprite-Lit-Default"
+                        && v.keywords.iter().any(|k| k == "USE_SHAPE_LIGHT_TYPE_0")
+                }),
+                "2D Renderer control must preserve Universal2D shape-light variants"
+            );
+        }
+
+        // Control 4: Main-light shadows (`m_MainLightShadowsSupported: 1`, `m_SoftShadowsSupported: 1`)
+        // preserves `ScreenSpaceShadows`, `ShadowCaster` pass, and shadow variants.
+        {
+            let dir = tmp.join("shadows");
+            let shadows_urp_yaml = FORWARD_ONLY_URP_YAML
+                .replace(
+                    "m_MainLightShadowsSupported: 0",
+                    "m_MainLightShadowsSupported: 1",
+                )
+                .replace("m_SoftShadowsSupported: 0", "m_SoftShadowsSupported: 1");
+            let (proj, reach) =
+                create_mock_urp_project(&dir, &shadows_urp_yaml, FORWARD_ONLY_RENDERER_YAML, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name == "Hidden/Universal Render Pipeline/ScreenSpaceShadows"),
+                "Shadows control must preserve ScreenSpaceShadows"
+            );
+            assert!(
+                bundle
+                    .variants
+                    .iter()
+                    .any(|v| v.shader_name == "Universal Render Pipeline/Lit"
+                        && v.program_key.ends_with(":shadowcaster")),
+                "Shadows control must preserve ShadowCaster pass"
+            );
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Universal Render Pipeline/Lit"
+                        && v.keywords
+                            .iter()
+                            .any(|k| k == "_MAIN_LIGHT_SHADOWS_CASCADE")
+                        && v.keywords.iter().any(|k| k == "_SHADOWS_SOFT")
+                }),
+                "Shadows control must preserve _MAIN_LIGHT_SHADOWS_CASCADE + _SHADOWS_SOFT variants"
+            );
+        }
+
+        // Control 5: Missing/unresolvable URP asset falls back conservatively (`parsed == false`),
+        // and missing scene reachability (`scene_signals_scanned == false`) conservatively retains
+        // scene-gated URP subsystems too.
+        {
+            let dir = tmp.join("unparsed_fallback");
+            let (proj, mut reach) = create_mock_urp_project(
+                &dir,
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Empty\n",
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: EmptyR\n",
+                true,
+            );
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach.clone()),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            for expected in [
+                "Hidden/Universal Render Pipeline/StencilDeferred",
+                "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
+                "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
+                "Hidden/Light2D",
+                "Universal Render Pipeline/2D/Sprite-Lit-Default",
+            ] {
+                assert!(
+                    bundle.shaders.iter().any(|s| s.name == expected),
+                    "unparsed URP profile fallback must conservatively keep `{expected}`"
+                );
+            }
+
+            // Without any scanned scene (`scene_signals_scanned == false`), scene-gated URP
+            // subsystems (`Terrain/Lit`, `UberPost`) must also be conservatively retained.
+            reach.retain(|p| p.extension().and_then(|e| e.to_str()) != Some("unity"));
+            let out_no_scene = dir.join("out_no_scene.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out_no_scene,
+            )
+            .unwrap();
+            let bundle_no_scene =
+                PrecompiledShaderBundle::decode(&fs::read(&out_no_scene).unwrap()).unwrap();
+            for expected in [
+                "Universal Render Pipeline/Terrain/Lit",
+                "Hidden/Universal Render Pipeline/UberPost",
+            ] {
+                assert!(
+                    bundle_no_scene.shaders.iter().any(|s| s.name == expected),
+                    "unscanned scene fallback must conservatively keep `{expected}`"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reachability_controls_preserve_graphics_settings_resources_addressables_shader_find_and_renderer_features()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_reach_controls_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let renderer_with_custom_fx = "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: ForwardRenderer
+  m_RenderingMode: 0
+  m_RendererFeatures:
+  - {fileID: 11400000, guid: 55555555555555555555555555555507, type: 3}
+  debugShaders:
+    m_DebugStencil: {fileID: 4800000, guid: 11111111111111111111111111111107, type: 3}
+";
+        let (proj, reachable) =
+            create_mock_urp_project(&tmp, FORWARD_ONLY_URP_YAML, renderer_with_custom_fx, true);
+        let assets = &proj.assets;
+
+        // 1. `m_AlwaysIncludedShaders` target
+        write_test_shader(
+            &assets.join("Extra/AlwaysInc.shader"),
+            "55555555555555555555555555555501",
+            &minimal_shader(
+                "Custom/AlwaysIncluded",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        // 2. `m_PreloadedShaders` `.shadervariants` target with custom keyword `_SVC_SPECIAL`
+        write_test_shader(
+            &assets.join("Extra/PreloadedSvc.shader"),
+            "55555555555555555555555555555502",
+            &minimal_shader(
+                "Custom/PreloadedSvc",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(
+                    Some("UniversalForward"),
+                    "#pragma multi_compile _ _SVC_SPECIAL\n",
+                    "#ifdef _SVC_SPECIAL\n c.r = 0.33;\n #endif\n",
+                )],
+                None,
+            ),
+        );
+        fs::write(
+            assets.join("Extra/Preloaded.shadervariants"),
+            "%YAML 1.1\n--- !u!200 &20000000\nShaderVariantCollection:\n  m_Name: Preloaded\n  m_Shaders:\n  - first: {fileID: 4800000, guid: 55555555555555555555555555555502, type: 3}\n    second:\n      variants:\n      - keywords: _SVC_SPECIAL\n        passType: 0\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("Extra/Preloaded.shadervariants.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666601\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.root.join("ProjectSettings/GraphicsSettings.asset"),
+            "%YAML 1.1\n--- !u!30 &1\nGraphicsSettings:\n  m_AlwaysIncludedShaders:\n  - {fileID: 4800000, guid: 55555555555555555555555555555501, type: 3}\n  m_PreloadedShaders:\n  - {fileID: 20000000, guid: 66666666666666666666666666666601, type: 2}\n  m_CustomRenderPipeline: {fileID: 11400000, guid: 44444444444444444444444444444401, type: 2}\n",
+        )
+        .unwrap();
+
+        // 3. `Resources/` shader
+        write_test_shader(
+            &assets.join("Resources/RuntimeRes.shader"),
+            "55555555555555555555555555555503",
+            &minimal_shader(
+                "Custom/ResourcesOnly",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+
+        // 4. Addressables group entries: direct material GUID + folder GUID containing prefab -> mat -> shader
+        write_test_shader(
+            &assets.join("Addr/AddrDirect.shader"),
+            "55555555555555555555555555555504",
+            &minimal_shader(
+                "Custom/AddrDirect",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        fs::write(
+            assets.join("Addr/AddrDirect.mat"),
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: AddrDirect\n  m_Shader: {fileID: 4800000, guid: 55555555555555555555555555555504, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("Addr/AddrDirect.mat.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666602\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(assets.join("AddrFolder")).unwrap();
+        fs::write(
+            assets.join("AddrFolder.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666603\nfolderAsset: yes\n",
+        )
+        .unwrap();
+        write_test_shader(
+            &assets.join("Addr/AddrFolderShader.shader"),
+            "55555555555555555555555555555505",
+            &minimal_shader(
+                "Custom/AddrFolderShader",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        fs::write(
+            assets.join("Addr/AddrFolderMat.mat"),
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: AddrFolderMat\n  m_Shader: {fileID: 4800000, guid: 55555555555555555555555555555505, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("Addr/AddrFolderMat.mat.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666604\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("AddrFolder/Enemy.prefab"),
+            "%YAML 1.1\n--- !u!23 &2300000\nMeshRenderer:\n  m_Materials:\n  - {fileID: 2100000, guid: 66666666666666666666666666666604, type: 2}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(assets.join("AddressableAssetsData/AssetGroups")).unwrap();
+        fs::write(
+            assets.join("AddressableAssetsData/AssetGroups/DefaultGroup.asset"),
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_SerializeEntries:\n  - m_GUID: 66666666666666666666666666666602\n  - m_GUID: 66666666666666666666666666666603\n",
+        )
+        .unwrap();
+
+        // 5. C# `Shader.Find` (literal + const + commented-out negative control + dynamic fog)
+        write_test_shader(
+            &assets.join("Extra/DynLiteral.shader"),
+            "55555555555555555555555555555506",
+            &minimal_shader(
+                "Custom/DynLiteral",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        write_test_shader(
+            &assets.join("Extra/CustomRendererFx.shader"),
+            "55555555555555555555555555555507",
+            &minimal_shader(
+                "Custom/CustomRendererFx",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        write_test_shader(
+            &assets.join("Extra/DynConst.shader"),
+            "55555555555555555555555555555508",
+            &minimal_shader(
+                "Custom/DynConst",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        write_test_shader(
+            &assets.join("Extra/CommentedOut.shader"),
+            "55555555555555555555555555555509",
+            &minimal_shader(
+                "Custom/CommentedOut",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        write_test_shader(
+            &assets.join("Extra/PluginShader.shader"),
+            "55555555555555555555555555555510",
+            &minimal_shader(
+                "Custom/PluginShader",
+                Some("UniversalPipeline"),
+                &[minimal_hlsl_pass(Some("UniversalForward"), "", "")],
+                None,
+            ),
+        );
+        fs::create_dir_all(assets.join("Scripts")).unwrap();
+        fs::write(
+            assets.join("Scripts/ShaderLoader.cs"),
+            r#"
+using UnityEngine;
+public class ShaderLoader : MonoBehaviour {
+    private const string kDynConst = "Custom/DynConst";
+    void Start() {
+        var a = Shader.Find("Custom/DynLiteral");
+        var b = Shader.Find(kDynConst);
+        // var c = Shader.Find("Custom/CommentedOut");
+        RenderSettings.fog = true;
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // 6. Managed plugin `.dll` containing UTF-16LE `"Custom/PluginShader"`
+        fs::create_dir_all(assets.join("Plugins")).unwrap();
+        let mut fake_dll = b"MZ".to_vec();
+        fake_dll.resize(128, 0);
+        fake_dll.extend(
+            "Custom/PluginShader"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        fs::write(assets.join("Plugins/ThirdParty.dll"), &fake_dll).unwrap();
+
+        let out = tmp.join("reach_controls.ushader");
+        precompile_project_shaders(
+            &proj,
+            &PrecompileTarget {
+                target_name: "Android",
+                device: GraphicsDevice::Vulkan,
+                extra_shader_files: Vec::new(),
+                reachable_files: Some(reachable.clone()),
+            },
+            &out,
+        )
+        .unwrap();
+        let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+        let names: BTreeSet<&str> = bundle.shaders.iter().map(|s| s.name.as_str()).collect();
+
+        for must_keep in [
+            "Custom/AlwaysIncluded",
+            "Custom/PreloadedSvc",
+            "Custom/ResourcesOnly",
+            "Custom/AddrDirect",
+            "Custom/AddrFolderShader",
+            "Custom/DynLiteral",
+            "Custom/DynConst",
+            "Custom/PluginShader",
+            "Custom/CustomRendererFx",
+        ] {
+            assert!(
+                names.contains(must_keep),
+                "reachability positive control failed: missing `{must_keep}` in {names:?}"
+            );
+        }
+        assert!(
+            !names.contains("Custom/CommentedOut"),
+            "commented-out Shader.Find must not retain Custom/CommentedOut"
+        );
+        assert!(
+            !names.contains("Custom/UnusedDemo"),
+            "unreachable UnusedDemo must still be stripped when Addressables resolves cleanly"
+        );
+        assert!(
+            !names.contains("Hidden/Universal Render Pipeline/StencilDeferred"),
+            "URP-internal debugShaders ref on ForwardRenderer must not pull in StencilDeferred"
+        );
+        assert!(
+            bundle.variants.iter().any(|v| {
+                v.shader_name == "Custom/PreloadedSvc"
+                    && v.keywords == vec!["_SVC_SPECIAL".to_string()]
+            }),
+            "m_PreloadedShaders .shadervariants keywords must be compiled"
+        );
+        assert!(
+            bundle.variants.iter().any(|v| {
+                v.shader_name == "Universal Render Pipeline/Lit"
+                    && v.keywords.iter().any(|k| k == "FOG_LINEAR")
+            }),
+            "dynamic `RenderSettings.fog = true` in C# must retain FOG_LINEAR variants"
+        );
+
+        // 7. Malformed Addressables `catalog.json` must trigger `ConservativeFallback` and keep
+        //    even `Custom/UnusedDemo`.
+        fs::create_dir_all(assets.join("StreamingAssets/aa")).unwrap();
+        fs::write(
+            assets.join("StreamingAssets/aa/catalog_broken.json"),
+            "{ invalid json",
+        )
+        .unwrap();
+        let fallback_out = tmp.join("aa_fallback.ushader");
+        precompile_project_shaders(
+            &proj,
+            &PrecompileTarget {
+                target_name: "Android",
+                device: GraphicsDevice::Vulkan,
+                extra_shader_files: Vec::new(),
+                reachable_files: Some(reachable),
+            },
+            &fallback_out,
+        )
+        .unwrap();
+        let fallback_bundle =
+            PrecompiledShaderBundle::decode(&fs::read(&fallback_out).unwrap()).unwrap();
+        assert!(
+            fallback_bundle
+                .shaders
+                .iter()
+                .any(|s| s.name == "Custom/UnusedDemo"),
+            "malformed Addressables catalog must conservatively keep all project shaders"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_rp_control_preserves_builtin_essentials_and_fallback_chains() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_builtin_rp_ctrl_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let (proj, reachable) = create_mock_urp_project(
+            &tmp,
+            FORWARD_ONLY_URP_YAML,
+            FORWARD_ONLY_RENDERER_YAML,
+            false,
+        );
+        let out = tmp.join("builtin.ushader");
+        precompile_project_shaders(
+            &proj,
+            &PrecompileTarget {
+                target_name: "Android",
+                device: GraphicsDevice::Vulkan,
+                extra_shader_files: Vec::new(),
+                reachable_files: Some(reachable),
+            },
+            &out,
+        )
+        .unwrap();
+        let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+        let names: BTreeSet<&str> = bundle.shaders.iter().map(|s| s.name.as_str()).collect();
+
+        for must_keep in [
+            "Standard",
+            "Hidden/Internal-DeferredShading",
+            "Legacy Shaders/Diffuse",
+            "UI/Default",
+            "Hidden/BlitCopy",
+            "Custom/DualRP",
+        ] {
+            assert!(
+                names.contains(must_keep),
+                "Built-in RP control must keep `{must_keep}`; got {names:?}"
+            );
+        }
+        assert!(
+            !names.contains("Custom/UnusedDemo"),
+            "unreachable UnusedDemo should still be stripped under Built-in RP reachability"
+        );
+        assert!(
+            bundle.variants.iter().any(
+                |v| v.shader_name == "Custom/DualRP" && v.program_key.ends_with(":forwardbase")
+            ),
+            "Built-in RP must compile the untagged ForwardBase SubShader of Custom/DualRP"
         );
 
         let _ = fs::remove_dir_all(&tmp);

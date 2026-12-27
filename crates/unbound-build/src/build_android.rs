@@ -1413,7 +1413,8 @@ pub(crate) fn build_android_with_runtime(
         clear_color,
         mut shader_headers,
         mut staged_asset_sources,
-    ) = discover_android_scenes_and_assets(&project, &asset_db, &args.scenes)?;
+        reachable_files,
+    ) = discover_android_scenes_and_assets_with_reachable(&project, &asset_db, &args.scenes)?;
 
     // 4a. Bake ScriptedImporter assets (content-hash cached; lazily prepares Editor domain only
     //     on cache miss so unchanged builds never spin up Editor assemblies for ScriptedImporters).
@@ -1699,6 +1700,7 @@ pub(crate) fn build_android_with_runtime(
             target_name: "Android",
             device: unbound_graphics::GraphicsDevice::Vulkan,
             extra_shader_files: Vec::new(),
+            reachable_files,
         },
         &cached_shader_bundle_path,
     )?;
@@ -4610,6 +4612,7 @@ fn normalize_il_only_pe_bytes(image: &mut [u8], target_machine: Option<u16>) -> 
     true
 }
 
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 fn discover_android_scenes_and_assets(
     project: &Project,
@@ -4622,6 +4625,25 @@ fn discover_android_scenes_and_assets(
     [f32; 4],
     BTreeMap<String, String>,
     BTreeMap<String, PathBuf>,
+)> {
+    let (scenes, assets, index, color, headers, sources, _reachable) =
+        discover_android_scenes_and_assets_with_reachable(project, asset_db, override_scenes)?;
+    Ok((scenes, assets, index, color, headers, sources))
+}
+
+#[allow(clippy::type_complexity)]
+fn discover_android_scenes_and_assets_with_reachable(
+    project: &Project,
+    asset_db: &unbound_project::AssetDb,
+    override_scenes: &[String],
+) -> Result<(
+    Vec<PackedScene>,
+    Vec<String>,
+    Vec<PackedAssetEntry>,
+    [f32; 4],
+    BTreeMap<String, String>,
+    BTreeMap<String, PathBuf>,
+    Option<BTreeSet<PathBuf>>,
 )> {
     let resolved_override_scenes =
         crate::asset_discovery::resolve_override_scenes(project, override_scenes);
@@ -4800,6 +4822,7 @@ fn discover_android_scenes_and_assets(
         clear_color,
         shader_headers,
         staged_asset_sources,
+        discovered.reachable_files,
     ))
 }
 
