@@ -910,6 +910,7 @@ fn prepare_editor_build_domain(
             "projectPath": project.root,
             "productName": product,
             "companyName": company,
+            "cloudProjectId": settings.cloud_project_id,
             "identifier": identifier,
             "bundleVersion": settings.bundle_version,
             "targetGroup": graph_target,

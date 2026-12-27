@@ -736,6 +736,12 @@ namespace Unbound.IosHost
 
             if (root.TryGetProperty("product_name", out var prod) && prod.ValueKind == JsonValueKind.String)
                 ProjectInfo.ProductName = prod.GetString() ?? "";
+            if (root.TryGetProperty("company_name", out var comp) && comp.ValueKind == JsonValueKind.String)
+                ProjectInfo.CompanyName = comp.GetString() ?? "";
+            if (root.TryGetProperty("cloud_project_id", out var cpid) && cpid.ValueKind == JsonValueKind.String)
+                ProjectInfo.CloudProjectId = cpid.GetString() ?? "";
+            else
+                ProjectInfo.CloudProjectId = "";
             if (root.TryGetProperty("bundle_identifier", out var bid) && bid.ValueKind == JsonValueKind.String)
                 ProjectInfo.Identifier = bid.GetString() ?? "";
             if (root.TryGetProperty("version_name", out var ver) && ver.ValueKind == JsonValueKind.String)

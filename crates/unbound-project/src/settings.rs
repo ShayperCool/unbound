@@ -42,6 +42,8 @@ pub struct Settings {
     pub company_name: String,
     /// `PlayerSettings.productGUID` as the settings write it (hex, low nibble first).
     pub product_guid: String,
+    /// `PlayerSettings.cloudProjectId`: `Application.cloudProjectId` (trimmed, default `""`).
+    pub cloud_project_id: String,
     /// `PlayerSettings.bundleVersion`: Application.version.
     pub bundle_version: String,
     /// `PlayerSettings.Android.bundleVersionCode` (`AndroidBundleVersionCode`, default 1).
@@ -608,6 +610,12 @@ impl Settings {
             settings.product_guid = body
                 .get("productGUID")
                 .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into();
+            settings.cloud_project_id = body
+                .get("cloudProjectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or_default()
                 .into();
             settings.bundle_version = body
@@ -1616,6 +1624,53 @@ mod tests {
         let empty = Settings::default();
         assert_eq!(empty.icon_guid_for("Android"), None);
         assert_eq!(empty.icon_guid_for("iOS"), None);
+    }
+
+    #[test]
+    fn cloud_project_id_parses_unquoted_quoted_empty_and_omitted() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-cloud-project-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let read_case = |name: &str, extra_line: &str| -> String {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+            std::fs::write(
+                dir.join("ProjectSettings/ProjectSettings.asset"),
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n{extra_line}"
+                ),
+            )
+            .unwrap();
+            Settings::read(&dir).unwrap().cloud_project_id
+        };
+
+        assert_eq!(
+            read_case(
+                "unquoted",
+                "  cloudProjectId: 264da68f-1111-2222-3333-444455556666\n"
+            ),
+            "264da68f-1111-2222-3333-444455556666"
+        );
+        assert_eq!(
+            read_case(
+                "double_quoted",
+                "  cloudProjectId: \"  0a1b2c3d-aaaa-bbbb-cccc-ddddeeeeffff  \"\n"
+            ),
+            "0a1b2c3d-aaaa-bbbb-cccc-ddddeeeeffff"
+        );
+        assert_eq!(
+            read_case(
+                "single_quoted",
+                "  cloudProjectId: '99887766-5544-3322-1100-aabbccddeeff'\n"
+            ),
+            "99887766-5544-3322-1100-aabbccddeeff"
+        );
+        assert_eq!(read_case("empty", "  cloudProjectId: \n"), "");
+        assert_eq!(read_case("empty_quoted", "  cloudProjectId: \"\"\n"), "");
+        assert_eq!(read_case("omitted", ""), "");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

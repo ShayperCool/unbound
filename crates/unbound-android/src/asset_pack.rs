@@ -12,6 +12,8 @@ pub struct AndroidPackManifest {
     pub build_id: String,
     pub product_name: String,
     pub company_name: String,
+    #[serde(default)]
+    pub cloud_project_id: String,
     pub package_name: String,
     pub version_name: String,
     pub version_code: i32,
@@ -257,6 +259,7 @@ impl Default for AndroidPackManifest {
             build_id: String::new(),
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
+            cloud_project_id: String::new(),
             package_name: "com.unbound.player".to_string(),
             version_name: "1.0".to_string(),
             version_code: 1,
@@ -499,6 +502,7 @@ mod tests {
         let manifest = AndroidPackManifest {
             build_id: "test-123".into(),
             product_name: "DemoGame".into(),
+            cloud_project_id: "264da68f-aaaa-bbbb-cccc-ddddeeeeffff".into(),
             package_name: "com.example.demogame".into(),
             scenes: vec![PackedSceneEntry {
                 build_index: 0,
@@ -546,12 +550,14 @@ mod tests {
         let parsed = AndroidPackManifest::from_json_bytes(&json).unwrap();
         assert_eq!(parsed, manifest);
 
-        // Older manifests without `active_input_handler` default cleanly to 0 (legacy InputManager).
+        // Older manifests without `active_input_handler` or `cloud_project_id` default cleanly.
         let mut raw: serde_json::Value = serde_json::from_slice(&json).unwrap();
         raw.as_object_mut().unwrap().remove("active_input_handler");
+        raw.as_object_mut().unwrap().remove("cloud_project_id");
         let legacy =
             AndroidPackManifest::from_json_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
         assert_eq!(legacy.active_input_handler, 0);
+        assert_eq!(legacy.cloud_project_id, "");
     }
 
     #[test]

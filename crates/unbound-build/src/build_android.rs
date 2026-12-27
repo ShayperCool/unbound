@@ -702,6 +702,8 @@ struct PackManifest {
     build_id: String,
     product_name: String,
     company_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cloud_project_id: String,
     package_name: String,
     version_name: String,
     version_code: i32,
@@ -1731,6 +1733,7 @@ pub(crate) fn build_android_with_runtime(
         build_id: String::new(),
         product_name: product_name.clone(),
         company_name: company_name.clone(),
+        cloud_project_id: settings.cloud_project_id.clone(),
         package_name: package_name.clone(),
         version_name: version_name.clone(),
         version_code,

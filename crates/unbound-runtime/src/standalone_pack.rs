@@ -37,7 +37,9 @@ use unbound_shaders::bundle::PrecompiledShaderIndex;
 /// Binary boot config magic (`"UBC1"`).
 pub const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
 /// Desktop standalone `UBC1` binary boot config format version (matches `PlayerEntry.cs`).
-pub const DESKTOP_BOOT_CONFIG_VERSION: u32 = 100;
+pub const DESKTOP_BOOT_CONFIG_VERSION: u32 = 101;
+/// Minimum desktop standalone `UBC1` binary boot config version accepted by `decode_ubc1`.
+pub const MIN_DESKTOP_BOOT_CONFIG_VERSION: u32 = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +138,8 @@ pub struct DesktopBootConfig {
     pub product_name: String,
     pub company_name: String,
     pub product_guid: String,
+    #[serde(default)]
+    pub cloud_project_id: String,
     pub bundle_id: String,
     pub version: String,
     pub unity_version: String,
@@ -203,6 +207,7 @@ impl Default for DesktopBootConfig {
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
             product_guid: String::new(),
+            cloud_project_id: String::new(),
             bundle_id: "com.unbound.player".to_string(),
             version: "1.0.0".to_string(),
             unity_version: unbound_compat::DEFAULT_RELEASE.to_string(),
@@ -545,19 +550,20 @@ impl DesktopBootConfig {
         w.str_list(&self.native_plugins);
         w.str_list(&self.preloaded_native_plugins);
         w.str(&self.render_pipeline_json);
+        w.str(&self.cloud_project_id);
         w.buf
     }
 
-    /// Decodes a binary `UBC1` v100 boot configuration buffer.
+    /// Decodes a binary `UBC1` v100..=v101 boot configuration buffer.
     pub fn decode_ubc1(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 || &bytes[..4] != BOOT_CONFIG_MAGIC {
             bail!("invalid desktop UBC1 boot config magic");
         }
         let mut r = BinReader::new(&bytes[4..]);
         let version = r.u32()?;
-        if version != DESKTOP_BOOT_CONFIG_VERSION {
+        if !(MIN_DESKTOP_BOOT_CONFIG_VERSION..=DESKTOP_BOOT_CONFIG_VERSION).contains(&version) {
             bail!(
-                "unsupported desktop UBC1 boot config version {version} (expected {DESKTOP_BOOT_CONFIG_VERSION})"
+                "unsupported desktop UBC1 boot config version {version} (expected {MIN_DESKTOP_BOOT_CONFIG_VERSION}..={DESKTOP_BOOT_CONFIG_VERSION})"
             );
         }
 
@@ -744,6 +750,9 @@ impl DesktopBootConfig {
         cfg.native_plugins = r.str_list()?;
         cfg.preloaded_native_plugins = r.str_list()?;
         cfg.render_pipeline_json = r.str()?;
+        if version >= 101 {
+            cfg.cloud_project_id = r.str()?;
+        }
         Ok(cfg)
     }
 }
@@ -2702,6 +2711,7 @@ mod tests {
             product_name: "SampleGame".into(),
             company_name: "Unbound".into(),
             product_guid: "0123456789abcdef".into(),
+            cloud_project_id: "264da68f-1111-2222-3333-444455556666".into(),
             bundle_id: "com.unbound.samplegame".into(),
             version: "1.2.3".into(),
             unity_version: "6000.0.71f1".into(),
@@ -2791,6 +2801,23 @@ mod tests {
         assert_eq!(&bytes[..4], BOOT_CONFIG_MAGIC);
         let decoded = DesktopBootConfig::decode_ubc1(&bytes).expect("decode UBC1");
         assert_eq!(decoded, cfg);
+        assert_eq!(
+            decoded.cloud_project_id,
+            "264da68f-1111-2222-3333-444455556666"
+        );
+
+        // Control: empty cloud_project_id round-trips as "" and v100 payloads default to "".
+        let mut empty_cfg = cfg.clone();
+        empty_cfg.cloud_project_id.clear();
+        let empty_bytes = empty_cfg.encode_ubc1();
+        let decoded_empty =
+            DesktopBootConfig::decode_ubc1(&empty_bytes).expect("decode empty cloud_project_id");
+        assert_eq!(decoded_empty.cloud_project_id, "");
+
+        let mut v100_bytes = empty_bytes[..empty_bytes.len() - 4].to_vec();
+        v100_bytes[4..8].copy_from_slice(&100u32.to_le_bytes());
+        let decoded_v100 = DesktopBootConfig::decode_ubc1(&v100_bytes).expect("decode UBC1 v100");
+        assert_eq!(decoded_v100.cloud_project_id, "");
     }
 
     #[test]

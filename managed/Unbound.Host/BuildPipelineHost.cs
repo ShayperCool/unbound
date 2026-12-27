@@ -31,6 +31,7 @@ internal sealed class ConfigureBuildSessionRequest
     public string ProjectPath { get; set; } = "";
     public string ProductName { get; set; } = "";
     public string CompanyName { get; set; } = "";
+    public string CloudProjectId { get; set; } = "";
     public string Identifier { get; set; } = "";
     public string BundleVersion { get; set; } = "";
     public string TargetGroup { get; set; } = "";
@@ -192,6 +193,7 @@ public static unsafe class BuildPipelineHost
             ProjectInfo.ProductName = req.ProductName;
         if (!string.IsNullOrEmpty(req.CompanyName))
             ProjectInfo.CompanyName = req.CompanyName;
+        ProjectInfo.CloudProjectId = req.CloudProjectId ?? "";
         if (!string.IsNullOrEmpty(req.Identifier))
             ProjectInfo.Identifier = req.Identifier;
         if (!string.IsNullOrEmpty(req.BundleVersion))

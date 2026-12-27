@@ -3118,7 +3118,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 4;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 5;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -3575,6 +3575,7 @@ pub(crate) fn encode_boot_config_binary(
     }
 
     w.write_i32(manifest.active_input_handler);
+    w.write_str(&manifest.cloud_project_id);
 
     w.buf
 }
@@ -6122,6 +6123,7 @@ InputManager:
             build_id: "b1".into(),
             product_name: "TestApp".into(),
             company_name: "TestCo".into(),
+            cloud_project_id: "264da68f-1111-2222-3333-444455556666".into(),
             package_name: "com.test.app".into(),
             version_name: "1.2.3".into(),
             unity_version: "6000.0.71f1".into(),
@@ -6224,10 +6226,17 @@ InputManager:
         assert!(as_lossy.contains("Game.Core.Bootstrap"));
         assert!(as_lossy.contains("Sprites-Default"));
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
+        let cloud_id = b"264da68f-1111-2222-3333-444455556666";
+        let tail_start = bytes.len() - cloud_id.len() - 4 - 4;
         assert_eq!(
-            i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+            i32::from_le_bytes(bytes[tail_start..tail_start + 4].try_into().unwrap()),
             2
         );
+        assert_eq!(
+            u32::from_le_bytes(bytes[tail_start + 4..tail_start + 8].try_into().unwrap()) as usize,
+            cloud_id.len()
+        );
+        assert_eq!(&bytes[tail_start + 8..], cloud_id);
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",

@@ -36,6 +36,9 @@ pub struct IosScriptEntry {
 #[derive(Debug, Serialize)]
 pub(super) struct IosRuntimeManifest {
     pub(super) product_name: String,
+    pub(super) company_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) cloud_project_id: String,
     pub(super) bundle_identifier: String,
     pub(super) version_name: String,
     pub(super) build_number: String,
@@ -631,8 +634,15 @@ pub(crate) fn generate_ios_xcode_project(
         )?
     };
 
+    let company_name = if project.settings.company_name.trim().is_empty() {
+        "DefaultCompany".to_string()
+    } else {
+        project.settings.company_name.trim().to_string()
+    };
     let manifest = IosRuntimeManifest {
         product_name: product_name.clone(),
+        company_name,
+        cloud_project_id: project.settings.cloud_project_id.clone(),
         bundle_identifier: bundle_id.clone(),
         version_name: version_name.clone(),
         build_number: build_number.clone(),

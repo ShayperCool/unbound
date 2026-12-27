@@ -17,6 +17,7 @@ internal sealed class AndroidBootConfig
     public string FacadeDir { get; set; } = "";
     public string ProductName { get; set; } = "UnboundPlayer";
     public string CompanyName { get; set; } = "DefaultCompany";
+    public string CloudProjectId { get; set; } = "";
     public string PackageName { get; set; } = "com.unbound.player";
     public string VersionName { get; set; } = "1.0";
     public string UnityVersion { get; set; } = Unbound.Runtime.Compat.Measured6000_0;
@@ -734,10 +735,7 @@ public static unsafe class AndroidEntry
 
             ProjectInfo.IsAndroidPlayer = true;
             ProjectInfo.UnityVersion = string.IsNullOrEmpty(cfg.UnityVersion) ? Compat.Measured6000_0 : cfg.UnityVersion;
-            ProjectInfo.ProductName = cfg.ProductName;
-            ProjectInfo.CompanyName = cfg.CompanyName;
-            ProjectInfo.Identifier = cfg.PackageName;
-            ProjectInfo.BundleVersion = cfg.VersionName;
+            ApplyProjectIdentity(cfg);
             ProjectInfo.ProjectPath = cfg.DataDir;
             ProjectInfo.ProjectRootPath = cfg.DataDir;
             ProjectInfo.UnboundDirectoryPath = cfg.DataDir;
@@ -1356,11 +1354,20 @@ public static unsafe class AndroidEntry
         }
     }
 
+    internal static void ApplyProjectIdentity(AndroidBootConfig cfg)
+    {
+        ProjectInfo.ProductName = cfg.ProductName;
+        ProjectInfo.CompanyName = cfg.CompanyName;
+        ProjectInfo.Identifier = cfg.PackageName;
+        ProjectInfo.BundleVersion = cfg.VersionName;
+        ProjectInfo.CloudProjectId = cfg.CloudProjectId ?? "";
+    }
+
     internal static AndroidBootConfig ParseBootConfigBinary(ReadOnlySpan<byte> data)
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 4)
+        if (version < 1 || version > 5)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1429,6 +1436,8 @@ public static unsafe class AndroidEntry
             cfg.ShaderDefines = r.ReadStrList();
         if (version >= 4)
             cfg.ActiveInputHandler = r.ReadI32();
+        if (version >= 5)
+            cfg.CloudProjectId = r.ReadStr();
         return cfg;
     }
 

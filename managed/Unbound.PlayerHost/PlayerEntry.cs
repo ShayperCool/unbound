@@ -31,6 +31,7 @@ internal sealed class DesktopBootConfig
     public string ProductName { get; set; } = "UnboundPlayer";
     public string CompanyName { get; set; } = "DefaultCompany";
     public string ProductGuid { get; set; } = "";
+    public string CloudProjectId { get; set; } = "";
     public string BundleId { get; set; } = "com.unbound.player";
     public string Version { get; set; } = "1.0.0";
     public string UnityVersion { get; set; } = Compat.Measured6000_0;
@@ -114,7 +115,8 @@ internal sealed class AssetRefDto
 /// </summary>
 public static unsafe class PlayerEntry
 {
-    const uint DesktopBootConfigVersion = 100;
+    const uint MinDesktopBootConfigVersion = 100;
+    const uint DesktopBootConfigVersion = 101;
 
     static readonly JsonSerializerOptions s_Json = new() { PropertyNameCaseInsensitive = true };
     static bool s_PendingPostFirstFrameCleanup;
@@ -281,10 +283,7 @@ public static unsafe class PlayerEntry
             if (!string.IsNullOrEmpty(feature))
                 ProjectInfo.Features.Add(feature);
 
-        ProjectInfo.ProductName = c.ProductName;
-        ProjectInfo.CompanyName = c.CompanyName;
-        ProjectInfo.Identifier = c.BundleId;
-        ProjectInfo.BundleVersion = c.Version;
+        ApplyProjectIdentity(c);
         ProjectInfo.Defines = c.ScriptingDefines.ToArray();
         DisabledModules.Configure(c.DisabledModules);
 
@@ -382,12 +381,21 @@ public static unsafe class PlayerEntry
         }
     }
 
+    internal static void ApplyProjectIdentity(DesktopBootConfig c)
+    {
+        ProjectInfo.ProductName = c.ProductName;
+        ProjectInfo.CompanyName = c.CompanyName;
+        ProjectInfo.Identifier = c.BundleId;
+        ProjectInfo.BundleVersion = c.Version;
+        ProjectInfo.CloudProjectId = c.CloudProjectId ?? "";
+    }
+
     internal static DesktopBootConfig ParseBootConfigBinary(ReadOnlySpan<byte> data)
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "desktop UBC1 boot config", out uint version);
-        if (version != DesktopBootConfigVersion)
-            throw new InvalidDataException($"Unsupported desktop UBC1 boot config version {version} (expected {DesktopBootConfigVersion})");
+        if (version < MinDesktopBootConfigVersion || version > DesktopBootConfigVersion)
+            throw new InvalidDataException($"Unsupported desktop UBC1 boot config version {version} (expected {MinDesktopBootConfigVersion}..={DesktopBootConfigVersion})");
 
         var cfg = new DesktopBootConfig
         {
@@ -480,6 +488,8 @@ public static unsafe class PlayerEntry
         cfg.NativePlugins = r.ReadStrList();
         cfg.PreloadedNativePlugins = r.ReadStrList();
         cfg.RenderPipelineJson = r.ReadStr();
+        if (version >= 101)
+            cfg.CloudProjectId = r.ReadStr();
         return cfg;
     }
 }

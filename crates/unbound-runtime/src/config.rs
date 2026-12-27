@@ -776,6 +776,7 @@ pub fn prepare_with_scan(
     // side asks no environment for them.
     config["projectRoot"] = json!(project.root);
     config["projectData"] = json!(project.unbound_dir());
+    config["cloudProjectId"] = json!(settings.cloud_project_id);
     config
         .as_object_mut()
         .unwrap()
@@ -1379,6 +1380,7 @@ pub fn populate_desktop_boot_config(
         settings.company_name.clone()
     };
     cfg.product_guid = settings.product_guid.clone();
+    cfg.cloud_project_id = settings.cloud_project_id.clone();
     let (def_w, def_h) = settings.default_screen_for(target_group);
     cfg.default_screen_width = def_w.max(1);
     cfg.default_screen_height = def_h.max(1);

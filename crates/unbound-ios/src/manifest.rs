@@ -6,6 +6,10 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IosPackManifest {
     pub product_name: String,
+    #[serde(default = "default_company_name")]
+    pub company_name: String,
+    #[serde(default)]
+    pub cloud_project_id: String,
     pub bundle_identifier: String,
     pub version_name: String,
     pub build_number: String,
@@ -24,6 +28,10 @@ pub struct IosPackManifest {
     pub native_plugins: Vec<String>,
 }
 
+fn default_company_name() -> String {
+    "DefaultCompany".to_string()
+}
+
 fn default_clear_color() -> [f32; 4] {
     // Unity's default camera background color (#314D79).
     [0.192, 0.302, 0.475, 1.0]
@@ -33,6 +41,8 @@ impl Default for IosPackManifest {
     fn default() -> Self {
         Self {
             product_name: "UnboundApp".to_string(),
+            company_name: default_company_name(),
+            cloud_project_id: String::new(),
             bundle_identifier: "com.unbound.app".to_string(),
             version_name: "1.0.0".to_string(),
             build_number: "1".to_string(),
@@ -71,6 +81,8 @@ mod tests {
     fn manifest_roundtrip_and_fallback() {
         let original = IosPackManifest {
             product_name: "SampleIosGame".into(),
+            company_name: "SampleStudio".into(),
+            cloud_project_id: "264da68f-1111-2222-3333-444455556666".into(),
             bundle_identifier: "com.example.sampleios".into(),
             version_name: "2.1.0".into(),
             build_number: "42".into(),
@@ -85,12 +97,27 @@ mod tests {
         let json = serde_json::to_string(&original).unwrap();
         let parsed: IosPackManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.product_name, "SampleIosGame");
+        assert_eq!(parsed.company_name, "SampleStudio");
+        assert_eq!(
+            parsed.cloud_project_id,
+            "264da68f-1111-2222-3333-444455556666"
+        );
         assert_eq!(parsed.bundle_identifier, "com.example.sampleios");
         assert_eq!(parsed.build_number, "42");
         assert_eq!(parsed.unity_version, "6000.0.71f1");
         assert_eq!(parsed.scenes, vec!["scenes/0.unity"]);
 
+        // Backwards compatibility: older manifests without company_name / cloud_project_id.
+        let mut raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+        raw.as_object_mut().unwrap().remove("company_name");
+        raw.as_object_mut().unwrap().remove("cloud_project_id");
+        let legacy: IosPackManifest = serde_json::from_value(raw).unwrap();
+        assert_eq!(legacy.company_name, "DefaultCompany");
+        assert_eq!(legacy.cloud_project_id, "");
+
         let missing = load_from_data_dir(Path::new("/nonexistent/unbound/ios/data"));
         assert_eq!(missing.product_name, "UnboundApp");
+        assert_eq!(missing.company_name, "DefaultCompany");
+        assert_eq!(missing.cloud_project_id, "");
     }
 }
