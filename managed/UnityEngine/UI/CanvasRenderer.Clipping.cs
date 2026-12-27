@@ -32,7 +32,9 @@ namespace UnityEngine
 
         // Small cache of recently boxed clip rects so sibling renderers under the same moving
         // RectMask2D share one boxed Vector4 per frame instead of boxing once per child.
-        const int ClipBoxCacheSize = 4;
+        // Sized to 16 (power of two) so multi-panel HUDs with several active RectMask2D clip
+        // rects do not thrash and re-box every frame.
+        const int ClipBoxCacheSize = 16;
         static readonly Vector4[] s_ClipBoxKeys = new Vector4[ClipBoxCacheSize];
         static readonly object[] s_ClipBoxValues = new object[ClipBoxCacheSize];
         static int s_ClipBoxNext;

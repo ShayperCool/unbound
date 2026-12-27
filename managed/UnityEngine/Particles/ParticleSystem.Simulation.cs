@@ -466,13 +466,13 @@ namespace UnityEngine
         }
 
         /// <summary>A module vector given in `space` (local or world) expressed in simulation space.</summary>
-        Vector3 ModuleToSimulation(Vector3 v, ParticleSystemSimulationSpace space, Quaternion worldToSim)
+        Vector3 ModuleToSimulation(Vector3 v, ParticleSystemSimulationSpace space, Quaternion worldToSim, Quaternion emitterRotation)
         {
             bool simWorld = m_Main.simulationSpace == ParticleSystemSimulationSpace.World;
             if (space == ParticleSystemSimulationSpace.World)
                 return simWorld ? v : worldToSim * v;
             // Local module space: the emitter's axes.
-            return simWorld ? m_GameObject.m_Transform.rotation * v : (m_Main.simulationSpace == ParticleSystemSimulationSpace.Local ? v : worldToSim * (m_GameObject.m_Transform.rotation * v));
+            return simWorld ? emitterRotation * v : (m_Main.simulationSpace == ParticleSystemSimulationSpace.Local ? v : worldToSim * (emitterRotation * v));
         }
 
         // ------------------------------------------------------------------ emission over time
@@ -1539,7 +1539,7 @@ namespace UnityEngine
             p.m_RandomSeed = seed;
             float lifetime = M.startLifetime.Evaluate(nt, samples.lifetime);
             float lifetimeScale = LifetimeByEmitterSpeedScale(seed);
-            float speed = M.startSpeed.Evaluate(m_SpeedNt >= 0f ? m_SpeedNt : nt, InitialSeedValue(seed, 2527743459u));
+            float speed = M.startSpeed.Evaluate(m_SpeedNt >= 0f ? m_SpeedNt : nt, M.startSpeed.IsRandom ? InitialSeedValue(seed, 2527743459u) : 0f);
             Vector3 size;
             if (M.startSize3D)
                 size = new Vector3(M.startSizeX.Evaluate(nt, samples.sizeX), M.startSizeY.Evaluate(nt, samples.sizeY), M.startSizeZ.Evaluate(nt, samples.sizeZ));
@@ -1611,7 +1611,7 @@ namespace UnityEngine
                 // the birth velocity and scale it by the curve over the particle's life, as animated
                 // velocity (6000.0.71f1, tests/projects/particlerandom inherit/initial/*).
                 if (InheritsOverLifetime(m_InheritVelocity.curve.mode)) p.m_InheritedVelocity = emitterVelocity;
-                else velocity += emitterVelocity * m_InheritVelocity.curve.Evaluate(nt, ModuleValue(seed, InheritVelocitySalt));
+                else velocity += emitterVelocity * m_InheritVelocity.curve.Evaluate(nt, m_InheritVelocity.curve.IsRandom ? ModuleValue(seed, InheritVelocitySalt) : 0f);
             }
 
             if (hasOverrides)
@@ -1892,11 +1892,21 @@ namespace UnityEngine
                 || S.rotation.x != 0f || S.rotation.y != 0f || S.rotation.z != 0f
                 || S.scale.x != 1f || S.scale.y != 1f || S.scale.z != 1f)
             {
-                var rot = Quaternion.Euler(S.rotation);
-                var shapeMatrix = Matrix4x4.TRS(S.position, rot, S.scale);
-                pos = shapeMatrix.MultiplyPoint3x4(pos);
-                var d = shapeMatrix.MultiplyVector(dir);
-                dir = d.sqrMagnitude > 1e-12f ? d.normalized : rot * dir;
+                if (!m_HasCachedShapeMatrix
+                    || !FloatBits.Same(m_CachedShapePos, S.position)
+                    || !FloatBits.Same(m_CachedShapeRotEuler, S.rotation)
+                    || !FloatBits.Same(m_CachedShapeScale, S.scale))
+                {
+                    m_CachedShapePos = S.position;
+                    m_CachedShapeRotEuler = S.rotation;
+                    m_CachedShapeScale = S.scale;
+                    m_CachedShapeRot = Quaternion.Euler(S.rotation);
+                    m_CachedShapeMatrix = Matrix4x4.TRS(S.position, m_CachedShapeRot, S.scale);
+                    m_HasCachedShapeMatrix = true;
+                }
+                pos = m_CachedShapeMatrix.MultiplyPoint3x4(pos);
+                var d = m_CachedShapeMatrix.MultiplyVector(dir);
+                dir = d.sqrMagnitude > 1e-12f ? d.normalized : m_CachedShapeRot * dir;
             }
             else if (dir.sqrMagnitude > 1e-12f)
             {
@@ -1914,8 +1924,26 @@ namespace UnityEngine
                 dir = random.sqrMagnitude > 1e-12f ? random.normalized : dir;
             }
             if (m_Main.scalingMode == ParticleSystemScalingMode.Shape)
-                pos = Vector3.Scale(pos, m_GameObject.m_Transform.lossyScale);
+            {
+                var t = m_GameObject.m_Transform;
+                int ver = t.SyncedVersion;
+                if (!ReferenceEquals(m_CachedShapeLossyTransform, t) || m_CachedShapeLossyVersion != ver)
+                {
+                    m_CachedShapeLossyTransform = t;
+                    m_CachedShapeLossyVersion = ver;
+                    m_CachedShapeLossyScale = t.lossyScale;
+                }
+                pos = Vector3.Scale(pos, m_CachedShapeLossyScale);
+            }
         }
+
+        bool m_HasCachedShapeMatrix;
+        Vector3 m_CachedShapePos, m_CachedShapeRotEuler, m_CachedShapeScale;
+        Quaternion m_CachedShapeRot;
+        Matrix4x4 m_CachedShapeMatrix;
+        Transform m_CachedShapeLossyTransform;
+        int m_CachedShapeLossyVersion;
+        Vector3 m_CachedShapeLossyScale;
 
         /// <summary>The angle (degrees) around the arc for a new particle, by the arc's mode.</summary>
         float ArcAngle(int index, int count)
@@ -1964,6 +1992,7 @@ namespace UnityEngine
         {
             public float Nt;
             public Quaternion WorldToSim;
+            public Quaternion EmitterRotation;
             public Vector3 Gravity;
             public bool HasGravity;
             public Vector3 Center;
@@ -2003,16 +2032,13 @@ namespace UnityEngine
         {
             var c = new StepContext();
             c.Nt = StepEndNt(dt);
-            c.WorldToSim = WorldToSimulationRotation();
-            c.HasGravity = m_Main.gravityModifier.mode != ParticleSystemCurveMode.Constant || m_Main.gravityModifier.scalar != 0f;
             bool simWorld = m_Main.simulationSpace == ParticleSystemSimulationSpace.World;
-            if (c.HasGravity)
-            {
-                // Into simulation space with its scale: local space divides by the scaling mode's
-                // emitter scale, custom space by the custom transform's (measured).
-                var gravityWorld = SourceGravity(m_Main.gravitySource);
-                c.Gravity = simWorld ? gravityWorld : SimulationToWorld().inverseDoublePrecision.MultiplyVector(gravityWorld);
-            }
+            bool hasForceOrVel = m_Force.enabled || m_Velocity.enabled;
+            if (hasForceOrVel || m_LimitVelocity.enabled || m_ExternalForces.enabled)
+                c.WorldToSim = WorldToSimulationRotation();
+            if (hasForceOrVel && m_Main.simulationSpace != ParticleSystemSimulationSpace.Local)
+                c.EmitterRotation = m_GameObject.m_Transform.rotation;
+            c.HasGravity = m_Main.gravityModifier.mode != ParticleSystemCurveMode.Constant || m_Main.gravityModifier.scalar != 0f;
             c.Center = simWorld ? m_GameObject.m_Transform.position : Vector3.zero;
             if (m_Main.simulationSpace == ParticleSystemSimulationSpace.Custom && m_Main.customSimulationSpace != null)
                 c.Center = m_Main.customSimulationSpace.InverseTransformPoint(m_GameObject.m_Transform.position);
@@ -2022,13 +2048,20 @@ namespace UnityEngine
             c.NoiseTime = m_NoiseScroll;
             c.BirthSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Birth);
             c.BirthsInFinalStep = !Compat.ParticleBirthStepsMeasured;
-            if (m_Collision.enabled || c.BirthSubs)
+            bool needGravityMatrix = c.HasGravity && !simWorld;
+            if (m_Collision.enabled || c.BirthSubs || needGravityMatrix)
                 c.SimToWorld = SimulationToWorld();
-            if (m_Collision.enabled)
-            {
+            if (m_Collision.enabled || needGravityMatrix)
                 c.WorldToSimMatrix = c.SimToWorld.inverseDoublePrecision;
-                if (m_Collision.type == ParticleSystemCollisionType.Planes) PrepareCollisionPlanes(c.WorldToSimMatrix, simWorld);
+            if (c.HasGravity)
+            {
+                // Into simulation space with its scale: local space divides by the scaling mode's
+                // emitter scale, custom space by the custom transform's (measured).
+                var gravityWorld = SourceGravity(m_Main.gravitySource);
+                c.Gravity = simWorld ? gravityWorld : c.WorldToSimMatrix.MultiplyVector(gravityWorld);
             }
+            if (m_Collision.enabled && m_Collision.type == ParticleSystemCollisionType.Planes)
+                PrepareCollisionPlanes(c.WorldToSimMatrix, simWorld);
             return c;
         }
 
@@ -2237,13 +2270,15 @@ namespace UnityEngine
             var w = Vector3.zero;
             if (RO.enabled)
             {
-                float r = ModuleValue(seed, 1793934638u);
+                bool needRand = RO.separateAxes ? (RO.x.IsRandom || RO.y.IsRandom || RO.z.IsRandom) : RO.z.IsRandom;
+                float r = needRand ? ModuleValue(seed, 1793934638u) : 0f;
                 w += RO.separateAxes ? new Vector3(RO.x.Evaluate(age, r), RO.y.Evaluate(age, r), RO.z.Evaluate(age, r)) : new Vector3(0f, 0f, RO.z.Evaluate(age, r));
             }
             if (RS.enabled)
             {
                 float s = Mathf.InverseLerp(RS.range.x, RS.range.y, moving.magnitude);
-                float r = ModuleValue(seed, 3737431713u);
+                bool needRand = RS.separateAxes ? (RS.x.IsRandom || RS.y.IsRandom || RS.z.IsRandom) : RS.z.IsRandom;
+                float r = needRand ? ModuleValue(seed, 3737431713u) : 0f;
                 w += RS.separateAxes ? new Vector3(RS.x.Evaluate(s, r), RS.y.Evaluate(s, r), RS.z.Evaluate(s, r)) : new Vector3(0f, 0f, RS.z.Evaluate(s, r));
             }
             return (p.m_Flags & Particle.FlagFlipRotation) != 0 ? -w : w;
@@ -2260,7 +2295,10 @@ namespace UnityEngine
             var F = m_Force;
 
             if (c.HasGravity)
-                v += c.Gravity * (m_Main.gravityModifier.Evaluate(c.Nt, ModuleValue(seed, 3803694019u)) * dt);
+            {
+                float gRand = m_Main.gravityModifier.IsRandom ? ModuleValue(seed, 3803694019u) : 0f;
+                v += c.Gravity * (m_Main.gravityModifier.Evaluate(c.Nt, gRand) * dt);
+            }
 
             if (m_ExternalForces.enabled)
                 ApplyForceFields(ref p, ref v, age, c.WorldToSim, dt);
@@ -2269,10 +2307,10 @@ namespace UnityEngine
             {
                 // The axes are evaluated in the first axis' mode: a constant reads a curve's
                 // multiplier (a module stores one scalar for both).
-                var random = F.randomized ? m_ForceSamples[m_ModuleLane] : ModuleVector(seed, 306581307u);
+                var random = !F.x.IsRandom ? default : (F.randomized ? m_ForceSamples[m_ModuleLane] : ModuleVector(seed, 306581307u));
                 var mode = F.x.mode;
                 var f = new Vector3(InMode(F.x, mode).Evaluate(age, random.x), InMode(F.y, mode).Evaluate(age, random.y), InMode(F.z, mode).Evaluate(age, random.z));
-                v += ModuleToSimulation(f, F.space, c.WorldToSim) * dt;
+                v += ModuleToSimulation(f, F.space, c.WorldToSim, c.EmitterRotation) * dt;
             }
 
             var animated = Vector3.zero;
@@ -2281,36 +2319,47 @@ namespace UnityEngine
             {
                 if (V.x.mode == V.y.mode && V.y.mode == V.z.mode)
                 {
-                    var random = ModuleVector(seed, 3774601268u);
+                    var random = V.x.IsRandom ? ModuleVector(seed, 3774601268u) : default;
                     var lin = new Vector3(V.x.Evaluate(age, random.x), V.y.Evaluate(age, random.y), V.z.Evaluate(age, random.z));
-                    if (lin != Vector3.zero) animated += ModuleToSimulation(lin, V.space, c.WorldToSim);
+                    if (lin != Vector3.zero) animated += ModuleToSimulation(lin, V.space, c.WorldToSim, c.EmitterRotation);
                 }
                 else ReportOncePerPass("Particle Velocity curves must all be in the same mode");
-                speedModifier = V.speedModifier.Evaluate(age, ModuleValue(m_ModuleGroupSeed, 3129089844u));
-                var orbitRandom = ModuleVector(seed, 3509140396u);
-                var orbital = Vector3.zero;
-                if (V.orbitalX.mode == V.orbitalY.mode && V.orbitalY.mode == V.orbitalZ.mode)
-                    orbital = new Vector3(V.orbitalX.Evaluate(age, orbitRandom.x), V.orbitalY.Evaluate(age, orbitRandom.y), V.orbitalZ.Evaluate(age, orbitRandom.z));
-                else ReportOncePerPass("Particle Orbital Velocity curves must all be in the same mode");
-                float radial = V.radial.Evaluate(age, ModuleValue(seed, 3400765981u));
-                if ((orbital != Vector3.zero || radial != 0f) && dt > 1e-5f)
+                speedModifier = V.speedModifier.Evaluate(age, V.speedModifier.IsRandom ? ModuleValue(m_ModuleGroupSeed, 3129089844u) : 0f);
+                bool orbitalUniform = V.orbitalX.mode == V.orbitalY.mode && V.orbitalY.mode == V.orbitalZ.mode;
+                if (!orbitalUniform)
+                    ReportOncePerPass("Particle Orbital Velocity curves must all be in the same mode");
+                bool hasOrbital = orbitalUniform && (MayBeNonZero(in V.orbitalX) || MayBeNonZero(in V.orbitalY) || MayBeNonZero(in V.orbitalZ));
+                bool hasRadial = MayBeNonZero(in V.radial);
+                if (hasOrbital || hasRadial)
                 {
-                    // The offset from the center turns by orbital × dt and moves out by radial × dt
-                    // (both times the speed modifier); the velocity reported is that movement over
-                    // the step without the modifier (measured exactly).
-                    var offset = new Vector3(V.orbitalOffsetX.Evaluate(age, orbitRandom.x), V.orbitalOffsetY.Evaluate(age, orbitRandom.y), V.orbitalOffsetZ.Evaluate(age, orbitRandom.z));
-                    var rel = p.m_Position - (c.Center + offset);
-                    float scaled = dt * speedModifier;
-                    var turned = orbital != Vector3.zero ? Quaternion.Euler(orbital * (scaled * Mathf.Rad2Deg)) * rel : rel;
-                    if (radial != 0f && turned.sqrMagnitude > 1e-12f) turned += turned.normalized * (radial * scaled);
-                    if (speedModifier != 0f) animated += (turned - rel) / scaled;
+                    bool needOrbitRand = (hasOrbital && V.orbitalX.IsRandom)
+                        || V.orbitalOffsetX.IsRandom || V.orbitalOffsetY.IsRandom || V.orbitalOffsetZ.IsRandom;
+                    var orbitRandom = needOrbitRand ? ModuleVector(seed, 3509140396u) : default;
+                    var orbital = hasOrbital
+                        ? new Vector3(V.orbitalX.Evaluate(age, orbitRandom.x), V.orbitalY.Evaluate(age, orbitRandom.y), V.orbitalZ.Evaluate(age, orbitRandom.z))
+                        : Vector3.zero;
+                    float radial = hasRadial
+                        ? V.radial.Evaluate(age, V.radial.IsRandom ? ModuleValue(seed, 3400765981u) : 0f)
+                        : 0f;
+                    if ((orbital != Vector3.zero || radial != 0f) && dt > 1e-5f)
+                    {
+                        // The offset from the center turns by orbital × dt and moves out by radial × dt
+                        // (both times the speed modifier); the velocity reported is that movement over
+                        // the step without the modifier (measured exactly).
+                        var offset = new Vector3(V.orbitalOffsetX.Evaluate(age, orbitRandom.x), V.orbitalOffsetY.Evaluate(age, orbitRandom.y), V.orbitalOffsetZ.Evaluate(age, orbitRandom.z));
+                        var rel = p.m_Position - (c.Center + offset);
+                        float scaled = dt * speedModifier;
+                        var turned = orbital != Vector3.zero ? Quaternion.Euler(orbital * (scaled * Mathf.Rad2Deg)) * rel : rel;
+                        if (radial != 0f && turned.sqrMagnitude > 1e-12f) turned += turned.normalized * (radial * scaled);
+                        if (speedModifier != 0f) animated += (turned - rel) / scaled;
+                    }
                 }
             }
             if (m_Noise.enabled) animated += NoiseVelocity(ref p, age, c.NoiseTime, dt);
             if (c.InheritCurrent)
-                animated += m_EmitterVelocity * m_InheritVelocity.curve.Evaluate(age, ModuleValue(seed, InheritVelocitySalt));
+                animated += m_EmitterVelocity * m_InheritVelocity.curve.Evaluate(age, m_InheritVelocity.curve.IsRandom ? ModuleValue(seed, InheritVelocitySalt) : 0f);
             else if (c.InheritInitialOverLifetime)
-                animated += p.m_InheritedVelocity * m_InheritVelocity.curve.Evaluate(age, ModuleValue(seed, InheritVelocitySalt));
+                animated += p.m_InheritedVelocity * m_InheritVelocity.curve.Evaluate(age, m_InheritVelocity.curve.IsRandom ? ModuleValue(seed, InheritVelocitySalt) : 0f);
 
             // The limit applies to the whole velocity and takes the excess off the particle's own.
             if (m_LimitVelocity.enabled) LimitVelocity(ref v, animated, ref p, age, c.WorldToSim, dt);
@@ -2350,7 +2399,7 @@ namespace UnityEngine
             float scale = Mathf.Abs(span) > InverseLerpMinSpan ? 1f / span : range.x;
             float offset = -(range.x * scale);
             float s = Mathf.Clamp01(m_EmitterVelocity.magnitude * scale + offset);
-            return Mathf.Max(L.curve.Evaluate(s, ModuleValue(seed, LifetimeByEmitterSpeedSalt)), MinLifetimeByEmitterSpeedScale);
+            return Mathf.Max(L.curve.Evaluate(s, L.curve.IsRandom ? ModuleValue(seed, LifetimeByEmitterSpeedSalt) : 0f), MinLifetimeByEmitterSpeedScale);
         }
 
         /// <summary>The smallest range span Lifetime by Emitter Speed divides by.</summary>
@@ -2386,13 +2435,13 @@ namespace UnityEngine
         {
             var L = m_LimitVelocity;
             uint seed = p.m_RandomSeed;
-            float r = ModuleValue(seed, 322376503u);
             float dampen = Mathf.Clamp01(L.dampen);
             float keep = dampen >= 1f ? 0f : Mathf.Pow(1f - dampen, dt * 30f);
             var total = v + animated;
             if (L.separateAxes)
             {
-                var random = ModuleVector(seed, 322376503u);
+                bool needRand = L.limitX.IsRandom || L.limitY.IsRandom || L.limitZ.IsRandom;
+                var random = needRand ? ModuleVector(seed, 322376503u) : default;
                 var limits = new Vector3(L.limitX.Evaluate(age, random.x), L.limitY.Evaluate(age, random.y), L.limitZ.Evaluate(age, random.z));
                 // Limits are given in the module's space.
                 bool convert = L.space == ParticleSystemSimulationSpace.World != (m_Main.simulationSpace == ParticleSystemSimulationSpace.World);
@@ -2408,11 +2457,12 @@ namespace UnityEngine
             }
             else
             {
+                float r = L.limit.IsRandom ? ModuleValue(seed, 322376503u) : 0f;
                 float lim = Mathf.Abs(L.limit.Evaluate(age, r));
                 float speed = total.magnitude;
                 if (speed > lim && speed > 0f) total *= (lim + (speed - lim) * keep) / speed;
             }
-            float drag = L.drag.Evaluate(age, ModuleValue(seed, 2792948374u));
+            float drag = L.drag.Evaluate(age, L.drag.IsRandom ? ModuleValue(seed, 2792948374u) : 0f);
             if (drag > 0f)
             {
                 if (L.multiplyDragByParticleSize)
@@ -3044,7 +3094,8 @@ namespace UnityEngine
             if (m_Size.enabled)
             {
                 float age = p.Age01;
-                float r = ModuleValue(seed, 2368504881u);
+                bool needRand = m_Size.separateAxes ? (m_Size.x.IsRandom || m_Size.y.IsRandom || m_Size.z.IsRandom) : m_Size.x.IsRandom;
+                float r = needRand ? ModuleValue(seed, 2368504881u) : 0f;
                 if (m_Size.separateAxes)
                     size = Vector3.Scale(size, new Vector3(m_Size.x.Evaluate(age, r), m_Size.y.Evaluate(age, r), m_Size.z.Evaluate(age, r)));
                 else
@@ -3054,7 +3105,8 @@ namespace UnityEngine
             {
                 var range = m_SizeBySpeed.range;
                 float s = Mathf.InverseLerp(range.x, range.y, (p.m_Velocity + p.m_AnimatedVelocity).magnitude);
-                float r = ModuleValue(seed, 4085612399u);
+                bool needRand = m_SizeBySpeed.separateAxes ? (m_SizeBySpeed.x.IsRandom || m_SizeBySpeed.y.IsRandom || m_SizeBySpeed.z.IsRandom) : m_SizeBySpeed.x.IsRandom;
+                float r = needRand ? ModuleValue(seed, 4085612399u) : 0f;
                 if (m_SizeBySpeed.separateAxes)
                     size = Vector3.Scale(size, new Vector3(m_SizeBySpeed.x.Evaluate(s, r), m_SizeBySpeed.y.Evaluate(s, r), m_SizeBySpeed.z.Evaluate(s, r)));
                 else
@@ -3071,12 +3123,16 @@ namespace UnityEngine
             Color32 c = p.m_StartColor;
             uint seed = p.m_RandomSeed;
             if (m_Color.enabled)
-                c = ParticleColors.Modulate(c, m_Color.color.EvaluateParticle(p.Age01, ModuleValue(seed, 1494990940u)));
+            {
+                float r = m_Color.color.IsRandom ? ModuleValue(seed, 1494990940u) : 0f;
+                c = ParticleColors.Modulate(c, m_Color.color.EvaluateParticle(p.Age01, r));
+            }
             if (m_ColorBySpeed.enabled)
             {
                 var range = m_ColorBySpeed.range;
                 float s = Mathf.InverseLerp(range.x, range.y, (p.m_Velocity + p.m_AnimatedVelocity).magnitude);
-                c = ParticleColors.Modulate(c, m_ColorBySpeed.color.EvaluateParticle(s, ModuleValue(seed, 1089181156u)));
+                float r = m_ColorBySpeed.color.IsRandom ? ModuleValue(seed, 1089181156u) : 0f;
+                c = ParticleColors.Modulate(c, m_ColorBySpeed.color.EvaluateParticle(s, r));
             }
             return c;
         }

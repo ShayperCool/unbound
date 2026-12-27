@@ -288,15 +288,18 @@ namespace UnityEngine
                 }
                 else if (!convertToLinear && tint.r == 1f && tint.g == 1f && tint.b == 1f && tint.a == 1f && source.Length >= count)
                 {
-                    if (!colorsChanged)
+                    if (!(meshChanged && source.Length == count && ReferenceEquals(colors, prepared.m_Colors)))
                     {
-                        for (int i = 0; i < count; i++)
+                        if (!colorsChanged)
                         {
-                            if (!colors[i].Equals(source[i])) { colorsChanged = true; break; }
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (!colors[i].Equals(source[i])) { colorsChanged = true; break; }
+                            }
                         }
+                        if (colorsChanged)
+                            Array.Copy(source, 0, colors, 0, count);
                     }
-                    if (colorsChanged)
-                        Array.Copy(source, 0, colors, 0, count);
                 }
                 else
                 {

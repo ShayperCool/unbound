@@ -145,10 +145,23 @@ namespace UnityEngine
         internal int m_ParticleStateVersion;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal void InvalidateDynamicSyncIfRendered()
+        {
+            var r = m_CullingRenderer;
+            if (r == null || r.m_Destroyed || !ReferenceEquals(r.m_GameObject, m_GameObject))
+            {
+                r = m_GameObject != null ? m_GameObject.GetComponent<ParticleSystemRenderer>() : null;
+                m_CullingRenderer = r;
+            }
+            if (r != null && r.m_Registered)
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal void BumpParticleStateVersion()
         {
             m_ParticleStateVersion++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            InvalidateDynamicSyncIfRendered();
         }
 
         internal ParticleSystem ModifiedByScript()
@@ -455,7 +468,7 @@ namespace UnityEngine
                 FinishStartedJobs();
                 ClearParticles();
                 if (m_StopEmitting) m_IsPlaying = false;
-                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+                InvalidateDynamicSyncIfRendered();
                 return;
             }
             var cleared = RentSystemList();
@@ -470,6 +483,7 @@ namespace UnityEngine
                     ps.FinishStartedJobs();
                     ps.ClearParticles();
                     if (ps.m_StopEmitting) ps.m_IsPlaying = false;
+                    ps.InvalidateDynamicSyncIfRendered();
                 }
             }
             finally
@@ -477,7 +491,6 @@ namespace UnityEngine
                 ReturnSystemSet(seen);
                 ReturnSystemList(cleared);
             }
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         /// <summary>The systems Clear empties: <paramref name="selected"/>, then every system linked by
@@ -597,6 +610,11 @@ namespace UnityEngine
         public void Simulate(float t, [Internal.DefaultValue("true")] bool withChildren, [Internal.DefaultValue("true")] bool restart, [Internal.DefaultValue("true")] bool fixedTimeStep)
         {
             ParticleSystemManager.Sync();
+            if ((!withChildren || !HasChildObjects) && !HasEnabledSubEmitters)
+            {
+                SimulateSingle(t, restart, fixedTimeStep);
+                return;
+            }
             var scratch = RentSimulateScratch();
             try
             {
@@ -741,12 +759,107 @@ namespace UnityEngine
                 }
                 for (int i = 0; i < systemCount; i++) systems[i].CompleteManagedJobs();
                 if (Compat.RenderingMeasured)
-                    for (int i = 0; i < systemCount; i++) systems[i].UpdateModuleLights();
+                {
+                    for (int i = 0; i < systemCount; i++)
+                    {
+                        var ps = systems[i];
+                        if (ps.m_Lights.enabled || ps.m_ModuleLights.Count > 0)
+                            ps.UpdateModuleLights();
+                    }
+                }
             }
             finally
             {
                 ReturnSimulateScratch(scratch);
             }
+        }
+
+        void SimulateSingle(float t, bool restart, bool fixedTimeStep)
+        {
+            CompleteManagedJobs();
+            GiveBounds();
+            if (restart)
+            {
+                ClearParticles();
+                m_IsPlaying = false;
+                m_StopEmitting = false;
+                m_StepRemainder = 0f;
+            }
+            bool resume = !restart && m_IsPaused;
+            bool stopped = !restart && !m_IsPlaying && m_StopEmitting;
+            bool started = !m_IsPlaying && !resume && !stopped;
+            if (started)
+            {
+                Restart(prewarm: false);
+                if (restart) PrewarmIfLooping();
+            }
+            m_SimulatingBirths = Compat.ParticleBirthStepsMeasured;
+            m_BirthDelayClock = false;
+            try
+            {
+                m_IsPaused = false;
+                m_CollisionEvents.Clear();
+                RefreshParticleStorage();
+                TrackEmitter(t);
+                if (started && m_SubEmitterParent != null)
+                {
+                    m_IsPaused = true;
+                }
+                else
+                {
+                    float total = Mathf.Max(0f, t) * m_Main.simulationSpeed;
+                    m_BirthCallRemaining = total;
+                    m_Rays = Compat.ParticleCollisionVoxelCacheMeasured ? 0 : m_AssignedRays;
+                    if (fixedTimeStep)
+                    {
+                        float step = Mathf.Max(Time.fixedDeltaTime, 0.0001f);
+                        m_StepRemainder += total;
+                        int count = (int)Math.Min(m_StepRemainder / step, 100000f);
+                        float distance = m_FrameDistance / Math.Max(count, 1);
+                        if (!stopped) BeginDistanceBatch();
+                        try
+                        {
+                            for (int guard = 0; m_StepRemainder >= step && guard < 100000; guard++)
+                            {
+                                if (stopped) AdvanceStoppedClock(step, distance, carry: false);
+                                else Advance(step, distance, false, (float)guard / Math.Max(count, 1), (float)(guard + 1) / Math.Max(count, 1), carry: false);
+                                m_StepRemainder -= step;
+                            }
+                            if (!stopped) FlushDistanceBatch();
+                        }
+                        finally { m_CollectDistanceBatch = false; }
+                    }
+                    else if (total >= 1e-5f)
+                    {
+                        if (stopped) AdvanceStoppedClock(total, m_FrameDistance);
+                        else
+                        {
+                            BeginDistanceBatch();
+                            try
+                            {
+                                Advance(total, m_FrameDistance, false);
+                                FlushDistanceBatch();
+                            }
+                            finally { m_CollectDistanceBatch = false; }
+                        }
+                    }
+                    m_IsPaused = true;
+                    m_SteppedBySimulate = true;
+                }
+            }
+            finally
+            {
+                m_SimulatingBirths = false;
+                m_BirthDelayClock = false;
+            }
+            if (m_SteppedBySimulate)
+            {
+                m_SteppedBySimulate = false;
+                ParticleSystemManager.SendJobMessage(this);
+            }
+            CompleteManagedJobs();
+            if (Compat.RenderingMeasured && (m_Lights.enabled || m_ModuleLights.Count > 0))
+                UpdateModuleLights();
         }
 
         // Measured Simulate histories: Birth children advance their existing particles
@@ -840,7 +953,7 @@ namespace UnityEngine
                 return;
             }
             EmitParticles(count, 0f, m_Time, emitParams, hasOverrides, simulate: false);
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            InvalidateDynamicSyncIfRendered();
         }
 
         [Obsolete("Emit with specific parameters is deprecated. Pass a ParticleSystem.EmitParams parameter instead, which allows you to override some/all of the emission properties", false)]
@@ -870,7 +983,7 @@ namespace UnityEngine
                 MaterializeAxisOfRotation();
                 particle.m_Flags &= ~(Particle.FlagHasLight | Particle.FlagOrphanTrail);
                 m_Particles[index] = particle;
-                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+                InvalidateDynamicSyncIfRendered();
             }
         }
 
@@ -969,7 +1082,7 @@ namespace UnityEngine
             // trail, also a fading one: it does not fade (6000.0.71f1, tests/projects/particletrails
             // pp/setparticles and pp/killlife, whatever dieWithParticles).
             FreeUnheldTrails();
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            InvalidateDynamicSyncIfRendered();
         }
 
         /// <summary>What leaving the buffer means for a dead slot: SetParticles just drops it; a death in a step ends its trail (or leaves it to fade), and can fire
@@ -1303,22 +1416,25 @@ namespace UnityEngine
                     // Matches Unity 6000.0.71f1 (tests/projects/particlerandom): when rotational-speed
                     // storage has not been allocated, GetParticles leaves each caller buffer element's
                     // angularVelocity intact.
+                    var src = m_Particles;
                     for (int i = 0; i < n; i++)
                     {
-                        var preserved = particles[i].m_AngularVelocity;
-                        var p = m_Particles[offset + i];
-                        p.m_AngularVelocity = preserved;
-                        particles[i] = p;
+                        ref var dst = ref particles[i];
+                        var preserved = dst.m_AngularVelocity;
+                        dst = src[offset + i];
+                        dst.m_AngularVelocity = preserved;
                     }
                     return n;
                 }
                 if (!m_Storage3DRotation)
                 {
+                    var src = m_Particles;
                     for (int i = 0; i < n; i++)
                     {
-                        var p = m_Particles[offset + i];
-                        p.m_AngularVelocity = new Vector3(0f, 0f, p.m_AngularVelocity.z);
-                        particles[i] = p;
+                        ref var dst = ref particles[i];
+                        dst = src[offset + i];
+                        dst.m_AngularVelocity.x = 0f;
+                        dst.m_AngularVelocity.y = 0f;
                     }
                     return n;
                 }
@@ -1899,7 +2015,7 @@ namespace UnityEngine
             if (CullingRenderer is ParticleSystemRenderer meshRenderer && meshRenderer.renderMode == ParticleSystemRenderMode.Mesh)
                 MaterializeAxisOfRotation();
             m_BoundsGeneration++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            InvalidateDynamicSyncIfRendered();
             SubEmittersChanged();
             m_HasLastPosition = false;
             if (m_Main.playOnAwake && m_SubEmitterParent == null)
@@ -1923,6 +2039,7 @@ namespace UnityEngine
             m_StopEmitting = false;
             m_StopPending = false;
             m_CullingMissed = 0f;
+            m_CachedNoJobMb = null;
         }
 
         internal override void OnEngineDestroy()
@@ -2001,7 +2118,7 @@ namespace UnityEngine
             m_HasBounds = true;
             m_BoundsFrozen = m_DrawPending = false;
             m_BoundsGeneration++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            InvalidateDynamicSyncIfRendered();
         }
 
         internal void CullingFrameUpdate()
@@ -2193,6 +2310,10 @@ namespace UnityEngine
 
         /// <summary>The system's ParticleSystemRenderer, looked up again only when it is gone or
         /// belongs to another object.</summary>
+        /// <summary>Cached sole MonoBehaviour on this GameObject known not to declare
+        /// OnParticleUpdateJobScheduled, so Simulate/UpdateAll skips dictionary lookups.</summary>
+        internal MonoBehaviour m_CachedNoJobMb;
+
         ParticleSystemRenderer m_CullingRenderer;
 
         internal ParticleSystemRenderer CullingRenderer
@@ -2640,11 +2761,48 @@ namespace Unbound.Runtime
         /// included, in component order; a paused system, a stopped one after its stopping frame and
         /// one that never played get none (6000.0.71f1, tests/projects/particlejobs messages.*,
         /// messagePhases.*).</summary>
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_HasJobMessage =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+
+        static bool TypeHasJobMessage(Type type)
+        {
+            if (s_HasJobMessage.TryGetValue(type, out bool has)) return has;
+            has = ScriptMessages.Find(type, JobMessage, Type.EmptyTypes) != null;
+            s_HasJobMessage[type] = has;
+            return has;
+        }
+
         internal static void SendJobMessage(ParticleSystem ps)
         {
-            if (ps.m_GameObject == null || ps.m_Destroyed) return;
+            var go = ps.m_GameObject;
+            if (go == null || ps.m_Destroyed) return;
+            var components = go.m_Components;
+            int count = components.Count;
+            bool hasAny = false;
+            int mbCount = 0;
+            MonoBehaviour singleMb = null;
+            for (int i = 0; i < count; i++)
+            {
+                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
+                mbCount++;
+                if (mbCount == 1)
+                {
+                    if (ReferenceEquals(mb, ps.m_CachedNoJobMb)) continue;
+                    singleMb = mb;
+                }
+                if (TypeHasJobMessage(mb.GetType()))
+                {
+                    hasAny = true;
+                    break;
+                }
+            }
+            if (!hasAny)
+            {
+                if (mbCount == 1 && singleMb != null) ps.m_CachedNoJobMb = singleMb;
+                return;
+            }
             s_JobMessageDepth++;
-            try { Messaging.SendFast(ps.m_GameObject, JobMessage); }
+            try { Messaging.SendFast(go, JobMessage); }
             finally { s_JobMessageDepth--; }
         }
 
@@ -2752,7 +2910,10 @@ namespace Unbound.Runtime
                 var ps = s_Systems[i];
                 if (ps == null || ps.m_Destroyed || !ps.m_Registered)
                     s_Systems.RemoveAt(i);
+                else
+                    ps.m_CachedNoJobMb = null;
             }
+            s_HasJobMessage.Clear();
             Array.Clear(s_Snapshot);
             s_Updated.Clear();
             s_CompletionPending = false;

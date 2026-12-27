@@ -92,7 +92,11 @@ namespace UnityEngine
 
         internal int m_SettingsVersion;
 
-        public ParticleSystemRenderSpace alignment { get => m_RenderAlignment; set { m_RenderAlignment = value; m_SettingsVersion++; } }
+        public ParticleSystemRenderSpace alignment
+        {
+            get => m_RenderAlignment;
+            set { if (m_RenderAlignment == value) return; m_RenderAlignment = value; m_SettingsVersion++; }
+        }
         /// <summary>Mesh mode needs the particles' axes of rotation: a system switched to it turns
         /// the particles it already holds about up (6000.0.71f1, tests/projects/particlerender
         /// bake/mesh against meshrot/*); setting Mesh again changes nothing.</summary>
@@ -101,31 +105,84 @@ namespace UnityEngine
             get => m_RenderMode;
             set
             {
-                bool switched = value == ParticleSystemRenderMode.Mesh && m_RenderMode != ParticleSystemRenderMode.Mesh;
+                if (m_RenderMode == value) return;
+                bool switched = value == ParticleSystemRenderMode.Mesh;
                 m_RenderMode = value;
                 m_SettingsVersion++;
                 if (switched) System?.MaterializeAxisOfRotation();
             }
         }
 
-        public ParticleSystemMeshDistribution meshDistribution { get => m_MeshDistribution; set { m_MeshDistribution = value; m_SettingsVersion++; } }
-        public ParticleSystemSortMode sortMode { get => m_SortMode; set { m_SortMode = value; m_SettingsVersion++; } }
-        public float lengthScale { get => m_LengthScale; set { m_LengthScale = value; m_SettingsVersion++; } }
-        public float velocityScale { get => m_VelocityScale; set { m_VelocityScale = value; m_SettingsVersion++; } }
-        public float cameraVelocityScale { get => m_CameraVelocityScale; set { m_CameraVelocityScale = value; m_SettingsVersion++; } }
-        public float normalDirection { get => m_NormalDirection; set { m_NormalDirection = value; m_SettingsVersion++; } }
+        public ParticleSystemMeshDistribution meshDistribution
+        {
+            get => m_MeshDistribution;
+            set { if (m_MeshDistribution == value) return; m_MeshDistribution = value; m_SettingsVersion++; }
+        }
+        public ParticleSystemSortMode sortMode
+        {
+            get => m_SortMode;
+            set { if (m_SortMode == value) return; m_SortMode = value; m_SettingsVersion++; }
+        }
+        public float lengthScale
+        {
+            get => m_LengthScale;
+            set { if (FloatBits.Same(m_LengthScale, value)) return; m_LengthScale = value; m_SettingsVersion++; }
+        }
+        public float velocityScale
+        {
+            get => m_VelocityScale;
+            set { if (FloatBits.Same(m_VelocityScale, value)) return; m_VelocityScale = value; m_SettingsVersion++; }
+        }
+        public float cameraVelocityScale
+        {
+            get => m_CameraVelocityScale;
+            set { if (FloatBits.Same(m_CameraVelocityScale, value)) return; m_CameraVelocityScale = value; m_SettingsVersion++; }
+        }
+        public float normalDirection
+        {
+            get => m_NormalDirection;
+            set { if (FloatBits.Same(m_NormalDirection, value)) return; m_NormalDirection = value; m_SettingsVersion++; }
+        }
         public float shadowBias { get => m_ShadowBias; set => m_ShadowBias = value; }
         public float sortingFudge { get => m_SortingFudge; set => m_SortingFudge = value; }
-        public float minParticleSize { get => m_MinParticleSize; set { m_MinParticleSize = value; m_SettingsVersion++; } }
-        public float maxParticleSize { get => m_MaxParticleSize; set { m_MaxParticleSize = value; m_SettingsVersion++; } }
-        public Vector3 pivot { get => m_Pivot; set { m_Pivot = value; m_SettingsVersion++; } }
-        public Vector3 flip { get => m_Flip; set { m_Flip = value; m_SettingsVersion++; } }
+        public float minParticleSize
+        {
+            get => m_MinParticleSize;
+            set { if (FloatBits.Same(m_MinParticleSize, value)) return; m_MinParticleSize = value; m_SettingsVersion++; }
+        }
+        public float maxParticleSize
+        {
+            get => m_MaxParticleSize;
+            set { if (FloatBits.Same(m_MaxParticleSize, value)) return; m_MaxParticleSize = value; m_SettingsVersion++; }
+        }
+        public Vector3 pivot
+        {
+            get => m_Pivot;
+            set { if (FloatBits.Same(m_Pivot, value)) return; m_Pivot = value; m_SettingsVersion++; }
+        }
+        public Vector3 flip
+        {
+            get => m_Flip;
+            set { if (FloatBits.Same(m_Flip, value)) return; m_Flip = value; m_SettingsVersion++; }
+        }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
         public bool enableGPUInstancing { get => m_EnableGPUInstancing; set => m_EnableGPUInstancing = value; }
-        public bool allowRoll { get => m_AllowRoll; set { m_AllowRoll = value; m_SettingsVersion++; } }
-        public bool freeformStretching { get => m_FreeformStretching; set { m_FreeformStretching = value; m_SettingsVersion++; } }
-        public bool rotateWithStretchDirection { get => m_RotateWithStretchDirection; set { m_RotateWithStretchDirection = value; m_SettingsVersion++; } }
+        public bool allowRoll
+        {
+            get => m_AllowRoll;
+            set { if (m_AllowRoll == value) return; m_AllowRoll = value; m_SettingsVersion++; }
+        }
+        public bool freeformStretching
+        {
+            get => m_FreeformStretching;
+            set { if (m_FreeformStretching == value) return; m_FreeformStretching = value; m_SettingsVersion++; }
+        }
+        public bool rotateWithStretchDirection
+        {
+            get => m_RotateWithStretchDirection;
+            set { if (m_RotateWithStretchDirection == value) return; m_RotateWithStretchDirection = value; m_SettingsVersion++; }
+        }
 
         public Material trailMaterial
         {
@@ -133,6 +190,7 @@ namespace UnityEngine
             set
             {
                 var materials = m_Materials;
+                if (materials.Length >= 2 && ReferenceEquals(materials[1], value)) return;
                 if (materials.Length < 2)
                 {
                     Array.Resize(ref materials, 2);
@@ -148,6 +206,7 @@ namespace UnityEngine
             get => m_Meshes.Count > 0 ? m_Meshes[0] : null;
             set
             {
+                if (m_Meshes.Count > 0 && ReferenceEquals(m_Meshes[0], value)) return;
                 if (m_Meshes.Count == 0) m_Meshes.Add(value);
                 else m_Meshes[0] = value;
                 m_SettingsVersion++;

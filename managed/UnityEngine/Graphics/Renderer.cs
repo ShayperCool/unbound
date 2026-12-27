@@ -217,49 +217,49 @@ namespace UnityEngine
         public bool forceRenderingOff
         {
             get { MainThreadCheck.Check("get_forceRenderingOff"); return m_ForceRenderingOff; }
-            set { MainThreadCheck.Check("set_forceRenderingOff"); m_ForceRenderingOff = value; Dirty(); }
+            set { MainThreadCheck.Check("set_forceRenderingOff"); if (m_ForceRenderingOff == value) return; m_ForceRenderingOff = value; Dirty(); }
         }
         public ShadowCastingMode shadowCastingMode
-        { get { MainThreadCheck.Check("get_shadowCastingMode"); return m_CastShadows; } set { MainThreadCheck.Check("set_shadowCastingMode"); m_CastShadows = value; Dirty(); } }
+        { get { MainThreadCheck.Check("get_shadowCastingMode"); return m_CastShadows; } set { MainThreadCheck.Check("set_shadowCastingMode"); if (m_CastShadows == value) return; m_CastShadows = value; Dirty(); } }
         public bool receiveShadows
-        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); m_ReceiveShadows = value; Dirty(); EditorHooks.Current.MarkObjectDirty(this); } }
+        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); if (m_ReceiveShadows == value) return; m_ReceiveShadows = value; Dirty(); EditorHooks.Current.MarkObjectDirty(this); } }
         bool m_StaticShadowCaster;
         public bool staticShadowCaster
         {
             get { MainThreadCheck.Check("GetIsStaticShadowCaster"); return m_StaticShadowCaster; }
-            set { MainThreadCheck.Check("SetIsStaticShadowCaster"); m_StaticShadowCaster = value; Dirty(); }
+            set { MainThreadCheck.Check("SetIsStaticShadowCaster"); if (m_StaticShadowCaster == value) return; m_StaticShadowCaster = value; Dirty(); }
         }
         internal MotionVectorGenerationMode m_MotionVectorGenerationMode = MotionVectorGenerationMode.Object;
         public MotionVectorGenerationMode motionVectorGenerationMode
         {
             get { MainThreadCheck.Check("get_motionVectorGenerationMode"); return m_MotionVectorGenerationMode; }
-            set { MainThreadCheck.Check("set_motionVectorGenerationMode"); m_MotionVectorGenerationMode = value; Dirty(); }
+            set { MainThreadCheck.Check("set_motionVectorGenerationMode"); if (m_MotionVectorGenerationMode == value) return; m_MotionVectorGenerationMode = value; Dirty(); }
         }
         LightProbeUsage m_LightProbeUsage = LightProbeUsage.BlendProbes;
         public LightProbeUsage lightProbeUsage
         {
             get { MainThreadCheck.Check("get_lightProbeUsage"); return m_LightProbeUsage; }
-            set { MainThreadCheck.Check("set_lightProbeUsage"); m_LightProbeUsage = value; Dirty(); }
+            set { MainThreadCheck.Check("set_lightProbeUsage"); if (m_LightProbeUsage == value) return; m_LightProbeUsage = value; Dirty(); }
         }
         ReflectionProbeUsage m_ReflectionProbeUsage = ReflectionProbeUsage.BlendProbes;
         public ReflectionProbeUsage reflectionProbeUsage
         {
             get { MainThreadCheck.Check("get_reflectionProbeUsage"); return m_ReflectionProbeUsage; }
-            set { MainThreadCheck.Check("set_reflectionProbeUsage"); m_ReflectionProbeUsage = value; Dirty(); }
+            set { MainThreadCheck.Check("set_reflectionProbeUsage"); if (m_ReflectionProbeUsage == value) return; m_ReflectionProbeUsage = value; Dirty(); }
         }
         public uint renderingLayerMask
-        { get { MainThreadCheck.Check("get_renderingLayerMask"); return m_RenderingLayerMask; } set { MainThreadCheck.Check("set_renderingLayerMask"); m_RenderingLayerMask = value; Dirty(); } }
+        { get { MainThreadCheck.Check("get_renderingLayerMask"); return m_RenderingLayerMask; } set { MainThreadCheck.Check("set_renderingLayerMask"); if (m_RenderingLayerMask == value) return; m_RenderingLayerMask = value; Dirty(); } }
         int m_RendererPriority;
         public int rendererPriority
         {
             get { MainThreadCheck.Check("get_rendererPriority"); return m_RendererPriority; }
-            set { MainThreadCheck.Check("set_rendererPriority"); m_RendererPriority = value; Dirty(); }
+            set { MainThreadCheck.Check("set_rendererPriority"); if (m_RendererPriority == value) return; m_RendererPriority = value; Dirty(); }
         }
         bool m_AllowOcclusionWhenDynamic = true;
         public bool allowOcclusionWhenDynamic
         {
             get { MainThreadCheck.Check("get_allowOcclusionWhenDynamic"); return m_AllowOcclusionWhenDynamic; }
-            set { MainThreadCheck.Check("set_allowOcclusionWhenDynamic"); m_AllowOcclusionWhenDynamic = value; Dirty(); }
+            set { MainThreadCheck.Check("set_allowOcclusionWhenDynamic"); if (m_AllowOcclusionWhenDynamic == value) return; m_AllowOcclusionWhenDynamic = value; Dirty(); }
         }
         /// <summary>Whether StaticBatchingUtility combined the renderer.</summary>
         public bool isPartOfStaticBatch
@@ -386,7 +386,7 @@ namespace UnityEngine
         public int lightmapIndex
         {
             get { MainThreadCheck.Check("GetLightmapIndex"); return m_LightmapIndex; }
-            set { MainThreadCheck.Check("SetLightmapIndex"); m_LightmapIndex = value; Dirty(); }
+            set { MainThreadCheck.Check("SetLightmapIndex"); if (m_LightmapIndex == value) return; m_LightmapIndex = value; Dirty(); }
         }
         int m_RealtimeLightmapIndex = -1;
         public int realtimeLightmapIndex
@@ -395,8 +395,9 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("SetLightmapIndex");
+                if (m_RealtimeLightmapIndex == value) return;
                 // Another index is a script's own: no realtime GI data stands behind it.
-                if (value != m_RealtimeLightmapIndex) m_RealtimeLightmapFromData = false;
+                m_RealtimeLightmapFromData = false;
                 m_RealtimeLightmapIndex = value;
                 Dirty();
             }
@@ -405,7 +406,7 @@ namespace UnityEngine
         public Vector4 lightmapScaleOffset
         {
             get { MainThreadCheck.Check("GetLightmapST"); return m_LightmapScaleOffset; }
-            set { MainThreadCheck.Check("SetStaticLightmapST"); m_LightmapScaleOffset = value; Dirty(); }
+            set { MainThreadCheck.Check("SetStaticLightmapST"); if (FloatBits.Same(m_LightmapScaleOffset, value)) return; m_LightmapScaleOffset = value; Dirty(); }
         }
         Vector4 m_RealtimeLightmapScaleOffset = new Vector4(1, 1, 0, 0);
         /// <summary>The realtime lightmap atlas precomputed realtime GI updates for this renderer
@@ -423,13 +424,13 @@ namespace UnityEngine
         public Vector4 realtimeLightmapScaleOffset
         {
             get { MainThreadCheck.Check("GetLightmapST"); return m_RealtimeLightmapScaleOffset; }
-            set { MainThreadCheck.Check("SetLightmapST"); m_RealtimeLightmapScaleOffset = value; Dirty(); }
+            set { MainThreadCheck.Check("SetLightmapST"); if (FloatBits.Same(m_RealtimeLightmapScaleOffset, value)) return; m_RealtimeLightmapScaleOffset = value; Dirty(); }
         }
         internal Transform m_ProbeAnchor;
         public Transform probeAnchor
         {
             get { MainThreadCheck.Check("get_probeAnchor"); return m_ProbeAnchor; }
-            set { MainThreadCheck.Check("set_probeAnchor"); m_ProbeAnchor = value; Dirty(); }
+            set { MainThreadCheck.Check("set_probeAnchor"); if (ReferenceEquals(m_ProbeAnchor, value)) return; m_ProbeAnchor = value; Dirty(); }
         }
         /// <summary>The light probe cell the renderer was last in (where the next lookup starts).</summary>
         internal int m_ProbeCell = -1;
@@ -451,7 +452,7 @@ namespace UnityEngine
         public GameObject lightProbeProxyVolumeOverride
         {
             get { MainThreadCheck.Check("get_lightProbeProxyVolumeOverride"); return m_LightProbeProxyVolumeOverride; }
-            set { MainThreadCheck.Check("set_lightProbeProxyVolumeOverride"); m_LightProbeProxyVolumeOverride = value; Dirty(); }
+            set { MainThreadCheck.Check("set_lightProbeProxyVolumeOverride"); if (ReferenceEquals(m_LightProbeProxyVolumeOverride, value)) return; m_LightProbeProxyVolumeOverride = value; Dirty(); }
         }
         public Matrix4x4 localToWorldMatrix
         { get { MainThreadCheck.Check("get_localToWorldMatrix"); return transform.localToWorldMatrix; } }
@@ -461,19 +462,33 @@ namespace UnityEngine
         public int sortingLayerID
         {
             get { MainThreadCheck.Check("get_sortingLayerID"); return m_SortingLayerID; }
-            set { MainThreadCheck.Check("set_sortingLayerID"); m_SortingLayerID = value; Dirty(); }
+            set { MainThreadCheck.Check("set_sortingLayerID"); if (m_SortingLayerID == value) return; m_SortingLayerID = value; Dirty(); }
         }
 
         public string sortingLayerName
         {
             get { MainThreadCheck.Check("get_sortingLayerName"); return SortingLayer.IDToName(m_SortingLayerID); }
-            set { MainThreadCheck.Check("set_sortingLayerName"); m_SortingLayerID = SortingLayer.NameToID(value); Dirty(); }
+            set
+            {
+                MainThreadCheck.Check("set_sortingLayerName");
+                int id = SortingLayer.NameToID(value);
+                if (m_SortingLayerID == id) return;
+                m_SortingLayerID = id;
+                Dirty();
+            }
         }
 
         public int sortingOrder
         {
             get { MainThreadCheck.Check("get_sortingOrder"); return m_SortingOrder; }
-            set { MainThreadCheck.Check("set_sortingOrder"); m_SortingOrder = (short)Mathf.Clamp(value, short.MinValue, short.MaxValue); Dirty(); }
+            set
+            {
+                MainThreadCheck.Check("set_sortingOrder");
+                short clamped = (short)Mathf.Clamp(value, short.MinValue, short.MaxValue);
+                if (m_SortingOrder == clamped) return;
+                m_SortingOrder = clamped;
+                Dirty();
+            }
         }
 
         internal int sortingGroupID { get; set; } = SortingGroup.InvalidIndex;
@@ -485,9 +500,12 @@ namespace UnityEngine
         {
             get { MainThreadCheck.Check("GetSharedMaterial"); return GetSharedMaterial(); }
             set
-            { MainThreadCheck.Check("SetMaterial");
-                MissingReferences.Clear(this, "m_Materials.Array.data[0]");
+            {
+                MainThreadCheck.Check("SetMaterial");
+                bool hadMissing = MissingReferences.HasAny(this);
+                if (hadMissing) MissingReferences.Clear(this, "m_Materials.Array.data[0]");
                 if (m_Materials.Length == 0) m_Materials = new Material[1];
+                else if (!hadMissing && ReferenceEquals(m_Materials[0], value)) return;
                 m_Materials[0] = value;
                 Dirty();
             }
@@ -498,7 +516,22 @@ namespace UnityEngine
         public Material[] sharedMaterials
         {
             get { MainThreadCheck.Check("GetSharedMaterialArray"); return (Material[])m_Materials.Clone(); }
-            set { MainThreadCheck.Check("SetMaterialArray"); MissingReferences.ClearPrefix(this, "m_Materials."); m_Materials = value != null ? (Material[])value.Clone() : Array.Empty<Material>(); Dirty(); }
+            set
+            {
+                MainThreadCheck.Check("SetMaterialArray");
+                bool hadMissing = MissingReferences.HasAny(this);
+                if (hadMissing) MissingReferences.ClearPrefix(this, "m_Materials.");
+                int len = value?.Length ?? 0;
+                if (!hadMissing && m_Materials.Length == len)
+                {
+                    bool same = true;
+                    for (int i = 0; i < len; i++)
+                        if (!ReferenceEquals(m_Materials[i], value[i])) { same = false; break; }
+                    if (same) return;
+                }
+                m_Materials = len > 0 ? (Material[])value.Clone() : Array.Empty<Material>();
+                Dirty();
+            }
         }
 
         /// <summary>Whether the renderer's instanced material array is empty whatever its shared
@@ -570,9 +603,25 @@ namespace UnityEngine
                 m.Add(m_Materials[i]);
         }
 
-        public void SetMaterials(List<Material> materials) => sharedMaterials = materials.ToArray();
+        public void SetMaterials(List<Material> materials) => SetSharedMaterials(materials);
 
-        public void SetSharedMaterials(List<Material> materials) => sharedMaterials = materials.ToArray();
+        public void SetSharedMaterials(List<Material> materials)
+        {
+            MainThreadCheck.Check("SetMaterialArray");
+            if (materials == null) throw new ArgumentNullException(nameof(materials));
+            bool hadMissing = MissingReferences.HasAny(this);
+            if (hadMissing) MissingReferences.ClearPrefix(this, "m_Materials.");
+            int count = materials.Count;
+            if (!hadMissing && m_Materials.Length == count)
+            {
+                bool same = true;
+                for (int i = 0; i < count; i++)
+                    if (!ReferenceEquals(m_Materials[i], materials[i])) { same = false; break; }
+                if (same) return;
+            }
+            m_Materials = count > 0 ? materials.ToArray() : Array.Empty<Material>();
+            Dirty();
+        }
 
         public bool HasPropertyBlock()
         {
@@ -729,6 +778,7 @@ namespace UnityEngine
 
         public void ResetBounds()
         {
+            if (!m_BoundsOverride.HasValue) return;
             m_BoundsOverride = null;
             m_HasNativeWorldBounds = false;
             if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
@@ -736,6 +786,7 @@ namespace UnityEngine
         public void ResetLocalBounds() => ResetLocalBoundsCore();
         internal virtual void ResetLocalBoundsCore()
         {
+            if (!m_LocalBoundsOverride.HasValue) return;
             m_LocalBoundsOverride = null;
             if (m_NativeRenderSlot >= 0)
             {
@@ -775,6 +826,10 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("set_bounds");
+                if (m_BoundsOverride is { } cur
+                    && FloatBits.Same(cur.center, value.center)
+                    && FloatBits.Same(cur.extents, value.extents))
+                    return;
                 m_BoundsOverride = value;
                 if (m_NativeRenderSlot >= 0)
                 {
@@ -792,6 +847,10 @@ namespace UnityEngine
 
         internal virtual void SetLocalBounds(Bounds value)
         {
+            if (m_LocalBoundsOverride is { } cur
+                && FloatBits.Same(cur.center, value.center)
+                && FloatBits.Same(cur.extents, value.extents))
+                return;
             m_LocalBoundsOverride = value;
             if (m_NativeRenderSlot >= 0)
             {
@@ -1226,7 +1285,9 @@ namespace UnityEngine
             get => m_Mesh;
             set
             {
-                MissingReferences.Clear(this, "m_Mesh");
+                bool hadMissing = MissingReferences.HasAny(this);
+                if (hadMissing) MissingReferences.Clear(this, "m_Mesh");
+                if (!hadMissing && ReferenceEquals(m_Mesh, value)) return;
                 m_Mesh = value;
                 RendererChanged();
             }
@@ -1330,6 +1391,7 @@ namespace UnityEngine
             get => m_AdditionalVertexStreams;
             set
             {
+                if (ReferenceEquals(m_AdditionalVertexStreams, value)) return;
                 m_AdditionalVertexStreams = value;
                 Dirty();
             }
@@ -1342,6 +1404,7 @@ namespace UnityEngine
             get => m_EnlightenVertexStream;
             set
             {
+                if (ReferenceEquals(m_EnlightenVertexStream, value)) return;
                 m_EnlightenVertexStream = value;
                 Dirty();
             }
@@ -1713,7 +1776,7 @@ namespace UnityEngine
                 transform.localScale = new Vector3(scale.x * ratio.x, scale.y * ratio.y, scale.z);
             }
         }
-        public Vector2 size { get => m_Size; set { if (m_Size != value) { m_Size = value; SyncSpriteLocalBounds(); } } }
+        public Vector2 size { get => m_Size; set { if (!FloatBits.Same(m_Size, value)) { m_Size = value; SyncSpriteLocalBounds(); } } }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
         public SpriteTileMode tileMode { get => m_TileMode; set => m_TileMode = value; }
@@ -1810,7 +1873,9 @@ namespace UnityEngine
 
         bool AnyInstanced()
         {
-            foreach (var material in m_Materials) if (Instanced(material)) return true;
+            var materials = m_Materials;
+            for (int i = 0; i < materials.Length; i++)
+                if (Instanced(materials[i])) return true;
             return false;
         }
 
@@ -1891,7 +1956,7 @@ namespace UnityEngine
             if (m_FlippedMesh == null)
                 using (Unbound.Runtime.ObjectRegistry.AsAssets())
                     m_FlippedMesh = new Mesh { name = "Flipped sprite", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
-            m_FlippedMesh.CopyGeometryFrom(source);
+            m_FlippedMesh.CopyGeometryFrom(source, reuseArrays: true);
             float x = m_FlipX ? -1f : 1f, y = m_FlipY ? -1f : 1f;
             for (int i = 0; i < m_FlippedMesh.m_Vertices.Length; i++)
             {
@@ -3142,17 +3207,24 @@ namespace UnityEngine
 
         public static int NameToID(string name)
         {
-            foreach (var l in s_Layers) if (l.Name == name) return l.Id;
+            for (int i = 0; i < s_Layers.Count; i++)
+                if (s_Layers[i].Name == name) return s_Layers[i].Id;
             return 0;
         }
 
         public static string IDToName(int id)
         {
-            foreach (var l in s_Layers) if (l.Id == id) return l.Name;
+            for (int i = 0; i < s_Layers.Count; i++)
+                if (s_Layers[i].Id == id) return s_Layers[i].Name;
             return "<unknown layer>";
         }
 
-        public static bool IsValid(int id) => s_Layers.Exists(l => l.Id == id);
+        public static bool IsValid(int id)
+        {
+            for (int i = 0; i < s_Layers.Count; i++)
+                if (s_Layers[i].Id == id) return true;
+            return false;
+        }
     }
 
     public enum ReceiveGI

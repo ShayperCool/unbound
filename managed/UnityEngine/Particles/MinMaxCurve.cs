@@ -345,6 +345,9 @@ namespace UnityEngine
             }
 
             public ParticleSystemGradientMode mode { get => m_Mode; set => m_Mode = value; }
+            internal bool IsRandom => m_Mode == ParticleSystemGradientMode.TwoColors
+                || m_Mode == ParticleSystemGradientMode.TwoGradients
+                || m_Mode == ParticleSystemGradientMode.RandomColor;
             public Gradient gradientMax { get => m_GradientMax; set => m_GradientMax = value; }
             public Gradient gradientMin { get => m_GradientMin; set => m_GradientMin = value; }
             public Color colorMax { get => m_ColorMax; set => m_ColorMax = value; }
