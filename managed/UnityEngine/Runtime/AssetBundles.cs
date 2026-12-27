@@ -906,7 +906,7 @@ namespace Unbound.Runtime
     /// classes their MonoScripts name.</summary>
     internal static class BundleFiles
     {
-        sealed class Entry
+        internal sealed class Entry
         {
             internal UnityEngine.AssetBundle Bundle;
             internal string File;
@@ -1350,7 +1350,7 @@ namespace Unbound.Runtime
             PruneDestroyedOrphans();
         }
 
-        sealed class DetachedBundleAsset
+        internal struct DetachedBundleAsset
         {
             internal Entry Entry;
             internal long FileId;
@@ -1362,23 +1362,29 @@ namespace Unbound.Runtime
             internal Action ReleaseNative;
         }
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static List<DetachedBundleAsset> DetachUnreachedCandidates()
+        internal static bool HasUnloadCandidates()
         {
             PruneDestroyedOrphans();
-            bool hasOpenCandidates = false;
+            if (s_OrphanedAssets.Count > 0) return true;
             foreach (var entry in s_Files.Values)
             {
                 if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
-                {
-                    hasOpenCandidates = true;
-                    break;
-                }
+                    return true;
             }
-            if (!hasOpenCandidates && s_OrphanedAssets.Count == 0)
-                return null;
+            return false;
+        }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static List<DetachedBundleAsset> DetachUnreachedCandidates()
+        {
+            if (!HasUnloadCandidates())
+                return null;
             var reached = AssetDatabaseRuntime.Reachability.Walk();
+            return DetachCandidates(reached);
+        }
+
+        internal static List<DetachedBundleAsset> DetachCandidates(HashSet<object> reached)
+        {
             List<DetachedBundleAsset> detached = null;
 
             foreach (var entry in s_Files.Values)
@@ -1457,7 +1463,13 @@ namespace Unbound.Runtime
             var detached = DetachUnreachedCandidates();
             if (detached == null || detached.Count == 0) return 0;
 
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            UnityEngine.Resources.RunUnloadGcCollect();
+            return FinalizeDetached(detached, compactRegistry: true);
+        }
+
+        internal static int FinalizeDetached(List<DetachedBundleAsset> detached, bool compactRegistry)
+        {
+            if (detached == null || detached.Count == 0) return 0;
 
             int unloaded = 0;
             for (int i = 0; i < detached.Count; i++)
@@ -1493,7 +1505,7 @@ namespace Unbound.Runtime
                 unloaded++;
             }
 
-            if (unloaded > 0)
+            if (compactRegistry && unloaded > 0)
                 ObjectRegistry.Compact();
             return unloaded;
         }

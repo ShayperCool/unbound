@@ -222,7 +222,13 @@ namespace Unbound.Runtime
                 return s_EngineRootFields = fields.ToArray();
             }
 
-            internal static HashSet<object> Walk() => WalkCore(null);
+            internal static int s_WalkCount;
+
+            internal static HashSet<object> Walk()
+            {
+                Interlocked.Increment(ref s_WalkCount);
+                return WalkCore(null);
+            }
 
             internal static HashSet<object> WalkTargets(HashSet<Object> targets) => WalkCore(targets);
 

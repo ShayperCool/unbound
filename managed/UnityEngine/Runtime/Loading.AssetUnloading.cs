@@ -491,8 +491,16 @@ namespace Unbound.Runtime
             if (detached == null || detached.Count == 0)
                 return unloaded;
 
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            Resources.RunUnloadGcCollect();
+            return unloaded + FinalizeDetached(detached, compactRegistry: true);
+        }
 
+        internal static int FinalizeDetached(List<DetachedUnusedEntry> detached, bool compactRegistry)
+        {
+            if (detached == null || detached.Count == 0)
+                return 0;
+
+            int unloaded = 0;
             Dictionary<string, (LoadedFile File, List<(long FileId, Type Type, bool WasMain)> Dead)> affected = null;
             for (int i = 0; i < detached.Count; i++)
             {
@@ -549,13 +557,14 @@ namespace Unbound.Runtime
                         }
                     }
                 }
-                ObjectRegistry.Compact();
+                if (compactRegistry)
+                    ObjectRegistry.Compact();
             }
 
             return unloaded;
         }
 
-        struct DetachedUnusedEntry
+        internal struct DetachedUnusedEntry
         {
             internal string Guid;
             internal long FileId;
@@ -568,12 +577,12 @@ namespace Unbound.Runtime
             internal Action ReleaseNative;
         }
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static List<DetachedUnusedEntry> DetachUnreachedCandidates(out int lazyUnloaded)
+        internal static bool CollectUnloadCandidates(
+            out List<(string Guid, long FileId, Object Asset)> candidates,
+            out HashSet<Object> candidateSet)
         {
-            lazyUnloaded = 0;
-            List<(string Guid, long FileId, Object Asset)> candidates = null;
-            HashSet<Object> candidateSet = null;
+            candidates = null;
+            candidateSet = null;
             foreach (var pair in s_Objects)
             {
                 var obj = pair.Value;
@@ -582,9 +591,28 @@ namespace Unbound.Runtime
                 if (candidateSet.Add(obj))
                     (candidates ??= new List<(string, long, Object)>()).Add((pair.Key.Item1, pair.Key.Item2, obj));
             }
+            return candidates != null;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static List<DetachedUnusedEntry> DetachUnreachedCandidates(out int lazyUnloaded)
+        {
+            lazyUnloaded = 0;
+            if (!CollectUnloadCandidates(out var candidates, out var candidateSet))
+                return null;
+            var reached = Reachability.Walk();
+            return DetachCandidates(candidates, candidateSet, reached, out lazyUnloaded);
+        }
+
+        internal static List<DetachedUnusedEntry> DetachCandidates(
+            List<(string Guid, long FileId, Object Asset)> candidates,
+            HashSet<Object> candidateSet,
+            HashSet<object> reached,
+            out int lazyUnloaded)
+        {
+            lazyUnloaded = 0;
             if (candidates == null) return null;
 
-            var reached = Reachability.Walk();
             List<DetachedUnusedEntry> detached = null;
             Dictionary<string, List<(long FileId, Object Asset)>> byGuid = null;
             for (int i = 0; i < candidates.Count; i++)

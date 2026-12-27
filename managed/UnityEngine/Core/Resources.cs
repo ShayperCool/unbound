@@ -244,24 +244,69 @@ namespace UnityEngine
             return AsyncOperation.Completed();
         }
 
-        /// <summary>The unused-asset unload itself.</summary>
-        internal static void UnloadUnusedAssetsNow()
+        internal static int s_UnloadGcCount;
+
+        internal static void RunUnloadGcCollect()
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            System.Threading.Interlocked.Increment(ref s_UnloadGcCount);
+        }
+
+        /// <summary>The unused-asset unload itself: runs a single shared reachability walk across
+        /// both <see cref="AssetDatabaseRuntime"/> and <see cref="BundleFiles"/> and at most one
+        /// blocking Gen2 GC pass to verify weak-reference unreachability.</summary>
+        internal static void UnloadUnusedAssetsNow() => UnloadUnusedAssetsNow(forceGc: false);
+
+        internal static void UnloadUnusedAssetsNow(bool forceGc)
         {
             UnloadUnusedAssetsInternal();
-            AssetDatabaseRuntime.UnloadUnused();
-            BundleFiles.UnloadUnused();
+            DetachAllUnusedCandidates(out var detachedAssets, out var detachedBundleAssets);
+            bool hasDetached = (detachedAssets != null && detachedAssets.Count > 0)
+                || (detachedBundleAssets != null && detachedBundleAssets.Count > 0);
+            if (forceGc || hasDetached)
+                RunUnloadGcCollect();
+            int assetUnloaded = detachedAssets != null
+                ? AssetDatabaseRuntime.FinalizeDetached(detachedAssets, compactRegistry: false)
+                : 0;
+            int bundleUnloaded = detachedBundleAssets != null
+                ? BundleFiles.FinalizeDetached(detachedBundleAssets, compactRegistry: false)
+                : 0;
+            if (forceGc || assetUnloaded > 0 || bundleUnloaded > 0)
+            {
+                BundleFiles.TrimCaches();
+                ObjectRegistry.Compact();
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void DetachAllUnusedCandidates(
+            out List<AssetDatabaseRuntime.DetachedUnusedEntry> detachedAssets,
+            out List<BundleFiles.DetachedBundleAsset> detachedBundleAssets)
+        {
+            detachedAssets = null;
+            detachedBundleAssets = null;
+            bool hasAssetCandidates = AssetDatabaseRuntime.CollectUnloadCandidates(
+                out var assetCandidates, out var assetCandidateSet);
+            bool hasBundleCandidates = BundleFiles.HasUnloadCandidates();
+            if (!hasAssetCandidates && !hasBundleCandidates)
+                return;
+            var reached = AssetDatabaseRuntime.Reachability.Walk();
+            if (hasAssetCandidates)
+                detachedAssets = AssetDatabaseRuntime.DetachCandidates(
+                    assetCandidates, assetCandidateSet, reached, out _);
+            if (hasBundleCandidates)
+                detachedBundleAssets = BundleFiles.DetachCandidates(reached);
         }
 
         /// <summary>The forced unload after a Single load (Scripting API 6000.0,
         /// EditorSettings.forceAssetUnloadAndGCOnSceneLoad: it unloads unused assets and collects
-        /// the managed heap): Unbound collects the heap, then unloads unused assets as an explicit
-        /// UnloadUnusedAssets does (measured: tests/projects/sceneunload, the outgoing scene's and
-        /// unreferenced Resources assets are gone the frame after the load).</summary>
+        /// the managed heap): runs one unified reachability walk and one Gen2 GC pass across both
+        /// AssetDatabase and open-bundle assets (measured: tests/projects/sceneunload, the outgoing
+        /// scene's and unreferenced Resources assets are gone the frame after the load).</summary>
         internal static void UnloadAfterSingleLoad()
         {
             long started = Unbound.Runtime.Trace.ScenesOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            GC.Collect();
-            UnloadUnusedAssetsNow();
+            UnloadUnusedAssetsNow(forceGc: true);
             if (Unbound.Runtime.Trace.ScenesOn)
                 Unbound.Runtime.Trace.Scenes($"unused assets unloaded after a Single load in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
         }

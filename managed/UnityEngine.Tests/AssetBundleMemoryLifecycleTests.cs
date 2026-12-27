@@ -676,5 +676,135 @@ namespace UnityEngine.Tests
             bundle.Unload(false);
             return new WeakReference<Texture2D>(kept);
         }
+
+        [Fact]
+        public void UnloadAfterSingleLoadAndUnloadUnusedAssetsUseSingleWalkAndSingleGcPass()
+        {
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: unified_unload_pkg
+  m_PreloadTable:
+  - {fileID: 601}
+  - {fileID: 602}
+  m_Container:
+  - first: assets/live_bundle.png
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 601}
+  - first: assets/dead_bundle.png
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 602}
+"));
+            var docs = new[] { header, TextureDoc(601, "live_bundle"), TextureDoc(602, "dead_bundle") };
+            s_OpenFiles = new[] { "CAB-unified-unload" };
+            s_LoadDocuments = MakeBundleDocProvider(header, docs);
+
+            const string liveDbGuid = "c0de0000000000000000000000009001";
+            const string deadDbGuid = "c0de0000000000000000000000009002";
+            const string deadDbGuid2 = "c0de0000000000000000000000009003";
+
+            var holder = new GameObject("UnifiedUnloadHolder");
+            var liveMat = new Material { name = "LiveDbMat", IsPersistentAsset = true };
+            AddLoadedDbAsset(liveDbGuid, "Assets/Resources/LiveDbMat.mat", 2100000, liveMat);
+            holder.AddComponent<MeshRenderer>().sharedMaterial = liveMat;
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                // Pass 1: Resources.UnloadAfterSingleLoad with BOTH AssetDatabase AND open-bundle
+                // unreachable assets plus live referenced assets in both stores.
+                int deadDbId1 = SeedDeadDbAssetAndDrop(deadDbGuid, "Assets/Resources/DeadDb1.mat");
+                var liveBundleTex = SeedBundleAssetsAndDropDead(bundle, liveHandle: 7601, deadHandle: 7602);
+                liveMat.mainTexture = liveBundleTex;
+
+                int walksBefore = AssetDatabaseRuntime.Reachability.s_WalkCount;
+                int gcBefore = Resources.s_UnloadGcCount;
+
+                Resources.UnloadAfterSingleLoad();
+
+                int walksUsed = AssetDatabaseRuntime.Reachability.s_WalkCount - walksBefore;
+                int gcUsed = Resources.s_UnloadGcCount - gcBefore;
+                Assert.Equal(1, walksUsed);
+                Assert.Equal(1, gcUsed);
+
+                // Unreachable assets in BOTH AssetDatabase and open bundle were evicted.
+                Assert.False(AssetDatabaseRuntime.IsLoaded(deadDbGuid));
+                Assert.Null(ObjectRegistry.FindById(deadDbId1));
+                Assert.Contains(7602UL, s_ReleasedTextures);
+
+                // Live referenced assets in BOTH stores remain intact.
+                Assert.True(AssetDatabaseRuntime.IsLoaded(liveDbGuid));
+                Assert.False(liveMat.m_Destroyed);
+                Assert.DoesNotContain(7601UL, s_ReleasedTextures);
+                Assert.False(liveBundleTex.m_Destroyed);
+
+                // Pass 2: Resources.UnloadUnusedAssets() with both stores having dead candidates
+                // also performs at most 1 reachability walk and 1 GC pass.
+                s_ReleasedTextures.Clear();
+                int deadDbId2 = SeedDeadDbAssetAndDrop(deadDbGuid2, "Assets/Resources/DeadDb2.mat");
+                ReloadDeadBundleAssetAndDrop(bundle, deadHandle: 7603);
+
+                walksBefore = AssetDatabaseRuntime.Reachability.s_WalkCount;
+                gcBefore = Resources.s_UnloadGcCount;
+
+                UnloadUnused();
+
+                Assert.Equal(1, AssetDatabaseRuntime.Reachability.s_WalkCount - walksBefore);
+                Assert.Equal(1, Resources.s_UnloadGcCount - gcBefore);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(deadDbGuid2));
+                Assert.Null(ObjectRegistry.FindById(deadDbId2));
+                Assert.Contains(7603UL, s_ReleasedTextures);
+                Assert.DoesNotContain(7601UL, s_ReleasedTextures);
+                Assert.True(AssetDatabaseRuntime.IsLoaded(liveDbGuid));
+            }
+            finally
+            {
+                liveMat.mainTexture = null;
+                Object.DestroyImmediate(holder);
+                bundle.Unload(true);
+                AssetDatabaseRuntime.Invalidate(liveDbGuid);
+                AssetDatabaseRuntime.Invalidate(deadDbGuid);
+                AssetDatabaseRuntime.Invalidate(deadDbGuid2);
+                if (!liveMat.m_Destroyed) Object.DestroyImmediate(liveMat, true);
+            }
+        }
+
+        static void AddLoadedDbAsset(string guid, string path, long fileId, Object asset)
+        {
+            var file = new LoadedFile { Guid = guid, Path = path, MainObject = asset };
+            file.Objects[fileId] = asset;
+            AssetDatabaseRuntime.AddLoaded(file);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int SeedDeadDbAssetAndDrop(string guid, string path)
+        {
+            var dead = new Material { name = "DeadDbMat", IsPersistentAsset = true };
+            AddLoadedDbAsset(guid, path, 2100000, dead);
+            return dead.GetInstanceID();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static Texture2D SeedBundleAssetsAndDropDead(AssetBundle bundle, ulong liveHandle, ulong deadHandle)
+        {
+            var live = bundle.LoadAsset<Texture2D>("assets/live_bundle.png");
+            var dead = bundle.LoadAsset<Texture2D>("assets/dead_bundle.png");
+            Assert.NotNull(live);
+            Assert.NotNull(dead);
+            live.m_NativeHandle = liveHandle;
+            dead.m_NativeHandle = deadHandle;
+            return live;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void ReloadDeadBundleAssetAndDrop(AssetBundle bundle, ulong deadHandle)
+        {
+            var dead = bundle.LoadAsset<Texture2D>("assets/dead_bundle.png");
+            Assert.NotNull(dead);
+            dead.m_NativeHandle = deadHandle;
+        }
     }
 }
