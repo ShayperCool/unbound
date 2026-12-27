@@ -744,6 +744,7 @@ pub(super) fn binding_cache_key(
     let key = SharedBindingKey {
         program_id,
         binding: k as u8,
+        rendering_layer: 0,
         camera_id: if bp.has_camera_builtin { cam.id } else { 0 },
         globals_revision: if block.binding_globals_dependent[k] {
             values.globals_revision
@@ -1042,7 +1043,6 @@ pub(super) fn push_program_uniforms_with_hints(
         && !values.instance_empty
         && !values.gizmo_draw
         && values.hidden.is_none()
-        && values.default_rendering_layer == 1
         && is_identity_matrix(values.model)
         && is_white_color(&values.color)
         && is_white_color(&values.sprite_color);
@@ -1225,6 +1225,7 @@ pub(super) fn push_program_uniforms_with_hints(
             {
                 let id_key = SharedBindingKey {
                     camera_id: cam.id,
+                    rendering_layer: values.default_rendering_layer,
                     ..key
                 };
                 if !bp.has_dots_metadata {
@@ -1290,6 +1291,7 @@ pub(super) fn push_program_uniforms_with_hints(
                 let ov_key = if bp.has_per_draw_builtin {
                     SharedBindingKey {
                         camera_id: cam.id,
+                        rendering_layer: values.default_rendering_layer,
                         ..key
                     }
                 } else {

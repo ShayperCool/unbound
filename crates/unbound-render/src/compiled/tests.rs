@@ -2969,3 +2969,546 @@ fn write_dynamic_list_inline_builtins_match_reference_eval() {
         );
     }
 }
+
+/// Helper to build a minimal valid graphics `Compiled` variant with customizable fragment color
+/// and keyword list for precompiled bundle deduplication tests.
+fn test_precompiled_variant_compiled(rgba: [f32; 4], keywords: Vec<String>) -> Compiled {
+    Compiled {
+        vertex: "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }".into(),
+        fragment: format!(
+            "@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>({:.3}, {:.3}, {:.3}, {:.3}); }}",
+            rgba[0], rgba[1], rgba[2], rgba[3]
+        ),
+        vertex_entry: "vs".into(),
+        fragment_entry: "fs".into(),
+        uniforms: Vec::new(),
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 0,
+        uniform_bindings: Vec::new(),
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        main_texture: false,
+        keywords,
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        blocks: Vec::new(),
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        extra_vertex_inputs: false,
+        vertex_inputs: false,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    }
+}
+
+#[test]
+fn precompiled_variant_fallback_deduplicates_program_shader_and_pipeline_builds() {
+    use unbound_shaders::bundle::{
+        PackedShaderEntry, PrecompiledShaderBundle, PrecompiledShaderIndex, PrecompiledVariant,
+        lookup_key_for_program, strip_shaderlab_for_bundle,
+    };
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, _queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let shader_name = "Tests/PrecompiledDedup";
+    let shader_src = r#"
+Shader "Tests/PrecompiledDedup" {
+    Properties { _Color ("Color", Color) = (1,1,1,1) }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vs
+            #pragma fragment fs
+            #pragma multi_compile _ _ALPHATEST_ON
+            float4 vs() : SV_POSITION { return float4(0,0,0,1); }
+            float4 fs() : SV_Target { return float4(1,0,0,1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let stripped = strip_shaderlab_for_bundle(shader_src);
+    let parsed = ShaderLab::parse(&stripped).expect("stripped shaderlab parses");
+    let pass_prog = parsed.subshaders[0].passes[0]
+        .program
+        .as_ref()
+        .expect("stripped pass has program");
+    let program = unbound_shaders::Program {
+        file: std::path::PathBuf::from("precompiled/Tests_PrecompiledDedup.shader"),
+        source: pass_prog.code.clone(),
+        cg: pass_prog.cg,
+        light_mode: None,
+    };
+    let pkey = lookup_key_for_program(&program);
+
+    let base_compiled = test_precompiled_variant_compiled([1.0, 0.0, 0.0, 1.0], vec![]);
+    let alpha_compiled =
+        test_precompiled_variant_compiled([0.0, 1.0, 0.0, 1.0], vec!["_ALPHATEST_ON".to_string()]);
+
+    let bundle = PrecompiledShaderBundle {
+        device: "gles3".into(),
+        unity_version: "6000.0.71f1".into(),
+        shaders: vec![PackedShaderEntry {
+            name: shader_name.into(),
+            guid: None,
+            virtual_path: "precompiled/Tests_PrecompiledDedup.shader".into(),
+            stripped_shaderlab: stripped,
+        }],
+        variants: vec![
+            PrecompiledVariant {
+                shader_name: shader_name.into(),
+                program_key: pkey.clone(),
+                keywords: vec![],
+                linear: false,
+                uav_formats: vec![],
+                compiled: base_compiled.clone(),
+            },
+            PrecompiledVariant {
+                shader_name: shader_name.into(),
+                program_key: pkey.clone(),
+                keywords: vec!["_ALPHATEST_ON".into()],
+                linear: false,
+                uav_formats: vec![],
+                compiled: alpha_compiled.clone(),
+            },
+        ],
+        compute_kernels: vec![],
+    };
+
+    // Exercise the real lazy file-backed chunk-indexed bundle reader used on mobile.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "unbound-precompiled-dedup-{}-{}.ushader",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let encoded = bundle.encode().expect("encode bundle");
+    std::fs::write(&tmp_path, &encoded).expect("write bundle file");
+    let (index, _shader_index) =
+        PrecompiledShaderIndex::open_file(&tmp_path, None).expect("open lazy bundle");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let main_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("test main tex layout"),
+        entries: &[],
+    });
+
+    let mut compiled = CompiledPrograms::new(None).with_precompiled(Arc::new(index));
+
+    let base_pk = PipelineKey {
+        state: crate::materials::RenderState::default(),
+        topology: crate::resources::Topology::Triangles,
+        strip_index: None,
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        depth: Some(wgpu::TextureFormat::Depth32Float),
+        samples: 1,
+        depth_bias: [0; 2],
+        extra: Default::default(),
+        packed: Default::default(),
+        color_unorm8: false,
+    };
+
+    // Material 1: requests unbundled keywords -> falls back to base variant (keywords=[]).
+    let id1 = compiled
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_NORMALMAP".into(), "_EMISSION".into()],
+            false,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("material 1 resolves via fallback");
+    compiled
+        .pipeline(&device, id1, base_pk)
+        .expect("pipeline 1 builds");
+    let stats_1 = compiled.dedup_stats();
+    assert_eq!(stats_1.program_builds, 1);
+    assert_eq!(stats_1.pipeline_builds, 1);
+    assert_eq!(stats_1.bundle_lookups, 1);
+
+    // Material 2: requests DIFFERENT unbundled keywords -> pruned to identical `[]`, hits cache
+    // directly with ZERO second bundle lookup / chunk decompression and ZERO shader/PSO rebuild!
+    let id2 = compiled
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_SPECULAR".into(), "_DETAIL".into()],
+            false,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("material 2 reuses cached fallback");
+    assert_eq!(
+        id2, id1,
+        "distinct unbundled keyword sets falling back to same variant must share ProgramGpu ID"
+    );
+    // Also test canonicalized PipelineKey (-0.0 reversed-Z bias + unused gui_ztest).
+    let mut alias_pk = base_pk;
+    alias_pk.depth_bias = [(-0.0f32).to_bits(), (-0.0f32).to_bits()];
+    alias_pk.state.gui_ztest = true;
+    compiled
+        .pipeline(&device, id2, alias_pk)
+        .expect("pipeline 2 hits canonicalized cache");
+    let stats_2 = compiled.dedup_stats();
+    assert_eq!(
+        stats_2.program_builds, 1,
+        "must not compile a second ProgramGpu/ShaderModule: {stats_2:?}"
+    );
+    assert_eq!(
+        stats_2.pipeline_builds, 1,
+        "must not create a second RenderPipeline: {stats_2:?}"
+    );
+    assert_eq!(
+        stats_2.bundle_lookups, 1,
+        "pruned keyword lookup must skip redundant bundle lookup & chunk decompression: {stats_2:?}"
+    );
+    assert_eq!(stats_2.pruned_cache_hits, 1);
+
+    // Material 3: differs in `linear = true` -> bundle falls back to same `linear = false` base
+    // variant, deduplicated by content_hash into the exact same ProgramGpu and RenderPipeline!
+    let id3 = compiled
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_OCCLUSION".into()],
+            true,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("material 3 deduplicates across linear fallback");
+    assert_eq!(id3, id1);
+    compiled
+        .pipeline(&device, id3, base_pk)
+        .expect("pipeline 3 reuses existing PSO");
+    let stats_3 = compiled.dedup_stats();
+    assert_eq!(stats_3.program_builds, 1);
+    assert_eq!(stats_3.pipeline_builds, 1);
+    assert!(
+        stats_3.content_dedup_hits >= 1,
+        "linear fallback must hit content-addressed resolved_program_cache: {stats_3:?}"
+    );
+
+    // Negative control: `_ALPHATEST_ON` IS a distinct bundled variant with distinct WGSL.
+    // Combining it with an unbundled keyword must still select the distinct bundled variant and
+    // compile a separate ProgramGpu and RenderPipeline.
+    let id_alpha = compiled
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_ALPHATEST_ON".into(), "_NORMALMAP".into()],
+            false,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("distinct bundled variant resolves");
+    assert_ne!(
+        id_alpha, id1,
+        "distinct bundled variant must not collide with base fallback"
+    );
+    compiled
+        .pipeline(&device, id_alpha, base_pk)
+        .expect("distinct variant pipeline builds");
+    let stats_4 = compiled.dedup_stats();
+    assert_eq!(stats_4.program_builds, 2);
+    assert_eq!(stats_4.pipeline_builds, 2);
+
+    // Second lazy file-backed bundle WITHOUT `shaders` declarations (pruning unavailable):
+    // canonical & content-addressed deduplication still collapse distinct fallback keyword sets
+    // and cross-`linear` fallbacks to ONE ProgramGpu & PSO even after WGSL stripping.
+    let no_decl_bundle = PrecompiledShaderBundle {
+        device: "gles3".into(),
+        unity_version: "6000.0.71f1".into(),
+        shaders: vec![],
+        variants: vec![PrecompiledVariant {
+            shader_name: shader_name.into(),
+            program_key: pkey,
+            keywords: vec![],
+            linear: false,
+            uav_formats: vec![],
+            compiled: base_compiled,
+        }],
+        compute_kernels: vec![],
+    };
+    let tmp_nd_path = std::env::temp_dir().join(format!(
+        "unbound-precompiled-dedup-nodecl-{}-{}.ushader",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::write(
+        &tmp_nd_path,
+        no_decl_bundle.encode().expect("encode no-decl"),
+    )
+    .expect("write no-decl bundle");
+    let (nd_index, _) =
+        PrecompiledShaderIndex::open_file(&tmp_nd_path, None).expect("open no-decl bundle");
+    let _ = std::fs::remove_file(&tmp_nd_path);
+    let mut compiled_no_decl = CompiledPrograms::new(None).with_precompiled(Arc::new(nd_index));
+    let id_a = compiled_no_decl
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_FOO".into()],
+            false,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("no-decl material A");
+    let id_b = compiled_no_decl
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_BAR".into()],
+            false,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("no-decl material B");
+    let id_c = compiled_no_decl
+        .variant_with_uav_formats(
+            &device,
+            shader_name,
+            &program,
+            &["_BAZ".into()],
+            true,
+            &main_tex_layout,
+            &[],
+        )
+        .expect("no-decl material C (cross-linear)");
+    assert_eq!(id_a, id_b);
+    assert_eq!(id_a, id_c);
+    compiled_no_decl
+        .pipeline(&device, id_a, base_pk)
+        .expect("no-decl PSO A");
+    compiled_no_decl
+        .pipeline(&device, id_b, base_pk)
+        .expect("no-decl PSO B");
+    compiled_no_decl
+        .pipeline(&device, id_c, base_pk)
+        .expect("no-decl PSO C");
+    let stats_nd = compiled_no_decl.dedup_stats();
+    assert_eq!(stats_nd.program_builds, 1);
+    assert_eq!(stats_nd.pipeline_builds, 1);
+    assert_eq!(stats_nd.content_dedup_hits, 1);
+}
+
+#[test]
+fn identity_draw_uniform_dedup_works_for_builtin_rp_and_isolates_rendering_layer() {
+    let program = Compiled {
+        vertex: String::new(),
+        fragment: String::new(),
+        vertex_entry: String::new(),
+        fragment_entry: String::new(),
+        uniforms: vec![
+            uniform("unity_ObjectToWorld", 0, 4, 4),
+            uniform("unity_RenderingLayer", 64, 4, 1),
+            uniform("_Color", 80, 4, 1),
+        ],
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 96,
+        uniform_bindings: vec![unbound_shaders::UniformBinding {
+            offset: 0,
+            size: 96,
+        }],
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        main_texture: false,
+        keywords: Vec::new(),
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        blocks: Vec::new(),
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        extra_vertex_inputs: false,
+        vertex_inputs: true,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+    let plan: Vec<Source> = program
+        .uniforms
+        .iter()
+        .map(|u| Source::of(&u.name))
+        .collect();
+    let layout = ProgramBindings::of(&program, &plan);
+    let lab = ShaderLab::parse(
+        r#"Shader "S" { Properties { _Color ("C", Color) = (1, 0.5, 0.25, 1) } SubShader { Pass {} } }"#,
+    )
+    .unwrap();
+    let material = Material {
+        shader: "S".into(),
+        ..Default::default()
+    };
+    let block = material_block(&program, &plan, &layout, &material, &lab, false);
+
+    let identity: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let globals: [(PropName, PropertyValue); 0] = [];
+    let globals_index = crate::protocol::owned::NameIndex::default();
+    let no_tex = |_: PropName| None;
+    let no_cb = |_: PropName| None;
+
+    let make_values = |layer: u32, overrides: &'static [(PropName, PropertyValue)]| DrawValues {
+        gizmo_draw: false,
+        default_rendering_layer: layer,
+        color: [1.0; 4],
+        sprite_color: [1.0; 4],
+        globals_index: &globals_index,
+        overrides,
+        hidden: None,
+        model: &identity,
+        view: &identity,
+        proj: &identity,
+        gpu_proj: &identity,
+        flipped: false,
+        reversed_z: false,
+        camera_view: &identity,
+        camera_proj: &identity,
+        camera_clip_planes: None,
+        screen: [960.0, 540.0],
+        time: 1.0,
+        linear: false,
+        material: &material,
+        lab: &lab,
+        globals: &globals,
+        globals_revision: 1,
+        textures_generation: 1,
+        main_texture_handle: 0,
+        texture_size: &no_tex,
+        constant_buffer: &no_cb,
+        instance: None,
+        instance_empty: false,
+        element: None,
+    };
+
+    let mut caches = UniformCaches::default();
+    let v_builtin = make_values(0, &[]);
+    let cam = CachedCamera::compute(1, CameraInput::from_values(&v_builtin), &v_builtin);
+
+    // Frame 1: two Built-in RP (default_rendering_layer == 0) identity draws must deduplicate
+    // to the exact same uniform offset!
+    let off_b1 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_builtin,
+        &cam,
+        &mut caches,
+    );
+    let data_len_after_b1 = caches.data.len();
+    let off_b2 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_builtin,
+        &cam,
+        &mut caches,
+    );
+    assert_eq!(
+        off_b1.offsets[0], off_b2.offsets[0],
+        "Built-in RP (layer=0) identity draws must share deduplicated uniform slice"
+    );
+    assert_eq!(
+        caches.data.len(),
+        data_len_after_b1,
+        "second identical Built-in RP draw must allocate 0 uniform bytes"
+    );
+
+    // Two SRP (default_rendering_layer == 1) identity draws must deduplicate with each other,
+    // but NEVER alias Built-in RP's layer=0 slice!
+    let v_srp = make_values(1, &[]);
+    let off_s1 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_srp,
+        &cam,
+        &mut caches,
+    );
+    let off_s2 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_srp,
+        &cam,
+        &mut caches,
+    );
+    assert_eq!(off_s1.offsets[0], off_s2.offsets[0]);
+    assert_ne!(
+        off_b1.offsets[0], off_s1.offsets[0],
+        "default_rendering_layer=0 and default_rendering_layer=1 must never alias"
+    );
+    let b_at = off_b1.offsets[0] as usize + 64;
+    let s_at = off_s1.offsets[0] as usize + 64;
+    assert_eq!(&caches.data[b_at..b_at + 4], &0u32.to_le_bytes());
+    assert_eq!(&caches.data[s_at..s_at + 4], &1u32.to_le_bytes());
+
+    // Frame 2: resetting caches clears stale entries while keeping steady-state Vec capacity
+    // warm (zero reallocation on subsequent identical frames).
+    let cap_before = caches.data.capacity();
+    caches.clear();
+    let v_layer5 = make_values(5, &[]);
+    let off_f2 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_layer5,
+        &cam,
+        &mut caches,
+    );
+    let f2_at = off_f2.offsets[0] as usize + 64;
+    assert_eq!(&caches.data[f2_at..f2_at + 4], &5u32.to_le_bytes());
+    assert_eq!(
+        caches.data.capacity(),
+        cap_before,
+        "steady-state UniformCaches::data must reuse capacity without reallocating"
+    );
+}

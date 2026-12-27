@@ -154,6 +154,50 @@ pub struct VariantKey {
     pub uav_formats: Vec<(u32, String)>,
 }
 
+/// Zero-allocation borrowed lookup key matching [`VariantKey`] via [`hashbrown::Equivalent`].
+/// Callers must pass sorted, deduplicated `keywords` and sorted `uav_formats`.
+pub(crate) struct VariantKeyLookup<'a> {
+    pub program_hash: [u8; 16],
+    pub keywords: &'a [&'a str],
+    pub linear: bool,
+    pub uav_formats: &'a [(u32, &'a str)],
+}
+
+impl std::hash::Hash for VariantKeyLookup<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.program_hash.hash(state);
+        self.keywords.len().hash(state);
+        for kw in self.keywords {
+            kw.hash(state);
+        }
+        self.linear.hash(state);
+        self.uav_formats.len().hash(state);
+        for &(reg, fmt) in self.uav_formats {
+            reg.hash(state);
+            fmt.hash(state);
+        }
+    }
+}
+
+impl hashbrown::Equivalent<VariantKey> for VariantKeyLookup<'_> {
+    fn equivalent(&self, key: &VariantKey) -> bool {
+        key.program_hash == self.program_hash
+            && key.linear == self.linear
+            && key.keywords.len() == self.keywords.len()
+            && key.uav_formats.len() == self.uav_formats.len()
+            && key
+                .keywords
+                .iter()
+                .zip(self.keywords)
+                .all(|(a, &b)| a.as_str() == b)
+            && key
+                .uav_formats
+                .iter()
+                .zip(self.uav_formats)
+                .all(|((ra, fa), &(rb, fb))| *ra == rb && fa.as_str() == fb)
+    }
+}
+
 impl VariantKey {
     pub fn from_hash(
         program_hash: [u8; 16],
@@ -686,8 +730,10 @@ fn run_variant_job(
         // Pre-build the initial `RenderPipeline` on the same worker thread so the next frame
         // swaps straight into the compiled pipeline with zero render-thread PSO stall.
         if !cancelled.load(Ordering::Acquire)
-            && let Some(pk) = job.initial_pipeline_key
-            && let Ok((pipeline, depthless)) = build_render_pipeline_for_program(
+            && let Some(raw_pk) = job.initial_pipeline_key
+        {
+            let pk = gpu.canonicalize_pipeline_key(raw_pk);
+            if let Ok((pipeline, depthless)) = build_render_pipeline_for_program(
                 &job.device,
                 &gpu.shader,
                 &gpu.layout,
@@ -700,13 +746,13 @@ fn run_variant_job(
                 gpu.depthless.as_ref(),
                 pk,
                 job.pipeline_cache.as_deref(),
-            )
-        {
-            if let Some(d) = depthless {
-                gpu.depthless = Some(d);
+            ) {
+                if let Some(d) = depthless {
+                    gpu.depthless = Some(d);
+                }
+                gpu.pipelines.insert(pk, pipeline.clone());
+                gpu.last_pipelines[0] = Some((pk, pipeline));
             }
-            gpu.pipelines.insert(pk, pipeline.clone());
-            gpu.last_pipelines[0] = Some((pk, pipeline));
         }
         AsyncResult::VariantGpuReady {
             key: job.key,

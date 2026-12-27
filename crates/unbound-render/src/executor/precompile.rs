@@ -273,7 +273,11 @@ impl UnityRenderer {
                                         &mut local_native_placeholder,
                                     )?;
                                     let mut failed_psos = Vec::new();
-                                    for &pk in &vjob.pipeline_keys {
+                                    for &raw_pk in &vjob.pipeline_keys {
+                                        let pk = gpu.canonicalize_pipeline_key(raw_pk);
+                                        if gpu.pipelines.contains_key(&pk) {
+                                            continue;
+                                        }
                                         match compiled::build_render_pipeline_for_program(
                                             &device,
                                             &gpu.shader,

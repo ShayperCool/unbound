@@ -64,6 +64,12 @@ pub(crate) struct FragmentWgslMeta {
 
 pub(crate) struct ProgramGpu {
     pub(crate) shader: String,
+    /// Additional shader names that deduplicated onto this [`ProgramGpu`] via identical resolved
+    /// compiled content, preserving accurate [`CompiledPrograms::prepared_counts`] queries.
+    pub(crate) aliased_shaders: Vec<String>,
+    /// 192-bit content fingerprint computed from the resolved [`Compiled`] program prior to
+    /// [`strip_compiled_wgsl`], enabling cross-keyword / cross-linear / fallback deduplication.
+    pub(crate) content_hash: [u64; 3],
     pub(crate) program: Arc<Compiled>,
     /// Where each of the program's uniforms comes from, decided once (see [`Source`]).
     plan: Vec<Source>,
@@ -106,6 +112,42 @@ pub(crate) struct ProgramGpu {
     gpu_instancing: GpuInstancingLayout,
     /// Whether `program.keywords` contains `DOTS_INSTANCING_ON` or `INSTANCING_ON`.
     has_instancing_keyword: bool,
+}
+
+impl ProgramGpu {
+    #[inline]
+    pub(crate) fn canonicalize_pipeline_key(&self, key: PipelineKey) -> PipelineKey {
+        let is_patch = self
+            .native_stages
+            .as_ref()
+            .is_some_and(|n| n.patch_control_points > 0);
+        let has_geometry = self
+            .native_stages
+            .as_ref()
+            .is_some_and(|n| n.geometry.is_some());
+        crate::pipelines::canonicalize_pipeline_key(
+            key,
+            self.vertex_stream_mask,
+            self.fragment_meta.outputs,
+            is_patch,
+            has_geometry,
+        )
+    }
+}
+
+/// Lightweight counters tracking shader/pipeline compilation and fallback deduplication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledDedupStats {
+    /// Number of [`ProgramGpu`] objects (and their `wgpu::ShaderModule`s) built.
+    pub program_builds: u64,
+    /// Number of `wgpu::RenderPipeline` builds attempted on this device.
+    pub pipeline_builds: u64,
+    /// Number of calls into `PrecompiledShaderIndex::lookup_graphics`.
+    pub bundle_lookups: u64,
+    /// Number of requests resolved in O(1) via precompiled bundled-keyword pruning before bundle lookup.
+    pub pruned_cache_hits: u64,
+    /// Number of resolved [`Compiled`] variants deduplicated onto an existing [`ProgramGpu`] by content hash.
+    pub content_dedup_hits: u64,
 }
 
 /// A fragment program without its depth output: its module, entry point and precomputed metadata.
@@ -153,6 +195,7 @@ impl DrawOffsets {
 struct SharedBindingKey {
     program_id: u32,
     binding: u8,
+    rendering_layer: u32,
     camera_id: u64,
     globals_revision: u64,
     textures_generation: u64,
@@ -567,14 +610,24 @@ pub struct CompiledPrograms {
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
     /// Variant cache shared between synchronous and asynchronous compilation paths (raw sorted keywords).
-    variant_cache: HashMap<crate::async_shader::VariantKey, u32>,
+    variant_cache:
+        hashbrown::HashMap<crate::async_shader::VariantKey, u32, rustc_hash::FxBuildHasher>,
     /// Canonical variant cache keyed by post-pragma selected keywords so different raw keyword sets
     /// that resolve to the same compiled variant share one `ProgramGpu` and its pipelines.
     canonical_variants: HashMap<crate::async_shader::VariantKey, u32>,
+    /// Content-addressed deduplication map from resolved [`Compiled`] fingerprint to `program_id`.
+    /// Deduplicates fallback variants across distinct requested keywords, `linear` flags, UAV sets,
+    /// and shader passes that resolve to the exact same compiled shader program.
+    resolved_program_cache: HashMap<[u64; 3], u32>,
+    /// Lazily cached per-shader bundled keyword sets parsed once from
+    /// `PrecompiledShaderIndex::shader_declarations_json` (`None` when declarations are absent).
+    precompiled_shader_keywords: HashMap<String, Option<HashSet<String>>>,
     /// Variants that failed (program, keywords, linear, uav texture formats).
-    failed: HashSet<crate::async_shader::VariantKey>,
+    failed: hashbrown::HashSet<crate::async_shader::VariantKey, rustc_hash::FxBuildHasher>,
     /// Pipelines that failed asynchronously for `(program_id, key)` (e.g. output scalar mismatch).
     failed_pipelines: HashMap<(u32, PipelineKey), String>,
+    /// Compilation and variant-deduplication counters.
+    dedup_stats: CompiledDedupStats,
     /// Lazily-created built-in cyan placeholder program ID (`(clip_depth_zero_to_one, id)`).
     cyan_placeholder: Option<(bool, u32)>,
     /// Whether the underlying `wgpu::Device` allows creating shader modules and pipelines on
@@ -817,10 +870,13 @@ impl CompiledPrograms {
             precompiled: None,
             programs: Vec::new(),
             ids: HashMap::default(),
-            variant_cache: HashMap::default(),
+            variant_cache: hashbrown::HashMap::with_hasher(rustc_hash::FxBuildHasher),
             canonical_variants: HashMap::default(),
-            failed: HashSet::default(),
+            resolved_program_cache: HashMap::default(),
+            precompiled_shader_keywords: HashMap::default(),
+            failed: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             failed_pipelines: HashMap::default(),
+            dedup_stats: CompiledDedupStats::default(),
             cyan_placeholder: None,
             worker_gpu_create_allowed: unbound_graphics::current_device()
                 != unbound_graphics::GraphicsDevice::OpenGLCore,
@@ -908,11 +964,15 @@ impl CompiledPrograms {
         let Some(p) = self.programs.get(id as usize) else {
             return false;
         };
-        let mut normalized = *key;
-        normalized.color_unorm8 &=
-            (p.vertex_stream_mask & super::resources::VERTEX_STREAM_COLOR) != 0;
+        let normalized = p.canonicalize_pipeline_key(*key);
         p.pipelines.contains_key(&normalized)
             || self.failed_pipelines.contains_key(&(id, normalized))
+    }
+
+    /// Compilation and variant-deduplication telemetry counters.
+    #[inline]
+    pub fn dedup_stats(&self) -> CompiledDedupStats {
+        self.dedup_stats
     }
 
     /// Attaches a host-precompiled shader bundle (`shaders.ushader`) for zero-compiler mobile
@@ -952,10 +1012,10 @@ impl CompiledPrograms {
 
     /// Diagnostic counts, queried explicitly by the cold shader warm-up probe.
     pub fn prepared_counts(&self, shader: &str) -> (usize, usize) {
-        let programs = self
-            .programs
-            .iter()
-            .filter(|p| counted_for(&p.shader, shader));
+        let programs = self.programs.iter().filter(|p| {
+            counted_for(&p.shader, shader)
+                || p.aliased_shaders.iter().any(|a| counted_for(a, shader))
+        });
         programs.fold((0, 0), |(count, pipelines), p| {
             (count + 1, pipelines + p.pipelines.len())
         })
@@ -980,8 +1040,11 @@ impl CompiledPrograms {
         self.ids.clear();
         self.variant_cache.clear();
         self.canonical_variants.clear();
+        self.resolved_program_cache.clear();
+        self.precompiled_shader_keywords.clear();
         self.failed.clear();
         self.failed_pipelines.clear();
+        self.dedup_stats = CompiledDedupStats::default();
         self.cyan_placeholder = None;
         self.caches.clear();
         self.used_mask.clear();
@@ -1594,7 +1657,7 @@ impl CompiledPrograms {
             })
         };
         let buffer_gen = self.buffer_gen;
-        let mut entries = Vec::with_capacity(MAX_UNIFORM_BINDINGS + 1);
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::new();
         for &id in &self.used_list {
             let gpu = &mut self.programs[id as usize];
             if matches!(
@@ -1602,6 +1665,9 @@ impl CompiledPrograms {
                 Some((bg_gen, d_gen, _)) if *bg_gen == buffer_gen && *d_gen == draws_gen
             ) {
                 continue;
+            }
+            if entries.capacity() == 0 {
+                entries.reserve(MAX_UNIFORM_BINDINGS + 1);
             }
             let bindings = &gpu.program.uniform_bindings;
             // A program without cbuffers binds a minimal range.

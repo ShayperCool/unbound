@@ -1081,6 +1081,8 @@ struct DrawBatchAndStagingState {
     planned_scratch: Vec<Planned>,
     /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
     pass_indices_scratch: Vec<(usize, u8)>,
+    /// Reusable keyword scratch buffer for cold shader variant lookups in `plan_draw`.
+    variant_keywords_scratch: Vec<String>,
     /// Reusable simulated keyword list for zero-allocation batch pre-compilation scanning.
     #[cfg(feature = "runtime-shader-compile")]
     precompile_keywords: Vec<PropName>,

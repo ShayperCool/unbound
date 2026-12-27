@@ -1645,3 +1645,209 @@ fn reverse_policy_analysis_handles_depth_blit_mrt_msaa_and_clears_scratch() {
     );
     assert!(renderer.batch.policy_msaa_next.is_empty());
 }
+
+#[test]
+fn pass_state_cache_dynamic_offsets_pass_boundary_and_clear_transitions_pixel_exact() {
+    let Some((mut renderer, _dir, _gpu_lock)) = tile_opt_renderer("statecache-controls") else {
+        return;
+    };
+    let z = clip_z(&renderer, 0.5);
+    let mesh_left = 401;
+    let mesh_right = 402;
+    let mat_shared = 411;
+    let rt_a = 421;
+    let rt_b = 422;
+    let rt_c = 423;
+
+    renderer.apply(Upload::UploadMesh(
+        mesh_left,
+        quad_mesh(-1.0, 0.0, -1.0, 1.0, z),
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_right,
+        quad_mesh(0.0, 1.0, -1.0, 1.0, z),
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_shared,
+        color_material("Tests/TileOpaque", [1.0, 1.0, 1.0, 1.0]),
+    ));
+    renderer.apply(Upload::UploadTexture(rt_a, make_rt(16, 16, 24, 1, false)));
+    renderer.apply(Upload::UploadTexture(rt_b, make_rt(16, 16, 24, 1, false)));
+    renderer.apply(Upload::UploadTexture(rt_c, make_rt(16, 16, 24, 1, false)));
+
+    // --- Control A: Same BindGroup 0 with DIFFERING dynamic offsets must NOT be elided ---
+    renderer.gpu.tile_opt_stats = TileOptStats::default();
+    let mut b_dyn = CommandBatch::new();
+    b_dyn.push(begin_frame_cmd(16, 16));
+    b_dyn.push(set_target_cmd(rt_a, 0));
+    b_dyn.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    let red_props = b_dyn.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([1.0, 0.0, 0.0, 1.0]),
+    )]);
+    let green_props = b_dyn.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([0.0, 1.0, 0.0, 1.0]),
+    )]);
+    b_dyn.push(Command::Draw(commands::Draw {
+        properties: red_props,
+        ..match draw_cmd(mesh_left, mat_shared) {
+            Command::Draw(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+    b_dyn.push(Command::Draw(commands::Draw {
+        properties: green_props,
+        ..match draw_cmd(mesh_right, mat_shared) {
+            Command::Draw(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+    b_dyn.push(Command::EndFrame);
+    renderer.execute(b_dyn);
+
+    let s_dyn = renderer.gpu.tile_opt_stats;
+    assert_eq!(s_dyn.state_pipeline_sets, 1);
+    assert_eq!(s_dyn.state_pipeline_skips, 1);
+    assert!(
+        s_dyn.state_bg_sets >= 2,
+        "differing dynamic offsets on the same BindGroup must emit set_bind_group for each draw: {s_dyn:?}"
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_a, 4, 8),
+        [255, 0, 0, 255],
+        "left draw must reflect first dynamic offset (red)"
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_a, 12, 8),
+        [0, 255, 0, 255],
+        "right draw must reflect second dynamic offset (green)"
+    );
+
+    // --- Control B: New RenderPass boundary MUST reset tracked state cache ---
+    renderer.gpu.tile_opt_stats = TileOptStats::default();
+    let mut b_passes = CommandBatch::new();
+    b_passes.push(begin_frame_cmd(16, 16));
+    b_passes.push(set_target_cmd(rt_a, 0));
+    b_passes.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_passes.push(draw_cmd(mesh_left, mat_shared));
+    b_passes.push(set_target_cmd(rt_b, 0));
+    b_passes.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_passes.push(draw_cmd(mesh_left, mat_shared));
+    b_passes.push(Command::EndFrame);
+    renderer.execute(b_passes);
+
+    let s_passes = renderer.gpu.tile_opt_stats;
+    assert_eq!(
+        s_passes.state_pipeline_sets, 2,
+        "new RenderPass must reset pipeline cache: {s_passes:?}"
+    );
+    assert_eq!(
+        s_passes.state_ib_sets, 2,
+        "new RenderPass must reset index buffer cache: {s_passes:?}"
+    );
+    assert!(
+        s_passes.state_vb_sets >= 2,
+        "new RenderPass must reset vertex buffer cache: {s_passes:?}"
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_a, 4, 8),
+        [255, 255, 255, 255]
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_b, 4, 8),
+        [255, 255, 255, 255]
+    );
+
+    // --- Control C: In-pass PassItem::Clear dedup, differing offsets, and Clear <-> Draw ---
+    renderer.gpu.tile_opt_stats = TileOptStats::default();
+    let mut b_clear = CommandBatch::new();
+    b_clear.push(begin_frame_cmd(16, 16));
+    b_clear.push(set_target_cmd(rt_c, 0));
+    b_clear.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    // Draw initial red quad on left half.
+    let red_c = b_clear.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([1.0, 0.0, 0.0, 1.0]),
+    )]);
+    b_clear.push(Command::Draw(commands::Draw {
+        properties: red_c,
+        ..match draw_cmd(mesh_left, mat_shared) {
+            Command::Draw(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+    // Issue two consecutive identical partial-viewport clears on left half [0..8, 0..16] (yellow),
+    // then a third partial clear on left half with a DIFFERENT color (blue -> different dynamic offset).
+    b_clear.push(Command::Viewport([0.0, 0.0, 8.0, 16.0]));
+    b_clear.push(Command::Clear {
+        flags: commands::clear::COLOR,
+        color: [1.0, 1.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_clear.push(Command::Clear {
+        flags: commands::clear::COLOR,
+        color: [1.0, 1.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_clear.push(Command::Clear {
+        flags: commands::clear::COLOR,
+        color: [0.0, 0.0, 1.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    // Restore full viewport and draw green quad on right half (Clear -> Draw transition must
+    // rebind draw pipeline and draw bind group 0 cleanly!).
+    b_clear.push(Command::Viewport([0.0, 0.0, 16.0, 16.0]));
+    let green_c = b_clear.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([0.0, 1.0, 0.0, 1.0]),
+    )]);
+    b_clear.push(Command::Draw(commands::Draw {
+        properties: green_c,
+        ..match draw_cmd(mesh_right, mat_shared) {
+            Command::Draw(d) => d,
+            _ => unreachable!(),
+        }
+    }));
+    b_clear.push(Command::EndFrame);
+    renderer.execute(b_clear);
+
+    let s_clear = renderer.gpu.tile_opt_stats;
+    assert!(
+        s_clear.state_pipeline_skips >= 2,
+        "consecutive PassItem::Clear items must skip redundant clear set_pipeline calls: {s_clear:?}"
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_c, 4, 8),
+        [0, 0, 255, 255],
+        "left half must reflect third clear's differing dynamic offset (blue)"
+    );
+    assert_eq!(
+        read_rt_pixel(&mut renderer, rt_c, 12, 8),
+        [0, 255, 0, 255],
+        "right half must reflect Clear -> Draw pipeline & bind group rebind (green)"
+    );
+}

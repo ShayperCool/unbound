@@ -54,6 +54,133 @@ impl FragmentWgslMeta {
     }
 }
 
+/// Computes a 192-bit content fingerprint of a resolved [`Compiled`] shader program before
+/// [`strip_compiled_wgsl`] clears its WGSL source strings. Two variants that resolve to the exact
+/// same compiled shader program (regardless of requested keywords, `linear` flag, UAV request list,
+/// or source shader alias) produce the same fingerprint and share one [`ProgramGpu`], one set of
+/// `wgpu::ShaderModule`s, and one `wgpu::RenderPipeline` cache.
+pub(super) fn compiled_content_hash(program: &Compiled) -> [u64; 3] {
+    use std::hash::{Hash, Hasher};
+
+    fn hash_into<H: Hasher>(program: &Compiled, h: &mut H, seed: u64) {
+        seed.hash(h);
+        program.vertex.hash(h);
+        program.fragment.hash(h);
+        program.vertex_entry.hash(h);
+        program.fragment_entry.hash(h);
+        program.uniform_size.hash(h);
+        program.uniform_bindings.len().hash(h);
+        for b in &program.uniform_bindings {
+            b.offset.hash(h);
+            b.size.hash(h);
+        }
+        program.uniforms.len().hash(h);
+        for u in &program.uniforms {
+            u.name.hash(h);
+            u.offset.hash(h);
+            (u.scalar as u8).hash(h);
+            u.rows.hash(h);
+            u.columns.hash(h);
+            u.count.hash(h);
+            u.stride.hash(h);
+            u.unread.hash(h);
+        }
+        program.instanced_properties.hash(h);
+        program.mesh_instance_stride.hash(h);
+        program.mesh_instance_uniform_scaling.hash(h);
+        program.mesh_instance_max_count.hash(h);
+        program.textures.hash(h);
+        program.texture_dims.len().hash(h);
+        for &d in &program.texture_dims {
+            (d as u8).hash(h);
+        }
+        program.texture_slots.len().hash(h);
+        for s in &program.texture_slots {
+            (s.sample as u8).hash(h);
+            s.multisampled.hash(h);
+            s.comparison.hash(h);
+            s.sampler.hash(h);
+            s.inline.map(|i| (i.filter, i.wrap, i.aniso)).hash(h);
+        }
+        program.texture_aliases.hash(h);
+        program.blocks.len().hash(h);
+        for b in &program.blocks {
+            b.name.hash(h);
+            b.offset.hash(h);
+            b.size.hash(h);
+        }
+        program.buffers.len().hash(h);
+        for b in &program.buffers {
+            b.name.hash(h);
+            b.read_only.hash(h);
+            b.register.hash(h);
+        }
+        program.storage_textures.len().hash(h);
+        for st in &program.storage_textures {
+            st.name.hash(h);
+            (st.dim as u8).hash(h);
+            st.format.hash(h);
+            st.write_only.hash(h);
+            st.register.hash(h);
+        }
+        program.main_texture.hash(h);
+        program.extra_vertex_inputs.hash(h);
+        program.vertex_inputs.hash(h);
+        program.framebuffer_fetch.hash(h);
+        program
+            .keywords
+            .iter()
+            .any(|k| k == "INSTANCING_ON")
+            .hash(h);
+        program.fragment_without_depth.hash(h);
+        program.native_fragment_outputs.hash(h);
+        program.native_fragment_output_kinds.len().hash(h);
+        for &(loc, sc) in &program.native_fragment_output_kinds {
+            loc.hash(h);
+            (sc as u8).hash(h);
+        }
+        if let Some(ns) = &program.native_stages {
+            1u8.hash(h);
+            let hash_stage = |s: &unbound_shaders::stages::NativeSpirv, h: &mut H| {
+                s.entry_point.hash(h);
+                s.words.hash(h);
+                s.gl_binding_remaps.hash(h);
+            };
+            hash_stage(&ns.vertex, h);
+            if let Some(s) = &ns.hull {
+                1u8.hash(h);
+                hash_stage(s, h);
+            } else {
+                0u8.hash(h);
+            }
+            if let Some(s) = &ns.domain {
+                1u8.hash(h);
+                hash_stage(s, h);
+            } else {
+                0u8.hash(h);
+            }
+            if let Some(s) = &ns.geometry {
+                1u8.hash(h);
+                hash_stage(s, h);
+            } else {
+                0u8.hash(h);
+            }
+            hash_stage(&ns.fragment, h);
+            ns.patch_control_points.hash(h);
+            ns.gl_sampler_pairs.hash(h);
+        } else {
+            0u8.hash(h);
+        }
+    }
+
+    let mut h0 = std::collections::hash_map::DefaultHasher::new();
+    hash_into(program, &mut h0, 0x554E_424F_554E_4431);
+    let mut h1 = rustc_hash::FxHasher::default();
+    hash_into(program, &mut h1, 0x9E37_79B9_7F4A_7C15);
+    let lengths = ((program.vertex.len() as u64) << 32) ^ (program.fragment.len() as u64);
+    [h0.finish(), h1.finish(), lengths]
+}
+
 /// Drops bulky WGSL source strings from an unshared `Arc<Compiled>` (such as variants lazily
 /// decoded from a file-backed `shaders.ushader` bundle) once `wgpu::ShaderModule`s and
 /// [`FragmentWgslMeta`] have been built. Preserves `fragment` only on runtime-compile builds
@@ -307,6 +434,7 @@ pub(crate) fn build_program_gpu(
             None,
         )
     };
+    let content_hash = compiled_content_hash(&program);
     let vertex_stream_mask = crate::pipelines::vertex_stream_mask(
         &program.vertex,
         program.vertex_inputs,
@@ -326,6 +454,8 @@ pub(crate) fn build_program_gpu(
     let program = strip_compiled_wgsl(program, fragment_meta);
     Ok(ProgramGpu {
         shader: shader.into(),
+        aliased_shaders: Vec::new(),
+        content_hash,
         plan,
         bindings,
         buffer_names,
@@ -524,6 +654,86 @@ pub(super) fn counted_for(compiled: &str, queried: &str) -> bool {
 }
 
 impl CompiledPrograms {
+    /// Records `shader` as an alias on an existing deduplicated [`ProgramGpu`] so diagnostic
+    /// queries (`prepared_counts`) remain exact when distinct shader names share compiled output.
+    fn record_shader_alias(&mut self, id: u32, shader: &str) {
+        if let Some(gpu) = self.programs.get_mut(id as usize)
+            && !counted_for(&gpu.shader, shader)
+            && !gpu.aliased_shaders.iter().any(|a| counted_for(a, shader))
+        {
+            gpu.aliased_shaders.push(shader.to_string());
+        }
+    }
+
+    /// Lazily extracts and caches the set of all bundled keywords for `shader` from
+    /// `PrecompiledShaderIndex::shader_declarations_json`. Returns `None` when the bundle does
+    /// not carry parsed ShaderLab declarations for `shader` (in which case raw keywords are
+    /// passed through untouched and deduplication still runs via `resolved_program_cache`).
+    fn precompiled_known_keywords(&mut self, shader: &str) -> Option<&HashSet<String>> {
+        if !self.precompiled_shader_keywords.contains_key(shader) {
+            let parsed = self.precompiled.as_ref().and_then(|bundle| {
+                let mut json_str = bundle.shader_declarations_json(shader);
+                let mut val: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+                if val.get("found").and_then(serde_json::Value::as_bool) != Some(true) {
+                    let base = crate::shaderlab::generated_base(shader)?;
+                    json_str = bundle.shader_declarations_json(base);
+                    val = serde_json::from_str(&json_str).ok()?;
+                }
+                if val.get("found").and_then(serde_json::Value::as_bool) != Some(true)
+                    || val
+                        .get("subshaders_known")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                {
+                    return None;
+                }
+                let mut kws = HashSet::default();
+                if let Some(arr) = val.get("keywords").and_then(serde_json::Value::as_array) {
+                    for entry in arr {
+                        if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str)
+                            && !name.is_empty()
+                        {
+                            kws.insert(name.to_string());
+                        }
+                    }
+                }
+                if let Some(subs) = val.get("subshaders").and_then(serde_json::Value::as_array) {
+                    for sub in subs {
+                        if let Some(passes) =
+                            sub.get("passes").and_then(serde_json::Value::as_array)
+                        {
+                            for pass in passes {
+                                if let Some(sets) = pass
+                                    .get("keyword_sets")
+                                    .and_then(serde_json::Value::as_array)
+                                {
+                                    for set in sets {
+                                        if let Some(items) = set.as_array() {
+                                            for item in items {
+                                                if let Some(kw) = item.as_str()
+                                                    && !kw.is_empty()
+                                                    && kw != "_"
+                                                {
+                                                    kws.insert(kw.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(kws)
+            });
+            self.precompiled_shader_keywords
+                .insert(shader.to_string(), parsed);
+        }
+        self.precompiled_shader_keywords
+            .get(shader)
+            .and_then(Option::as_ref)
+    }
+
     /// The variant of a pass's program a material with `keywords` draws with (compiled on first
     /// use), or `None` when it does not compile (the reason is logged once).
     pub fn variant(
@@ -558,18 +768,139 @@ impl CompiledPrograms {
         main_texture_layout: &wgpu::BindGroupLayout,
         uav_texture_formats: &[(u32, String)],
     ) -> Option<u32> {
-        let variant_key =
-            crate::async_shader::VariantKey::new(source, keywords, linear, uav_texture_formats);
-        if let Some(&id) = self.variant_cache.get(&variant_key) {
-            return Some(id);
+        let program_hash = source.content_hash();
+        let mut kw_stack = [""; 16];
+        let mut kw_heap: Vec<&str> = Vec::new();
+        let kw_refs: &[&str] = if keywords.len() <= kw_stack.len() {
+            for (slot, kw) in kw_stack.iter_mut().zip(keywords) {
+                *slot = kw.as_str();
+            }
+            let slice = &mut kw_stack[..keywords.len()];
+            slice.sort_unstable();
+            let mut write = 0usize;
+            for read in 0..slice.len() {
+                if write == 0 || slice[read] != slice[write - 1] {
+                    slice[write] = slice[read];
+                    write += 1;
+                }
+            }
+            &kw_stack[..write]
+        } else {
+            kw_heap.extend(keywords.iter().map(String::as_str));
+            kw_heap.sort_unstable();
+            kw_heap.dedup();
+            kw_heap.as_slice()
+        };
+        let mut uav_heap: Vec<(u32, &str)> = Vec::new();
+        let uav_refs: &[(u32, &str)] = if uav_texture_formats.is_empty() {
+            &[]
+        } else {
+            uav_heap.extend(uav_texture_formats.iter().map(|(r, f)| (*r, f.as_str())));
+            uav_heap.sort_unstable();
+            uav_heap.as_slice()
+        };
+
+        // Zero-allocation fast lookup against the raw requested variant key.
+        {
+            let lookup = crate::async_shader::VariantKeyLookup {
+                program_hash,
+                keywords: kw_refs,
+                linear,
+                uav_formats: uav_refs,
+            };
+            if let Some(&id) = self.variant_cache.get(&lookup) {
+                return Some(id);
+            }
+            if self.failed.contains(&lookup) {
+                return None;
+            }
         }
-        if self.failed.contains(&variant_key) {
-            return None;
+
+        // For precompiled shader bundles, prune keywords that do not appear in any bundled
+        // variant of this shader (while always preserving instancing-mode keywords so
+        // `pick_best_variant`'s instancing mismatch rules remain identical). When multiple
+        // materials request different unbundled keyword sets that resolve to the same fallback
+        // variant, this hits `variant_cache` in O(1) without re-calling `bundle.lookup_graphics`,
+        // without re-decompressing shader chunks, and without emitting repeated fallback warnings.
+        let mut pruned_kw_owned: Option<Vec<String>> = None;
+        if self.precompiled.is_some()
+            && !kw_refs.is_empty()
+            && let Some(known) = self.precompiled_known_keywords(shader)
+        {
+            let mut pruned_stack = [""; 16];
+            let mut pruned_heap: Vec<&str> = Vec::new();
+            let pruned_refs: &[&str] = if kw_refs.len() <= pruned_stack.len() {
+                let mut len = 0usize;
+                for &kw in kw_refs {
+                    if known.contains(kw)
+                        || kw == "INSTANCING_ON"
+                        || kw == "PROCEDURAL_INSTANCING_ON"
+                    {
+                        pruned_stack[len] = kw;
+                        len += 1;
+                    }
+                }
+                &pruned_stack[..len]
+            } else {
+                pruned_heap.reserve(kw_refs.len());
+                for &kw in kw_refs {
+                    if known.contains(kw)
+                        || kw == "INSTANCING_ON"
+                        || kw == "PROCEDURAL_INSTANCING_ON"
+                    {
+                        pruned_heap.push(kw);
+                    }
+                }
+                pruned_heap.as_slice()
+            };
+            if pruned_refs.len() != kw_refs.len() {
+                let pruned_lookup = crate::async_shader::VariantKeyLookup {
+                    program_hash,
+                    keywords: pruned_refs,
+                    linear,
+                    uav_formats: uav_refs,
+                };
+                if let Some(&id) = self.variant_cache.get(&pruned_lookup) {
+                    let variant_key = crate::async_shader::VariantKey::from_hash(
+                        program_hash,
+                        keywords,
+                        linear,
+                        uav_texture_formats,
+                    );
+                    self.variant_cache.insert(variant_key, id);
+                    self.dedup_stats.pruned_cache_hits += 1;
+                    return Some(id);
+                }
+                pruned_kw_owned = Some(pruned_refs.iter().map(|&s| s.to_owned()).collect());
+            }
         }
-        let program = if let Some(bundle) = self.precompiled.as_ref() {
-            match bundle.lookup_graphics(shader, source, keywords, linear, &variant_key.uav_formats)
-            {
-                Some(p) => p,
+
+        let variant_key = crate::async_shader::VariantKey::from_hash(
+            program_hash,
+            keywords,
+            linear,
+            uav_texture_formats,
+        );
+        let pruned_key = pruned_kw_owned.as_deref().map(|pkw| {
+            crate::async_shader::VariantKey::from_hash(
+                program_hash,
+                pkw,
+                linear,
+                uav_texture_formats,
+            )
+        });
+
+        let (program, from_bundle) = if let Some(bundle) = self.precompiled.as_ref() {
+            let lookup_kws = pruned_kw_owned.as_deref().unwrap_or(keywords);
+            self.dedup_stats.bundle_lookups += 1;
+            match bundle.lookup_graphics(
+                shader,
+                source,
+                lookup_kws,
+                linear,
+                &variant_key.uav_formats,
+            ) {
+                Some(p) => (p, true),
                 None => {
                     #[cfg(feature = "runtime-shader-compile")]
                     {
@@ -580,7 +911,7 @@ impl CompiledPrograms {
                             linear,
                             &variant_key.uav_formats,
                         ) {
-                            Ok(p) => p,
+                            Ok(p) => (p, false),
                             Err(e) => {
                                 tracing::warn!(
                                     "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {e:#}",
@@ -620,7 +951,7 @@ impl CompiledPrograms {
                     linear,
                     &variant_key.uav_formats,
                 ) {
-                    Ok(p) => p,
+                    Ok(p) => (p, false),
                     Err(e) => {
                         tracing::warn!(
                             "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {e:#}",
@@ -642,6 +973,10 @@ impl CompiledPrograms {
         };
         let ptr_key = Arc::as_ptr(&program) as usize;
         if let Some(&id) = self.ids.get(&ptr_key) {
+            self.record_shader_alias(id, shader);
+            if from_bundle && let Some(pk) = pruned_key {
+                self.variant_cache.insert(pk, id);
+            }
             self.variant_cache.insert(variant_key, id);
             return Some(id);
         }
@@ -655,6 +990,23 @@ impl CompiledPrograms {
             // Do not insert `ptr_key` into `self.ids` here: `program` is dropped on return (not
             // stored in `self.programs`), so caching its address would leave a dangling pointer
             // key that can alias a newly loaded lazy shader variant at the reused heap address.
+            self.record_shader_alias(id, shader);
+            if from_bundle && let Some(pk) = pruned_key {
+                self.variant_cache.insert(pk, id);
+            }
+            self.variant_cache.insert(variant_key, id);
+            return Some(id);
+        }
+        // Content-addressed deduplication across distinct requested keywords, `linear` flags,
+        // UAV sets, and fallback passes that resolve to the exact same compiled shader program.
+        let content_hash = compiled_content_hash(&program);
+        if let Some(&id) = self.resolved_program_cache.get(&content_hash) {
+            self.dedup_stats.content_dedup_hits += 1;
+            self.record_shader_alias(id, shader);
+            if from_bundle && let Some(pk) = pruned_key {
+                self.variant_cache.insert(pk, id);
+            }
+            self.canonical_variants.insert(canonical_key, id);
             self.variant_cache.insert(variant_key, id);
             return Some(id);
         }
@@ -681,7 +1033,11 @@ impl CompiledPrograms {
                 return None;
             }
         };
+        self.dedup_stats.program_builds += 1;
         let id = self.install_program_gpu(true, Some(variant_key), Some(canonical_key), gpu);
+        if from_bundle && let Some(pk) = pruned_key {
+            self.variant_cache.insert(pk, id);
+        }
         Some(id)
     }
 
@@ -856,6 +1212,15 @@ impl CompiledPrograms {
                     }
                     let ptr_key = Arc::as_ptr(&program) as usize;
                     if let Some(&id) = self.ids.get(&ptr_key) {
+                        self.record_shader_alias(id, &shader);
+                        self.variant_cache.insert(key, id);
+                        self.canonical_variants.insert(canonical_key, id);
+                        continue;
+                    }
+                    let content_hash = compiled_content_hash(&program);
+                    if let Some(&id) = self.resolved_program_cache.get(&content_hash) {
+                        self.dedup_stats.content_dedup_hits += 1;
+                        self.record_shader_alias(id, &shader);
                         self.variant_cache.insert(key, id);
                         self.canonical_variants.insert(canonical_key, id);
                         continue;
@@ -870,6 +1235,7 @@ impl CompiledPrograms {
                         &mut self.native_placeholder,
                     ) {
                         Ok(gpu) => {
+                            self.dedup_stats.program_builds += 1;
                             self.install_program_gpu(true, Some(key), Some(canonical_key), gpu);
                         }
                         Err(why) => {
@@ -910,6 +1276,7 @@ impl CompiledPrograms {
                     depthless,
                 } => {
                     if let Some(gpu) = self.programs.get_mut(id as usize) {
+                        let key = gpu.canonicalize_pipeline_key(key);
                         if let Some(d) = depthless {
                             gpu.depthless = Some(d);
                         }
@@ -924,12 +1291,16 @@ impl CompiledPrograms {
                     reason,
                     depthless,
                 } => {
+                    let canonical = self
+                        .programs
+                        .get(id as usize)
+                        .map_or(key, |gpu| gpu.canonicalize_pipeline_key(key));
                     if let Some(gpu) = self.programs.get_mut(id as usize)
                         && let Some(d) = depthless
                     {
                         gpu.depthless = Some(d);
                     }
-                    self.failed_pipelines.insert((id, key), reason);
+                    self.failed_pipelines.insert((id, canonical), reason);
                 }
                 crate::async_shader::AsyncResult::Cancelled => {}
             }
@@ -967,7 +1338,8 @@ impl CompiledPrograms {
                     existing_gpu.depthless = gpu.depthless;
                 }
                 for (pk, pipeline) in gpu.pipelines {
-                    existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                    let cpk = existing_gpu.canonicalize_pipeline_key(pk);
+                    existing_gpu.pipelines.entry(cpk).or_insert(pipeline);
                 }
             }
             return existing_id;
@@ -978,18 +1350,27 @@ impl CompiledPrograms {
             key.linear,
             &key.uav_formats,
         );
-        if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
+        if let Some(&existing_id) = self
+            .canonical_variants
+            .get(&canonical_key)
+            .or_else(|| self.resolved_program_cache.get(&gpu.content_hash))
+        {
+            self.dedup_stats.content_dedup_hits += 1;
+            self.record_shader_alias(existing_id, &gpu.shader);
             self.variant_cache.insert(key, existing_id);
+            self.canonical_variants.insert(canonical_key, existing_id);
             if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
                 if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
                     existing_gpu.depthless = gpu.depthless;
                 }
                 for (pk, pipeline) in gpu.pipelines {
-                    existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                    let cpk = existing_gpu.canonicalize_pipeline_key(pk);
+                    existing_gpu.pipelines.entry(cpk).or_insert(pipeline);
                 }
             }
             return existing_id;
         }
+        self.dedup_stats.program_builds += 1;
         self.install_program_gpu(true, Some(key), Some(canonical_key), gpu)
     }
 
@@ -1029,7 +1410,7 @@ impl CompiledPrograms {
     pub(crate) fn install_precompiled_pipeline(
         &mut self,
         id: u32,
-        mut key: PipelineKey,
+        key: PipelineKey,
         result: Result<
             (wgpu::RenderPipeline, Option<Result<Depthless, String>>),
             (String, Option<Result<Depthless, String>>),
@@ -1038,7 +1419,7 @@ impl CompiledPrograms {
         let Some(gpu) = self.programs.get_mut(id as usize) else {
             return;
         };
-        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
+        let key = gpu.canonicalize_pipeline_key(key);
         match result {
             Ok((pipeline, depthless)) => {
                 if gpu.depthless.is_none()
@@ -1068,10 +1449,14 @@ impl CompiledPrograms {
     ) -> u32 {
         let id = self.programs.len() as u32;
         let ptr_key = record_ptr.then(|| Arc::as_ptr(&gpu.program) as usize);
+        let content_hash = record_ptr.then_some(gpu.content_hash);
         self.programs.push(gpu);
         self.used_mask.push(false);
         if let Some(ptr) = ptr_key {
             self.ids.insert(ptr, id);
+        }
+        if let Some(ch) = content_hash {
+            self.resolved_program_cache.entry(ch).or_insert(id);
         }
         if let Some(vk) = variant_key {
             self.variant_cache.insert(vk, id);
@@ -1162,10 +1547,13 @@ impl CompiledPrograms {
             label: Some("test module"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
+        let content_hash = compiled_content_hash(&program);
         let fragment_meta = FragmentWgslMeta::from_program(&program);
         let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: "Test/Dummy".into(),
+            aliased_shaders: Vec::new(),
+            content_hash,
             plan,
             bindings,
             buffer_names: Vec::new(),
@@ -1199,10 +1587,10 @@ impl CompiledPrograms {
         &mut self,
         device: &wgpu::Device,
         id: u32,
-        mut key: PipelineKey,
+        key: PipelineKey,
     ) -> Result<wgpu::RenderPipeline, String> {
         let gpu = &mut self.programs[id as usize];
-        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
+        let key = gpu.canonicalize_pipeline_key(key);
         if let Some((cached_key, p)) = &gpu.last_pipelines[0]
             && *cached_key == key
         {
@@ -1224,6 +1612,7 @@ impl CompiledPrograms {
         if let Some(reason) = self.failed_pipelines.get(&(id, key)) {
             return Err(reason.clone());
         }
+        self.dedup_stats.pipeline_builds += 1;
         match build_render_pipeline_for_program(
             device,
             &gpu.shader,
@@ -1266,11 +1655,11 @@ impl CompiledPrograms {
         &mut self,
         device: &wgpu::Device,
         id: u32,
-        mut key: PipelineKey,
+        key: PipelineKey,
     ) -> crate::async_shader::PipelineLookup {
         use crate::async_shader::{PipelineJob, PipelineLookup};
         let gpu = &mut self.programs[id as usize];
-        key.color_unorm8 &= (gpu.vertex_stream_mask & crate::resources::VERTEX_STREAM_COLOR) != 0;
+        let key = gpu.canonicalize_pipeline_key(key);
         if let Some((cached_key, p)) = &gpu.last_pipelines[0]
             && *cached_key == key
         {

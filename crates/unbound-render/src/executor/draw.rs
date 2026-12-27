@@ -1691,17 +1691,26 @@ impl UnityRenderer {
                         self.active_uav_format_key()
                     };
                     let layout = self.shaders.pipelines.texture_layout.clone();
-                    let mut keywords = resolved.material.keywords.clone();
+                    let mut keywords = std::mem::take(&mut self.batch.variant_keywords_scratch);
+                    keywords.clear();
+                    keywords.extend(
+                        resolved
+                            .material
+                            .keywords
+                            .iter()
+                            .filter(|k| k.as_str() != INSTANCING_KEYWORD)
+                            .cloned(),
+                    );
                     keywords.extend(
                         self.shader_state
                             .keywords
                             .iter()
+                            .filter(|k| k.as_str() != INSTANCING_KEYWORD)
                             .map(|k| k.as_str().to_owned()),
                     );
                     // The draw decides the instancing variant: a material's INSTANCING_ON
                     // selects nothing (tests/projects/shadertargets `BuiltinKeywords`; a global
                     // one is taken alike, unmeasured).
-                    keywords.retain(|k| k != INSTANCING_KEYWORD);
                     match mode {
                         InstancingMode::MeshReplay => {
                             keywords.push(INSTANCING_KEYWORD.into());
@@ -1831,6 +1840,7 @@ impl UnityRenderer {
                             );
                         }
                     }
+                    self.batch.variant_keywords_scratch = keywords;
                     // Never cache a pending placeholder result in the material variant cache so
                     // the next frame seamlessly picks up the compiled variant once ready.
                     if !is_async_placeholder {

@@ -38,6 +38,11 @@ impl Default for PassAttachmentPolicy {
     }
 }
 
+/// Sentinel `program_id` used by [`PassStateCache`] for `PassItem::Clear` pipelines, which bind
+/// group 0 with a single dynamic offset (`draw_layout`) and share no higher bind groups with
+/// compiled shader programs.
+const CLEAR_PROGRAM_ID: u32 = u32::MAX;
+
 /// Zero-allocation stack-resident render-pass state cache pre-seeded with WebGPU's guaranteed
 /// initial `begin_render_pass` state (`viewport = [0, 0, W, H]`, `scissor = [0, 0, W, H]`,
 /// `stencil_reference = 0`).
@@ -190,6 +195,35 @@ impl<'a> PassStateCache<'a> {
         #[cfg(test)]
         {
             self.stats.state_pipeline_sets += 1;
+        }
+    }
+
+    #[inline]
+    fn set_clear_pipeline(
+        &mut self,
+        rp: &mut wgpu::RenderPass<'a>,
+        pipeline: &'a wgpu::RenderPipeline,
+    ) {
+        self.srp_bundle = None;
+        if self.pipeline != Some(pipeline) {
+            rp.set_pipeline(pipeline);
+            self.pipeline = Some(pipeline);
+            #[cfg(test)]
+            {
+                self.stats.state_pipeline_sets += 1;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.stats.state_pipeline_skips += 1;
+            }
+        }
+        if self.program_id != Some(CLEAR_PROGRAM_ID) {
+            self.group0 = None;
+            self.group1 = None;
+            self.group2 = None;
+            self.group3 = None;
+            self.program_id = Some(CLEAR_PROGRAM_ID);
         }
     }
 
@@ -2235,30 +2269,15 @@ impl UnityRenderer {
                 match item {
                     PassItem::Clear(pipeline, offset, _, stencil) => {
                         let raw_s = clamp_rect(viewport, pass.target.width, pass.target.height);
-                        if state_cache.pipeline != Some(pipeline) {
-                            rp.set_pipeline(pipeline);
-                            state_cache.pipeline = Some(pipeline);
-                            #[cfg(test)]
-                            {
-                                state_cache.stats.state_pipeline_sets += 1;
-                            }
-                        } else {
-                            #[cfg(test)]
-                            {
-                                state_cache.stats.state_pipeline_skips += 1;
-                            }
-                        }
-                        rp.set_bind_group(0, draw_bg.as_ref().unwrap(), &[*offset]);
-                        #[cfg(test)]
-                        {
-                            state_cache.stats.state_bg_sets += 1;
-                        }
-                        state_cache.srp_bundle = None;
-                        state_cache.program_id = None;
-                        state_cache.group0 = None;
-                        state_cache.group1 = None;
-                        state_cache.group2 = None;
-                        state_cache.group3 = None;
+                        state_cache.set_clear_pipeline(&mut rp, pipeline);
+                        let mut clear_offsets = [0u32; compiled::MAX_UNIFORM_BINDINGS + 1];
+                        clear_offsets[0] = *offset;
+                        state_cache.set_group0(
+                            &mut rp,
+                            draw_bg.as_ref().unwrap(),
+                            clear_offsets,
+                            1,
+                        );
                         state_cache.set_stencil(&mut rp, *stencil);
                         state_cache.set_scissor(&mut rp, raw_s, target_height, top_down);
                         rp.draw(0..3, 0..1);

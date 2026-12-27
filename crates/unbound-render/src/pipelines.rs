@@ -483,6 +483,240 @@ pub fn vertex_stream_mask(wgsl: &str, vertex_inputs: bool, extra_vertex_inputs: 
     if mask == 0 { fallback } else { mask }
 }
 
+/// Canonicalizes [`PipelineKey`] fields that [`create_pipeline_inner`] ignores for the given
+/// shader metadata (`vertex_stream_mask`, `outputs`, `is_patch`, `has_geometry`), preventing
+/// redundant `wgpu::Device::create_render_pipeline` (and GLES3 `glCompileShader`/`glLinkProgram`)
+/// stalls when two materials or passes differ only in inert state (e.g. signed-zero `-0.0` vs
+/// `+0.0` depth bias on reversed-Z, `gui_ztest`, stencil on depth-only formats, color blend state
+/// on depth-only shadow passes, `alpha_to_mask` at `samples == 1`, or unused MRT target slots).
+pub(crate) fn canonicalize_pipeline_key(
+    mut key: PipelineKey,
+    vertex_stream_mask: u8,
+    outputs: u8,
+    is_patch: bool,
+    has_geometry: bool,
+) -> PipelineKey {
+    #[inline]
+    fn norm_compare(c: u8) -> u8 {
+        if (1..=7).contains(&c) { c } else { 8 }
+    }
+    #[inline]
+    fn norm_stencil_op(op: u8) -> u8 {
+        if (1..=7).contains(&op) { op } else { 0 }
+    }
+    #[inline]
+    fn norm_blend_op(op: u8) -> u8 {
+        if (1..=4).contains(&op) { op } else { 0 }
+    }
+    #[inline]
+    fn norm_blend_factor(f: u8) -> u8 {
+        if f <= 10 { f } else { 1 }
+    }
+    #[inline]
+    fn norm_blend(blend: Option<[u8; 4]>, op: [u8; 2]) -> Option<[u8; 4]> {
+        blend.map(|[src, dst, src_a, dst_a]| {
+            let color_minmax = matches!(norm_blend_op(op[0]), 3 | 4);
+            let alpha_minmax = matches!(norm_blend_op(op[1]), 3 | 4);
+            [
+                if color_minmax {
+                    1
+                } else {
+                    norm_blend_factor(src)
+                },
+                if color_minmax {
+                    1
+                } else {
+                    norm_blend_factor(dst)
+                },
+                if alpha_minmax {
+                    1
+                } else {
+                    norm_blend_factor(src_a)
+                },
+                if alpha_minmax {
+                    1
+                } else {
+                    norm_blend_factor(dst_a)
+                },
+            ]
+        })
+    }
+
+    key.color_unorm8 &= (vertex_stream_mask & VERTEX_STREAM_COLOR) != 0;
+    key.state.gui_ztest = false;
+
+    let triangles = is_patch || key.topology == Topology::Triangles;
+    let cull_triangles = triangles || has_geometry;
+    if is_patch {
+        key.topology = Topology::Triangles;
+        key.strip_index = None;
+    } else if key.topology != Topology::LineStrip {
+        key.strip_index = None;
+    }
+    key.state.cull = if cull_triangles && matches!(key.state.cull, 1 | 2) {
+        key.state.cull
+    } else {
+        0
+    };
+    if !triangles {
+        key.state.wireframe = false;
+        key.state.point_mode = false;
+    }
+    if key.samples <= 1 {
+        key.state.alpha_to_mask = false;
+    }
+
+    match key.depth {
+        None => {
+            key.state.zwrite = false;
+            key.state.ztest = 0;
+            key.state.stencil = None;
+            key.state.offset = [0, 0];
+            key.depth_bias = [0, 0];
+        }
+        Some(depth_fmt) => {
+            key.state.ztest = norm_compare(key.state.ztest);
+            if !depth_fmt.has_stencil_aspect() {
+                key.state.stencil = None;
+            } else if let Some(mut st) = key.state.stencil {
+                st.comp = norm_compare(st.comp);
+                st.pass = norm_stencil_op(st.pass);
+                st.fail = norm_stencil_op(st.fail);
+                st.zfail = norm_stencil_op(st.zfail);
+                st.back = [
+                    norm_compare(st.back[0]),
+                    norm_stencil_op(st.back[1]),
+                    norm_stencil_op(st.back[2]),
+                    norm_stencil_op(st.back[3]),
+                ];
+                key.state.stencil = Some(st);
+            }
+            if !triangles {
+                key.state.offset = [0, 0];
+                key.depth_bias = [0, 0];
+            } else {
+                let constant = key.state.offset[1]
+                    .saturating_add(f32::from_bits(key.depth_bias[0]).round() as i32);
+                let slope = key.state.offset[0] as f32 + f32::from_bits(key.depth_bias[1]);
+                let slope_bits = if slope == 0.0 { 0 } else { slope.to_bits() };
+                key.state.offset = [0, constant];
+                key.depth_bias = [0, slope_bits];
+            }
+        }
+    }
+
+    let has_extra = key.extra.iter().any(Option::is_some);
+    if key.format.is_none() && !has_extra {
+        key.state.blend = None;
+        key.state.blend_op = [0, 0];
+        key.state.color_mask = 0;
+        key.state.targets = None;
+        key.packed = [wgpu::MetalPackedFormat::None; 8];
+    } else if !has_extra {
+        let fmt = key.format.expect("single target has primary format");
+        let (raw_blend, raw_mask) = match key.state.targets {
+            Some(targets) => (targets[0].blend, targets[0].color_mask),
+            None => (key.state.blend, key.state.color_mask),
+        };
+        let written = (outputs & 1) != 0;
+        let eff_mask = if written { raw_mask & 0x0f } else { 0 };
+        let eff_blend = if written && !super::resources::is_integer(fmt) {
+            norm_blend(raw_blend, key.state.blend_op)
+        } else {
+            None
+        };
+        key.state.blend = eff_blend;
+        key.state.color_mask = eff_mask;
+        key.state.targets = None;
+        key.state.blend_op = if eff_blend.is_some() {
+            [
+                norm_blend_op(key.state.blend_op[0]),
+                norm_blend_op(key.state.blend_op[1]),
+            ]
+        } else {
+            [0, 0]
+        };
+        for p in &mut key.packed[1..] {
+            *p = wgpu::MetalPackedFormat::None;
+        }
+    } else {
+        let mut any_blend = false;
+        let mut norm_targets = [crate::materials::TargetState {
+            blend: None,
+            color_mask: 0,
+        }; crate::shaderlab::MAX_TARGETS];
+        let mut first_active: Option<crate::materials::TargetState> = None;
+        let mut all_active_equal = true;
+
+        let raw_target = |slot: usize| match key.state.targets {
+            Some(targets) => (targets[slot].blend, targets[slot].color_mask),
+            None => (key.state.blend, key.state.color_mask),
+        };
+        if let Some(fmt) = key.format {
+            let written = (outputs & 1) != 0;
+            let (rb, rm) = raw_target(0);
+            let ts = crate::materials::TargetState {
+                blend: if written && !super::resources::is_integer(fmt) {
+                    norm_blend(rb, key.state.blend_op)
+                } else {
+                    None
+                },
+                color_mask: if written { rm & 0x0f } else { 0 },
+            };
+            any_blend |= ts.blend.is_some();
+            norm_targets[0] = ts;
+            first_active = Some(ts);
+        } else {
+            key.packed[0] = wgpu::MetalPackedFormat::None;
+        }
+        let mut compact_idx = 0usize;
+        for (i, opt_fmt) in key.extra.iter().enumerate() {
+            if let Some(&fmt) = opt_fmt.as_ref() {
+                let slot = (compact_idx + 1).min(crate::shaderlab::MAX_TARGETS - 1);
+                let written = (outputs & (1 << (compact_idx + 1))) != 0;
+                let (rb, rm) = raw_target(slot);
+                let ts = crate::materials::TargetState {
+                    blend: if written && !super::resources::is_integer(fmt) {
+                        norm_blend(rb, key.state.blend_op)
+                    } else {
+                        None
+                    },
+                    color_mask: if written { rm & 0x0f } else { 0 },
+                };
+                any_blend |= ts.blend.is_some();
+                norm_targets[slot] = ts;
+                match first_active {
+                    None => first_active = Some(ts),
+                    Some(prev) if prev != ts => all_active_equal = false,
+                    _ => {}
+                }
+                compact_idx += 1;
+            } else {
+                key.packed[i + 1] = wgpu::MetalPackedFormat::None;
+            }
+        }
+        key.state.blend_op = if any_blend {
+            [
+                norm_blend_op(key.state.blend_op[0]),
+                norm_blend_op(key.state.blend_op[1]),
+            ]
+        } else {
+            [0, 0]
+        };
+        if all_active_equal && let Some(ts) = first_active {
+            key.state.blend = ts.blend;
+            key.state.color_mask = ts.color_mask;
+            key.state.targets = None;
+        } else {
+            key.state.blend = None;
+            key.state.color_mask = 0;
+            key.state.targets = Some(norm_targets);
+        }
+    }
+
+    key
+}
+
 /// A pipeline drawing with Unity render state `key.state` (blend, depth, stencil, culling, color
 /// mask) through the given layout and entry points, reading the vertex streams named in
 /// `vertex_stream_mask` (`0` for a program that reads no vertex inputs).
@@ -1283,6 +1517,168 @@ mod tests {
         assert!(
             err.contains("wgpu render pipeline creation failed"),
             "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_pipeline_key_deduplicates_noop_state_and_preserves_effective_state() {
+        use super::{PipelineKey, RenderState, Topology, canonicalize_pipeline_key};
+        use crate::materials::{StencilState, TargetState};
+        use crate::resources::{VERTEX_STREAM_COLOR, VERTEX_STREAM_POS};
+        use crate::shaderlab::MAX_TARGETS;
+        use wgpu::TextureFormat as F;
+
+        let sample_stencil = StencilState {
+            comp: 3,
+            pass: 2,
+            fail: 0,
+            zfail: 0,
+            read_mask: 0xff,
+            write_mask: 0xff,
+            back: [3, 2, 0, 0],
+        };
+
+        let base = PipelineKey {
+            state: RenderState::default(),
+            topology: Topology::Triangles,
+            strip_index: None,
+            format: Some(F::Rgba8Unorm),
+            depth: Some(F::Depth32Float),
+            samples: 1,
+            depth_bias: [0; 2],
+            extra: Default::default(),
+            packed: Default::default(),
+            color_unorm8: false,
+        };
+        let canon = |k| canonicalize_pipeline_key(k, VERTEX_STREAM_POS, 1, false, false);
+        let c_base = canon(base);
+
+        // Positive dedup controls: state fields that do not affect the created wgpu pipeline
+        // must canonicalize to the exact same key.
+        // 1. Reversed-Z `-0.0` depth bias must equal `+0.0`.
+        let mut neg_zero_bias = base;
+        neg_zero_bias.depth_bias = [(-0.0f32).to_bits(), (-0.0f32).to_bits()];
+        assert_eq!(canon(neg_zero_bias), c_base);
+
+        // 2. Unused `gui_ztest` and `alpha_to_mask` (with samples == 1).
+        let mut gui_and_a2m = base;
+        gui_and_a2m.state.gui_ztest = true;
+        gui_and_a2m.state.alpha_to_mask = true;
+        assert_eq!(canon(gui_and_a2m), c_base);
+
+        // 3. Stencil state on a depth-only format without a stencil aspect (`Depth32Float`).
+        let mut stencil_on_d32 = base;
+        stencil_on_d32.state.stencil = Some(sample_stencil);
+        assert_eq!(canon(stencil_on_d32), c_base);
+
+        // 4. `color_unorm8` when the shader does not read the color vertex stream.
+        let mut color_u8 = base;
+        color_u8.color_unorm8 = true;
+        assert_eq!(canon(color_u8), c_base);
+
+        // 5. `blend_op` when blending is disabled.
+        let mut blend_op_no_blend = base;
+        blend_op_no_blend.state.blend_op = [2, 3];
+        assert_eq!(canon(blend_op_no_blend), c_base);
+
+        // 6. Uniform per-target `targets: Some(...)` matching `blend`/`color_mask`.
+        let mut uniform_targets = base;
+        uniform_targets.state.targets = Some(
+            [TargetState {
+                blend: base.state.blend,
+                color_mask: base.state.color_mask,
+            }; MAX_TARGETS],
+        );
+        assert_eq!(canon(uniform_targets), c_base);
+
+        // 7. Depth offset + depth_bias folding (`offset: [1, 2]` == `depth_bias: [2.0, 1.0]`).
+        let mut from_offset = base;
+        from_offset.state.offset = [1, 2];
+        let mut from_bias = base;
+        from_bias.depth_bias = [2.0f32.to_bits(), 1.0f32.to_bits()];
+        assert_eq!(canon(from_offset), canon(from_bias));
+        assert_ne!(canon(from_offset), c_base);
+
+        // 8. Depth-free pass ignores zwrite, ztest, stencil, offset, and depth_bias.
+        let mut no_depth_a = base;
+        no_depth_a.depth = None;
+        let mut no_depth_b = no_depth_a;
+        no_depth_b.state.zwrite = false;
+        no_depth_b.state.ztest = 8;
+        no_depth_b.state.offset = [3, 4];
+        no_depth_b.depth_bias = [5.0f32.to_bits(), 6.0f32.to_bits()];
+        no_depth_b.state.stencil = Some(sample_stencil);
+        assert_eq!(canon(no_depth_a), canon(no_depth_b));
+
+        // 9. Depth-only pass (`format == None`) ignores blend, color_mask, targets, packed.
+        let mut depth_only_a = base;
+        depth_only_a.format = None;
+        let mut depth_only_b = depth_only_a;
+        depth_only_b.state.blend = Some([5, 10, 5, 10]);
+        depth_only_b.state.blend_op = [1, 2];
+        depth_only_b.state.color_mask = 0x5;
+        depth_only_b.packed[0] = wgpu::MetalPackedFormat::B5g6r5Unorm;
+        assert_eq!(canon(depth_only_a), canon(depth_only_b));
+
+        // 10. Min/Max blend operations normalize factors to One (1).
+        let mut min_a = base;
+        min_a.state.blend = Some([5, 10, 1, 0]);
+        min_a.state.blend_op = [3, 0]; // Min on color, Add on alpha
+        let mut min_b = min_a;
+        min_b.state.blend = Some([1, 1, 1, 0]);
+        assert_eq!(canon(min_a), canon(min_b));
+
+        // 11. Line topology (without geometry shader) ignores cull, wireframe, point_mode, bias.
+        let mut lines_a = base;
+        lines_a.topology = Topology::Lines;
+        let mut lines_b = lines_a;
+        lines_b.state.cull = 1;
+        lines_b.state.wireframe = true;
+        lines_b.state.point_mode = true;
+        lines_b.state.offset = [2, 3];
+        assert_eq!(canon(lines_a), canon(lines_b));
+
+        // Negative controls: effective state differences MUST produce distinct canonical keys.
+        let mut turned = base;
+        turned.state.faces_turned = true;
+        assert_ne!(canon(turned), c_base);
+
+        let mut blended = base;
+        blended.state.blend = Some([5, 10, 5, 10]);
+        assert_ne!(canon(blended), c_base);
+
+        let mut ztest_changed = base;
+        ztest_changed.state.ztest = 8;
+        assert_ne!(canon(ztest_changed), c_base);
+
+        let mut msaa_a = base;
+        msaa_a.samples = 4;
+        let mut msaa_b = msaa_a;
+        msaa_b.state.alpha_to_mask = true;
+        assert_ne!(canon(msaa_a), canon(msaa_b));
+
+        let mut stencil_a = base;
+        stencil_a.depth = Some(F::Depth24PlusStencil8);
+        let mut stencil_b = stencil_a;
+        stencil_b.state.stencil = Some(sample_stencil);
+        assert_ne!(canon(stencil_a), canon(stencil_b));
+
+        // When VERTEX_STREAM_COLOR is read, color_unorm8 MUST remain distinct.
+        assert_ne!(
+            canonicalize_pipeline_key(
+                base,
+                VERTEX_STREAM_POS | VERTEX_STREAM_COLOR,
+                1,
+                false,
+                false
+            ),
+            canonicalize_pipeline_key(
+                color_u8,
+                VERTEX_STREAM_POS | VERTEX_STREAM_COLOR,
+                1,
+                false,
+                false
+            )
         );
     }
 }
