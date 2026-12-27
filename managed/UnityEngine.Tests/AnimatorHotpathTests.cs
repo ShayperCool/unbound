@@ -282,6 +282,7 @@ namespace UnityEngine.Tests
             eulerNode.transform.SetParent(root.transform, false);
             var rectNode = new GameObject("RectNode", typeof(RectTransform));
             rectNode.transform.SetParent(root.transform, false);
+            var canvas = rectNode.AddComponent<Canvas>();
             var rt = rectNode.GetComponent<RectTransform>();
             var cg = rectNode.AddComponent<CanvasGroup>();
             var activeNode = new GameObject("ActiveNode");
@@ -332,7 +333,7 @@ namespace UnityEngine.Tests
                 int trsVer = trsNode.transform.SyncedVersion;
                 int eulerVer = eulerNode.transform.SyncedVersion;
                 int rectVer = rt.SyncedVersion;
-                int rectGlobalVer = RectTransform.s_TransformVersion;
+                int rectCanvasVer = canvas.m_RectVersion;
                 int enables = life.EnableCount;
                 int disables = life.DisableCount;
 
@@ -342,7 +343,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(trsVer, trsNode.transform.SyncedVersion);
                 Assert.Equal(eulerVer, eulerNode.transform.SyncedVersion);
                 Assert.Equal(rectVer, rt.SyncedVersion);
-                Assert.Equal(rectGlobalVer, RectTransform.s_TransformVersion);
+                Assert.Equal(rectCanvasVer, canvas.m_RectVersion);
                 Assert.Equal(enables, life.EnableCount);
                 Assert.Equal(disables, life.DisableCount);
                 Assert.Equal(3, sr.sortingOrder);
@@ -364,6 +365,7 @@ namespace UnityEngine.Tests
             bone.transform.SetParent(root.transform, false);
             var rectNode = new GameObject("Panel", typeof(RectTransform));
             rectNode.transform.SetParent(root.transform, false);
+            var canvas = rectNode.AddComponent<Canvas>();
             var rt = rectNode.GetComponent<RectTransform>();
 
             var clip = new AnimationClip { m_LoopTime = true };
@@ -379,7 +381,7 @@ namespace UnityEngine.Tests
                 anim.Update(0.01f);
 
                 int prevBoneVer = bone.transform.SyncedVersion;
-                int prevRectVer = RectTransform.s_TransformVersion;
+                int prevRectVer = canvas.m_RectVersion;
                 float prevX = bone.transform.localPosition.x;
                 float prevAnchoredX = rt.anchoredPosition.x;
 
@@ -387,11 +389,11 @@ namespace UnityEngine.Tests
                 {
                     anim.Update(0.05f);
                     Assert.True(bone.transform.SyncedVersion > prevBoneVer, $"Frame {i}: expected bone SyncedVersion bump");
-                    Assert.True(RectTransform.s_TransformVersion > prevRectVer, $"Frame {i}: expected RectTransform version bump");
+                    Assert.True(canvas.m_RectVersion > prevRectVer, $"Frame {i}: expected Canvas m_RectVersion bump");
                     Assert.True(bone.transform.localPosition.x > prevX);
                     Assert.True(rt.anchoredPosition.x > prevAnchoredX);
                     prevBoneVer = bone.transform.SyncedVersion;
-                    prevRectVer = RectTransform.s_TransformVersion;
+                    prevRectVer = canvas.m_RectVersion;
                     prevX = bone.transform.localPosition.x;
                     prevAnchoredX = rt.anchoredPosition.x;
                 }

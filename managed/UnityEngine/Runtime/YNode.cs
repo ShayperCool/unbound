@@ -103,6 +103,20 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Returns the already-materialized string scalar without allocating a string for
+        /// inline UYB3 numeric (<c>int32</c>/<c>float</c>) scalars.</summary>
+        internal string RawScalarString
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => m_Primary as string;
+        }
+
+        internal bool HasInlineNumeric
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (m_Flags & (FlagHasFloat | FlagHasInt32)) != 0;
+        }
+
         /// <summary>Optional pre-decoded bytes for large hex-encoded scalar blobs (such as
         /// <c>_typelessdata</c> / <c>image data</c>), avoiding multi-megabyte UTF-16 LOH strings
         /// during binary document decoding. <see cref="AsString"/> reconstructs lowercase hex lazily

@@ -828,7 +828,7 @@ impl SpriteBatchPool {
             .free_entries
             .iter()
             .position(|e| e.items.capacity() >= items.len())
-            .or_else(|| (!self.free_entries.is_empty()).then_some(self.free_entries.len() - 1));
+            .or_else(|| self.free_entries.len().checked_sub(1));
         let mut entry = match entry_idx {
             Some(idx) => self.free_entries.swap_remove(idx),
             None => CachedBatchEntry {

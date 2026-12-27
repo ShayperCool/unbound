@@ -553,8 +553,15 @@ namespace Unbound.Runtime
                         total += 64L + raw.Length;
                         return;
                     }
-                    var s = node.Scalar;
-                    if (s == null || s.Length == 0) return;
+                    // Inspect the raw string field without forcing UYB3 inline int32/float scalars
+                    // to allocate strings just to estimate cache memory footprint.
+                    var s = node.RawScalarString;
+                    if (s == null)
+                    {
+                        if (node.HasInlineNumeric) total += 40L;
+                        return;
+                    }
+                    if (s.Length == 0) return;
                     total += s.Length <= 8 ? 8L : 32L + (long)s.Length * 2L;
                     return;
                 }

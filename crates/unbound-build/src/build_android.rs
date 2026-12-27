@@ -15304,4 +15304,195 @@ LightingDataAsset:\n\
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn android_udocpack_and_ulgd_lighting_data_coexist_and_decode_identically() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_udocpack_ulgd_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes/RoomTurned")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Prefabs")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let rt_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/realtimegi/Assets/Scenes/RoomTurned/LightingData.asset");
+        let rt_raw = fs::read(&rt_fixture).unwrap();
+        let lighting_path = dir.join("Assets/Scenes/RoomTurned/LightingData.asset");
+        fs::write(&lighting_path, &rt_raw).unwrap();
+
+        let scene_path = dir.join("Assets/Scenes/Main.unity");
+        fs::write(
+            &scene_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: LitRoom\n  m_IsActive: 1\n",
+        )
+        .unwrap();
+        let prefab_path = dir.join("Assets/Prefabs/Hero.prefab");
+        fs::write(
+            &prefab_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &200\nGameObject:\n  m_Name: Hero\n  m_IsActive: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let cache_dir = project.unbound_dir().join("android-build/cache");
+
+        let mut packed_scenes = vec![PackedScene {
+            build_index: 0,
+            unity_path: "Assets/Scenes/Main.unity".into(),
+            pack_path: "scenes/0.unity".into(),
+        }];
+        let mut packed_assets = vec![
+            "assets/Assets/Prefabs/Hero.prefab".to_string(),
+            "assets/Assets/Scenes/RoomTurned/LightingData.asset".to_string(),
+        ];
+        let mut asset_index = vec![
+            PackedAssetEntry {
+                guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                unity_path: "Assets/Prefabs/Hero.prefab".into(),
+                pack_path: "assets/Assets/Prefabs/Hero.prefab".into(),
+                kind: "prefab".into(),
+                main_file_id: 200,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                unity_path: "Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                pack_path: "assets/Assets/Scenes/RoomTurned/LightingData.asset".into(),
+                kind: "yaml".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+        ];
+        let mut staged = BTreeMap::new();
+        staged.insert("scenes/0.unity".into(), scene_path);
+        staged.insert("assets/Assets/Prefabs/Hero.prefab".into(), prefab_path);
+        staged.insert(
+            "assets/Assets/Scenes/RoomTurned/LightingData.asset".into(),
+            lighting_path,
+        );
+
+        bake_android_yaml_documents_incremental(
+            &asset_db,
+            &cache_dir,
+            &mut packed_scenes,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut staged,
+        )
+        .unwrap();
+
+        // Partition exactly as `build_android` stages into `docs.udocpack` vs raw staged files.
+        let mut udoc_sources: Vec<(String, PathBuf)> = Vec::new();
+        let mut loose_sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (pack_rel, src_path) in &staged {
+            if pack_rel.ends_with(".udoc") {
+                udoc_sources.push((pack_rel.clone(), src_path.clone()));
+            } else {
+                loose_sources.insert(pack_rel.clone(), src_path.clone());
+            }
+        }
+        assert_eq!(udoc_sources.len(), 2, "scene + prefab must bake to .udoc");
+        assert!(
+            loose_sources.contains_key("assets/Assets/Scenes/RoomTurned/LightingData.asset"),
+            "ULGD LightingData.asset must remain directly addressable alongside docs.udocpack"
+        );
+
+        let (pack_path, stats, _) =
+            pack_android_udoc_archive_cached(&cache_dir, &udoc_sources).unwrap();
+        assert_eq!(stats.entry_count, 2);
+        let pack_reader = unbound_bundle::udocpack::UdocPackReader::open_file(&pack_path).unwrap();
+        let scene_bytes = pack_reader
+            .read_entry("scenes/0.unity.udoc")
+            .unwrap()
+            .expect("scene in docs.udocpack");
+        assert_eq!(
+            unbound_scene::decode_documents(&scene_bytes).unwrap()[0].file_id,
+            100
+        );
+        let prefab_bytes = pack_reader
+            .read_entry("assets/Assets/Prefabs/Hero.prefab.udoc")
+            .unwrap()
+            .expect("prefab in docs.udocpack");
+        assert_eq!(
+            unbound_scene::decode_documents(&prefab_bytes).unwrap()[0].file_id,
+            200
+        );
+
+        let ulgd_bytes =
+            fs::read(&loose_sources["assets/Assets/Scenes/RoomTurned/LightingData.asset"]).unwrap();
+        assert!(unbound_bundle::lighting::is_ulgd_bytes(&ulgd_bytes));
+
+        // Negative control: `UdocPackBuilder` strictly validates `.udoc` magic and rejects raw
+        // `ULGD` payloads, confirming why `LightingData.asset` stays outside `docs.udocpack`.
+        let mut rejected_pack = unbound_bundle::udocpack::UdocPackBuilder::new(
+            unbound_bundle::udocpack::UdocPackConfig::default(),
+        );
+        assert!(
+            rejected_pack
+                .add_entry(
+                    "assets/Assets/Scenes/RoomTurned/LightingData.asset",
+                    ulgd_bytes.clone(),
+                )
+                .is_err(),
+            "UdocPackBuilder must reject non-.udoc ULGD payloads"
+        );
+
+        // Positive control: ULGD bytes decode identically both directly from the staged file and
+        // when transported inside a UnityFS AssetBundle.
+        let bundle_bytes = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-ulgd-lighting".into(),
+                flags: 0,
+                data: ulgd_bytes.clone(),
+            }],
+        }
+        .write();
+        let opened = unbound_bundle::bundle::Bundle::parse(&bundle_bytes).unwrap();
+        let bundled_ulgd = &opened.files[0].data;
+        assert_eq!(bundled_ulgd.as_slice(), ulgd_bytes.as_slice());
+
+        let raw_json = unbound_bundle::lighting::lighting_data_to_json(
+            &unbound_bundle::lighting::try_read_lighting_data_bytes(&rt_raw, 112_000_000)
+                .unwrap()
+                .unwrap(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            None,
+        )
+        .to_string();
+        let staged_json = unbound_bundle::lighting::lighting_data_to_json(
+            &unbound_bundle::lighting::try_read_lighting_data_bytes(&ulgd_bytes, 112_000_000)
+                .unwrap()
+                .unwrap(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            None,
+        )
+        .to_string();
+        let bundled_json = unbound_bundle::lighting::lighting_data_to_json(
+            &unbound_bundle::lighting::try_read_lighting_data_bytes(bundled_ulgd, 112_000_000)
+                .unwrap()
+                .unwrap(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            None,
+        )
+        .to_string();
+        assert_eq!(raw_json, staged_json);
+        assert_eq!(raw_json, bundled_json);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
