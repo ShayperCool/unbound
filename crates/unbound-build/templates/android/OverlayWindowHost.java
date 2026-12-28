@@ -830,10 +830,23 @@ final class OverlayWindowHost {
         return computeWindowFlags(emptyBounds, needsFocus, mPaused);
     }
 
+    /**
+     * Computes {@link WindowManager.LayoutParams#flags} for the {@code TYPE_APPLICATION_PANEL}
+     * overlay sub-window.
+     *
+     * <p>Intentionally omits {@link WindowManager.LayoutParams#FLAG_LAYOUT_NO_LIMITS} and
+     * {@link WindowManager.LayoutParams#FLAG_LAYOUT_IN_SCREEN}: in AOSP
+     * {@code WindowLayout.computeFrames()}, {@code FLAG_LAYOUT_NO_LIMITS} replaces
+     * {@code displayFrame} with {@code [-100000, -100000, 100000, 100000]}, causing
+     * {@link View#getWindowVisibleDisplayFrame(Rect)} to report a 200,000px-wide display so
+     * adaptive ad banners clamp to the 90dp tablet height ceiling instead of phone height.
+     * Edge-to-edge and display-cutout alignment are preserved without {@code FLAG_LAYOUT_NO_LIMITS}
+     * via {@code TYPE_APPLICATION_PANEL} parent-frame attachment, {@code setFitInsetsTypes(0)} on
+     * API 30+, and mirroring the Activity's {@code layoutInDisplayCutoutMode} on API 28+.
+     */
     static int computeWindowFlags(boolean emptyBounds, boolean needsFocus, boolean paused) {
         int flags =
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
         if (!needsFocus || emptyBounds || paused) {
             flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;

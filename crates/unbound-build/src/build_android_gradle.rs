@@ -7216,6 +7216,7 @@ android {
                 && OVERLAY_WINDOW_HOST_JAVA.contains("onCheckIsTextEditor()")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("layoutInDisplayCutoutMode")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("setFitInsetsTypes(0)")
+                && OVERLAY_WINDOW_HOST_JAVA.contains("setFitInsetsIgnoringVisibility(true)")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("removeViewImmediate")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("willNotDraw()")
                 && OVERLAY_WINDOW_HOST_JAVA.contains("ColorDrawable")
@@ -7234,6 +7235,62 @@ android {
                 && OVERLAY_WINDOW_HOST_JAVA.contains("if (viewportChanged || offsetChanged)"),
             "OverlayWindowHost.java missing required sub-window, tight-bounds, inset, lifecycle, or passthrough safeguards"
         );
+
+        // Regression guard: NO Android compat Java template may set FLAG_LAYOUT_NO_LIMITS or
+        // FLAG_LAYOUT_IN_SCREEN on WindowManager.LayoutParams. In AOSP WindowLayout.computeFrames,
+        // FLAG_LAYOUT_NO_LIMITS sets displayFrame to [-100000, -100000, 100000, 100000] (200,000px
+        // wide), breaking View.getWindowVisibleDisplayFrame() and causing adaptive ad banners to
+        // clamp to the 90dp tablet height ceiling instead of phone height.
+        fn strip_java_comments(src: &str) -> String {
+            let mut out = Vec::with_capacity(src.len());
+            let bytes = src.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' || b == b'\'' {
+                    let quote = b;
+                    out.push(b);
+                    i += 1;
+                    while i < bytes.len() {
+                        let cur = bytes[i];
+                        out.push(cur);
+                        i += 1;
+                        if cur == b'\\' && i < bytes.len() {
+                            out.push(bytes[i]);
+                            i += 1;
+                        } else if cur == quote {
+                            break;
+                        }
+                    }
+                } else if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).expect("Java source must remain valid UTF-8")
+        }
+        for (rel_path, src) in ANDROID_COMPAT_JAVA_SOURCES {
+            let code = strip_java_comments(src);
+            assert!(
+                !code.contains("FLAG_LAYOUT_NO_LIMITS"),
+                "{rel_path} must not set FLAG_LAYOUT_NO_LIMITS (breaks getWindowVisibleDisplayFrame)"
+            );
+            assert!(
+                !code.contains("FLAG_LAYOUT_IN_SCREEN"),
+                "{rel_path} must not set FLAG_LAYOUT_IN_SCREEN (detaches TYPE_APPLICATION_PANEL from parent Activity frame)"
+            );
+        }
     }
 
     #[test]
@@ -7248,6 +7305,19 @@ android {
                 let jvm_dir = home.join("Library/Java/JavaVirtualMachines");
                 fs::read_dir(jvm_dir).ok()?.find_map(|entry| {
                     let candidate = entry.ok()?.path().join("Contents/Home");
+                    (candidate.join("bin/javac").is_file() && candidate.join("bin/java").is_file())
+                        .then_some(candidate)
+                })
+            })
+            .or_else(|| {
+                let default_java = PathBuf::from("/usr/lib/jvm/default-java");
+                if default_java.join("bin/javac").is_file()
+                    && default_java.join("bin/java").is_file()
+                {
+                    return Some(default_java);
+                }
+                fs::read_dir("/usr/lib/jvm").ok()?.find_map(|entry| {
+                    let candidate = entry.ok()?.path();
                     (candidate.join("bin/javac").is_file() && candidate.join("bin/java").is_file())
                         .then_some(candidate)
                 })
@@ -7346,10 +7416,31 @@ public final class OverlayPolicyTest {
                         false, false, true, false, true, false, false),
                 "plain View with visible background must contribute bounds");
 
-        // 8. Window flags: visible non-text banner is touchable, non-focusable, non-touch-modal.
+        // 8. Window flags: visible non-text banner is touchable, non-focusable, non-touch-modal,
+        //    hardware-accelerated, and NEVER sets FLAG_LAYOUT_NO_LIMITS or FLAG_LAYOUT_IN_SCREEN.
+        boolean[] bools = new boolean[] {false, true};
+        for (boolean empty : bools) {
+            for (boolean needsFocus : bools) {
+                for (boolean paused : bools) {
+                    int flags = OverlayWindowHost.computeWindowFlags(empty, needsFocus, paused);
+                    check(
+                            (flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) == 0,
+                            "overlay window must NEVER set FLAG_LAYOUT_NO_LIMITS (poisons getWindowVisibleDisplayFrame to 200000px)"
+                                    + " [empty=" + empty + ", needsFocus=" + needsFocus + ", paused=" + paused + "]");
+                    check(
+                            (flags & WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN) == 0,
+                            "overlay TYPE_APPLICATION_PANEL must keep FLAG_LAYOUT_IN_SCREEN clear so coordinates stay parent-frame relative"
+                                    + " [empty=" + empty + ", needsFocus=" + needsFocus + ", paused=" + paused + "]");
+                    check(
+                            (flags & WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0,
+                            "overlay window must always set FLAG_NOT_TOUCH_MODAL");
+                    check(
+                            (flags & WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) != 0,
+                            "overlay window must always set FLAG_HARDWARE_ACCELERATED");
+                }
+            }
+        }
         int bannerFlags = OverlayWindowHost.computeWindowFlags(false, false, false);
-        check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) != 0,
-                "banner window must set FLAG_NOT_TOUCH_MODAL");
         check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0,
                 "non-text banner window must set FLAG_NOT_FOCUSABLE so Back/focus stay on NativeActivity");
         check((bannerFlags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0,
@@ -7506,8 +7597,31 @@ public final class OverlayPolicyTest {
             .collect();
         java_files.push(harness_path);
 
-        let javac_out = std::process::Command::new(java_home.join("bin/javac"))
-            .arg("-Xlint:all,-deprecation,-serial,-options")
+        let javac_bin = java_home.join("bin/javac");
+        let help_lint = std::process::Command::new(&javac_bin)
+            .arg("--help-lint")
+            .output()
+            .ok()
+            .map(|o| {
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+            .unwrap_or_default();
+        let mut xlint_arg = String::from("-Xlint:all,-deprecation,-removal,-serial,-options");
+        for opt in ["this-escape", "restricted"] {
+            if help_lint
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(opt))
+            {
+                xlint_arg.push_str(",-");
+                xlint_arg.push_str(opt);
+            }
+        }
+        let javac_out = std::process::Command::new(&javac_bin)
+            .arg(&xlint_arg)
             .arg("-Werror")
             .arg("-source")
             .arg("11")
