@@ -280,7 +280,10 @@ namespace Unbound.Tests
             Assert.Equal(-49f, gen.verts[0].position.x);
             s.alignByGeometry = true;
             gen.Populate("IA", s);
-            Assert.Equal(-51f, gen.verts[0].position.x);
+            // With alignByGeometry enabled, Unity 6000.0.71f1 aligns the emitted padded quad
+            // bounds directly to the rect edge (-50 for a 100-wide rect centered at pivot 0.5).
+            Assert.Equal(-50f, gen.verts[0].position.x);
+            Assert.Equal(25f, gen.verts[0].position.y);
         }
 
         [Fact]

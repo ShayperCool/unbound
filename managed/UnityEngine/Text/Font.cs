@@ -115,8 +115,9 @@ namespace UnityEngine
             {
                 float scale = fontSize / (float)Math.Max(1, source.UnitsPerEm);
                 float ascender = ascentCalculationMode == 1 ? source.Ascender : source.YMax;
+                float descender = ascentCalculationMode == 2 ? source.YMin : source.Descender;
                 m_Ascent = ascender * scale;
-                m_Descent = source.Descender * scale;
+                m_Descent = descender * scale;
                 m_LineSpacing = (source.Ascender - source.Descender + source.LineGap) * scale;
                 if (m_FontNames.Length == 0)
                     m_FontNames = new[] { string.IsNullOrEmpty(source.Family) ? familyName ?? "" : source.Family };

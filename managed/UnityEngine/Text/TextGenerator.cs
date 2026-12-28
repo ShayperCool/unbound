@@ -340,8 +340,13 @@ namespace Unbound.Runtime
             /// <summary>One past the last item (a newline belongs to its line).</summary>
             internal int End;
             internal float Width;
+            /// <summary>Width excluding trailing whitespace (for wrap and BestFit horizontal fit checks).</summary>
+            internal float ContentWidth;
             internal float GeometryMin;
             internal float GeometryMax;
+            /// <summary>Highest and lowest quad vertex Y relative to the baseline (Y-up, including atlas padding).</summary>
+            internal float GeometryTop;
+            internal float GeometryBottom;
             internal bool HasGeometry;
             internal int Size;
             /// <summary>The font's line spacing at the size, unrounded (`UILineInfo.height` truncates it).</summary>
@@ -354,10 +359,13 @@ namespace Unbound.Runtime
             /// <summary>The line spacing rounded to pixels, before the settings' line spacing.</summary>
             internal int Advance => (int)Round(Height);
 
-            /// <summary>From this line's top to the next one's.</summary>
-            internal int Step(float lineSpacing) => (int)Round(Advance * lineSpacing);
-
             internal int Body => Ascent + Descent;
+
+            internal int Leading => Advance - Body;
+
+            /// <summary>Baseline-to-baseline distance from <paramref name="previous"/> to this line.</summary>
+            internal int BaselineStepFrom(in Line previous, float lineSpacing) =>
+                (int)Round((Ascent + previous.Descent + Leading) * lineSpacing);
         }
 
         const float Epsilon = 0.001f;
@@ -437,65 +445,99 @@ namespace Unbound.Runtime
             RequestGlyphs(items, font);
             BreakLines(items, font, r, ext.x, pixelSize, layout);
 
+            float fitPad = Compat.LegacyGeneratorBoundsMeasured ? BoundsPadding : Epsilon;
             int kept = layout.Count;
             if (r.VerticalOverflow == VerticalWrapMode.Truncate)
             {
-                int used = 0;
+                int baselineDown = 0;
                 for (int i = 0; i < layout.Count; i++)
                 {
-                    if (used + layout[i].Body > ext.y + Epsilon)
+                    var line = layout[i];
+                    int nextBaseline = i == 0 ? line.Ascent : baselineDown + line.BaselineStepFrom(layout[i - 1], r.LineSpacing);
+                    if (nextBaseline + line.Descent > ext.y + fitPad)
                     {
                         kept = i;
                         break;
                     }
-                    used += layout[i].Step(r.LineSpacing);
+                    baselineDown = nextBaseline;
                 }
             }
 
             int blockHeight = 0;
             float maxWidth = 0f;
+            float blockGeomMinDown = float.PositiveInfinity;
+            float blockGeomMaxDown = float.NegativeInfinity;
+            bool blockHasGeometry = false;
+            int curBaselineDown = 0;
             for (int i = 0; i < kept; i++)
             {
-                blockHeight += i < kept - 1 ? layout[i].Step(r.LineSpacing) : layout[i].Body;
-                maxWidth = Math.Max(maxWidth, layout[i].Width);
+                var line = layout[i];
+                curBaselineDown = i == 0 ? line.Ascent : curBaselineDown + line.BaselineStepFrom(layout[i - 1], r.LineSpacing);
+                blockHeight = curBaselineDown + line.Descent;
+                maxWidth = Math.Max(maxWidth, line.Width);
+                if (r.AlignByGeometry && line.HasGeometry)
+                {
+                    float topDown = curBaselineDown - line.GeometryTop;
+                    float bottomDown = curBaselineDown - line.GeometryBottom;
+                    if (!blockHasGeometry)
+                    {
+                        blockGeomMinDown = topDown;
+                        blockGeomMaxDown = bottomDown;
+                        blockHasGeometry = true;
+                    }
+                    else
+                    {
+                        if (topDown < blockGeomMinDown) blockGeomMinDown = topDown;
+                        if (bottomDown > blockGeomMaxDown) blockGeomMaxDown = bottomDown;
+                    }
+                }
             }
 
-            // The rectangle grows out to whole pixels; lines are placed in it on whole pixels
-            // (measured: a 301 by 101 rectangle centred on the origin spans -151..151, -51..51).
-            float xMinRaw = -r.Pivot.x * ext.x, yMaxRaw = (1f - r.Pivot.y) * ext.y;
-            float xMin = Floor(xMinRaw), xMax = Ceil(xMinRaw + ext.x);
-            float yMax = Ceil(yMaxRaw), yMin = Floor(yMaxRaw - ext.y);
             float align = Horizontal(r.Anchor);
             float vertical = Vertical(r.Anchor);
-            float top0 = Floor(yMax - (yMax - yMin - blockHeight) * vertical);
-            if (Compat.LegacyGeneratorBoundsMeasured)
+            bool useMeasuredBounds = Compat.LegacyGeneratorBoundsMeasured;
+            float boundsPadding = useMeasuredBounds ? BoundsPadding : 0f;
+            float contentTopDown = r.AlignByGeometry && blockHasGeometry ? blockGeomMinDown : 0f;
+            float contentHeight = r.AlignByGeometry && blockHasGeometry ? blockGeomMaxDown - blockGeomMinDown : blockHeight;
+            float boundsWidth = useMeasuredBounds && r.UpdateBounds && r.HorizontalOverflow == HorizontalWrapMode.Overflow
+                ? maxWidth : ext.x + boundsPadding;
+            float boundsHeight = r.UpdateBounds && r.VerticalOverflow == VerticalWrapMode.Overflow
+                ? contentHeight : ext.y + boundsPadding;
+            float top0;
+            if (useMeasuredBounds)
             {
                 // The fitting rectangle keeps its margin unless updated overflow bounds replace
-                // that axis. Apply the pivot and alignment together before rounding the Y offset.
-                float boundsHeight = r.UpdateBounds && r.VerticalOverflow == VerticalWrapMode.Overflow
-                    ? blockHeight : ext.y + BoundsPadding;
-                top0 = -Round(vertical * (boundsHeight - blockHeight) - (1f - r.Pivot.y) * boundsHeight);
+                // that axis. Apply the pivot, alignment and geometry top offset together before rounding.
+                top0 = -Round(vertical * (boundsHeight - contentHeight) - (1f - r.Pivot.y) * boundsHeight - contentTopDown);
+            }
+            else
+            {
+                float yMaxRaw = (1f - r.Pivot.y) * ext.y;
+                float yMax = Ceil(yMaxRaw), yMin = Floor(yMaxRaw - ext.y);
+                top0 = Floor(yMax - (yMax - yMin - contentHeight) * vertical) + Round(contentTopDown);
             }
 
-            float lastTop = top0, lastX = Floor(xMin + (xMax - xMin) * align);
-            int advanceSum = 0;
+            float globalOffsetX = Round((align - r.Pivot.x) * boundsWidth);
+            float lastTop = top0, lastX = globalOffsetX;
+            int lineBaselineDown = 0;
             for (int li = 0; li < kept; li++)
             {
                 var line = layout[li];
-                float top = top0 - advanceSum;
-                advanceSum += line.Step(r.LineSpacing);
-                float baseline = top - line.Ascent;
-                float width = r.AlignByGeometry && line.HasGeometry ? line.GeometryMax - line.GeometryMin : line.Width;
-                float start = r.AlignByGeometry && line.HasGeometry ? line.GeometryMin : 0f;
-                float x0 = Compat.LegacyGeneratorBoundsMeasured && r.UpdateBounds && r.HorizontalOverflow == HorizontalWrapMode.Overflow
-                    ? -Round(width * align) + Round((align - r.Pivot.x) * maxWidth) - start
-                    : Floor(xMin + (xMax - xMin - width) * align) - start;
+                lineBaselineDown = li == 0 ? line.Ascent : lineBaselineDown + line.BaselineStepFrom(layout[li - 1], r.LineSpacing);
+                float top = top0 - (lineBaselineDown - line.Ascent);
+                float baseline = top0 - lineBaselineDown;
+                float lineAnchorX;
+                if (r.AlignByGeometry && line.HasGeometry)
+                    lineAnchorX = align == 0f ? line.GeometryMin : (align == 1f ? line.GeometryMax : (line.GeometryMin + line.GeometryMax) * 0.5f);
+                else
+                    lineAnchorX = line.Width * align;
+                float x0 = -Round(lineAnchorX) + globalOffsetX;
                 lines.Add(new UILineInfo
                 {
                     startCharIdx = line.Start,
                     height = (int)line.Height,
                     topY = top,
-                    leading = line.Advance - line.Body,
+                    leading = line.Leading,
                 });
                 float pen = 0f;
                 for (int i = line.Start; i < line.End; i++)
@@ -512,10 +554,9 @@ namespace Unbound.Runtime
 
             // Measured: the bounds start at the origin; along an axis the text overflows they are
             // the text's size, otherwise the generation extents.
-            float boundsPadding = Compat.LegacyGeneratorBoundsMeasured ? BoundsPadding : 0f;
             extents = r.UpdateBounds
                 ? new Rect(0f, 0f, r.HorizontalOverflow == HorizontalWrapMode.Overflow ? maxWidth : ext.x + boundsPadding,
-                    r.VerticalOverflow == VerticalWrapMode.Overflow ? blockHeight : ext.y + boundsPadding)
+                    r.VerticalOverflow == VerticalWrapMode.Overflow ? contentHeight : ext.y + boundsPadding)
                 : new Rect(0f, 0f, ext.x + boundsPadding, ext.y + boundsPadding);
         }
 
@@ -702,13 +743,18 @@ namespace Unbound.Runtime
         static bool Fits(List<Line> lines, Request r, Vector2 ext)
         {
             if (s_BrokeWord) return false;
+            float pad = Compat.LegacyGeneratorBoundsMeasured ? BoundsPadding : Epsilon;
+            int baselineDown = 0;
             int height = 0;
             for (int i = 0; i < lines.Count; i++)
             {
-                height += i < lines.Count - 1 ? lines[i].Step(r.LineSpacing) : lines[i].Body;
-                if (r.HorizontalOverflow == HorizontalWrapMode.Wrap && lines[i].Width > ext.x + Epsilon) return false;
+                var line = lines[i];
+                if (r.HorizontalOverflow == HorizontalWrapMode.Wrap && line.ContentWidth > ext.x + pad)
+                    return false;
+                baselineDown = i == 0 ? line.Ascent : baselineDown + line.BaselineStepFrom(lines[i - 1], r.LineSpacing);
+                height = baselineDown + line.Descent;
             }
-            return r.VerticalOverflow == VerticalWrapMode.Overflow || height <= ext.y + Epsilon;
+            return r.VerticalOverflow == VerticalWrapMode.Overflow || height <= ext.y + pad;
         }
 
         static bool IsSpace(int c) => c < 0x10000 && char.IsWhiteSpace((char)c);
@@ -802,6 +848,7 @@ namespace Unbound.Runtime
             s_BrokeWord = false;
             lines.Clear();
             bool wrap = r.HorizontalOverflow == HorizontalWrapMode.Wrap;
+            float wrapPad = Compat.LegacyGeneratorBoundsMeasured ? BoundsPadding : Epsilon;
             int start = 0;
             float pen = 0f;
             int lastSpace = -1;
@@ -826,7 +873,7 @@ namespace Unbound.Runtime
                     continue;
                 }
                 bool space = item.Kind == Kind.Glyph && IsSpace(item.Codepoint);
-                if (wrap && !space && hasContent && pen + item.Advance > width + Epsilon)
+                if (wrap && !space && hasContent && pen + item.Advance > width + wrapPad)
                 {
                     int next = lastSpace >= start ? lastSpace + 1 : i;
                     if (lastSpace < start) s_BrokeWord = true;
@@ -848,44 +895,57 @@ namespace Unbound.Runtime
 
         static Line MakeLine(Span<Item> items, Font font, int start, int end, bool wrapped, int basePixelSize)
         {
-            var line = new Line { Start = start, End = end, Size = 0 };
-            float pen = 0f, width = 0f;
+            var line = new Line { Start = start, End = end, Size = basePixelSize };
+            int atlasPad = font.m_Source != null ? font.Atlas.Padding : 0;
+            float pen = 0f, contentWidth = 0f;
+            bool hasContentItem = false;
             for (int i = start; i < end; i++)
             {
                 var item = items[i];
                 if (item.Kind == Kind.Glyph || item.Kind == Kind.Quad)
                 {
+                    hasContentItem = true;
                     line.Size = Math.Max(line.Size, item.PixelSize);
                     if (item.Visible)
                     {
-                        float min = pen + item.MinX, max = pen + item.MaxX;
+                        int itemPad = item.Kind == Kind.Glyph && item.Glyph != null ? atlasPad : 0;
+                        float minX = pen + item.MinX - itemPad, maxX = pen + item.MaxX + itemPad;
+                        float minY = item.MinY - itemPad, maxY = item.MaxY + itemPad;
                         if (!line.HasGeometry)
                         {
-                            line.GeometryMin = min;
-                            line.GeometryMax = max;
+                            line.GeometryMin = minX;
+                            line.GeometryMax = maxX;
+                            line.GeometryBottom = minY;
+                            line.GeometryTop = maxY;
                             line.HasGeometry = true;
                         }
                         else
                         {
-                            line.GeometryMin = Math.Min(line.GeometryMin, min);
-                            line.GeometryMax = Math.Max(line.GeometryMax, max);
+                            if (minX < line.GeometryMin) line.GeometryMin = minX;
+                            if (maxX > line.GeometryMax) line.GeometryMax = maxX;
+                            if (minY < line.GeometryBottom) line.GeometryBottom = minY;
+                            if (maxY > line.GeometryTop) line.GeometryTop = maxY;
                         }
                     }
                     pen += item.Advance;
-                    // A wrapped line does not count the spaces it was broken at.
-                    if (!wrapped || item.Kind == Kind.Quad || !IsSpace(item.Codepoint)) width = pen;
+                    // Trailing spaces do not count toward wrapped width or horizontal BestFit overflow.
+                    if (item.Kind == Kind.Quad || !IsSpace(item.Codepoint)) contentWidth = pen;
                 }
             }
-            if (line.Size == 0)
+            if (!hasContentItem)
             {
-                // An empty line has the size in effect where it starts (or where the text ends).
+                // An empty line inherits the active size tag in effect where it starts, floored at basePixelSize.
                 int at = Math.Min(start, items.Length - 1);
-                line.Size = at >= 0 && items[at].PixelSize > 0 ? items[at].PixelSize : basePixelSize;
+                if (at >= 0 && items[at].PixelSize > 0)
+                    line.Size = Math.Max(line.Size, items[at].PixelSize);
             }
-            line.Width = width;
+            line.Width = wrapped ? contentWidth : pen;
+            line.ContentWidth = contentWidth;
             line.Height = font.LineSpacingAt(line.Size);
             line.Ascent = (int)Round(font.AscentAt(line.Size));
-            line.Descent = (int)Round(-font.DescentAt(line.Size));
+            // Round the signed (negative) descent with Floor(v + 0.5) before negating to a positive depth,
+            // so half-integer descents (e.g. -12.5 -> -12 -> depth 12) match Unity 6000.0.71f1.
+            line.Descent = -(int)Round(font.DescentAt(line.Size));
             return line;
         }
 
