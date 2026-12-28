@@ -35,6 +35,9 @@ namespace Unbound.Runtime
             file.Path = path;
             file.Guid = guid;
             int docCount = documents.Count;
+            HashSet<long> prunedControllerDocs = ProjectInfo.IsStandalonePlayer && kind == Kind.Asset && docCount > 1
+                ? FindOrphanedControllerDocuments(documents, guid)
+                : null;
             if (file.Objects.Count == 0 && docCount > 4) file.Objects.EnsureCapacity(docCount);
             var gameObjects = new Dictionary<long, (GameObject Go, YDocument Doc)>(docCount > 16 ? docCount / 4 : 0);
             var components = new List<(Component Component, YDocument Doc)>(docCount > 16 ? docCount / 2 : 0);
@@ -86,6 +89,7 @@ namespace Unbound.Runtime
                 foreach (var doc in creation)
                 {
                     if (doc.Stripped || doc.ClassId == EngineTypes.GameObjectId) continue;
+                    if (prunedControllerDocs != null && prunedControllerDocs.Contains(doc.FileId)) continue;
                     ClassCoverage.Note(doc, path);
                     if (doc.ClassId == EngineTypes.PrefabInstanceId) continue;
                     if (doc.ClassId == 1660057539) { sceneRoots = doc; continue; } // SceneRoots
@@ -251,11 +255,14 @@ namespace Unbound.Runtime
 
             // Data.
             YamlReader reader = null;
-            foreach (var (go, doc) in gameObjects.Values)
+            if (!ProjectInfo.IsStandalonePlayer)
             {
-                var iconRef = doc.Body.Ref("m_Icon");
-                if (!iconRef.IsNull)
-                    go.m_Icon = file.Resolve(iconRef, typeof(Texture2D)) as Texture2D;
+                foreach (var (go, doc) in gameObjects.Values)
+                {
+                    var iconRef = doc.Body.Ref("m_Icon");
+                    if (!iconRef.IsNull)
+                        go.m_Icon = file.Resolve(iconRef, typeof(Texture2D)) as Texture2D;
+                }
             }
             for (int i = 0; i < components.Count; i++)
             {
@@ -987,6 +994,135 @@ namespace Unbound.Runtime
                 foreach (var root in file.Roots)
                     if (seen.Add(root)) ordered.Add(root);
                 file.SceneRoots = ordered;
+            }
+        }
+
+        static bool IsAnimatorGraphNodeClass(int classId) =>
+            classId is 206 or 1101 or 1102 or 1107 or 1109;
+
+        /// <summary>Returns the fileIDs of unreachable Editor animator graph sub-documents
+        /// (<c>BlendTree</c> 206, <c>AnimatorStateTransition</c> 1101, <c>AnimatorState</c> 1102,
+        /// <c>AnimatorStateMachine</c> 1107, <c>AnimatorTransition</c> 1109, and orphaned
+        /// <c>StateMachineBehaviour</c> <c>MonoBehaviour</c> 114 docs referenced only by pruned
+        /// graph nodes) inside a source-form <c>.controller</c> asset.</summary>
+        static HashSet<long> FindOrphanedControllerDocuments(List<YDocument> documents, string fileGuid)
+        {
+            bool hasSourceController = false;
+            bool hasGraphNode = false;
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var d = documents[i];
+                if (d.Stripped) continue;
+                if (d.ClassId == 91 && d.Body.Get("m_Controller") == null)
+                    hasSourceController = true;
+                else if (IsAnimatorGraphNodeClass(d.ClassId))
+                    hasGraphNode = true;
+            }
+            if (!hasSourceController || !hasGraphNode) return null;
+
+            var idToIdx = new Dictionary<long, int>(documents.Count);
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var d = documents[i];
+                if (!d.Stripped) idToIdx.TryAdd(d.FileId, i);
+            }
+
+            var reachable = new bool[documents.Count];
+            var stack = new Stack<int>(documents.Count);
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var d = documents[i];
+                if (d.Stripped) continue;
+                if (!IsAnimatorGraphNodeClass(d.ClassId) && d.ClassId != EngineTypes.MonoBehaviourId)
+                {
+                    reachable[i] = true;
+                    stack.Push(i);
+                }
+            }
+
+            var refs = new List<long>();
+            while (stack.Count > 0)
+            {
+                int idx = stack.Pop();
+                refs.Clear();
+                CollectLocalFileIds(documents[idx].Body, fileGuid, refs);
+                for (int r = 0; r < refs.Count; r++)
+                {
+                    if (idToIdx.TryGetValue(refs[r], out int target) && !reachable[target])
+                    {
+                        reachable[target] = true;
+                        stack.Push(target);
+                    }
+                }
+            }
+
+            var ownedByOrphanGraph = new bool[documents.Count];
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var d = documents[i];
+                if (d.Stripped || reachable[i] || !IsAnimatorGraphNodeClass(d.ClassId)) continue;
+                refs.Clear();
+                CollectLocalFileIds(d.Body, fileGuid, refs);
+                for (int r = 0; r < refs.Count; r++)
+                {
+                    if (idToIdx.TryGetValue(refs[r], out int target)
+                        && documents[target].ClassId == EngineTypes.MonoBehaviourId)
+                    {
+                        ownedByOrphanGraph[target] = true;
+                    }
+                }
+            }
+
+            HashSet<long> pruned = null;
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var d = documents[i];
+                if (d.Stripped || reachable[i]) continue;
+                if (IsAnimatorGraphNodeClass(d.ClassId)
+                    || (d.ClassId == EngineTypes.MonoBehaviourId && ownedByOrphanGraph[i]))
+                {
+                    (pruned ??= new HashSet<long>()).Add(d.FileId);
+                }
+            }
+            return pruned;
+        }
+
+        static void CollectLocalFileIds(YNode node, string fileGuid, List<long> outIds)
+        {
+            if (node == null) return;
+            if (node.Kind == YKind.Map)
+            {
+                var keys = node.Keys;
+                var values = node.Values;
+                long fid = 0;
+                bool hasExternalGuid = false;
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    string k = keys[i];
+                    if (k == "fileID")
+                    {
+                        fid = values[i].AsLong(0);
+                    }
+                    else if (k == "guid")
+                    {
+                        string g = values[i].AsString();
+                        if (!string.IsNullOrEmpty(g)
+                            && (string.IsNullOrEmpty(fileGuid) || !string.Equals(g, fileGuid, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            hasExternalGuid = true;
+                        }
+                    }
+                }
+                if (fid != 0 && !hasExternalGuid)
+                    outIds.Add(fid);
+                for (int i = 0; i < values.Length; i++)
+                    CollectLocalFileIds(values[i], fileGuid, outIds);
+            }
+            else if (node.Kind == YKind.Seq)
+            {
+                var items = node.Items;
+                for (int i = 0; i < items.Length; i++)
+                    CollectLocalFileIds(items[i], fileGuid, outIds);
             }
         }
     }

@@ -378,8 +378,62 @@ fn meta_may_have_external_guids(asset: &unbound_project::assetdb::Asset) -> bool
     )
 }
 
+fn collect_external_guids_from_value(val: &unbound_yaml::Value, out: &mut Vec<Guid>) {
+    match val {
+        unbound_yaml::Value::Map(map) => {
+            for (k, v) in &map.0 {
+                if k == "guid"
+                    && let Some(s) = v.as_str()
+                    && let Some(g) = Guid::parse(s)
+                    && !g.is_zero()
+                {
+                    out.push(g);
+                } else {
+                    collect_external_guids_from_value(v, out);
+                }
+            }
+        }
+        unbound_yaml::Value::Seq(items) => {
+            for item in items {
+                collect_external_guids_from_value(item, out);
+            }
+        }
+        unbound_yaml::Value::Scalar(s) if s.len() >= 37 => {
+            scan_guid_references(s.as_bytes(), out);
+        }
+        _ => {}
+    }
+}
+
+fn scan_controller_reachable_guids(
+    bytes: &[u8],
+    self_guid: Option<Guid>,
+    found_guids: &mut Vec<Guid>,
+) -> bool {
+    let Ok(raw_text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let Ok(mut docs) = unbound_yaml::parse_documents(text) else {
+        return false;
+    };
+    if docs.is_empty() {
+        return false;
+    }
+    let self_guid_str = self_guid.map(|g| g.to_string());
+    unbound_scene::prune_orphaned_controller_documents_with_guid(
+        &mut docs,
+        self_guid_str.as_deref(),
+    );
+    for doc in &docs {
+        collect_external_guids_from_value(&doc.body, found_guids);
+    }
+    true
+}
+
 fn scan_asset_file_guids(
     path: &Path,
+    self_guid: Option<Guid>,
     needs_meta_scan: bool,
     meta_buf: &mut OsString,
     read_buf: &mut Vec<u8>,
@@ -396,14 +450,26 @@ fn scan_asset_file_guids(
         }
     }
     if should_scan_body_for_guids(path) && read_file_into(path, read_buf) {
+        let is_binary =
+            unbound_bundle::serialized::looks_like_binary_header(read_buf, read_buf.len() as u64);
+        let is_controller = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("controller"));
+        // For YAML `.controller` files, prune orphaned/unreachable BlendTrees and AnimatorStates
+        // before scanning GUIDs so dead sub-assets do not pull unused clips into packed builds.
+        if is_controller
+            && !is_binary
+            && scan_controller_reachable_guids(read_buf, self_guid, found_guids)
+        {
+            return;
+        }
         scan_guid_references(read_buf, found_guids);
         // Binary Unity SerializedFile assets (e.g. `LightingData.asset`) store external asset
         // GUIDs in their binary externals table rather than YAML `guid:` text; walk them so
         // baked lightmaps, reflection probe cubemaps, and external LightProbes are discovered
         // and packed for standalone/mobile builds.
-        if unbound_bundle::serialized::looks_like_binary_header(read_buf, read_buf.len() as u64)
-            && let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(read_buf)
-        {
+        if is_binary && let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(read_buf) {
             for ext in &sf.externals {
                 if let Some(guid) = Guid::parse(&ext.guid_hex())
                     && !guid.is_zero()
@@ -826,8 +892,17 @@ pub fn discover_mobile_assets_with_scenes(
                     || (OsString::with_capacity(256), Vec::with_capacity(64 * 1024)),
                     |(meta_buf, read_buf), p| {
                         let mut local = Vec::new();
-                        let needs_meta_scan = meta_lookup.get(p).is_some_and(|&(_, m)| m);
-                        scan_asset_file_guids(p, needs_meta_scan, meta_buf, read_buf, &mut local);
+                        let (self_guid, needs_meta_scan) = meta_lookup
+                            .get(p)
+                            .map_or((None, false), |&(g, m)| (Some(g), m));
+                        scan_asset_file_guids(
+                            p,
+                            self_guid,
+                            needs_meta_scan,
+                            meta_buf,
+                            read_buf,
+                            &mut local,
+                        );
                         local
                     },
                 )
@@ -849,9 +924,12 @@ pub fn discover_mobile_assets_with_scenes(
 
         for p in &frontier {
             seq_guids.clear();
-            let needs_meta_scan = path_meta_info.get(p).is_some_and(|&(_, m)| m);
+            let (self_guid, needs_meta_scan) = path_meta_info
+                .get(p)
+                .map_or((None, false), |&(g, m)| (Some(g), m));
             scan_asset_file_guids(
                 p,
+                self_guid,
                 needs_meta_scan,
                 &mut seq_meta_buf,
                 &mut seq_read_buf,
@@ -1048,6 +1126,177 @@ mod tests {
         assert!(
             !reachable.contains(&assets_canon.join("Unreferenced.png")),
             "control: unreferenced texture must not be marked reachable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controller_discovery_includes_reachable_blendtree_and_override_clips_and_excludes_orphans() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_controller_orphans_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let scene_guid = "11000000000000000000000000000001";
+        let controller_guid = "22000000000000000000000000000002";
+        let override_guid = "33000000000000000000000000000003";
+        let reachable_fbx_guid = "44000000000000000000000000000004";
+        let override_fbx_guid = "55000000000000000000000000000005";
+        let orphan_fbx_guid = "66000000000000000000000000000006";
+        let selfref_fbx_guid = "77000000000000000000000000000007";
+        let smb_scalar_asset_guid = "88000000000000000000000000000008";
+
+        let write_asset = |rel: &str, guid: &str, body: &[u8]| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        write_asset(
+            "Main.unity",
+            scene_guid,
+            format!("m_Controller: {{fileID: 22100000, guid: {override_guid}, type: 2}}\n")
+                .as_bytes(),
+        );
+        write_asset(
+            "Variant.overrideController",
+            override_guid,
+            format!(
+                concat!(
+                    "%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!221 &22100000\n",
+                    "AnimatorOverrideController:\n",
+                    "  m_Controller: {{fileID: 9100000, guid: {controller_guid}, type: 2}}\n",
+                    "  m_Clips:\n",
+                    "  - m_OriginalClip: {{fileID: 7400000, guid: 99000000000000000000000000000009, type: 3}}\n",
+                    "    m_OverrideClip: {{fileID: 7400002, guid: {override_fbx_guid}, type: 3}}\n",
+                ),
+                controller_guid = controller_guid,
+                override_fbx_guid = override_fbx_guid,
+            )
+            .as_bytes(),
+        );
+        write_asset(
+            "Hero.controller",
+            controller_guid,
+            format!(
+                concat!(
+                    "\u{feff}%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!91 &9100000\n",
+                    "AnimatorController:\n",
+                    "  m_Name: Hero\n",
+                    "  m_AnimatorLayers:\n",
+                    "  - m_Name: Base Layer\n",
+                    "    m_StateMachine: {{fileID: 100}}\n",
+                    "--- !u!1107 &100\n",
+                    "AnimatorStateMachine:\n",
+                    "  m_ChildStates:\n",
+                    "  - m_State: {{fileID: 101}}\n",
+                    "--- !u!1102 &101\n",
+                    "AnimatorState:\n",
+                    "  m_Name: Move\n",
+                    "  m_Motion: {{fileID: 200}}\n",
+                    "  m_StateMachineBehaviours:\n",
+                    "  - {{fileID: 400}}\n",
+                    "--- !u!206 &200\n",
+                    "BlendTree:\n",
+                    "  m_Name: OuterBT\n",
+                    "  m_Childs:\n",
+                    "  - m_Motion: {{fileID: 201}}\n",
+                    "  - m_Motion: {{fileID: 202, guid: {controller_guid}, type: 2}}\n",
+                    "--- !u!206 &201\n",
+                    "BlendTree:\n",
+                    "  m_Name: InnerBT\n",
+                    "  m_Childs:\n",
+                    "  - m_Motion: {{fileID: 7400000, guid: {reachable_fbx_guid}, type: 3}}\n",
+                    "--- !u!206 &202\n",
+                    "BlendTree:\n",
+                    "  m_Name: SelfGuidBT\n",
+                    "  m_Childs:\n",
+                    "  - m_Motion: {{fileID: 7400000, guid: {selfref_fbx_guid}, type: 3}}\n",
+                    "--- !u!114 &400\n",
+                    "MonoBehaviour:\n",
+                    "  m_CustomNote: \"url(project://database/Assets/Extra.asset?guid={smb_scalar_asset_guid})\"\n",
+                    "--- !u!206 &999\n",
+                    "BlendTree:\n",
+                    "  m_Name: OrphanBT\n",
+                    "  m_Childs:\n",
+                    "  - m_Motion: {{fileID: 7400000, guid: {orphan_fbx_guid}, type: 3}}\n",
+                ),
+                controller_guid = controller_guid,
+                reachable_fbx_guid = reachable_fbx_guid,
+                selfref_fbx_guid = selfref_fbx_guid,
+                smb_scalar_asset_guid = smb_scalar_asset_guid,
+                orphan_fbx_guid = orphan_fbx_guid,
+            )
+            .as_bytes(),
+        );
+        write_asset("HeroClips.fbx", reachable_fbx_guid, b"fbx-reachable");
+        write_asset("OverrideClips.fbx", override_fbx_guid, b"fbx-override");
+        write_asset("SelfRefClips.fbx", selfref_fbx_guid, b"fbx-selfref");
+        write_asset("Extra.asset", smb_scalar_asset_guid, b"extra");
+        write_asset("OrphanClips.fbx", orphan_fbx_guid, b"fbx-orphan");
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &asset_db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: false,
+                seed_streaming_assets: false,
+                seed_project_settings: false,
+            },
+        );
+        let reachable = discovered.reachable_files.as_ref().unwrap();
+        let assets_canon = project.root.join("Assets");
+        assert!(
+            reachable.contains(&assets_canon.join("HeroClips.fbx")),
+            "reachable nested BlendTree FBX clip must be discovered"
+        );
+        assert!(
+            reachable.contains(&assets_canon.join("OverrideClips.fbx")),
+            "AnimatorOverrideController override FBX clip must be discovered"
+        );
+        assert!(
+            reachable.contains(&assets_canon.join("SelfRefClips.fbx")),
+            "self-GUID BlendTree FBX clip must be preserved and discovered"
+        );
+        assert!(
+            reachable.contains(&assets_canon.join("Extra.asset")),
+            "scalar-embedded guid= inside reachable StateMachineBehaviour must be discovered"
+        );
+        assert!(
+            !reachable.contains(&assets_canon.join("OrphanClips.fbx")),
+            "orphaned BlendTree FBX clip must not be pulled into packed builds"
         );
         let _ = fs::remove_dir_all(&dir);
     }

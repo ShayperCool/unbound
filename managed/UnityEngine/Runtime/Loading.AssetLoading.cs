@@ -58,8 +58,17 @@ namespace Unbound.Runtime
                 if (file.Objects.TryGetValue(fileId, out obj)) return Reloaded(obj);
             }
             // On standalone Android player, ScriptedImporter assets (e.g. custom text/cert
-            // extensions) are packed without Editor ScriptedImporter fileIDs.
-            if (ProjectInfo.IsAndroidPlayer && file.MainObject != null
+            // extensions) are packed without Editor ScriptedImporter fileIDs. Restrict the
+            // fallback to single-object non-multi-sub-asset files so missing fileIDs on
+            // models, prefabs, controllers, textures, or clip/mesh/material/sprite assets
+            // resolve to null instead of silently substituting MainObject.
+            if (ProjectInfo.IsAndroidPlayer
+                && file.Objects.Count == 1
+                && file.MainObject != null
+                && !(file.MainObject is GameObject || file.MainObject is Component
+                    || file.MainObject is Motion || file.MainObject is Mesh
+                    || file.MainObject is Material || file.MainObject is Sprite
+                    || file.MainObject is Texture || file.MainObject is RuntimeAnimatorController)
                 && (expected == null || expected.IsInstanceOfType(file.MainObject)))
                 return Reloaded(file.MainObject);
             return null;

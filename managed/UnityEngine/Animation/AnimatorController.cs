@@ -486,30 +486,29 @@ namespace Unbound.Runtime
         internal readonly List<(AnimatorStateData State, List<StateMachineBehaviour> Behaviours)> SyncedBehaviours = new List<(AnimatorStateData, List<StateMachineBehaviour>)>();
     }
 
-    /// <summary>A motion a controller or Animation component names that could not be loaded (a clip
-    /// inside a model file, a missing asset): reported once, the state plays nothing.</summary>
+    /// <summary>A motion a controller or Animation component names that could not be loaded:
+    /// reported once when the target asset exists but lacks the requested clip, and silently
+    /// resolved to null when the referenced asset GUID does not exist (matching Unity player
+    /// and Editor behavior for deleted/missing motion references).</summary>
     internal static class MissingMotion
     {
         static readonly HashSet<string> s_Reported = new HashSet<string>();
 
+        internal static void ResetReported()
+        {
+            lock (s_Reported) s_Reported.Clear();
+        }
+
         internal static void Report(ObjectRef reference, string user)
         {
+            if (string.IsNullOrEmpty(reference.Guid)) return;
             var key = $"{reference.Guid}:{reference.FileId}";
             lock (s_Reported)
             {
                 if (!s_Reported.Add(key)) return;
             }
-            string why = "";
-            try
-            {
-                var info = AssetDatabaseRuntime.Info(reference.Guid);
-                why = info == null ? " (no such asset)" : $" ({info.Path} has no such clip)";
-            }
-            catch (Exception)
-            {
-                why = " (no such asset)";
-            }
-            Debug.LogWarning($"Unbound: the animation clip {{fileID: {reference.FileId}, guid: {reference.Guid}}} used by {user} could not be loaded{why}; it plays nothing.");
+            if (!AssetDatabaseRuntime.TryInfo(reference.Guid, out var info) || info == null) return;
+            Debug.LogWarning($"Unbound: the animation clip {{fileID: {reference.FileId}, guid: {reference.Guid}}} used by {user} could not be loaded ({info.Path} has no such clip); it plays nothing.");
         }
     }
 }

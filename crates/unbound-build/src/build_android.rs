@@ -5690,8 +5690,8 @@ fn bake_android_yaml_documents_incremental_inner(
         .map(|phase| match phase {
             ScenePhase1::Done(done) => done,
             ScenePhase1::Pending(mut p) => {
-                let class_ids = collect_doc_class_ids(&p.docs);
                 unbound_scene::strip_standalone_editor_fields(&mut p.docs);
+                let class_ids = collect_doc_class_ids(&p.docs);
                 let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
                     unbound_scene::encode_documents(&p.docs),
                 ) else {
@@ -5761,13 +5761,13 @@ fn bake_android_yaml_documents_incremental_inner(
         .map(|phase| match phase {
             AssetPhase1::Done(done) => done,
             AssetPhase1::Pending(mut p) => {
-                let class_ids = collect_doc_class_ids(&p.docs);
                 let (prefab_root_id, prefab_root_name) = if p.kind == "prefab" {
                     extract_prefab_root_info(&p.unity_path, &p.docs)
                 } else {
                     (0, None)
                 };
-                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
+                unbound_scene::strip_standalone_editor_fields_with_guid(&mut p.docs, Some(&p.guid));
+                let class_ids = collect_doc_class_ids(&p.docs);
                 let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
                     unbound_scene::encode_documents(&p.docs),
                 ) else {

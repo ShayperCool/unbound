@@ -382,11 +382,152 @@ fn is_null_object_ref(val: &Value) -> bool {
     }
 }
 
+const GAME_OBJECT_CLASS_ID: i32 = 1;
+const ANIMATOR_CONTROLLER_CLASS_ID: i32 = 91;
+const MONO_BEHAVIOUR_CLASS_ID: i32 = 114;
+const PREFAB_INSTANCE_CLASS_ID: i32 = 1001;
+
+#[inline]
+fn is_animator_graph_node_class(class_id: i32) -> bool {
+    matches!(class_id, 206 | 1101 | 1102 | 1107 | 1109)
+}
+
+fn collect_local_file_ids(val: &Value, self_guid: Option<&str>, out: &mut Vec<i64>) {
+    match val {
+        Value::Map(map) => {
+            let is_local_guid = match map.get("guid").and_then(Value::as_str) {
+                None | Some("") => true,
+                Some(g) => self_guid.is_some_and(|sg| g.eq_ignore_ascii_case(sg)),
+            };
+            if let Some(fid) = map.get("fileID").and_then(Value::as_i64)
+                && fid != 0
+                && is_local_guid
+            {
+                out.push(fid);
+            }
+            for (_, v) in &map.0 {
+                collect_local_file_ids(v, self_guid, out);
+            }
+        }
+        Value::Seq(items) => {
+            for item in items {
+                collect_local_file_ids(item, self_guid, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Prunes unreachable Editor animator graph sub-documents (`BlendTree` 206,
+/// `AnimatorStateTransition` 1101, `AnimatorState` 1102, `AnimatorStateMachine` 1107,
+/// `AnimatorTransition` 1109, plus orphaned `StateMachineBehaviour` `MonoBehaviour` 114 docs
+/// referenced only by pruned graph nodes) from source-form `.controller` document lists.
+///
+/// Unity's Animator editor often leaves detached/historical `BlendTree` and `AnimatorState`
+/// sub-assets inside `.controller` YAML files after edits. Pruning them for standalone player
+/// builds and dependency discovery prevents dead blend trees from inflating packed builds,
+/// pulling in unreferenced model clips, or running unnecessary runtime loads.
+///
+/// Non-graph sub-assets (such as embedded `AnimationClip` 74, `AvatarMask` 319, or standalone
+/// `ScriptableObject` 114 sub-assets not owned by pruned graph nodes) are always preserved.
+pub fn prune_orphaned_controller_documents(docs: &mut Vec<Document>) {
+    prune_orphaned_controller_documents_with_guid(docs, None);
+}
+
+/// Like [`prune_orphaned_controller_documents`], additionally treating PPtrs whose `guid`
+/// matches `self_guid` (ASCII case-insensitive) as local references within the `.controller`.
+pub fn prune_orphaned_controller_documents_with_guid(
+    docs: &mut Vec<Document>,
+    self_guid: Option<&str>,
+) {
+    let has_source_controller = docs.iter().any(|d| {
+        !d.stripped
+            && d.class_id == ANIMATOR_CONTROLLER_CLASS_ID
+            && d.body.get("m_Controller").is_none()
+    });
+    if !has_source_controller || docs.len() <= 1 {
+        return;
+    }
+
+    let mut id_to_idx: FxHashMap<i64, usize> =
+        FxHashMap::with_capacity_and_hasher(docs.len(), Default::default());
+    for (idx, doc) in docs.iter().enumerate() {
+        if !doc.stripped {
+            id_to_idx.entry(doc.file_id).or_insert(idx);
+        }
+    }
+
+    let mut reachable = vec![false; docs.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(docs.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        if doc.stripped {
+            continue;
+        }
+        if !is_animator_graph_node_class(doc.class_id) && doc.class_id != MONO_BEHAVIOUR_CLASS_ID {
+            reachable[idx] = true;
+            stack.push(idx);
+        }
+    }
+
+    let mut refs_buf: Vec<i64> = Vec::new();
+    while let Some(idx) = stack.pop() {
+        refs_buf.clear();
+        collect_local_file_ids(&docs[idx].body, self_guid, &mut refs_buf);
+        for &fid in &refs_buf {
+            if let Some(&target) = id_to_idx.get(&fid)
+                && !reachable[target]
+            {
+                reachable[target] = true;
+                stack.push(target);
+            }
+        }
+    }
+
+    // Track `MonoBehaviour` (114) documents referenced by unreachable animator graph nodes so we
+    // prune orphaned `StateMachineBehaviour`s without touching unrelated standalone sub-assets.
+    let mut owned_by_orphan_graph = vec![false; docs.len()];
+    for (idx, doc) in docs.iter().enumerate() {
+        if doc.stripped || reachable[idx] || !is_animator_graph_node_class(doc.class_id) {
+            continue;
+        }
+        refs_buf.clear();
+        collect_local_file_ids(&doc.body, self_guid, &mut refs_buf);
+        for &fid in &refs_buf {
+            if let Some(&target) = id_to_idx.get(&fid)
+                && docs[target].class_id == MONO_BEHAVIOUR_CLASS_ID
+            {
+                owned_by_orphan_graph[target] = true;
+            }
+        }
+    }
+
+    let mut keep_idx = 0usize;
+    docs.retain(|doc| {
+        let i = keep_idx;
+        keep_idx += 1;
+        if doc.stripped || reachable[i] {
+            return true;
+        }
+        if is_animator_graph_node_class(doc.class_id) {
+            return false;
+        }
+        if doc.class_id == MONO_BEHAVIOUR_CLASS_ID && owned_by_orphan_graph[i] {
+            return false;
+        }
+        true
+    });
+}
+
 /// Strips provably unused editor-only metadata from already-flattened documents before encoding
 /// standalone runtime `.udoc` payloads (called AFTER `OnValidate()` in Android/iOS/Desktop
 /// builders).
 ///
 /// Preserves every field read by the runtime:
+/// - In source-form `.controller` assets (`class_id == 91`): prunes orphaned/unreachable Editor
+///   animator graph sub-documents (`BlendTree`, `AnimatorState`, `AnimatorStateMachine`,
+///   transitions, and their orphaned `StateMachineBehaviour`s).
+/// - On `GameObject` (`class_id == 1`): drops Editor-only `m_Icon` gizmo references (matching
+///   Unity player builds, where `GameObject.m_Icon` is never serialized or resolved at runtime).
 /// - On `PrefabInstance` (`class_id == 1001`): keeps `m_SourcePrefab`,
 ///   `m_UnboundMissingPrefabName`, and `m_UnboundMissingPrefabRoot` (needed for scene creation
 ///   ordering and missing-prefab diagnostics), dropping already-applied `m_Modification` trees
@@ -395,8 +536,14 @@ fn is_null_object_ref(val: &Value) -> bool {
 ///   `m_EditorClassIdentifier` (never read anywhere at runtime), plus default-zero
 ///   `m_ObjectHideFlags: 0`, `m_PrefabInstance: {fileID: 0}`, and
 ///   `m_CorrespondingSourceObject: {fileID: 0}` (preserving all non-zero values).
-pub fn strip_standalone_editor_fields(docs: &mut [Document]) {
-    const PREFAB_INSTANCE_CLASS_ID: i32 = 1001;
+pub fn strip_standalone_editor_fields(docs: &mut Vec<Document>) {
+    strip_standalone_editor_fields_with_guid(docs, None);
+}
+
+/// Like [`strip_standalone_editor_fields`], passing the asset's own GUID so `.controller`
+/// pruning treats self-GUID PPtrs (`{fileID: X, guid: <self_guid>}`) as local references.
+pub fn strip_standalone_editor_fields_with_guid(docs: &mut Vec<Document>, self_guid: Option<&str>) {
+    prune_orphaned_controller_documents_with_guid(docs, self_guid);
     for doc in docs.iter_mut() {
         if doc.stripped {
             continue;
@@ -413,8 +560,10 @@ pub fn strip_standalone_editor_fields(docs: &mut [Document]) {
             });
             continue;
         }
+        let is_game_object = doc.class_id == GAME_OBJECT_CLASS_ID;
         map.0.retain(|(k, v)| match k.as_str() {
             "m_PrefabAsset" | "m_EditorHideFlags" | "m_EditorClassIdentifier" => false,
+            "m_Icon" if is_game_object => false,
             "m_ObjectHideFlags" => !matches!(v, Value::Scalar(s) if s == "0"),
             "m_PrefabInstance" | "m_CorrespondingSourceObject" => !is_null_object_ref(v),
             _ => true,
@@ -2826,6 +2975,390 @@ mod tests {
             Some(400000)
         );
         assert!(docs[2].body.get("m_PrefabAsset").is_none());
+    }
+
+    #[test]
+    fn strip_standalone_editor_fields_drops_gameobject_icon_and_keeps_monobehaviour_icon() {
+        let mut docs = vec![
+            Document {
+                class_id: 1,
+                file_id: 100,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("Marker".into())),
+                    (
+                        "m_Icon".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("4422084297763085224".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("0000000000000000d000000000000000".into()),
+                            ),
+                            ("type".into(), Value::Scalar("0".into())),
+                        ])),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 114,
+                file_id: 200,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Enabled".into(), Value::Scalar("1".into())),
+                    (
+                        "m_Icon".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("2800000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("11111111111111111111111111111111".into()),
+                            ),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                ])),
+            },
+        ];
+
+        strip_standalone_editor_fields(&mut docs);
+
+        assert!(
+            docs[0].body.get("m_Icon").is_none(),
+            "GameObject.m_Icon is Editor-only and must be stripped for standalone builds"
+        );
+        assert_eq!(
+            docs[1]
+                .body
+                .get("m_Icon")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(2800000),
+            "control: user MonoBehaviour.m_Icon serialized field must be preserved"
+        );
+    }
+
+    #[test]
+    fn prune_orphaned_controller_documents_removes_dead_graph_nodes_and_keeps_reachable_and_non_graph_subassets()
+     {
+        let local_ref = |fid: i64| {
+            Value::Map(Map::from(vec![(
+                "fileID".into(),
+                Value::Scalar(fid.to_string()),
+            )]))
+        };
+        let ext_ref = |fid: i64, guid: &str| {
+            Value::Map(Map::from(vec![
+                ("fileID".into(), Value::Scalar(fid.to_string())),
+                ("guid".into(), Value::Scalar(guid.into())),
+                ("type".into(), Value::Scalar("3".into())),
+            ]))
+        };
+
+        let mut docs = vec![
+            // Root AnimatorController (91)
+            Document {
+                class_id: 91,
+                file_id: 9100000,
+                stripped: false,
+                type_name: "AnimatorController".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("Hero".into())),
+                    (
+                        "m_AnimatorLayers".into(),
+                        Value::Seq(vec![
+                            Value::Map(Map::from(vec![
+                                ("m_Name".into(), Value::Scalar("Base Layer".into())),
+                                ("m_StateMachine".into(), local_ref(100)),
+                            ])),
+                            Value::Map(Map::from(vec![
+                                ("m_Name".into(), Value::Scalar("Synced Layer".into())),
+                                ("m_SyncedLayerIndex".into(), Value::Scalar("0".into())),
+                                (
+                                    "m_Motions".into(),
+                                    Value::Seq(vec![Value::Map(Map::from(vec![
+                                        ("m_State".into(), local_ref(101)),
+                                        ("m_Motion".into(), local_ref(202)),
+                                    ]))]),
+                                ),
+                            ])),
+                        ]),
+                    ),
+                ])),
+            },
+            // Reachable StateMachine (1107) -> State 101 + Transition 300 -> State 102
+            Document {
+                class_id: 1107,
+                file_id: 100,
+                stripped: false,
+                type_name: "AnimatorStateMachine".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_DefaultState".into(), local_ref(101)),
+                    (
+                        "m_ChildStates".into(),
+                        Value::Seq(vec![
+                            Value::Map(Map::from(vec![("m_State".into(), local_ref(101))])),
+                            Value::Map(Map::from(vec![("m_State".into(), local_ref(102))])),
+                        ]),
+                    ),
+                ])),
+            },
+            // Reachable State (1102) -> outer BlendTree 200 + Transition 300 + SMB 400
+            Document {
+                class_id: 1102,
+                file_id: 101,
+                stripped: false,
+                type_name: "AnimatorState".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Motion".into(), local_ref(200)),
+                    ("m_Transitions".into(), Value::Seq(vec![local_ref(300)])),
+                    (
+                        "m_StateMachineBehaviours".into(),
+                        Value::Seq(vec![local_ref(400)]),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 1102,
+                file_id: 102,
+                stripped: false,
+                type_name: "AnimatorState".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Jump".into()),
+                )])),
+            },
+            // Reachable outer BlendTree (206) -> nested BlendTree 201
+            Document {
+                class_id: 206,
+                file_id: 200,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Childs".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_Motion".into(),
+                        local_ref(201),
+                    )]))]),
+                )])),
+            },
+            // Reachable nested BlendTree (206) -> external FBX clip
+            Document {
+                class_id: 206,
+                file_id: 201,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Childs".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_Motion".into(),
+                        ext_ref(7400002, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    )]))]),
+                )])),
+            },
+            // Reachable synced-layer BlendTree (206)
+            Document {
+                class_id: 206,
+                file_id: 202,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Synced".into()),
+                )])),
+            },
+            // Reachable Transition (1101)
+            Document {
+                class_id: 1101,
+                file_id: 300,
+                stripped: false,
+                type_name: "AnimatorStateTransition".into(),
+                body: Value::Map(Map::from(vec![("m_DstState".into(), local_ref(102))])),
+            },
+            // Reachable StateMachineBehaviour (114)
+            Document {
+                class_id: 114,
+                file_id: 400,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Enabled".into(),
+                    Value::Scalar("1".into()),
+                )])),
+            },
+            // Non-graph sub-assets that must ALWAYS be preserved: AnimationClip (74), AvatarMask (319),
+            // and an unowned ScriptableObject (114) sub-asset.
+            Document {
+                class_id: 74,
+                file_id: 700,
+                stripped: false,
+                type_name: "AnimationClip".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Embedded".into()),
+                )])),
+            },
+            Document {
+                class_id: 319,
+                file_id: 701,
+                stripped: false,
+                type_name: "AvatarMask".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("UpperBody".into()),
+                )])),
+            },
+            Document {
+                class_id: 114,
+                file_id: 702,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Metadata".into()),
+                )])),
+            },
+            // Orphaned BlendTree (206) -> child orphaned BlendTree (206)
+            Document {
+                class_id: 206,
+                file_id: 900,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Childs".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_Motion".into(),
+                        local_ref(901),
+                    )]))]),
+                )])),
+            },
+            Document {
+                class_id: 206,
+                file_id: 901,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Childs".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_Motion".into(),
+                        ext_ref(7400000, "deaddeaddeaddeaddeaddeaddeaddead"),
+                    )]))]),
+                )])),
+            },
+            // Orphaned State (1102) -> orphaned SMB (114) + orphaned Transition (1101)
+            Document {
+                class_id: 1102,
+                file_id: 902,
+                stripped: false,
+                type_name: "AnimatorState".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Transitions".into(), Value::Seq(vec![local_ref(904)])),
+                    (
+                        "m_StateMachineBehaviours".into(),
+                        Value::Seq(vec![local_ref(903)]),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 114,
+                file_id: 903,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Enabled".into(),
+                    Value::Scalar("1".into()),
+                )])),
+            },
+            Document {
+                class_id: 1101,
+                file_id: 904,
+                stripped: false,
+                type_name: "AnimatorStateTransition".into(),
+                body: Value::Map(Map::from(vec![("m_DstState".into(), local_ref(101))])),
+            },
+        ];
+
+        strip_standalone_editor_fields(&mut docs);
+
+        let kept: Vec<i64> = docs.iter().map(|d| d.file_id).collect();
+        assert_eq!(
+            kept,
+            vec![
+                9100000, 100, 101, 102, 200, 201, 202, 300, 400, 700, 701, 702
+            ],
+            "orphaned animator graph nodes and their orphaned SMBs must be pruned while keeping reachable graph nodes and non-graph sub-assets"
+        );
+
+        // Idempotency control.
+        strip_standalone_editor_fields(&mut docs);
+        let kept_again: Vec<i64> = docs.iter().map(|d| d.file_id).collect();
+        assert_eq!(kept_again, kept);
+    }
+
+    #[test]
+    fn prune_orphaned_controller_documents_with_guid_preserves_self_guid_references() {
+        let self_guid = "abcdef0123456789abcdef0123456789";
+        let self_ref = |fid: i64| {
+            Value::Map(Map::from(vec![
+                ("fileID".into(), Value::Scalar(fid.to_string())),
+                ("guid".into(), Value::Scalar(self_guid.to_ascii_uppercase())),
+                ("type".into(), Value::Scalar("2".into())),
+            ]))
+        };
+        let mut docs = vec![
+            Document {
+                class_id: 91,
+                file_id: 9100000,
+                stripped: false,
+                type_name: "AnimatorController".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_AnimatorLayers".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_StateMachine".into(),
+                        self_ref(100),
+                    )]))]),
+                )])),
+            },
+            Document {
+                class_id: 1107,
+                file_id: 100,
+                stripped: false,
+                type_name: "AnimatorStateMachine".into(),
+                body: Value::Map(Map::from(vec![("m_DefaultState".into(), self_ref(101))])),
+            },
+            Document {
+                class_id: 1102,
+                file_id: 101,
+                stripped: false,
+                type_name: "AnimatorState".into(),
+                body: Value::Map(Map::from(vec![("m_Motion".into(), self_ref(200))])),
+            },
+            Document {
+                class_id: 206,
+                file_id: 200,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("SelfRefBT".into()),
+                )])),
+            },
+            Document {
+                class_id: 206,
+                file_id: 999,
+                stripped: false,
+                type_name: "BlendTree".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("OrphanBT".into()),
+                )])),
+            },
+        ];
+
+        strip_standalone_editor_fields_with_guid(&mut docs, Some(self_guid));
+        let kept: Vec<i64> = docs.iter().map(|d| d.file_id).collect();
+        assert_eq!(kept, vec![9100000, 100, 101, 200]);
     }
 
     #[test]

@@ -3762,7 +3762,7 @@ fn bake_desktop_yaml_documents_inner(
                 } else {
                     (0, None)
                 };
-                unbound_scene::strip_standalone_editor_fields(&mut p.docs);
+                unbound_scene::strip_standalone_editor_fields_with_guid(&mut p.docs, Some(&p.guid));
                 let encoded =
                     unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&p.docs))
                         .ok()?;
