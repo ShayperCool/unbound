@@ -409,6 +409,61 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         self.assertEqual(deltas["addressables"], 0)
         self.assertNotIn("streaming_assets", {b["bucket"] for b in evaluation["bloat_buckets"]})
 
+    def test_unbound_apk_root_streaming_assets_recognized_without_false_positives(self) -> None:
+        # Unbound Unity-faithful APK root StreamingAssets layout (`assets/<rel>`), plus a
+        # collision-guarded `assets/unbound/assets/Assets/StreamingAssets/unbound/...` entry.
+        self.assertTrue(guard._is_in_streaming_assets("assets/Audio/GeneratedSoundBanks/Android/Init.bnk"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/voice.wav"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/config/game.json"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/bin/custom_user_data.bin"))
+        self.assertTrue(guard._is_in_streaming_assets("assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin"))
+        self.assertFalse(guard._is_in_streaming_assets("assets/unbound/manifest.json"))
+        self.assertFalse(guard._is_in_streaming_assets("assets/unbound/assets/Assets/Audio/music.wav"))
+        self.assertFalse(guard._is_in_streaming_assets("assets/bin/Data/globalgamemanagers"))
+        self.assertFalse(guard._is_in_streaming_assets("assets/dexopt/baseline.prof"))
+
+        root_sa_apk = _write_apk(
+            self.root / "unbound_root_sa.apk",
+            [
+                ("classes.dex", b"D" * (32 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"U" * (2 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (2 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/manifest.json", b"{}", zipfile.ZIP_DEFLATED),
+                # Unity-faithful APK root StreamingAssets (audio banks, raw wav, oversized png, Addressables).
+                ("assets/Audio/GeneratedSoundBanks/Android/Init.bnk", b"I" * (8 * KIB), zipfile.ZIP_DEFLATED),
+                ("assets/Audio/GeneratedSoundBanks/Android/MAIN.bnk", b"M" * (64 * KIB), zipfile.ZIP_DEFLATED),
+                ("assets/voice.wav", b"W" * (32 * KIB), zipfile.ZIP_STORED),
+                ("assets/banner.png", _make_png_header(4096, 4096, 2 * MIB), zipfile.ZIP_STORED),
+                ("assets/aa/settings.json", b"{}", zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_0.bundle", b"A" * (64 * KIB), zipfile.ZIP_STORED),
+                # Collision-guarded StreamingAssets/unbound/ entry stays under assets/unbound/.
+                ("assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin", b"F" * 1024, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp = guard.inspect_apk(root_sa_apk)
+        self.assertEqual(insp["streaming_assets"]["count"], 7)
+        self.assertEqual(insp["addressables"]["count"], 2)
+        self.assertEqual(insp["addressables"]["bundle_count"], 1)
+        self.assertEqual(insp["raw_audio_outside_streaming_assets"]["count"], 0)
+        self.assertEqual(insp["oversized_pngs"]["count"], 0)
+        res = guard.evaluate_apk_budget(insp, profile="minimal")
+        self.assertTrue(res["passed"], res["violations"])
+
+        # Control: raw .wav inside `assets/unbound/assets/Assets/Audio/` still fails.
+        bad_apk = _write_apk(
+            self.root / "unbound_bad_raw_wav.apk",
+            [
+                ("classes.dex", b"D" * (32 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"U" * (2 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/Audio/raw_sfx.wav", b"R" * 4096, zipfile.ZIP_STORED),
+            ],
+        )
+        bad_insp = guard.inspect_apk(bad_apk)
+        self.assertEqual(bad_insp["raw_audio_outside_streaming_assets"]["count"], 1)
+        bad_res = guard.evaluate_apk_budget(bad_insp, profile="minimal")
+        self.assertFalse(bad_res["passed"])
+        self.assertIn("RAW_AUDIO_OUTSIDE_STREAMING_ASSETS", {v["code"] for v in bad_res["violations"]})
+
 
 class HeadToHeadFairnessTests(unittest.TestCase):
     def _base_native_arm64(self) -> dict[str, object]:

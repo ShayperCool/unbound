@@ -127,9 +127,6 @@ def _normalize_zip_path(name: str) -> str:
     return norm
 
 
-_UNITY_NON_STREAMING_ASSET_DIRS = frozenset({"bin", "dexopt", "unbound"})
-
-
 def _is_unity_apk_entries(infos: list[zipfile.ZipInfo]) -> bool:
     """Return True if the archive matches Unity's Android APK layout (not Unbound)."""
     has_unity_marker = False
@@ -144,22 +141,30 @@ def _is_unity_apk_entries(infos: list[zipfile.ZipInfo]) -> bool:
     return has_unity_marker
 
 
+def _is_engine_reserved_apk_assets_path(parts: list[str]) -> bool:
+    """Return True for engine- or Android-owned namespaces under APK `assets/`."""
+    if len(parts) < 2 or parts[0] != "assets":
+        return False
+    top = parts[1]
+    if top in ("unbound", "dexopt"):
+        return True
+    # Unity Android APKs store engine data & managed DLLs under `assets/bin/Data/...`.
+    if top == "bin" and len(parts) >= 3 and parts[2] == "data":
+        return True
+    return False
+
+
 def _is_in_streaming_assets(norm_path: str, *, is_unity_apk: bool = False) -> bool:
+    del is_unity_apk  # Both Unity and Unbound place StreamingAssets at APK root `assets/<rel>`.
     parts = [p.lower() for p in norm_path.split("/")]
+    # Legacy Unbound layout (`assets/unbound/assets/Assets/StreamingAssets/...`), collision-guarded
+    # `StreamingAssets/unbound/...`, or explicit `.../StreamingAssets/...`.
     if "streamingassets" in parts[:-1]:
         return True
+    # Unity-faithful Android APK root `StreamingAssets` layout (`assets/<rel>` outside engine-owned
+    # `assets/unbound/`, `assets/bin/Data/`, and `assets/dexopt/`).
     if len(parts) >= 2 and parts[0] == "assets":
-        top_dir = parts[1] if len(parts) >= 3 else None
-        # Unity Android APKs copy Assets/StreamingAssets/* directly under assets/ (e.g.
-        # assets/aa/Android/*.bundle, assets/aa/catalog.json) with no "StreamingAssets"
-        # directory segment, while placing engine data under assets/bin/Data/.
-        if top_dir == "aa":
-            return True
-        if top_dir not in _UNITY_NON_STREAMING_ASSET_DIRS:
-            if norm_path.lower().endswith(".bundle"):
-                return True
-            if is_unity_apk:
-                return True
+        return not _is_engine_reserved_apk_assets_path(parts)
     return False
 
 
@@ -173,11 +178,11 @@ def _is_addressables_entry(norm_path: str, *, is_unity_apk: bool = False) -> boo
                 return True
             if norm_path.lower().endswith(".bundle"):
                 return True
-    if len(parts) >= 2 and parts[0] == "assets":
+    if len(parts) >= 2 and parts[0] == "assets" and not _is_engine_reserved_apk_assets_path(parts):
         top_dir = parts[1] if len(parts) >= 3 else None
         if top_dir == "aa":
             return True
-        if top_dir not in _UNITY_NON_STREAMING_ASSET_DIRS and norm_path.lower().endswith(".bundle"):
+        if norm_path.lower().endswith(".bundle"):
             return True
     return False
 

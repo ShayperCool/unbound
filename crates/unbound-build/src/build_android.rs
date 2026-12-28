@@ -1644,12 +1644,15 @@ pub(crate) fn build_android_with_runtime(
     // churn. All baked `.udoc` scenes and YAML assets are packed into a single cached `Stored`
     // `UDP1` solid archive (`assets/unbound/docs.udocpack`) so cross-scene repeated prefabs and
     // thousands of small YAML assets share chunk dictionaries without per-file ZIP window resets.
+    // `Assets/StreamingAssets/<rel>` files are staged directly at Unity's APK root `assets/<rel>`
+    // (unless `<rel>` collides with the reserved `unbound` namespace) with zero duplication.
     let mut udoc_sources: Vec<(String, PathBuf)> = Vec::new();
     for (pack_rel, src_path) in &staged_asset_sources {
         if pack_rel.ends_with(".udoc") {
             udoc_sources.push((pack_rel.clone(), src_path.clone()));
         } else {
-            stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), src_path)?;
+            let stage_rel = android_stage_rel_for_pack_path(pack_rel);
+            stage_sync.add_file(&stage_rel, src_path)?;
         }
     }
     if !udoc_sources.is_empty() {
@@ -1671,14 +1674,17 @@ pub(crate) fn build_android_with_runtime(
     //      final baked `pack_path`, `kind`, and metadata.
     append_compat_asset_index_aliases(&asset_db, &mut asset_index);
 
-    // 4b. Stage Addressables & BuildPlayerProcessor additional StreamingAssets into
-    //     `assets/unbound/assets/Assets/StreamingAssets/...`.
+    // 4b. Stage Addressables & BuildPlayerProcessor additional StreamingAssets at Unity's APK
+    //     root `assets/<rel>` (or `assets/unbound/assets/Assets/StreamingAssets/<rel>` when
+    //     `<rel>` collides with the reserved `unbound` namespace) with zero duplication.
     let mut addressables_count = stage_additional_android_streaming_assets_into_sync(
         &additional_streaming_assets,
         &mut stage_sync,
         &mut packed_assets,
     )?;
-    if !stage_sync.has_planned("assets/unbound/assets/Assets/StreamingAssets/aa/settings.json") {
+    if !stage_sync.has_planned(&android_stage_rel_for_pack_path(
+        "assets/Assets/StreamingAssets/aa/settings.json",
+    )) {
         addressables_count += stage_addressables_into_sync(
             &project.root,
             &project.unbound_dir(),
@@ -1721,12 +1727,14 @@ pub(crate) fn build_android_with_runtime(
     merge_precompiled_shader_headers(&cached_shader_bundle_path, &mut shader_headers)?;
     stage_sync.add_file("assets/unbound/shaders.ushader", &cached_shader_bundle_path)?;
 
-    // Resolve hashes of all staged `assets/unbound/` payloads in parallel so `manifest.build_id`
-    // is a deterministic content hash (identical on no-op rebuilds so Gradle / zip stay up-to-date,
-    // and guaranteed to change whenever any asset, script, shader, or setting changes).
+    // Resolve hashes of all staged `assets/` payloads (both `assets/unbound/` and Unity-layout
+    // APK root `StreamingAssets` under `assets/<rel>`) in parallel so `manifest.build_id` is a
+    // deterministic content hash (identical on no-op rebuilds so Gradle / zip stay up-to-date,
+    // and guaranteed to change whenever any asset, StreamingAsset, script, shader, or setting
+    // changes).
     stage_sync.resolve_hashes()?;
-    let unbound_assets_tree_hash =
-        stage_sync.planned_tree_hash("assets/unbound/", Some("assets/unbound/manifest.json"));
+    let apk_assets_tree_hash =
+        stage_sync.planned_tree_hash("assets/", Some("assets/unbound/manifest.json"));
 
     let graphics_apis = resolve_android_graphics_apis(settings);
     let mut manifest = PackManifest {
@@ -1805,7 +1813,7 @@ pub(crate) fn build_android_with_runtime(
     let mut build_id_hasher = blake3::Hasher::new();
     build_id_hasher.update(&manifest_without_id);
     build_id_hasher.update(b"\0");
-    build_id_hasher.update(unbound_assets_tree_hash.as_bytes());
+    build_id_hasher.update(apk_assets_tree_hash.as_bytes());
     manifest.build_id = build_id_hasher.finalize().to_hex().as_str()[..32].to_string();
     stage_sync.add_bytes(
         "assets/unbound/manifest.json",
@@ -8028,6 +8036,36 @@ fn compress_android_textures(
     Ok(())
 }
 
+/// If `pack_rel` is a `StreamingAssets` manifest path (`assets/Assets/StreamingAssets/<rel>`)
+/// that belongs at Unity's Android APK root `assets/<rel>` (i.e. non-empty `<rel>` whose first
+/// path segment does not collide case-insensitively with Unbound's reserved `unbound` namespace),
+/// returns `Some(<rel>)`.
+pub(crate) fn streaming_assets_apk_root_rel(pack_rel: &str) -> Option<&str> {
+    let rel = pack_rel
+        .strip_prefix("assets/Assets/StreamingAssets/")?
+        .trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let first_seg = rel.split('/').next().unwrap_or("");
+    if first_seg.eq_ignore_ascii_case("unbound") {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Maps a manifest `pack_rel` to its staging relative path under `<stage>/`:
+/// - Non-colliding `Assets/StreamingAssets/<rel>` -> `assets/<rel>` (Unity Android APK root)
+/// - Everything else (including `Assets/StreamingAssets/unbound/...` collision-guarded entries)
+///   -> `assets/unbound/<pack_rel>`
+pub(crate) fn android_stage_rel_for_pack_path(pack_rel: &str) -> String {
+    if let Some(sa_rel) = streaming_assets_apk_root_rel(pack_rel) {
+        format!("assets/{sa_rel}")
+    } else {
+        format!("assets/unbound/{pack_rel}")
+    }
+}
+
 fn stage_additional_android_streaming_assets_into_sync(
     entries: &[crate::build_callbacks::AdditionalStreamingAsset],
     stage_sync: &mut SurgicalSync,
@@ -8041,7 +8079,8 @@ fn stage_additional_android_streaming_assets_into_sync(
     let mut staged = 0usize;
     for (rel_under_sa, src_path) in collected {
         let pack_rel = format!("assets/Assets/StreamingAssets/{rel_under_sa}");
-        stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), &src_path)?;
+        let stage_rel = android_stage_rel_for_pack_path(&pack_rel);
+        stage_sync.add_file(&stage_rel, &src_path)?;
         if existing.insert(pack_rel.clone()) {
             packed_assets.push(pack_rel);
         }
@@ -8075,8 +8114,8 @@ fn collect_addressables_files(
     collect_addressables_files_from_root(&src_root)
 }
 
-/// Schedules prebuilt Addressables data into `stage_sync` at
-/// `assets/unbound/assets/Assets/StreamingAssets/aa/...`.
+/// Schedules prebuilt Addressables data into `stage_sync` at Unity's APK root `assets/aa/...`
+/// while preserving `assets/Assets/StreamingAssets/aa/...` entries in `packed_assets`.
 fn stage_addressables_into_sync(
     project_root: &Path,
     unbound_dir: &Path,
@@ -8091,36 +8130,8 @@ fn stage_addressables_into_sync(
     let count = files.len();
     for (rel_str, src_path) in files {
         let pack_rel = format!("assets/Assets/StreamingAssets/aa/{rel_str}");
-        stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), &src_path)?;
-        if existing.insert(pack_rel.clone()) {
-            packed_assets.push(pack_rel);
-        }
-    }
-    packed_assets.sort();
-    Ok(count)
-}
-
-#[cfg(test)]
-fn stage_addressables(
-    project_root: &Path,
-    unbound_dir: &Path,
-    unbound_assets: &Path,
-    packed_assets: &mut Vec<String>,
-) -> Result<usize> {
-    let files = collect_addressables_files(project_root, unbound_dir)?;
-    if files.is_empty() {
-        return Ok(0);
-    }
-    let streaming_aa_root = unbound_assets.join("assets/Assets/StreamingAssets/aa");
-    let mut existing: BTreeSet<String> = packed_assets.iter().cloned().collect();
-    let count = files.len();
-    for (rel_str, src_path) in files {
-        let dst_stream = streaming_aa_root.join(&rel_str);
-        if let Some(parent) = dst_stream.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&src_path, &dst_stream)?;
-        let pack_rel = format!("assets/Assets/StreamingAssets/aa/{rel_str}");
+        let stage_rel = android_stage_rel_for_pack_path(&pack_rel);
+        stage_sync.add_file(&stage_rel, &src_path)?;
         if existing.insert(pack_rel.clone()) {
             packed_assets.push(pack_rel);
         }
@@ -9695,7 +9706,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_addressables_copies_bundles_skipping_meta() {
+    fn stage_addressables_stages_at_apk_root_with_zero_duplication_and_skips_meta() {
         let dir =
             std::env::temp_dir().join(format!("unbound_android_aa_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -9709,57 +9720,78 @@ mod tests {
         )
         .unwrap();
 
-        let assets_stage = dir.join("stage/assets");
-        let unbound_assets = dir.join("stage/assets/unbound");
+        let stage_dir = dir.join("stage");
+        let assets_stage = stage_dir.join("assets");
+        let unbound_assets = assets_stage.join("unbound");
         let mut packed_assets = Vec::new();
-        let count = stage_addressables(
+        let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
+        let count = stage_addressables_into_sync(
             &dir,
             &dir.join("Library/Unbound"),
-            &unbound_assets,
+            &mut sync,
             &mut packed_assets,
         )
         .unwrap();
+        sync.commit(&[]).unwrap();
+
         assert_eq!(count, 2);
-        assert!(!assets_stage.join("aa").exists());
+        assert!(assets_stage.join("aa/Android/group_all.bundle").is_file());
         assert!(
-            unbound_assets
-                .join("assets/Assets/StreamingAssets/aa/Android/group_all.bundle")
-                .is_file()
+            !assets_stage
+                .join("aa/Android/group_all.bundle.meta")
+                .exists()
         );
+        assert!(assets_stage.join("aa/settings.json").is_file());
+        // Zero duplication under `assets/unbound/assets/Assets/StreamingAssets/`.
         assert!(
             !unbound_assets
-                .join("assets/Assets/StreamingAssets/aa/Android/group_all.bundle.meta")
+                .join("assets/Assets/StreamingAssets/aa/Android/group_all.bundle")
                 .exists()
         );
         assert!(
-            unbound_assets
+            !unbound_assets
                 .join("assets/Assets/StreamingAssets/aa/settings.json")
-                .is_file()
+                .exists()
         );
+        // Manifest pack_path remains `assets/Assets/StreamingAssets/...` for runtime compatibility.
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/settings.json".into()));
+        assert!(
+            packed_assets
+                .contains(&"assets/Assets/StreamingAssets/aa/Android/group_all.bundle".into())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn stage_additional_android_streaming_assets_writes_only_under_streaming_assets() {
+    fn stage_additional_android_streaming_assets_stages_at_apk_root_with_unbound_collision_guard() {
         let dir = std::env::temp_dir().join(format!(
             "unbound_android_extra_sa_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let src = dir.join("aa_src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("catalog.json"), b"{}").unwrap();
-        fs::write(src.join("bundle.bundle"), b"bundle-bytes").unwrap();
+        let aa_src = dir.join("aa_src");
+        fs::create_dir_all(&aa_src).unwrap();
+        fs::write(aa_src.join("catalog.json"), b"{}").unwrap();
+        fs::write(aa_src.join("bundle.bundle"), b"bundle-bytes").unwrap();
+        let collision_src = dir.join("collision_src");
+        fs::create_dir_all(&collision_src).unwrap();
+        fs::write(collision_src.join("foo.bin"), b"collision-bytes").unwrap();
+        fs::write(collision_src.join("manifest.json"), b"{\"user\":true}").unwrap();
 
         let stage_dir = dir.join("stage");
         let assets_stage = stage_dir.join("assets");
         let unbound_assets = assets_stage.join("unbound");
         let mut packed_assets = Vec::new();
-        let entries = vec![crate::build_callbacks::AdditionalStreamingAsset {
-            source_path: src,
-            target_relative_path: "aa".into(),
-        }];
+        let entries = vec![
+            crate::build_callbacks::AdditionalStreamingAsset {
+                source_path: aa_src,
+                target_relative_path: "aa".into(),
+            },
+            crate::build_callbacks::AdditionalStreamingAsset {
+                source_path: collision_src,
+                target_relative_path: "unbound".into(),
+            },
+        ];
         let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
         let count = stage_additional_android_streaming_assets_into_sync(
             &entries,
@@ -9767,21 +9799,222 @@ mod tests {
             &mut packed_assets,
         )
         .unwrap();
+        // Engine manifest written at reserved `assets/unbound/manifest.json` must never be clobbered.
+        sync.add_bytes(
+            "assets/unbound/manifest.json",
+            b"{\"engine\":true}".to_vec(),
+        )
+        .unwrap();
         sync.commit(&[]).unwrap();
-        assert_eq!(count, 2);
-        assert!(!assets_stage.join("aa").exists());
+
+        assert_eq!(count, 4);
+        // Non-colliding StreamingAssets live at APK root `assets/<rel>` with zero duplication.
+        assert!(assets_stage.join("aa/catalog.json").is_file());
+        assert!(assets_stage.join("aa/bundle.bundle").is_file());
         assert!(
-            unbound_assets
+            !unbound_assets
                 .join("assets/Assets/StreamingAssets/aa/catalog.json")
-                .is_file()
+                .exists()
         );
         assert!(
-            unbound_assets
+            !unbound_assets
                 .join("assets/Assets/StreamingAssets/aa/bundle.bundle")
-                .is_file()
+                .exists()
+        );
+        // `unbound/`-colliding StreamingAssets stay under `assets/unbound/assets/Assets/StreamingAssets/`
+        // and never overwrite `assets/unbound/manifest.json`.
+        assert!(!assets_stage.join("unbound/foo.bin").exists());
+        assert_eq!(
+            fs::read(unbound_assets.join("assets/Assets/StreamingAssets/unbound/foo.bin")).unwrap(),
+            b"collision-bytes"
+        );
+        assert_eq!(
+            fs::read(unbound_assets.join("assets/Assets/StreamingAssets/unbound/manifest.json"))
+                .unwrap(),
+            b"{\"user\":true}"
+        );
+        assert_eq!(
+            fs::read(unbound_assets.join("manifest.json")).unwrap(),
+            b"{\"engine\":true}"
         );
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/catalog.json".into()));
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/bundle.bundle".into()));
+        assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/unbound/foo.bin".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_assets_apk_root_layout_zero_duplication_and_collision_guard() {
+        // Regular StreamingAssets map directly to APK root `assets/<rel>`.
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/Audio/Init.bnk"),
+            "assets/Audio/Init.bnk"
+        );
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/aa/settings.json"),
+            "assets/aa/settings.json"
+        );
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/config.json"),
+            "assets/config.json"
+        );
+        // Case-insensitive first-segment `unbound` collision stays under `assets/unbound/...`.
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/unbound/foo.bin"),
+            "assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin"
+        );
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/UNBOUND/manifest.json"),
+            "assets/unbound/assets/Assets/StreamingAssets/UNBOUND/manifest.json"
+        );
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/unbound"),
+            "assets/unbound/assets/Assets/StreamingAssets/unbound"
+        );
+        // Nested `unbound` segment after another top-level folder does NOT collide with `assets/unbound/`.
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/data/unbound/file.bin"),
+            "assets/data/unbound/file.bin"
+        );
+        // Non-StreamingAssets stay under `assets/unbound/...`.
+        assert_eq!(
+            android_stage_rel_for_pack_path("assets/Assets/Textures/hero.utex"),
+            "assets/unbound/assets/Assets/Textures/hero.utex"
+        );
+        assert_eq!(
+            android_stage_rel_for_pack_path("ProjectSettings/TagManager.asset"),
+            "assets/unbound/ProjectSettings/TagManager.asset"
+        );
+
+        // End-to-end direct APK zip packaging check: `Audio/Init.bnk` and `aa/settings.json`
+        // appear at APK root `assets/` with zero duplicates under `assets/unbound/assets/Assets/StreamingAssets/`,
+        // while `unbound/foo.bin` stays under `assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin`
+        // and `assets/unbound/manifest.json` is preserved intact.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_sa_apk_root_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_dir = dir.join("stage");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let init_bnk = src_dir.join("Init.bnk");
+        let settings_json = src_dir.join("settings.json");
+        let collision_bin = src_dir.join("foo.bin");
+        let tex_utex = src_dir.join("hero.utex");
+        fs::write(&init_bnk, b"BKHD-init-bank").unwrap();
+        fs::write(&settings_json, b"{\"aa\":1}").unwrap();
+        fs::write(&collision_bin, b"collision-payload").unwrap();
+        fs::write(&tex_utex, b"UTEX-bytes").unwrap();
+
+        let staged_asset_sources: BTreeMap<String, PathBuf> = BTreeMap::from([
+            (
+                "assets/Assets/StreamingAssets/Audio/Init.bnk".to_string(),
+                init_bnk,
+            ),
+            (
+                "assets/Assets/StreamingAssets/aa/settings.json".to_string(),
+                settings_json,
+            ),
+            (
+                "assets/Assets/StreamingAssets/unbound/foo.bin".to_string(),
+                collision_bin,
+            ),
+            ("assets/Assets/Textures/hero.utex".to_string(), tex_utex),
+        ]);
+
+        let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
+        for (pack_rel, src_path) in &staged_asset_sources {
+            let stage_rel = android_stage_rel_for_pack_path(pack_rel);
+            sync.add_file(&stage_rel, src_path).unwrap();
+        }
+        sync.resolve_hashes().unwrap();
+        let hash_before = sync.planned_tree_hash("assets/", Some("assets/unbound/manifest.json"));
+        sync.add_bytes(
+            "assets/unbound/manifest.json",
+            b"{\"format_version\":3}".to_vec(),
+        )
+        .unwrap();
+        let (_stats, stage_manifest) = sync.commit(&[]).unwrap();
+
+        // Build a minimal base_apk + dex_dir + lib_stage and run `package_apk_incremental`.
+        let base_apk = dir.join("base.apk");
+        {
+            let mut z = zip::ZipWriter::new(File::create(&base_apk).unwrap());
+            z.start_file(
+                "AndroidManifest.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut z, b"manifest-bin").unwrap();
+            z.finish().unwrap();
+        }
+        let dex_dir = dir.join("dex");
+        let lib_stage = stage_dir.join("lib");
+        fs::create_dir_all(&dex_dir).unwrap();
+        fs::create_dir_all(&lib_stage).unwrap();
+        fs::write(dex_dir.join("classes.dex"), b"dex").unwrap();
+
+        let out_apk = dir.join("out.apk");
+        android_incremental::package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &lib_stage,
+            &stage_dir.join("assets"),
+            &out_apk,
+            &dir.join("prev.apk"),
+            &dir.join("prev.json"),
+            &stage_manifest.files,
+        )
+        .unwrap();
+
+        let mut apk_zip = ZipArchive::new(File::open(&out_apk).unwrap()).unwrap();
+        let mut names = BTreeSet::new();
+        for i in 0..apk_zip.len() {
+            names.insert(apk_zip.by_index(i).unwrap().name().unwrap().to_string());
+        }
+        assert!(names.contains("assets/Audio/Init.bnk"), "{names:?}");
+        assert!(names.contains("assets/aa/settings.json"), "{names:?}");
+        assert!(
+            !names.contains("assets/unbound/assets/Assets/StreamingAssets/Audio/Init.bnk"),
+            "duplicate Audio/Init.bnk must not exist under assets/unbound/"
+        );
+        assert!(
+            !names.contains("assets/unbound/assets/Assets/StreamingAssets/aa/settings.json"),
+            "duplicate aa/settings.json must not exist under assets/unbound/"
+        );
+        assert!(
+            names.contains("assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin"),
+            "colliding StreamingAssets/unbound/ entry must stay under assets/unbound/"
+        );
+        assert!(!names.contains("assets/unbound/foo.bin"));
+        assert!(names.contains("assets/unbound/manifest.json"));
+        assert!(names.contains("assets/unbound/assets/Assets/Textures/hero.utex"));
+
+        // Verify `planned_tree_hash("assets/", ...)` changes when a root StreamingAsset changes.
+        let mut sync2 = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
+        sync2
+            .add_bytes("assets/Audio/Init.bnk", b"BKHD-init-bank-v2".to_vec())
+            .unwrap();
+        sync2
+            .add_bytes("assets/aa/settings.json", b"{\"aa\":1}".to_vec())
+            .unwrap();
+        sync2
+            .add_bytes(
+                "assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin",
+                b"collision-payload".to_vec(),
+            )
+            .unwrap();
+        sync2
+            .add_bytes(
+                "assets/unbound/assets/Assets/Textures/hero.utex",
+                b"UTEX-bytes".to_vec(),
+            )
+            .unwrap();
+        sync2.resolve_hashes().unwrap();
+        let hash_after = sync2.planned_tree_hash("assets/", Some("assets/unbound/manifest.json"));
+        assert_ne!(hash_before, hash_after);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -329,6 +329,39 @@ impl AndroidPackManifest {
     }
 }
 
+/// If `pack_path` is a `StreamingAssets` manifest path (`assets/Assets/StreamingAssets/<rel>`)
+/// staged at Unity's Android APK root `assets/<rel>` (i.e. non-empty `<rel>` whose first segment
+/// does not collide case-insensitively with Unbound's reserved `unbound` namespace), returns
+/// `Some(<rel>)`.
+pub fn streaming_assets_apk_root_rel(pack_path: &str) -> Option<&str> {
+    let rel = pack_path
+        .strip_prefix("assets/Assets/StreamingAssets/")?
+        .trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let first_seg = rel.split('/').next().unwrap_or("");
+    if first_seg.eq_ignore_ascii_case("unbound") {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Returns the ordered list of APK `assets/`-relative keys to try when reading or extracting a
+/// manifest `pack_path` via Android's `AAssetManager`.
+///
+/// Non-colliding `StreamingAssets` entries try Unity's APK root `"<rel>"` first and fall back to
+/// `"unbound/<pack_path>"` for backwards compatibility with older APKs. All other paths (including
+/// `unbound/`-colliding `StreamingAssets` entries) resolve solely under `"unbound/<pack_path>"`.
+pub fn apk_asset_keys_for_pack_path(pack_path: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path) {
+        keys.push(root_rel.to_string());
+    }
+    keys.push(format!("unbound/{pack_path}"));
+    keys
+}
+
 /// Reads a file from APK `assets/` using Android's `AAssetManager`.
 #[cfg(target_os = "android")]
 pub fn read_android_asset(
@@ -339,6 +372,57 @@ pub fn read_android_asset(
     let c_path = CString::new(asset_path).ok()?;
     let mut asset = app.asset_manager().open(&c_path)?;
     asset.buffer().ok().map(|slice| slice.to_vec())
+}
+
+/// Reads a manifest `pack_path` from APK `assets/`, trying APK root `"<rel>"` first for
+/// non-colliding `StreamingAssets` entries and falling back to `"unbound/{pack_path}"`.
+#[cfg(target_os = "android")]
+pub fn read_packed_android_asset(
+    app: &winit::platform::android::activity::AndroidApp,
+    pack_path: &str,
+) -> Option<Vec<u8>> {
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
+        && let Some(bytes) = read_android_asset(app, root_rel)
+    {
+        return Some(bytes);
+    }
+    let legacy_key = format!("unbound/{pack_path}");
+    read_android_asset(app, &legacy_key)
+}
+
+/// Streams a manifest `pack_path` from APK `assets/` to `dst`, trying APK root `"<rel>"` first
+/// for non-colliding `StreamingAssets` entries and falling back to `"unbound/{pack_path}"`.
+#[cfg(target_os = "android")]
+pub fn extract_packed_android_asset_to_file(
+    app: &winit::platform::android::activity::AndroidApp,
+    pack_path: &str,
+    dst: &Path,
+) -> anyhow::Result<bool> {
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
+        && extract_android_asset_to_file(app, root_rel, dst)?
+    {
+        return Ok(true);
+    }
+    let legacy_key = format!("unbound/{pack_path}");
+    extract_android_asset_to_file(app, &legacy_key, dst)
+}
+
+/// Directly extracts a manifest `pack_path` from APK `assets/` to `dst` during initial bulk
+/// unpacking, trying APK root `"<rel>"` first for non-colliding `StreamingAssets` entries and
+/// falling back to `"unbound/{pack_path}"`.
+#[cfg(target_os = "android")]
+pub fn extract_packed_android_asset_direct(
+    app: &winit::platform::android::activity::AndroidApp,
+    pack_path: &str,
+    dst: &Path,
+) -> anyhow::Result<bool> {
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
+        && extract_android_asset_direct(app, root_rel, dst)?
+    {
+        return Ok(true);
+    }
+    let legacy_key = format!("unbound/{pack_path}");
+    extract_android_asset_direct(app, &legacy_key, dst)
 }
 
 /// Opens a `UDP1` `.udocpack` archive directly from APK `assets/` using `AAsset_openFileDescriptor64`
@@ -637,5 +721,58 @@ mod tests {
         assert!(!manifest.use_32_bit_display_buffer);
         assert_eq!(manifest.native_plugins, vec!["libplugin.so"]);
         assert_eq!(manifest.preloaded_plugins, vec!["libpreload.so"]);
+    }
+
+    #[test]
+    fn apk_asset_keys_resolve_streaming_assets_at_apk_root_first_with_legacy_fallback() {
+        // Non-colliding StreamingAssets try APK root `<rel>` first, then legacy `unbound/<pack_path>`.
+        assert_eq!(
+            apk_asset_keys_for_pack_path(
+                "assets/Assets/StreamingAssets/Audio/GeneratedSoundBanks/Android/Init.bnk"
+            ),
+            vec![
+                "Audio/GeneratedSoundBanks/Android/Init.bnk".to_string(),
+                "unbound/assets/Assets/StreamingAssets/Audio/GeneratedSoundBanks/Android/Init.bnk"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/aa/settings.json"),
+            vec![
+                "aa/settings.json".to_string(),
+                "unbound/assets/Assets/StreamingAssets/aa/settings.json".to_string(),
+            ]
+        );
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/data/unbound/file.bin"),
+            vec![
+                "data/unbound/file.bin".to_string(),
+                "unbound/assets/Assets/StreamingAssets/data/unbound/file.bin".to_string(),
+            ]
+        );
+
+        // Collision-guarded `StreamingAssets/unbound/...` (case-insensitive) resolves ONLY under `unbound/`.
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/unbound/foo.bin"),
+            vec!["unbound/assets/Assets/StreamingAssets/unbound/foo.bin".to_string()]
+        );
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/UNBOUND/manifest.json"),
+            vec!["unbound/assets/Assets/StreamingAssets/UNBOUND/manifest.json".to_string()]
+        );
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/unbound"),
+            vec!["unbound/assets/Assets/StreamingAssets/unbound".to_string()]
+        );
+
+        // Non-StreamingAssets resolve solely under `unbound/<pack_path>`.
+        assert_eq!(
+            apk_asset_keys_for_pack_path("assets/Assets/Textures/hero.utex"),
+            vec!["unbound/assets/Assets/Textures/hero.utex".to_string()]
+        );
+        assert_eq!(
+            apk_asset_keys_for_pack_path("ProjectSettings/TagManager.asset"),
+            vec!["unbound/ProjectSettings/TagManager.asset".to_string()]
+        );
     }
 }

@@ -50,9 +50,9 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 4;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 5;
 /// Bump whenever Gradle no-op output cache layout changes.
-pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 7;
+pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 8;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
 pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.

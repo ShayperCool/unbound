@@ -9986,4 +9986,132 @@ some.unexpanded=**UNSUPPORTED**
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gradle_mode_places_root_streaming_assets_at_app_assets_without_duplication() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_gradle_root_sa_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let stage_res = stage.join("res");
+        let stage_java = stage.join("java");
+        let stage_libs = stage.join("lib");
+        let stage_assets = stage.join("assets");
+        fs::create_dir_all(&stage_res).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+
+        let mut sync = SurgicalSync::open(&stage, ".unbound-stage-manifest.json").unwrap();
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let init_bnk = src_dir.join("Init.bnk");
+        let aa_settings = src_dir.join("settings.json");
+        let collision_bin = src_dir.join("foo.bin");
+        fs::write(&init_bnk, b"BKHD-init").unwrap();
+        fs::write(&aa_settings, b"{}").unwrap();
+        fs::write(&collision_bin, b"collision").unwrap();
+
+        sync.add_file(
+            &crate::build_android::android_stage_rel_for_pack_path(
+                "assets/Assets/StreamingAssets/Audio/Init.bnk",
+            ),
+            &init_bnk,
+        )
+        .unwrap();
+        sync.add_file(
+            &crate::build_android::android_stage_rel_for_pack_path(
+                "assets/Assets/StreamingAssets/aa/settings.json",
+            ),
+            &aa_settings,
+        )
+        .unwrap();
+        sync.add_file(
+            &crate::build_android::android_stage_rel_for_pack_path(
+                "assets/Assets/StreamingAssets/unbound/foo.bin",
+            ),
+            &collision_bin,
+        )
+        .unwrap();
+        sync.add_bytes("assets/unbound/manifest.json", b"{\"ok\":true}".to_vec())
+            .unwrap();
+        sync.commit(&[]).unwrap();
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let plugins = AndroidSdkPlugins::default();
+        let out = dir.join("gradle-out");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out,
+            package_name: "com.example.streaming",
+            product_name: "Streaming",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+
+        let gradle_assets = out.join("app/src/main/assets");
+        assert_eq!(
+            fs::read(gradle_assets.join("Audio/Init.bnk")).unwrap(),
+            b"BKHD-init"
+        );
+        assert_eq!(
+            fs::read(gradle_assets.join("aa/settings.json")).unwrap(),
+            b"{}"
+        );
+        assert!(
+            !gradle_assets
+                .join("unbound/assets/Assets/StreamingAssets/Audio/Init.bnk")
+                .exists()
+        );
+        assert!(
+            !gradle_assets
+                .join("unbound/assets/Assets/StreamingAssets/aa/settings.json")
+                .exists()
+        );
+        assert_eq!(
+            fs::read(gradle_assets.join("unbound/assets/Assets/StreamingAssets/unbound/foo.bin"))
+                .unwrap(),
+            b"collision"
+        );
+        assert_eq!(
+            fs::read(gradle_assets.join("unbound/manifest.json")).unwrap(),
+            b"{\"ok\":true}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

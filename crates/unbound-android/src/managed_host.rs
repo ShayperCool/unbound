@@ -481,7 +481,8 @@ fn set_android_app_handle(app: &winit::platform::android::activity::AndroidApp) 
     let _ = ANDROID_APP_HANDLE.set(app.clone());
 }
 
-/// Reads an asset from disk if already extracted, otherwise directly from APK `assets/unbound/`
+/// Reads an asset from disk if already extracted, otherwise directly from APK `assets/`
+/// (root `assets/<rel>` first for `StreamingAssets`, else `assets/unbound/{pack_path}`)
 /// in memory without copying it onto `/data`.
 fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec<u8>> {
     if let Ok(bytes) = std::fs::read(local_file) {
@@ -491,8 +492,7 @@ fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec
     if !pack_path.is_empty()
         && let Some(app) = ANDROID_APP_HANDLE.get()
     {
-        let key = format!("unbound/{pack_path}");
-        return crate::asset_pack::read_android_asset(app, &key);
+        return crate::asset_pack::read_packed_android_asset(app, pack_path);
     }
     #[cfg(not(target_os = "android"))]
     let _ = pack_path;
@@ -761,7 +761,8 @@ fn parse_umesh_payload_to_owned_mesh(
     unbound_render::ffi::parse_umesh_payload_to_owned_mesh(payload, crate::bundles::decode_base64)
 }
 
-/// Ensures `local_file` exists on disk, lazily extracting `"unbound/{pack_path}"` from the APK on
+/// Ensures `local_file` exists on disk, lazily extracting `pack_path` from the APK (trying root
+/// `assets/<rel>` first for `StreamingAssets`, with fallback to `assets/unbound/{pack_path}`) on
 /// first access when needed by path-based loaders (`DocumentLoader`, `AssetBundle`, `TextAsset`,
 /// FreeType fonts, audio decoding).
 fn ensure_extracted_asset(pack_path: &str, local_file: &std::path::Path) -> Option<PathBuf> {
@@ -772,13 +773,12 @@ fn ensure_extracted_asset(pack_path: &str, local_file: &std::path::Path) -> Opti
     if !pack_path.is_empty()
         && let Some(app) = ANDROID_APP_HANDLE.get()
     {
-        let key = format!("unbound/{pack_path}");
-        match crate::asset_pack::extract_android_asset_to_file(app, &key, local_file) {
+        match crate::asset_pack::extract_packed_android_asset_to_file(app, pack_path, local_file) {
             Ok(true) => return Some(local_file.to_path_buf()),
             Ok(false) => {}
             Err(err) => {
                 crate::android_log_warn(&format!(
-                    "Unbound: lazy extraction of {key} failed: {err:#}"
+                    "Unbound: lazy extraction of {pack_path} failed: {err:#}"
                 ));
             }
         }
@@ -4152,17 +4152,16 @@ mod android_coreclr {
                                 break;
                             }
                             let rel = files_ref[i];
-                            let asset_key = format!("unbound/{rel}");
                             let dst = data_ref.join(rel);
-                            match crate::asset_pack::extract_android_asset_direct(
-                                app_ref, &asset_key, &dst,
+                            match crate::asset_pack::extract_packed_android_asset_direct(
+                                app_ref, rel, &dst,
                             ) {
                                 Ok(true) => {
                                     count_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 Ok(false) => {
                                     crate::android_log_warn(&format!(
-                                        "Unbound: APK asset missing during extraction: {asset_key}"
+                                        "Unbound: APK asset missing during extraction: {rel}"
                                     ));
                                 }
                                 Err(err) => {
