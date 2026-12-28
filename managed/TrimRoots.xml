@@ -236,6 +236,7 @@
     <type fullname="UnityEngine.TextCore.Text.Character" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextElement" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="all" />
+    <type fullname="UnityEngine.RuntimeTextSettings" preserve="all" />
     <type fullname="UnityEngine.TextCore.Text.FontAsset" preserve="all" />
     <type fullname="UnityEngine.Networking.PlayerConnection.PlayerConnection" preserve="all" />
     <!-- Preserve all built-in UIElements controls, UXML objects/bindings, and style interfaces
