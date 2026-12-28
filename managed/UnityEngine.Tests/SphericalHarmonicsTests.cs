@@ -168,10 +168,10 @@ namespace Unbound.Tests
             // Measured on Unity 6000.0.71f1 (Gamma color space, AmbientMode.Trilight) with HDR
             // m_AmbientSkyColor > 1.0: values above 1.0 must never be clamped to [0, 1] during
             // YAML deserialization, RenderSettings storage, GammaToLinearSpace, or SH projection.
-            var mode = RenderSettings.ambientMode;
-            var sky = RenderSettings.ambientSkyColor;
-            var equator = RenderSettings.ambientEquatorColor;
-            var ground = RenderSettings.ambientGroundColor;
+            var stateFields = (System.Reflection.FieldInfo[])typeof(RenderSettings)
+                .GetField("s_StateFields", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                .GetValue(null);
+            var savedState = System.Array.ConvertAll(stateFields, f => f.GetValue(null));
             try
             {
                 var doc = UnityYaml.Parse(
@@ -200,7 +200,7 @@ namespace Unbound.Tests
                         Assert.True(Mathf.Abs(expected[c * 9 + i] - sh[c, i]) < 1e-4f,
                             $"[{c},{i}] expected {expected[c * 9 + i]} got {sh[c, i]}");
 
-                // Control: clamping HDR sky to [0, 1] drops red L0 from ~0.9289 to ~0.3547.
+                // Control: clamping HDR sky to [0, 1] drops red L0 from ~0.9289 to ~0.3298.
                 RenderSettings.ambientSkyColor = new Color(1f, 1f, 1f, 1f);
                 var clampedSh = RenderSettings.ambientProbe;
                 Assert.True(sh[0, 0] - clampedSh[0, 0] > 0.5f,
@@ -208,10 +208,7 @@ namespace Unbound.Tests
             }
             finally
             {
-                RenderSettings.ambientSkyColor = sky;
-                RenderSettings.ambientEquatorColor = equator;
-                RenderSettings.ambientGroundColor = ground;
-                RenderSettings.ambientMode = mode;
+                for (int i = 0; i < stateFields.Length; i++) stateFields[i].SetValue(null, savedState[i]);
             }
         }
     }
