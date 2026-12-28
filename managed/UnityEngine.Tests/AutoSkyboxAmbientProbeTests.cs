@@ -74,7 +74,10 @@ namespace Unbound.Tests
             int bakeOnSceneLoad,
             int? lightingSettingsGiWorkflowMode,
             DefaultReflectionMode reflectionMode = DefaultReflectionMode.Skybox,
-            int reflectionResolution = 128)
+            int reflectionResolution = 128,
+            int lightingSettingsVersion = 6,
+            string lightingDataAssetRef = "{fileID: 0}",
+            bool includeSerializedZeroAmbientProbe = false)
         {
             var file = new LoadedFile { Path = scene.Path };
             const long skyFileId = 1001;
@@ -85,18 +88,26 @@ namespace Unbound.Tests
             {
                 var ls = new LightingSettings();
                 var lsDoc = UnityYaml.Parse(
-                    $"%YAML 1.1\n--- !u!850595691 &{lsFileId}\nLightingSettings:\n  m_GIWorkflowMode: {lightingSettingsGiWorkflowMode.Value}\n")[0];
+                    $"%YAML 1.1\n--- !u!850595691 &{lsFileId}\nLightingSettings:\n  serializedVersion: {lightingSettingsVersion}\n  m_GIWorkflowMode: {lightingSettingsGiWorkflowMode.Value}\n")[0];
                 ls.ReadSerialized(lsDoc.Body, file);
                 file.Objects[lsFileId] = ls;
             }
 
             string skyRef = hasSkybox ? $"{{fileID: {skyFileId}}}" : "{fileID: 0}";
             string lsRef = lightingSettingsGiWorkflowMode.HasValue ? $"{{fileID: {lsFileId}}}" : "{fileID: 0}";
+            string ambientProbeBlock = "";
+            if (includeSerializedZeroAmbientProbe)
+            {
+                var sb = new System.Text.StringBuilder("  m_AmbientProbe:\n");
+                for (int k = 0; k < 27; k++)
+                    sb.Append($"    sh[{k,2}]: 0\n");
+                ambientProbeBlock = sb.ToString();
+            }
 
             var rsDoc = UnityYaml.Parse(
-                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 9\n  m_AmbientMode: {(int)ambientMode}\n  m_DefaultReflectionMode: {(int)reflectionMode}\n  m_DefaultReflectionResolution: {reflectionResolution}\n  m_SkyboxMaterial: {skyRef}\n")[0];
+                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 10\n  m_AmbientMode: {(int)ambientMode}\n  m_DefaultReflectionMode: {(int)reflectionMode}\n  m_DefaultReflectionResolution: {reflectionResolution}\n  m_SkyboxMaterial: {skyRef}\n{ambientProbeBlock}")[0];
             var lmDoc = UnityYaml.Parse(
-                $"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {lightmapSettingsVersion}\n  m_GIWorkflowMode: {lightmapGiWorkflowMode}\n  m_BakeOnSceneLoad: {bakeOnSceneLoad}\n  m_LightingDataAsset: {{fileID: 0}}\n  m_LightingSettings: {lsRef}\n")[0];
+                $"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {lightmapSettingsVersion}\n  m_GIWorkflowMode: {lightmapGiWorkflowMode}\n  m_BakeOnSceneLoad: {bakeOnSceneLoad}\n  m_LightingDataAsset: {lightingDataAssetRef}\n  m_LightingSettings: {lsRef}\n")[0];
 
             SceneSettings.Apply(rsDoc, file, scene, firstOverride: true);
             SceneSettings.Apply(lmDoc, file, scene, firstOverride: true);
@@ -576,6 +587,129 @@ namespace Unbound.Tests
                 RenderSettings.ClearDomainState();
                 foreach (var c in created)
                     if (c != null && !c.m_Destroyed) Object.DestroyImmediate(c);
+            }
+        }
+
+        [Fact]
+        public void AutoEnvironmentMigrationMatchesUnity6000VersionAndDanglingLightingDataRules()
+        {
+            QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+            SupportedRenderingFeatures.active.ambientProbeBaking = true;
+            SupportedRenderingFeatures.active.defaultReflectionProbeBaking = true;
+            ProjectInfo.IsAndroidPlayer = true;
+
+            const string danglingGuid = "deadbeefdeadbeefdeadbeefdeadbeef";
+            const string validGuid = "1234567890abcdef1234567890abcdef";
+            string danglingRef = $"{{fileID: 11200000, guid: {danglingGuid}, type: 2}}";
+            string validRef = $"{{fileID: 11200000, guid: {validGuid}, type: 2}}";
+            string validJson = "{\"ambientProbe\":[0.2,0,0,0,0,0,0,0,0,0.3,0,0,0,0,0,0,0,0,0.4,0,0,0,0,0,0,0,0],\"lightmaps\":[],\"lightmapsMode\":0,\"renderers\":[],\"lights\":[],\"reflectionProbes\":[]}";
+
+            var prevReader = RenderSettings.s_ReadLightingDataForTests;
+            RenderSettings.s_ReadLightingDataForTests = r =>
+                string.Equals(r.Guid, validGuid, StringComparison.OrdinalIgnoreCase) ? validJson : "null";
+
+            var scene = SceneManager.CreateScene("AutoEnvVersionMatrix");
+            var data = scene.Data;
+            data.Path = "Assets/AutoEnvVersionMatrix.unity";
+            SceneManager.SetActiveScene(scene);
+            try
+            {
+                // 1. LightingSettings serializedVersion >= 9 (Unity 6) ignores m_GIWorkflowMode: 0,
+                //    while serializedVersion == 8 still migrates it (boundary control).
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 9);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 8);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // 2. LightmapSettings serializedVersion <= 11 ignores m_BakeOnSceneLoad: 1 when
+                //    m_GIWorkflowMode == 1 (manual).
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 11, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: null);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // 3. LightmapSettings serializedVersion == 12 lets LightingSettings override
+                //    m_BakeOnSceneLoad: 1 (both v6 manual and v9 with stale m_GIWorkflowMode: 0),
+                //    while null LightingSettings falls back to m_BakeOnSceneLoad: 1.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: 1, lightingSettingsVersion: 6);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 9);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: null);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // 4. Dangling (missing) m_LightingDataAsset behaves identically to null across
+                //    v11/v12/v13, while a valid LightingDataAsset suppresses auto-bake and supplies
+                //    its stored ambientProbe.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 9,
+                    lightingDataAssetRef: danglingRef);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 11, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: null, lightingDataAssetRef: danglingRef);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 6,
+                    lightingDataAssetRef: danglingRef);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 11, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: null, lightingDataAssetRef: danglingRef);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: null, lightingDataAssetRef: validRef);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Equal(0.2f, RenderSettings.ambientProbe[0, 0], 4);
+                Assert.Equal(0.3f, RenderSettings.ambientProbe[1, 0], 4);
+                Assert.Equal(0.4f, RenderSettings.ambientProbe[2, 0], 4);
+
+                // 5. Built scene with inline m_AmbientProbe (even all zeros) and null
+                //    m_GeneratedSkyboxReflection must not trigger auto-bake for either probe or
+                //    default reflection even if m_BakeOnSceneLoad: 1 is serialized.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: null, includeSerializedZeroAmbientProbe: true);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+            }
+            finally
+            {
+                RenderSettings.s_ReadLightingDataForTests = prevReader;
+                RealtimeGI.SceneUnloaded(data.Handle.Value);
+                SceneManagerInternal.Close(data, remove: true);
+                RenderSettings.ClearDomainState();
             }
         }
     }

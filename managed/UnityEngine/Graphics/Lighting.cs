@@ -1099,6 +1099,7 @@ namespace UnityEngine
             s_DefaultReflectionMode == DefaultReflectionMode.Skybox
             && s_Skybox != null
             && !s_Skybox.m_Destroyed
+            && !s_SerializedProbe.HasValue
             && (s_BakedReflection == null || s_BakedReflection.m_Destroyed)
             && (s_SerializedReflection == null || s_SerializedReflection.m_Destroyed)
             && SupportedRenderingFeatures.active.defaultReflectionProbeBaking;

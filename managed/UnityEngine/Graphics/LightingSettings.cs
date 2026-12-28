@@ -366,7 +366,12 @@ namespace UnityEngine
             m_State.AtrousSigmaIndirect = body.Float("m_PVRFilteringAtrousPositionSigmaIndirect", m_State.AtrousSigmaIndirect);
             m_State.AtrousSigmaAO = body.Float("m_PVRFilteringAtrousPositionSigmaAO", m_State.AtrousSigmaAO);
             m_State.RespectSceneVisibility = body.Bool("m_RespectSceneVisibilityWhenBakingGI", m_State.RespectSceneVisibility);
-            m_State.LegacyAutoGenerate = body.Get("m_GIWorkflowMode") != null && body.Int("m_GIWorkflowMode", 1) == 0;
+            // Unity 6000.0 (serializedVersion >= 9) removed m_GIWorkflowMode; legacy
+            // auto-generate migration applies only to LightingSettings serializedVersion <= 8.
+            int version = body.Int("serializedVersion", 1);
+            m_State.LegacyAutoGenerate = version <= 8
+                && body.Get("m_GIWorkflowMode") != null
+                && body.Int("m_GIWorkflowMode", 1) == 0;
         }
 
         internal Object CloneObject() => new LightingSettings { m_State = m_State };

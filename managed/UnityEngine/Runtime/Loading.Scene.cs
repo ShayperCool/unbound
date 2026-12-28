@@ -609,24 +609,30 @@ namespace Unbound.Runtime
         /// Editor then bakes it (tests/projects/realtimegi, the bake cases; a scene loaded at
         /// runtime is not baked).</summary>
         internal static bool AsksForBake(YNode lightmapSettings, ObjectRef data) =>
-            data.IsNull && lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
+            data.IsNull
+            && lightmapSettings.Int("serializedVersion", 13) >= 12
+            && lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
 
         /// <summary>Whether a scene without a LightingDataAsset asks for automatic environment
         /// baking (matches Unity 6000.0.71f1, tests/projects/autodefaultreflection):
-        /// <c>serializedVersion &gt;= 13</c> reads <c>m_BakeOnSceneLoad != 0</c>;
-        /// <c>serializedVersion == 12</c> migrates from <see cref="LightingSettings.LegacyAutoGenerate"/>;
-        /// <c>serializedVersion &lt;= 11</c> migrates directly from <c>m_GIWorkflowMode == 0</c>.</summary>
+        /// <c>serializedVersion &lt;= 11</c> migrates directly from <c>m_GIWorkflowMode == 0</c>
+        /// (ignoring <c>m_BakeOnSceneLoad</c>);
+        /// <c>serializedVersion == 12</c> takes <see cref="LightingSettings.LegacyAutoGenerate"/>
+        /// when <paramref name="lightingSettings"/> is present (overriding <c>m_BakeOnSceneLoad</c>),
+        /// else falls back to <c>m_BakeOnSceneLoad != 0</c>;
+        /// <c>serializedVersion &gt;= 13</c> reads <c>m_BakeOnSceneLoad != 0</c>.</summary>
         internal static bool AsksAutoEnvironment(YNode lightmapSettings, ObjectRef data, LightingSettings lightingSettings)
         {
             if (!data.IsNull) return false;
-            if (lightmapSettings.Int("m_BakeOnSceneLoad") != 0) return true;
             int version = lightmapSettings.Int("serializedVersion", 13);
             if (version <= 11)
                 return lightmapSettings.Get("m_GIWorkflowMode") != null
                     && lightmapSettings.Int("m_GIWorkflowMode", 1) == 0;
             if (version == 12)
-                return lightingSettings != null && lightingSettings.LegacyAutoGenerate;
-            return false;
+                return lightingSettings != null
+                    ? lightingSettings.LegacyAutoGenerate
+                    : lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
+            return lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
         }
 
         internal static void Apply(YDocument doc, IReferenceResolver resolver, SceneData scene = null, bool? firstOverride = null)
