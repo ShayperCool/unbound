@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/perf/run_perf_suite.py (schema, comparison, release notes, privacy)."""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_perf_suite as perf  # noqa: E402
+
+
+def _sample_metrics(scale: float = 1.0, alloc_count: int = 0, native_astc: bool = True) -> dict:
+    return {
+        "schema_version": 1,
+        "draw_batch_parse_1k_us": {
+            "p50": round(30.0 * scale, 3),
+            "p95": round(36.0 * scale, 3),
+            "alloc_count": alloc_count,
+            "alloc_bytes": alloc_count * 64,
+        },
+        "draw_batch_parse_5k_us": {
+            "p50": round(150.0 * scale, 3),
+            "p95": round(170.0 * scale, 3),
+            "alloc_count": alloc_count,
+            "alloc_bytes": alloc_count * 64,
+        },
+        "draw_prep_and_sort_1k_us": {
+            "p50": round(80.0 * scale, 3),
+            "p95": round(95.0 * scale, 3),
+            "alloc_count": 0,
+            "alloc_bytes": 0,
+        },
+        "draw_prep_and_sort_5k_us": {
+            "p50": round(420.0 * scale, 3),
+            "p95": round(480.0 * scale, 3),
+            "alloc_count": 0,
+            "alloc_bytes": 0,
+        },
+        "transform_hierarchy_1k_us": {
+            "p50": round(12.0 * scale, 3),
+            "p95": round(15.0 * scale, 3),
+            "alloc_count": 0,
+            "alloc_bytes": 0,
+        },
+        "transform_hierarchy_4k_us": {
+            "p50": round(48.0 * scale, 3),
+            "p95": round(55.0 * scale, 3),
+            "alloc_count": 0,
+            "alloc_bytes": 0,
+        },
+        "culling_frustum_4k_us": {
+            "p50": round(40.0 * scale, 3),
+            "p95": round(46.0 * scale, 3),
+            "alloc_count": 0,
+            "alloc_bytes": 0,
+        },
+        "utex_astc6x6_encode_256_ms": {
+            "p50": round(18.5 * scale, 3),
+            "p95": round(21.0 * scale, 3),
+            "alloc_count": 12,
+            "alloc_bytes": 32768,
+            "compressed_bytes": 29628,
+            "vram_bytes_1024": 467856 if native_astc else 4194304,
+            "rgba8_vram_bytes_1024": 4194304,
+            "native_block_upload": native_astc,
+        },
+        "utex_etc2_encode_256_ms": {
+            "p50": round(12.0 * scale, 3),
+            "p95": round(14.0 * scale, 3),
+            "alloc_count": 10,
+            "alloc_bytes": 65536,
+            "compressed_bytes": 65580,
+            "vram_bytes_1024": 1048576,
+            "rgba8_vram_bytes_1024": 4194304,
+            "native_block_upload": True,
+        },
+        "udoc_pack_and_read_1k_ms": {
+            "p50": round(5.5 * scale, 3),
+            "p95": round(6.2 * scale, 3),
+            "alloc_count": 300,
+            "alloc_bytes": 2500000,
+            "compressed_bytes": 120000,
+            "uncompressed_bytes": 1536000,
+            "peak_live_bytes": 1800000,
+        },
+        "shader_parse_and_lower_ms": {
+            "p50": round(9.2 * scale, 3),
+            "p95": round(10.8 * scale, 3),
+            "alloc_count": 800,
+            "alloc_bytes": 512000,
+            "wgsl_bytes": 4200,
+        },
+        "peak_rss_mb": round(64.5 * scale, 3),
+    }
+
+
+def _sample_doc(version: str, profile_id: str, scale: float = 1.0, **kwargs) -> dict:
+    return {
+        "schema_version": 1,
+        "hardware": {
+            "profile_id": profile_id,
+            "os": "linux",
+            "arch": "x86_64",
+            "cpu_model": "Generic x86_64 CPU",
+            "cpu_cores": 8,
+            "ram_gb": 32,
+            "gpu_model": "NVIDIA GeForce RTX 4060",
+            "graphics_backend": "vulkan",
+            "git_sha": "70f54971c9d9",
+            "version": version,
+            "timestamp_utc": "2026-12-28T00:00:00Z",
+        },
+        "tier1_gates": {
+            "rust_perf_gates": {"passed": True, "exit_code": 0},
+            "managed_alloc_gates": {"passed": True, "exit_code": 0},
+        },
+        "metrics": _sample_metrics(scale=scale, **kwargs),
+    }
+
+
+class PrivacySanitizerTests(unittest.TestCase):
+    def test_accepts_anonymized_baseline_json(self):
+        doc = _sample_doc("v6.0.7", "linux-x86_64-rtx4060")
+        perf.assert_privacy_clean(json.dumps(doc, indent=2))
+
+    def test_rejects_hostname(self):
+        host = socket.gethostname()
+        if len(host.strip()) >= 3:
+            with self.assertRaises(perf.PrivacyViolationError):
+                perf.assert_privacy_clean(f"host={host}")
+
+    def test_rejects_username(self):
+        user = getpass.getuser()
+        if len(user.strip()) >= 3:
+            with self.assertRaises(perf.PrivacyViolationError):
+                perf.assert_privacy_clean(f"author: {user}")
+
+    def test_rejects_home_env_and_path_patterns(self):
+        home = os.environ.get("HOME") or str(Path.home())
+        if len(home) >= 3:
+            with self.assertRaises(perf.PrivacyViolationError):
+                perf.assert_privacy_clean(f"path: {home}/project")
+
+        for leaked in (
+            "file=/home/alice/work/unbound",
+            "file=/Users/bob/Desktop/report.md",
+            r"C:\Users\charlie\AppData\Local\unbound",
+            "dir=/mnt/data/private-worktree",
+        ):
+            with self.assertRaises(perf.PrivacyViolationError, msg=f"should reject {leaked}"):
+                perf.assert_privacy_clean(leaked)
+
+    def test_gpu_slugify_produces_clean_profile_ids(self):
+        self.assertEqual(perf.slugify_gpu("NVIDIA GeForce RTX 4060"), "rtx4060")
+        self.assertEqual(perf.slugify_gpu("NVIDIA GeForce RTX 4060 Laptop GPU"), "rtx4060-laptop")
+        self.assertEqual(perf.slugify_gpu("Apple M2 Pro"), "apple-m2-pro")
+        self.assertEqual(perf.slugify_gpu("none"), "cpu")
+        self.assertEqual(
+            perf.make_profile_id("linux", "x86_64", "NVIDIA GeForce RTX 4060", mode="local"),
+            "linux-x86_64-rtx4060",
+        )
+        self.assertEqual(
+            perf.make_profile_id("linux", "x86_64", "NVIDIA GeForce RTX 4060", mode="ci"),
+            "ci-linux-x86_64",
+        )
+
+
+class AggregationAndComparisonTests(unittest.TestCase):
+    def test_aggregate_uses_median_for_timings_and_max_for_allocs(self):
+        runs = [
+            _sample_metrics(scale=1.0, alloc_count=0),
+            _sample_metrics(scale=2.0, alloc_count=3),
+            _sample_metrics(scale=1.1, alloc_count=0),
+        ]
+        agg = perf.aggregate_bench_runs(runs)
+        self.assertAlmostEqual(agg["draw_batch_parse_1k_us"]["p50"], 33.0, places=2)
+        self.assertEqual(agg["draw_batch_parse_1k_us"]["alloc_count"], 3)
+        self.assertTrue(agg["utex_astc6x6_encode_256_ms"]["native_block_upload"])
+
+    def test_compare_passing_within_threshold(self):
+        base = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0)
+        curr = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.05)
+        comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=20.0)
+        self.assertTrue(comp["passed"])
+        self.assertEqual(comp["deterministic_failures"], [])
+        self.assertEqual(comp["timing_failures"], [])
+        md = perf.render_comparison_markdown(comp, tier1=curr["tier1_gates"])
+        self.assertIn("| Metric | Baseline | Current | Delta % | Status |", md)
+        self.assertIn("Draw batch parse (1k)", md)
+
+    def test_compare_fails_on_timing_regression_past_threshold(self):
+        base = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0)
+        curr = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.35)
+        comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=20.0)
+        self.assertFalse(comp["passed"])
+        self.assertTrue(len(comp["timing_failures"]) > 0)
+        self.assertTrue(any(r["status"] == "FAIL" for r in comp["rows"]))
+
+    def test_compare_fails_on_deterministic_alloc_and_vram_regressions(self):
+        base = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0, alloc_count=0, native_astc=True)
+        curr = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0, alloc_count=2, native_astc=False)
+        comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=100.0)
+        self.assertFalse(comp["passed"])
+        self.assertTrue(any("alloc_count" in f for f in comp["deterministic_failures"]))
+        self.assertTrue(any("native_block_upload" in f for f in comp["deterministic_failures"]))
+        self.assertTrue(any("vram_bytes_1024" in f for f in comp["deterministic_failures"]))
+
+
+class ReleaseNotesRenderingTests(unittest.TestCase):
+    def test_render_release_notes_standalone_and_with_previous_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v606 = root / "v6.0.6"
+            v607 = root / "v6.0.7"
+            v606.mkdir()
+            v607.mkdir()
+
+            (v606 / "linux-x86_64-rtx4060.json").write_text(
+                json.dumps(_sample_doc("v6.0.6", "linux-x86_64-rtx4060", scale=1.1)),
+                encoding="utf-8",
+            )
+            (v607 / "linux-x86_64-rtx4060.json").write_text(
+                json.dumps(_sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0)),
+                encoding="utf-8",
+            )
+
+            # Standalone (first version: no previous tag)
+            md_first = perf.render_release_notes("v6.0.6", baselines_root=root)
+            self.assertIn("## Performance & Memory Baseline (v6.0.6)", md_first)
+            self.assertIn("Native ASTC 6x6 1024x1024 GPU footprint", md_first)
+            self.assertIn("8.96x", md_first)
+
+            # Delta against previous version
+            md_next = perf.render_release_notes("v6.0.7", baselines_root=root)
+            self.assertIn("## Performance & Memory Baseline (v6.0.7)", md_next)
+            self.assertIn("| Metric | v6.0.6 | v6.0.7 | Delta % | Status |", md_next)
+            self.assertIn("IMPROVED", md_next)
+
+            # Latest resolution picks v6.0.7
+            latest = perf.resolve_baseline_path("latest", "linux-x86_64-rtx4060", baselines_root=root)
+            self.assertEqual(latest, v607 / "linux-x86_64-rtx4060.json")
+
+            # Standalone summary renders all metrics cleanly when no CI baseline exists yet
+            standalone = perf.render_standalone_markdown(
+                "ci-linux-x86_64",
+                _sample_metrics(),
+                tier1={"rust_perf_gates": {"passed": True}},
+                note="No matching baseline found yet.",
+            )
+            self.assertIn("Tier 1 gates: `rust_perf_gates`: PASS", standalone)
+            self.assertIn("Draw batch parse (1k)", standalone)
+            self.assertIn("Peak RSS", standalone)
+
+
+if __name__ == "__main__":
+    unittest.main()

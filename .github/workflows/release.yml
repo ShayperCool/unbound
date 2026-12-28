@@ -595,7 +595,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: tools/release
+          sparse-checkout: |
+            tools/release
+            tools/perf
+            benchmarks/baselines
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
@@ -606,6 +609,15 @@ jobs:
           python-version: '3.12'
       - name: Validate all platform checksums
         run: python3 -B tools/release/catalog.py receipt --tag "$GITHUB_REF_NAME"
+      - name: Package performance baselines and render release notes
+        run: |
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          printf 'For the current standalone Hub, see [Unbound releases](https://github.com/ShayperCool/unbound/releases).\n' > "$notes_file"
+          if [ -d "benchmarks/baselines/$GITHUB_REF_NAME" ] && compgen -G "benchmarks/baselines/$GITHUB_REF_NAME/*.json" > /dev/null; then
+            tar -czf "dist/perf-baselines-${GITHUB_REF_NAME}.tar.gz" -C benchmarks/baselines "$GITHUB_REF_NAME"
+            printf '\n' >> "$notes_file"
+            python3 -B tools/perf/run_perf_suite.py --render-release-notes "$GITHUB_REF_NAME" >> "$notes_file"
+          fi
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -619,4 +631,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes \
             --title "$title" "${flags[@]}" \
-            --notes "For the current standalone Hub, see [Unbound releases](https://github.com/ShayperCool/unbound/releases)."
+            --notes-file "$RUNNER_TEMP/release-notes.md"

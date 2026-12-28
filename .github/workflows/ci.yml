@@ -89,6 +89,8 @@ jobs:
           PY
       - name: Run Python validation unit tests
         run: python3 -m unittest discover -s tools/validation -p 'test_*.py' -v
+      - name: Run Python perf suite unit tests
+        run: python3 -m unittest discover -s tools/perf -p 'test_*.py' -v
 
   build-and-test:
     name: Build & test (linux-x86_64)
@@ -196,3 +198,19 @@ jobs:
           UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           UNBOUND_OFFLINE: '1'
         run: dotnet test managed/UnityEngine.Tests/UnityEngine.Tests.csproj -c Release
+
+      - name: Run Tier 1 perf gates & Tier 2 release perf benchmarks
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: |
+          python3 tools/perf/run_perf_suite.py \
+            --mode ci \
+            --direct-cargo \
+            --compare-baseline latest \
+            --fail-on-timing-regression 100 \
+            --markdown-out "${{ runner.temp }}/perf-summary.md" \
+            --json-out "${{ runner.temp }}/perf-summary.json"
+          if [ -f "${{ runner.temp }}/perf-summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "${{ runner.temp }}/perf-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
