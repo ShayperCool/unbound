@@ -654,13 +654,252 @@ fn builtin_opaque_grab_pass_sorts_after_non_grab_in_same_queue() {
                 expected_large.iter().map(|k| k.index).collect::<Vec<_>>(),
                 "tier={tier} crit={crit:#x}: radix fast path must match introsort"
             );
-            // Verify monotonic (queue, grab) ordering across the entire sorted output.
+            // Verify monotonic (sorting_layer, sorting_order, queue, grab) ordering across the entire sorted output.
             for w in large.windows(2) {
-                let a_key = (w[0].queue, (w[0].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
-                let b_key = (w[1].queue, (w[1].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
+                let a_key = (
+                    w[0].sorting_layer,
+                    w[0].sorting_order,
+                    w[0].queue,
+                    (w[0].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0,
+                );
+                let b_key = (
+                    w[1].sorting_layer,
+                    w[1].sorting_order,
+                    w[1].queue,
+                    (w[1].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0,
+                );
                 assert!(
                     a_key <= b_key,
-                    "tier={tier} crit={crit:#x}: out-of-order (queue, grab): {a_key:?} > {b_key:?}"
+                    "tier={tier} crit={crit:#x}: out-of-order (layer, order, queue, grab): {a_key:?} > {b_key:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn builtin_opaque_sorts_by_sorting_layer_order_and_sorting_group() {
+    let mut scratch = SortScratch::default();
+    let crit_no_dist = SORT_MODE_BUILTIN_CAMERA | SORT_MODE_BUILTIN_NO_DISTANCE_SORT;
+    for &crit in &[SORT_MODE_BUILTIN_CAMERA, crit_no_dist] {
+        // Coplanar AlphaTest (2450) and Geometry (2000) draws: sortingLayer beats sortingOrder,
+        // sortingOrder beats renderQueue, GrabPass, FrontToBack distance, and rendererPriority,
+        // while transparent (> 2500) still always draws after opaque (<= 2500).
+        let mut keys = vec![
+            // Index 1: Transparent Q3000, layer 0, order 0 -> must still sort LAST.
+            NativeSortKey {
+                queue: 3000,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 100.0,
+                shader_id: 1,
+                state_mat: 1,
+                sequence: 1,
+                index: 1,
+                ..Default::default()
+            },
+            // Index 2: AlphaTest Q2450, layer 1, order 0 -> beats layer 0 order 10.
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 1,
+                sorting_order: 0,
+                distance: 1.0,
+                shader_id: 1,
+                state_mat: 1,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+            // Index 3: Geometry Q2000, layer 0, order 10 -> beats AlphaTest Q2450 order 1.
+            NativeSortKey {
+                queue: 2000,
+                sorting_layer: 0,
+                sorting_order: 10,
+                distance: 1.0,
+                shader_id: 1,
+                state_mat: 1,
+                sequence: 3,
+                index: 3,
+                ..Default::default()
+            },
+            // Index 4: AlphaTest Q2450, layer 0, order 1 (closer than order 0, non-grab).
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 1,
+                distance: 1.0,
+                shader_id: 1,
+                state_mat: 1,
+                renderer_priority: 0,
+                sequence: 4,
+                index: 4,
+                ..Default::default()
+            },
+            // Index 5: AlphaTest Q2450, layer 0, order 0 (farther, GrabPass, higher rendererPriority).
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 50.0,
+                shader_id: 99,
+                state_mat: 99,
+                renderer_priority: 100,
+                sort_flags: SORT_KEY_FLAG_GRAB_PASS,
+                sequence: 5,
+                index: 5,
+                ..Default::default()
+            },
+        ];
+        let mut expected = keys.clone();
+        sort_keys_introsort(&mut expected, &[], crit);
+        sort_keys_vec_with_scratch(&mut keys, &[], crit, &mut scratch);
+        assert_eq!(
+            keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![5, 4, 3, 2, 1],
+            "crit={crit:#x}: expected layer->order->queue within opaque, then transparent"
+        );
+        assert_eq!(
+            keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+            expected.iter().map(|k| k.index).collect::<Vec<_>>(),
+        );
+
+        // SortingGroup hierarchy in opaque: Group 10 (order 5) sorts after Group 20 (order 1)
+        // regardless of child order/queue; children inside Group 10 sort by child sorting_order.
+        let levels = [
+            NativeSortLevel {
+                id: 10,
+                sorting_layer: 0,
+                sorting_order: 5,
+                distance: 2.0,
+            },
+            NativeSortLevel {
+                id: 20,
+                sorting_layer: 0,
+                sorting_order: 1,
+                distance: 10.0,
+            },
+        ];
+        let mut grouped = vec![
+            // Index 10: Group 10 (order 5), child order 1
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 1,
+                group_level_start: 0,
+                group_level_count: 1,
+                distance: 2.0,
+                sequence: 1,
+                index: 10,
+                ..Default::default()
+            },
+            // Index 11: Group 20 (order 1), child order 99
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 99,
+                group_level_start: 1,
+                group_level_count: 1,
+                distance: 10.0,
+                sequence: 2,
+                index: 11,
+                ..Default::default()
+            },
+            // Index 12: Group 10 (order 5), child order 0
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 0,
+                group_level_start: 0,
+                group_level_count: 1,
+                distance: 2.0,
+                sequence: 3,
+                index: 12,
+                ..Default::default()
+            },
+            // Index 13: Ungrouped order 3 -> sorts between Group 20 (1) and Group 10 (5)
+            NativeSortKey {
+                queue: 2000,
+                sorting_layer: 0,
+                sorting_order: 3,
+                distance: 1.0,
+                sequence: 4,
+                index: 13,
+                ..Default::default()
+            },
+        ];
+        let mut grouped_exp = grouped.clone();
+        sort_keys_introsort(&mut grouped_exp, &levels, crit);
+        sort_keys_vec_with_scratch(&mut grouped, &levels, crit, &mut scratch);
+        assert_eq!(
+            grouped.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![11, 13, 12, 10],
+            "crit={crit:#x}: opaque SortingGroup order and inner child order mismatch"
+        );
+        assert_eq!(
+            grouped.iter().map(|k| k.index).collect::<Vec<_>>(),
+            grouped_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+        );
+
+        // Large ungrouped opaque partitions (> RADIX_SMALL_THRESHOLD) spanning Key32, Key64,
+        // and Key128 radix tiers with varying negative/positive sorting_layer & sorting_order.
+        for (tier, (layer_span, order_span, mesh_step, shader_step)) in [
+            ("key32", (3i32, 7i32, 1u64, 1u32)),
+            ("key64", (17i32, 500i32, 1u64 << 18, 1u32 << 8)),
+            ("key128", (1000i32, 30000i32, 1u64 << 42, 1u32 << 20)),
+        ] {
+            let mut rng = Lcg(0x9e37_79b9_7f4a_7c15 ^ (order_span as u64));
+            let mut large = Vec::with_capacity(96);
+            for i in 0..96u32 {
+                let layer = (rng.next_u32() % (layer_span as u32)) as i32 - (layer_span / 2);
+                let order = (rng.next_u32() % (order_span as u32)) as i32 - (order_span / 2);
+                let queue = if (rng.next_u32() & 1) == 0 {
+                    2000
+                } else {
+                    2450
+                };
+                large.push(NativeSortKey {
+                    queue,
+                    sorting_layer: layer,
+                    sorting_order: order,
+                    distance: 1.0 + (rng.next_u32() % 500) as f32,
+                    shader_id: ((rng.next_u32() % 7) + 1).wrapping_mul(shader_step),
+                    state_mat: ((rng.next_u32() % 11) + 1) as u64,
+                    mesh: (((rng.next_u32() % 13) + 1) as u64).wrapping_mul(mesh_step),
+                    submesh_or_index_start: rng.next_u32() % 3,
+                    sequence: (96 - i) as i64,
+                    index: i as i32,
+                    sort_flags: if (rng.next_u32() & 3) == 0 {
+                        SORT_KEY_FLAG_GRAB_PASS
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                });
+            }
+            let mut expected_large = large.clone();
+            sort_keys_introsort(&mut expected_large, &[], crit);
+            sort_keys_vec_with_scratch(&mut large, &[], crit, &mut scratch);
+            assert_eq!(
+                large.iter().map(|k| k.index).collect::<Vec<_>>(),
+                expected_large.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "tier={tier} crit={crit:#x}: radix fast path must match introsort"
+            );
+            for w in large.windows(2) {
+                let a_key = (
+                    w[0].sorting_layer,
+                    w[0].sorting_order,
+                    w[0].queue,
+                    (w[0].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0,
+                );
+                let b_key = (
+                    w[1].sorting_layer,
+                    w[1].sorting_order,
+                    w[1].queue,
+                    (w[1].sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0,
+                );
+                assert!(
+                    a_key <= b_key,
+                    "tier={tier} crit={crit:#x}: out-of-order: {a_key:?} > {b_key:?}"
                 );
             }
         }

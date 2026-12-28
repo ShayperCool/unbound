@@ -525,8 +525,8 @@ fn sort_ungrouped_transparent_subset_append(
     true
 }
 
-/// Sorts an opaque built-in camera subset by `compare_builtin_camera_opaque` and appends to
-/// `scratch.keys_out`. Returns `false` if duplicate sequence numbers require `FallbackIntrosort`.
+/// Sorts an ungrouped opaque built-in camera subset by `compare_builtin_camera_opaque` and appends
+/// to `scratch.keys_out`. Returns `false` if duplicate sequence numbers require `FallbackIntrosort`.
 fn sort_builtin_camera_opaque_subset_append(
     keys: &[NativeSortKey],
     subset: &mut Vec<u32>,
@@ -543,12 +543,16 @@ fn sort_builtin_camera_opaque_subset_append(
             scratch.keys_out.push(keys[idx as usize]);
         }
         introsort_by(&mut scratch.keys_out[start..], &|a, b| {
-            compare_builtin_camera_opaque(a, b, no_dist)
+            compare_builtin_camera_opaque(a, b, no_dist, &[])
         });
         return true;
     }
 
     let f = &keys[subset[0] as usize];
+    let mut min_layer = i32_to_u32_asc(f.sorting_layer);
+    let mut max_layer = min_layer;
+    let mut min_order = i32_to_u32_asc(f.sorting_order);
+    let mut max_order = min_order;
     let mut min_q = i32_to_u32_asc(f.queue);
     let mut max_q = min_q;
     let mut min_grab = u32::from((f.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
@@ -578,6 +582,8 @@ fn sort_builtin_camera_opaque_subset_append(
     let mut prev_seq = f.sequence;
     for &idx in &subset[1..] {
         let k = &keys[idx as usize];
+        let layer = i32_to_u32_asc(k.sorting_layer);
+        let order = i32_to_u32_asc(k.sorting_order);
         let q = i32_to_u32_asc(k.queue);
         let grab = u32::from((k.sort_flags & SORT_KEY_FLAG_GRAB_PASS) != 0);
         let qd = if no_dist {
@@ -591,6 +597,10 @@ fn sort_builtin_camera_opaque_subset_append(
             f32_to_u32_asc(k.distance)
         };
         let mat = k.state_mat as u32;
+        min_layer = min_layer.min(layer);
+        max_layer = max_layer.max(layer);
+        min_order = min_order.min(order);
+        max_order = max_order.max(order);
         min_q = min_q.min(q);
         max_q = max_q.max(q);
         min_grab = min_grab.min(grab);
@@ -617,6 +627,8 @@ fn sort_builtin_camera_opaque_subset_append(
         return false;
     }
 
+    let b_layer = bits_for_u32_span(max_layer - min_layer);
+    let b_order = bits_for_u32_span(max_order - min_order);
     let b_q = bits_for_u32_span(max_q - min_q);
     let b_grab = bits_for_u32_span(max_grab - min_grab);
     let b_qd = bits_for_u32_span(max_qd - min_qd);
@@ -625,7 +637,7 @@ fn sort_builtin_camera_opaque_subset_append(
     let b_mesh = bits_for_u64_span(max_mesh - min_mesh);
     let b_sub = bits_for_u32_span(max_sub - min_sub);
     let b_ed = bits_for_u32_span(max_ed - min_ed);
-    let total_bits = b_q + b_grab + b_qd + b_sh + b_mat + b_mesh + b_sub + b_ed;
+    let total_bits = b_layer + b_order + b_q + b_grab + b_qd + b_sh + b_mat + b_mesh + b_sub + b_ed;
 
     if total_bits == 0 {
         for &idx in subset.iter() {
@@ -648,7 +660,9 @@ fn sort_builtin_camera_opaque_subset_append(
             } else {
                 f32_to_u32_asc(k.distance)
             };
-            let mut acc = i32_to_u32_asc(k.queue) - min_q;
+            let mut acc = i32_to_u32_asc(k.sorting_layer) - min_layer;
+            acc = (acc << b_order) | (i32_to_u32_asc(k.sorting_order) - min_order);
+            acc = (acc << b_q) | (i32_to_u32_asc(k.queue) - min_q);
             acc = (acc << b_grab) | (grab - min_grab);
             acc = (acc << b_qd) | (qd - min_qd);
             acc = (acc << b_sh) | (k.shader_id - min_sh);
@@ -676,7 +690,9 @@ fn sort_builtin_camera_opaque_subset_append(
             } else {
                 f32_to_u32_asc(k.distance)
             };
-            let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u64;
+            let mut acc = (i32_to_u32_asc(k.sorting_layer) - min_layer) as u64;
+            acc = (acc << b_order) | ((i32_to_u32_asc(k.sorting_order) - min_order) as u64);
+            acc = (acc << b_q) | ((i32_to_u32_asc(k.queue) - min_q) as u64);
             acc = (acc << b_grab) | ((grab - min_grab) as u64);
             acc = (acc << b_qd) | ((qd - min_qd) as u64);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
@@ -704,7 +720,9 @@ fn sort_builtin_camera_opaque_subset_append(
             } else {
                 f32_to_u32_asc(k.distance)
             };
-            let mut acc = (i32_to_u32_asc(k.queue) - min_q) as u128;
+            let mut acc = (i32_to_u32_asc(k.sorting_layer) - min_layer) as u128;
+            acc = (acc << b_order) | ((i32_to_u32_asc(k.sorting_order) - min_order) as u128);
+            acc = (acc << b_q) | ((i32_to_u32_asc(k.queue) - min_q) as u128);
             acc = (acc << b_grab) | ((grab - min_grab) as u128);
             acc = (acc << b_qd) | ((qd - min_qd) as u128);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u128);
@@ -723,7 +741,7 @@ fn sort_builtin_camera_opaque_subset_append(
         scratch.keys_out.push(keys[idx as usize]);
     }
     introsort_by(&mut scratch.keys_out[start..], &|a, b| {
-        compare_builtin_camera_opaque(a, b, no_dist)
+        compare_builtin_camera_opaque(a, b, no_dist, &[])
     });
     true
 }
@@ -740,9 +758,13 @@ fn sort_builtin_camera_to_out(
     let no_dist = (criteria & SORT_MODE_BUILTIN_NO_DISTANCE_SORT) != 0;
     scratch.idx_a.clear();
     scratch.trans_idx.clear();
+    let mut opaque_any_grouped = false;
     let mut trans_any_grouped = false;
     for (i, k) in keys.iter().enumerate() {
         if k.queue <= 2500 {
+            if k.group_level_count > 0 && (k.group_level_start as usize) < gl_len {
+                opaque_any_grouped = true;
+            }
             scratch.idx_a.push(i as u32);
         } else {
             if k.group_level_count > 0 && (k.group_level_start as usize) < gl_len {
@@ -757,16 +779,29 @@ fn sort_builtin_camera_to_out(
     scratch.keys_out.clear();
     scratch.keys_out.reserve(n);
 
-    // 1. Opaque partition: `compare_builtin_camera_opaque` via fused radix fast path.
+    // 1. Opaque partition: `compare_builtin_camera_opaque` via fused radix fast path when ungrouped.
     if opaque_n == 1 {
         scratch.keys_out.push(keys[scratch.idx_a[0] as usize]);
     } else if opaque_n > 1 {
         let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
-        let ok = sort_builtin_camera_opaque_subset_append(keys, &mut opaque_idx, no_dist, scratch);
-        scratch.idx_a = opaque_idx;
-        if !ok {
+        if opaque_any_grouped || opaque_n <= RADIX_SMALL_THRESHOLD {
+            if !opaque_any_grouped && presort_subset_by_sequence(keys, &mut opaque_idx, scratch) {
+                scratch.idx_a = opaque_idx;
+                return SortOutcome::FallbackIntrosort;
+            }
+            let opaque_start = scratch.keys_out.len();
+            for &idx in &opaque_idx {
+                scratch.keys_out.push(keys[idx as usize]);
+            }
+            introsort_by(&mut scratch.keys_out[opaque_start..], &|a, b| {
+                compare_builtin_camera_opaque(a, b, no_dist, group_levels)
+            });
+        } else if !sort_builtin_camera_opaque_subset_append(keys, &mut opaque_idx, no_dist, scratch)
+        {
+            scratch.idx_a = opaque_idx;
             return SortOutcome::FallbackIntrosort;
         }
+        scratch.idx_a = opaque_idx;
     }
 
     // 2. Transparent partition: `compare_transparent`.

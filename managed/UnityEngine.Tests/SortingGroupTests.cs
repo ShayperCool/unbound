@@ -265,5 +265,72 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(plainShader);
             }
         }
+
+        [Fact]
+        public void BuiltinOpaqueSortsBySortingLayerOrderAndSortingGroup()
+        {
+            Shader alphaTestShader, geomShader;
+            using (ObjectRegistry.AsAssets())
+            {
+                geomShader = Shader.Create("Test/OpaqueGeomOrder", 2000);
+                alphaTestShader = Shader.Create("Test/OpaqueAlphaTestOrder", 2450);
+            }
+            var geomMat = new Material(geomShader) { renderQueue = 2000 };
+            var alphaTestMat = new Material(alphaTestShader) { renderQueue = 2450 };
+            var transMat = new Material(alphaTestShader) { renderQueue = 3000 };
+            try
+            {
+                foreach (var mode in new[]
+                {
+                    UnityEngine.Rendering.OpaqueSortMode.FrontToBack,
+                    UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort,
+                })
+                {
+                    // Coplanar AlphaTest (2450) sprites with sortingOrder 0 vs 1, Geometry (2000)
+                    // with sortingOrder 2, AlphaTest on sortingLayer 1 order 0, and Transparent (3000)
+                    // on layer 0 order 0 (still draws last).
+                    var items = new List<FrameBuilder.DrawItem>
+                    {
+                        new FrameBuilder.DrawItem { Queue = 3000, SortingLayer = 0, SortingOrder = 0, Distance = 10f, Material = transMat, Sequence = 1, Color = new Color('T', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingLayer = 1, SortingOrder = 0, Distance = 1f, Material = alphaTestMat, Sequence = 2, Color = new Color('L', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2000, SortingLayer = 0, SortingOrder = 2, Distance = 1f, Material = geomMat, Sequence = 3, Color = new Color('G', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingLayer = 0, SortingOrder = 1, Distance = 1f, Material = alphaTestMat, Sequence = 4, Color = new Color('B', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingLayer = 0, SortingOrder = 0, Distance = 5f, Material = alphaTestMat, Sequence = 5, Color = new Color('A', 0, 0, 0) },
+                    };
+                    FrameBuilder.SortForCamera(items, mode);
+                    Assert.Equal("ABGLT", string.Concat(items.ConvertAll(i => (char)i.Color.r)));
+
+                    // Verify managed fallback comparator matches native SortForCamera bit-for-bit.
+                    bool noDist = mode == UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort;
+                    var itemsManaged = new List<FrameBuilder.DrawItem>(items);
+                    itemsManaged.Reverse();
+                    itemsManaged.Sort((a, b) => FrameBuilder.CompareBuiltinDraw(in a, in b, noDist));
+                    Assert.Equal("ABGLT", string.Concat(itemsManaged.ConvertAll(i => (char)i.Color.r)));
+
+                    // Opaque SortingGroup precedence and child sortingOrder within the same group.
+                    var grouped = new List<FrameBuilder.DrawItem>
+                    {
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 1, Distance = 1f, Material = alphaTestMat, Sequence = 1, Groups = new[] { Group(10, 5, 1f) }, Color = new Color('D', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 9, Distance = 5f, Material = alphaTestMat, Sequence = 2, Groups = new[] { Group(20, 1, 5f) }, Color = new Color('A', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 0, Distance = 1f, Material = alphaTestMat, Sequence = 3, Groups = new[] { Group(10, 5, 1f) }, Color = new Color('C', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2000, SortingOrder = 3, Distance = 1f, Material = geomMat, Sequence = 4, Color = new Color('B', 0, 0, 0) },
+                    };
+                    FrameBuilder.SortForCamera(grouped, mode);
+                    Assert.Equal("ABCD", string.Concat(grouped.ConvertAll(i => (char)i.Color.r)));
+                    var groupedManaged = new List<FrameBuilder.DrawItem>(grouped);
+                    groupedManaged.Reverse();
+                    groupedManaged.Sort((a, b) => FrameBuilder.CompareBuiltinDraw(in a, in b, noDist));
+                    Assert.Equal("ABCD", string.Concat(groupedManaged.ConvertAll(i => (char)i.Color.r)));
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(geomMat);
+                Object.DestroyImmediate(alphaTestMat);
+                Object.DestroyImmediate(transMat);
+                Object.DestroyImmediate(geomShader);
+                Object.DestroyImmediate(alphaTestShader);
+            }
+        }
     }
 }

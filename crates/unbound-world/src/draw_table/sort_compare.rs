@@ -172,18 +172,111 @@ pub(crate) fn compare_for_list(
     a.sequence.cmp(&b.sequence)
 }
 
-/// Built-in opaque comparator matching Unity's `Camera.opaqueSortMode` (`FrontToBack` uses
-/// quantized distance buckets followed by shader/material state, exact distance, then mesh/submesh;
-/// `NoDistanceSort` skips distance sorting). Within the same render queue, draws whose shader
-/// declares a `GrabPass` render after non-grab draws of that queue so `_GrabTexture` captures
-/// all opaque geometry at that queue (measured on Unity 6000.0.71f1 Metal under both `FrontToBack`
-/// and `NoDistanceSort`).
+/// Built-in opaque comparator matching Unity 6000.0.71f1's opaque draw ordering:
+/// `SortingGroup` hierarchy outermost-first -> `SortingLayer` -> `SortingOrder` ->
+/// `Queue` -> non-`GrabPass` before `GrabPass` -> `[quantized distance asc unless NoDistanceSort]`
+/// -> shader/material state -> `[exact distance asc unless NoDistanceSort]` -> mesh/submesh ->
+/// sequence. Measured on Unity 6000.0.71f1 for both `Geometry` and `AlphaTest` queues and both
+/// `MeshRenderer` and `SpriteRenderer`: `SortingGroup`, `sortingLayer`, and `sortingOrder`
+/// precede `renderQueue`, `GrabPass`, and `FrontToBack` distance, while `rendererPriority` is
+/// unused in the Built-in RP.
 #[inline]
 pub(super) fn compare_builtin_camera_opaque(
     a: &NativeSortKey,
     b: &NativeSortKey,
     no_dist: bool,
+    group_levels: &[NativeSortLevel],
 ) -> Ordering {
+    let depth_a = a.group_level_count as usize;
+    let depth_b = b.group_level_count as usize;
+    let base_a = a.group_level_start as usize;
+    let base_b = b.group_level_start as usize;
+    let mut level = 0usize;
+    loop {
+        let group_a = level < depth_a && base_a + level < group_levels.len();
+        let group_b = level < depth_b && base_b + level < group_levels.len();
+        if group_a && group_b {
+            let la = &group_levels[base_a + level];
+            let lb = &group_levels[base_b + level];
+            if la.id == lb.id {
+                level += 1;
+                continue;
+            }
+            let c = la.sorting_layer.cmp(&lb.sorting_layer);
+            if c != Ordering::Equal {
+                return c;
+            }
+            let c = la.sorting_order.cmp(&lb.sorting_order);
+            if c != Ordering::Equal {
+                return c;
+            }
+            if !no_dist {
+                let c = quantize_opaque_distance(la.distance)
+                    .cmp(&quantize_opaque_distance(lb.distance));
+                if c != Ordering::Equal {
+                    return c;
+                }
+                let c = cmp_f32_csharp(la.distance, lb.distance);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            return la.id.cmp(&lb.id);
+        }
+        let layer_a = if group_a {
+            group_levels[base_a + level].sorting_layer
+        } else {
+            a.sorting_layer
+        };
+        let layer_b = if group_b {
+            group_levels[base_b + level].sorting_layer
+        } else {
+            b.sorting_layer
+        };
+        let c = layer_a.cmp(&layer_b);
+        if c != Ordering::Equal {
+            return c;
+        }
+        let order_a = if group_a {
+            group_levels[base_a + level].sorting_order
+        } else {
+            a.sorting_order
+        };
+        let order_b = if group_b {
+            group_levels[base_b + level].sorting_order
+        } else {
+            b.sorting_order
+        };
+        let c = order_a.cmp(&order_b);
+        if c != Ordering::Equal {
+            return c;
+        }
+        if group_a || group_b {
+            if !no_dist {
+                let dist_a = if group_a {
+                    group_levels[base_a + level].distance
+                } else {
+                    a.distance
+                };
+                let dist_b = if group_b {
+                    group_levels[base_b + level].distance
+                } else {
+                    b.distance
+                };
+                let c = quantize_opaque_distance(dist_a).cmp(&quantize_opaque_distance(dist_b));
+                if c != Ordering::Equal {
+                    return c;
+                }
+                let c = cmp_f32_csharp(dist_a, dist_b);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            return a.sequence.cmp(&b.sequence);
+        }
+        break;
+    }
+
     let c = a.queue.cmp(&b.queue);
     if c != Ordering::Equal {
         return c;
@@ -224,9 +317,9 @@ pub(super) fn compare_builtin_camera_opaque(
 
 /// Built-in camera comparator matching `FrameBuilder.SortForCamera`:
 /// opaque (`queue <= 2500`) before transparent (`queue > 2500`);
-/// opaque by `queue asc -> grab-pass asc -> [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
-/// shader/material state asc -> [exact distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
-/// mesh/submesh asc -> sequence asc`;
+/// opaque by `SortingGroup / sortingLayer / sortingOrder asc -> queue asc -> grab-pass asc ->
+/// [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] -> shader/material state asc ->
+/// [exact distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] -> mesh/submesh asc -> sequence asc`;
 /// transparent by `compare_transparent`.
 #[inline]
 pub(crate) fn compare_builtin_camera(
@@ -246,7 +339,7 @@ pub(crate) fn compare_builtin_camera(
     }
     if !a_trans {
         let no_dist = (criteria & SORT_MODE_BUILTIN_NO_DISTANCE_SORT) != 0;
-        return compare_builtin_camera_opaque(a, b, no_dist);
+        return compare_builtin_camera_opaque(a, b, no_dist, group_levels);
     }
     compare_transparent(a, b, group_levels)
 }

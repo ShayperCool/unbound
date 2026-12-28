@@ -296,13 +296,56 @@ namespace Unbound.Runtime
         static readonly Comparison<DrawItem> s_CompareBuiltinWithDist = static (a, b) => CompareBuiltinDraw(in a, in b, noDist: false);
         static readonly Comparison<DrawItem> s_CompareBuiltinNoDist = static (a, b) => CompareBuiltinDraw(in a, in b, noDist: true);
 
-        static int CompareBuiltinDraw(in DrawItem a, in DrawItem b, bool noDist)
+        internal static int CompareBuiltinDraw(in DrawItem a, in DrawItem b, bool noDist)
         {
             bool aTransparent = a.Queue > 2500, bTransparent = b.Queue > 2500;
             if (aTransparent != bTransparent) return aTransparent ? 1 : -1;
             int c;
             if (!aTransparent)
             {
+                int depthA = a.Groups?.Length ?? 0, depthB = b.Groups?.Length ?? 0;
+                for (int level = 0; ; level++)
+                {
+                    bool groupA = level < depthA, groupB = level < depthB;
+                    if (groupA && groupB)
+                    {
+                        if (a.Groups[level].Id == b.Groups[level].Id) continue;
+                        c = a.Groups[level].SortingLayer.CompareTo(b.Groups[level].SortingLayer);
+                        if (c != 0) return c;
+                        c = a.Groups[level].SortingOrder.CompareTo(b.Groups[level].SortingOrder);
+                        if (c != 0) return c;
+                        if (!noDist)
+                        {
+                            c = QuantizeOpaqueDistance(a.Groups[level].Distance).CompareTo(QuantizeOpaqueDistance(b.Groups[level].Distance));
+                            if (c != 0) return c;
+                            c = a.Groups[level].Distance.CompareTo(b.Groups[level].Distance);
+                            if (c != 0) return c;
+                        }
+                        return a.Groups[level].Id.CompareTo(b.Groups[level].Id);
+                    }
+                    int layerA = groupA ? a.Groups[level].SortingLayer : a.SortingLayer;
+                    int layerB = groupB ? b.Groups[level].SortingLayer : b.SortingLayer;
+                    c = layerA.CompareTo(layerB);
+                    if (c != 0) return c;
+                    int orderA = groupA ? a.Groups[level].SortingOrder : a.SortingOrder;
+                    int orderB = groupB ? b.Groups[level].SortingOrder : b.SortingOrder;
+                    c = orderA.CompareTo(orderB);
+                    if (c != 0) return c;
+                    if (groupA || groupB)
+                    {
+                        if (!noDist)
+                        {
+                            float distA = groupA ? a.Groups[level].Distance : a.Distance;
+                            float distB = groupB ? b.Groups[level].Distance : b.Distance;
+                            c = QuantizeOpaqueDistance(distA).CompareTo(QuantizeOpaqueDistance(distB));
+                            if (c != 0) return c;
+                            c = distA.CompareTo(distB);
+                            if (c != 0) return c;
+                        }
+                        return a.Sequence.CompareTo(b.Sequence);
+                    }
+                    break;
+                }
                 c = a.Queue.CompareTo(b.Queue);
                 if (c != 0) return c;
                 bool aGrab = HasGrabPassForSort(a.Material);
@@ -337,12 +380,12 @@ namespace Unbound.Runtime
             return CompareTransparent(a, b);
         }
 
-        /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue,
-        /// non-grab before GrabPass within the same queue, optional quantized front-to-back
-        /// distance (per <see cref="Camera.opaqueSortMode"/>), shader/material state, optional
-        /// exact front-to-back distance, mesh/submesh, then sequence; transparent by sorting
-        /// layer, order in layer, queue, then back to front. Delegates to
-        /// <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
+        /// <summary>Unity's order within a camera: opaque before transparent; opaque by sorting
+        /// group/layer/order, queue, non-grab before GrabPass within the same queue, optional
+        /// quantized front-to-back distance (per <see cref="Camera.opaqueSortMode"/>),
+        /// shader/material state, optional exact front-to-back distance, mesh/submesh, then
+        /// sequence; transparent by sorting layer, order in layer, queue, then back to front.
+        /// Delegates to <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
         internal static void SortForCamera(List<DrawItem> items, OpaqueSortMode opaqueSortMode = OpaqueSortMode.Default)
         {
             int n = items.Count;
