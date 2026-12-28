@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "profile_id": "macos-arm64-apple-m2-pro",
+    "os": "macos",
+    "arch": "arm64",
+    "cpu_model": "Apple M2 Pro",
+    "cpu_cores": 10,
+    "ram_gb": 32,
+    "gpu_model": "Apple M2 Pro",
+    "graphics_backend": "metal",
+    "git_sha": "0efdda1ca54b",
+    "version": "v6.0.7",
+    "timestamp_utc": "2026-12-28T06:46:49Z"
+  },
+  "tier1_gates": {
+    "rust_perf_gates": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "managed_alloc_gates": {
+      "passed": true,
+      "exit_code": 0
+    }
+  },
+  "metrics": {
+    "schema_version": 1,
+    "draw_batch_parse_1k_us": {
+      "p50": 44.792,
+      "p95": 45.291,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_batch_parse_5k_us": {
+      "p50": 225.042,
+      "p95": 228.542,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_prep_and_sort_1k_us": {
+      "p50": 66.083,
+      "p95": 66.667,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_prep_and_sort_5k_us": {
+      "p50": 322.083,
+      "p95": 326.833,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "transform_hierarchy_1k_us": {
+      "p50": 20.667,
+      "p95": 20.75,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "transform_hierarchy_4k_us": {
+      "p50": 82.75,
+      "p95": 83.166,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "culling_frustum_4k_us": {
+      "p50": 9.75,
+      "p95": 9.833,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "utex_astc6x6_encode_256_ms": {
+      "p50": 3.534,
+      "p95": 3.57,
+      "alloc_count": 2,
+      "alloc_bytes": 59212,
+      "compressed_bytes": 29628,
+      "vram_bytes_1024": 467856,
+      "rgba8_vram_bytes_1024": 4194304,
+      "native_block_upload": true
+    },
+    "utex_etc2_encode_256_ms": {
+      "p50": 0.517,
+      "p95": 0.577,
+      "alloc_count": 2,
+      "alloc_bytes": 131116,
+      "compressed_bytes": 65580,
+      "vram_bytes_1024": 1048576,
+      "rgba8_vram_bytes_1024": 4194304,
+      "native_block_upload": true
+    },
+    "udoc_pack_and_read_1k_ms": {
+      "p50": 1.87,
+      "p95": 1.906,
+      "alloc_count": 4142,
+      "alloc_bytes": 33634550,
+      "compressed_bytes": 18261,
+      "uncompressed_bytes": 1536000,
+      "peak_live_bytes": 3005624
+    },
+    "shader_parse_and_lower_ms": {
+      "p50": 2.877,
+      "p95": 2.998,
+      "alloc_count": 1098,
+      "alloc_bytes": 131471,
+      "wgsl_bytes": 4621
+    },
+    "peak_rss_mb": 40.469
+  }
+}
