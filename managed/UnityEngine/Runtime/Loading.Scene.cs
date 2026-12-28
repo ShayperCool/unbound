@@ -605,13 +605,11 @@ namespace Unbound.Runtime
             (body.Ref("m_LightingDataAsset"), body.Ref("m_LightingSettings"));
 
         /// <summary>Whether a scene asks the Editor to bake it when it opens
-        /// (Lightmapping.bakeOnSceneLoad IfMissingLightingData) and has no lighting data: the
-        /// Editor then bakes it (tests/projects/realtimegi, the bake cases; a scene loaded at
-        /// runtime is not baked).</summary>
-        internal static bool AsksForBake(YNode lightmapSettings, ObjectRef data) =>
-            data.IsNull
-            && lightmapSettings.Int("serializedVersion", 13) >= 12
-            && lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
+        /// (Lightmapping.bakeOnSceneLoad IfMissingLightingData, or migrated legacy auto-generate)
+        /// and has no lighting data: the Editor then bakes it (tests/projects/realtimegi, the bake
+        /// cases; a scene loaded at runtime is not baked).</summary>
+        internal static bool AsksForBake(YNode lightmapSettings, ObjectRef data, LightingSettings lightingSettings = null) =>
+            AsksAutoEnvironment(lightmapSettings, data, lightingSettings);
 
         /// <summary>Whether a scene without a LightingDataAsset asks for automatic environment
         /// baking (matches Unity 6000.0.71f1, tests/projects/autodefaultreflection):
@@ -667,14 +665,14 @@ namespace Unbound.Runtime
                     ? null
                     : resolver.Resolve(settingsRef, typeof(LightingSettings)) as LightingSettings;
                 bool loadedWritten = writtenBake.HasValue && !references.Data.IsNull;
-                bool bake = scene != null && ((scriptBaked && !loadedWritten) || (AsksForBake(doc.Body, references.Data)
-                    && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
                 // Scenes with auto-bake requested (m_BakeOnSceneLoad != 0) or legacy pre-Unity 6
                 // auto-generate settings (v11 m_GIWorkflowMode == 0, or v12 with a LightingSettings
                 // asset whose m_GIWorkflowMode == 0) auto-bake their skybox ambient probe and
                 // default reflection on Editor scene open and in standalone players (matches Unity
                 // 6000.0.71f1, tests/projects/autodefaultreflection).
                 bool asksAutoEnvironment = AsksAutoEnvironment(doc.Body, references.Data, lightingSettings);
+                bool bake = scene != null && ((scriptBaked && !loadedWritten) || (asksAutoEnvironment
+                    && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));
                 if (asksAutoEnvironment && (!Application.isEditor || (scene != null && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path)))))
                     RenderSettings.ScheduleAutoSkyboxProbe(resolver as LoadedFile);
                 // With the environment lighting that bake made of it (when not loaded from the written asset).

@@ -703,6 +703,24 @@ namespace Unbound.Tests
                     lightingSettingsGiWorkflowMode: null, includeSerializedZeroAmbientProbe: true);
                 Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
                 Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // 6. AsksForBake shares the exact same version & LightingSettings migration rules.
+                static LightingSettings ReadLs(int version, int giMode)
+                {
+                    var ls = new LightingSettings();
+                    var doc = UnityYaml.Parse($"%YAML 1.1\n--- !u!850595691 &1\nLightingSettings:\n  serializedVersion: {version}\n  m_GIWorkflowMode: {giMode}\n")[0];
+                    ls.ReadSerialized(doc.Body, null);
+                    return ls;
+                }
+                static YNode ReadLm(int version, int giMode, int bakeOnLoad) =>
+                    UnityYaml.Parse($"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {version}\n  m_GIWorkflowMode: {giMode}\n  m_BakeOnSceneLoad: {bakeOnLoad}\n  m_LightingDataAsset: {{fileID: 0}}\n")[0].Body;
+
+                Assert.False(SceneSettings.AsksForBake(ReadLm(11, 1, 1), default));
+                Assert.True(SceneSettings.AsksForBake(ReadLm(11, 0, 0), default));
+                Assert.False(SceneSettings.AsksForBake(ReadLm(12, 1, 1), default, ReadLs(6, 1)));
+                Assert.False(SceneSettings.AsksForBake(ReadLm(12, 0, 1), default, ReadLs(9, 0)));
+                Assert.True(SceneSettings.AsksForBake(ReadLm(12, 1, 0), default, ReadLs(6, 0)));
+                Assert.True(SceneSettings.AsksForBake(ReadLm(12, 1, 1), default, null));
             }
             finally
             {
