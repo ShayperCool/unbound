@@ -656,5 +656,83 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(s.root); Object.DestroyImmediate(s.mesh);
             }
         }
+
+        /// <summary>Pass skinning outputs deformed positions and normals in <see cref="SkinnedMeshRenderer.SkinRoot"/>
+        /// local space and submits <c>SkinRoot.localToWorldMatrix</c> as the draw model matrix, matching Unity
+        /// 6000.0.71f1. Shaders that blend <c>v.normal</c> with static local-space vertex attributes (such as
+        /// <c>TEXCOORD3</c>) under rotated/scaled parents then stay in the same object space, while
+        /// <see cref="SkinnedMeshRenderer.CurrentGeometry"/> and <see cref="SkinnedMeshRenderer.BakeMesh"/>
+        /// preserve their existing world/local semantics.</summary>
+        [Fact]
+        public void PassSkinningStaysInSkinRootSpaceForLocalNormalBlending()
+        {
+            var parent = new GameObject("RotatedParent");
+            var s = OneBoneSkin();
+            var baked = new Mesh();
+            try
+            {
+                parent.transform.position = new Vector3(3f, -2f, 5f);
+                parent.transform.rotation = Quaternion.Euler(0f, 180f, 0f);
+                s.root.transform.SetParent(parent.transform, false);
+                s.mesh.normals = new[] { Vector3.forward, Vector3.right, Vector3.up };
+                s.mesh.SetUVs(3, new[] { Vector3.forward, Vector3.right, Vector3.up });
+                s.renderer.rootBone = null;
+
+                NextSkinningFrame();
+                var drawn = s.renderer.DrawGeometry(out var model);
+                Assert.NotSame(s.mesh, drawn);
+                Assert.Equal(s.root.transform.localToWorldMatrix, model);
+
+                // In bind pose under a 180-degree Y-rotated parent, SkinRoot-space normals must align
+                // with static local-space UV3 (+Z, +X, +Y) rather than inverted world-space (-Z, -X, +Y).
+                var uv3 = new System.Collections.Generic.List<Vector3>();
+                drawn.GetUVs(3, uv3);
+                Assert.Equal(3, uv3.Count);
+                for (int i = 0; i < 3; i++)
+                {
+                    Assert.True((drawn.normals[i] - uv3[i]).sqrMagnitude < 1e-6f,
+                        $"vertex {i}: normal={drawn.normals[i]} uv3={uv3[i]}");
+                    var expectedWorld = s.root.transform.TransformPoint(s.mesh.vertices[i]);
+                    Assert.True((model.MultiplyPoint3x4(drawn.vertices[i]) - expectedWorld).sqrMagnitude < 1e-6f);
+                }
+
+                // Native draw-table fast path must also expose the SkinRoot transform.
+                Assert.True(s.renderer.TryGetCurrentPassSkinnedMesh(out var fastMesh, out var skinRoot));
+                Assert.Same(drawn, fastMesh);
+                Assert.Same(s.root.transform, skinRoot);
+
+                // Control: explicit rootBone changes the draw model space to rootBone.localToWorldMatrix.
+                s.bone.localPosition = new Vector3(1f, 2f, 0f);
+                s.bone.localRotation = Quaternion.Euler(0f, 90f, 0f);
+                s.renderer.rootBone = s.bone;
+                NextSkinningFrame();
+                var rootedDrawn = s.renderer.DrawGeometry(out var rootedModel);
+                Assert.Equal(s.bone.localToWorldMatrix, rootedModel);
+                Assert.True(s.renderer.TryGetCurrentPassSkinnedMesh(out _, out var rootedSkinRoot));
+                Assert.Same(s.bone, rootedSkinRoot);
+                Assert.False(s.renderer.DrawFlipWinding(rootedModel));
+
+                // Control: negative scale on rootBone yields mirrored model matrix without double-flipping winding.
+                s.bone.localScale = new Vector3(-1f, 1f, 1f);
+                NextSkinningFrame();
+                s.renderer.DrawGeometry(out var mirroredModel);
+                Assert.True(mirroredModel.determinant < 0f);
+                Assert.False(s.renderer.DrawFlipWinding(mirroredModel));
+
+                // Control: BakeMesh and CurrentGeometry still produce expected local / world outputs.
+                s.renderer.BakeMesh(baked);
+                Assert.Equal(3, baked.vertexCount);
+                var current = s.renderer.CurrentGeometry(out var currentModel);
+                Assert.Equal(Matrix4x4.identity, currentModel);
+                Assert.Equal(3, current.vertexCount);
+            }
+            finally
+            {
+                Object.DestroyImmediate(baked);
+                Object.DestroyImmediate(s.root);
+                Object.DestroyImmediate(s.mesh);
+                Object.DestroyImmediate(parent);
+            }
+        }
     }
 }

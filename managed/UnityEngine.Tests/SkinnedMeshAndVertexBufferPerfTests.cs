@@ -476,7 +476,7 @@ namespace UnityEngine.Tests
                 {
                     smr.quality = q;
                     SkinnedMeshTests.NextSkinningFrame();
-                    var drawn = smr.DrawGeometry(out _);
+                    var drawn = smr.DrawGeometry(out var drawModel);
                     Assert.Equal(mesh.vertexCount, drawn.vertexCount);
                     Assert.Equal(mesh.normals.Length, drawn.normals.Length);
                     Assert.Equal(mesh.tangents.Length, drawn.tangents.Length);
@@ -494,7 +494,7 @@ namespace UnityEngine.Tests
                     var expectedToLocal = Matrix4x4.TRS(root.transform.position, root.transform.rotation, Vector3.one).inverseDoublePrecision;
                     for (int i = 0; i < mesh.vertexCount; i++)
                     {
-                        var expected = expectedToLocal.MultiplyPoint3x4(drawn.m_Vertices[i]);
+                        var expected = expectedToLocal.MultiplyPoint3x4(drawModel.MultiplyPoint3x4(drawn.m_Vertices[i]));
                         Assert.True((baked.m_Vertices[i] - expected).sqrMagnitude < 1e-8f);
                     }
 
@@ -502,7 +502,7 @@ namespace UnityEngine.Tests
                     var expectedScaled = root.transform.worldToLocalMatrix;
                     for (int i = 0; i < mesh.vertexCount; i++)
                     {
-                        var expected = expectedScaled.MultiplyPoint3x4(drawn.m_Vertices[i]);
+                        var expected = expectedScaled.MultiplyPoint3x4(drawModel.MultiplyPoint3x4(drawn.m_Vertices[i]));
                         Assert.True((baked.m_Vertices[i] - expected).sqrMagnitude < 1e-8f);
                     }
                 }

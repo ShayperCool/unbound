@@ -260,7 +260,7 @@ namespace UnityEngine
 
                     int prevEpoch = r.m_SkinnedEpoch;
                     r.PreparePassTransition();
-                    bool rooted = r.m_GraphicsOutputRequested;
+                    bool rooted = true;
 
                     Mesh mesh;
                     bool isSkinned;
@@ -328,7 +328,7 @@ namespace UnityEngine
                                     r.m_Skinned.SetSkinOutputLayout();
                                     r.m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
                                 }
-                                if (rooted) r.m_Skinned.MarkGraphicsVerticesDirty();
+                                if (r.m_GraphicsOutputRequested) r.m_Skinned.MarkGraphicsVerticesDirty();
                                 r.m_SkinnedEpoch = pass;
                                 continue;
                             }
@@ -737,20 +737,22 @@ namespace UnityEngine
             && (IsSkinned || HasShapes || m_GraphicsOutputRequested)
             && !ClothSimulating;
 
-        /// <summary>Returns the current pass's world-space deformed mesh when this renderer is already
-        /// skinned for <see cref="SkinPass"/> and eligible for direct <see cref="FrameBuilder"/> native
-        /// draw-table emission (no property blocks, cloth, mask interaction, graphics output, per-render
-        /// recalculation, or negative-determinant winding flip).</summary>
-        internal bool TryGetCurrentWorldSkinnedMesh(out Mesh skinnedMesh)
+        /// <summary>Returns the current pass's <see cref="SkinRoot"/>-space deformed mesh and its
+        /// <see cref="SkinRoot"/> when this renderer is already skinned for <see cref="SkinPass"/>
+        /// and eligible for direct <see cref="FrameBuilder"/> native draw-table emission (no property
+        /// blocks, cloth, mask interaction, graphics output, or per-render recalculation).</summary>
+        internal bool TryGetCurrentPassSkinnedMesh(out Mesh skinnedMesh, out Transform skinRoot)
         {
             skinnedMesh = null;
+            skinRoot = null;
             if (forceMatrixRecalculationPerRender || m_GraphicsOutputRequested || ClothSimulating
                 || !IsSkinned || !HasNoPropertyBlocks || MaskInteraction != SpriteMaskInteraction.None)
                 return false;
             if (m_Skinned == null || m_Skinned.m_Destroyed || m_SkinnedEpoch != SkinPass || m_SkinnedSource != m_Mesh
                 || m_Skinned.HasGraphicsBufferSync)
                 return false;
-            if (DrawFlipWinding(Matrix4x4.identity))
+            skinRoot = SkinRoot;
+            if (skinRoot == null)
                 return false;
             skinnedMesh = m_Skinned;
             return true;
@@ -1139,7 +1141,7 @@ namespace UnityEngine
             if (m_Skinned != null && m_SkinnedEpoch == pass && m_SkinnedSource == m_Mesh) return m_Skinned;
             PreparePassTransition();
             m_SkinnedEpoch = pass;
-            return Skin(rooted: m_GraphicsOutputRequested);
+            return Skin(rooted: true);
         }
 
         void PreparePassTransition()
@@ -1431,7 +1433,7 @@ namespace UnityEngine
                 // have had its GPU buffer modified by a compute shader; refresh the GPU vertex stream
                 // on each skinning pass even when the CPU pose did not change (tests/projects/renderapi
                 // followup.skin.nextFrame).
-                if (rooted)
+                if (m_GraphicsOutputRequested)
                     m_Skinned.MarkGraphicsVerticesDirty();
                 return false;
             }
@@ -1833,7 +1835,7 @@ namespace UnityEngine
             {
                 return HasShapes || m_GraphicsOutputRequested ? Deform(now, reuse) : m_Mesh;
             }
-            model = m_GraphicsOutputRequested && !now ? SkinRoot.localToWorldMatrix : Matrix4x4.identity;
+            model = !now ? SkinRoot.localToWorldMatrix : Matrix4x4.identity;
             // forceMatrixRecalculationPerRender "must be set ... to manually render a skinned mesh
             // multiple times within a single update" (the Scripting API): each draw then skins now,
             // apart from the pass's skin (measured: renderapi prevskin.force.forced).

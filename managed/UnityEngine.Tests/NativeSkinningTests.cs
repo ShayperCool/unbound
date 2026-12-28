@@ -855,7 +855,7 @@ namespace UnityEngine.Tests
                 smrA.bones = bonesA;
 
                 SkinnedMeshTests.NextSkinningFrame();
-                var drawn = smrA.DrawGeometry(out _);
+                var drawn = smrA.DrawGeometry(out var drawModel);
                 var baked = new Mesh();
                 try
                 {
@@ -866,7 +866,7 @@ namespace UnityEngine.Tests
                     var w2l = smrA.transform.worldToLocalMatrix;
                     for (int i = 0; i < 32; i++)
                     {
-                        var expected = w2l.MultiplyPoint3x4(drawn.vertices[i]);
+                        var expected = w2l.MultiplyPoint3x4(drawModel.MultiplyPoint3x4(drawn.vertices[i]));
                         Assert.True((expected - baked.vertices[i]).magnitude < 1e-4f, $"rectBone[{i}]");
                     }
                 }
@@ -1057,11 +1057,14 @@ namespace UnityEngine.Tests
                 smr.sharedMesh = missingBoneMesh;
                 smr.bones = new Transform[] { null };
                 SkinnedMeshTests.NextSkinningFrame();
-                var drawnMissing = smr.DrawGeometry(out _);
+                var drawnMissing = smr.DrawGeometry(out var missingModel);
                 Assert.Equal(3, drawnMissing.vertices.Length);
+                var worldMissing = new Vector3[3];
+                for (int i = 0; i < 3; i++)
+                    worldMissing[i] = missingModel.MultiplyPoint3x4(drawnMissing.vertices[i]);
                 AssertVec3Close(
                     new[] { new Vector3(4f, 4f, 5f), new Vector3(3f, 5f, 5f), new Vector3(3f, 4f, 6f) },
-                    drawnMissing.vertices, 1e-5f, "missingBone");
+                    worldMissing, 1e-5f, "missingBone");
             }
             finally
             {

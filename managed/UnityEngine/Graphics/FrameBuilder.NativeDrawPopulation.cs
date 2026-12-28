@@ -928,8 +928,12 @@ namespace Unbound.Runtime
             bool useFrontToBack, bool backToFront, bool lightmaps, bool probes, bool proxyVolumes, bool reflections, CameraContext context,
             RendererLists.TaggedStates tagged = null, bool excludeMotion = false)
         {
-            if (!smr.TryGetCurrentWorldSkinnedMesh(out var mesh))
+            if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
+            if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
+                return false;
+            var model = skinRoot.LocalToWorldFast;
+            bool mirrored = IsMirrored(in model);
             var materials = smr.m_Materials;
             int matCount = materials.Length;
             if (matCount == 0)
@@ -984,7 +988,8 @@ namespace Unbound.Runtime
                 }
                 int submesh = Math.Min(mi, submeshes - 1);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, 1, out long tris, out long verts);
-                ulong stateMat = ((ulong)lmBits << 32) | ((uint)mat.GetInstanceID() ^ 0x80000000u);
+                uint stateBits = (mirrored ? 1u : 0u) | lmBits;
+                ulong stateMat = ((ulong)stateBits << 32) | ((uint)mat.GetInstanceID() ^ 0x80000000u);
                 s_PopulateEntriesScratch[addedCount++] = new NativeDrawEntry
                 {
                     MeshHandle = meshHandle,
@@ -1004,7 +1009,7 @@ namespace Unbound.Runtime
                     RenderingLayerMask = rlm,
                     Queue = cm.Queue,
                     PassCount = cm.PassCount,
-                    Flags = 0u,
+                    Flags = RenderWorldNative.DrawEntryFlagHasModel,
                     MaterialSlot = matSlot,
                     RendererSlot = (uint)slot,
                     ExplicitPass = GfxStream.TaggedPasses,
@@ -1013,7 +1018,7 @@ namespace Unbound.Runtime
                     SortingOrder = sortOrder,
                     RendererPriority = priority,
                     TaggedBlockIdx = cm.TaggedBlockIdx,
-                    Model = default,
+                    Model = model,
                 };
             }
             float exactDist = (!isShadows && (useFrontToBack || backToFront) && addedCount > 0)
@@ -1023,7 +1028,7 @@ namespace Unbound.Runtime
                 ? ((uint)QuantizeOpaqueDistance(exactDist) ^ 0x80000000u)
                 : ZeroDistKey;
             byte kind = addedCount == 0 ? RenderWorldNative.DrawSlotSkip : RenderWorldNative.DrawSlotNative;
-            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, null, 0, 0,
+            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, modelHeader, modelSlot, modelVersion,
                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                 rangeLow, rangeHigh, useQueue, distKey, ref s_Sequence,
                 lighting: slotLighting.Flags != 0 ? &slotLighting : null, exactDistance: exactDist);
