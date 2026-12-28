@@ -670,6 +670,147 @@ pub fn surface_passes_for_model(options: &[String], deferred_lighting: bool) -> 
     passes
 }
 
+/// Surface-shader `#pragma surface` option flags that govern the built-in `#pragma` directives
+/// emitted for each generated pass (`ForwardBase`, `ForwardAdd`, `Deferred`, `ShadowCaster`,
+/// `Meta`, `MotionVectors`). Shared between surface codegen and precompiled bundle lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfacePragmaFlags {
+    pub blended: bool,
+    pub fog: bool,
+    pub vertex_lights: bool,
+    pub full_forward_shadows: bool,
+    pub shadows: bool,
+    pub shadowmask: bool,
+    pub dir_lightmap: bool,
+    pub lightmap: bool,
+    pub dyn_lightmap: bool,
+}
+
+impl Default for SurfacePragmaFlags {
+    fn default() -> Self {
+        Self {
+            blended: false,
+            fog: true,
+            vertex_lights: true,
+            full_forward_shadows: false,
+            shadows: true,
+            shadowmask: true,
+            dir_lightmap: true,
+            lightmap: true,
+            dyn_lightmap: true,
+        }
+    }
+}
+
+impl SurfacePragmaFlags {
+    /// Parses option tokens from `#pragma surface <surf> <model> <options...>`.
+    pub(crate) fn from_options(options: &[String]) -> Self {
+        let mut f = Self::default();
+        for option in options {
+            let (name, value) = match option.split_once(':') {
+                Some((n, v)) => (n, Some(v)),
+                None => (option.as_str(), None),
+            };
+            match (name, value) {
+                ("alpha", None | Some("auto" | "fade" | "blend" | "premul")) => f.blended = true,
+                ("nofog", None) => f.fog = false,
+                ("novertexlights", None) => f.vertex_lights = false,
+                ("fullforwardshadows", None) => f.full_forward_shadows = true,
+                ("noshadow", None) => f.shadows = false,
+                ("noshadowmask", None) => f.shadowmask = false,
+                ("nodirlightmap", None) => f.dir_lightmap = false,
+                ("nolightmap", None) => {
+                    f.lightmap = false;
+                    f.dyn_lightmap = false;
+                    f.dir_lightmap = false;
+                }
+                ("nodynlightmap", None) => f.dyn_lightmap = false,
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// Returns the built-in `#pragma` directives generated for a surface pass with `light_mode`.
+    pub(crate) fn generated_pass_pragmas(self, light_mode: Option<&str>) -> Vec<Pragma> {
+        let mut out = Vec::new();
+        let push = |out: &mut Vec<Pragma>, words: Vec<&str>| {
+            out.push(Pragma {
+                words: words.into_iter().map(str::to_string).collect(),
+            });
+        };
+        let is_forward_add = light_mode.is_some_and(|m| m.eq_ignore_ascii_case("ForwardAdd"));
+        let is_shadow_caster = light_mode.is_some_and(|m| m.eq_ignore_ascii_case("ShadowCaster"));
+        let is_deferred = light_mode.is_some_and(|m| m.eq_ignore_ascii_case("Deferred"));
+        let is_meta = light_mode.is_some_and(|m| m.eq_ignore_ascii_case("Meta"));
+        let is_motion_vectors = light_mode.is_some_and(|m| m.eq_ignore_ascii_case("MotionVectors"));
+        let is_forward_base =
+            !is_forward_add && !is_shadow_caster && !is_deferred && !is_meta && !is_motion_vectors;
+
+        if (is_forward_base || is_forward_add) && self.fog {
+            push(&mut out, vec!["multi_compile_fog"]);
+        }
+        if is_shadow_caster {
+            push(&mut out, vec!["multi_compile_shadowcaster"]);
+        } else if is_deferred {
+            let mut words = vec!["multi_compile_prepassfinal"];
+            if !self.lightmap {
+                words.push("nolightmap");
+                words.push("noshadowmask");
+            } else if !self.shadowmask {
+                words.push("noshadowmask");
+            }
+            if !self.dyn_lightmap {
+                words.push("nodynlightmap");
+            }
+            if !self.dir_lightmap {
+                words.push("nodirlightmap");
+            }
+            push(&mut out, words);
+        } else if is_meta {
+            push(&mut out, vec!["shader_feature", "EDITOR_VISUALIZATION"]);
+        } else if is_motion_vectors {
+            // No built-in multi_compile directives for generated MotionVectors pass.
+        } else if is_forward_add {
+            if self.full_forward_shadows && !self.blended && self.shadows {
+                let mut words = vec!["multi_compile_fwdadd_fullshadows"];
+                if !self.shadowmask || !self.lightmap {
+                    words.push("noshadowmask");
+                }
+                push(&mut out, words);
+            } else {
+                push(&mut out, vec!["multi_compile_fwdadd"]);
+            }
+        } else {
+            let mut words = vec![if self.blended {
+                "multi_compile_fwdbasealpha"
+            } else {
+                "multi_compile_fwdbase"
+            }];
+            if self.blended || !self.shadows {
+                words.push("noshadow");
+            }
+            if !self.lightmap {
+                words.push("nolightmap");
+                words.push("noshadowmask");
+            } else if !self.shadowmask {
+                words.push("noshadowmask");
+            }
+            if !self.dyn_lightmap {
+                words.push("nodynlightmap");
+            }
+            if !self.dir_lightmap {
+                words.push("nodirlightmap");
+            }
+            if !self.vertex_lights {
+                words.push("novertexlight");
+            }
+            push(&mut out, words);
+        }
+        out
+    }
+}
+
 /// A compute shader's space: its local declarations, then its global ones.
 pub fn compute_space(pragmas: &[Pragma]) -> Result<Vec<Declared>> {
     let declared = declarations(pragmas)?;

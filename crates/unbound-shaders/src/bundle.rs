@@ -3,9 +3,9 @@
 //! `runtime-shader-compile` feature, so no `shaderc` or `naga` compiler ships on device).
 
 use crate::{
-    BlockRange, BufferSlot, Compiled, InlineSampler, Program, SampleKind, Scalar,
-    StorageTextureSlot, TextureDim, TextureSlot, Uniform, UniformBinding, compute, shaderlab,
-    stages,
+    BlockRange, BufferSlot, Compiled, InlineSampler, Pragmas, Program, SampleKind, Scalar,
+    StorageTextureSlot, TextureDim, TextureSlot, Uniform, UniformBinding, compute, keywords,
+    preprocess, shaderlab, stages,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -1389,6 +1389,7 @@ pub struct PrecompiledShaderIndex {
     backing: VariantBacking,
     exact: HashMap<ExactVariantKey, usize>,
     by_program: HashMap<String, Vec<IndexedVariant>>,
+    known_keywords_by_program: HashMap<String, HashSet<String>>,
     by_shader_name: HashMap<String, Vec<IndexedVariant>>,
     compute_exact: HashMap<(String, String, Vec<String>), usize>,
     compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>>,
@@ -1397,6 +1398,7 @@ pub struct PrecompiledShaderIndex {
     shader_guid_by_name: HashMap<String, String>,
     shader_name_by_guid: HashMap<String, String>,
     shader_sources_by_name: HashMap<String, String>,
+    program_pragmas: Mutex<HashMap<(String, Option<String>), Arc<Pragmas>>>,
     warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
 }
 
@@ -1606,6 +1608,8 @@ impl PrecompiledShaderIndex {
         let mut exact = HashMap::with_capacity(variants.len());
         let mut by_program: HashMap<String, Vec<IndexedVariant>> =
             HashMap::with_capacity(shaders.len().saturating_mul(2));
+        let mut known_keywords_by_program: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(shaders.len().saturating_mul(2));
         let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> =
             HashMap::with_capacity(shaders.len());
 
@@ -1635,6 +1639,14 @@ impl PrecompiledShaderIndex {
                     Vec::new(),
                 );
                 exact.entry(default_key).or_insert(variant_id);
+            }
+            {
+                let kw_set = known_keywords_by_program
+                    .entry(v.program_key.clone())
+                    .or_default();
+                for kw in &v.keywords {
+                    kw_set.insert(kw.clone());
+                }
             }
             by_program
                 .entry(v.program_key)
@@ -1734,6 +1746,7 @@ impl PrecompiledShaderIndex {
             backing,
             exact,
             by_program,
+            known_keywords_by_program,
             by_shader_name,
             compute_exact,
             compute_by_kernel,
@@ -1742,6 +1755,7 @@ impl PrecompiledShaderIndex {
             shader_guid_by_name,
             shader_name_by_guid,
             shader_sources_by_name,
+            program_pragmas: Mutex::new(HashMap::new()),
             warned_fallbacks: Mutex::new(HashSet::new()),
         }
     }
@@ -1770,12 +1784,83 @@ impl PrecompiledShaderIndex {
             .map(String::as_str)
     }
 
+    fn pragmas_for_program(&self, program_key: &str, program: &Program) -> Arc<Pragmas> {
+        let cache_key = (program_key.to_string(), program.light_mode.clone());
+        if let Some(cached) = self
+            .program_pragmas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return cached;
+        }
+        let parsed = Arc::new(parse_bundle_program_pragmas(program));
+        self.program_pragmas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(cache_key)
+            .or_insert_with(|| parsed.clone())
+            .clone()
+    }
+
+    fn resolve_graphics_keywords(
+        &self,
+        program_key: &str,
+        program: &Program,
+        norm_kw: &[String],
+    ) -> Vec<String> {
+        let pragmas = self.pragmas_for_program(program_key, program);
+        let mut resolved = pragmas.select(norm_kw);
+        let known = self.known_keywords_by_program.get(program_key);
+
+        for kw in norm_kw {
+            if kw == crate::MESH_INSTANCE_REPLAY
+                || kw == crate::GPU_INSTANCING_BATCH
+                || kw == crate::FETCH_MULTISAMPLED
+            {
+                continue;
+            }
+            let governed_by_pragma = pragmas
+                .keyword_sets
+                .iter()
+                .any(|(set, _)| set.iter().any(|k| k == kw));
+            if governed_by_pragma {
+                continue;
+            }
+            let keep = match known {
+                Some(kset) => kset.contains(kw) || is_instancing_mode_keyword(kw),
+                None => true,
+            };
+            if keep {
+                resolved.push(kw.clone());
+            }
+        }
+        if norm_kw.iter().any(|k| k == crate::MESH_INSTANCE_REPLAY) {
+            resolved.push(crate::MESH_INSTANCE_REPLAY.into());
+        }
+        if norm_kw.iter().any(|k| k == crate::GPU_INSTANCING_BATCH)
+            && resolved.iter().any(|k| k == "INSTANCING_ON")
+        {
+            resolved.push(crate::GPU_INSTANCING_BATCH.into());
+        }
+        if norm_kw.iter().any(|k| k == crate::FETCH_MULTISAMPLED) {
+            resolved.push(crate::FETCH_MULTISAMPLED.into());
+        }
+        resolved.sort();
+        resolved.dedup();
+        resolved
+    }
+
     /// Looks up a precompiled graphics shader pass variant.
     ///
-    /// First tries an exact match on `(program_key, sorted_keywords, linear, uav_formats)`.
-    /// If the exact variant was not precompiled, selects the closest compatible variant of the
-    /// same pass (preferring a keyword subset with maximum overlap and matching color space, or
-    /// the base variant) and logs a single warning per missed key.
+    /// First tries an exact match on `(program_key, sorted_keywords, linear, uav_formats)`, then
+    /// resolves `#pragma` keyword selection (including `#pragma multi_compile_fwdbase`,
+    /// `#pragma multi_compile_fwdadd*`, `#pragma multi_compile_prepassfinal`, and generated
+    /// `#pragma surface` pass pragmas) to match `ShaderCompiler::compile_with_uav_formats`
+    /// identically before trying exact lookup again. If the resolved variant was still not
+    /// precompiled, selects the closest compatible variant of the same pass and logs a single
+    /// warning per missed key.
     pub fn lookup_graphics(
         &self,
         shader_name: &str,
@@ -1801,6 +1886,19 @@ impl PrecompiledShaderIndex {
             return self.backing.load_variant(variant_id);
         }
 
+        let resolved_kw = self.resolve_graphics_keywords(&program_key, program, &norm_kw);
+        if resolved_kw != norm_kw {
+            let resolved_exact_key = (
+                program_key.clone(),
+                resolved_kw.clone(),
+                linear,
+                norm_uav.clone(),
+            );
+            if let Some(&variant_id) = self.exact.get(&resolved_exact_key) {
+                return self.backing.load_variant(variant_id);
+            }
+        }
+
         // Never cross-fallback an additive `ForwardAdd` or depth-only `ShadowCaster` pass to
         // `by_shader_name` (which mixes `ForwardBase` variants and would blend unattenuated base
         // lighting additively on top of every point/spot light).
@@ -1812,17 +1910,17 @@ impl PrecompiledShaderIndex {
             None if disallow_cross_pass_fallback => return None,
             None => self.by_shader_name.get(shader_name)?,
         };
-        let best = pick_best_variant(candidates, &norm_kw, linear, &norm_uav)?;
+        let best = pick_best_variant(candidates, &resolved_kw, linear, &norm_uav)?;
 
         if self
             .warned_fallbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((program_key, norm_kw.clone(), linear))
+            .insert((program_key, resolved_kw.clone(), linear))
         {
             tracing::warn!(
                 "precompiled shader `{shader_name}`: variant (keywords=[{}], linear={linear}) not in bundle; falling back to (keywords=[{}], linear={})",
-                norm_kw.join(" "),
+                resolved_kw.join(" "),
                 best.keywords.join(" "),
                 best.linear,
             );
@@ -2123,6 +2221,94 @@ pub fn normalize_compute_file_key(file: &str) -> String {
         return lower[idx + 1..].to_string();
     }
     trimmed.trim_start_matches('/').to_string()
+}
+
+/// Extracts uncommented `#pragma ...` directives from raw or stripped ShaderLab program code
+/// without requiring filesystem include resolution.
+fn scan_source_pragmas(source: &str) -> Vec<preprocess::Pragma> {
+    let is_ws = crate::is_ws_or_bom;
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut push_if_pragma = |text: &str| {
+        let trimmed = text.trim_matches(is_ws);
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim_start_matches(is_ws);
+            if let Some(after) = rest.strip_prefix("pragma")
+                && (after.is_empty() || after.starts_with(is_ws))
+            {
+                let words: Vec<String> = after.split_whitespace().map(str::to_string).collect();
+                if !words.is_empty() {
+                    out.push(preprocess::Pragma { words });
+                }
+            }
+        }
+    };
+    for line in source.lines() {
+        let mut s = line;
+        if in_block_comment {
+            if let Some(end) = s.find("*/") {
+                in_block_comment = false;
+                s = &s[end + 2..];
+            } else {
+                continue;
+            }
+        }
+        let line_comment = s.find("//");
+        let block_start = s.find("/*");
+        if let Some(lc) = line_comment
+            && block_start.is_none_or(|bs| lc < bs)
+        {
+            s = &s[..lc];
+        } else if let Some(start) = block_start {
+            if let Some(end) = s[start + 2..].find("*/") {
+                let before = s[..start].trim_matches(is_ws);
+                let after = s[start + 2 + end + 2..]
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(is_ws);
+                if before.starts_with('#') || after.starts_with('#') {
+                    let combined = format!("{before} {after}");
+                    push_if_pragma(&combined);
+                }
+                continue;
+            } else {
+                in_block_comment = true;
+                s = &s[..start];
+            }
+        }
+        let code_part = s.split("//").next().unwrap_or("");
+        push_if_pragma(code_part);
+    }
+    out
+}
+
+/// Parses `#pragma` keyword sets for a precompiled graphics pass, expanding `#pragma surface`
+/// into the exact generated pass directives (`multi_compile_fwdbase*`, `multi_compile_fwdadd*`,
+/// `multi_compile_fog`, `multi_compile_prepassfinal`, `multi_compile_shadowcaster`) used at
+/// host precompilation time.
+fn parse_bundle_program_pragmas(program: &Program) -> Pragmas {
+    let raw = scan_source_pragmas(&program.source);
+    if let Some(surface_pragma) = raw
+        .iter()
+        .find(|p| p.words.first().is_some_and(|w| w == "surface"))
+    {
+        let options = if surface_pragma.words.len() >= 3 {
+            &surface_pragma.words[3..]
+        } else {
+            &[]
+        };
+        let mut combined = keywords::SurfacePragmaFlags::from_options(options)
+            .generated_pass_pragmas(program.light_mode.as_deref());
+        for p in &raw {
+            if p.words.first().is_none_or(|w| w != "surface") {
+                combined.push(p.clone());
+            }
+        }
+        Pragmas::read(&combined)
+    } else {
+        Pragmas::read(&raw)
+    }
 }
 
 /// Unrequested keywords that fundamentally alter lighting, lightmap sampling, shadows, or fog
@@ -3648,6 +3834,355 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lm.vertex, "// vs lightmap");
+    }
+
+    #[test]
+    fn bundle_lookup_applies_pragma_keyword_selection_for_fwdbase_and_surface_shaders() {
+        // 1. Surface shader with ForwardBase options + custom shader_feature: runtime requests
+        //    `[FOG_LINEAR, SHADOWS_SCREEN]` or `[]` without spelling mandatory `DIRECTIONAL` /
+        //    `LIGHTPROBE_SH`. Lookup must resolve exact bundled variants with zero fallback
+        //    warnings, and on a genuine miss must keep `LIGHTPROBE_SH` instead of dropping it
+        //    for an unrequested material-feature variant.
+        let surface_src = r#"Shader "Test/SurfaceColormask" {
+            Properties { _MainTex ("Base", 2D) = "white" {} }
+            SubShader {
+                Tags { "RenderType"="Opaque" }
+                CGPROGRAM
+                #pragma surface surf BlinnPhong nodynlightmap nodirlightmap nolightmap noforwardadd
+                #pragma shader_feature _COLORMASK
+                struct Input { float2 uv_MainTex; };
+                void surf(Input IN, inout SurfaceOutput o) { o.Albedo = 1; }
+                ENDCG
+            }
+        }"#;
+        let surface_stripped = strip_shaderlab_for_bundle(surface_src);
+        let surface_parsed = shaderlab::ShaderLab::parse(&surface_stripped).expect("parse surface");
+        let surface_prog_raw = surface_parsed.subshaders[0].passes[0]
+            .program
+            .as_ref()
+            .expect("surface program");
+        let surface_key = qualify_program_key(
+            extract_precompiled_key(&surface_prog_raw.code).expect("surface key"),
+            Some("ForwardBase"),
+        );
+
+        // 2. Surface shader with ForwardAdd pass (no `noforwardadd`): mandatory `POINT` must
+        //    be resolved from generated `multi_compile_fwdadd`.
+        let surf_add_src = r#"Shader "Test/SurfaceWithAdd" {
+            SubShader {
+                CGPROGRAM
+                #pragma surface surf Lambert
+                struct Input { float2 uv_MainTex; };
+                void surf(Input IN, inout SurfaceOutput o) { o.Albedo = 1; }
+                ENDCG
+            }
+        }"#;
+        let surf_add_stripped = strip_shaderlab_for_bundle(surf_add_src);
+        let surf_add_parsed =
+            shaderlab::ShaderLab::parse(&surf_add_stripped).expect("parse surf add");
+        let surf_add_pass = surf_add_parsed.subshaders[0]
+            .passes
+            .iter()
+            .find(|p| p.states.tags.get("LightMode").map(String::as_str) == Some("ForwardAdd"))
+            .expect("ForwardAdd pass");
+        let surf_add_key = qualify_program_key(
+            extract_precompiled_key(&surf_add_pass.program.as_ref().unwrap().code)
+                .expect("surf add key"),
+            Some("ForwardAdd"),
+        );
+
+        // 3. Explicit `#pragma multi_compile_fwdbase` pass.
+        let fwdbase_src = r#"Shader "Test/ExplicitFwdBase" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_fwdbase
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let fwdbase_stripped = strip_shaderlab_for_bundle(fwdbase_src);
+        let fwdbase_parsed = shaderlab::ShaderLab::parse(&fwdbase_stripped).expect("parse fwdbase");
+        let fwdbase_key = qualify_program_key(
+            extract_precompiled_key(
+                &fwdbase_parsed.subshaders[0].passes[0]
+                    .program
+                    .as_ref()
+                    .unwrap()
+                    .code,
+            )
+            .expect("fwdbase key"),
+            Some("ForwardBase"),
+        );
+
+        // 4. Control: optional `#pragma multi_compile _ LIGHTPROBE_SH` must NOT inject LIGHTPROBE_SH.
+        let optional_src = r#"Shader "Test/OptionalSH" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ LIGHTPROBE_SH
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let optional_stripped = strip_shaderlab_for_bundle(optional_src);
+        let optional_parsed =
+            shaderlab::ShaderLab::parse(&optional_stripped).expect("parse optional");
+        let optional_key = qualify_program_key(
+            extract_precompiled_key(
+                &optional_parsed.subshaders[0].passes[0]
+                    .program
+                    .as_ref()
+                    .unwrap()
+                    .code,
+            )
+            .expect("optional key"),
+            Some("ForwardBase"),
+        );
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                PackedShaderEntry {
+                    name: "Test/SurfaceColormask".into(),
+                    guid: None,
+                    virtual_path: "precompiled/SurfaceColormask.shader".into(),
+                    stripped_shaderlab: surface_stripped,
+                },
+                PackedShaderEntry {
+                    name: "Test/SurfaceWithAdd".into(),
+                    guid: None,
+                    virtual_path: "precompiled/SurfaceWithAdd.shader".into(),
+                    stripped_shaderlab: surf_add_stripped,
+                },
+                PackedShaderEntry {
+                    name: "Test/ExplicitFwdBase".into(),
+                    guid: None,
+                    virtual_path: "precompiled/ExplicitFwdBase.shader".into(),
+                    stripped_shaderlab: fwdbase_stripped,
+                },
+                PackedShaderEntry {
+                    name: "Test/OptionalSH".into(),
+                    guid: None,
+                    virtual_path: "precompiled/OptionalSH.shader".into(),
+                    stripped_shaderlab: optional_stripped,
+                },
+            ],
+            variants: vec![
+                // SurfaceColormask: put a distractor without LIGHTPROBE_SH alongside real SH variants.
+                PrecompiledVariant {
+                    shader_name: "Test/SurfaceColormask".into(),
+                    program_key: surface_key.clone(),
+                    keywords: vec!["DIRECTIONAL".into(), "_COLORMASK".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("bad_no_sh", &["DIRECTIONAL", "_COLORMASK"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/SurfaceColormask".into(),
+                    program_key: surface_key.clone(),
+                    keywords: vec!["DIRECTIONAL".into(), "LIGHTPROBE_SH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("surf_sh_base", &["DIRECTIONAL", "LIGHTPROBE_SH"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/SurfaceColormask".into(),
+                    program_key: surface_key,
+                    keywords: vec![
+                        "DIRECTIONAL".into(),
+                        "FOG_LINEAR".into(),
+                        "LIGHTPROBE_SH".into(),
+                        "SHADOWS_SCREEN".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "surf_sh_fog_shadows",
+                        &[
+                            "DIRECTIONAL",
+                            "FOG_LINEAR",
+                            "LIGHTPROBE_SH",
+                            "SHADOWS_SCREEN",
+                        ],
+                    ),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/SurfaceWithAdd".into(),
+                    program_key: surf_add_key,
+                    keywords: vec!["POINT".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("surf_add_point", &["POINT"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ExplicitFwdBase".into(),
+                    program_key: fwdbase_key.clone(),
+                    keywords: vec!["DIRECTIONAL".into(), "LIGHTPROBE_SH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("fwd_sh", &["DIRECTIONAL", "LIGHTPROBE_SH"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ExplicitFwdBase".into(),
+                    program_key: fwdbase_key,
+                    keywords: vec!["DIRECTIONAL".into(), "LIGHTMAP_ON".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("fwd_lm", &["DIRECTIONAL", "LIGHTMAP_ON"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/OptionalSH".into(),
+                    program_key: optional_key.clone(),
+                    keywords: vec![],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("opt_plain", &[]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/OptionalSH".into(),
+                    program_key: optional_key,
+                    keywords: vec!["LIGHTPROBE_SH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("opt_sh", &["LIGHTPROBE_SH"]),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+
+        let surface_prog = Program {
+            file: PathBuf::from("precompiled/SurfaceColormask.shader"),
+            source: surface_prog_raw.code.clone(),
+            cg: surface_prog_raw.cg,
+            light_mode: Some("ForwardBase".into()),
+        };
+        let surf_fog = index
+            .lookup_graphics(
+                "Test/SurfaceColormask",
+                &surface_prog,
+                &["FOG_LINEAR".into(), "SHADOWS_SCREEN".into()],
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(surf_fog.vertex, "// vs surf_sh_fog_shadows");
+
+        // Must hit exact LIGHTPROBE_SH base variant (not `bad_no_sh`!) with zero fallback warnings.
+        let surf_base = index
+            .lookup_graphics("Test/SurfaceColormask", &surface_prog, &[], false, &[])
+            .unwrap();
+        assert_eq!(surf_base.vertex, "// vs surf_sh_base");
+
+        // ForwardAdd surface pass resolves mandatory POINT with zero fallback warnings.
+        let surf_add_prog = Program {
+            file: PathBuf::from("precompiled/SurfaceWithAdd.shader"),
+            source: surf_add_pass.program.as_ref().unwrap().code.clone(),
+            cg: true,
+            light_mode: Some("ForwardAdd".into()),
+        };
+        let surf_add = index
+            .lookup_graphics("Test/SurfaceWithAdd", &surf_add_prog, &[], false, &[])
+            .unwrap();
+        assert_eq!(surf_add.vertex, "// vs surf_add_point");
+
+        // Explicit multi_compile_fwdbase: [] -> LIGHTPROBE_SH, [LIGHTMAP_ON] -> LIGHTMAP_ON.
+        let fwdbase_prog = Program {
+            file: PathBuf::from("precompiled/ExplicitFwdBase.shader"),
+            source: fwdbase_parsed.subshaders[0].passes[0]
+                .program
+                .as_ref()
+                .unwrap()
+                .code
+                .clone(),
+            cg: true,
+            light_mode: Some("ForwardBase".into()),
+        };
+        assert_eq!(
+            index
+                .lookup_graphics("Test/ExplicitFwdBase", &fwdbase_prog, &[], false, &[])
+                .unwrap()
+                .vertex,
+            "// vs fwd_sh"
+        );
+        assert_eq!(
+            index
+                .lookup_graphics(
+                    "Test/ExplicitFwdBase",
+                    &fwdbase_prog,
+                    &["LIGHTMAP_ON".into()],
+                    false,
+                    &[],
+                )
+                .unwrap()
+                .vertex,
+            "// vs fwd_lm"
+        );
+
+        // Control: optional `#pragma multi_compile _ LIGHTPROBE_SH` stays on `opt_plain` for `[]`.
+        let optional_prog = Program {
+            file: PathBuf::from("precompiled/OptionalSH.shader"),
+            source: optional_parsed.subshaders[0].passes[0]
+                .program
+                .as_ref()
+                .unwrap()
+                .code
+                .clone(),
+            cg: true,
+            light_mode: Some("ForwardBase".into()),
+        };
+        assert_eq!(
+            index
+                .lookup_graphics("Test/OptionalSH", &optional_prog, &[], false, &[])
+                .unwrap()
+                .vertex,
+            "// vs opt_plain"
+        );
+
+        // All six lookups above must be exact pragma-resolved hits (zero fallback warnings).
+        assert!(
+            index
+                .warned_fallbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "pragma-resolved lookups must hit exact variants without fallback warnings"
+        );
+
+        // Genuine bundle miss control: requesting an unbundled optional keyword (`FOG_EXP2`) on
+        // the surface shader must still select the LIGHTPROBE_SH base variant over `bad_no_sh`.
+        let surf_miss = index
+            .lookup_graphics(
+                "Test/SurfaceColormask",
+                &surface_prog,
+                &["FOG_EXP2".into()],
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(surf_miss.vertex, "// vs surf_sh_base");
+        assert_eq!(
+            index
+                .warned_fallbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "genuine unbundled variant miss should record one fallback warning"
+        );
     }
 
     #[test]

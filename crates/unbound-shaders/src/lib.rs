@@ -589,8 +589,7 @@ pub struct Pragmas {
 }
 
 impl Pragmas {
-    #[cfg(feature = "compile")]
-    fn read(pragmas: &[preprocess::Pragma]) -> Pragmas {
+    pub(crate) fn read(pragmas: &[preprocess::Pragma]) -> Pragmas {
         let mut p = Pragmas {
             skipped_keywords: keywords::skipped_keywords(pragmas).cloned().collect(),
             ..Default::default()
@@ -872,7 +871,6 @@ impl Iterator for KeywordVariants {
     }
 }
 
-#[cfg(feature = "compile")]
 fn words(w: &[&str]) -> Vec<String> {
     w.iter().map(|s| s.to_string()).collect()
 }

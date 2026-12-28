@@ -223,68 +223,19 @@ impl Surface {
         });
         line(&format!("#pragma vertex {VERTEX_ENTRY}"));
         line(&format!("#pragma fragment {FRAGMENT_ENTRY}"));
-        if matches!(kind, PassKind::ForwardBase | PassKind::ForwardAdd) && self.fog {
-            line("#pragma multi_compile_fog");
-        }
-        match kind {
-            PassKind::ShadowCaster => {
-                line("#pragma multi_compile_shadowcaster");
-            }
-            PassKind::Deferred => {
-                let mut pragma = String::from("#pragma multi_compile_prepassfinal");
-                if !self.lightmap {
-                    pragma.push_str(" nolightmap noshadowmask");
-                } else if !self.shadowmask {
-                    pragma.push_str(" noshadowmask");
-                }
-                if !self.dyn_lightmap {
-                    pragma.push_str(" nodynlightmap");
-                }
-                if !self.dir_lightmap {
-                    pragma.push_str(" nodirlightmap");
-                }
-                line(&pragma);
-            }
-            PassKind::Meta => {
-                line("#pragma shader_feature EDITOR_VISUALIZATION");
-            }
-            PassKind::MotionVectors => {}
-            PassKind::ForwardAdd => {
-                if self.full_forward_shadows && self.alpha == Alpha::Opaque && self.shadows {
-                    let mut pragma = String::from("#pragma multi_compile_fwdadd_fullshadows");
-                    if !self.shadowmask || !self.lightmap {
-                        pragma.push_str(" noshadowmask");
-                    }
-                    line(&pragma);
-                } else {
-                    line("#pragma multi_compile_fwdadd");
-                }
-            }
-            PassKind::ForwardBase => {
-                let mut pragma = String::from(if self.alpha != Alpha::Opaque {
-                    "#pragma multi_compile_fwdbasealpha"
-                } else {
-                    "#pragma multi_compile_fwdbase"
-                });
-                if self.alpha != Alpha::Opaque || !self.shadows {
-                    pragma.push_str(" noshadow");
-                }
-                if !self.lightmap {
-                    pragma.push_str(" nolightmap noshadowmask");
-                } else if !self.shadowmask {
-                    pragma.push_str(" noshadowmask");
-                }
-                if !self.dyn_lightmap {
-                    pragma.push_str(" nodynlightmap");
-                }
-                if !self.dir_lightmap {
-                    pragma.push_str(" nodirlightmap");
-                }
-                if !self.vertex_lights {
-                    pragma.push_str(" novertexlight");
-                }
-                line(&pragma);
-            }
+        let pragma_flags = crate::keywords::SurfacePragmaFlags {
+            blended: self.alpha != Alpha::Opaque,
+            fog: self.fog,
+            vertex_lights: self.vertex_lights,
+            full_forward_shadows: self.full_forward_shadows,
+            shadows: self.shadows,
+            shadowmask: self.shadowmask,
+            dir_lightmap: self.dir_lightmap,
+            lightmap: self.lightmap,
+            dyn_lightmap: self.dyn_lightmap,
+        };
+        for pragma in pragma_flags.generated_pass_pragmas(Some(kind.light_mode())) {
+            line(&format!("#pragma {}", pragma.words.join(" ")));
         }
         line("#include \"UnityShaderUtilities.cginc\"");
         match kind {
