@@ -139,6 +139,8 @@ const ESSENTIAL_URP_CORE_SHADERS: &[&str] = &[
     "Hidden/Universal Render Pipeline/CopyDepth",
     "Hidden/Universal Render Pipeline/Sampling",
     "Hidden/Universal Render Pipeline/Scaling Setup",
+    "Hidden/Universal Render Pipeline/UberPost",
+    "Hidden/Universal Render Pipeline/FinalPost",
     "Hidden/Universal Render Pipeline/FallbackError",
     "Hidden/Universal Render Pipeline/MaterialError",
 ];
@@ -179,8 +181,6 @@ const ESSENTIAL_URP_HDR_POST_SHADERS: &[&str] = &["Hidden/Universal Render Pipel
 
 /// Feature-gated URP Post-Processing stack shaders.
 const ESSENTIAL_URP_POST_SHADERS: &[&str] = &[
-    "Hidden/Universal Render Pipeline/FinalPost",
-    "Hidden/Universal Render Pipeline/UberPost",
     "Hidden/Universal Render Pipeline/Bloom",
     "Hidden/Universal Render Pipeline/GaussianDepthOfField",
     "Hidden/Universal Render Pipeline/BokehDepthOfField",
@@ -196,6 +196,10 @@ const ESSENTIAL_URP_SMAA_SHADERS: &[&str] =
 
 /// Feature-gated URP Temporal AA shader.
 const ESSENTIAL_URP_TAA_SHADERS: &[&str] = &["Hidden/Universal Render Pipeline/TemporalAA"];
+
+/// Feature-gated URP camera motion vectors shader (used by TAA, STP upscaling, and motion blur).
+const ESSENTIAL_URP_MOTION_VECTORS_SHADERS: &[&str] =
+    &["Hidden/Universal Render Pipeline/CameraMotionVectors"];
 
 /// Feature-gated URP FSR/EASU upscaling shader.
 const ESSENTIAL_URP_EASU_SHADERS: &[&str] =
@@ -272,14 +276,18 @@ fn collect_essential_shaders(
             if urp_profile.effective_lens_flare_screen_space() {
                 out.extend_from_slice(ESSENTIAL_URP_LENS_FLARE_SS_SHADERS);
             }
-        } else if urp_profile.effective_needs_final_post() {
-            out.push("Hidden/Universal Render Pipeline/FinalPost");
         }
         if urp_profile.effective_has_smaa() {
             out.extend_from_slice(ESSENTIAL_URP_SMAA_SHADERS);
         }
         if urp_profile.effective_has_taa() {
             out.extend_from_slice(ESSENTIAL_URP_TAA_SHADERS);
+        }
+        if urp_profile.effective_has_taa()
+            || urp_profile.effective_upscaling_stp()
+            || urp_profile.effective_has_post_processing()
+        {
+            out.extend_from_slice(ESSENTIAL_URP_MOTION_VECTORS_SHADERS);
         }
         if urp_profile.effective_upscaling_fsr() {
             out.extend_from_slice(ESSENTIAL_URP_EASU_SHADERS);
@@ -295,7 +303,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 37;
+const PRECOMPILE_CACHE_VERSION: u32 = 38;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -348,7 +356,9 @@ struct UrpPrecompileProfile {
     additional_lights_seen: bool,
     additional_light_shadows: bool,
     additional_light_shadows_seen: bool,
+    upscaling_point: bool,
     upscaling_fsr: bool,
+    upscaling_stp: bool,
     upscaling_seen: bool,
     lens_flare_screen_space: bool,
     lens_flare_data_driven: bool,
@@ -432,6 +442,10 @@ impl UrpPrecompileProfile {
         !self.scene_signals_scanned || self.has_post_processing
     }
 
+    fn effective_has_fxaa(&self) -> bool {
+        !self.scene_signals_scanned || self.has_fxaa
+    }
+
     fn effective_has_smaa(&self) -> bool {
         !self.scene_signals_scanned || self.has_smaa
     }
@@ -440,18 +454,16 @@ impl UrpPrecompileProfile {
         !self.scene_signals_scanned || self.has_taa
     }
 
-    fn effective_needs_final_post(&self) -> bool {
-        self.effective_has_post_processing()
-            || !self.scene_signals_scanned
-            || self.has_fxaa
-            || self.has_smaa
-            || self.has_taa
-            || self.effective_upscaling_fsr()
-            || self.render_scale_non_one
+    fn effective_upscaling_point(&self) -> bool {
+        !self.parsed || !self.upscaling_seen || self.upscaling_point || self.render_scale_non_one
     }
 
     fn effective_upscaling_fsr(&self) -> bool {
         !self.parsed || !self.upscaling_seen || self.upscaling_fsr
+    }
+
+    fn effective_upscaling_stp(&self) -> bool {
+        !self.parsed || !self.upscaling_seen || self.upscaling_stp
     }
 
     fn effective_lens_flare_screen_space(&self) -> bool {
@@ -497,7 +509,9 @@ impl UrpPrecompileProfile {
             u8::from(self.additional_lights_seen),
             u8::from(self.additional_light_shadows),
             u8::from(self.additional_light_shadows_seen),
+            u8::from(self.upscaling_point),
             u8::from(self.upscaling_fsr),
+            u8::from(self.upscaling_stp),
             u8::from(self.upscaling_seen),
             u8::from(self.lens_flare_screen_space),
             u8::from(self.lens_flare_data_driven),
@@ -581,8 +595,11 @@ impl UrpPrecompileProfile {
             } else if let Some(val) = trimmed.strip_prefix("m_UpscalingFilter:") {
                 matched_urp_field = true;
                 self.upscaling_seen = true;
-                if matches!(val.trim(), "3" | "4") {
-                    self.upscaling_fsr = true;
+                match val.trim() {
+                    "2" => self.upscaling_point = true,
+                    "3" => self.upscaling_fsr = true,
+                    "4" => self.upscaling_stp = true,
+                    _ => {}
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_SupportScreenSpaceLensFlare:") {
                 matched_urp_field = true;
@@ -1358,6 +1375,18 @@ pub fn precompile_project_shaders(
     }
     if cs_scan.has_lens_flare {
         urp_profile.has_lens_flare = true;
+    }
+    if cs_scan.render_scale_non_one {
+        urp_profile.render_scale_non_one = true;
+    }
+    if cs_scan.upscaling_point {
+        urp_profile.upscaling_point = true;
+    }
+    if cs_scan.upscaling_fsr {
+        urp_profile.upscaling_fsr = true;
+    }
+    if cs_scan.upscaling_stp {
+        urp_profile.upscaling_stp = true;
     }
 
     let mut direct_asset_shader_names: BTreeSet<String> = BTreeSet::new();
@@ -2380,7 +2409,67 @@ fn build_candidate_keyword_sets_with_profile(
             || shader_name == "Hidden/Universal Render Pipeline/Edge Adaptive Spatial Upsampling"
         {
             dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/FinalPost" {
+            let mut filter_opts: Vec<&str> = vec![""];
+            if urp_profile.effective_upscaling_point() {
+                filter_opts.push("_POINT_SAMPLING");
+            }
+            if urp_profile.effective_upscaling_fsr() {
+                filter_opts.push("_RCAS");
+                if hdr {
+                    filter_opts.push("_EASU_RCAS_AND_HDR_INPUT");
+                }
+            }
+            let fxaa_opts: &[&str] = if urp_profile.effective_has_fxaa() {
+                &["", "_FXAA"]
+            } else {
+                &[""]
+            };
+            let grain_opts: &[&str] = if urp_profile.effective_has_post_processing() {
+                &["", "_FILM_GRAIN"]
+            } else {
+                &[""]
+            };
+            for &filter in &filter_opts {
+                for &fxaa in fxaa_opts {
+                    for &grain in grain_opts {
+                        for dither in ["", "_DITHERING"] {
+                            for alpha in ["", "_ENABLE_ALPHA_OUTPUT"] {
+                                for srgb in ["", "_LINEAR_TO_SRGB_CONVERSION"] {
+                                    let mut v = Vec::new();
+                                    for k in [filter, fxaa, grain, dither, alpha, srgb] {
+                                        if !k.is_empty() {
+                                            v.push(k.to_string());
+                                        }
+                                    }
+                                    push(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         } else if shader_name == "Hidden/Universal Render Pipeline/UberPost" {
+            // Minimal passthrough/no-stack UberPost variants are always required whenever an
+            // intermediate RT blits to the final target even when `m_RenderPostProcessing == 0`.
+            const SRGB_COMBOS: &[&[&str]] = &[
+                &[],
+                &["_LINEAR_TO_SRGB_CONVERSION"],
+                &["_USE_FAST_SRGB_LINEAR_CONVERSION"],
+                &[
+                    "_LINEAR_TO_SRGB_CONVERSION",
+                    "_USE_FAST_SRGB_LINEAR_CONVERSION",
+                ],
+            ];
+            for dither in ["", "_DITHERING"] {
+                for &srgb in SRGB_COMBOS {
+                    let mut v: Vec<String> = srgb.iter().map(|s| (*s).to_string()).collect();
+                    if !dither.is_empty() {
+                        v.push(dither.to_string());
+                    }
+                    push(v);
+                }
+            }
             if urp_profile.effective_has_post_processing() {
                 let grade_opts: &[&str] = if hdr {
                     &["", "_HDR_GRADING", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"]
@@ -2390,19 +2479,41 @@ fn build_candidate_keyword_sets_with_profile(
                 for bloom in ["", "_BLOOM_LQ", "_BLOOM_HQ"] {
                     for &grade in grade_opts {
                         for distort in ["", "_DISTORTION"] {
-                            for srgb in [
-                                "",
-                                "_LINEAR_TO_SRGB_CONVERSION",
-                                "_USE_FAST_SRGB_LINEAR_CONVERSION",
-                            ] {
-                                let mut v = Vec::new();
-                                for k in [bloom, grade, distort, srgb] {
+                            for &srgb in SRGB_COMBOS {
+                                let mut v: Vec<String> =
+                                    srgb.iter().map(|s| (*s).to_string()).collect();
+                                for k in [bloom, grade, distort] {
                                     if !k.is_empty() {
                                         v.push(k.to_string());
                                     }
                                 }
                                 push(v);
                             }
+                        }
+                        for extra in ["_DITHERING", "_CHROMATIC_ABERRATION", "_FILM_GRAIN"] {
+                            let mut v = vec![extra.to_string()];
+                            for k in [bloom, grade] {
+                                if !k.is_empty() {
+                                    v.push(k.to_string());
+                                }
+                            }
+                            push(v.clone());
+                            let mut v_fast = v;
+                            v_fast.push("_USE_FAST_SRGB_LINEAR_CONVERSION".to_string());
+                            push(v_fast);
+                        }
+                    }
+                }
+                for dirt_bloom in ["_BLOOM_LQ_DIRT", "_BLOOM_HQ_DIRT"] {
+                    for &grade in grade_opts {
+                        for &srgb in SRGB_COMBOS {
+                            let mut v: Vec<String> =
+                                srgb.iter().map(|s| (*s).to_string()).collect();
+                            v.push(dirt_bloom.to_string());
+                            if !grade.is_empty() {
+                                v.push(grade.to_string());
+                            }
+                            push(v);
                         }
                     }
                 }
@@ -4091,10 +4202,73 @@ fn is_urp_config_asset(path: &Path, text: &str) -> bool {
         || text.contains("UniversalRenderPipelineGlobalSettings")
 }
 
+fn yaml_ref_has_non_zero_file_id(line_value: &str) -> bool {
+    let Some(pos) = line_value.find("fileID:") else {
+        return false;
+    };
+    let rest = line_value[pos + "fileID:".len()..].trim_start();
+    let mut chars = rest.chars().peekable();
+    let mut len = 0usize;
+    if matches!(chars.peek(), Some('-' | '+')) {
+        len += 1;
+        chars.next();
+    }
+    let digits_start = len;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            len += 1;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if len == digits_start {
+        return false;
+    }
+    let Ok(id) = rest[..len].parse::<i64>() else {
+        return false;
+    };
+    if id == 0 {
+        return false;
+    }
+    if let Some(gpos) = line_value.find("guid:") {
+        let grest = line_value[gpos + "guid:".len()..].trim_start();
+        let guid_token = grest
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .next()
+            .unwrap_or("");
+        if guid_token.is_empty() || guid_token.bytes().all(|b| b == b'0') {
+            return false;
+        }
+    }
+    true
+}
+
 fn yaml_ref_has_non_zero_guid(line_value: &str) -> bool {
-    line_value.contains("guid:")
-        && !line_value.contains("fileID: 0")
-        && !line_value.contains("00000000000000000000000000000000")
+    line_value.contains("guid:") && yaml_ref_has_non_zero_file_id(line_value)
+}
+
+fn strip_yaml_scalar(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingModProp {
+    RenderPostProcessing,
+    Antialiasing,
+    Fog,
+    SharedProfile,
+    VolumeProfile,
+    LensFlareData,
+    TerrainData,
 }
 
 /// Scans reachable scenes, prefabs, ScriptableObjects, and terrain layers to detect scene-level
@@ -4152,12 +4326,95 @@ fn scan_reachable_scene_and_asset_signals(
 
         if !urp_config {
             let mut prev_was_lightmaps_key = false;
+            let mut pending_mod_prop: Option<PendingModProp> = None;
             for line in text.lines() {
                 let trimmed = line.trim();
                 if prev_was_lightmaps_key {
                     prev_was_lightmaps_key = false;
                     if trimmed.starts_with('-') {
                         urp_profile.has_lightmaps = true;
+                    }
+                }
+                // Track PrefabInstance `m_Modifications` overrides (`propertyPath:` -> `value:` /
+                // `objectReference:`). Reset on new YAML documents or sequence entries.
+                let entry_line = if let Some(rest) = trimmed.strip_prefix("- ") {
+                    pending_mod_prop = None;
+                    rest.trim_start()
+                } else {
+                    if trimmed.starts_with("--- ") || trimmed == "---" {
+                        pending_mod_prop = None;
+                    }
+                    trimmed
+                };
+                if let Some(raw_prop) = entry_line.strip_prefix("propertyPath:") {
+                    let prop = strip_yaml_scalar(raw_prop);
+                    let leaf = prop.rsplit('.').next().unwrap_or(prop);
+                    pending_mod_prop = match leaf {
+                        "m_RenderPostProcessing" => Some(PendingModProp::RenderPostProcessing),
+                        "m_Antialiasing" => Some(PendingModProp::Antialiasing),
+                        "m_Fog" => Some(PendingModProp::Fog),
+                        "sharedProfile" => Some(PendingModProp::SharedProfile),
+                        "m_VolumeProfile" => Some(PendingModProp::VolumeProfile),
+                        "m_LensFlareData" => Some(PendingModProp::LensFlareData),
+                        "m_TerrainData" => Some(PendingModProp::TerrainData),
+                        _ => None,
+                    };
+                } else if let Some(prop) = pending_mod_prop {
+                    if let Some(raw_val) = entry_line.strip_prefix("value:") {
+                        let val = strip_yaml_scalar(raw_val);
+                        match prop {
+                            PendingModProp::RenderPostProcessing => {
+                                if val == "1" || val.eq_ignore_ascii_case("true") {
+                                    urp_profile.has_post_processing = true;
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::Antialiasing => {
+                                match val {
+                                    "1" => urp_profile.has_fxaa = true,
+                                    "2" => urp_profile.has_smaa = true,
+                                    "3" => urp_profile.has_taa = true,
+                                    _ => {}
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::Fog => {
+                                if val == "1" || val.eq_ignore_ascii_case("true") {
+                                    urp_profile.has_fog = true;
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::SharedProfile
+                            | PendingModProp::VolumeProfile
+                            | PendingModProp::LensFlareData
+                            | PendingModProp::TerrainData => {}
+                        }
+                    } else if let Some(raw_ref) = entry_line.strip_prefix("objectReference:") {
+                        match prop {
+                            PendingModProp::SharedProfile | PendingModProp::VolumeProfile => {
+                                if yaml_ref_has_non_zero_guid(raw_ref) {
+                                    urp_profile.has_post_processing = true;
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::LensFlareData => {
+                                if yaml_ref_has_non_zero_guid(raw_ref) {
+                                    urp_profile.has_lens_flare = true;
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::TerrainData => {
+                                if yaml_ref_has_non_zero_file_id(raw_ref) {
+                                    urp_profile.has_terrain = true;
+                                }
+                                pending_mod_prop = None;
+                            }
+                            PendingModProp::RenderPostProcessing
+                            | PendingModProp::Antialiasing
+                            | PendingModProp::Fog => {}
+                        }
+                    } else if !entry_line.starts_with("target:") {
+                        pending_mod_prop = None;
                     }
                 }
                 if is_scene {
@@ -4174,7 +4431,7 @@ fn scan_reachable_scene_and_asset_signals(
                     }
                 }
                 if let Some(val) = trimmed.strip_prefix("m_TerrainData:") {
-                    if !val.trim().contains("fileID: 0") {
+                    if yaml_ref_has_non_zero_file_id(val) {
                         urp_profile.has_terrain = true;
                     }
                 } else if trimmed == "TerrainData:" || trimmed == "Terrain:" {
@@ -4664,6 +4921,10 @@ struct CsShaderScan {
     has_smaa: bool,
     has_taa: bool,
     has_lens_flare: bool,
+    render_scale_non_one: bool,
+    upscaling_point: bool,
+    upscaling_fsr: bool,
+    upscaling_stp: bool,
 }
 
 fn is_unity_rp_or_module_package(pkg: &unbound_project::Package) -> bool {
@@ -4821,6 +5082,18 @@ fn extract_cs_shader_find_from_source(src: &str, out: &mut CsShaderScan) {
     }
     if cleaned.contains("LensFlareComponentSRP") {
         out.has_lens_flare = true;
+    }
+    if cleaned.contains("renderScale") {
+        out.render_scale_non_one = true;
+    }
+    if cleaned.contains("UpscalingFilterSelection.Point") {
+        out.upscaling_point = true;
+    }
+    if cleaned.contains("UpscalingFilterSelection.FSR") {
+        out.upscaling_fsr = true;
+    }
+    if cleaned.contains("UpscalingFilterSelection.STP") {
+        out.upscaling_stp = true;
     }
     if !cleaned.contains("Shader") || !cleaned.contains("Find") {
         return;
@@ -5940,6 +6213,9 @@ GraphicsSettings:
             UrpPrecompileProfile::default(),
         );
         for required in [
+            "Hidden/Universal Render Pipeline/UberPost",
+            "Hidden/Universal Render Pipeline/FinalPost",
+            "Hidden/Universal Render Pipeline/CameraMotionVectors",
             "Hidden/Universal Render Pipeline/GaussianDepthOfField",
             "Hidden/Universal Render Pipeline/BokehDepthOfField",
             "Hidden/Universal Render Pipeline/PaniniProjection",
@@ -9083,13 +9359,75 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
             Some("UniversalPipeline"),
             &[minimal_hlsl_pass(
                 None,
-                "#pragma multi_compile _ _BLOOM_LQ _BLOOM_HQ\n#pragma multi_compile _ _HDR_GRADING _TONEMAP_ACES _TONEMAP_NEUTRAL\n#pragma multi_compile _ _DISTORTION\n#pragma multi_compile _ _LINEAR_TO_SRGB_CONVERSION _USE_FAST_SRGB_LINEAR_CONVERSION\n",
-                "#ifdef _BLOOM_HQ\n c.r = 0.7;\n #endif\n",
+                concat!(
+                    "#pragma multi_compile_local _ _BLOOM_LQ _BLOOM_HQ _BLOOM_LQ_DIRT _BLOOM_HQ_DIRT\n",
+                    "#pragma multi_compile_local _ _HDR_GRADING _TONEMAP_ACES _TONEMAP_NEUTRAL\n",
+                    "#pragma multi_compile_local _ _DISTORTION\n",
+                    "#pragma multi_compile_local _ _CHROMATIC_ABERRATION\n",
+                    "#pragma multi_compile_local _ _FILM_GRAIN\n",
+                    "#pragma multi_compile_local _ _DITHERING\n",
+                    "#pragma multi_compile_local _ _LINEAR_TO_SRGB_CONVERSION\n",
+                    "#pragma multi_compile_local _ _USE_FAST_SRGB_LINEAR_CONVERSION\n",
+                ),
+                "#ifdef _BLOOM_HQ\n c.r = 0.7;\n #endif\n#ifdef _DITHERING\n c.g = 0.2;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_final_post_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/FinalPost",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                concat!(
+                    "#pragma multi_compile_local _ _POINT_SAMPLING _RCAS _EASU_RCAS_AND_HDR_INPUT\n",
+                    "#pragma multi_compile_local _ _FXAA\n",
+                    "#pragma multi_compile_local _ _FILM_GRAIN\n",
+                    "#pragma multi_compile_local _ _DITHERING\n",
+                    "#pragma multi_compile_local _ _LINEAR_TO_SRGB_CONVERSION\n",
+                    "#pragma multi_compile_local _ _ENABLE_ALPHA_OUTPUT\n",
+                ),
+                "#ifdef _FXAA\n c.r = 0.3;\n #endif\n#ifdef _RCAS\n c.g = 0.3;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_bloom_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/Bloom",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _BLOOM_HQ\n#pragma multi_compile _ _ENABLE_ALPHA_OUTPUT\n",
+                "#ifdef _BLOOM_HQ\n c.r = 0.8;\n #endif\n",
+            )],
+            None,
+        );
+        let urp_gaussian_dof_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _HIGH_QUALITY_SAMPLING\n",
+                "",
             )],
             None,
         );
         let urp_bokeh_dof_src = minimal_shader(
             "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(
+                None,
+                "#pragma multi_compile _ _ENABLE_ALPHA_OUTPUT\n",
+                "",
+            )],
+            None,
+        );
+        let urp_camera_motion_vectors_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/CameraMotionVectors",
+            Some("UniversalPipeline"),
+            &[minimal_hlsl_pass(None, "", "")],
+            None,
+        );
+        let urp_taa_src = minimal_shader(
+            "Hidden/Universal Render Pipeline/TemporalAA",
             Some("UniversalPipeline"),
             &[minimal_hlsl_pass(
                 None,
@@ -9181,9 +9519,34 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
                 &urp_uber_post_src,
             );
             write_test_shader(
+                &urp_pkg_root.join("Shaders/FinalPost.shader"),
+                "11111111111111111111111111111115",
+                &urp_final_post_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/Bloom.shader"),
+                "11111111111111111111111111111116",
+                &urp_bloom_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/GaussianDOF.shader"),
+                "11111111111111111111111111111117",
+                &urp_gaussian_dof_src,
+            );
+            write_test_shader(
                 &urp_pkg_root.join("Shaders/BokehDOF.shader"),
                 "11111111111111111111111111111111",
                 &urp_bokeh_dof_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/CameraMotionVectors.shader"),
+                "11111111111111111111111111111118",
+                &urp_camera_motion_vectors_src,
+            );
+            write_test_shader(
+                &urp_pkg_root.join("Shaders/TemporalAA.shader"),
+                "11111111111111111111111111111119",
+                &urp_taa_src,
             );
             write_test_shader(
                 &urp_pkg_root.join("Shaders/TerrainLit.shader"),
@@ -9527,8 +9890,11 @@ MonoBehaviour:
             "Hidden/Universal Render Pipeline/StencilDeferred",
             "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
             "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
-            "Hidden/Universal Render Pipeline/UberPost",
+            "Hidden/Universal Render Pipeline/Bloom",
+            "Hidden/Universal Render Pipeline/GaussianDepthOfField",
             "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            "Hidden/Universal Render Pipeline/CameraMotionVectors",
+            "Hidden/Universal Render Pipeline/TemporalAA",
             "Universal Render Pipeline/Terrain/Lit",
             "Universal Render Pipeline/2D/Sprite-Lit-Default",
             "Hidden/Light2D",
@@ -9543,13 +9909,17 @@ MonoBehaviour:
             );
         }
 
-        // 2. Reachable & core shaders must remain present.
+        // 2. Reachable & core shaders (including `UberPost` and `FinalPost`, which URP always uses
+        //    for intermediate-RT -> final-target blits even when `m_RenderPostProcessing == 0`)
+        //    must remain present.
         for must_keep in [
             "Universal Render Pipeline/Lit",
             "Universal Render Pipeline/Simple Lit",
             "Universal Render Pipeline/Unlit",
             "Hidden/Universal Render Pipeline/Blit",
             "Hidden/Universal Render Pipeline/CopyDepth",
+            "Hidden/Universal Render Pipeline/UberPost",
+            "Hidden/Universal Render Pipeline/FinalPost",
             "Hidden/Universal Render Pipeline/FallbackError",
             "UI/Default",
             "Hidden/BlitCopy",
@@ -9558,6 +9928,93 @@ MonoBehaviour:
             assert!(
                 stripped_names.contains(must_keep),
                 "expected `{must_keep}` to be kept; got {stripped_names:?}"
+            );
+        }
+
+        // 2b. With `m_RenderPostProcessing == 0`, `UberPost` must retain its passthrough/no-stack
+        //     variants (`[]`, `_DITHERING`, `_USE_FAST_SRGB_LINEAR_CONVERSION`,
+        //     `_LINEAR_TO_SRGB_CONVERSION`) while stripping all heavy post-processing keyword
+        //     variants (`_BLOOM_*`, `_TONEMAP_*`, `_HDR_GRADING`, `_DISTORTION`).
+        let uber_variants: Vec<&PrecompiledVariant> = stripped_bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Hidden/Universal Render Pipeline/UberPost")
+            .collect();
+        assert!(
+            uber_variants.iter().any(|v| v.keywords.is_empty()),
+            "UberPost must keep base passthrough variant when m_RenderPostProcessing == 0"
+        );
+        assert!(
+            uber_variants
+                .iter()
+                .any(|v| v.keywords == vec!["_DITHERING".to_string()]),
+            "UberPost must keep _DITHERING passthrough variant when m_RenderPostProcessing == 0"
+        );
+        assert!(
+            uber_variants
+                .iter()
+                .any(|v| v.keywords == vec!["_USE_FAST_SRGB_LINEAR_CONVERSION".to_string()]),
+            "UberPost must keep _USE_FAST_SRGB_LINEAR_CONVERSION passthrough variant"
+        );
+        assert!(
+            uber_variants
+                .iter()
+                .any(|v| v.keywords == vec!["_LINEAR_TO_SRGB_CONVERSION".to_string()]),
+            "UberPost must keep _LINEAR_TO_SRGB_CONVERSION passthrough variant"
+        );
+        assert!(
+            uber_variants.iter().any(|v| {
+                v.keywords
+                    == vec![
+                        "_LINEAR_TO_SRGB_CONVERSION".to_string(),
+                        "_USE_FAST_SRGB_LINEAR_CONVERSION".to_string(),
+                    ]
+            }),
+            "UberPost must keep combined _LINEAR_TO_SRGB_CONVERSION + _USE_FAST_SRGB_LINEAR_CONVERSION passthrough variant"
+        );
+        for heavy_kw in [
+            "_BLOOM_LQ",
+            "_BLOOM_HQ",
+            "_BLOOM_LQ_DIRT",
+            "_BLOOM_HQ_DIRT",
+            "_CHROMATIC_ABERRATION",
+            "_FILM_GRAIN",
+            "_HDR_GRADING",
+            "_TONEMAP_ACES",
+            "_TONEMAP_NEUTRAL",
+            "_DISTORTION",
+        ] {
+            assert!(
+                uber_variants
+                    .iter()
+                    .all(|v| !v.keywords.iter().any(|k| k == heavy_kw)),
+                "UberPost must strip heavy post-processing keyword `{heavy_kw}` when m_RenderPostProcessing == 0"
+            );
+        }
+
+        // 2c. `FinalPost` must retain its base/dither/alpha/sRGB variants while stripping FXAA,
+        //     RCAS, FilmGrain, and PointSampling when disabled.
+        let final_variants: Vec<&PrecompiledVariant> = stripped_bundle
+            .variants
+            .iter()
+            .filter(|v| v.shader_name == "Hidden/Universal Render Pipeline/FinalPost")
+            .collect();
+        assert!(
+            final_variants.iter().any(|v| v.keywords.is_empty()),
+            "FinalPost must keep base variant"
+        );
+        assert!(
+            final_variants
+                .iter()
+                .any(|v| v.keywords == vec!["_ENABLE_ALPHA_OUTPUT".to_string()]),
+            "FinalPost must keep _ENABLE_ALPHA_OUTPUT variant"
+        );
+        for disabled_kw in ["_FXAA", "_RCAS", "_FILM_GRAIN", "_POINT_SAMPLING"] {
+            assert!(
+                final_variants
+                    .iter()
+                    .all(|v| !v.keywords.iter().any(|k| k == disabled_kw)),
+                "FinalPost must strip disabled keyword `{disabled_kw}` on Forward-only fixture"
             );
         }
 
@@ -9910,7 +10367,8 @@ MonoBehaviour:
             }
 
             // Without any scanned scene (`scene_signals_scanned == false`), scene-gated URP
-            // subsystems (`Terrain/Lit`, `UberPost`) must also be conservatively retained.
+            // subsystems (`Terrain/Lit`, `Bloom`, `BokehDepthOfField`, `CameraMotionVectors`, and
+            // `UberPost` heavy post-processing variants) must also be conservatively retained.
             reach.retain(|p| p.extension().and_then(|e| e.to_str()) != Some("unity"));
             let out_no_scene = dir.join("out_no_scene.ushader");
             precompile_project_shaders(
@@ -9929,12 +10387,485 @@ MonoBehaviour:
             for expected in [
                 "Universal Render Pipeline/Terrain/Lit",
                 "Hidden/Universal Render Pipeline/UberPost",
+                "Hidden/Universal Render Pipeline/FinalPost",
+                "Hidden/Universal Render Pipeline/Bloom",
+                "Hidden/Universal Render Pipeline/BokehDepthOfField",
+                "Hidden/Universal Render Pipeline/CameraMotionVectors",
             ] {
                 assert!(
                     bundle_no_scene.shaders.iter().any(|s| s.name == expected),
                     "unscanned scene fallback must conservatively keep `{expected}`"
                 );
             }
+            assert!(
+                bundle_no_scene.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/UberPost"
+                        && v.keywords.iter().any(|k| k == "_BLOOM_HQ")
+                }),
+                "unscanned scene fallback must conservatively keep UberPost heavy post-processing variants"
+            );
+        }
+
+        // Control 6: STP upscaling (`m_UpscalingFilter: 4`) preserves `CameraMotionVectors` even
+        // when `m_RenderPostProcessing == 0`, while FSR (`m_UpscalingFilter: 3`) preserves
+        // `FinalPost` `_RCAS`.
+        {
+            let dir = tmp.join("stp_upscaling");
+            let stp_urp_yaml =
+                FORWARD_ONLY_URP_YAML.replace("m_UpscalingFilter: 0", "m_UpscalingFilter: 4");
+            let (proj, reach) =
+                create_mock_urp_project(&dir, &stp_urp_yaml, FORWARD_ONLY_RENDERER_YAML, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name == "Hidden/Universal Render Pipeline/CameraMotionVectors"),
+                "STP upscaling (m_UpscalingFilter: 4) must preserve CameraMotionVectors"
+            );
+            assert!(
+                !bundle
+                    .shaders
+                    .iter()
+                    .any(|s| s.name == "Hidden/Universal Render Pipeline/Bloom"),
+                "STP upscaling alone must still strip Bloom when m_RenderPostProcessing == 0"
+            );
+        }
+        {
+            let dir = tmp.join("fsr_upscaling");
+            let fsr_urp_yaml = FORWARD_ONLY_URP_YAML
+                .replace("m_UpscalingFilter: 0", "m_UpscalingFilter: 3")
+                .replace("m_SupportsHDR: 0", "m_SupportsHDR: 1");
+            let (proj, reach) =
+                create_mock_urp_project(&dir, &fsr_urp_yaml, FORWARD_ONLY_RENDERER_YAML, true);
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/FinalPost"
+                        && v.keywords.iter().any(|k| k == "_RCAS")
+                }),
+                "FSR upscaling (m_UpscalingFilter: 3) must preserve FinalPost _RCAS variant"
+            );
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/FinalPost"
+                        && v.keywords.iter().any(|k| k == "_EASU_RCAS_AND_HDR_INPUT")
+                }),
+                "FSR + HDR must preserve FinalPost _EASU_RCAS_AND_HDR_INPUT variant"
+            );
+        }
+        {
+            let dir = tmp.join("point_fxaa");
+            let point_urp_yaml =
+                FORWARD_ONLY_URP_YAML.replace("m_RenderScale: 1", "m_RenderScale: 0.5");
+            let (proj, reach) =
+                create_mock_urp_project(&dir, &point_urp_yaml, FORWARD_ONLY_RENDERER_YAML, true);
+            fs::write(
+                proj.assets.join("Scenes/Main.unity"),
+                "%YAML 1.1\n--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n--- !u!114 &10\nMonoBehaviour:\n  m_RenderPostProcessing: 0\n  m_Antialiasing: 1\n",
+            )
+            .unwrap();
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/FinalPost"
+                        && v.keywords.iter().any(|k| k == "_POINT_SAMPLING")
+                        && v.keywords.iter().any(|k| k == "_FXAA")
+                }),
+                "renderScale != 1 + FXAA must preserve FinalPost _POINT_SAMPLING + _FXAA variants"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn urp_prefab_instance_modifications_override_scene_signals() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_urp_prefab_mod_overrides_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Positive control: scene with `PrefabInstance` `m_Modifications` overriding
+        //    `m_RenderPostProcessing` to `1` must flip `has_post_processing = true` and bundle
+        //    full post-processing shaders and UberPost/FinalPost post-processing variants.
+        {
+            let dir = tmp.join("post_on");
+            let (proj, reach) = create_mock_urp_project(
+                &dir,
+                FORWARD_ONLY_URP_YAML,
+                FORWARD_ONLY_RENDERER_YAML,
+                true,
+            );
+            fs::write(
+                proj.assets.join("Scenes/Main.unity"),
+                "\
+%YAML 1.1
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+  m_LightingDataAsset: {fileID: 0}
+--- !u!1001 &100
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 11400000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_RenderPostProcessing
+      value: 1
+      objectReference: {fileID: 0}
+",
+            )
+            .unwrap();
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            let names: BTreeSet<&str> = bundle.shaders.iter().map(|s| s.name.as_str()).collect();
+            for expected in [
+                "Hidden/Universal Render Pipeline/UberPost",
+                "Hidden/Universal Render Pipeline/FinalPost",
+                "Hidden/Universal Render Pipeline/Bloom",
+                "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+                "Hidden/Universal Render Pipeline/BokehDepthOfField",
+                "Hidden/Universal Render Pipeline/CameraMotionVectors",
+            ] {
+                assert!(
+                    names.contains(expected),
+                    "PrefabInstance m_RenderPostProcessing=1 override must bundle `{expected}`; got {names:?}"
+                );
+            }
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/UberPost"
+                        && v.keywords.iter().any(|k| k == "_BLOOM_HQ")
+                        && v.keywords.iter().any(|k| k == "_DITHERING")
+                }),
+                "PrefabInstance m_RenderPostProcessing=1 override must bundle UberPost _BLOOM_HQ + _DITHERING"
+            );
+            for expected_kw in [
+                "_BLOOM_HQ_DIRT",
+                "_CHROMATIC_ABERRATION",
+                "_FILM_GRAIN",
+                "_TONEMAP_ACES",
+            ] {
+                assert!(
+                    bundle.variants.iter().any(|v| {
+                        v.shader_name == "Hidden/Universal Render Pipeline/UberPost"
+                            && v.keywords.iter().any(|k| k == expected_kw)
+                    }),
+                    "PrefabInstance m_RenderPostProcessing=1 override must bundle UberPost `{expected_kw}`"
+                );
+            }
+            assert!(
+                bundle.variants.iter().any(|v| {
+                    v.shader_name == "Hidden/Universal Render Pipeline/FinalPost"
+                        && v.keywords.iter().any(|k| k == "_FILM_GRAIN")
+                }),
+                "PrefabInstance m_RenderPostProcessing=1 override must bundle FinalPost _FILM_GRAIN"
+            );
+        }
+
+        // 2. Negative control: `PrefabInstance` `m_Modifications` with `m_RenderPostProcessing`
+        //    set to `0` keeps `has_post_processing = false` — still bundling `UberPost`/`FinalPost`
+        //    passthrough variants while stripping `Bloom`, `GaussianDepthOfField`, `BokehDepthOfField`,
+        //    and UberPost's heavy post-processing variants.
+        {
+            let dir = tmp.join("post_off");
+            let (proj, reach) = create_mock_urp_project(
+                &dir,
+                FORWARD_ONLY_URP_YAML,
+                FORWARD_ONLY_RENDERER_YAML,
+                true,
+            );
+            fs::write(
+                proj.assets.join("Scenes/Main.unity"),
+                "\
+%YAML 1.1
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+  m_LightingDataAsset: {fileID: 0}
+--- !u!1001 &100
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 11400000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_RenderPostProcessing
+      value: 0
+      objectReference: {fileID: 0}
+",
+            )
+            .unwrap();
+            let out = dir.join("out.ushader");
+            precompile_project_shaders(
+                &proj,
+                &PrecompileTarget {
+                    target_name: "Android",
+                    device: GraphicsDevice::Vulkan,
+                    extra_shader_files: Vec::new(),
+                    reachable_files: Some(reach),
+                },
+                &out,
+            )
+            .unwrap();
+            let bundle = PrecompiledShaderBundle::decode(&fs::read(&out).unwrap()).unwrap();
+            let names: BTreeSet<&str> = bundle.shaders.iter().map(|s| s.name.as_str()).collect();
+            assert!(names.contains("Hidden/Universal Render Pipeline/UberPost"));
+            assert!(names.contains("Hidden/Universal Render Pipeline/FinalPost"));
+            for stripped in [
+                "Hidden/Universal Render Pipeline/Bloom",
+                "Hidden/Universal Render Pipeline/GaussianDepthOfField",
+                "Hidden/Universal Render Pipeline/BokehDepthOfField",
+            ] {
+                assert!(
+                    !names.contains(stripped),
+                    "PrefabInstance m_RenderPostProcessing=0 negative control must strip `{stripped}`"
+                );
+            }
+            assert!(
+                bundle
+                    .variants
+                    .iter()
+                    .filter(|v| v.shader_name == "Hidden/Universal Render Pipeline/UberPost")
+                    .all(|v| !v.keywords.iter().any(|k| k == "_BLOOM_HQ")),
+                "PrefabInstance m_RenderPostProcessing=0 negative control must strip UberPost heavy variants"
+            );
+        }
+
+        // 3. Direct signal-scanner unit checks for all PrefabInstance `m_Modifications` properties
+        //    (`m_Antialiasing`, `m_Fog`, `sharedProfile`, `m_VolumeProfile`, `m_LensFlareData`,
+        //    `m_TerrainData`) plus zero/null negative controls.
+        {
+            let dir = tmp.join("all_mod_props");
+            fs::create_dir_all(&dir).unwrap();
+            let zero_scene = dir.join("Zero.unity");
+            fs::write(
+                &zero_scene,
+                "\
+%YAML 1.1
+--- !u!1001 &1
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 1, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_RenderPostProcessing
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 2, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Antialiasing
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 3, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Fog
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 4, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: sharedProfile
+      value:
+      objectReference: {fileID: 0}
+    - target: {fileID: 5, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_VolumeProfile
+      value:
+      objectReference: {fileID: 11400000, guid: 00000000000000000000000000000000, type: 2}
+    - target: {fileID: 6, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_LensFlareData
+      value:
+      objectReference: {fileID: 0}
+    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_TerrainData
+      value:
+      objectReference: {fileID: 0}
+    - target: {fileID: 8, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_TerrainData
+      value:
+      objectReference: {fileID:0}
+    - target: {fileID: 9, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_TerrainData
+      value:
+      objectReference: {fileID: 15600000, guid: 00000000000000000000000000000000, type: 2}
+",
+            )
+            .unwrap();
+            let mut zero_prof = UrpPrecompileProfile::default();
+            let mut direct = BTreeSet::new();
+            let mut svcs = BTreeSet::new();
+            scan_reachable_scene_and_asset_signals(
+                &[zero_scene],
+                &HashMap::new(),
+                &mut zero_prof,
+                &mut direct,
+                &mut svcs,
+            );
+            assert!(zero_prof.scene_signals_scanned);
+            assert!(!zero_prof.has_post_processing);
+            assert!(!zero_prof.has_fxaa);
+            assert!(!zero_prof.has_smaa);
+            assert!(!zero_prof.has_taa);
+            assert!(!zero_prof.has_fog);
+            assert!(!zero_prof.has_lens_flare);
+            assert!(!zero_prof.has_terrain);
+
+            let pos_scene = dir.join("Positive.unity");
+            fs::write(
+                &pos_scene,
+                "\
+%YAML 1.1
+--- !u!1001 &1
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 1, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Antialiasing
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 2, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Antialiasing
+      value: 2
+      objectReference: {fileID: 0}
+    - target: {fileID: 3, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Antialiasing
+      value: 3
+      objectReference: {fileID: 0}
+    - target: {fileID: 4, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_Fog
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 5, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: sharedProfile
+      value:
+      objectReference: {fileID: 11400000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 2}
+    - target: {fileID: 6, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_LensFlareData
+      value:
+      objectReference: {fileID: 11400000, guid: cccccccccccccccccccccccccccccccc, type: 2}
+    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: m_TerrainData
+      value:
+      objectReference: {fileID: 15600000, guid: dddddddddddddddddddddddddddddddd, type: 2}
+",
+            )
+            .unwrap();
+            let mut pos_prof = UrpPrecompileProfile::default();
+            scan_reachable_scene_and_asset_signals(
+                &[pos_scene],
+                &HashMap::new(),
+                &mut pos_prof,
+                &mut direct,
+                &mut svcs,
+            );
+            assert!(pos_prof.has_fxaa);
+            assert!(pos_prof.has_smaa);
+            assert!(pos_prof.has_taa);
+            assert!(pos_prof.has_fog);
+            assert!(pos_prof.has_post_processing);
+            assert!(pos_prof.has_lens_flare);
+            assert!(pos_prof.has_terrain);
+
+            let vol_prefab = dir.join("VolumeOverride.prefab");
+            fs::write(
+                &vol_prefab,
+                "\
+%YAML 1.1
+--- !u!1001 &2
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 8, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: 'm_VolumeProfile'
+      value:
+      objectReference: {fileID: 11400000, guid: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, type: 2}
+",
+            )
+            .unwrap();
+            let mut vol_prof = UrpPrecompileProfile::default();
+            scan_reachable_scene_and_asset_signals(
+                &[vol_prefab],
+                &HashMap::new(),
+                &mut vol_prof,
+                &mut direct,
+                &mut svcs,
+            );
+            assert!(
+                vol_prof.has_post_processing,
+                "m_VolumeProfile PrefabInstance override must set has_post_processing"
+            );
+
+            // Dotted propertyPath + quoted/boolean scalar values must also be recognized.
+            let dotted_prefab = dir.join("DottedOverride.prefab");
+            fs::write(
+                &dotted_prefab,
+                "\
+%YAML 1.1
+--- !u!1001 &3
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 9, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+      propertyPath: \"m_Settings.m_RenderPostProcessing\"
+      value: \"true\"
+      objectReference: {fileID: 0}
+",
+            )
+            .unwrap();
+            let mut dotted_prof = UrpPrecompileProfile::default();
+            scan_reachable_scene_and_asset_signals(
+                &[dotted_prefab],
+                &HashMap::new(),
+                &mut dotted_prof,
+                &mut direct,
+                &mut svcs,
+            );
+            assert!(
+                dotted_prof.has_post_processing,
+                "dotted/quoted PrefabInstance override must set has_post_processing"
+            );
         }
 
         let _ = fs::remove_dir_all(&tmp);
