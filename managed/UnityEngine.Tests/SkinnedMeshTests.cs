@@ -719,12 +719,48 @@ namespace UnityEngine.Tests
                 Assert.True(mirroredModel.determinant < 0f);
                 Assert.False(s.renderer.DrawFlipWinding(mirroredModel));
 
+                // Control: non-uniform scale on SkinRoot preserves exact world positions, inverse-transpose
+                // normals (matching ObjectToWorldNormal), and world tangents compared to world-space CurrentGeometry.
+                s.bone.localScale = new Vector3(2f, 0.5f, 3f);
+                s.mesh.normals = new[]
+                {
+                    new Vector3(1f, 1f, 0f).normalized,
+                    new Vector3(0f, 1f, 1f).normalized,
+                    new Vector3(1f, 0f, 1f).normalized,
+                };
+                s.mesh.tangents = new[]
+                {
+                    new Vector4(0f, 0f, 1f, 1f),
+                    new Vector4(1f, 0f, 0f, -1f),
+                    new Vector4(0f, 1f, 0f, 1f),
+                };
+                NextSkinningFrame();
+                var nonUniformDrawn = s.renderer.DrawGeometry(out var nonUniformModel);
+                var worldRef = s.renderer.CurrentGeometry(out var worldRefModel);
+                Assert.Equal(Matrix4x4.identity, worldRefModel);
+                var normalMatrix = nonUniformModel.inverse.transpose;
+                for (int i = 0; i < 3; i++)
+                {
+                    var worldPos = nonUniformModel.MultiplyPoint3x4(nonUniformDrawn.vertices[i]);
+                    Assert.True((worldPos - worldRef.vertices[i]).sqrMagnitude < 1e-5f,
+                        $"non-uniform pos[{i}]: got={worldPos} expected={worldRef.vertices[i]}");
+
+                    var worldNormal = normalMatrix.MultiplyVector(nonUniformDrawn.normals[i]).normalized;
+                    Assert.True((worldNormal - worldRef.normals[i].normalized).sqrMagnitude < 1e-5f,
+                        $"non-uniform normal[{i}]: got={worldNormal} expected={worldRef.normals[i].normalized}");
+
+                    var tLocal = nonUniformDrawn.tangents[i];
+                    var tWorld = nonUniformModel.MultiplyVector(new Vector3(tLocal.x, tLocal.y, tLocal.z)).normalized;
+                    var tExpected = new Vector3(worldRef.tangents[i].x, worldRef.tangents[i].y, worldRef.tangents[i].z).normalized;
+                    Assert.True((tWorld - tExpected).sqrMagnitude < 1e-5f,
+                        $"non-uniform tangent[{i}]: got={tWorld} expected={tExpected}");
+                    Assert.Equal(worldRef.tangents[i].w, tLocal.w);
+                }
+
                 // Control: BakeMesh and CurrentGeometry still produce expected local / world outputs.
                 s.renderer.BakeMesh(baked);
                 Assert.Equal(3, baked.vertexCount);
-                var current = s.renderer.CurrentGeometry(out var currentModel);
-                Assert.Equal(Matrix4x4.identity, currentModel);
-                Assert.Equal(3, current.vertexCount);
+                Assert.Equal(3, worldRef.vertexCount);
             }
             finally
             {

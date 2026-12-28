@@ -167,7 +167,7 @@ namespace Unbound.Runtime
                     Distance = it.Distance,
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
-                    RendererInstanceId = it.Renderer != null ? it.Renderer.GetInstanceID() : 0,
+                    RendererInstanceId = it.Renderer != null ? it.Renderer.m_InstanceID : 0,
                 };
             }
 
@@ -445,7 +445,7 @@ namespace Unbound.Runtime
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
                     SortFlags = sortFlags,
-                    RendererInstanceId = it.Renderer != null ? it.Renderer.GetInstanceID() : 0,
+                    RendererInstanceId = it.Renderer != null ? it.Renderer.m_InstanceID : 0,
                 };
             }
 
@@ -461,7 +461,10 @@ namespace Unbound.Runtime
 
         /// <summary>Transparent order: sorting layer, order in layer, queue, then back to front. A
         /// sorting group takes part as one unit with its own layer, order and distance; draws in
-        /// the same group compare one level down.</summary>
+        /// the same group compare one level down. Unity's documentation leaves equal-distance
+        /// transparent tie-breaking unspecified; ungrouped draws order before grouped draws at the
+        /// same distance (preserving strict weak ordering and SortingGroup atomicity), then
+        /// ungrouped ties order by ascending renderer instance ID and draw sequence.</summary>
         static int CompareTransparent(in DrawItem a, in DrawItem b)
         {
             int depthA = a.Groups?.Length ?? 0, depthB = b.Groups?.Length ?? 0;
@@ -487,13 +490,11 @@ namespace Unbound.Runtime
                 c = distanceB.CompareTo(distanceA);
                 if (c != 0) return c;
                 if (groupA && groupB) return a.Groups[level].Id.CompareTo(b.Groups[level].Id);
-                if (!groupA && !groupB)
-                {
-                    int idA = a.Renderer != null ? a.Renderer.GetInstanceID() : 0;
-                    int idB = b.Renderer != null ? b.Renderer.GetInstanceID() : 0;
-                    c = idA.CompareTo(idB);
-                    if (c != 0) return c;
-                }
+                if (groupA != groupB) return groupA.CompareTo(groupB);
+                int idA = a.Renderer != null ? a.Renderer.m_InstanceID : 0;
+                int idB = b.Renderer != null ? b.Renderer.m_InstanceID : 0;
+                c = idA.CompareTo(idB);
+                if (c != 0) return c;
                 return a.Sequence.CompareTo(b.Sequence);
             }
         }

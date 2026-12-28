@@ -18,8 +18,9 @@ namespace UnityEngine
     /// A mesh deformed by blend shapes and bones: the shapes' deltas at the renderer's weights, then
     /// linear blend skinning, on the CPU once a frame however many cameras draw it. Each vertex
     /// moves by its bones' current world matrices times their bind poses, weighted (up to the
-    /// quality's bone count); the result is drawn in world space. A mesh without bone weights draws
-    /// like a MeshRenderer's (with its shapes).
+    /// quality's bone count); pass draws skin into <see cref="SkinRoot"/> local space and submit
+    /// <c>SkinRoot.localToWorldMatrix</c> as the draw model matrix. A mesh without bone weights
+    /// draws like a MeshRenderer's (with its shapes).
     /// </summary>
     [ClassId(137)]
     public partial class SkinnedMeshRenderer : Renderer
@@ -1121,9 +1122,9 @@ namespace UnityEngine
         };
 
         /// <summary>The deformed mesh, computed once a skinning pass (<see cref="SkinPass"/>; or
-        /// now): the shapes added in the mesh's space, then skinned into world space when the mesh
-        /// has bones (the pass's skin in the root bone's space once its buffer is asked for:
-        /// SkinRoot; a skin made now stays in world space).</summary>
+        /// now): the shapes added in the mesh's space, then skinned into <see cref="SkinRoot"/>
+        /// local space for pass draws when the mesh has bones (a skin made now stays in world
+        /// space).</summary>
         Mesh Deform(bool now = false, bool reuse = false)
         {
             if (now)
@@ -1475,8 +1476,8 @@ namespace UnityEngine
 
         /// <summary>Deforms the mesh into <see cref="m_Skinned"/> using retained native Rust
         /// buffers in <c>unbound-world</c> with zero managed vertex array copies or pinning: in
-        /// world space, or (<paramref name="rooted"/>: the pass's skin once its buffer was asked
-        /// for) in the root bone's space.</summary>
+        /// world space, or (<paramref name="rooted"/>: pass draws and vertex-buffer reads) in
+        /// <see cref="SkinRoot"/> local space.</summary>
         unsafe Mesh Skin(bool rooted)
         {
             if (!PrepareSkinPass(rooted, out var mesh, out bool isSkinned, out bool clampWeights, out int maxBones))
@@ -1805,9 +1806,9 @@ namespace UnityEngine
             return mesh;
         }
 
-        // World-space skinning submits an identity model. Match the effective root bone's winding
-        // parity (rootBone when set, else transform) when skinning into world space; local-buffer
-        // skinning submits SkinRoot.localToWorldMatrix, and unskinned meshes use transform.
+        // Pass draws skin into SkinRoot local space and submit SkinRoot.localToWorldMatrix, while
+        // immediate ("now") skins submit an identity model. Match the effective root bone's winding
+        // parity (rootBone when set, else transform) against the submitted model determinant.
         internal override bool DrawFlipWinding(in Matrix4x4 model) => Compat.RenderingMeasured
             && (((IsSkinned ? SkinRoot : transform).localToWorldMatrix.determinant < 0) != (model.determinant < 0));
 

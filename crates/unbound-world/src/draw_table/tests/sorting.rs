@@ -1,4 +1,4 @@
-use super::super::sort_compare::compare_builtin_camera_opaque;
+use super::super::sort_compare::{compare_builtin_camera_opaque, compare_transparent};
 use super::super::sort_dispatch::{sort_keys_introsort, sort_keys_vec_with_scratch};
 use super::super::sort_radix::RADIX_SMALL_THRESHOLD;
 use super::sort_radix::{Lcg, make_fuzz_keys};
@@ -1170,5 +1170,85 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
         grouped.iter().map(|k| k.index).collect::<Vec<_>>(),
         vec![2, 1, 0],
         "group 10 (members ordered by renderer_instance_id 100 < 500) must precede group 20"
+    );
+
+    // 4. Strict weak ordering & SortingGroup atomicity when grouped and ungrouped draws share
+    //    identical (sorting_layer, sorting_order, queue, distance) with reversed
+    //    renderer_instance_id vs sequence.
+    let mixed_levels = vec![NativeSortLevel {
+        id: 5,
+        sorting_layer: 0,
+        sorting_order: 0,
+        distance: 10.0,
+    }];
+    let mixed = vec![
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            renderer_instance_id: 300,
+            sequence: 1,
+            index: 0, // ungrouped, higher instance ID, earliest sequence
+            ..Default::default()
+        },
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            group_level_start: 0,
+            group_level_count: 1,
+            renderer_instance_id: 250,
+            sequence: 2,
+            index: 1, // group 5, member A
+            ..Default::default()
+        },
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            renderer_instance_id: 100,
+            sequence: 3,
+            index: 2, // ungrouped, lower instance ID, middle sequence
+            ..Default::default()
+        },
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            group_level_start: 0,
+            group_level_count: 1,
+            renderer_instance_id: 50,
+            sequence: 4,
+            index: 3, // group 5, member B
+            ..Default::default()
+        },
+    ];
+    // Verify reflexivity, antisymmetry, and transitivity on all triples.
+    for i in 0..mixed.len() {
+        assert_eq!(
+            compare_transparent(&mixed[i], &mixed[i], &mixed_levels),
+            std::cmp::Ordering::Equal,
+            "reflexivity failed for i={i}"
+        );
+        for j in 0..mixed.len() {
+            let ij = compare_transparent(&mixed[i], &mixed[j], &mixed_levels);
+            let ji = compare_transparent(&mixed[j], &mixed[i], &mixed_levels);
+            assert_eq!(ij, ji.reverse(), "antisymmetry failed for ({i}, {j})");
+            for k in 0..mixed.len() {
+                let jk = compare_transparent(&mixed[j], &mixed[k], &mixed_levels);
+                let ik = compare_transparent(&mixed[i], &mixed[k], &mixed_levels);
+                if ij == std::cmp::Ordering::Less && jk == std::cmp::Ordering::Less {
+                    assert_eq!(
+                        ik,
+                        std::cmp::Ordering::Less,
+                        "transitivity failed for ({i}, {j}, {k})"
+                    );
+                }
+            }
+        }
+    }
+    let mut sorted_mixed = mixed;
+    sort_keys_in_place(&mut sorted_mixed, &mixed_levels, transparent_crit);
+    // Ungrouped (rid 100 then 300) precede group 5 (rid 50 then 250); group 5 stays contiguous.
+    assert_eq!(
+        sorted_mixed.iter().map(|k| k.index).collect::<Vec<_>>(),
+        vec![2, 0, 3, 1],
+        "ungrouped must precede grouped at equal distance and SortingGroup 5 must remain atomic"
     );
 }

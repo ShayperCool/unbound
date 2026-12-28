@@ -685,6 +685,150 @@ float4 frag() : SV_Target {
         "emitted WGSL must parse back cleanly:\n{wgsl}"
     );
 
+    // Verify OpSelect operand polarity directly in the lowered Naga IR:
+    //   safe_x   = select(1.0, x, x > 0.0)
+    //   fallback = select(0.0, 1.0, y == 0.0)
+    //   result   = select(fallback, pow(safe_x, y), x > 0.0)
+    fn global_is_const_f(
+        module: &naga::Module,
+        h: naga::Handle<naga::Expression>,
+        expected: f32,
+    ) -> bool {
+        match module.global_expressions[h] {
+            naga::Expression::Literal(naga::Literal::F32(v)) => v == expected,
+            naga::Expression::ZeroValue(_) => expected == 0.0,
+            naga::Expression::Constant(c) => {
+                global_is_const_f(module, module.constants[c].init, expected)
+            }
+            naga::Expression::Splat { value, .. } => global_is_const_f(module, value, expected),
+            naga::Expression::Compose { ref components, .. } => {
+                !components.is_empty()
+                    && components
+                        .iter()
+                        .all(|&comp| global_is_const_f(module, comp, expected))
+            }
+            _ => false,
+        }
+    }
+    fn expr_is_const_f(
+        module: &naga::Module,
+        func: &naga::Function,
+        h: naga::Handle<naga::Expression>,
+        expected: f32,
+    ) -> bool {
+        match func.expressions[h] {
+            naga::Expression::Literal(naga::Literal::F32(v)) => v == expected,
+            naga::Expression::ZeroValue(_) => expected == 0.0,
+            naga::Expression::Constant(c) => {
+                global_is_const_f(module, module.constants[c].init, expected)
+            }
+            naga::Expression::Splat { value, .. } => expr_is_const_f(module, func, value, expected),
+            naga::Expression::Compose { ref components, .. } => {
+                !components.is_empty()
+                    && components
+                        .iter()
+                        .all(|&comp| expr_is_const_f(module, func, comp, expected))
+            }
+            _ => false,
+        }
+    }
+    let is_const_f = |func: &naga::Function, h: naga::Handle<naga::Expression>, expected: f32| {
+        expr_is_const_f(&module, func, h, expected)
+    };
+    let mut verified_pow_guards = 0usize;
+    for func in module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|ep| &ep.function))
+    {
+        for (_, expr) in func.expressions.iter() {
+            let naga::Expression::Select {
+                condition,
+                accept,
+                reject,
+            } = *expr
+            else {
+                continue;
+            };
+            let naga::Expression::Math {
+                fun: naga::MathFunction::Pow,
+                arg: pow_base,
+                arg1: Some(pow_exp),
+                ..
+            } = func.expressions[accept]
+            else {
+                continue;
+            };
+            // Outer condition must be `x > 0.0` (accept = pow, reject = fallback).
+            let naga::Expression::Binary {
+                op: naga::BinaryOperator::Greater,
+                left: orig_x,
+                right: zero_x,
+            } = func.expressions[condition]
+            else {
+                panic!("expected x > 0 condition on outer pow select:\n{wgsl}");
+            };
+            assert!(
+                is_const_f(func, zero_x, 0.0),
+                "outer condition RHS must be 0.0:\n{wgsl}"
+            );
+            // Safe base fed into pow() must be `select(1.0, orig_x, x > 0.0)`.
+            let naga::Expression::Select {
+                condition: safe_cond,
+                accept: safe_accept,
+                reject: safe_reject,
+            } = func.expressions[pow_base]
+            else {
+                panic!("expected guarded base select inside pow():\n{wgsl}");
+            };
+            assert_eq!(safe_cond, condition, "safe base must reuse x > 0 condition");
+            assert_eq!(
+                safe_accept, orig_x,
+                "when x > 0, pow() must receive the original base x (not 1.0)"
+            );
+            assert!(
+                is_const_f(func, safe_reject, 1.0),
+                "when x <= 0, pow() must receive safe dummy base 1.0"
+            );
+            // Fallback branch for x <= 0 must be `select(0.0, 1.0, y == 0.0)`.
+            let naga::Expression::Select {
+                condition: fb_cond,
+                accept: fb_accept,
+                reject: fb_reject,
+            } = func.expressions[reject]
+            else {
+                panic!("expected y == 0 fallback select for x <= 0:\n{wgsl}");
+            };
+            let naga::Expression::Binary {
+                op: naga::BinaryOperator::Equal,
+                left: eq_y,
+                right: zero_y,
+            } = func.expressions[fb_cond]
+            else {
+                panic!("expected y == 0 condition on fallback select:\n{wgsl}");
+            };
+            assert_eq!(eq_y, pow_exp, "fallback condition must test exponent y");
+            assert!(
+                is_const_f(func, zero_y, 0.0),
+                "fallback condition RHS must be 0.0"
+            );
+            assert!(
+                is_const_f(func, fb_accept, 1.0),
+                "when x <= 0 && y == 0, pow must yield 1.0"
+            );
+            assert!(
+                is_const_f(func, fb_reject, 0.0),
+                "when x <= 0 && y != 0, pow must yield 0.0"
+            );
+            verified_pow_guards += 1;
+        }
+    }
+    assert_eq!(
+        verified_pow_guards, 2,
+        "must verify exact select polarity for both scalar and vec3 pow() calls:\n{wgsl}"
+    );
+
     // Also verify GLSL ES 3.00 emission succeeds for both scalar and vector guarded pow().
     let mut glsl = String::new();
     let glsl_opts = naga::back::glsl::Options {
@@ -724,9 +868,11 @@ float4 frag() : SV_Target {
 
 #[test]
 fn lowers_hlsl_pow_reusing_existing_bool_and_bvec_types() {
-    // Control: shader that already declares bool and bool3 (bvec3) must not duplicate
+    // Control 1: shader that already declares bool and bool3 (bvec3) must not duplicate
     // OpTypeBool or OpTypeVector(bool, 3) when lowering pow().
-    let spv = fragment_spirv(
+    // Control 2: shader that already declares bool and bool2 (bvec2) but NOT bool3 must reuse
+    // existing OpTypeBool while synthesizing OpTypeVector(bool, 3) for pow(float3, float3).
+    for src in [
         r#"
 cbuffer Params {
     float3 _A;
@@ -741,20 +887,36 @@ float4 frag() : SV_Target {
     return float4(v, s);
 }
 "#,
-    );
-    let module =
-        parse(&spv, ClipSpace::Renderer).expect("lowered pow with existing bools must parse");
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all() - naga::valid::ValidationFlags::BINDINGS,
-        naga::valid::Capabilities::default(),
-    )
-    .validate(&module)
-    .expect("lowered pow with existing bools must validate");
-    let wgsl =
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .expect("WGSL emission must succeed");
-    assert!(
-        naga::front::wgsl::parse_str(&wgsl).is_ok(),
-        "emitted WGSL must parse back cleanly:\n{wgsl}"
-    );
+        r#"
+cbuffer Params {
+    float2 _P;
+    float2 _Q;
+    float3 _A;
+    float3 _B;
+};
+float4 frag() : SV_Target {
+    bool2 m2 = _P > _Q;
+    float2 a2 = m2 ? _P : _Q;
+    float3 v3 = pow(_A, _B);
+    return float4(v3, a2.x + a2.y);
+}
+"#,
+    ] {
+        let spv = fragment_spirv(src);
+        let module =
+            parse(&spv, ClipSpace::Renderer).expect("lowered pow with existing bools must parse");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all() - naga::valid::ValidationFlags::BINDINGS,
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .expect("lowered pow with existing bools must validate");
+        let wgsl =
+            naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+                .expect("WGSL emission must succeed");
+        assert!(
+            naga::front::wgsl::parse_str(&wgsl).is_ok(),
+            "emitted WGSL must parse back cleanly:\n{wgsl}"
+        );
+    }
 }

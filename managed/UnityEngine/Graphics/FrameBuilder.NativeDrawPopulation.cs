@@ -509,7 +509,7 @@ namespace Unbound.Runtime
                     SortingLayer = sortLayerVal,
                     SortingOrder = sortOrder,
                     RendererPriority = mr.rendererPriority,
-                    RendererInstanceId = mr.GetInstanceID(),
+                    RendererInstanceId = mr.m_InstanceID,
                     Model = hasModel ? model : default,
                 };
             }
@@ -729,7 +729,7 @@ namespace Unbound.Runtime
                                     SortingOrder = sortOrder,
                                     RendererPriority = priority,
                                     TaggedBlockIdx = cm.TaggedBlockIdx,
-                                    RendererInstanceId = mr.GetInstanceID(),
+                                    RendererInstanceId = mr.m_InstanceID,
                                     Model = hasModel ? model : default,
                                 };
                             }
@@ -932,9 +932,9 @@ namespace Unbound.Runtime
         {
             if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
+            var model = skinRoot.LocalToWorldFast;
             if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
                 return false;
-            var model = skinRoot.LocalToWorldFast;
             bool mirrored = IsMirrored(in model);
             var materials = smr.m_Materials;
             int matCount = materials.Length;
@@ -1020,7 +1020,7 @@ namespace Unbound.Runtime
                     SortingOrder = sortOrder,
                     RendererPriority = priority,
                     TaggedBlockIdx = cm.TaggedBlockIdx,
-                    RendererInstanceId = smr.GetInstanceID(),
+                    RendererInstanceId = smr.m_InstanceID,
                     Model = model,
                 };
             }

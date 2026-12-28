@@ -197,7 +197,7 @@ namespace Unbound.Runtime
                         SortingOrder = it.SortingOrder,
                         GroupLevelCount = glCount,
                         SortFlags = 0,
-                        RendererInstanceId = it.Renderer != null ? it.Renderer.GetInstanceID() : 0,
+                        RendererInstanceId = it.Renderer != null ? it.Renderer.m_InstanceID : 0,
                     };
                 }
                 if (needPerObjLights && keptOrderCount > 0)
