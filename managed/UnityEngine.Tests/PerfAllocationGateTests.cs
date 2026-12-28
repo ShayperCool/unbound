@@ -198,7 +198,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void Gate_MobileTouchTracker_And_ParticleStructLoop_ZeroAlloc()
+        public void Gate_MobileTouchTracker_And_ParticleSystemHotPath_ZeroAlloc()
         {
             var tracker = new MobileTouchTracker();
             var scratch = new Touch[MobileTouchTracker.MaxTouches];
@@ -228,39 +228,40 @@ namespace UnityEngine.Tests
             Assert.True(totalTouches > 0);
             Assert.Equal(0L, touchAllocated);
 
-            const int ParticleCount = 1_000;
-            var particles = new ParticleSystem.Particle[ParticleCount];
-            for (int i = 0; i < ParticleCount; i++)
-            {
-                particles[i].position = new Vector3(i * 0.1f, 1f, 0f);
-                particles[i].velocity = new Vector3(0.5f, 2f, -0.3f);
-                particles[i].remainingLifetime = 5f;
-                particles[i].startLifetime = 5f;
-                particles[i].startSize = 0.25f;
-                particles[i].startColor = new Color32(255, 200, 128, 255);
-            }
+            const int MaxParticles = 512;
+            var psGo = Track(new GameObject("PerfGateParticles"));
+            var ps = psGo.AddComponent<ParticleSystem>();
+            var main = ps.main;
+            main.maxParticles = MaxParticles;
+            main.loop = true;
+            main.startLifetime = 5f;
+            main.startSpeed = 3f;
+            main.startSize = 0.25f;
+            main.simulationSpace = ParticleSystemSimulationSpace.Local;
+            var emission = ps.emission;
+            emission.enabled = true;
+            emission.rateOverTime = 120f;
 
-            float dt = 1f / 60f;
-            Vector3 gravity = new Vector3(0f, -9.81f, 0f);
+            ps.Emit(256);
+            ps.Simulate(0.1f, withChildren: false, restart: false, fixedTimeStep: true);
+
+            var particles = new ParticleSystem.Particle[MaxParticles];
+            int liveCount = 0;
             float posSum = 0f;
             long particleAllocated = MeasureZeroAllocLoop(10, () =>
             {
-                for (int i = 0; i < ParticleCount; i++)
+                ps.Simulate(1f / 60f, withChildren: false, restart: false, fixedTimeStep: true);
+                int count = ps.GetParticles(particles);
+                for (int i = 0; i < count; i++)
                 {
-                    ref var p = ref particles[i];
-                    var v = p.velocity + gravity * dt;
-                    p.velocity = v;
-                    p.position += v * dt;
-                    p.remainingLifetime -= dt;
-                    if (p.remainingLifetime <= 0f)
-                    {
-                        p.remainingLifetime = p.startLifetime;
-                        p.position = Vector3.zero;
-                    }
-                    posSum += p.position.y;
+                    particles[i].position += new Vector3(0f, 0.01f, 0f);
+                    posSum += particles[i].position.y;
                 }
+                ps.SetParticles(particles, count);
+                liveCount = count;
             });
 
+            Assert.True(liveCount > 0);
             Assert.True(float.IsFinite(posSum));
             Assert.Equal(0L, particleAllocated);
         }

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_perf_suite as perf  # noqa: E402
@@ -151,11 +152,18 @@ class PrivacySanitizerTests(unittest.TestCase):
         for leaked in (
             "file=/home/alice/work/unbound",
             "file=/Users/bob/Desktop/report.md",
+            "file=/users/bob/desktop/report.md",
             r"C:\Users\charlie\AppData\Local\unbound",
+            json.dumps({"path": r"C:\Users\charlie\AppData\Local\unbound"}),
             "dir=/mnt/data/private-worktree",
         ):
             with self.assertRaises(perf.PrivacyViolationError, msg=f"should reject {leaked}"):
                 perf.assert_privacy_clean(leaked)
+
+        # JSON-escaped backslash variants of extra/env forbidden paths must also be caught.
+        win_dir = r"D:\SecretWorkspace\build"
+        with self.assertRaises(perf.PrivacyViolationError):
+            perf.assert_privacy_clean(json.dumps({"dir": win_dir}), extra_forbidden=[win_dir])
 
     def test_gpu_slugify_produces_clean_profile_ids(self):
         self.assertEqual(perf.slugify_gpu("NVIDIA GeForce RTX 4060"), "rtx4060")
@@ -257,6 +265,34 @@ class ReleaseNotesRenderingTests(unittest.TestCase):
             self.assertIn("Tier 1 gates: `rust_perf_gates`: PASS", standalone)
             self.assertIn("Draw batch parse (1k)", standalone)
             self.assertIn("Peak RSS", standalone)
+
+    def test_record_baseline_refused_when_tier1_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baselines_root = Path(tmp)
+            existing_dir = baselines_root / "v9.9.9"
+            existing_dir.mkdir(parents=True)
+            existing_file = existing_dir / "linux-x86_64-rtx4060.json"
+            sentinel = '{"sentinel": true}\n'
+            existing_file.write_text(sentinel, encoding="utf-8")
+
+            fake_hw = _sample_doc("v9.9.9", "linux-x86_64-rtx4060")["hardware"]
+            with (
+                mock.patch.object(perf, "BASELINES_DIR", baselines_root),
+                mock.patch.object(perf, "build_hardware_passport", return_value=fake_hw),
+                mock.patch.object(
+                    perf,
+                    "run_tier1_gates",
+                    return_value={
+                        "rust_perf_gates": {"passed": False, "exit_code": 1},
+                        "managed_alloc_gates": {"passed": True, "exit_code": 0},
+                    },
+                ),
+                mock.patch.object(perf, "run_tier2_benchmarks", return_value=_sample_metrics()),
+            ):
+                rc = perf.main(["--mode", "local", "--record-baseline", "v9.9.9"])
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(existing_file.read_text(encoding="utf-8"), sentinel)
 
 
 if __name__ == "__main__":

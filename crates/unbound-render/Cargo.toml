@@ -100,3 +100,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+
+[[example]]
+name = "perf_bench"
+required-features = ["desktop", "runtime-shader-compile"]

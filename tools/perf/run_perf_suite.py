@@ -66,8 +66,8 @@ TEXTURE_VRAM_KEYS = (
 
 FORBIDDEN_PATH_PATTERNS = (
     re.compile(r"/home/[^\s\"'`]+", re.IGNORECASE),
-    re.compile(r"/Users/[^\s\"'`]+"),
-    re.compile(r"[A-Za-z]:\\Users\\[^\s\"'`]+", re.IGNORECASE),
+    re.compile(r"/Users/[^\s\"'`]+", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:\\+Users\\+[^\s\"'`]+", re.IGNORECASE),
     re.compile(r"[A-Za-z]:/Users/[^\s\"'`]+", re.IGNORECASE),
     re.compile(r"/mnt/data/[^\s\"'`]+", re.IGNORECASE),
     re.compile(r"/root/[^\s\"'`]+", re.IGNORECASE),
@@ -91,11 +91,15 @@ def _collect_forbidden_literals(extra_forbidden: list[str] | None = None) -> lis
         cleaned = value.strip()
         if len(cleaned) < 3:
             return
-        key = cleaned.lower()
-        if key in seen:
-            return
-        seen.add(key)
-        items.append((label, cleaned))
+        for variant_label, variant in (
+            (label, cleaned),
+            (f"{label}:json_escaped", cleaned.replace("\\", "\\\\")),
+        ):
+            key = variant.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((variant_label, variant))
 
     try:
         host = socket.gethostname()
@@ -358,6 +362,7 @@ def _find_dotnet() -> str:
     for candidate in (
         os.environ.get("DOTNET_ROOT") and str(Path(os.environ["DOTNET_ROOT"]) / "dotnet"),
         str(Path.home() / ".dotnet" / "dotnet"),
+        "/usr/local/share/dotnet/dotnet",
         "dotnet",
     ):
         if not candidate:
@@ -497,8 +502,8 @@ def run_tier2_benchmarks(
     target_dir = _resolve_build_target_dir(use_direct_cargo)
     exe_suffix = ".exe" if os.name == "nt" else ""
     candidates = [
-        target_dir / "build" / "release" / "examples" / f"perf_bench{exe_suffix}",
         target_dir / "release" / "examples" / f"perf_bench{exe_suffix}",
+        target_dir / "build" / "release" / "examples" / f"perf_bench{exe_suffix}",
         ROOT / "target" / "release" / "examples" / f"perf_bench{exe_suffix}",
     ]
     bench_bin = next((p for p in candidates if p.is_file()), None)
@@ -933,12 +938,18 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
 
     if args.record_baseline:
-        out_path = BASELINES_DIR / args.record_baseline / f"{hardware['profile_id']}.json"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(report, indent=2) + "\n"
-        assert_privacy_clean(payload)
-        out_path.write_text(payload, encoding="utf-8")
-        print(f"Recorded anonymized baseline: {out_path.relative_to(ROOT)}", file=sys.stderr)
+        if exit_code != 0:
+            print(
+                "[FAIL] Refusing to record baseline because Tier 1 gates failed.",
+                file=sys.stderr,
+            )
+        else:
+            out_path = BASELINES_DIR / args.record_baseline / f"{hardware['profile_id']}.json"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(report, indent=2) + "\n"
+            assert_privacy_clean(payload)
+            out_path.write_text(payload, encoding="utf-8")
+            print(f"Recorded anonymized baseline: {out_path.relative_to(ROOT)}", file=sys.stderr)
 
     markdown_text = ""
     if args.compare_baseline:
