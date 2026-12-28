@@ -161,5 +161,58 @@ namespace Unbound.Tests
                 RenderSettings.ambientMode = mode;
             }
         }
+
+        [Fact]
+        public void HdrTrilightAmbientPreservesValuesAboveOneAndMatchesEditor()
+        {
+            // Measured on Unity 6000.0.71f1 (Gamma color space, AmbientMode.Trilight) with HDR
+            // m_AmbientSkyColor > 1.0: values above 1.0 must never be clamped to [0, 1] during
+            // YAML deserialization, RenderSettings storage, GammaToLinearSpace, or SH projection.
+            var mode = RenderSettings.ambientMode;
+            var sky = RenderSettings.ambientSkyColor;
+            var equator = RenderSettings.ambientEquatorColor;
+            var ground = RenderSettings.ambientGroundColor;
+            try
+            {
+                var doc = UnityYaml.Parse(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!104 &2\nRenderSettings:\n" +
+                    "  m_AmbientMode: 1\n" +
+                    "  m_AmbientSkyColor: {r: 2, g: 1.4431373, b: 1.0666667, a: 1}\n" +
+                    "  m_AmbientEquatorColor: {r: 0, g: 0.45846796, b: 1, a: 1}\n" +
+                    "  m_AmbientGroundColor: {r: 0.990566, g: 0.41796646, b: 0.1728818, a: 1}\n");
+                RenderSettings.Read(doc[0].Body, null);
+
+                Assert.Equal(AmbientMode.Trilight, RenderSettings.ambientMode);
+                Assert.True(Mathf.Abs(RenderSettings.ambientSkyColor.r - 2f) < 1e-6f);
+                Assert.True(Mathf.Abs(RenderSettings.ambientSkyColor.g - 1.4431373f) < 1e-6f);
+                Assert.True(Mathf.Abs(RenderSettings.ambientSkyColor.b - 1.0666667f) < 1e-6f);
+                Assert.True(Mathf.Abs(Mathf.GammaToLinearSpace(2f) - 4.594794f) < 1e-5f);
+
+                var sh = RenderSettings.ambientProbe;
+                float[] expected =
+                {
+                    0.92891f, 0.98418f, 0f, 0f, 0f, 0f, -0.14514f, 0f, -0.43543f,
+                    0.51623f, 0.57029f, 0f, 0f, 0f, 0f, -0.05291f, 0f, -0.15873f,
+                    0.86297f, 0.30681f, 0f, 0f, 0f, 0f,  0.02141f, 0f,  0.06423f,
+                };
+                for (int c = 0; c < 3; c++)
+                    for (int i = 0; i < 9; i++)
+                        Assert.True(Mathf.Abs(expected[c * 9 + i] - sh[c, i]) < 1e-4f,
+                            $"[{c},{i}] expected {expected[c * 9 + i]} got {sh[c, i]}");
+
+                // Control: clamping HDR sky to [0, 1] drops red L0 from ~0.9289 to ~0.3547.
+                RenderSettings.ambientSkyColor = new Color(1f, 1f, 1f, 1f);
+                var clampedSh = RenderSettings.ambientProbe;
+                Assert.True(sh[0, 0] - clampedSh[0, 0] > 0.5f,
+                    $"HDR sky L0 ({sh[0, 0]}) must exceed clamped sky L0 ({clampedSh[0, 0]})");
+            }
+            finally
+            {
+                RenderSettings.ambientSkyColor = sky;
+                RenderSettings.ambientEquatorColor = equator;
+                RenderSettings.ambientGroundColor = ground;
+                RenderSettings.ambientMode = mode;
+            }
+        }
     }
 }
