@@ -9715,6 +9715,12 @@
       "type": "UnityEngine.RuntimeInitializeOnLoadMethodAttribute"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEngine.IMGUIModule",
+      "status": "candidate",
+      "type": "UnityEngine.RuntimeTextSettings"
+    },
+    {
       "category": "class",
       "module": "UnityEngine.CoreModule",
       "status": "static",

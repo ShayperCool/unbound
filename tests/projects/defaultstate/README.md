@@ -1356,3 +1356,13 @@ One additional negative runtime instance ID allocation prior to the `TextCore.Te
 rows shifts the two queued `TextCore.Text` `instanceID` entries in `debt.json` by
 `-2` (`-25366 -> -25368` for `FontAsset` and `-25392 -> -25394` for `SpriteAsset`,
 preserving the 26-step spacing) with no inventory or reference row changes.
+
+The standalone IMGUI `RuntimeTextSettings` slice adds 21 rows and 1 inventory entry for
+newly hand-written `UnityEngine.RuntimeTextSettings` (`scriptable`: `@factory`, inherited
+`Object` `hideFlags`/`name`, and 18 `TextSettings` properties), appended before the completion
+row from two independent Linux GPU Editor captures (`6000.0.71f1`, `rc12c-r1` and `rc12c-r2`)
+that agree byte for byte; every earlier row and inventory entry is unchanged, all 21 new rows
+match Unbound directly, the two queued `TextCore.Text` `instanceID` entries in `debt.json`
+record the `-40` shift (`-25368 -> -25408` for `FontAsset` and `-25394 -> -25434` for
+`SpriteAsset` across 20 `ScriptableObject` property rows), and constructor stores report 0
+differences.

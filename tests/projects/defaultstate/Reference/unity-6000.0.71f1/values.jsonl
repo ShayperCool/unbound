@@ -19122,4 +19122,25 @@
 {"key":"UnityEditor.IMGUI.Controls.AdvancedDropdownWindow/Property/UnityEditor.EditorWindow/wantsMouseMove","status":"value","value":"false"}
 {"key":"UnityEditor.IMGUI.Controls.AdvancedDropdownWindow/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:52"}
 {"key":"UnityEditor.IMGUI.Controls.AdvancedDropdownWindow/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEngine.RuntimeTextSettings/@factory","status":"value","value":"scriptable"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/clearDynamicDataOnBuild","status":"value","value":"true"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultColorGradientPresetsPath","status":"value","value":"string:Text Color Gradients/"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultFontAsset","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultFontAssetPath","status":"value","value":"string:Fonts & Materials/"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultSpriteAsset","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultSpriteAssetPath","status":"value","value":"string:Sprite Assets/"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/defaultStyleSheet","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/displayWarnings","status":"value","value":"false"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/emojiFallbackTextAssets","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/enableEmojiSupport","status":"value","value":"false"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/fallbackFontAssets","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/fallbackSpriteAssets","status":"value","value":"null"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/lineBreakingRules","status":"value","value":"UnityEngine.TextCore.Text.UnicodeLineBreakingRules{followingCharacters=null;leadingCharacters=null;lineBreakingRules=null;useModernHangulLineBreakingRules=false}"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/matchMaterialPreset","status":"value","value":"false"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/missingCharacterUnicode","status":"value","value":"0"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/missingSpriteCharacterUnicode","status":"value","value":"0"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/styleSheetsResourcePath","status":"value","value":"string:Text Style Sheets/"}
+{"key":"UnityEngine.RuntimeTextSettings/Property/UnityEngine.TextCore.Text.TextSettings/version","status":"value","value":"null"}
 {"key":"complete","status":"value","value":"1"}
