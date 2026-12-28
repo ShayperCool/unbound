@@ -1702,56 +1702,68 @@ namespace UnityEngine.Tests
             var goSecond = Track(new GameObject("TransparentSecond"));
             var rSecond = goSecond.AddComponent<MeshRenderer>();
 
-            // Assign explicit signed instance IDs (including negative vs positive) opposite to Sequence
-            // so the test fails before the fix (which fell straight through to Sequence) and passes after.
-            rFirst.m_InstanceID = 250;
-            rSecond.m_InstanceID = -120;
-
-            var a = new FrameBuilder.DrawItem
+            int origFirstId = rFirst.m_InstanceID;
+            int origSecondId = rSecond.m_InstanceID;
+            try
             {
-                Renderer = rFirst,
-                Queue = 3000,
-                SortingLayer = 0,
-                SortingOrder = 0,
-                Distance = 12.5f,
-                Sequence = 1,
-            };
-            var b = new FrameBuilder.DrawItem
-            {
-                Renderer = rSecond,
-                Queue = 3000,
-                SortingLayer = 0,
-                SortingOrder = 0,
-                Distance = 12.5f,
-                Sequence = 2,
-            };
+                // Assign explicit signed instance IDs (including negative vs positive) opposite to Sequence
+                // so the test fails before the fix (which fell straight through to Sequence) and passes after.
+                // Restore original IDs in finally so RenderRegistry/ObjectRegistry teardown removes the
+                // entries under their registered hash keys.
+                rFirst.m_InstanceID = 250;
+                rSecond.m_InstanceID = -120;
 
-            Assert.True(
-                FrameBuilder.CompareForList(in b, in a, SortingCriteria.CommonTransparent) < 0,
-                "Lower signed Renderer instance ID (-120) must sort before higher (250) even with later Sequence");
+                var a = new FrameBuilder.DrawItem
+                {
+                    Renderer = rFirst,
+                    Queue = 3000,
+                    SortingLayer = 0,
+                    SortingOrder = 0,
+                    Distance = 12.5f,
+                    Sequence = 1,
+                };
+                var b = new FrameBuilder.DrawItem
+                {
+                    Renderer = rSecond,
+                    Queue = 3000,
+                    SortingLayer = 0,
+                    SortingOrder = 0,
+                    Distance = 12.5f,
+                    Sequence = 2,
+                };
 
-            var items = new List<FrameBuilder.DrawItem> { a, b };
-            FrameBuilder.SortForCamera(items, OpaqueSortMode.NoDistanceSort);
-            Assert.Same(rSecond, items[0].Renderer);
-            Assert.Same(rFirst, items[1].Renderer);
+                Assert.True(
+                    FrameBuilder.CompareForList(in b, in a, SortingCriteria.CommonTransparent) < 0,
+                    "Lower signed Renderer instance ID (-120) must sort before higher (250) even with later Sequence");
 
-            // Control: when the same renderer emits multiple transparent draws at equal distance,
-            // tie-breaking falls back to Sequence ascending.
-            var sameEarly = new FrameBuilder.DrawItem
+                var items = new List<FrameBuilder.DrawItem> { a, b };
+                FrameBuilder.SortForCamera(items, OpaqueSortMode.NoDistanceSort);
+                Assert.Same(rSecond, items[0].Renderer);
+                Assert.Same(rFirst, items[1].Renderer);
+
+                // Control: when the same renderer emits multiple transparent draws at equal distance,
+                // tie-breaking falls back to Sequence ascending.
+                var sameEarly = new FrameBuilder.DrawItem
+                {
+                    Renderer = rSecond,
+                    Queue = 3000,
+                    Distance = 12.5f,
+                    Sequence = 10,
+                };
+                var sameLate = new FrameBuilder.DrawItem
+                {
+                    Renderer = rSecond,
+                    Queue = 3000,
+                    Distance = 12.5f,
+                    Sequence = 20,
+                };
+                Assert.True(FrameBuilder.CompareForList(in sameEarly, in sameLate, SortingCriteria.CommonTransparent) < 0);
+            }
+            finally
             {
-                Renderer = rSecond,
-                Queue = 3000,
-                Distance = 12.5f,
-                Sequence = 10,
-            };
-            var sameLate = new FrameBuilder.DrawItem
-            {
-                Renderer = rSecond,
-                Queue = 3000,
-                Distance = 12.5f,
-                Sequence = 20,
-            };
-            Assert.True(FrameBuilder.CompareForList(in sameEarly, in sameLate, SortingCriteria.CommonTransparent) < 0);
+                rFirst.m_InstanceID = origFirstId;
+                rSecond.m_InstanceID = origSecondId;
+            }
         }
     }
 }
