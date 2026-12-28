@@ -23,14 +23,27 @@ pub(crate) fn collect_additional_streaming_assets_rel(
             String::new()
         } else {
             let normalized = entry.target_relative_path.replace('\\', "/");
-            let rel = Path::new(&normalized);
-            let safe = rel
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+            let mut parts: Vec<String> = Vec::new();
+            let mut safe = true;
+            for comp in Path::new(&normalized).components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        let s = seg.to_string_lossy();
+                        if !s.is_empty() {
+                            parts.push(s.into_owned());
+                        }
+                    }
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
             if !safe {
                 continue;
             }
-            normalized.trim_start_matches("./").to_string()
+            parts.join("/")
         };
         if entry.source_path.is_file() {
             let rel_under_sa = if target_rel_prefix.is_empty() {
@@ -176,6 +189,12 @@ mod tests {
         let single = dir.join("extra.bin");
         fs::write(&single, b"abc").unwrap();
 
+        let dot_dir = dir.join("dot_src");
+        fs::create_dir_all(dot_dir.join("Audio")).unwrap();
+        fs::create_dir_all(dot_dir.join("unbound")).unwrap();
+        fs::write(dot_dir.join("Audio/Init.bnk"), b"init").unwrap();
+        fs::write(dot_dir.join("unbound/docs.udocpack"), b"user").unwrap();
+
         let collected = collect_additional_streaming_assets_rel(&[
             AdditionalStreamingAsset {
                 source_path: aa.clone(),
@@ -187,11 +206,55 @@ mod tests {
             },
             AdditionalStreamingAsset {
                 source_path: single.clone(),
+                target_relative_path: "sub/../unbound/escape.bin".to_string(),
+            },
+            AdditionalStreamingAsset {
+                source_path: single.clone(),
+                target_relative_path: "/abs/escape.bin".to_string(),
+            },
+            AdditionalStreamingAsset {
+                source_path: single.clone(),
                 target_relative_path: String::new(),
             },
+            AdditionalStreamingAsset {
+                source_path: single.clone(),
+                target_relative_path: ".".to_string(),
+            },
+            AdditionalStreamingAsset {
+                source_path: single.clone(),
+                target_relative_path: "./".to_string(),
+            },
+            AdditionalStreamingAsset {
+                source_path: dot_dir.clone(),
+                target_relative_path: ".".to_string(),
+            },
+            AdditionalStreamingAsset {
+                source_path: single.clone(),
+                target_relative_path: "./sub\\./nested.bin".to_string(),
+            },
         ]);
-        let rels: Vec<&str> = collected.iter().map(|(r, _)| r.as_str()).collect();
-        assert_eq!(rels, vec!["aa/settings.json", "extra.bin"]);
+        let mut rels: Vec<&str> = collected.iter().map(|(r, _)| r.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec![
+                "Audio/Init.bnk",
+                "aa/settings.json",
+                "extra.bin",
+                "extra.bin",
+                "extra.bin",
+                "sub/nested.bin",
+                "unbound/docs.udocpack",
+            ]
+        );
+        // No normalized StreamingAssets path may retain `.` segments or backslashes.
+        for r in &rels {
+            assert!(!r.contains('\\'), "backslash leaked in {r}");
+            assert!(
+                !r.split('/').any(|s| s == "." || s == ".." || s.is_empty()),
+                "non-normal segment leaked in {r}"
+            );
+        }
 
         let aa_files = collect_addressables_files_from_root(&aa).unwrap();
         assert_eq!(aa_files.len(), 1);

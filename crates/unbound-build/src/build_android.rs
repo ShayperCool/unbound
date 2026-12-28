@@ -8036,30 +8036,13 @@ fn compress_android_textures(
     Ok(())
 }
 
-/// If `pack_rel` is a `StreamingAssets` manifest path (`assets/Assets/StreamingAssets/<rel>`)
-/// that belongs at Unity's Android APK root `assets/<rel>` (i.e. non-empty `<rel>` whose first
-/// path segment does not collide case-insensitively with Unbound's reserved `unbound` namespace),
-/// returns `Some(<rel>)`.
-pub(crate) fn streaming_assets_apk_root_rel(pack_rel: &str) -> Option<&str> {
-    let rel = pack_rel
-        .strip_prefix("assets/Assets/StreamingAssets/")?
-        .trim_start_matches('/');
-    if rel.is_empty() {
-        return None;
-    }
-    let first_seg = rel.split('/').next().unwrap_or("");
-    if first_seg.eq_ignore_ascii_case("unbound") {
-        return None;
-    }
-    Some(rel)
-}
-
 /// Maps a manifest `pack_rel` to its staging relative path under `<stage>/`:
 /// - Non-colliding `Assets/StreamingAssets/<rel>` -> `assets/<rel>` (Unity Android APK root)
 /// - Everything else (including `Assets/StreamingAssets/unbound/...` collision-guarded entries)
 ///   -> `assets/unbound/<pack_rel>`
 pub(crate) fn android_stage_rel_for_pack_path(pack_rel: &str) -> String {
-    if let Some(sa_rel) = streaming_assets_apk_root_rel(pack_rel) {
+    if let Some(sa_rel) = unbound_bundle::streaming_assets::streaming_assets_apk_root_rel(pack_rel)
+    {
         format!("assets/{sa_rel}")
     } else {
         format!("assets/unbound/{pack_rel}")
@@ -9777,6 +9760,15 @@ mod tests {
         fs::create_dir_all(&collision_src).unwrap();
         fs::write(collision_src.join("foo.bin"), b"collision-bytes").unwrap();
         fs::write(collision_src.join("manifest.json"), b"{\"user\":true}").unwrap();
+        let dot_target_src = dir.join("dot_target_src");
+        fs::create_dir_all(dot_target_src.join("unbound")).unwrap();
+        fs::create_dir_all(dot_target_src.join("Audio")).unwrap();
+        fs::write(
+            dot_target_src.join("unbound/docs.udocpack"),
+            b"user-udocpack",
+        )
+        .unwrap();
+        fs::write(dot_target_src.join("Audio/Init.bnk"), b"BKHD-dot").unwrap();
 
         let stage_dir = dir.join("stage");
         let assets_stage = stage_dir.join("assets");
@@ -9791,6 +9783,10 @@ mod tests {
                 source_path: collision_src,
                 target_relative_path: "unbound".into(),
             },
+            crate::build_callbacks::AdditionalStreamingAsset {
+                source_path: dot_target_src,
+                target_relative_path: ".".into(),
+            },
         ];
         let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
         let count = stage_additional_android_streaming_assets_into_sync(
@@ -9799,18 +9795,24 @@ mod tests {
             &mut packed_assets,
         )
         .unwrap();
-        // Engine manifest written at reserved `assets/unbound/manifest.json` must never be clobbered.
+        // Engine files written at reserved `assets/unbound/` must never be clobbered.
         sync.add_bytes(
             "assets/unbound/manifest.json",
             b"{\"engine\":true}".to_vec(),
         )
         .unwrap();
+        sync.add_bytes("assets/unbound/docs.udocpack", b"engine-udocpack".to_vec())
+            .unwrap();
         sync.commit(&[]).unwrap();
 
-        assert_eq!(count, 4);
+        assert_eq!(count, 6);
         // Non-colliding StreamingAssets live at APK root `assets/<rel>` with zero duplication.
         assert!(assets_stage.join("aa/catalog.json").is_file());
         assert!(assets_stage.join("aa/bundle.bundle").is_file());
+        assert_eq!(
+            fs::read(assets_stage.join("Audio/Init.bnk")).unwrap(),
+            b"BKHD-dot"
+        );
         assert!(
             !unbound_assets
                 .join("assets/Assets/StreamingAssets/aa/catalog.json")
@@ -9821,8 +9823,13 @@ mod tests {
                 .join("assets/Assets/StreamingAssets/aa/bundle.bundle")
                 .exists()
         );
-        // `unbound/`-colliding StreamingAssets stay under `assets/unbound/assets/Assets/StreamingAssets/`
-        // and never overwrite `assets/unbound/manifest.json`.
+        assert!(
+            !unbound_assets
+                .join("assets/Assets/StreamingAssets/Audio/Init.bnk")
+                .exists()
+        );
+        // `unbound/`-colliding StreamingAssets (including via `target_relative_path: "."`) stay
+        // under `assets/unbound/assets/Assets/StreamingAssets/` and never overwrite engine files.
         assert!(!assets_stage.join("unbound/foo.bin").exists());
         assert_eq!(
             fs::read(unbound_assets.join("assets/Assets/StreamingAssets/unbound/foo.bin")).unwrap(),
@@ -9834,12 +9841,32 @@ mod tests {
             b"{\"user\":true}"
         );
         assert_eq!(
+            fs::read(unbound_assets.join("assets/Assets/StreamingAssets/unbound/docs.udocpack"))
+                .unwrap(),
+            b"user-udocpack"
+        );
+        assert_eq!(
             fs::read(unbound_assets.join("manifest.json")).unwrap(),
             b"{\"engine\":true}"
         );
+        assert_eq!(
+            fs::read(unbound_assets.join("docs.udocpack")).unwrap(),
+            b"engine-udocpack"
+        );
+        // Manifest pack_paths never retain `.` segments.
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/catalog.json".into()));
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/bundle.bundle".into()));
+        assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/Audio/Init.bnk".into()));
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/unbound/foo.bin".into()));
+        assert!(
+            packed_assets.contains(&"assets/Assets/StreamingAssets/unbound/docs.udocpack".into())
+        );
+        for p in &packed_assets {
+            assert!(
+                !p.split('/').any(|s| s == "." || s == ".." || s.is_empty()),
+                "non-normal segment in manifest pack_path: {p}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9858,19 +9885,26 @@ mod tests {
             android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/config.json"),
             "assets/config.json"
         );
-        // Case-insensitive first-segment `unbound` collision stays under `assets/unbound/...`.
-        assert_eq!(
-            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/unbound/foo.bin"),
-            "assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin"
-        );
-        assert_eq!(
-            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/UNBOUND/manifest.json"),
-            "assets/unbound/assets/Assets/StreamingAssets/UNBOUND/manifest.json"
-        );
-        assert_eq!(
-            android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/unbound"),
-            "assets/unbound/assets/Assets/StreamingAssets/unbound"
-        );
+        // Case-insensitive first-segment `unbound` collisions, backslashes, `.` prefixes, leading
+        // slashes, and `..` traversal stay under `assets/unbound/...`.
+        for guarded in [
+            "assets/Assets/StreamingAssets/unbound/foo.bin",
+            "assets/Assets/StreamingAssets/Unbound/foo.bin",
+            "assets/Assets/StreamingAssets/UNBOUND/manifest.json",
+            "assets/Assets/StreamingAssets/unbound",
+            "assets/Assets/StreamingAssets/unbound\\foo.bin",
+            "assets/Assets/StreamingAssets/./unbound/foo.bin",
+            "assets/Assets/StreamingAssets////unbound/foo.bin",
+            "assets/Assets/StreamingAssets/../unbound/manifest.json",
+            "assets/Assets/StreamingAssets/sub/../unbound/manifest.json",
+            "assets/Assets/StreamingAssets/.",
+        ] {
+            assert_eq!(
+                android_stage_rel_for_pack_path(guarded),
+                format!("assets/unbound/{guarded}"),
+                "expected collision/traversal guard for {guarded}"
+            );
+        }
         // Nested `unbound` segment after another top-level folder does NOT collide with `assets/unbound/`.
         assert_eq!(
             android_stage_rel_for_pack_path("assets/Assets/StreamingAssets/data/unbound/file.bin"),

@@ -329,23 +329,7 @@ impl AndroidPackManifest {
     }
 }
 
-/// If `pack_path` is a `StreamingAssets` manifest path (`assets/Assets/StreamingAssets/<rel>`)
-/// staged at Unity's Android APK root `assets/<rel>` (i.e. non-empty `<rel>` whose first segment
-/// does not collide case-insensitively with Unbound's reserved `unbound` namespace), returns
-/// `Some(<rel>)`.
-pub fn streaming_assets_apk_root_rel(pack_path: &str) -> Option<&str> {
-    let rel = pack_path
-        .strip_prefix("assets/Assets/StreamingAssets/")?
-        .trim_start_matches('/');
-    if rel.is_empty() {
-        return None;
-    }
-    let first_seg = rel.split('/').next().unwrap_or("");
-    if first_seg.eq_ignore_ascii_case("unbound") {
-        return None;
-    }
-    Some(rel)
-}
+pub use unbound_bundle::streaming_assets::streaming_assets_apk_root_rel;
 
 /// Returns the ordered list of APK `assets/`-relative keys to try when reading or extracting a
 /// manifest `pack_path` via Android's `AAssetManager`.
@@ -356,7 +340,7 @@ pub fn streaming_assets_apk_root_rel(pack_path: &str) -> Option<&str> {
 pub fn apk_asset_keys_for_pack_path(pack_path: &str) -> Vec<String> {
     let mut keys = Vec::with_capacity(2);
     if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path) {
-        keys.push(root_rel.to_string());
+        keys.push(root_rel);
     }
     keys.push(format!("unbound/{pack_path}"));
     keys
@@ -382,7 +366,7 @@ pub fn read_packed_android_asset(
     pack_path: &str,
 ) -> Option<Vec<u8>> {
     if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
-        && let Some(bytes) = read_android_asset(app, root_rel)
+        && let Some(bytes) = read_android_asset(app, &root_rel)
     {
         return Some(bytes);
     }
@@ -399,7 +383,7 @@ pub fn extract_packed_android_asset_to_file(
     dst: &Path,
 ) -> anyhow::Result<bool> {
     if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
-        && extract_android_asset_to_file(app, root_rel, dst)?
+        && extract_android_asset_to_file(app, &root_rel, dst)?
     {
         return Ok(true);
     }
@@ -417,7 +401,7 @@ pub fn extract_packed_android_asset_direct(
     dst: &Path,
 ) -> anyhow::Result<bool> {
     if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
-        && extract_android_asset_direct(app, root_rel, dst)?
+        && extract_android_asset_direct(app, &root_rel, dst)?
     {
         return Ok(true);
     }
@@ -751,19 +735,26 @@ mod tests {
             ]
         );
 
-        // Collision-guarded `StreamingAssets/unbound/...` (case-insensitive) resolves ONLY under `unbound/`.
-        assert_eq!(
-            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/unbound/foo.bin"),
-            vec!["unbound/assets/Assets/StreamingAssets/unbound/foo.bin".to_string()]
-        );
-        assert_eq!(
-            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/UNBOUND/manifest.json"),
-            vec!["unbound/assets/Assets/StreamingAssets/UNBOUND/manifest.json".to_string()]
-        );
-        assert_eq!(
-            apk_asset_keys_for_pack_path("assets/Assets/StreamingAssets/unbound"),
-            vec!["unbound/assets/Assets/StreamingAssets/unbound".to_string()]
-        );
+        // Collision-guarded `StreamingAssets/unbound/...` (case-insensitive, dot/slash/backslash/traversal)
+        // resolves ONLY under `unbound/`.
+        for guarded in [
+            "assets/Assets/StreamingAssets/unbound/foo.bin",
+            "assets/Assets/StreamingAssets/Unbound/foo.bin",
+            "assets/Assets/StreamingAssets/UNBOUND/manifest.json",
+            "assets/Assets/StreamingAssets/unbound",
+            "assets/Assets/StreamingAssets/unbound\\foo.bin",
+            "assets/Assets/StreamingAssets/./unbound/foo.bin",
+            "assets/Assets/StreamingAssets////unbound/foo.bin",
+            "assets/Assets/StreamingAssets/../unbound/manifest.json",
+            "assets/Assets/StreamingAssets/sub/../unbound/manifest.json",
+            "assets/Assets/StreamingAssets/.",
+        ] {
+            assert_eq!(
+                apk_asset_keys_for_pack_path(guarded),
+                vec![format!("unbound/{guarded}")],
+                "expected legacy-only key for {guarded}"
+            );
+        }
 
         // Non-StreamingAssets resolve solely under `unbound/<pack_path>`.
         assert_eq!(

@@ -10001,7 +10001,6 @@ some.unexpanded=**UNSUPPORTED**
         fs::create_dir_all(&stage_java).unwrap();
         fs::create_dir_all(&stage_libs).unwrap();
 
-        let mut sync = SurgicalSync::open(&stage, ".unbound-stage-manifest.json").unwrap();
         let src_dir = dir.join("src");
         fs::create_dir_all(&src_dir).unwrap();
         let init_bnk = src_dir.join("Init.bnk");
@@ -10011,30 +10010,10 @@ some.unexpanded=**UNSUPPORTED**
         fs::write(&aa_settings, b"{}").unwrap();
         fs::write(&collision_bin, b"collision").unwrap();
 
-        sync.add_file(
-            &crate::build_android::android_stage_rel_for_pack_path(
-                "assets/Assets/StreamingAssets/Audio/Init.bnk",
-            ),
-            &init_bnk,
-        )
-        .unwrap();
-        sync.add_file(
-            &crate::build_android::android_stage_rel_for_pack_path(
-                "assets/Assets/StreamingAssets/aa/settings.json",
-            ),
-            &aa_settings,
-        )
-        .unwrap();
-        sync.add_file(
-            &crate::build_android::android_stage_rel_for_pack_path(
-                "assets/Assets/StreamingAssets/unbound/foo.bin",
-            ),
-            &collision_bin,
-        )
-        .unwrap();
-        sync.add_bytes("assets/unbound/manifest.json", b"{\"ok\":true}".to_vec())
-            .unwrap();
-        sync.commit(&[]).unwrap();
+        // Unrelated Android plugin asset directory merged into `app/src/main/assets/`.
+        let plugin_assets = dir.join("plugin_assets");
+        fs::create_dir_all(plugin_assets.join("sdk-assets")).unwrap();
+        fs::write(plugin_assets.join("sdk-assets/config.json"), b"{\"sdk\":1}").unwrap();
 
         let toolchain = AndroidToolchain {
             sdk_root: dir.join("sdk"),
@@ -10054,9 +10033,11 @@ some.unexpanded=**UNSUPPORTED**
             bundletool_jar: None,
             gradle: None,
         };
-        let plugins = AndroidSdkPlugins::default();
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.project_asset_dirs.push(plugin_assets);
         let out = dir.join("gradle-out");
-        generate_gradle_project(&GradleProjectConfig {
+
+        let make_cfg = || GradleProjectConfig {
             out_dir: &out,
             package_name: "com.example.streaming",
             product_name: "Streaming",
@@ -10080,10 +10061,121 @@ some.unexpanded=**UNSUPPORTED**
             minify_debug: false,
             use_custom_proguard_file: false,
             signing: None,
-        })
-        .unwrap();
+        };
+
+        // 1. Seed a pre-existing legacy build where StreamingAssets lived under
+        //    `assets/unbound/assets/Assets/StreamingAssets/...`, plus simulated Gradle build dirs.
+        {
+            let mut legacy_sync =
+                SurgicalSync::open(&stage, ".unbound-stage-manifest.json").unwrap();
+            legacy_sync
+                .add_file(
+                    "assets/unbound/assets/Assets/StreamingAssets/Audio/Init.bnk",
+                    &init_bnk,
+                )
+                .unwrap();
+            legacy_sync
+                .add_file(
+                    "assets/unbound/assets/Assets/StreamingAssets/aa/settings.json",
+                    &aa_settings,
+                )
+                .unwrap();
+            legacy_sync
+                .add_file(
+                    "assets/unbound/assets/Assets/StreamingAssets/unbound/foo.bin",
+                    &collision_bin,
+                )
+                .unwrap();
+            legacy_sync
+                .add_bytes("assets/unbound/manifest.json", b"{\"ok\":true}".to_vec())
+                .unwrap();
+            legacy_sync.commit(&[]).unwrap();
+        }
+        generate_gradle_project_incremental(&make_cfg(), false).unwrap();
 
         let gradle_assets = out.join("app/src/main/assets");
+        assert!(
+            gradle_assets
+                .join("unbound/assets/Assets/StreamingAssets/Audio/Init.bnk")
+                .is_file()
+        );
+        assert!(
+            gradle_assets
+                .join("unbound/assets/Assets/StreamingAssets/aa/settings.json")
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(gradle_assets.join("sdk-assets/config.json")).unwrap(),
+            b"{\"sdk\":1}"
+        );
+
+        // Simulate Gradle incremental cache & build outputs that must survive re-sync.
+        fs::create_dir_all(out.join(".gradle")).unwrap();
+        fs::write(out.join(".gradle/cache.bin"), b"gradle-cache").unwrap();
+        fs::create_dir_all(out.join("app/build/outputs")).unwrap();
+        fs::write(out.join("app/build/outputs/sentinel.txt"), b"app-build").unwrap();
+        fs::create_dir_all(out.join("unbound_compat/build")).unwrap();
+        fs::write(
+            out.join("unbound_compat/build/sentinel.txt"),
+            b"compat-build",
+        )
+        .unwrap();
+
+        // 2. Migrate incrementally to the Unity APK-root StreamingAssets layout.
+        {
+            let mut sync = SurgicalSync::open(&stage, ".unbound-stage-manifest.json").unwrap();
+            sync.add_file(
+                &crate::build_android::android_stage_rel_for_pack_path(
+                    "assets/Assets/StreamingAssets/Audio/Init.bnk",
+                ),
+                &init_bnk,
+            )
+            .unwrap();
+            sync.add_file(
+                &crate::build_android::android_stage_rel_for_pack_path(
+                    "assets/Assets/StreamingAssets/aa/settings.json",
+                ),
+                &aa_settings,
+            )
+            .unwrap();
+            sync.add_file(
+                &crate::build_android::android_stage_rel_for_pack_path(
+                    "assets/Assets/StreamingAssets/unbound/foo.bin",
+                ),
+                &collision_bin,
+            )
+            .unwrap();
+            sync.add_bytes("assets/unbound/manifest.json", b"{\"ok\":true}".to_vec())
+                .unwrap();
+            let (stage_stats, _) = sync.commit(&[]).unwrap();
+            assert_eq!(
+                stage_stats.removed, 2,
+                "stale legacy StreamingAssets must be pruned from staging"
+            );
+        }
+
+        // Stale legacy copies are pruned from staging while new APK-root entries exist.
+        assert!(stage_assets.join("Audio/Init.bnk").is_file());
+        assert!(stage_assets.join("aa/settings.json").is_file());
+        assert!(
+            !stage_assets
+                .join("unbound/assets/Assets/StreamingAssets/Audio/Init.bnk")
+                .exists()
+        );
+        assert!(
+            !stage_assets
+                .join("unbound/assets/Assets/StreamingAssets/aa/settings.json")
+                .exists()
+        );
+
+        let migrated = generate_gradle_project_incremental(&make_cfg(), false).unwrap();
+        assert!(
+            migrated.removed >= 2,
+            "stale legacy StreamingAssets must be pruned from app/src/main/assets/ (removed={})",
+            migrated.removed
+        );
+
+        // New APK-root StreamingAssets are present in app/src/main/assets/ with zero duplicates.
         assert_eq!(
             fs::read(gradle_assets.join("Audio/Init.bnk")).unwrap(),
             b"BKHD-init"
@@ -10110,6 +10202,68 @@ some.unexpanded=**UNSUPPORTED**
         assert_eq!(
             fs::read(gradle_assets.join("unbound/manifest.json")).unwrap(),
             b"{\"ok\":true}"
+        );
+        // Unrelated plugin assets and Gradle build dirs survive incremental migration.
+        assert_eq!(
+            fs::read(gradle_assets.join("sdk-assets/config.json")).unwrap(),
+            b"{\"sdk\":1}"
+        );
+        assert_eq!(
+            fs::read(out.join(".gradle/cache.bin")).unwrap(),
+            b"gradle-cache"
+        );
+        assert_eq!(
+            fs::read(out.join("app/build/outputs/sentinel.txt")).unwrap(),
+            b"app-build"
+        );
+        assert_eq!(
+            fs::read(out.join("unbound_compat/build/sentinel.txt")).unwrap(),
+            b"compat-build"
+        );
+
+        // 3. Re-syncing unchanged state is a full incremental no-op (proving new `assets/<rel>`
+        //    entries are tracked in the Gradle incremental sync manifest).
+        let noop = generate_gradle_project_incremental(&make_cfg(), false).unwrap();
+        assert_eq!(noop.written, 0, "no-op re-sync must not rewrite files");
+        assert_eq!(noop.removed, 0, "no-op re-sync must not remove files");
+
+        // 4. Deleting a root StreamingAsset from staging prunes it from `app/src/main/assets/`
+        //    on the next incremental sync while preserving plugin assets and Gradle build dirs.
+        {
+            let mut sync = SurgicalSync::open(&stage, ".unbound-stage-manifest.json").unwrap();
+            sync.add_file(
+                &crate::build_android::android_stage_rel_for_pack_path(
+                    "assets/Assets/StreamingAssets/aa/settings.json",
+                ),
+                &aa_settings,
+            )
+            .unwrap();
+            sync.add_file(
+                &crate::build_android::android_stage_rel_for_pack_path(
+                    "assets/Assets/StreamingAssets/unbound/foo.bin",
+                ),
+                &collision_bin,
+            )
+            .unwrap();
+            sync.add_bytes("assets/unbound/manifest.json", b"{\"ok\":true}".to_vec())
+                .unwrap();
+            let (stage_stats, _) = sync.commit(&[]).unwrap();
+            assert_eq!(stage_stats.removed, 1);
+        }
+        let after_delete = generate_gradle_project_incremental(&make_cfg(), false).unwrap();
+        assert!(after_delete.removed >= 1);
+        assert!(!gradle_assets.join("Audio/Init.bnk").exists());
+        assert_eq!(
+            fs::read(gradle_assets.join("aa/settings.json")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            fs::read(gradle_assets.join("sdk-assets/config.json")).unwrap(),
+            b"{\"sdk\":1}"
+        );
+        assert_eq!(
+            fs::read(out.join(".gradle/cache.bin")).unwrap(),
+            b"gradle-cache"
         );
 
         let _ = fs::remove_dir_all(&dir);
