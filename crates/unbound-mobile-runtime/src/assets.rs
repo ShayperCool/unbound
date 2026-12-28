@@ -5,6 +5,7 @@
 //! `crates/unbound-bundle` (`unbound_bundle::utex` and `unbound_bundle::umesh`).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Resolves a packed relative asset path under `<data_dir>/unbound/<rel_path>` with fallback to
 /// `<data_dir>/<rel_path>`.
@@ -175,6 +176,250 @@ pub fn pack_utex_into_gpu(mut utex: unbound_bundle::utex::UtexImage) -> (i32, i3
         append_utex_mip(utex.format, &mip.data, &mut buf);
     }
     (dimension, layers, mip_count, buf)
+}
+
+/// Returns the full Unity 2D mipmap count (`floor(log2(max(width, height))) + 1`).
+pub fn full_mip_count_2d(width: u32, height: u32) -> i32 {
+    let max_dim = width.max(height).max(1);
+    (32 - max_dim.leading_zeros()) as i32
+}
+
+const INV_255: f32 = 1.0 / 255.0;
+
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 * INV_255;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+#[inline]
+fn linear_to_srgb_channel(v: f32) -> f32 {
+    // Matches `unbound_assets::texture::mipmaps::linear_to_gamma` LDR exponent.
+    const LDR_EXP: f32 = f32::from_bits(0x3ed5_5556);
+    if v <= 0.0 {
+        0.0
+    } else if v <= 0.003_130_8 {
+        v * 12.92
+    } else if v < 1.0 {
+        v.powf(LDR_EXP) * 1.055 - 0.055
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn quantize_unorm_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn decode_pixel_linear(px: &[u8], srgb_lut: Option<&[f32; 256]>) -> [f32; 4] {
+    if let Some(lut) = srgb_lut {
+        [
+            lut[px[0] as usize],
+            lut[px[1] as usize],
+            lut[px[2] as usize],
+            px[3] as f32 * INV_255,
+        ]
+    } else {
+        [
+            px[0] as f32 * INV_255,
+            px[1] as f32 * INV_255,
+            px[2] as f32 * INV_255,
+            px[3] as f32 * INV_255,
+        ]
+    }
+}
+
+fn downsample_rgba_fn<F>(src_w: u32, src_h: u32, sample: F) -> (u32, u32, Vec<[f32; 4]>)
+where
+    F: Fn(usize, usize) -> [f32; 4],
+{
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let mut dst = Vec::with_capacity(dw * dh);
+
+    let even_x = sw == 1 || sw.is_multiple_of(2);
+    let even_y = sh == 1 || sh.is_multiple_of(2);
+    if even_x && even_y {
+        let step_x = usize::from(sw > 1);
+        let step_y = usize::from(sh > 1);
+        for y in 0..dh {
+            let y0 = y * 2;
+            let y1 = y0 + step_y;
+            for x in 0..dw {
+                let x0 = x * 2;
+                let x1 = x0 + step_x;
+                let p00 = sample(x0, y0);
+                let p10 = sample(x1, y0);
+                let p01 = sample(x0, y1);
+                let p11 = sample(x1, y1);
+                dst.push([
+                    (p00[0] + p10[0] + p01[0] + p11[0]) * 0.25,
+                    (p00[1] + p10[1] + p01[1] + p11[1]) * 0.25,
+                    (p00[2] + p10[2] + p01[2] + p11[2]) * 0.25,
+                    (p00[3] + p10[3] + p01[3] + p11[3]) * 0.25,
+                ]);
+            }
+        }
+    } else {
+        // Area-weighted box filter for odd / NPOT dimensions (matches GPU mipmaps.rs).
+        let scale_x = sw as f32 / dw as f32;
+        let scale_y = sh as f32 / dh as f32;
+        let inv_area = 1.0 / (scale_x * scale_y);
+        for y in 0..dh {
+            let ly = y as f32 * scale_y;
+            let uy = (y + 1) as f32 * scale_y;
+            let fy = ly.floor() as usize;
+            let ty = (uy.ceil() as usize).min(sh);
+            for x in 0..dw {
+                let lx = x as f32 * scale_x;
+                let ux = (x + 1) as f32 * scale_x;
+                let fx = lx.floor() as usize;
+                let tx = (ux.ceil() as usize).min(sw);
+                let mut acc = [0.0f32; 4];
+                for sy in fy..ty {
+                    let wy = (uy.min((sy + 1) as f32) - ly.max(sy as f32)).max(0.0);
+                    for sx in fx..tx {
+                        let wx = (ux.min((sx + 1) as f32) - lx.max(sx as f32)).max(0.0);
+                        let w = wx * wy * inv_area;
+                        let p = sample(sx, sy);
+                        acc[0] += p[0] * w;
+                        acc[1] += p[1] * w;
+                        acc[2] += p[2] * w;
+                        acc[3] += p[3] * w;
+                    }
+                }
+                dst.push(acc);
+            }
+        }
+    }
+
+    (dw as u32, dh as u32, dst)
+}
+
+fn append_encoded_rgba8(floats: &[[f32; 4]], srgb: bool, out: &mut Vec<u8>) {
+    out.reserve(floats.len() * 4);
+    if srgb {
+        for p in floats {
+            out.push(quantize_unorm_u8(linear_to_srgb_channel(p[0])));
+            out.push(quantize_unorm_u8(linear_to_srgb_channel(p[1])));
+            out.push(quantize_unorm_u8(linear_to_srgb_channel(p[2])));
+            out.push(quantize_unorm_u8(p[3]));
+        }
+    } else {
+        for p in floats {
+            out.push(quantize_unorm_u8(p[0]));
+            out.push(quantize_unorm_u8(p[1]));
+            out.push(quantize_unorm_u8(p[2]));
+            out.push(quantize_unorm_u8(p[3]));
+        }
+    }
+}
+
+/// Appends mips `1..mip_count` directly onto bottom-up RGBA8 `level0` in GPU upload layout
+/// (mip 0 followed by mip 1..N down to `1x1`), filtering sRGB textures in linear light and linear
+/// textures directly in linear space. Returns `(mip_count, contiguous_mip_chain)`.
+pub fn append_rgba8_mip_chain(
+    mut level0: Vec<u8>,
+    width: u32,
+    height: u32,
+    srgb: bool,
+) -> (i32, Vec<u8>) {
+    let expected0 = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || level0.len() < expected0 || (width == 1 && height == 1) {
+        return (1, level0);
+    }
+
+    let mip_count = full_mip_count_2d(width, height);
+    let mut total_bytes = expected0;
+    let (mut mw, mut mh) = (width, height);
+    while mw > 1 || mh > 1 {
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+        total_bytes = total_bytes.saturating_add((mw as usize) * (mh as usize) * 4);
+    }
+    if level0.len() > expected0 {
+        level0.truncate(expected0);
+    }
+    level0.reserve(total_bytes.saturating_sub(level0.len()));
+
+    let srgb_lut = srgb.then(srgb_to_linear_lut);
+    let sw0 = width as usize;
+    let (mut cur_w, mut cur_h, mut cur_floats) = downsample_rgba_fn(width, height, |x, y| {
+        let off = (y * sw0 + x) * 4;
+        decode_pixel_linear(&level0[off..off + 4], srgb_lut)
+    });
+    append_encoded_rgba8(&cur_floats, srgb, &mut level0);
+
+    while cur_w > 1 || cur_h > 1 {
+        let prev_w = cur_w as usize;
+        let (next_w, next_h, next_floats) =
+            downsample_rgba_fn(cur_w, cur_h, |x, y| cur_floats[y * prev_w + x]);
+        append_encoded_rgba8(&next_floats, srgb, &mut level0);
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_floats = next_floats;
+    }
+
+    (mip_count, level0)
+}
+
+/// Computes a single mip level (`mip_index`, 0-based) from bottom-up RGBA8 `level0`.
+/// Returns `None` if `mip_index` is out of range for `(width, height)`.
+pub fn extract_rgba8_mip_level(
+    level0: &[u8],
+    width: u32,
+    height: u32,
+    srgb: bool,
+    mip_index: u16,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected0 = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if level0.len() < expected0 {
+        return None;
+    }
+    let mip_count = full_mip_count_2d(width, height);
+    if i32::from(mip_index) >= mip_count {
+        return None;
+    }
+    if mip_index == 0 {
+        return Some((width, height, level0[..expected0].to_vec()));
+    }
+
+    let srgb_lut = srgb.then(srgb_to_linear_lut);
+    let sw0 = width as usize;
+    let (mut cur_w, mut cur_h, mut cur_floats) = downsample_rgba_fn(width, height, |x, y| {
+        let off = (y * sw0 + x) * 4;
+        decode_pixel_linear(&level0[off..off + 4], srgb_lut)
+    });
+    for _ in 1..mip_index {
+        let prev_w = cur_w as usize;
+        let (next_w, next_h, next_floats) =
+            downsample_rgba_fn(cur_w, cur_h, |x, y| cur_floats[y * prev_w + x]);
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_floats = next_floats;
+    }
+    let mut out = Vec::with_capacity((cur_w as usize) * (cur_h as usize) * 4);
+    append_encoded_rgba8(&cur_floats, srgb, &mut out);
+    Some((cur_w, cur_h, out))
 }
 
 #[cfg(test)]
@@ -351,5 +596,63 @@ mod tests {
         assert_eq!(owned_cube, expected_cube);
         assert_eq!(owned_cube.0, 4); // Unity TextureDimension.Cube
         assert_eq!(owned_cube.1, 6);
+    }
+
+    #[test]
+    fn append_rgba8_mip_chain_handles_srgb_linear_and_odd_dimensions() {
+        assert_eq!(full_mip_count_2d(1, 1), 1);
+        assert_eq!(full_mip_count_2d(2, 1), 2);
+        assert_eq!(full_mip_count_2d(4, 4), 3);
+        assert_eq!(full_mip_count_2d(64, 32), 7);
+        assert_eq!(full_mip_count_2d(93, 71), 7);
+        assert_eq!(full_mip_count_2d(512, 512), 10);
+
+        // 4x4 black/white checkerboard (bottom-up RGBA8).
+        let mut checker = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                checker.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+
+        // sRGB filters in linear light: 0.5 linear -> ~188 sRGB.
+        let (srgb_mips, srgb_chain) = append_rgba8_mip_chain(checker.clone(), 4, 4, true);
+        assert_eq!(srgb_mips, 3);
+        assert_eq!(srgb_chain.len(), (16 + 4 + 1) * 4);
+        let srgb_mip1 = &srgb_chain[16 * 4..20 * 4];
+        for px in srgb_mip1.chunks_exact(4) {
+            assert!(
+                (186..=190).contains(&px[0]) && px[0] == px[1] && px[1] == px[2] && px[3] == 255,
+                "expected sRGB linear-light average ~188, got {px:?}"
+            );
+        }
+        let (mw, mh, extracted) = extract_rgba8_mip_level(&checker, 4, 4, true, 1).unwrap();
+        assert_eq!((mw, mh), (2, 2));
+        assert_eq!(extracted.as_slice(), srgb_mip1);
+        assert!(extract_rgba8_mip_level(&checker, 4, 4, true, 3).is_none());
+
+        // Linear filters directly: 0.5 linear -> 128.
+        let (lin_mips, lin_chain) = append_rgba8_mip_chain(checker.clone(), 4, 4, false);
+        assert_eq!(lin_mips, 3);
+        assert_eq!(lin_chain.len(), (16 + 4 + 1) * 4);
+        let lin_mip1 = &lin_chain[16 * 4..20 * 4];
+        for px in lin_mip1.chunks_exact(4) {
+            assert_eq!(px, &[128, 128, 128, 255]);
+        }
+
+        // Odd / NPOT dimensions (5x3 -> 2x1 -> 1x1) preserve exact color and byte layout.
+        let mut odd = Vec::with_capacity(5 * 3 * 4);
+        for _ in 0..(5 * 3) {
+            odd.extend_from_slice(&[64, 128, 200, 240]);
+        }
+        let (odd_mips, odd_chain) = append_rgba8_mip_chain(odd, 5, 3, true);
+        assert_eq!(odd_mips, 3);
+        assert_eq!(odd_chain.len(), (15 + 2 + 1) * 4);
+        let odd_last = &odd_chain[(15 + 2) * 4..];
+        assert!((i32::from(odd_last[0]) - 64).abs() <= 1);
+        assert!((i32::from(odd_last[1]) - 128).abs() <= 1);
+        assert!((i32::from(odd_last[2]) - 200).abs() <= 1);
+        assert!((i32::from(odd_last[3]) - 240).abs() <= 1);
     }
 }

@@ -404,6 +404,24 @@ fn mip_chain(image: Image, settings: &TextureSettings) -> Vec<MipLevel> {
     mip_chain_with_columns(image, settings, None)
 }
 
+/// Builds the Unity-compatible 2D RGBA8 mip chain from bottom-up `texels` according to `settings`
+/// (`mipmaps`, `srgb`, `mip_filter`, `border_mipmap`, `preserve_coverage`, `mip_fade`,
+/// `normal_maps_xyz`). Moves `texels` with zero copy when `settings.mipmaps` is false (or `1x1`).
+pub fn generate_2d_mip_chain_rgba8(
+    width: u32,
+    height: u32,
+    texels: Vec<u8>,
+    settings: &TextureSettings,
+) -> Vec<MipLevel> {
+    let image = Image {
+        width,
+        height,
+        format: TextureFormat::Rgba8,
+        data: texels,
+    };
+    mip_chain(image, settings)
+}
+
 /// [`mip_chain`] whose first border mip reads its edge columns from `first_columns` (bottom-up
 /// texels of the image's size and format).
 pub(super) fn mip_chain_with_columns(

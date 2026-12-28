@@ -225,6 +225,7 @@ pub(crate) struct ParsedTextureMeta {
     pub(crate) readable: bool,
     pub(crate) alpha_is_transparency: bool,
     pub(crate) is_cubemap: bool,
+    pub(crate) mipmaps: bool,
     pub(crate) usage_mode: i32,
     pub(crate) ignore_mipmap_limit: bool,
     pub(crate) sprites: Vec<ParsedSpriteMeta>,
@@ -356,6 +357,7 @@ pub(crate) fn parse_texture_meta(
         alpha_is_transparency: settings.alpha_is_transparency
             && settings.format_alpha != Some(false),
         is_cubemap,
+        mipmaps: settings.mipmaps,
         usage_mode,
         ignore_mipmap_limit: settings.ignore_mipmap_limit,
         sprites,

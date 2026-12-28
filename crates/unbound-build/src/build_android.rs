@@ -815,6 +815,8 @@ pub struct PackedTextureMeta {
     pub alpha_is_transparency: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_cubemap: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mipmaps: bool,
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub usage_mode: i32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -6609,6 +6611,46 @@ fn compress_android_block_slice(
     compress_android_block_slice_channel(fmt, rgba, width, height, compression_quality, 0)
 }
 
+/// Builds the Unity-compatible 2D RGBA8 mip chain for Android `.utex` packing using the exact
+/// `TextureImporter` mipmap settings (`enableMipMap`, `sRGBTexture`, `mipmapFilter`,
+/// `borderMipmap`, `mipMapsPreserveCoverage`, `mipmapFadeDistanceStart/End`), preserving plain
+/// XYZ normal maps (`UNITY_NO_DXT5nm`).
+fn build_android_2d_mip_chain(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    settings: &unbound_assets::texture::TextureSettings,
+    srgb: bool,
+) -> Vec<unbound_assets::texture::MipLevel> {
+    let mut mip_settings = settings.clone();
+    mip_settings.srgb = srgb;
+    mip_settings.normal_maps_xyz = true;
+    unbound_assets::texture::generate_2d_mip_chain_rgba8(width, height, rgba, &mip_settings)
+}
+
+/// Block-compresses every subresource slice (full mip chain / cube faces / array layers) into the
+/// selected Android `.utex` block format. Returns `None` if any subresource fails compression.
+fn encode_android_block_subresources<'a>(
+    fmt: unbound_bundle::utex::UtexFormat,
+    subs: impl ExactSizeIterator<Item = (u32, u32, &'a [u8])>,
+    compression_quality: i32,
+    astc_channel: u8,
+) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(subs.len());
+    for (mw, mh, slice_data) in subs {
+        let blocks = compress_android_block_slice_channel(
+            fmt,
+            slice_data,
+            mw,
+            mh,
+            compression_quality,
+            astc_channel,
+        )?;
+        out.push((mw, mh, blocks));
+    }
+    Some(out)
+}
+
 fn resized_image_pack_path(old_pack_path: &str, target_ext: &str) -> String {
     let cur_ext = Path::new(old_pack_path)
         .extension()
@@ -6716,8 +6758,8 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 25;
-    const SKIP_MARKER: &[u8] = b"v25-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 26;
+    const SKIP_MARKER: &[u8] = b"v26-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
@@ -6832,10 +6874,6 @@ pub fn compress_android_textures_incremental(
             oldest_measured,
         );
         settings.uncompressed = true;
-        let is_layered_shape = settings.shape != unbound_assets::texture::TextureShape::Texture2D;
-        if !is_layered_shape {
-            settings.mipmaps = false;
-        }
         settings.normal_maps_xyz = true;
         settings.gamma_hdr = settings.resolve_gamma_hdr(gamma, measured_import_encoders);
         settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
@@ -7003,19 +7041,13 @@ pub fn compress_android_textures_incremental(
             };
             let astc_channel = android_astc_channel(&job.meta.settings);
             let encoded_blocks = target_fmt.and_then(|fmt| {
-                let mut out_subs = Vec::with_capacity(flat_subs.len());
-                for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                    let data = compress_android_block_slice_channel(
-                        fmt,
-                        slice_data,
-                        mw,
-                        mh,
-                        job.meta.settings.compression_quality,
-                        astc_channel,
-                    )?;
-                    out_subs.push((mw, mh, data));
-                }
-                Some((fmt, out_subs))
+                encode_android_block_subresources(
+                    fmt,
+                    flat_subs.iter().map(|&(mw, mh, _, data)| (mw, mh, data)),
+                    job.meta.settings.compression_quality,
+                    astc_channel,
+                )
+                .map(|out_subs| (fmt, out_subs))
             });
             let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) =
                 if let Some((fmt, out_subs)) = encoded_blocks {
@@ -7431,7 +7463,8 @@ pub fn compress_android_textures_incremental(
                     } else {
                         None
                     };
-                let rgba = decoded.rgba;
+                let mut rgba_opt = Some(decoded.rgba);
+                let mut mip_chain_opt: Option<Vec<unbound_assets::texture::MipLevel>> = None;
                 let wrap_u = job.meta.settings.wrap_u as u32;
                 let wrap_v = job.meta.settings.wrap_v as u32;
                 let wrap_w = job.meta.settings.wrap_w as u32;
@@ -7439,17 +7472,22 @@ pub fn compress_android_textures_incremental(
                 let astc_channel = android_astc_channel(&job.meta.settings);
 
                 if let Some((fmt, blocks)) = target_block_fmt.and_then(|fmt| {
-                    compress_android_block_slice_channel(
+                    let mips = mip_chain_opt.get_or_insert_with(|| {
+                        let base = rgba_opt.take().expect("decoded RGBA8 pixels");
+                        build_android_2d_mip_chain(w, h, base, &job.meta.settings, job.srgb)
+                    });
+                    encode_android_block_subresources(
                         fmt,
-                        &rgba,
-                        w,
-                        h,
+                        mips.iter()
+                            .map(|m| (m.width.max(1), m.height.max(1), m.data.as_slice())),
                         job.meta.settings.compression_quality,
                         astc_channel,
                     )
                     .map(|blocks| (fmt, blocks))
                 }) {
-                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    let mips = mip_chain_opt.as_ref().expect("mip chain built");
+                    let mip_count = blocks.len().max(1) as u16;
+                    let rgba_len: usize = mips.iter().map(|m| m.data.len()).sum();
                     match unbound_bundle::utex::encode_layered(
                         fmt,
                         job.srgb,
@@ -7457,12 +7495,12 @@ pub fn compress_android_textures_incremental(
                         w,
                         h,
                         1,
-                        1,
+                        mip_count,
                         wrap_u,
                         wrap_v,
                         wrap_w,
                         filter_mode,
-                        &[(w, h, blocks)],
+                        &blocks,
                     ) {
                         Ok(b) => {
                             let packed = unbound_bundle::utex::compress_envelope(b);
@@ -7481,11 +7519,14 @@ pub fn compress_android_textures_incremental(
                         }
                     }
                 } else if let Some((fmt, blocks)) = target_npot_block_fmt.and_then(|fmt| {
-                    compress_android_block_slice_channel(
+                    let mips = mip_chain_opt.get_or_insert_with(|| {
+                        let base = rgba_opt.take().expect("decoded RGBA8 pixels");
+                        build_android_2d_mip_chain(w, h, base, &job.meta.settings, job.srgb)
+                    });
+                    encode_android_block_subresources(
                         fmt,
-                        &rgba,
-                        w,
-                        h,
+                        mips.iter()
+                            .map(|m| (m.width.max(1), m.height.max(1), m.data.as_slice())),
                         job.meta.settings.compression_quality,
                         astc_channel,
                     )
@@ -7496,9 +7537,11 @@ pub fn compress_android_textures_incremental(
                     // compressed `.utex` whenever it strictly shrinks the payload (or is required
                     // for baked/data textures or >= 512 KiB oversized PNGs), while keeping small
                     // flat PNGs when PNG already beats block compression.
+                    let mips = mip_chain_opt.as_ref().expect("mip chain built");
+                    let base_rgba = mips[0].data.as_slice();
                     let force_baked = job.meta.is_baked_or_data_texture();
                     let fallback_png = if !force_baked && resize_target.is_some() {
-                        encode_resized_png_rgba8(&rgba, w, h, opaque)
+                        encode_resized_png_rgba8(base_rgba, w, h, opaque)
                     } else {
                         None
                     };
@@ -7512,7 +7555,8 @@ pub fn compress_android_textures_incremental(
                         .as_ref()
                         .or(stripped_fallback.as_ref())
                         .map_or(source_bytes.len(), Vec::len);
-                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    let mip_count = blocks.len().max(1) as u16;
+                    let rgba_len: usize = mips.iter().map(|m| m.data.len()).sum();
                     match unbound_bundle::utex::encode_layered(
                         fmt,
                         job.srgb,
@@ -7520,12 +7564,12 @@ pub fn compress_android_textures_incremental(
                         w,
                         h,
                         1,
-                        1,
+                        mip_count,
                         wrap_u,
                         wrap_v,
                         wrap_w,
                         filter_mode,
-                        &[(w, h, blocks)],
+                        &blocks,
                     ) {
                         Ok(b) => {
                             let packed = unbound_bundle::utex::compress_envelope(b);
@@ -7558,9 +7602,14 @@ pub fn compress_android_textures_incremental(
                     || target_block_fmt.is_some()
                     || target_npot_block_fmt.is_some()
                 {
+                    let base_rgba = mip_chain_opt
+                        .as_ref()
+                        .map(|m| m[0].data.as_slice())
+                        .or(rgba_opt.as_deref())
+                        .expect("decoded RGBA8 pixels");
                     let force_baked = job.meta.is_baked_or_data_texture();
                     let fallback_png = if !force_baked && resize_target.is_some() {
-                        encode_resized_png_rgba8(&rgba, w, h, opaque)
+                        encode_resized_png_rgba8(base_rgba, w, h, opaque)
                     } else {
                         None
                     };
@@ -7587,13 +7636,22 @@ pub fn compress_android_textures_incremental(
                         && cand.ext_lower == "png"
                         && reference_len >= OVERSIZED_PNG_BUDGET_BYTES
                         && !crate::png_strip::has_color_profile_or_apng_chunk(&source_bytes)
-                        && let Some(reencoded) = encode_resized_png_rgba8(&rgba, w, h, opaque)
+                        && let Some(reencoded) = encode_resized_png_rgba8(base_rgba, w, h, opaque)
                         && reencoded.len() < OVERSIZED_PNG_BUDGET_BYTES
                         && reencoded.len() < reference_len
                     {
                         return Some(EncodedTex::StrippedPng(reencoded));
                     }
-                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    let mips = mip_chain_opt.take().unwrap_or_else(|| {
+                        let base = rgba_opt.take().expect("decoded RGBA8 pixels");
+                        build_android_2d_mip_chain(w, h, base, &job.meta.settings, job.srgb)
+                    });
+                    let mip_count = mips.len().max(1) as u16;
+                    let rgba_len: usize = mips.iter().map(|m| m.data.len()).sum();
+                    let mip_subs: Vec<(u32, u32, Vec<u8>)> = mips
+                        .into_iter()
+                        .map(|m| (m.width.max(1), m.height.max(1), m.data))
+                        .collect();
                     match unbound_bundle::utex::encode_layered(
                         UtexFormat::Rgba8,
                         job.srgb,
@@ -7601,12 +7659,12 @@ pub fn compress_android_textures_incremental(
                         w,
                         h,
                         1,
-                        1,
+                        mip_count,
                         wrap_u,
                         wrap_v,
                         wrap_w,
                         filter_mode,
-                        &[(w, h, rgba)],
+                        &mip_subs,
                     ) {
                         Ok(b) => {
                             let packed = unbound_bundle::utex::compress_envelope(b);
@@ -7640,14 +7698,17 @@ pub fn compress_android_textures_incremental(
                         }
                     }
                 } else if decoded.jpeg && opaque {
-                    let encoded = encode_resized_jpeg_opaque(&rgba, w, h)
+                    let base_rgba = rgba_opt.as_deref().expect("decoded RGBA8 pixels");
+                    let encoded = encode_resized_jpeg_opaque(base_rgba, w, h)
                         .map(EncodedTex::ResizedJpg)
                         .or_else(|| {
-                            encode_resized_png_rgba8(&rgba, w, h, true).map(EncodedTex::ResizedPng)
+                            encode_resized_png_rgba8(base_rgba, w, h, true)
+                                .map(EncodedTex::ResizedPng)
                         })?;
                     Some(encoded)
                 } else if resize_target.is_some() {
-                    let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
+                    let base_rgba = rgba_opt.as_deref().expect("decoded RGBA8 pixels");
+                    let bytes = encode_resized_png_rgba8(base_rgba, w, h, opaque)?;
                     Some(EncodedTex::ResizedPng(bytes))
                 } else {
                     stripped_png.map(EncodedTex::StrippedPng)
@@ -8630,6 +8691,7 @@ pub fn parse_packed_texture_meta(
         readable: parsed.readable,
         alpha_is_transparency: parsed.alpha_is_transparency,
         is_cubemap: parsed.is_cubemap,
+        mipmaps: parsed.mipmaps,
         usage_mode: parsed.usage_mode,
         ignore_mipmap_limit: parsed.ignore_mipmap_limit,
         sprites: parsed
@@ -10434,6 +10496,7 @@ mod tests {
                     readable: false,
                     alpha_is_transparency: false,
                     is_cubemap: false,
+                    mipmaps: false,
                     usage_mode: 0,
                     ignore_mipmap_limit: false,
                     sprites: Vec::new(),
@@ -10458,6 +10521,7 @@ mod tests {
                     readable: false,
                     alpha_is_transparency: false,
                     is_cubemap: false,
+                    mipmaps: false,
                     usage_mode: 0,
                     ignore_mipmap_limit: false,
                     sprites: Vec::new(),
@@ -11804,6 +11868,7 @@ mod tests {
                         readable: false,
                         alpha_is_transparency: false,
                         is_cubemap: false,
+                        mipmaps: false,
                         usage_mode: 0,
                         ignore_mipmap_limit: false,
                         sprites: Vec::new(),
@@ -11828,6 +11893,7 @@ mod tests {
                         readable: false,
                         alpha_is_transparency: false,
                         is_cubemap: false,
+                        mipmaps: false,
                         usage_mode: 0,
                         ignore_mipmap_limit: false,
                         sprites: Vec::new(),
@@ -12034,6 +12100,7 @@ mod tests {
                 readable: false,
                 alpha_is_transparency: true,
                 is_cubemap: false,
+                mipmaps: false,
                 usage_mode: 0,
                 ignore_mipmap_limit: false,
                 sprites: Vec::new(),
@@ -15908,6 +15975,7 @@ mod tests {
                 readable,
                 alpha_is_transparency: false,
                 is_cubemap: false,
+                mipmaps: false,
                 usage_mode: 0,
                 ignore_mipmap_limit: false,
                 sprites: Vec::new(),
@@ -17057,5 +17125,441 @@ LightingDataAsset:\n\
         assert_eq!(raw_json, bundled_json);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_2d_textures_emit_full_mip_chains_for_etc2_astc_rgba8_and_respect_controls() {
+        use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_2d_mipmaps_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Textures")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        let write_project_settings = |android_fmt_hex: &str| {
+            fs::write(
+                root.join("ProjectSettings/ProjectSettings.asset"),
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: MipmapParity\n  m_BuildTargetDefaultTextureCompressionFormat:\n  - serializedVersion: 3\n    m_BuildTarget: Android\n    m_Formats: {android_fmt_hex}\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        let write_rgba_png =
+            |rel: &str, w: u32, h: u32, mut pixel_fn: Box<dyn FnMut(u32, u32) -> [u8; 4]>| {
+                let mut img = image::RgbaImage::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        img.put_pixel(x, y, image::Rgba(pixel_fn(x, y)));
+                    }
+                }
+                let path = root.join(rel);
+                img.save(&path).unwrap();
+                path
+            };
+
+        let mut fixtures: Vec<(&str, &str, PathBuf, String)> = Vec::new();
+        let mut add = |guid: &'static str, rel: &'static str, path: PathBuf, meta: String| {
+            fs::write(format!("{}.meta", path.display()), &meta).unwrap();
+            fixtures.push((guid, rel, path, meta));
+        };
+
+        // (0) Rectangular POT 64x32 opaque albedo with enableMipMap: 1 -> 7 mips (64x32..1x1).
+        let p = write_rgba_png(
+            "Assets/Textures/TerrainSplat.png",
+            64,
+            32,
+            Box::new(|x, y| {
+                if ((x / 4) + (y / 4)) % 2 == 0 {
+                    [220, 180, 90, 255]
+                } else {
+                    [60, 110, 40, 255]
+                }
+            }),
+        );
+        add(
+            "50505050505050505050505050505001",
+            "Assets/Textures/TerrainSplat.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (1) Alpha 32x32 texture with enableMipMap: 1 -> 6 mips (32x32..1x1) under ETC2 RGBA8 / ASTC.
+        let p = write_rgba_png(
+            "Assets/Textures/FoliageAlpha.png",
+            32,
+            32,
+            Box::new(|x, y| {
+                let a = if (x + y) % 2 == 0 { 255 } else { 96 };
+                [40, 180, 70, a]
+            }),
+        );
+        add(
+            "50505050505050505050505050505002",
+            "Assets/Textures/FoliageAlpha.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  alphaIsTransparency: 1\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (2) Uncompressed baked normal map (64x64, enableMipMap: 1, textureCompression: 0) -> Rgba8 .utex with 7 mips.
+        let p = write_rgba_png(
+            "Assets/Textures/TerrainNormalRaw.png",
+            64,
+            64,
+            Box::new(|x, y| [((x * 4) & 255) as u8, ((y * 4) & 255) as u8, 255, 255]),
+        );
+        add(
+            "50505050505050505050505050505003",
+            "Assets/Textures/TerrainNormalRaw.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 0\n"
+                .into(),
+        );
+
+        // (3) Importer-routed 2D normal map with `bumpmap.flipGreenChannel: 1` (32x32,
+        //     enableMipMap: 1) -> must enter `encode_via_importer`, invert green (~215), and emit
+        //     the full 6-level mip chain.
+        let p = write_rgba_png(
+            "Assets/Textures/FlipGreenNormal.png",
+            32,
+            32,
+            Box::new(|_, _| [128, 40, 255, 255]),
+        );
+        add(
+            "50505050505050505050505050505004",
+            "Assets/Textures/FlipGreenNormal.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  bumpmap:\n    flipGreenChannel: 1\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (4) sRGB checkerboard (16x16, uncompressed normal-like baked / oversized or ETC2 -> check linear-light mip 1 ~188).
+        let p = write_rgba_png(
+            "Assets/Textures/CheckerSrgb.png",
+            16,
+            16,
+            Box::new(|x, y| {
+                let c = if (x + y) % 2 == 0 { 0 } else { 255 };
+                [c, c, c, 255]
+            }),
+        );
+        add(
+            "50505050505050505050505050505005",
+            "Assets/Textures/CheckerSrgb.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505005\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (5) Linear checkerboard (16x16, sRGBTexture: 0) -> mip 1 ~128.
+        let p = write_rgba_png(
+            "Assets/Textures/CheckerLinear.png",
+            16,
+            16,
+            Box::new(|x, y| {
+                let c = if (x + y) % 2 == 0 { 0 } else { 255 };
+                [c, c, c, 255]
+            }),
+        );
+        add(
+            "50505050505050505050505050505006",
+            "Assets/Textures/CheckerLinear.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505006\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (6) Control: UI Sprite with enableMipMap: 0 (64x64) -> MUST remain mip_count == 1.
+        let p = write_rgba_png(
+            "Assets/Textures/UiSprite.png",
+            64,
+            64,
+            Box::new(|x, y| [((x * 3) & 255) as u8, ((y * 5) & 255) as u8, 200, 255]),
+        );
+        add(
+            "50505050505050505050505050505007",
+            "Assets/Textures/UiSprite.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505007\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  spriteMode: 1\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (7) Mipmapped NPOT baked normal (48x30, nPOTScale: 0, enableMipMap: 1,
+        //     textureCompression: 1) -> `android_npot_mipmap_blocks_compression` keeps it
+        //     uncompressed `Rgba8` `.utex` with the full 6-level NPOT mip chain (48x30..1x1).
+        let p = write_rgba_png(
+            "Assets/Textures/NpotMipNormal.png",
+            48,
+            30,
+            Box::new(|x, y| [((x * 5) & 255) as u8, ((y * 7) & 255) as u8, 255, 255]),
+        );
+        add(
+            "50505050505050505050505050505008",
+            "Assets/Textures/NpotMipNormal.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505008\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        // (8) Mipmapped NPOT regular PNG (48x30, nPOTScale: 0, enableMipMap: 1,
+        //     textureCompression: 1) -> never block-compressed under ETC2 or ASTC; stays
+        //     uncompressed PNG with `mipmaps: true` for runtime mip chain generation.
+        let p = write_rgba_png(
+            "Assets/Textures/NpotMipColor.png",
+            48,
+            30,
+            Box::new(|x, y| [((x * 4) & 255) as u8, ((y * 8) & 255) as u8, 120, 255]),
+        );
+        add(
+            "50505050505050505050505050505009",
+            "Assets/Textures/NpotMipColor.png",
+            p,
+            "fileFormatVersion: 2\nguid: 50505050505050505050505050505009\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 1\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n"
+                .into(),
+        );
+
+        let verify_full_chain = |utex: &unbound_bundle::utex::UtexImage, label: &str| {
+            assert_eq!(utex.dimension, UtexDimension::Tex2D, "{label}");
+            assert_eq!(utex.layer_count, 1, "{label}");
+            let expected_mips = (32 - utex.width.max(utex.height).leading_zeros()) as u16;
+            assert_eq!(
+                utex.mip_count, expected_mips,
+                "{label}: expected full mip chain {expected_mips} for {}x{}, got {}",
+                utex.width, utex.height, utex.mip_count
+            );
+            assert_eq!(utex.mips.len(), usize::from(expected_mips), "{label}");
+            let (mut ew, mut eh) = (utex.width, utex.height);
+            for (lvl, mip) in utex.mips.iter().enumerate() {
+                assert_eq!((mip.width, mip.height), (ew, eh), "{label} mip {lvl}");
+                assert_eq!(
+                    mip.data.len(),
+                    utex.format.expected_byte_len(ew, eh),
+                    "{label} mip {lvl} ({ew}x{eh}) byte len"
+                );
+                ew = (ew / 2).max(1);
+                eh = (eh / 2).max(1);
+            }
+        };
+
+        let run_pass = |android_fmt_hex: &str| {
+            write_project_settings(android_fmt_hex);
+            let project = Project::open_with_options(
+                &root,
+                &unbound_project::OpenOptions {
+                    allow_unreplaced_unity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let lighting = project.settings.lighting_encodings("Android");
+            let mut packed_assets = Vec::new();
+            let mut asset_index = Vec::new();
+            let mut sources = BTreeMap::new();
+            for (guid, rel, path, _) in &fixtures {
+                let ppath = format!("assets/{rel}");
+                packed_assets.push(ppath.clone());
+                sources.insert(ppath.clone(), path.clone());
+                asset_index.push(PackedAssetEntry {
+                    guid: (*guid).into(),
+                    unity_path: (*rel).into(),
+                    pack_path: ppath,
+                    kind: "texture".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: parse_packed_texture_meta(path, lighting),
+                });
+            }
+            compress_android_textures_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+                AndroidTextureCompression::Auto,
+            )
+            .unwrap();
+            (asset_index, sources)
+        };
+
+        // Pass 1: ETC2 project default (`02000000`).
+        let (idx_etc2, src_etc2) = run_pass("02000000");
+        assert!(idx_etc2[0].texture.as_ref().unwrap().mipmaps);
+        assert!(!idx_etc2[6].texture.as_ref().unwrap().mipmaps);
+
+        let decode_at = |idx: &[PackedAssetEntry], src: &BTreeMap<String, PathBuf>, i: usize| {
+            let entry = &idx[i];
+            assert!(
+                entry.pack_path.ends_with(".utex"),
+                "case {i} ({}) expected .utex, got {}",
+                entry.unity_path,
+                entry.pack_path
+            );
+            unbound_bundle::utex::decode(&fs::read(&src[&entry.pack_path]).unwrap()).unwrap()
+        };
+
+        let etc2_splat = decode_at(&idx_etc2, &src_etc2, 0);
+        assert_eq!(etc2_splat.format, UtexFormat::Etc2Rgb8);
+        verify_full_chain(&etc2_splat, "ETC2 RGB8 TerrainSplat");
+
+        let etc2_alpha = decode_at(&idx_etc2, &src_etc2, 1);
+        assert_eq!(etc2_alpha.format, UtexFormat::Etc2Rgba8);
+        verify_full_chain(&etc2_alpha, "ETC2 RGBA8 FoliageAlpha");
+
+        let rgba8_normal = decode_at(&idx_etc2, &src_etc2, 2);
+        assert_eq!(rgba8_normal.format, UtexFormat::Rgba8);
+        verify_full_chain(&rgba8_normal, "RGBA8 TerrainNormalRaw");
+
+        let flip_normal_etc2 = decode_at(&idx_etc2, &src_etc2, 3);
+        assert_eq!(flip_normal_etc2.format, UtexFormat::Etc2Rgb8);
+        verify_full_chain(&flip_normal_etc2, "Importer-routed ETC2 FlipGreenNormal");
+        for lvl in 0..=1usize {
+            let rgba = unbound_bundle::utex::decode_to_rgba8(
+                flip_normal_etc2.format,
+                flip_normal_etc2.mips[lvl].width,
+                flip_normal_etc2.mips[lvl].height,
+                &flip_normal_etc2.mips[lvl].data,
+            )
+            .unwrap();
+            assert!(
+                rgba[1] >= 180,
+                "FlipGreenNormal ETC2 mip {lvl} green channel must be flipped from 40 -> ~215 via encode_via_importer, got {}",
+                rgba[1]
+            );
+        }
+
+        // Verify sRGB vs linear mip 1 downsampling difference (linear-light ~188 vs linear ~128).
+        let checker_srgb = decode_at(&idx_etc2, &src_etc2, 4);
+        verify_full_chain(&checker_srgb, "ETC2 CheckerSrgb");
+        let srgb_mip1 = unbound_bundle::utex::decode_to_rgba8(
+            checker_srgb.format,
+            checker_srgb.mips[1].width,
+            checker_srgb.mips[1].height,
+            &checker_srgb.mips[1].data,
+        )
+        .unwrap();
+        let checker_lin = decode_at(&idx_etc2, &src_etc2, 5);
+        verify_full_chain(&checker_lin, "ETC2 CheckerLinear");
+        let lin_mip1 = unbound_bundle::utex::decode_to_rgba8(
+            checker_lin.format,
+            checker_lin.mips[1].width,
+            checker_lin.mips[1].height,
+            &checker_lin.mips[1].data,
+        )
+        .unwrap();
+        assert!(
+            (180..=196).contains(&srgb_mip1[0]),
+            "sRGB checkerboard mip1 should average in linear light (~188), got {}",
+            srgb_mip1[0]
+        );
+        assert!(
+            (120..=136).contains(&lin_mip1[0]),
+            "linear checkerboard mip1 should average in linear bytes (~128), got {}",
+            lin_mip1[0]
+        );
+
+        // Control: UI Sprite with enableMipMap: 0 stays single-mip.
+        let ui_sprite_etc2 = decode_at(&idx_etc2, &src_etc2, 6);
+        assert_eq!(ui_sprite_etc2.format, UtexFormat::Etc2Rgb8);
+        assert_eq!(ui_sprite_etc2.mip_count, 1);
+        assert_eq!(ui_sprite_etc2.mips.len(), 1);
+
+        // Mipmapped NPOT (48x30, nPOTScale: 0, enableMipMap: 1) MUST NOT be block-compressed.
+        let npot_normal_etc2 = decode_at(&idx_etc2, &src_etc2, 7);
+        assert_eq!(npot_normal_etc2.format, UtexFormat::Rgba8);
+        verify_full_chain(&npot_normal_etc2, "ETC2-pass NPOT Rgba8 NpotMipNormal");
+        assert!(
+            !idx_etc2[8].pack_path.ends_with(".utex"),
+            "NPOT mipmapped PNG must stay uncompressed under ETC2, got {}",
+            idx_etc2[8].pack_path
+        );
+        assert!(idx_etc2[8].texture.as_ref().unwrap().mipmaps);
+
+        // Pass 2: ASTC project default (`03000000`).
+        let (idx_astc, src_astc) = run_pass("03000000");
+        let astc_splat = decode_at(&idx_astc, &src_astc, 0);
+        assert_eq!(astc_splat.format, UtexFormat::Astc6x6);
+        verify_full_chain(&astc_splat, "ASTC 6x6 TerrainSplat");
+
+        let astc_alpha = decode_at(&idx_astc, &src_astc, 1);
+        assert_eq!(astc_alpha.format, UtexFormat::Astc6x6);
+        verify_full_chain(&astc_alpha, "ASTC 6x6 FoliageAlpha");
+
+        let astc_flip_normal = decode_at(&idx_astc, &src_astc, 3);
+        assert_eq!(astc_flip_normal.format, UtexFormat::Astc6x6);
+        verify_full_chain(&astc_flip_normal, "Importer-routed ASTC FlipGreenNormal");
+        for lvl in 0..=1usize {
+            let rgba = unbound_bundle::utex::decode_to_rgba8(
+                astc_flip_normal.format,
+                astc_flip_normal.mips[lvl].width,
+                astc_flip_normal.mips[lvl].height,
+                &astc_flip_normal.mips[lvl].data,
+            )
+            .unwrap();
+            assert!(
+                rgba[1] >= 180,
+                "FlipGreenNormal ASTC mip {lvl} green channel must be flipped from 40 -> ~215 via encode_via_importer, got {}",
+                rgba[1]
+            );
+        }
+
+        let ui_sprite_astc = decode_at(&idx_astc, &src_astc, 6);
+        assert_eq!(ui_sprite_astc.format, UtexFormat::Astc6x6);
+        assert_eq!(ui_sprite_astc.mip_count, 1);
+
+        let npot_normal_astc = decode_at(&idx_astc, &src_astc, 7);
+        assert_eq!(npot_normal_astc.format, UtexFormat::Rgba8);
+        verify_full_chain(&npot_normal_astc, "ASTC-pass NPOT Rgba8 NpotMipNormal");
+        assert!(
+            !idx_astc[8].pack_path.ends_with(".utex"),
+            "NPOT mipmapped PNG must stay uncompressed under ASTC, got {}",
+            idx_astc[8].pack_path
+        );
+        assert!(idx_astc[8].texture.as_ref().unwrap().mipmaps);
+
+        // Cache invalidation check: v25 key differs from v26 key so stale single-mip entries
+        // cannot be reused.
+        let key_v25 = android_tex_cache_key(
+            25,
+            u32::from(UTEX_FORMAT_VERSION),
+            unbound_assets::TextureImporter::VERSION,
+            unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY,
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 0, 0, 1, 1, 1],
+            2048,
+            "deadbeef",
+            fixtures[0].3.as_bytes(),
+        );
+        let key_v26 = android_tex_cache_key(
+            26,
+            u32::from(UTEX_FORMAT_VERSION),
+            unbound_assets::TextureImporter::VERSION,
+            unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY,
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 0, 0, 1, 1, 1],
+            2048,
+            "deadbeef",
+            fixtures[0].3.as_bytes(),
+        );
+        assert_ne!(
+            key_v25, key_v26,
+            "cache version bump 25 -> 26 must invalidate prior single-mip .utex entries"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

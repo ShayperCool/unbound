@@ -450,6 +450,7 @@ struct IndexedAsset {
     texture: Option<PackedTextureMeta>,
 }
 
+#[cfg(test)]
 struct DecodedTexture {
     width: u32,
     height: u32,
@@ -1226,6 +1227,7 @@ fn decode_image_bytes_bottom_up(
     Some((w, h, is_jpeg, raw))
 }
 
+#[cfg(test)]
 fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedTexture)> {
     let indexed = extracted_assets()
         .lock()
@@ -1297,6 +1299,165 @@ pub(crate) fn resolve_packed_asset_file_by_guid(guid: &str) -> Option<PathBuf> {
     ensure_extracted_asset(&pack_path, &local_file)
 }
 
+/// Prepares the GPU upload packet and managed [`ImportedTextureInfo`] for a packed Android
+/// texture (`.utex` container or raw PNG/JPG/TGA/BMP/GIF), preserving full `.utex` mip chains and
+/// generating sRGB-aware RGBA8 mip chains for non-`.utex` textures whose `.meta` enables mipmaps.
+fn prepare_imported_android_texture(
+    indexed: &IndexedAsset,
+    file_bytes: Vec<u8>,
+) -> Option<(
+    unbound_render::protocol::owned::Texture,
+    ImportedTextureInfo,
+)> {
+    let meta = indexed.texture.as_ref();
+    let filter_mode = meta.map(|m| m.filter_mode).unwrap_or(1);
+    let wrap_u = meta.map(|m| m.wrap_u).unwrap_or(1);
+    let wrap_v = meta.map(|m| m.wrap_v).unwrap_or(1);
+    let wrap_w = meta.map(|m| m.wrap_w).unwrap_or(1);
+    let aniso_level = meta.map(|m| m.aniso_level).unwrap_or(1);
+    let readable = meta.map(|m| m.readable).unwrap_or(false);
+    let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
+
+    let is_cubemap_meta = meta.map(|m| m.is_cubemap).unwrap_or(false);
+    let mipmaps_enabled = meta.map(|m| m.mipmaps).unwrap_or(false);
+    let usage_mode = meta.map(|m| m.usage_mode).unwrap_or(0);
+    let ignore_mipmap_limit = meta.map(|m| i32::from(m.ignore_mipmap_limit)).unwrap_or(0);
+    let (
+        width,
+        height,
+        mip_count,
+        layers,
+        dimension,
+        srgb,
+        proto_fmt,
+        texture_format,
+        eff_wrap_u,
+        eff_wrap_v,
+        eff_wrap_w,
+        eff_filter,
+        all_bytes,
+    ) = if unbound_bundle::utex::is_utex(&file_bytes) {
+        let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
+        drop(file_bytes);
+        let srgb = if utex.format.is_hdr() {
+            false
+        } else {
+            meta.map(|m| m.srgb).unwrap_or(utex.srgb)
+        };
+        let w = utex.width.max(1);
+        let h = utex.height.max(1);
+        let fmt = utex.format;
+        let unity_fmt = fmt.unity_texture_format();
+        let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(fmt, srgb);
+        let wu = meta.map(|m| m.wrap_u).unwrap_or(utex.wrap_mode as i32);
+        let wv = meta.map(|m| m.wrap_v).unwrap_or(utex.wrap_v as i32);
+        let ww = meta.map(|m| m.wrap_w).unwrap_or(utex.wrap_w as i32);
+        let flt = meta
+            .map(|m| m.filter_mode)
+            .unwrap_or(utex.filter_mode as i32);
+        let (dim, layers, mut mips, mut bytes) =
+            unbound_mobile_runtime::assets::pack_utex_into_gpu(utex);
+        if mips == 1
+            && mipmaps_enabled
+            && fmt == unbound_bundle::utex::UtexFormat::Rgba8
+            && dim == 2
+            && layers == 1
+            && (w > 1 || h > 1)
+        {
+            (mips, bytes) =
+                unbound_mobile_runtime::assets::append_rgba8_mip_chain(bytes, w, h, srgb);
+        }
+        (
+            w, h, mips, layers, dim, srgb, proto_fmt, unity_fmt, wu, wv, ww, flt, bytes,
+        )
+    } else {
+        let (w, h, is_jpeg, mut rgba_bottom_up) =
+            decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)?;
+        drop(file_bytes);
+        if !is_jpeg && meta.map(|m| m.alpha_is_transparency).unwrap_or(false) {
+            dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
+        }
+        let srgb = meta.map(|m| m.srgb).unwrap_or(true);
+        let (mips, face_bytes) = if mipmaps_enabled && (w > 1 || h > 1) {
+            unbound_mobile_runtime::assets::append_rgba8_mip_chain(rgba_bottom_up, w, h, srgb)
+        } else {
+            (1, rgba_bottom_up)
+        };
+        let is_cube = is_cubemap_meta && w == h;
+        let (dim, layers, data) = if is_cube {
+            let mut buf = Vec::with_capacity(face_bytes.len().saturating_mul(6));
+            for _ in 0..6 {
+                buf.extend_from_slice(&face_bytes);
+            }
+            (4, 6, buf)
+        } else {
+            (2, 1, face_bytes)
+        };
+        (
+            w,
+            h,
+            mips,
+            layers,
+            dim,
+            srgb,
+            if srgb { 0 } else { 1 },
+            4, // TextureFormat.RGBA32
+            wrap_u,
+            wrap_v,
+            wrap_w,
+            filter_mode,
+            data,
+        )
+    };
+
+    let texture = unbound_render::protocol::owned::Texture {
+        width: width as i32,
+        height: height as i32,
+        format: proto_fmt,
+        filter_mode: eff_filter,
+        wrap_u: eff_wrap_u,
+        wrap_v: eff_wrap_v,
+        wrap_w: eff_wrap_w,
+        aniso_level,
+        mip_count,
+        layers,
+        dimension,
+        data: all_bytes,
+        render_target: false,
+        random_write: false,
+        auto_generate_mips: false,
+        defer_mips: false,
+        retain_resolve: false,
+        bind_ms: false,
+        depth_compare: None,
+        samples: 1,
+        depth_bits: 0,
+        logical: None,
+        screen_order: false,
+        blue_first: false,
+        packed: 0,
+    };
+    let info = ImportedTextureInfo {
+        width: width as i32,
+        height: height as i32,
+        mip_count,
+        srgb: i32::from(srgb),
+        filter_mode: eff_filter,
+        wrap_u: eff_wrap_u,
+        wrap_v: eff_wrap_v,
+        aniso_level,
+        readable: i32::from(readable),
+        sprite_count,
+        format: proto_fmt,
+        dimension,
+        wrap_w: eff_wrap_w,
+        texture_format,
+        usage_mode,
+        ignore_mipmap_limit,
+    };
+    Some((texture, info))
+}
+
 /// Imports a packed texture asset by GUID (uploading host-compressed `.utex` ETC2/ASTC blocks
 /// directly to the GPU when present, otherwise decoding PNG/JPG/TGA/BMP/GIF to RGBA8) and fills
 /// `out_info` matching `Native.ImportTexture`.
@@ -1322,150 +1483,21 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     let Some(file_bytes) = read_asset_bytes(&indexed.pack_path, &indexed.local_file) else {
         return 1;
     };
-
-    let meta = indexed.texture.as_ref();
-    let filter_mode = meta.map(|m| m.filter_mode).unwrap_or(1);
-    let wrap_u = meta.map(|m| m.wrap_u).unwrap_or(1);
-    let wrap_v = meta.map(|m| m.wrap_v).unwrap_or(1);
-    let wrap_w = meta.map(|m| m.wrap_w).unwrap_or(1);
-    let aniso_level = meta.map(|m| m.aniso_level).unwrap_or(1);
-    let readable = meta.map(|m| m.readable).unwrap_or(false);
-    let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
-
-    let is_cubemap_meta = meta.map(|m| m.is_cubemap).unwrap_or(false);
-    let usage_mode = meta.map(|m| m.usage_mode).unwrap_or(0);
-    let ignore_mipmap_limit = meta.map(|m| i32::from(m.ignore_mipmap_limit)).unwrap_or(0);
-    let (
-        width,
-        height,
-        mip_count,
-        layers,
-        dimension,
-        srgb,
-        proto_fmt,
-        texture_format,
-        eff_wrap_u,
-        eff_wrap_v,
-        eff_wrap_w,
-        eff_filter,
-        all_bytes,
-    ) = if unbound_bundle::utex::is_utex(&file_bytes) {
-        let Ok(utex) = unbound_bundle::utex::decode(&file_bytes) else {
-            return 1;
-        };
-        drop(file_bytes);
-        let srgb = if utex.format.is_hdr() {
-            false
-        } else {
-            meta.map(|m| m.srgb).unwrap_or(utex.srgb)
-        };
-        let w = utex.width.max(1);
-        let h = utex.height.max(1);
-        let fmt = utex.format;
-        let unity_fmt = fmt.unity_texture_format();
-        let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(fmt, srgb);
-        let wu = meta.map(|m| m.wrap_u).unwrap_or(utex.wrap_mode as i32);
-        let wv = meta.map(|m| m.wrap_v).unwrap_or(utex.wrap_v as i32);
-        let ww = meta.map(|m| m.wrap_w).unwrap_or(utex.wrap_w as i32);
-        let flt = meta
-            .map(|m| m.filter_mode)
-            .unwrap_or(utex.filter_mode as i32);
-        let (dim, layers, mips, bytes) = unbound_mobile_runtime::assets::pack_utex_into_gpu(utex);
-        (
-            w, h, mips, layers, dim, srgb, proto_fmt, unity_fmt, wu, wv, ww, flt, bytes,
-        )
-    } else {
-        let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
-            decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)
-        else {
-            return 1;
-        };
-        drop(file_bytes);
-        if !is_jpeg && meta.map(|m| m.alpha_is_transparency).unwrap_or(false) {
-            dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
-        }
-        let srgb = meta.map(|m| m.srgb).unwrap_or(true);
-        let is_cube = is_cubemap_meta && w == h;
-        let (dim, layers, data) = if is_cube {
-            let mut buf = Vec::with_capacity(rgba_bottom_up.len().saturating_mul(6));
-            for _ in 0..6 {
-                buf.extend_from_slice(&rgba_bottom_up);
-            }
-            (4, 6, buf)
-        } else {
-            (2, 1, rgba_bottom_up)
-        };
-        (
-            w,
-            h,
-            1,
-            layers,
-            dim,
-            srgb,
-            if srgb { 0 } else { 1 },
-            4, // TextureFormat.RGBA32
-            wrap_u,
-            wrap_v,
-            wrap_w,
-            filter_mode,
-            data,
-        )
+    let Some((gpu_texture, info)) = prepare_imported_android_texture(&indexed, file_bytes) else {
+        return 1;
     };
 
     if let Ok(mut table) = extracted_assets().lock() {
-        table.texture_dimensions.insert(guid_str, (width, height));
+        table.texture_dimensions.insert(
+            guid_str,
+            (info.width.max(1) as u32, info.height.max(1) as u32),
+        );
     }
 
-    crate::unified_render::upload_imported_texture(
-        handle,
-        unbound_render::protocol::owned::Texture {
-            width: width as i32,
-            height: height as i32,
-            format: proto_fmt,
-            filter_mode: eff_filter,
-            wrap_u: eff_wrap_u,
-            wrap_v: eff_wrap_v,
-            wrap_w: eff_wrap_w,
-            aniso_level,
-            mip_count,
-            layers,
-            dimension,
-            data: all_bytes,
-            render_target: false,
-            random_write: false,
-            auto_generate_mips: false,
-            defer_mips: false,
-            retain_resolve: false,
-            bind_ms: false,
-            depth_compare: None,
-            samples: 1,
-            depth_bits: 0,
-            logical: None,
-            screen_order: false,
-            blue_first: false,
-            packed: 0,
-        },
-    );
+    crate::unified_render::upload_imported_texture(handle, gpu_texture);
 
     unsafe {
-        *out_info = ImportedTextureInfo {
-            width: width as i32,
-            height: height as i32,
-            mip_count,
-            srgb: i32::from(srgb),
-            filter_mode: eff_filter,
-            wrap_u: eff_wrap_u,
-            wrap_v: eff_wrap_v,
-            aniso_level,
-            readable: i32::from(readable),
-            sprite_count,
-            format: proto_fmt,
-            dimension,
-            wrap_w: eff_wrap_w,
-            texture_format,
-            usage_mode,
-            ignore_mipmap_limit,
-        };
+        *out_info = info;
     }
     0
 }
@@ -1844,31 +1876,78 @@ pub unsafe extern "C" fn unbound_android_call(
                     .ok()
                     .and_then(|t| t.by_guid.get(&guid).cloned())?;
                 let file_bytes = read_asset_bytes(&indexed.pack_path, &indexed.local_file)?;
+                let meta = indexed.texture.as_ref();
+                let mipmaps_enabled = meta.map(|m| m.mipmaps).unwrap_or(false);
                 if unbound_bundle::utex::is_utex(&file_bytes) {
                     let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
-                    let sub = utex.subresource(layer_opt.unwrap_or(0), mip_idx)?;
-                    if utex.format.is_hdr() {
-                        let f32s = unbound_bundle::utex::decode_to_rgba32f(
-                            utex.format,
-                            sub.width,
-                            sub.height,
-                            &sub.data,
-                        )
-                        .ok()?;
-                        Some((sub.width, sub.height, 2, f32s))
+                    if let Some(sub) = utex.subresource(layer_opt.unwrap_or(0), mip_idx) {
+                        if utex.format.is_hdr() {
+                            let f32s = unbound_bundle::utex::decode_to_rgba32f(
+                                utex.format,
+                                sub.width,
+                                sub.height,
+                                &sub.data,
+                            )
+                            .ok()?;
+                            Some((sub.width, sub.height, 2, f32s))
+                        } else {
+                            let rgba8 = unbound_bundle::utex::decode_to_rgba8(
+                                utex.format,
+                                sub.width,
+                                sub.height,
+                                &sub.data,
+                            )
+                            .ok()?;
+                            Some((sub.width, sub.height, 0, rgba8))
+                        }
+                    } else if mip_idx > 0
+                        && mipmaps_enabled
+                        && utex.mip_count == 1
+                        && utex.format == unbound_bundle::utex::UtexFormat::Rgba8
+                        && utex.dimension == unbound_bundle::utex::UtexDimension::Tex2D
+                        && utex.layer_count == 1
+                        && layer_opt.unwrap_or(0) == 0
+                    {
+                        let base = utex.subresource(0, 0)?;
+                        let srgb = meta.map(|m| m.srgb).unwrap_or(utex.srgb);
+                        let (mw, mh, mip_rgba) =
+                            unbound_mobile_runtime::assets::extract_rgba8_mip_level(
+                                &base.data,
+                                utex.width.max(1),
+                                utex.height.max(1),
+                                srgb,
+                                mip_idx,
+                            )?;
+                        Some((mw, mh, 0, mip_rgba))
                     } else {
-                        let rgba8 = unbound_bundle::utex::decode_to_rgba8(
-                            utex.format,
-                            sub.width,
-                            sub.height,
-                            &sub.data,
-                        )
-                        .ok()?;
-                        Some((sub.width, sub.height, 0, rgba8))
+                        None
                     }
                 } else {
-                    let (_, decoded) = decode_indexed_texture(&guid)?;
-                    Some((decoded.width, decoded.height, 0, decoded.rgba_bottom_up))
+                    let (w, h, is_jpeg, mut rgba_bottom_up) =
+                        decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)?;
+                    drop(file_bytes);
+                    if !is_jpeg && meta.map(|m| m.alpha_is_transparency).unwrap_or(false) {
+                        dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
+                    }
+                    if let Ok(mut table) = extracted_assets().lock() {
+                        table.texture_dimensions.insert(guid.clone(), (w, h));
+                    }
+                    let srgb = meta.map(|m| m.srgb).unwrap_or(true);
+                    if mip_idx > 0 && mipmaps_enabled {
+                        let (mw, mh, mip_rgba) =
+                            unbound_mobile_runtime::assets::extract_rgba8_mip_level(
+                                &rgba_bottom_up,
+                                w,
+                                h,
+                                srgb,
+                                mip_idx,
+                            )?;
+                        Some((mw, mh, 0, mip_rgba))
+                    } else if mip_idx == 0 {
+                        Some((w, h, 0, rgba_bottom_up))
+                    } else {
+                        None
+                    }
                 }
             })();
             if let Some((w, h, fmt, data)) = resolved {
@@ -1966,9 +2045,19 @@ pub unsafe extern "C" fn unbound_android_call(
                     .and_then(|bytes| unbound_bundle::utex::decode(&bytes))
                 {
                     Ok(utex) => {
+                        let raw_b64 = if utex.mips.len() <= 1 {
+                            base64_encode(utex.blocks())
+                        } else {
+                            let total: usize = utex.mips.iter().map(|m| m.data.len()).sum();
+                            let mut all = Vec::with_capacity(total);
+                            for m in &utex.mips {
+                                all.extend_from_slice(&m.data);
+                            }
+                            base64_encode(&all)
+                        };
                         let reply = serde_json::json!({
                             "format": utex.format.unity_texture_format(),
-                            "raw": base64_encode(utex.blocks()),
+                            "raw": raw_b64,
                         })
                         .to_string();
                         unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
@@ -7811,6 +7900,7 @@ no colon here
                         readable: true,
                         alpha_is_transparency: false,
                         is_cubemap: false,
+                        mipmaps: false,
                         usage_mode: 0,
                         ignore_mipmap_limit: false,
                         sprites: Vec::new(),
@@ -7835,6 +7925,7 @@ no colon here
                         readable: false,
                         alpha_is_transparency: false,
                         is_cubemap: false,
+                        mipmaps: false,
                         usage_mode: 0,
                         ignore_mipmap_limit: false,
                         sprites: Vec::new(),
@@ -8164,5 +8255,401 @@ no colon here
             let expected = parse_proc_meminfo_total_mb(&text).expect("parse /proc/meminfo");
             assert_eq!(mb, expected);
         }
+    }
+
+    #[test]
+    fn android_texture_import_preserves_multi_mip_utex_and_generates_non_utex_mipmaps() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_mip_import_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets_dir = tmp.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        // 1) Multi-mip ETC2 RGB8 `.utex` (16x16 -> 5 mips: 16, 8, 4, 2, 1).
+        let etc2_guid = "60606060606060606060606060606001";
+        let etc2_subs: Vec<(u32, u32, Vec<u8>)> = [(16u32, 16u32), (8, 8), (4, 4), (2, 2), (1, 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(lvl, (mw, mh))| {
+                let len = unbound_bundle::utex::UtexFormat::Etc2Rgb8.expected_byte_len(mw, mh);
+                (mw, mh, vec![(lvl as u8) + 1; len])
+            })
+            .collect();
+        let etc2_total_bytes: usize = etc2_subs.iter().map(|(_, _, b)| b.len()).sum();
+        let etc2_utex = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Etc2Rgb8,
+            true,
+            unbound_bundle::utex::UtexDimension::Tex2D,
+            16,
+            16,
+            1,
+            5,
+            0,
+            0,
+            0,
+            1,
+            &etc2_subs,
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("terrain.utex"), &etc2_utex).unwrap();
+
+        // 2) Multi-mip ASTC 6x6 `.utex` (16x16 -> 5 mips: 16, 8, 4, 2, 1).
+        let astc_subs: Vec<(u32, u32, Vec<u8>)> = [(16u32, 16u32), (8, 8), (4, 4), (2, 2), (1, 1)]
+            .into_iter()
+            .enumerate()
+            .map(|(lvl, (mw, mh))| {
+                let len = unbound_bundle::utex::UtexFormat::Astc6x6.expected_byte_len(mw, mh);
+                (mw, mh, vec![(lvl as u8) + 10; len])
+            })
+            .collect();
+        let astc_total_bytes: usize = astc_subs.iter().map(|(_, _, b)| b.len()).sum();
+        let astc_utex = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Astc6x6,
+            true,
+            unbound_bundle::utex::UtexDimension::Tex2D,
+            16,
+            16,
+            1,
+            5,
+            0,
+            0,
+            0,
+            2,
+            &astc_subs,
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("splat_astc.utex"), &astc_utex).unwrap();
+
+        // 3) Non-`.utex` 8x8 black/white checkerboard PNG shared across sRGB mipmapped, linear
+        //    mipmapped, and non-mipmapped UI sprite control entries.
+        let mut checker_img = image::RgbaImage::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let c = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+                checker_img.put_pixel(x, y, image::Rgba([c, c, c, 255]));
+            }
+        }
+        let png_path = assets_dir.join("checker.png");
+        checker_img.save(&png_path).unwrap();
+        let png_bytes = std::fs::read(&png_path).unwrap();
+
+        // 4) Legacy single-mip RGBA8 `.utex` (8x8) whose `.meta` enables mipmaps.
+        let legacy_utex = unbound_bundle::utex::encode_layered(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            unbound_bundle::utex::UtexDimension::Tex2D,
+            8,
+            8,
+            1,
+            1,
+            0,
+            0,
+            0,
+            1,
+            &[(8, 8, vec![200u8; 8 * 8 * 4])],
+        )
+        .unwrap();
+        let legacy_path = assets_dir.join("legacy.utex");
+        std::fs::write(&legacy_path, &legacy_utex).unwrap();
+
+        // 5) Transparent 8x8 PNG with black RGB in alpha=0 pixels and green RGB in opaque pixels
+        //    to verify `alpha_is_transparency` dilation matches between GPU upload and
+        //    `texture-pixels` RPC mip 1.
+        let mut alpha_img = image::RgbaImage::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let px = if x < 4 {
+                    [20, 220, 40, 255]
+                } else {
+                    [0, 0, 0, 0]
+                };
+                alpha_img.put_pixel(x, y, image::Rgba(px));
+            }
+        }
+        let alpha_png_path = assets_dir.join("alpha_dilate.png");
+        alpha_img.save(&alpha_png_path).unwrap();
+        let alpha_png_bytes = std::fs::read(&alpha_png_path).unwrap();
+
+        let make_meta = |srgb: bool, mipmaps: bool| crate::asset_pack::PackedTextureMeta {
+            srgb,
+            filter_mode: 1,
+            wrap_u: 0,
+            wrap_v: 0,
+            wrap_w: 0,
+            aniso_level: 1,
+            readable: true,
+            alpha_is_transparency: false,
+            is_cubemap: false,
+            mipmaps,
+            usage_mode: 0,
+            ignore_mipmap_limit: false,
+            sprites: Vec::new(),
+            secondary_textures: Vec::new(),
+        };
+
+        let make_indexed =
+            |pack_path: &str, local_file: PathBuf, srgb: bool, mipmaps: bool| IndexedAsset {
+                guid: String::new(),
+                unity_path: String::new(),
+                pack_path: pack_path.into(),
+                local_file,
+                kind: "texture".into(),
+                main_file_id: 2800000,
+                main_name: None,
+                texture: Some(make_meta(srgb, mipmaps)),
+            };
+
+        // Multi-mip ETC2 `.utex` preserves all 5 mips and exact block buffer length.
+        let (gpu_etc2, info_etc2) = prepare_imported_android_texture(
+            &make_indexed(
+                "assets/terrain.utex",
+                assets_dir.join("terrain.utex"),
+                true,
+                true,
+            ),
+            etc2_utex.clone(),
+        )
+        .expect("etc2 import");
+        assert_eq!(gpu_etc2.mip_count, 5);
+        assert_eq!(info_etc2.mip_count, 5);
+        assert_eq!(gpu_etc2.data.len(), etc2_total_bytes);
+        assert!(!gpu_etc2.auto_generate_mips);
+
+        // Multi-mip ASTC 6x6 `.utex` preserves all 5 mips down to 1x1.
+        let (gpu_astc, info_astc) = prepare_imported_android_texture(
+            &make_indexed(
+                "assets/splat_astc.utex",
+                assets_dir.join("splat_astc.utex"),
+                true,
+                true,
+            ),
+            astc_utex,
+        )
+        .expect("astc import");
+        assert_eq!(gpu_astc.mip_count, 5);
+        assert_eq!(info_astc.mip_count, 5);
+        assert_eq!(gpu_astc.data.len(), astc_total_bytes);
+
+        // Non-`.utex` PNG with `mipmaps: true, srgb: true` generates full 4-level mip chain (8->4->2->1)
+        // with linear-light sRGB averaging (~188) on mip 1.
+        let (gpu_png_srgb, info_png_srgb) = prepare_imported_android_texture(
+            &make_indexed("assets/checker.png", png_path.clone(), true, true),
+            png_bytes.clone(),
+        )
+        .expect("png srgb import");
+        assert_eq!(gpu_png_srgb.mip_count, 4);
+        assert_eq!(info_png_srgb.mip_count, 4);
+        assert_eq!(gpu_png_srgb.data.len(), (64 + 16 + 4 + 1) * 4);
+        let srgb_mip1 = &gpu_png_srgb.data[64 * 4..(64 + 16) * 4];
+        assert!(
+            srgb_mip1
+                .chunks_exact(4)
+                .all(|px| (186..=190).contains(&px[0]) && px[3] == 255),
+            "non-.utex sRGB mip 1 should average in linear light (~188), got {:?}",
+            &srgb_mip1[0..4]
+        );
+
+        // Non-`.utex` PNG with `mipmaps: true, srgb: false` averages linearly (128).
+        let (gpu_png_lin, info_png_lin) = prepare_imported_android_texture(
+            &make_indexed("assets/checker.png", png_path.clone(), false, true),
+            png_bytes.clone(),
+        )
+        .expect("png linear import");
+        assert_eq!(gpu_png_lin.mip_count, 4);
+        assert_eq!(info_png_lin.mip_count, 4);
+        let lin_mip1 = &gpu_png_lin.data[64 * 4..(64 + 16) * 4];
+        assert!(
+            lin_mip1
+                .chunks_exact(4)
+                .all(|px| px == [128, 128, 128, 255]),
+            "non-.utex linear mip 1 should be [128,128,128,255], got {:?}",
+            &lin_mip1[0..4]
+        );
+
+        // Control: non-`.utex` UI sprite with `mipmaps: false` stays single-mip (`mip_count == 1`).
+        let (gpu_ui, info_ui) = prepare_imported_android_texture(
+            &make_indexed("assets/checker.png", png_path.clone(), true, false),
+            png_bytes,
+        )
+        .expect("ui sprite import");
+        assert_eq!(gpu_ui.mip_count, 1);
+        assert_eq!(info_ui.mip_count, 1);
+        assert_eq!(gpu_ui.data.len(), 64 * 4);
+
+        // Fallback: legacy single-mip RGBA8 `.utex` with `mipmaps: true` generates full mip chain.
+        let (gpu_legacy, info_legacy) = prepare_imported_android_texture(
+            &make_indexed("assets/legacy.utex", legacy_path.clone(), true, true),
+            legacy_utex,
+        )
+        .expect("legacy single-mip rgba8 utex import");
+        assert_eq!(gpu_legacy.mip_count, 4);
+        assert_eq!(info_legacy.mip_count, 4);
+        assert_eq!(gpu_legacy.data.len(), (64 + 16 + 4 + 1) * 4);
+
+        // Transparent non-`.utex` PNG with `alpha_is_transparency: true` dilates before mipgen.
+        let mut alpha_meta = make_meta(true, true);
+        alpha_meta.alpha_is_transparency = true;
+        let alpha_indexed = IndexedAsset {
+            guid: String::new(),
+            unity_path: String::new(),
+            pack_path: "assets/alpha_dilate.png".into(),
+            local_file: alpha_png_path.clone(),
+            kind: "texture".into(),
+            main_file_id: 2800000,
+            main_name: None,
+            texture: Some(alpha_meta.clone()),
+        };
+        let (gpu_alpha, info_alpha) =
+            prepare_imported_android_texture(&alpha_indexed, alpha_png_bytes)
+                .expect("alpha_dilate png import");
+        assert_eq!(gpu_alpha.mip_count, 4);
+        assert_eq!(info_alpha.mip_count, 4);
+
+        // Verify `texture-raw` returns all concatenated mip blocks for multi-mip `.utex`,
+        // and `texture-pixels` with `mip: 1` matches GPU-uploaded mip 1 for non-`.utex` PNG,
+        // `alpha_is_transparency` PNG, and legacy single-mip `Rgba8` `.utex`.
+        let png_guid = "60606060606060606060606060606003";
+        let legacy_guid = "60606060606060606060606060606004";
+        let alpha_guid = "60606060606060606060606060606005";
+        let manifest = crate::asset_pack::AndroidPackManifest {
+            asset_index: vec![
+                crate::asset_pack::PackedAssetEntry {
+                    guid: etc2_guid.into(),
+                    unity_path: "Assets/Terrain.png".into(),
+                    pack_path: "assets/terrain.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(make_meta(true, true)),
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: png_guid.into(),
+                    unity_path: "Assets/Checker.png".into(),
+                    pack_path: "assets/checker.png".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(make_meta(true, true)),
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: legacy_guid.into(),
+                    unity_path: "Assets/Legacy.png".into(),
+                    pack_path: "assets/legacy.utex".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(make_meta(true, true)),
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: alpha_guid.into(),
+                    unity_path: "Assets/AlphaDilate.png".into(),
+                    pack_path: "assets/alpha_dilate.png".into(),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(alpha_meta),
+                },
+            ],
+            ..crate::asset_pack::AndroidPackManifest::default()
+        };
+        register_extracted_assets(tmp.clone(), &manifest);
+
+        let call_rpc = |method: &str, req: &str| -> (i32, String) {
+            let mut out = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            let body = if out.data.is_null() || out.length <= 0 {
+                String::new()
+            } else {
+                let s = String::from_utf8_lossy(unsafe {
+                    std::slice::from_raw_parts(out.data, out.length as usize)
+                })
+                .into_owned();
+                unsafe { unbound_android_free_buffer(out) };
+                s
+            };
+            (rc, body)
+        };
+
+        let (rc_raw, raw_body) = call_rpc("texture-raw", &format!(r#"{{"guid":"{etc2_guid}"}}"#));
+        assert_eq!(rc_raw, 0, "texture-raw failed: {raw_body}");
+        let raw_json: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+        let raw_b64 = raw_json["raw"].as_str().unwrap();
+        let decoded_len =
+            raw_b64.len() / 4 * 3 - raw_b64.bytes().rev().take_while(|&b| b == b'=').count();
+        assert_eq!(
+            decoded_len, etc2_total_bytes,
+            "texture-raw must include all 5 mip levels for multi-mip .utex"
+        );
+
+        let (rc_px, px_body) = call_rpc(
+            "texture-pixels",
+            &format!(r#"{{"guid":"{png_guid}","mip":1}}"#),
+        );
+        assert_eq!(rc_px, 0, "texture-pixels mip 1 failed: {px_body}");
+        let px_json: serde_json::Value = serde_json::from_str(&px_body).unwrap();
+        assert_eq!(px_json["width"].as_u64(), Some(4));
+        assert_eq!(px_json["height"].as_u64(), Some(4));
+        assert_eq!(
+            px_json["rgba"].as_str(),
+            Some(base64_encode(srgb_mip1).as_str()),
+            "texture-pixels mip 1 must match GPU-uploaded mip 1"
+        );
+
+        let (rc_legacy_px, legacy_px_body) = call_rpc(
+            "texture-pixels",
+            &format!(r#"{{"guid":"{legacy_guid}","mip":1}}"#),
+        );
+        assert_eq!(
+            rc_legacy_px, 0,
+            "legacy single-mip Rgba8 .utex texture-pixels mip 1 failed: {legacy_px_body}"
+        );
+        let legacy_px_json: serde_json::Value = serde_json::from_str(&legacy_px_body).unwrap();
+        assert_eq!(legacy_px_json["width"].as_u64(), Some(4));
+        assert_eq!(legacy_px_json["height"].as_u64(), Some(4));
+        assert_eq!(
+            legacy_px_json["rgba"].as_str(),
+            Some(base64_encode(&gpu_legacy.data[64 * 4..(64 + 16) * 4]).as_str()),
+            "legacy .utex texture-pixels mip 1 must match GPU fallback mip 1"
+        );
+
+        let (rc_alpha_px, alpha_px_body) = call_rpc(
+            "texture-pixels",
+            &format!(r#"{{"guid":"{alpha_guid}","mip":1}}"#),
+        );
+        assert_eq!(
+            rc_alpha_px, 0,
+            "alpha_is_transparency texture-pixels mip 1 failed: {alpha_px_body}"
+        );
+        let alpha_px_json: serde_json::Value = serde_json::from_str(&alpha_px_body).unwrap();
+        assert_eq!(alpha_px_json["width"].as_u64(), Some(4));
+        assert_eq!(alpha_px_json["height"].as_u64(), Some(4));
+        assert_eq!(
+            alpha_px_json["rgba"].as_str(),
+            Some(base64_encode(&gpu_alpha.data[64 * 4..(64 + 16) * 4]).as_str()),
+            "alpha_is_transparency texture-pixels mip 1 must match dilated GPU mip 1"
+        );
+
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

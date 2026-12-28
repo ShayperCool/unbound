@@ -68,7 +68,8 @@ pub use imported::{
 };
 pub use importer::TextureImporter;
 pub use pipeline::{
-    GeneratedTexels, import_generated, import_pixels, import_texture, resize_pixels,
+    GeneratedTexels, generate_2d_mip_chain_rgba8, import_generated, import_pixels, import_texture,
+    resize_pixels,
 };
 pub use pixels::{dilate_rgba8, fit_max_size, flip_rows, imported_2d_dimensions, npot_size};
 pub(crate) use settings::CURRENT_SERIALIZED_VERSION;

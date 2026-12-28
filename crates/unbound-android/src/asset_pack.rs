@@ -169,6 +169,8 @@ pub struct PackedTextureMeta {
     #[serde(default)]
     pub is_cubemap: bool,
     #[serde(default)]
+    pub mipmaps: bool,
+    #[serde(default)]
     pub usage_mode: i32,
     #[serde(default)]
     pub ignore_mipmap_limit: bool,
