@@ -300,7 +300,7 @@ def make_profile_id(
 ) -> str:
     if override:
         pid = override.strip().lower()
-    elif mode == "ci" or os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+    elif mode == "ci":
         pid = f"ci-{os_name}-{arch}"
     else:
         pid = f"{os_name}-{arch}-{slugify_gpu(gpu_model)}"
@@ -339,7 +339,8 @@ def build_hardware_passport(
     ram_gb = detect_ram_gb(os_name)
     gpu_model = "none" if is_ci else detect_gpu_model(os_name)
     graphics_backend = detect_graphics_backend(os_name, gpu_model, is_ci)
-    profile_id = make_profile_id(os_name, arch, gpu_model, mode, override=profile_override)
+    effective_mode = "ci" if is_ci else mode
+    profile_id = make_profile_id(os_name, arch, gpu_model, effective_mode, override=profile_override)
 
     passport = {
         "profile_id": profile_id,

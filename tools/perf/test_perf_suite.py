@@ -174,6 +174,15 @@ class PrivacySanitizerTests(unittest.TestCase):
             perf.make_profile_id("linux", "x86_64", "NVIDIA GeForce RTX 4060", mode="local"),
             "linux-x86_64-rtx4060",
         )
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "CI": "true"}):
+            self.assertEqual(
+                perf.make_profile_id("linux", "x86_64", "NVIDIA GeForce RTX 4060", mode="local"),
+                "linux-x86_64-rtx4060",
+            )
+            self.assertEqual(
+                perf.make_profile_id("macos", "arm64", "Apple M2 Pro", mode="local"),
+                "macos-arm64-apple-m2-pro",
+            )
         self.assertEqual(
             perf.make_profile_id("linux", "x86_64", "NVIDIA GeForce RTX 4060", mode="ci"),
             "ci-linux-x86_64",
