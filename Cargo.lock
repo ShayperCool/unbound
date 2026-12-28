@@ -6424,6 +6424,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "image",
  "khronos-egl",
+ "libc",
  "libloading",
  "naga",
  "objc2 0.6.5",

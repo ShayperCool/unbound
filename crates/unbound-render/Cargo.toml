@@ -97,3 +97,6 @@ objc2-metal = { version = "0.3", default-features = false, features = [
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
