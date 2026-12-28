@@ -172,6 +172,51 @@ fn vulkan_shadow_sampler_uses_strict_greater_when_measured() {
     );
 }
 
+#[test]
+fn uses_vulkan_strict_shadow_compare_requires_vulkan_backend() {
+    use unbound_graphics::GraphicsDevice;
+
+    // Android GLES3 runs wgpu's GL backend with Vulkan reversed-Z shader/clip conventions:
+    // comparison samplers must stay inclusive (`GreaterEqual` / `GL_GEQUAL`), never `GL_GREATER`.
+    let gles_strict =
+        uses_vulkan_strict_shadow_compare(true, GraphicsDevice::Vulkan, wgpu::Backend::Gl);
+    assert!(!gles_strict);
+    assert_eq!(
+        sampler_compare_function(4, true, gles_strict),
+        Some(wgpu::CompareFunction::GreaterEqual)
+    );
+
+    // Controls: measured Vulkan on a real Vulkan backend keeps strict `Greater`; unmeasured
+    // release families, OpenGL Core, and Metal keep `mirror_compare`.
+    let vk_strict =
+        uses_vulkan_strict_shadow_compare(true, GraphicsDevice::Vulkan, wgpu::Backend::Vulkan);
+    assert!(vk_strict);
+    assert_eq!(
+        sampler_compare_function(4, true, vk_strict),
+        Some(wgpu::CompareFunction::Greater)
+    );
+    assert!(!uses_vulkan_strict_shadow_compare(
+        false,
+        GraphicsDevice::Vulkan,
+        wgpu::Backend::Vulkan
+    ));
+    assert!(!uses_vulkan_strict_shadow_compare(
+        true,
+        GraphicsDevice::OpenGLCore,
+        wgpu::Backend::Gl
+    ));
+    assert!(!uses_vulkan_strict_shadow_compare(
+        true,
+        GraphicsDevice::Metal,
+        wgpu::Backend::Metal
+    ));
+    assert!(!uses_vulkan_strict_shadow_compare(
+        true,
+        GraphicsDevice::Vulkan,
+        wgpu::Backend::Dx12
+    ));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_sampler_permits_anisotropic_nearest_mip_without_lod_bias() {

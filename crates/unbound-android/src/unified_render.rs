@@ -609,6 +609,8 @@ impl AndroidUnifiedRenderer {
         // Android's host-precompiled `shaders.ushader` bundle is compiled with Vulkan conventions
         // (reversed-Z and top-down wgpu NDC, which wgpu's GL backend translates automatically),
         // so both Vulkan and GLES3 runtime paths must use `GraphicsDevice::Vulkan` conventions.
+        // Shadow comparison strictness in `unbound_render` is gated on `adapter_info.backend ==
+        // wgpu::Backend::Vulkan`, so GLES3 retains inclusive `GL_GEQUAL` shadow comparison.
         unbound_graphics::set_current_device(unbound_graphics::GraphicsDevice::Vulkan);
         plugins::init_graphics_interface(renderer_id);
         if resources.adapter_info.backend == wgpu::Backend::Vulkan {

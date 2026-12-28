@@ -720,8 +720,9 @@ struct GpuContext {
     view_formats_supported: bool,
     /// Per-format storage texture `WriteOnly` / `ReadWrite` capabilities queried from `(adapter, device)`.
     storage_caps: crate::resources::StorageTextureCaps,
-    /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
-    /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
+    /// Unity 6000.0 measured Vulkan (`wgpu::Backend::Vulkan`) comparison samplers use strict
+    /// `Greater` rather than `GreaterEqual`; measured Metal (tests/projects/lighting
+    /// `shadow_compare_eq`), OpenGL Core, GL/GLES3 running with Vulkan reversed-Z conventions,
     /// and unmeasured release families keep `mirror_compare`.
     vulkan_strict_shadow_compare: bool,
     fence_issued: u64,

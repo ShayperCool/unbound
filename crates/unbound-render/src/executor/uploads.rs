@@ -361,8 +361,11 @@ impl UnityRenderer {
                 indirect_first_instance,
                 view_formats_supported,
                 storage_caps,
-                vulkan_strict_shadow_compare: rendering_measured
-                    && unbound_graphics::current_device() == unbound_compat::GraphicsDevice::Vulkan,
+                vulkan_strict_shadow_compare: resources::uses_vulkan_strict_shadow_compare(
+                    rendering_measured,
+                    conventions.device,
+                    adapter_info.backend,
+                ),
                 plugins: Default::default(),
                 #[cfg(target_os = "linux")]
                 vulkan_plugins,

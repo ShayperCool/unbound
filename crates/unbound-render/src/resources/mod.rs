@@ -34,7 +34,8 @@ pub use sampler::{
     STORED_DEPTH, SamplerKey, TEX2D_ARRAY, compare_function, create_sampler, depth_comparison_mode,
     depth_copy_fills_color, depth_copy_view, depth_format, filled_depth_copy,
     float_depth_copy_format, normalized_depth_copy_format, sampler_compare_function,
-    stored_depth_reads, stored_depth_warning, warns_stored_depth_fallback,
+    stored_depth_reads, stored_depth_warning, uses_vulkan_strict_shadow_compare,
+    warns_stored_depth_fallback,
 };
 pub use texels::{
     PACKED_565_BITS, PACKED_4444_BITS, PACKED_5551_BITS, f16_to_f32, integer_clear,

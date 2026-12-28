@@ -89,12 +89,33 @@ pub fn depth_comparison_mode(state: Option<bool>, inline: bool, texture_state: b
     }
 }
 
+/// Whether comparison samplers use Unity 6000.0 Vulkan's strict `Greater` instead of
+/// `GreaterEqual`.
+///
+/// Only true when the release family's rendering rules are measured (`rendering_measured`),
+/// the active graphics conventions are `GraphicsDevice::Vulkan`, and the underlying GPU backend
+/// is `wgpu::Backend::Vulkan`. When wgpu's GL/GLES3 backend (`wgpu::Backend::Gl`) runs with
+/// `GraphicsDevice::Vulkan` reversed-Z shader/clip conventions (Android GLES3), inclusive
+/// `GreaterEqual` (`GL_GEQUAL`) is used so cleared far-plane texels (`0.0`) compare lit
+/// (`0.0 >= 0.0`), matching OpenGL ES 3.0's inclusive `GL_LEQUAL` comparison.
+pub fn uses_vulkan_strict_shadow_compare(
+    rendering_measured: bool,
+    device: unbound_graphics::GraphicsDevice,
+    backend: wgpu::Backend,
+) -> bool {
+    rendering_measured
+        && device == unbound_graphics::GraphicsDevice::Vulkan
+        && backend == wgpu::Backend::Vulkan
+}
+
 /// Shadow comparison function for a sampler key on the active graphics device.
-/// On Unity 6000.0 reversed-Z Vulkan, comparison samplers (both graphics and compute) use strict
-/// `Greater` rather than `GreaterEqual`, whereas OpenGL Core uses `LessEqual` and Metal reversed-Z
-/// uses `GreaterEqual` (matches the Unity 6000.0.71f1 Editor on Linux OpenGL Core, Linux Vulkan,
-/// and macOS arm64 Metal, tests/projects/lighting `shadow_compare_eq`). Unmeasured release
-/// families keep `mirror_compare` (`GreaterEqual` when reversed-Z).
+/// On Unity 6000.0 reversed-Z Vulkan (`wgpu::Backend::Vulkan`), comparison samplers (both
+/// graphics and compute) use strict `Greater` rather than `GreaterEqual`, whereas OpenGL Core
+/// uses `LessEqual`, Metal reversed-Z uses `GreaterEqual`, and GL/GLES3 running with Vulkan
+/// reversed-Z conventions uses `GreaterEqual` (matches the Unity 6000.0.71f1 Editor on Linux
+/// OpenGL Core, Linux Vulkan, and macOS arm64 Metal, tests/projects/lighting
+/// `shadow_compare_eq`). Unmeasured release families keep `mirror_compare` (`GreaterEqual` when
+/// reversed-Z).
 pub fn sampler_compare_function(
     compare: i32,
     reversed_z: bool,

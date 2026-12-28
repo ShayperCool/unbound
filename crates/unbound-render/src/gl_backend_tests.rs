@@ -1898,3 +1898,388 @@ fn desktop_float_attachment_retains_hdr_values_when_sampled() {
         assert_eq!(pixels[5], [255, 255, 0, 255], "{format:?}");
     }
 }
+
+/// Regression test for running wgpu's GL/GLES3 backend with `GraphicsDevice::Vulkan` reversed-Z
+/// conventions and measured Unity 6000.0 rendering rules (Android GLES3 runtime configuration).
+///
+/// The shadow map (`D16_UNorm`) is cleared to reversed-Z far (`0.0`). On GL/GLES3, comparison
+/// samplers must use inclusive `GreaterEqual` (`GL_GEQUAL`) rather than Vulkan's strict `Greater`
+/// (`GL_GREATER`), so lit receivers at or beyond `zFar` (`shadowCoord.z <= 0.0`, clamped to `0.0`
+/// for fixed-point depth formats) evaluate `0.0 >= 0.0 == 1.0` (lit) instead of `0.0 > 0.0 == 0.0`
+/// (falsely shadowed), while occluded receivers remain shadowed.
+#[test]
+fn gl_backend_vulkan_conventions_shadow_compare_includes_far_plane() {
+    use crate::commands::{self, ArenaRange, Command, CommandBatch, Draw, DrawTint};
+    use crate::device::DeviceConventions;
+    use crate::executor::{UnityRenderer, Upload};
+    use crate::materials::Resolver;
+    use crate::protocol::{PropName, Vector3, owned};
+    use crate::shaderlab::ShaderIndex;
+    use std::sync::{Arc, Mutex};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+        .into_iter()
+        .find(|a| a.get_info().backend == wgpu::Backend::Gl)
+    else {
+        return;
+    };
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gl vulkan-conventions shadow compare test"),
+            required_features: adapter.features(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("gl device");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_gl_vk_shadow_compare_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    // Self-contained reversed-Z shadow caster + receiver shader (matches UNITY_REVERSED_Z /
+    // UNITY_NO_SCREENSPACE_SHADOWS direct shadow map sampling without requiring external includes).
+    std::fs::write(
+        tmp_dir.join("DirectShadowCompare.shader"),
+        r#"Shader "Test/DirectShadowCompare" {
+SubShader {
+    Pass {
+        Name "FORWARD"
+        Cull Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma target 3.5
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4x4 unity_WorldToShadow[4];
+        Texture2D _ShadowMapTexture;
+        SamplerComparisonState sampler_ShadowMapTexture;
+
+        struct appdata {
+            float4 vertex : POSITION;
+        };
+        struct v2f {
+            float4 pos : SV_POSITION;
+            float4 shadowCoord : TEXCOORD0;
+        };
+        v2f vert(appdata v) {
+            v2f o;
+            float4 wpos = mul(unity_ObjectToWorld, v.vertex);
+            o.pos = mul(unity_MatrixVP, wpos);
+            o.shadowCoord = mul(unity_WorldToShadow[0], wpos);
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float3 coord = i.shadowCoord.xyz / i.shadowCoord.w;
+            float atten = _ShadowMapTexture.SampleCmpLevelZero(
+                sampler_ShadowMapTexture, coord.xy, coord.z);
+            return float4(atten, atten, atten, 1.0);
+        }
+        ENDHLSL
+    }
+    Pass {
+        Name "ShadowCaster"
+        Cull Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma target 3.5
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+
+        struct appdata {
+            float4 vertex : POSITION;
+        };
+        struct v2f {
+            float4 pos : SV_POSITION;
+        };
+        v2f vert(appdata v) {
+            v2f o;
+            float4 wpos = mul(unity_ObjectToWorld, v.vertex);
+            o.pos = mul(unity_MatrixVP, wpos);
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+
+    let resolver = Resolver::new(ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = crate::compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines: vec!["SHADER_API_MOBILE".into()],
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_graphics::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    let make_quad = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| owned::Mesh {
+        positions: vec![
+            Vector3 { x: x0, y: y0, z },
+            Vector3 { x: x1, y: y0, z },
+            Vector3 { x: x1, y: y1, z },
+            Vector3 { x: x0, y: y1, z },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    };
+
+    // 6 horizontal strips in [-1, 1], with shadow ortho depth range z in [-10, 0] mapped to
+    // reversed-Z shadow depth: z_shadow = 1.0 + 0.1 * z (z=0 -> 1.0 near, z=-10 -> 0.0 far).
+    // Camera ortho has wider depth range [-20, 0] so receivers at z=-10 and z=-12 stay visible.
+    let strip = |idx: usize| {
+        let w = 2.0 / 6.0;
+        (-1.0 + idx as f32 * w, -1.0 + (idx + 1) as f32 * w)
+    };
+    let (x0, x1) = strip(0);
+    renderer.apply(Upload::UploadMesh(1, make_quad(x0, x1, -1.0, 1.0, -2.0))); // front-half unoccluded (z_shadow = 0.8)
+    let (x0, x1) = strip(1);
+    renderer.apply(Upload::UploadMesh(2, make_quad(x0, x1, -1.0, 1.0, -7.0))); // back-half unoccluded (z_shadow = 0.3)
+    let (x0, x1) = strip(2);
+    renderer.apply(Upload::UploadMesh(3, make_quad(x0, x1, -1.0, 1.0, -7.0))); // occluded receiver (z_shadow = 0.3)
+    renderer.apply(Upload::UploadMesh(13, make_quad(x0, x1, -1.0, 1.0, -2.0))); // caster in front (z_shadow = 0.8)
+    let (x0, x1) = strip(3);
+    renderer.apply(Upload::UploadMesh(4, make_quad(x0, x1, -1.0, 1.0, -2.0))); // receiver in front of caster (z_shadow = 0.8)
+    renderer.apply(Upload::UploadMesh(14, make_quad(x0, x1, -1.0, 1.0, -7.0))); // caster behind (z_shadow = 0.3)
+    let (x0, x1) = strip(4);
+    renderer.apply(Upload::UploadMesh(5, make_quad(x0, x1, -1.0, 1.0, -10.0))); // at zFar (z_shadow = 0.0)
+    // Control caster covering ONLY upper half (y in [0, 1]) of strips 4 and 5 at z=-2.0 (z_shadow = 0.8):
+    // proves shadow comparison is active at zFar (upper half occluded -> 0, lower half unoccluded -> 255).
+    renderer.apply(Upload::UploadMesh(15, make_quad(x0, x1, 0.0, 1.0, -2.0)));
+    let (x0, x1) = strip(5);
+    renderer.apply(Upload::UploadMesh(6, make_quad(x0, x1, -1.0, 1.0, -12.0))); // past zFar (z_shadow = -0.2 -> clamped to 0.0)
+    renderer.apply(Upload::UploadMesh(16, make_quad(x0, x1, 0.0, 1.0, -2.0)));
+
+    // Depth16Unorm comparison shadow map (format 5 = Depth, depth_bits = 16, depth_compare = Some(true)).
+    renderer.apply(Upload::UploadTexture(
+        10,
+        owned::Texture {
+            width: 96,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            dimension: 2,
+            format: 5,
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            render_target: true,
+            depth_bits: 16,
+            samples: 1,
+            depth_compare: Some(true),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        11,
+        owned::Texture {
+            width: 96,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            dimension: 2,
+            format: 0,
+            render_target: true,
+            depth_bits: 24,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        20,
+        owned::Material {
+            shader: "Test/DirectShadowCompare".into(),
+            ..Default::default()
+        },
+    ));
+
+    let ident = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    // OpenGL ortho(-1, 1, -1, 1, near=0, far=10): z_gl = -0.2*z - 1.0 -> Vulkan reversed-Z [1, 0].
+    let shadow_ortho = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, -1.0, 1.0,
+    ];
+    // OpenGL ortho(-1, 1, -1, 1, near=0, far=20) so receivers at z=-10 and z=-12 render into color target.
+    let cam_ortho = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, -1.0, 1.0,
+    ];
+    // unity_WorldToShadow[0] = BuiltinShadowTileTransform(ShadowDepthScale = -0.5) * shadow_ortho:
+    // uv = (0.5*x + 0.5, 0.5*y + 0.5), z_shadow = -0.5 * (-0.2*z - 1.0) + 0.5 = 0.1*z + 1.0.
+    let w2s0 = [
+        0.5f32, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.5, 0.5, 1.0, 1.0,
+    ];
+    let mut w2s = vec![0.0f32; 64];
+    w2s[0..16].copy_from_slice(&w2s0);
+
+    let make_draw = |mesh: u64, pass: i32| {
+        Command::Draw(Draw {
+            mesh,
+            submesh: 0,
+            material: 20,
+            pass,
+            model: ident,
+            color: [1.0; 4],
+            tint: DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            properties: ArenaRange::EMPTY,
+        })
+    };
+
+    let mut batch = CommandBatch::new();
+    batch.push(Command::BeginFrame {
+        screen_width: 96,
+        screen_height: 32,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    // Pass 1: ShadowCaster pass into reversed-Z D16_UNorm shadow map (cleared to 0.0).
+    batch.push(Command::SetTarget {
+        color: 10,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0.0, 0.0, 96.0, 32.0]));
+    batch.push(Command::Clear {
+        flags: commands::clear::DEPTH,
+        color: [0.0; 4],
+        depth: 1.0,
+        stencil: 0,
+    });
+    batch.push(Command::Camera {
+        view: ident,
+        projection: shadow_ortho,
+        flags: 0,
+        clip_planes: None,
+    });
+    for caster in [13u64, 14, 15, 16] {
+        batch.push(make_draw(caster, 1));
+    }
+
+    // Pass 2: Forward receivers sampling _ShadowMapTexture via comparison sampler.
+    batch.push(Command::Global(
+        PropName::intern("unity_WorldToShadow"),
+        owned::PropertyValue::Array {
+            components: 16,
+            data: w2s.into(),
+        },
+    ));
+    batch.push(Command::Global(
+        PropName::intern("_ShadowMapTexture"),
+        owned::PropertyValue::Texture {
+            handle: 10,
+            st: [1.0, 1.0, 0.0, 0.0],
+        },
+    ));
+    batch.push(Command::SetTarget {
+        color: 11,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0.0, 0.0, 96.0, 32.0]));
+    batch.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.5, 0.0, 0.5, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    batch.push(Command::Camera {
+        view: ident,
+        projection: cam_ortho,
+        flags: 0,
+        clip_planes: None,
+    });
+    for recv in [1u64, 2, 3, 4, 5, 6] {
+        batch.push(make_draw(recv, 0));
+    }
+    batch.push(Command::EndFrame);
+    renderer.execute(batch);
+
+    let px = renderer
+        .read_pixels(11, [0, 0, 96, 32], false)
+        .expect("readback");
+    // Render targets are stored bottom-up (row 0 = y=-1, row 31 = y=+1).
+    let sample = |strip_idx: usize, y_row: usize| {
+        let x = strip_idx * 16 + 8;
+        let o = (y_row * 96 + x) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    };
+
+    assert_eq!(sample(0, 8)[0], 255, "front-half unoccluded must be lit");
+    assert_eq!(sample(1, 8)[0], 255, "back-half unoccluded must be lit");
+    assert_eq!(
+        sample(2, 8)[0],
+        0,
+        "receiver behind caster must be shadowed"
+    );
+    assert_eq!(
+        sample(3, 8)[0],
+        255,
+        "receiver in front of caster must be lit"
+    );
+    assert_eq!(
+        sample(4, 8)[0],
+        255,
+        "unoccluded receiver at zFar (z_shadow=0.0 vs cleared 0.0) must be lit under GL_GEQUAL"
+    );
+    assert_eq!(
+        sample(5, 8)[0],
+        255,
+        "unoccluded receiver past zFar (z_shadow=-0.2 clamped to 0.0) must be lit under GL_GEQUAL"
+    );
+    // Controls: upper half (y in [0, 1], row 24) of strips 4 and 5 has a caster at z_shadow=0.8.
+    assert_eq!(
+        sample(4, 24)[0],
+        0,
+        "occluded receiver at zFar must remain shadowed"
+    );
+    assert_eq!(
+        sample(5, 24)[0],
+        0,
+        "occluded receiver past zFar must remain shadowed"
+    );
+}

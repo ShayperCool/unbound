@@ -61,5 +61,46 @@ namespace Unbound.Tests
             Assert.Same(GraphicsDeviceProfile.OpenGLES3, GraphicsDeviceProfile.Named("OpenGLES3"));
             Assert.Throws<System.ArgumentException>(() => GraphicsDeviceProfile.Named("Direct3D11"));
         }
+
+        [Fact]
+        public void ShadowDepthConventionsStayConsistentWithGpuProjection()
+        {
+            // Vulkan (active on Android Vulkan and Android GLES3 with reversed-Z precompiled
+            // shaders): ShadowDepthScale = -0.5 and ClipDepthSlope = -0.5 match GpuProjection
+            // (near z=-1 -> 1.0, far z=-11 -> 0.0).
+            var vk = GraphicsDeviceProfile.Vulkan;
+            Assert.True(vk.ReversedZ);
+            Assert.Equal(-0.5f, vk.ShadowDepthScale);
+            Assert.Equal(-0.5f, vk.ClipDepthSlope);
+            var vkProj = vk.GpuProjection(s_Ortho, renderIntoTexture: false);
+            var vkShadow = new Matrix4x4(
+                new Vector4(0.5f, 0f, 0f, 0f),
+                new Vector4(0f, 0.5f, 0f, 0f),
+                new Vector4(0f, 0f, vk.ShadowDepthScale, 0f),
+                new Vector4(0.5f, 0.5f, 0.5f, 1f)) * s_Ortho;
+            Vector4 nearPt = new Vector4(0f, 0f, -1f, 1f);
+            Vector4 farPt = new Vector4(0f, 0f, -11f, 1f);
+            Assert.Equal(1f, (vkProj * nearPt).z, 5);
+            Assert.Equal(0f, (vkProj * farPt).z, 5);
+            Assert.Equal(1f, (vkShadow * nearPt).z, 5);
+            Assert.Equal(0f, (vkShadow * farPt).z, 5);
+
+            // Control: non-reversed profiles (OpenGLCore and OpenGLES3) use opposite depth sign
+            // (near -> 0.0, far -> 1.0) and positive ClipDepthSlope, confirming why pairing an
+            // OpenGLES3 managed profile with reversed-Z native shadow passes would invert depth.
+            foreach (var gl in new[] { GraphicsDeviceProfile.OpenGLCore, GraphicsDeviceProfile.OpenGLES3 })
+            {
+                Assert.False(gl.ReversedZ);
+                Assert.Equal(0.5f, gl.ShadowDepthScale);
+                Assert.Equal(1f, gl.ClipDepthSlope);
+                var glShadow = new Matrix4x4(
+                    new Vector4(0.5f, 0f, 0f, 0f),
+                    new Vector4(0f, 0.5f, 0f, 0f),
+                    new Vector4(0f, 0f, gl.ShadowDepthScale, 0f),
+                    new Vector4(0.5f, 0.5f, 0.5f, 1f)) * s_Ortho;
+                Assert.Equal(0f, (glShadow * nearPt).z, 5);
+                Assert.Equal(1f, (glShadow * farPt).z, 5);
+            }
+        }
     }
 }

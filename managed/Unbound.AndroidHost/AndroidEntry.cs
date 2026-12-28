@@ -859,6 +859,10 @@ public static unsafe class AndroidEntry
             if (startPtr != IntPtr.Zero && startLen >= 8)
             {
                 var startCfg = ParseStartPlayerConfigBinary(new ReadOnlySpan<byte>((byte*)startPtr, startLen));
+                // Keep `GraphicsDeviceProfile.Current` pinned to Vulkan (selected in PrepareDomain)
+                // so managed projection, `_ZBufferParams`, and `unity_WorldToShadow` stay aligned
+                // with native reversed-Z conventions and precompiled `shaders.ushader` on both
+                // Vulkan and GLES3 backends; `cfg.GraphicsDevice` records the native backend label.
                 cfg.GraphicsDevice = startCfg.GraphicsDevice;
                 cfg.GraphicsDeviceName = startCfg.GraphicsDeviceName;
                 cfg.GraphicsDeviceVendor = startCfg.GraphicsDeviceVendor;

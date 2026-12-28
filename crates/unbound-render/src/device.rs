@@ -566,6 +566,8 @@ pub fn take_started(device: GraphicsDevice) -> RenderResources {
 /// orientation (see `unbound_compat::Conventions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceConventions {
+    /// The graphics device whose conventions these fields describe.
+    pub device: GraphicsDevice,
     /// The screen's rows are stored top-down (Unity draws it with the projection unflipped);
     /// render textures stay bottom-up (drawn with the projection's y flipped).
     pub screen_top_down: bool,
@@ -615,6 +617,7 @@ impl DeviceConventions {
     pub fn of(device: GraphicsDevice) -> Self {
         let c = device.conventions();
         Self {
+            device,
             screen_top_down: c.uv_starts_at_top,
             reversed_z: c.reversed_z,
             clip_depth_zero_to_one: c.clip_depth_zero_to_one,
