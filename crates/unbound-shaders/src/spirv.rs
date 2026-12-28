@@ -76,6 +76,8 @@ pub(crate) mod op {
     pub(crate) const F_MUL: u32 = 133;
     pub(crate) const F_DIV: u32 = 136;
     pub(crate) const SELECT: u32 = 169;
+    pub(crate) const F_ORD_EQUAL: u32 = 180;
+    pub(crate) const F_ORD_GREATER_THAN: u32 = 186;
     pub(crate) const ATOMIC_LOAD: u32 = 227;
     pub(crate) const ATOMIC_STORE: u32 = 228;
     pub(crate) const ATOMIC_XOR: u32 = 242;

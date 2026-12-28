@@ -71,7 +71,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 117;
+pub const FORMAT_VERSION: u32 = 118;
 
 /// Returns `true` for Unicode whitespace or UTF-8 BOM (`\u{FEFF}`).
 ///

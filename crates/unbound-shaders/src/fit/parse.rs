@@ -607,10 +607,198 @@ fn lower_hlsl_smoothstep(words: &[u32]) -> Result<Vec<u32>> {
     Ok(out.finish())
 }
 
+/// Guards `GLSL.std.450 Pow(x, y)` against non-positive bases (`x <= 0.0`):
+/// `x > 0.0 ? pow(x > 0.0 ? x : 1.0, y) : (y == 0.0 ? 1.0 : 0.0)`.
+///
+/// SPIR-V `GLSL.std.450 Pow`, WGSL `pow`, GLSL `pow`, and MSL `pow` declare `x < 0` and
+/// `(x == 0 && y <= 0)` undefined (commonly producing `NaN`), whereas shaders written for
+/// Unity frequently evaluate expressions such as `pow(dot(N, V), _RimPower)` without clamping
+/// grazing or back-facing dot products. Lowering in SPIR-V keeps the exact `Pow(x, y)` result
+/// for all `x > 0` while returning `0.0` (or `1.0` when `y == 0.0`) for `x <= 0` without ever
+/// passing a non-positive base to `Pow`.
+fn lower_hlsl_pow(words: &[u32]) -> Result<Vec<u32>> {
+    const GLSL_STD_450_POW: u32 = 26;
+
+    let mut glsl_ext_id: Option<u32> = None;
+    let mut existing_bool_ty: Option<u32> = None;
+    let mut float_types: HashMap<u32, u32> = HashMap::new(); // type_id -> bit width
+    let mut vec_types: HashMap<u32, (u32, u32)> = HashMap::new(); // type_id -> (elem_type_id, count)
+    let mut existing_bvec_types: HashMap<u32, u32> = HashMap::new(); // count -> bvec type_id
+    let mut used_types: HashSet<u32> = HashSet::new();
+
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        match parsed.op() {
+            spv_op::EXT_INST_IMPORT if i.len() >= 3 => {
+                if spirv::decode_string(&i[2..]) == "GLSL.std.450" {
+                    glsl_ext_id = Some(i[1]);
+                }
+            }
+            spv_op::TYPE_BOOL if i.len() >= 2 => {
+                existing_bool_ty = Some(i[1]);
+            }
+            spv_op::TYPE_FLOAT if i.len() >= 3 => {
+                float_types.insert(i[1], i[2]);
+            }
+            spv_op::TYPE_VECTOR if i.len() >= 4 => {
+                vec_types.insert(i[1], (i[2], i[3]));
+                if existing_bool_ty == Some(i[2]) {
+                    existing_bvec_types.insert(i[3], i[1]);
+                }
+            }
+            spv_op::EXT_INST
+                if i.len() >= 7 && glsl_ext_id == Some(i[3]) && i[4] == GLSL_STD_450_POW =>
+            {
+                let ty = i[1];
+                let width = float_types.get(&ty).copied().or_else(|| {
+                    vec_types
+                        .get(&ty)
+                        .and_then(|(s, _)| float_types.get(s).copied())
+                });
+                if width == Some(32) {
+                    used_types.insert(ty);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(ext_id) = glsl_ext_id else {
+        return Ok(words.to_vec());
+    };
+    if used_types.is_empty() {
+        return Ok(words.to_vec());
+    }
+
+    let mut out = spirv::ModuleBuilder::from_header(words, 64)?;
+    let (bool_ty, emit_bool_ty) = match existing_bool_ty {
+        Some(id) => (id, false),
+        None => (out.fresh_id(), true),
+    };
+
+    let mut scalar_consts: HashMap<u32, [u32; 2]> = HashMap::new();
+    let mut type_consts: HashMap<u32, [u32; 2]> = HashMap::new();
+    let mut cond_types: HashMap<u32, u32> = HashMap::new();
+    let mut missing_bvecs: Vec<(u32, u32)> = Vec::new(); // (count, bvec_id)
+    let mut bvec_by_count: HashMap<u32, u32> = existing_bvec_types;
+
+    let mut sorted_types: Vec<u32> = used_types.into_iter().collect();
+    sorted_types.sort_unstable();
+    for ty in sorted_types {
+        if let Some(&(scalar_ty, count)) = vec_types.get(&ty) {
+            let _ = *scalar_consts
+                .entry(scalar_ty)
+                .or_insert_with(|| [out.fresh_id(), out.fresh_id()]);
+            type_consts.insert(ty, [out.fresh_id(), out.fresh_id()]);
+            let bvec_id = *bvec_by_count.entry(count).or_insert_with(|| {
+                let id = out.fresh_id();
+                missing_bvecs.push((count, id));
+                id
+            });
+            cond_types.insert(ty, bvec_id);
+        } else {
+            let ids = *scalar_consts
+                .entry(ty)
+                .or_insert_with(|| [out.fresh_id(), out.fresh_id()]);
+            type_consts.insert(ty, ids);
+            cond_types.insert(ty, bool_ty);
+        }
+    }
+
+    let mut emitted_bool_section = false;
+    let mut emitted_scalars: HashSet<u32> = HashSet::new();
+    for parsed in spirv::iter_instructions(words)? {
+        let parsed = parsed?;
+        let i = parsed.slice();
+        let op = parsed.op();
+        if !emit_bool_ty
+            && !emitted_bool_section
+            && op == spv_op::TYPE_BOOL
+            && i.len() >= 2
+            && i[1] == bool_ty
+        {
+            out.push_raw(i);
+            for &(count, bvec_id) in &missing_bvecs {
+                out.push_op(spv_op::TYPE_VECTOR, &[bvec_id, bool_ty, count]);
+            }
+            emitted_bool_section = true;
+            continue;
+        }
+        if emit_bool_ty && !emitted_bool_section && op == spv_op::TYPE_FLOAT {
+            out.push_op(spv_op::TYPE_BOOL, &[bool_ty]);
+            for &(count, bvec_id) in &missing_bvecs {
+                out.push_op(spv_op::TYPE_VECTOR, &[bvec_id, bool_ty, count]);
+            }
+            emitted_bool_section = true;
+        }
+        if op == spv_op::TYPE_FLOAT
+            && i.len() >= 3
+            && let Some(&[c0, c1]) = scalar_consts.get(&i[1])
+            && emitted_scalars.insert(i[1])
+        {
+            out.push_raw(i);
+            let ty = i[1];
+            out.push_op(spv_op::CONSTANT, &[ty, c0, 0.0f32.to_bits()]);
+            out.push_op(spv_op::CONSTANT, &[ty, c1, 1.0f32.to_bits()]);
+            continue;
+        }
+        if op == spv_op::TYPE_VECTOR
+            && i.len() >= 4
+            && let Some(&[v0, v1]) = type_consts.get(&i[1])
+            && let Some(&(scalar_ty, count)) = vec_types.get(&i[1])
+            && let Some(&[s0, s1]) = scalar_consts.get(&scalar_ty)
+        {
+            out.push_raw(i);
+            let ty = i[1];
+            let count = count as usize;
+            let mut ops = Vec::with_capacity(2 + count);
+            for (vid, sid) in [(v0, s0), (v1, s1)] {
+                ops.clear();
+                ops.push(ty);
+                ops.push(vid);
+                ops.extend(std::iter::repeat_n(sid, count));
+                out.push_op(spv_op::CONSTANT_COMPOSITE, &ops);
+            }
+            continue;
+        }
+        if op == spv_op::EXT_INST
+            && i.len() >= 7
+            && i[3] == ext_id
+            && i[4] == GLSL_STD_450_POW
+            && let Some(&[c0, c1]) = type_consts.get(&i[1])
+            && let Some(&cond_ty) = cond_types.get(&i[1])
+        {
+            let ty = i[1];
+            let res = i[2];
+            let x = i[5];
+            let y = i[6];
+            let pos = out.fresh_id();
+            let safe_x = out.fresh_id();
+            let p = out.fresh_id();
+            let y_zero = out.fresh_id();
+            let fallback = out.fresh_id();
+            out.push_op(spv_op::F_ORD_GREATER_THAN, &[cond_ty, pos, x, c0]);
+            out.push_op(spv_op::SELECT, &[ty, safe_x, pos, x, c1]);
+            out.push_op(
+                spv_op::EXT_INST,
+                &[ty, p, ext_id, GLSL_STD_450_POW, safe_x, y],
+            );
+            out.push_op(spv_op::F_ORD_EQUAL, &[cond_ty, y_zero, y, c0]);
+            out.push_op(spv_op::SELECT, &[ty, fallback, y_zero, c1, c0]);
+            out.push_op(spv_op::SELECT, &[ty, res, pos, p, fallback]);
+            continue;
+        }
+        out.push_raw(i);
+    }
+    Ok(out.finish())
+}
+
 pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
     let switched = strip_redundant_switch_default_cases(words)?;
     let smoothed = lower_hlsl_smoothstep(&switched)?;
-    let widened = widen_image_writes(&smoothed)?;
+    let powered = lower_hlsl_pow(&smoothed)?;
+    let widened = widen_image_writes(&powered)?;
     let atomic_lowered = lower_atomic_vectors(&widened)?;
     let fitted = image_coordinate_vectors(&pack_storage_vectors(&atomic_lowered)?)?;
     let words = runtime_nans(&fitted)?;

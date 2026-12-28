@@ -640,3 +640,121 @@ float4 frag() : SV_Target {
         "emitted WGSL must parse back cleanly:\n{wgsl}"
     );
 }
+
+#[test]
+fn lowers_hlsl_pow_with_non_positive_base_guard_scalar_and_vector() {
+    let spv = fragment_spirv(
+        r#"
+cbuffer Params {
+    float _Base;
+    float _Exp;
+    float3 _VecBase;
+    float3 _VecExp;
+};
+float4 frag() : SV_Target {
+    float s = pow(_Base, _Exp);
+    float3 v = pow(_VecBase, _VecExp);
+    return float4(v, s);
+}
+"#,
+    );
+    let module = parse(&spv, ClipSpace::Renderer).expect("lowered pow must parse");
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all() - naga::valid::ValidationFlags::BINDINGS,
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .expect("lowered pow must validate");
+    let wgsl =
+        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+            .expect("lowered pow must emit WGSL");
+    assert!(
+        wgsl.contains("pow("),
+        "lowered pow must still call pow() for positive bases:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("select("),
+        "lowered pow must guard non-positive bases with select():\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("> 0f") || wgsl.contains("> 0.0") || wgsl.contains("> vec3<f32>(0"),
+        "lowered pow must test base > 0 before calling pow():\n{wgsl}"
+    );
+    assert!(
+        naga::front::wgsl::parse_str(&wgsl).is_ok(),
+        "emitted WGSL must parse back cleanly:\n{wgsl}"
+    );
+
+    // Also verify GLSL ES 3.00 emission succeeds for both scalar and vector guarded pow().
+    let mut glsl = String::new();
+    let glsl_opts = naga::back::glsl::Options {
+        version: naga::back::glsl::Version::Embedded {
+            version: 300,
+            is_webgl: false,
+        },
+        ..Default::default()
+    };
+    let ep_name = module.entry_points[0].name.clone();
+    let pipe_opts = naga::back::glsl::PipelineOptions {
+        shader_stage: naga::ShaderStage::Fragment,
+        entry_point: ep_name,
+        multiview: None,
+    };
+    let mut writer = naga::back::glsl::Writer::new(
+        &mut glsl,
+        &module,
+        &info,
+        &glsl_opts,
+        &pipe_opts,
+        naga::proc::BoundsCheckPolicies::default(),
+    )
+    .expect("GLSL ES 3.00 writer must initialize for lowered pow");
+    writer
+        .write()
+        .expect("GLSL ES 3.00 emission must succeed for lowered pow");
+    assert!(
+        glsl.contains("pow("),
+        "GLSL ES 3.00 output must preserve pow() for positive bases:\n{glsl}"
+    );
+    assert!(
+        glsl.contains("mix(") || glsl.contains('?'),
+        "GLSL ES 3.00 output must guard non-positive bases:\n{glsl}"
+    );
+}
+
+#[test]
+fn lowers_hlsl_pow_reusing_existing_bool_and_bvec_types() {
+    // Control: shader that already declares bool and bool3 (bvec3) must not duplicate
+    // OpTypeBool or OpTypeVector(bool, 3) when lowering pow().
+    let spv = fragment_spirv(
+        r#"
+cbuffer Params {
+    float3 _A;
+    float3 _B;
+    float _S;
+};
+float4 frag() : SV_Target {
+    bool3 mask = _A > _B;
+    bool flag = _S > 0.5;
+    float3 v = mask ? pow(_A, _B) : float3(0.0, 0.0, 0.0);
+    float s = flag ? pow(_S, 2.0) : 0.0;
+    return float4(v, s);
+}
+"#,
+    );
+    let module =
+        parse(&spv, ClipSpace::Renderer).expect("lowered pow with existing bools must parse");
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all() - naga::valid::ValidationFlags::BINDINGS,
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .expect("lowered pow with existing bools must validate");
+    let wgsl =
+        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+            .expect("WGSL emission must succeed");
+    assert!(
+        naga::front::wgsl::parse_str(&wgsl).is_ok(),
+        "emitted WGSL must parse back cleanly:\n{wgsl}"
+    );
+}
