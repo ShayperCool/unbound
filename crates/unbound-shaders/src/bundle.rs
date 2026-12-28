@@ -1398,7 +1398,7 @@ pub struct PrecompiledShaderIndex {
     shader_guid_by_name: HashMap<String, String>,
     shader_name_by_guid: HashMap<String, String>,
     shader_sources_by_name: HashMap<String, String>,
-    program_pragmas: Mutex<HashMap<(String, Option<String>), Arc<Pragmas>>>,
+    program_pragmas: Mutex<HashMap<String, Arc<Pragmas>>>,
     warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
 }
 
@@ -1785,12 +1785,13 @@ impl PrecompiledShaderIndex {
     }
 
     fn pragmas_for_program(&self, program_key: &str, program: &Program) -> Arc<Pragmas> {
-        let cache_key = (program_key.to_string(), program.light_mode.clone());
+        // `program_key` from `lookup_key_for_program` already embeds `:{light_mode}` via
+        // `qualify_program_key`, so keying by `String` avoids allocating on cache hits.
         if let Some(cached) = self
             .program_pragmas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
+            .get(program_key)
             .cloned()
         {
             return cached;
@@ -1799,7 +1800,7 @@ impl PrecompiledShaderIndex {
         self.program_pragmas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(cache_key)
+            .entry(program_key.to_string())
             .or_insert_with(|| parsed.clone())
             .clone()
     }
@@ -2226,60 +2227,18 @@ pub fn normalize_compute_file_key(file: &str) -> String {
 /// Extracts uncommented `#pragma ...` directives from raw or stripped ShaderLab program code
 /// without requiring filesystem include resolution.
 fn scan_source_pragmas(source: &str) -> Vec<preprocess::Pragma> {
-    let is_ws = crate::is_ws_or_bom;
     let mut out = Vec::new();
-    let mut in_block_comment = false;
-    let mut push_if_pragma = |text: &str| {
-        let trimmed = text.trim_matches(is_ws);
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let rest = rest.trim_start_matches(is_ws);
-            if let Some(after) = rest.strip_prefix("pragma")
-                && (after.is_empty() || after.starts_with(is_ws))
-            {
-                let words: Vec<String> = after.split_whitespace().map(str::to_string).collect();
-                if !words.is_empty() {
-                    out.push(preprocess::Pragma { words });
-                }
-            }
+    crate::shaderlab::for_each_pragma_line(source, |line| {
+        let rest = line
+            .strip_prefix('#')
+            .map(|r| r.trim_start_matches(crate::is_ws_or_bom))
+            .and_then(|r| r.strip_prefix("pragma"))
+            .unwrap_or("");
+        let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+        if !words.is_empty() {
+            out.push(preprocess::Pragma { words });
         }
-    };
-    for line in source.lines() {
-        let mut s = line;
-        if in_block_comment {
-            if let Some(end) = s.find("*/") {
-                in_block_comment = false;
-                s = &s[end + 2..];
-            } else {
-                continue;
-            }
-        }
-        let line_comment = s.find("//");
-        let block_start = s.find("/*");
-        if let Some(lc) = line_comment
-            && block_start.is_none_or(|bs| lc < bs)
-        {
-            s = &s[..lc];
-        } else if let Some(start) = block_start {
-            if let Some(end) = s[start + 2..].find("*/") {
-                let before = s[..start].trim_matches(is_ws);
-                let after = s[start + 2 + end + 2..]
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(is_ws);
-                if before.starts_with('#') || after.starts_with('#') {
-                    let combined = format!("{before} {after}");
-                    push_if_pragma(&combined);
-                }
-                continue;
-            } else {
-                in_block_comment = true;
-                s = &s[..start];
-            }
-        }
-        let code_part = s.split("//").next().unwrap_or("");
-        push_if_pragma(code_part);
-    }
+    });
     out
 }
 
@@ -5233,5 +5192,30 @@ mod tests {
             assert_eq!(idx.resident_variant_count(), 0);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn scan_source_pragmas_handles_multiple_and_multiline_block_comments() {
+        let src = "\
+/* lead */ #pragma multi_compile _ FOO /* trailing */
+/* inline */ float x; /* open multiline
+#pragma multi_compile BAD_INSIDE_BLOCK_COMMENT
+*/ #pragma/*sep*/multi_compile _ BAR // /* not a block comment
+#pragma multi_compile _ BAZ
+#pragma_not_a_directive IGNORED
+";
+        let pragmas = scan_source_pragmas(src);
+        let words: Vec<Vec<&str>> = pragmas
+            .iter()
+            .map(|p| p.words.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                vec!["multi_compile", "_", "FOO"],
+                vec!["multi_compile", "_", "BAR"],
+                vec!["multi_compile", "_", "BAZ"],
+            ]
+        );
     }
 }

@@ -96,6 +96,7 @@ impl Surface {
         };
         // `alpha`/`alpha:auto` is premultiplied for physically based lighting.
         let pbs = matches!(model.as_str(), "Standard" | "StandardSpecular");
+        let pf = crate::keywords::SurfacePragmaFlags::from_options(options);
         let mut s = Surface {
             surf: surf.clone(),
             model: model.clone(),
@@ -105,16 +106,16 @@ impl Surface {
             alpha: Alpha::Opaque,
             alpha_test: None,
             keep_alpha: false,
-            fog: true,
+            fog: pf.fog,
             ambient: true,
-            vertex_lights: true,
+            vertex_lights: pf.vertex_lights,
             half_as_view: false,
-            full_forward_shadows: false,
-            shadows: true,
-            shadowmask: true,
-            dir_lightmap: true,
-            lightmap: true,
-            dyn_lightmap: true,
+            full_forward_shadows: pf.full_forward_shadows,
+            shadows: pf.shadows,
+            shadowmask: pf.shadowmask,
+            dir_lightmap: pf.dir_lightmap,
+            lightmap: pf.lightmap,
+            dyn_lightmap: pf.dyn_lightmap,
         };
         for option in options {
             let (name, value) = match option.split_once(':') {
@@ -148,24 +149,13 @@ impl Surface {
                 ("finalgbuffer", _) => {
                     bail!("#pragma surface {option}: missing finalgbuffer function name")
                 }
-                ("nofog", None) => s.fog = false,
                 ("noambient", None) => s.ambient = false,
-                ("novertexlights", None) => s.vertex_lights = false,
                 ("halfasview", None) => s.half_as_view = true,
-                ("fullforwardshadows", None) => s.full_forward_shadows = true,
-                ("noshadow", None) => s.shadows = false,
-                ("noshadowmask", None) => s.shadowmask = false,
-                ("nodirlightmap", None) => s.dir_lightmap = false,
-                ("nolightmap", None) => {
-                    s.lightmap = false;
-                    s.dyn_lightmap = false;
-                    s.dir_lightmap = false;
-                }
-                ("nodynlightmap", None) => s.dyn_lightmap = false,
                 ("tessellate", _) => {
                     bail!("#pragma surface {option}: surface shader tessellation is not supported")
                 }
-                // Deferred, meta, and other options without separate generated pass code here.
+                // Deferred, meta, pragma flags already parsed by `SurfacePragmaFlags::from_options`,
+                // and other options without separate generated pass code here.
                 _ => {}
             }
         }

@@ -203,63 +203,72 @@ pub(super) fn strip_blocks(source: &str) -> (String, Vec<Block>) {
     (out, blocks)
 }
 
+/// Visits every uncommented `#pragma ...` line in `code` (trimmed of whitespace/BOM, with all
+/// `/* ... */` block comments and `//` line comments stripped, separating tokens around inline
+/// block comments with a single space).
+pub(crate) fn for_each_pragma_line(code: &str, mut visit: impl FnMut(&str)) {
+    let is_ws = crate::is_ws_or_bom;
+    let mut in_block_comment = false;
+    let mut cleaned = String::new();
+    for line in code.lines() {
+        cleaned.clear();
+        let mut s = line;
+        while !s.is_empty() {
+            if in_block_comment {
+                if let Some(end) = s.find("*/") {
+                    in_block_comment = false;
+                    if !cleaned.is_empty() && !cleaned.ends_with(is_ws) {
+                        cleaned.push(' ');
+                    }
+                    s = &s[end + 2..];
+                } else {
+                    s = "";
+                }
+                continue;
+            }
+            let lc = s.find("//");
+            let bs = s.find("/*");
+            match (lc, bs) {
+                (Some(l), Some(b)) if l < b => {
+                    cleaned.push_str(&s[..l]);
+                    break;
+                }
+                (Some(l), None) => {
+                    cleaned.push_str(&s[..l]);
+                    break;
+                }
+                (_, Some(b)) => {
+                    cleaned.push_str(&s[..b]);
+                    in_block_comment = true;
+                    s = &s[b + 2..];
+                }
+                (None, None) => {
+                    cleaned.push_str(s);
+                    break;
+                }
+            }
+        }
+        let trimmed = cleaned.trim_matches(is_ws);
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim_start_matches(is_ws);
+            if let Some(after) = rest.strip_prefix("pragma")
+                && (after.is_empty() || after.starts_with(is_ws))
+            {
+                visit(trimmed);
+            }
+        }
+    }
+}
+
 /// Keeps only uncommented `#pragma` lines from a program block so stripped ShaderLab files
 /// preserve `#pragma surface`, `#pragma only_renderers`, `#pragma exclude_renderers`, and
 /// stage pragmas without carrying full HLSL bodies on mobile.
 fn pragma_lines_only(code: &str) -> String {
-    let is_ws_or_bom = crate::is_ws_or_bom;
     let mut kept = String::new();
-    let mut in_block_comment = false;
-    for line in code.lines() {
-        let mut s = line;
-        if in_block_comment {
-            if let Some(end) = s.find("*/") {
-                in_block_comment = false;
-                s = &s[end + 2..];
-            } else {
-                continue;
-            }
-        }
-        // Strip `//` line comments before inspecting `/*` when `//` occurs earlier on the line,
-        // so a comment like `// /*` does not enter block-comment mode and drop later pragmas.
-        let line_comment = s.find("//");
-        let block_start = s.find("/*");
-        if let Some(lc) = line_comment
-            && block_start.is_none_or(|bs| lc < bs)
-        {
-            s = &s[..lc];
-        } else if let Some(start) = block_start {
-            if let Some(end) = s[start + 2..].find("*/") {
-                let before = s[..start].trim_matches(is_ws_or_bom);
-                let after = s[start + 2 + end + 2..]
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(is_ws_or_bom);
-                if before.starts_with('#') || after.starts_with('#') {
-                    let combined = format!("{before} {after}");
-                    if let Some(rest) = combined.trim_start_matches(is_ws_or_bom).strip_prefix('#')
-                        && rest.trim_start_matches(is_ws_or_bom).starts_with("pragma")
-                    {
-                        kept.push_str(combined.trim_matches(is_ws_or_bom));
-                        kept.push('\n');
-                    }
-                }
-                continue;
-            } else {
-                in_block_comment = true;
-                s = &s[..start];
-            }
-        }
-        let code_part = s.split("//").next().unwrap_or("");
-        let trimmed = code_part.trim_matches(is_ws_or_bom);
-        if let Some(rest) = trimmed.strip_prefix('#')
-            && rest.trim_start_matches(is_ws_or_bom).starts_with("pragma")
-        {
-            kept.push_str(trimmed);
-            kept.push('\n');
-        }
-    }
+    for_each_pragma_line(code, |line| {
+        kept.push_str(line);
+        kept.push('\n');
+    });
     kept
 }
 

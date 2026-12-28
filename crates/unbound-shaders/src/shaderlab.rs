@@ -18,7 +18,7 @@ pub use index::{
     GENERATED_SHADERS, ShaderIndex, content_key, generated_base, generated_shaders_in,
     is_generated_shaders_of,
 };
-pub(crate) use lexer::strip_shaderlab_for_bundle;
+pub(crate) use lexer::{for_each_pragma_line, strip_shaderlab_for_bundle};
 pub use selection::{Selection, pass_dropped_by_excluded_siblings, runs_under};
 pub use types::{
     FixedStates, LightMode, MAX_TARGETS, PassInfo, PassProgram, ProgramStage, PropertyDefault,
