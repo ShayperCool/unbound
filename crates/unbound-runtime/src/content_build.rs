@@ -4977,9 +4977,16 @@ mod tests {
             repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr");
         let src_meta =
             repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr.meta");
-        if !src_exr.is_file() || !src_meta.is_file() {
-            return;
-        }
+        assert!(
+            src_exr.is_file(),
+            "fixture cubemap missing: {}",
+            src_exr.display()
+        );
+        assert!(
+            src_meta.is_file(),
+            "fixture meta missing: {}",
+            src_meta.display()
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "unbound_custom_rp_cubemap_test_{}",
