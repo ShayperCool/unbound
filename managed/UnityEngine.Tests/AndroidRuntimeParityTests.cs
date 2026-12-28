@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Xml.Linq;
+using Unbound.AndroidHost;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -205,6 +206,248 @@ namespace UnityEngine.Tests
             {
                 osField?.SetValue(null, prevOs);
                 modelField?.SetValue(null, prevModel);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
+        public void AndroidProcessorFrequency_OverridesSystemInfoWithoutStubWarning()
+        {
+            static int StubHits(string member)
+            {
+                foreach (var hit in Unbound.Runtime.Stubs.HitReport())
+                    if (hit.Key == member) return hit.Value;
+                return 0;
+            }
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            int prevFreq = MachineIdentity.AndroidProcessorFrequencyMHz;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                Unbound.Runtime.Stubs.Forget("SystemInfo.processorFrequency");
+                int ignoredBefore = StubHits("SystemInfo.processorFrequency");
+
+                MachineIdentity.SetAndroidProcessorFrequency(3187);
+                Assert.Equal(3187, SystemInfo.processorFrequency);
+                Assert.Equal(3187, UnityEngine.Device.SystemInfo.processorFrequency);
+                Assert.Equal(ignoredBefore, StubHits("SystemInfo.processorFrequency"));
+
+                // Control: when not running as Android player, Android processor frequency override does not apply.
+                ProjectInfo.IsAndroidPlayer = false;
+                MachineIdentity.SetAndroidProcessorFrequency(0);
+                int hostBaseline = SystemInfo.processorFrequency;
+                int sentinel = hostBaseline == 9876 ? 9877 : 9876;
+                MachineIdentity.SetAndroidProcessorFrequency(sentinel);
+                Assert.Equal(hostBaseline, SystemInfo.processorFrequency);
+                Assert.NotEqual(sentinel, SystemInfo.processorFrequency);
+
+                // Non-positive frequency clears the Android override.
+                MachineIdentity.SetAndroidProcessorFrequency(-100);
+                Assert.Equal(0, MachineIdentity.AndroidProcessorFrequencyMHz);
+                MachineIdentity.SetAndroidProcessorFrequency(0);
+                Assert.Equal(0, MachineIdentity.AndroidProcessorFrequencyMHz);
+            }
+            finally
+            {
+                MachineIdentity.SetAndroidProcessorFrequency(prevFreq);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
+        public void CpuFreqAndProcCpuInfoParsers_HandleBigLittleEmulatorsAndMalformedInput()
+        {
+            Assert.Equal(1804, MachineIdentity.ParseCpuFreqKhzToMhz("1804800\n"));
+            Assert.Equal(3187, MachineIdentity.ParseCpuFreqKhzToMhz("  3187200  "));
+            Assert.Equal(1, MachineIdentity.ParseCpuFreqKhzToMhz("1000"));
+            Assert.Equal(0, MachineIdentity.ParseCpuFreqKhzToMhz("999"));
+            Assert.Equal(0, MachineIdentity.ParseCpuFreqKhzToMhz("0"));
+            Assert.Equal(0, MachineIdentity.ParseCpuFreqKhzToMhz("-2400000"));
+            Assert.Equal(0, MachineIdentity.ParseCpuFreqKhzToMhz("garbage"));
+            Assert.Equal(0, MachineIdentity.ParseCpuFreqKhzToMhz(""));
+            Assert.Equal(int.MaxValue, MachineIdentity.ParseCpuFreqKhzToMhz("9999999999999999"));
+
+            const string x86CpuInfo =
+                "processor\t: 0\n" +
+                "cpu MHz\t\t: 2100.500\n" +
+                "bogomips\t: 4200.00\n\n" +
+                "processor\t: 1\n" +
+                "cpu MHz\t\t: 2850.750\n" +
+                "bogomips\t: 4200.00\n";
+            Assert.Equal(2850, MachineIdentity.ParseProcCpuInfoFrequencyMHz(x86CpuInfo));
+
+            const string arm64CpuInfo =
+                "processor\t: 0\n" +
+                "BogoMIPS\t: 48.00\n" +
+                "processor\t: 1\n" +
+                "BogoMIPS\t: 125.90\n";
+            Assert.Equal(125, MachineIdentity.ParseProcCpuInfoFrequencyMHz(arm64CpuInfo));
+
+            const string malformedCpuInfo =
+                "cpu MHz : NaN\n" +
+                "cpu MHz : Infinity\n" +
+                "cpu MHz : -100\n" +
+                "cpu MHz : 0.4\n" +
+                "BogoMIPS : invalid\n";
+            Assert.Equal(0, MachineIdentity.ParseProcCpuInfoFrequencyMHz(malformedCpuInfo));
+            Assert.Equal(0, MachineIdentity.ParseProcCpuInfoFrequencyMHz(""));
+
+            string root = Path.Combine(Path.GetTempPath(), $"unbound_managed_cpufreq_{Guid.NewGuid():N}");
+            try
+            {
+                // 1. big.LITTLE sysfs layout: takes peak frequency across clusters and ignores non-numeric dirs.
+                string bigLittle = Path.Combine(root, "big_little");
+                foreach (var (idx, khz) in new[] { (0, "1804800\n"), (4, "2419200\n"), (7, "3187200\n") })
+                {
+                    string cpufreq = Path.Combine(bigLittle, $"cpu{idx}", "cpufreq");
+                    Directory.CreateDirectory(cpufreq);
+                    File.WriteAllText(Path.Combine(cpufreq, "cpuinfo_max_freq"), khz);
+                }
+                string ignoredDir = Path.Combine(bigLittle, "cpuidle", "cpufreq");
+                Directory.CreateDirectory(ignoredDir);
+                File.WriteAllText(Path.Combine(ignoredDir, "cpuinfo_max_freq"), "9999000\n");
+
+                string cpuinfoX86 = Path.Combine(root, "cpuinfo_x86");
+                File.WriteAllText(cpuinfoX86, "cpu MHz\t: 1600.0\n");
+                Assert.Equal(3187, MachineIdentity.ReadCpuMaxFrequencyMHz(bigLittle, cpuinfoX86));
+
+                // 2. cpu0 lacks cpufreq, cpu2 only has scaling_max_freq -> reads cpu2.
+                string partial = Path.Combine(root, "partial");
+                Directory.CreateDirectory(Path.Combine(partial, "cpu0"));
+                Directory.CreateDirectory(Path.Combine(partial, "cpu2", "cpufreq"));
+                File.WriteAllText(Path.Combine(partial, "cpu2", "cpufreq", "scaling_max_freq"), "2208000\n");
+                Assert.Equal(2208, MachineIdentity.ReadCpuMaxFrequencyMHz(partial, cpuinfoX86));
+
+                // 3. Policy-only layout (`cpufreq/policy0`, `cpufreq/policy4`).
+                string policyOnly = Path.Combine(root, "policy_only");
+                Directory.CreateDirectory(Path.Combine(policyOnly, "cpufreq", "policy0"));
+                Directory.CreateDirectory(Path.Combine(policyOnly, "cpufreq", "policy4"));
+                File.WriteAllText(Path.Combine(policyOnly, "cpufreq", "policy0", "cpuinfo_max_freq"), "1800000\n");
+                File.WriteAllText(Path.Combine(policyOnly, "cpufreq", "policy4", "scaling_max_freq"), "2600000\n");
+                Assert.Equal(2600, MachineIdentity.ReadCpuMaxFrequencyMHz(policyOnly, cpuinfoX86));
+
+                // 3b. Partially-offline big.LITTLE cluster: online cpu0 is 1800 MHz, offline big cluster
+                // still exposes cpufreq/policy4 at 3100 MHz -> max across both wins.
+                string hybrid = Path.Combine(root, "hybrid_policy");
+                Directory.CreateDirectory(Path.Combine(hybrid, "cpu0", "cpufreq"));
+                Directory.CreateDirectory(Path.Combine(hybrid, "cpufreq", "policy4"));
+                File.WriteAllText(Path.Combine(hybrid, "cpu0", "cpufreq", "cpuinfo_max_freq"), "1800000\n");
+                File.WriteAllText(Path.Combine(hybrid, "cpufreq", "policy4", "cpuinfo_max_freq"), "3100000\n");
+                Assert.Equal(3100, MachineIdentity.ReadCpuMaxFrequencyMHz(hybrid, cpuinfoX86));
+
+                // 4. Emulator without cpufreq -> falls back to `/proc/cpuinfo` `cpu MHz`.
+                string emptySys = Path.Combine(root, "empty_sys");
+                Directory.CreateDirectory(emptySys);
+                Assert.Equal(1600, MachineIdentity.ReadCpuMaxFrequencyMHz(emptySys, cpuinfoX86));
+
+                // 5. ARM64 emulator without cpufreq or `cpu MHz` -> falls back to `BogoMIPS`.
+                string cpuinfoArm = Path.Combine(root, "cpuinfo_arm");
+                File.WriteAllText(cpuinfoArm, "processor\t: 0\nBogoMIPS\t: 48.00\n");
+                Assert.Equal(48, MachineIdentity.ReadCpuMaxFrequencyMHz(emptySys, cpuinfoArm));
+
+                // 6. Missing paths -> returns 0 cleanly.
+                Assert.Equal(0, MachineIdentity.ReadCpuMaxFrequencyMHz(
+                    Path.Combine(root, "missing_sys"),
+                    Path.Combine(root, "missing_cpuinfo")));
+            }
+            finally
+            {
+                if (Directory.Exists(root))
+                    Directory.Delete(root, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void AndroidBootConfigV7_PopulatesSystemMemoryLocaleAndProcessorFrequency()
+        {
+            static byte[] BuildBootConfig(uint version, int systemMemoryMb = 0, string locale = null, int processorFreqMhz = 0)
+            {
+                using var ms = new MemoryStream();
+                using var w = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+
+                void WriteStr(string s)
+                {
+                    var b = System.Text.Encoding.UTF8.GetBytes(s);
+                    w.Write((uint)b.Length);
+                    w.Write(b);
+                }
+
+                w.Write((byte)'U'); w.Write((byte)'B'); w.Write((byte)'C'); w.Write((byte)'1');
+                w.Write(version);
+                WriteStr(""); WriteStr(""); WriteStr(""); // DataDir, ManagedDir, FacadeDir
+                WriteStr("Demo"); WriteStr("Co"); WriteStr("com.co.demo"); WriteStr("1.0");
+                WriteStr(TestRelease.Measured);
+                WriteStr("Android OS 15 / API-35");
+                WriteStr("Generic Handheld");
+                WriteStr("Assets/Main.unity");
+                w.Write(0.02f); w.Write(0.33333334f); w.Write(1.0f);
+                w.Write(0); w.Write(0);
+                w.Write(0f); w.Write(0f); w.Write(1f);
+                w.Write((byte)0); w.Write((byte)0); w.Write((byte)0);
+                for (int i = 0; i < 7; i++) w.Write(0u); // Tags..Builtins
+                w.Write((byte)1); w.Write(0u); // HasFeatures + Features
+                w.Write(0u); w.Write(0u); w.Write(0u); // InputAxes, ShaderGuids, ShaderHeaders
+                w.Write((byte)0); w.Write(0u); // HasRuntimeInitializerManifest + RuntimeInitializers
+                if (version >= 2) w.Write(0u); // FacadeNames
+                if (version >= 3) w.Write(0u); // ShaderDefines
+                if (version >= 4) w.Write(0); // ActiveInputHandler
+                if (version >= 5) WriteStr(""); // CloudProjectId
+                if (version >= 6) w.Write(systemMemoryMb);
+                if (version >= 7)
+                {
+                    WriteStr(locale ?? "");
+                    w.Write(processorFreqMhz);
+                }
+                w.Flush();
+                return ms.ToArray();
+            }
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            int prevMem = MachineIdentity.AndroidSystemMemoryMb;
+            string prevLocale = SystemLocale.AndroidLocale;
+            int prevFreq = MachineIdentity.AndroidProcessorFrequencyMHz;
+            var osField = typeof(MachineIdentity).GetField("s_AndroidOperatingSystem",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            var modelField = typeof(MachineIdentity).GetField("s_AndroidDeviceModel",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            var prevOs = osField?.GetValue(null);
+            var prevModel = modelField?.GetValue(null);
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                var v7 = AndroidEntry.ParseBootConfigBinary(BuildBootConfig(7, 3922, "en-US", 2995));
+                Assert.Equal(3922, v7.SystemMemoryMb);
+                Assert.Equal("en-US", v7.SystemLocale);
+                Assert.Equal(2995, v7.ProcessorFrequencyMHz);
+
+                AndroidEntry.ApplyAndroidDeviceIdentity(v7);
+                Assert.Equal(3922, SystemInfo.systemMemorySize);
+                Assert.Equal(SystemLanguage.English, Application.systemLanguage);
+                Assert.Equal(2995, SystemInfo.processorFrequency);
+
+                // Backwards compatibility: v6 decodes SystemMemoryMb with empty locale and 0 frequency.
+                var v6 = AndroidEntry.ParseBootConfigBinary(BuildBootConfig(6, 4096));
+                Assert.Equal(4096, v6.SystemMemoryMb);
+                Assert.Equal("", v6.SystemLocale);
+                Assert.Equal(0, v6.ProcessorFrequencyMHz);
+
+                // Backwards compatibility: v5 decodes cleanly with 0 memory, empty locale, and 0 frequency.
+                var v5 = AndroidEntry.ParseBootConfigBinary(BuildBootConfig(5));
+                Assert.Equal(0, v5.SystemMemoryMb);
+                Assert.Equal("", v5.SystemLocale);
+                Assert.Equal(0, v5.ProcessorFrequencyMHz);
+
+                // Unsupported future version throws InvalidDataException.
+                Assert.Throws<InvalidDataException>(() => AndroidEntry.ParseBootConfigBinary(BuildBootConfig(8)));
+            }
+            finally
+            {
+                osField?.SetValue(null, prevOs);
+                modelField?.SetValue(null, prevModel);
+                MachineIdentity.SetAndroidSystemMemoryMb(prevMem);
+                MachineIdentity.SetAndroidProcessorFrequency(prevFreq);
+                SystemLocale.SetAndroidLocale(prevLocale);
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
             }
         }

@@ -8,14 +8,29 @@ namespace UnityEngine.Tests
     public class SystemLocaleTests
     {
         [Theory]
+        [InlineData("en-US", SystemLanguage.English)]
+        [InlineData("ru-RU", SystemLanguage.Russian)]
+        [InlineData("ja-JP", SystemLanguage.Japanese)]
         [InlineData("ja_JP.UTF-8", SystemLanguage.Japanese)]
         [InlineData("zh_CN.UTF-8", SystemLanguage.ChineseSimplified)]
+        [InlineData("zh-Hans-CN", SystemLanguage.ChineseSimplified)]
+        [InlineData("zh-Hans-HK", SystemLanguage.ChineseSimplified)]
+        [InlineData("zh-CN-x-tw", SystemLanguage.ChineseSimplified)]
         [InlineData("zh_TW.UTF-8", SystemLanguage.ChineseTraditional)]
+        [InlineData("zh-Hant-TW", SystemLanguage.ChineseTraditional)]
         [InlineData("zh-Hant-HK", SystemLanguage.ChineseTraditional)]
+        [InlineData("zh-Hant-CN", SystemLanguage.ChineseTraditional)]
+        [InlineData("zh_TW_#Hant", SystemLanguage.ChineseTraditional)]
+        [InlineData("zh_CN_#Hans", SystemLanguage.ChineseSimplified)]
         [InlineData("pt-BR", SystemLanguage.Portuguese)]
         [InlineData("sr_RS@latin", SystemLanguage.SerboCroatian)]
         [InlineData("nb_NO", SystemLanguage.Norwegian)]
+        [InlineData("iw-IL", SystemLanguage.Hebrew)]
+        [InlineData("in-ID", SystemLanguage.Indonesian)]
         [InlineData("C.UTF-8", SystemLanguage.English)]
+        [InlineData("  en-US  ", SystemLanguage.English)]
+        [InlineData("ms-MY", SystemLanguage.Unknown)]
+        [InlineData("und", SystemLanguage.Unknown)]
         [InlineData("tlh", SystemLanguage.Unknown)]
         [InlineData("", SystemLanguage.Unknown)]
         public void LocaleNamesMapToLanguages(string locale, SystemLanguage language) =>
@@ -91,6 +106,77 @@ namespace UnityEngine.Tests
                 Environment.SetEnvironmentVariable("LANG", lang);
                 Environment.SetEnvironmentVariable("LC_ALL", all);
                 Environment.SetEnvironmentVariable("LC_MESSAGES", messages);
+            }
+        }
+
+        [Fact]
+        public void AndroidLocaleTagWinsOverEmptyAndSetPosixEnvVars()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            string prevAndroidLocale = SystemLocale.AndroidLocale;
+            string lang = Environment.GetEnvironmentVariable("LANG");
+            string all = Environment.GetEnvironmentVariable("LC_ALL");
+            string messages = Environment.GetEnvironmentVariable("LC_MESSAGES");
+            try
+            {
+                Environment.SetEnvironmentVariable("LC_ALL", null);
+                Environment.SetEnvironmentVariable("LC_MESSAGES", null);
+                Environment.SetEnvironmentVariable("LANG", null);
+                ProjectInfo.IsAndroidPlayer = true;
+
+                (string Tag, SystemLanguage Expected)[] cases =
+                {
+                    ("en-US", SystemLanguage.English),
+                    ("ru-RU", SystemLanguage.Russian),
+                    ("zh-Hans-CN", SystemLanguage.ChineseSimplified),
+                    ("zh-Hant-TW", SystemLanguage.ChineseTraditional),
+                    ("ja-JP", SystemLanguage.Japanese),
+                    ("pt-BR", SystemLanguage.Portuguese),
+                    ("ms-MY", SystemLanguage.Unknown),
+                };
+
+                foreach (var (tag, expected) in cases)
+                {
+                    SystemLocale.SetAndroidLocale(tag);
+                    Assert.Equal(tag, SystemLocale.Name());
+                    Assert.Equal(expected, SystemLocale.Language);
+                    Assert.Equal(expected, Application.systemLanguage);
+                    Assert.Equal(expected, UnityEngine.Device.Application.systemLanguage);
+                }
+
+                // Android locale tag wins even if POSIX LANG is set to another value.
+                Environment.SetEnvironmentVariable("LANG", "tlh_XX.UTF-8");
+                SystemLocale.SetAndroidLocale("en-US");
+                Assert.Equal("en-US", SystemLocale.Name());
+                Assert.Equal(SystemLanguage.English, Application.systemLanguage);
+
+                // Empty or undetermined Android locale clears the override and falls back cleanly.
+                SystemLocale.SetAndroidLocale("und");
+                Assert.Null(SystemLocale.AndroidLocale);
+                Assert.Equal(SystemLanguage.Unknown, SystemLocale.LanguageOf("und"));
+                SystemLocale.SetAndroidLocale("und-US");
+                Assert.Null(SystemLocale.AndroidLocale);
+                SystemLocale.SetAndroidLocale("und_US");
+                Assert.Null(SystemLocale.AndroidLocale);
+                SystemLocale.SetAndroidLocale("");
+                Assert.Null(SystemLocale.AndroidLocale);
+
+                // Control: when not running as Android player, Android locale override does not apply.
+                ProjectInfo.IsAndroidPlayer = false;
+                Environment.SetEnvironmentVariable("LANG", "fr_FR.UTF-8");
+                SystemLocale.SetAndroidLocale("tlh-XX");
+                if (!OperatingSystem.IsMacOS())
+                    Assert.Equal("fr_FR.UTF-8", SystemLocale.Name());
+                else
+                    Assert.NotEqual("tlh-XX", SystemLocale.Name());
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LANG", lang);
+                Environment.SetEnvironmentVariable("LC_ALL", all);
+                Environment.SetEnvironmentVariable("LC_MESSAGES", messages);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                SystemLocale.SetAndroidLocale(prevAndroidLocale);
             }
         }
 

@@ -3150,7 +3150,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 6;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 7;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -3445,6 +3445,147 @@ pub(crate) fn query_system_memory_mb() -> i32 {
     0
 }
 
+/// Resolves the best Android system locale tag from JNI (`java.util.Locale.getDefault()`)
+/// with fallback to Android system properties (`persist.sys.locale`, `ro.product.locale`,
+/// `persist.sys.language`/`country`, `ro.product.locale.language`/`region`).
+pub(crate) fn resolve_android_locale_tag(
+    jni_locale: &str,
+    persist_sys_locale: &str,
+    ro_product_locale: &str,
+    persist_sys_language: &str,
+    persist_sys_country: &str,
+    ro_locale_language: &str,
+    ro_locale_region: &str,
+) -> String {
+    crate::jni_bridge::normalize_android_locale_tag(jni_locale)
+        .or_else(|| crate::jni_bridge::normalize_android_locale_tag(persist_sys_locale))
+        .or_else(|| crate::jni_bridge::normalize_android_locale_tag(ro_product_locale))
+        .or_else(|| {
+            crate::jni_bridge::format_locale_parts(persist_sys_language, "", persist_sys_country)
+        })
+        .or_else(|| {
+            crate::jni_bridge::format_locale_parts(ro_locale_language, "", ro_locale_region)
+        })
+        .unwrap_or_default()
+}
+
+/// Parses a Linux/Android cpufreq sysfs kHz value (e.g. `cpuinfo_max_freq` `"2419200\n"`)
+/// into whole MHz for `SystemInfo.processorFrequency`, returning `None` for invalid or `< 1 MHz` values.
+pub(crate) fn parse_cpufreq_khz_to_mhz(raw: &str) -> Option<i32> {
+    let khz = raw.trim().parse::<u64>().ok()?;
+    let mhz = khz / 1000;
+    if mhz == 0 {
+        return None;
+    }
+    Some(mhz.min(i32::MAX as u64) as i32)
+}
+
+/// Parses `/proc/cpuinfo` text and returns the highest positive `cpu MHz` (integer MHz),
+/// falling back to `BogoMIPS` when `cpu MHz` is absent (e.g. ARM64 emulators without cpufreq).
+pub(crate) fn parse_proc_cpuinfo_freq_mhz(cpuinfo: &str) -> i32 {
+    let mut max_cpu_mhz: i32 = 0;
+    let mut max_bogomips: i32 = 0;
+    for line in cpuinfo.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let is_cpu_mhz = key.eq_ignore_ascii_case("cpu mhz");
+        let is_bogomips = !is_cpu_mhz && key.eq_ignore_ascii_case("bogomips");
+        if !is_cpu_mhz && !is_bogomips {
+            continue;
+        }
+        let Ok(parsed) = value.trim().parse::<f64>() else {
+            continue;
+        };
+        if !parsed.is_finite() || parsed < 1.0 {
+            continue;
+        }
+        let mhz = parsed.min(i32::MAX as f64) as i32;
+        if is_cpu_mhz {
+            max_cpu_mhz = max_cpu_mhz.max(mhz);
+        } else {
+            max_bogomips = max_bogomips.max(mhz);
+        }
+    }
+    if max_cpu_mhz > 0 {
+        max_cpu_mhz
+    } else {
+        max_bogomips
+    }
+}
+
+fn is_indexed_sysfs_dir(name: &str, prefix: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn read_cpufreq_dir_mhz(cpufreq_dir: &std::path::Path) -> Option<i32> {
+    for file in ["cpuinfo_max_freq", "scaling_max_freq"] {
+        if let Ok(text) = std::fs::read_to_string(cpufreq_dir.join(file))
+            && let Some(mhz) = parse_cpufreq_khz_to_mhz(&text)
+        {
+            return Some(mhz);
+        }
+    }
+    None
+}
+
+/// Reads the maximum CPU frequency in MHz across all big.LITTLE clusters from `sys_cpu_dir`
+/// (`cpu<N>/cpufreq/{cpuinfo_max_freq,scaling_max_freq}` and `cpufreq/policy<N>/...`),
+/// falling back to `proc_cpuinfo_path` (`cpu MHz`, then `BogoMIPS`) when sysfs cpufreq is absent.
+pub(crate) fn read_cpu_max_frequency_mhz_from_paths(
+    sys_cpu_dir: &std::path::Path,
+    proc_cpuinfo_path: &std::path::Path,
+) -> i32 {
+    let mut max_mhz: i32 = 0;
+    if let Ok(entries) = std::fs::read_dir(sys_cpu_dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_indexed_sysfs_dir(name, "cpu") {
+                continue;
+            }
+            if let Some(mhz) = read_cpufreq_dir_mhz(&entry.path().join("cpufreq")) {
+                max_mhz = max_mhz.max(mhz);
+            }
+        }
+    }
+    if let Ok(policies) = std::fs::read_dir(sys_cpu_dir.join("cpufreq")) {
+        for entry in policies.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_indexed_sysfs_dir(name, "policy") {
+                continue;
+            }
+            if let Some(mhz) = read_cpufreq_dir_mhz(&entry.path()) {
+                max_mhz = max_mhz.max(mhz);
+            }
+        }
+    }
+    if max_mhz > 0 {
+        return max_mhz;
+    }
+    if let Ok(cpuinfo) = std::fs::read_to_string(proc_cpuinfo_path) {
+        return parse_proc_cpuinfo_freq_mhz(&cpuinfo);
+    }
+    0
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn read_android_processor_frequency_mhz() -> i32 {
+    read_cpu_max_frequency_mhz_from_paths(
+        std::path::Path::new("/sys/devices/system/cpu"),
+        std::path::Path::new("/proc/cpuinfo"),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_boot_config_binary(
     data_dir: &std::path::Path,
@@ -3454,6 +3595,8 @@ pub(crate) fn encode_boot_config_binary(
     operating_system: &str,
     device_model: &str,
     system_memory_mb: i32,
+    system_locale: &str,
+    processor_frequency_mhz: i32,
     builtins: &serde_json::Value,
     features: &[&str],
     input_axes: &[BootInputAxisJson],
@@ -3656,6 +3799,8 @@ pub(crate) fn encode_boot_config_binary(
     w.write_i32(manifest.active_input_handler);
     w.write_str(&manifest.cloud_project_id);
     w.write_i32(system_memory_mb);
+    w.write_str(system_locale);
+    w.write_i32(processor_frequency_mhz);
 
     w.buf
 }
@@ -3910,6 +4055,25 @@ mod android_coreclr {
         } else {
             "Android".to_string()
         }
+    }
+
+    fn android_system_locale_string() -> String {
+        let jni_locale = crate::jni_bridge::default_locale_tag();
+        let persist_locale = read_android_prop(c"persist.sys.locale");
+        let product_locale = read_android_prop(c"ro.product.locale");
+        let persist_lang = read_android_prop(c"persist.sys.language");
+        let persist_country = read_android_prop(c"persist.sys.country");
+        let product_lang = read_android_prop(c"ro.product.locale.language");
+        let product_region = read_android_prop(c"ro.product.locale.region");
+        super::resolve_android_locale_tag(
+            &jni_locale,
+            &persist_locale,
+            &product_locale,
+            &persist_lang,
+            &persist_country,
+            &product_lang,
+            &product_region,
+        )
     }
 
     /// Enables `explicit-null-checks` in `MONO_DEBUG` before initializing `.NET`'s Android MonoVM
@@ -4517,6 +4681,8 @@ mod android_coreclr {
         let os_str = android_operating_system_string();
         let dev_model = android_device_model_string();
         let system_memory_mb = super::query_system_memory_mb();
+        let system_locale = android_system_locale_string();
+        let processor_freq_mhz = super::read_android_processor_frequency_mhz();
         let builtins = super::builtin_resources_for_version(&manifest.unity_version);
         let features = super::compat_features_for_version(&manifest.unity_version);
         let input_axes = super::load_input_axes(&data_dir, &manifest.unity_version);
@@ -4528,13 +4694,18 @@ mod android_coreclr {
             &os_str,
             &dev_model,
             system_memory_mb,
+            &system_locale,
+            processor_freq_mhz,
             &builtins,
             &features,
             &input_axes,
         );
         crate::android_log_info(&format!(
-            "Unbound: BootConfig binary encoded ({} bytes) in {}ms",
+            "Unbound: BootConfig binary encoded ({} bytes, ram={}MB, locale='{}', cpu_mhz={}) in {}ms",
             cfg_bytes.len(),
+            system_memory_mb,
+            system_locale,
+            processor_freq_mhz,
             t_cfg.elapsed().as_millis()
         ));
 
@@ -6329,6 +6500,8 @@ InputManager:
             "Android OS 15",
             "TestDevice",
             3922,
+            "en-US",
+            3187,
             &builtins,
             &["ImplicitUguiReferences"],
             &axes,
@@ -6345,23 +6518,46 @@ InputManager:
         assert!(as_lossy.contains("Sprites-Default"));
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
         let cloud_id = b"264da68f-1111-2222-3333-444455556666";
-        let tail_start = bytes.len() - 4 - cloud_id.len() - 4 - 4;
+        let locale = b"en-US";
+        let tail_start = bytes.len() - 4 - locale.len() - 4 - 4 - cloud_id.len() - 4 - 4;
         assert_eq!(
             i32::from_le_bytes(bytes[tail_start..tail_start + 4].try_into().unwrap()),
             2
         );
+        let cloud_len_off = tail_start + 4;
         assert_eq!(
-            u32::from_le_bytes(bytes[tail_start + 4..tail_start + 8].try_into().unwrap()) as usize,
+            u32::from_le_bytes(bytes[cloud_len_off..cloud_len_off + 4].try_into().unwrap())
+                as usize,
             cloud_id.len()
         );
         assert_eq!(
-            &bytes[tail_start + 8..tail_start + 8 + cloud_id.len()],
+            &bytes[cloud_len_off + 4..cloud_len_off + 4 + cloud_id.len()],
             cloud_id
         );
+        let mem_off = cloud_len_off + 4 + cloud_id.len();
         assert_eq!(
-            i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+            i32::from_le_bytes(bytes[mem_off..mem_off + 4].try_into().unwrap()),
             3922
         );
+        let locale_len_off = mem_off + 4;
+        assert_eq!(
+            u32::from_le_bytes(
+                bytes[locale_len_off..locale_len_off + 4]
+                    .try_into()
+                    .unwrap()
+            ) as usize,
+            locale.len()
+        );
+        assert_eq!(
+            &bytes[locale_len_off + 4..locale_len_off + 4 + locale.len()],
+            locale
+        );
+        let freq_off = locale_len_off + 4 + locale.len();
+        assert_eq!(
+            i32::from_le_bytes(bytes[freq_off..freq_off + 4].try_into().unwrap()),
+            3187
+        );
+        assert_eq!(freq_off + 4, bytes.len());
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",
@@ -6379,6 +6575,180 @@ InputManager:
             START_PLAYER_VERSION
         );
         assert!(String::from_utf8_lossy(&start_bytes).contains("TestGPU"));
+    }
+
+    #[test]
+    fn resolve_android_locale_tag_prefers_jni_and_falls_back_to_system_properties() {
+        assert_eq!(
+            resolve_android_locale_tag("zh-Hans-CN", "en-US", "fr-FR", "de", "DE", "ja", "JP"),
+            "zh-Hans-CN"
+        );
+        assert_eq!(
+            resolve_android_locale_tag("und", "ru-RU", "en-US", "de", "DE", "ja", "JP"),
+            "ru-RU"
+        );
+        assert_eq!(
+            resolve_android_locale_tag("", "", "en-US", "de", "DE", "ja", "JP"),
+            "en-US"
+        );
+        assert_eq!(
+            resolve_android_locale_tag("", "", "", "pt", "BR", "ja", "JP"),
+            "pt-BR"
+        );
+        assert_eq!(
+            resolve_android_locale_tag("", "", "", "", "", "ja", "JP"),
+            "ja-JP"
+        );
+        assert_eq!(resolve_android_locale_tag("", "", "", "", "", "", ""), "");
+    }
+
+    #[test]
+    fn parse_cpufreq_khz_and_proc_cpuinfo_handle_big_little_and_malformed_inputs() {
+        assert_eq!(parse_cpufreq_khz_to_mhz("1804800\n"), Some(1804));
+        assert_eq!(parse_cpufreq_khz_to_mhz("  3187200  "), Some(3187));
+        assert_eq!(parse_cpufreq_khz_to_mhz("1000"), Some(1));
+        assert_eq!(parse_cpufreq_khz_to_mhz("999"), None);
+        assert_eq!(parse_cpufreq_khz_to_mhz("0"), None);
+        assert_eq!(parse_cpufreq_khz_to_mhz("-2400000"), None);
+        assert_eq!(parse_cpufreq_khz_to_mhz("not-a-number"), None);
+        assert_eq!(parse_cpufreq_khz_to_mhz(""), None);
+        assert_eq!(parse_cpufreq_khz_to_mhz("9999999999999999"), Some(i32::MAX));
+
+        let x86_cpuinfo = "\
+processor\t: 0
+model name\t: Emulator Virtual CPU
+cpu MHz\t\t: 2100.500
+bogomips\t: 4200.00
+
+processor\t: 1
+cpu MHz\t\t: 2850.750
+bogomips\t: 4200.00
+";
+        assert_eq!(parse_proc_cpuinfo_freq_mhz(x86_cpuinfo), 2850);
+
+        let arm64_emulator_cpuinfo = "\
+processor\t: 0
+BogoMIPS\t: 48.00
+Features\t: fp asimd
+CPU architecture: 8
+
+processor\t: 1
+BogoMIPS\t: 125.50
+";
+        assert_eq!(parse_proc_cpuinfo_freq_mhz(arm64_emulator_cpuinfo), 125);
+
+        let malformed_cpuinfo = "\
+cpu MHz : NaN
+cpu MHz : inf
+cpu MHz : -100
+cpu MHz : 0.5
+BogoMIPS : garbage
+no colon here
+";
+        assert_eq!(parse_proc_cpuinfo_freq_mhz(malformed_cpuinfo), 0);
+        assert_eq!(parse_proc_cpuinfo_freq_mhz(""), 0);
+    }
+
+    #[test]
+    fn read_cpu_max_frequency_mhz_handles_big_little_policy_and_cpuinfo_fallbacks() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound_cpufreq_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. big.LITTLE cluster: cpu0..cpu3 (1804.8 MHz), cpu4..cpu6 (2419.2 MHz), cpu7 (3187.2 MHz)
+        let big_little = base.join("big_little");
+        for (idx, khz) in [(0, "1804800\n"), (4, "2419200\n"), (7, "3187200\n")] {
+            let dir = big_little.join(format!("cpu{idx}/cpufreq"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cpuinfo_max_freq"), khz).unwrap();
+        }
+        // Non-numeric cpu* directories (e.g. cpuidle) must be ignored.
+        std::fs::create_dir_all(big_little.join("cpuidle/cpufreq")).unwrap();
+        std::fs::write(
+            big_little.join("cpuidle/cpufreq/cpuinfo_max_freq"),
+            "9999000\n",
+        )
+        .unwrap();
+        let cpuinfo_file = base.join("cpuinfo_x86");
+        std::fs::write(&cpuinfo_file, "cpu MHz\t: 1500.0\n").unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&big_little, &cpuinfo_file),
+            3187
+        );
+
+        // 2. cpu0 lacks cpufreq, cpu2 only exposes scaling_max_freq -> reads cpu2 scaling_max_freq
+        let partial = base.join("partial");
+        std::fs::create_dir_all(partial.join("cpu0")).unwrap();
+        std::fs::create_dir_all(partial.join("cpu2/cpufreq")).unwrap();
+        std::fs::write(partial.join("cpu2/cpufreq/scaling_max_freq"), "2208000\n").unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&partial, &cpuinfo_file),
+            2208
+        );
+
+        // 3. Policy-only layout (`cpufreq/policy0`, `cpufreq/policy4`)
+        let policy_only = base.join("policy_only");
+        std::fs::create_dir_all(policy_only.join("cpufreq/policy0")).unwrap();
+        std::fs::create_dir_all(policy_only.join("cpufreq/policy4")).unwrap();
+        std::fs::write(
+            policy_only.join("cpufreq/policy0/cpuinfo_max_freq"),
+            "1800000\n",
+        )
+        .unwrap();
+        std::fs::write(
+            policy_only.join("cpufreq/policy4/scaling_max_freq"),
+            "2600000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&policy_only, &cpuinfo_file),
+            2600
+        );
+
+        // 3b. Partially-offline big.LITTLE cluster: online cpu0 is 1800 MHz, offline big cluster
+        // still exposes cpufreq/policy4 at 3100 MHz -> max across both wins.
+        let hybrid = base.join("hybrid_policy");
+        std::fs::create_dir_all(hybrid.join("cpu0/cpufreq")).unwrap();
+        std::fs::create_dir_all(hybrid.join("cpufreq/policy4")).unwrap();
+        std::fs::write(hybrid.join("cpu0/cpufreq/cpuinfo_max_freq"), "1800000\n").unwrap();
+        std::fs::write(hybrid.join("cpufreq/policy4/cpuinfo_max_freq"), "3100000\n").unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&hybrid, &cpuinfo_file),
+            3100
+        );
+
+        // 4. Emulator without cpufreq sysfs -> falls back to /proc/cpuinfo `cpu MHz`
+        let empty_sys = base.join("empty_sys");
+        std::fs::create_dir_all(&empty_sys).unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&empty_sys, &cpuinfo_file),
+            1500
+        );
+
+        // 5. ARM64 emulator without cpufreq or `cpu MHz` -> falls back to `BogoMIPS`
+        let cpuinfo_arm = base.join("cpuinfo_arm");
+        std::fs::write(&cpuinfo_arm, "processor\t: 0\nBogoMIPS\t: 48.00\n").unwrap();
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(&empty_sys, &cpuinfo_arm),
+            48
+        );
+
+        // 6. Missing paths -> returns 0 cleanly
+        assert_eq!(
+            read_cpu_max_frequency_mhz_from_paths(
+                &base.join("nonexistent_sys"),
+                &base.join("nonexistent_cpuinfo")
+            ),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

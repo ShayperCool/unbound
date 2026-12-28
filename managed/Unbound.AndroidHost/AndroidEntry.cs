@@ -31,6 +31,8 @@ internal sealed class AndroidBootConfig
     public string OperatingSystem { get; set; } = "";
     public string DeviceModel { get; set; } = "";
     public int SystemMemoryMb { get; set; }
+    public string SystemLocale { get; set; } = "";
+    public int ProcessorFrequencyMHz { get; set; }
     public string FirstScene { get; set; } = "";
     public int ScreenWidth { get; set; } = 1080;
     public int ScreenHeight { get; set; } = 1920;
@@ -761,8 +763,7 @@ public static unsafe class AndroidEntry
             Directory.CreateDirectory(ProjectInfo.TemporaryCachePathOverride);
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
 
-            MachineIdentity.SetAndroidOs(cfg.OperatingSystem, cfg.DeviceModel);
-            MachineIdentity.SetAndroidSystemMemoryMb(cfg.SystemMemoryMb);
+            ApplyAndroidDeviceIdentity(cfg);
             // Match the Vulkan conventions baked into Android's precompiled `shaders.ushader`
             // bundle (reversed-Z and top-down wgpu NDC) on both Vulkan and GLES3 backends.
             GraphicsDeviceProfile.Select("Vulkan", "Direct");
@@ -1360,6 +1361,14 @@ public static unsafe class AndroidEntry
         }
     }
 
+    internal static void ApplyAndroidDeviceIdentity(AndroidBootConfig cfg)
+    {
+        MachineIdentity.SetAndroidOs(cfg.OperatingSystem, cfg.DeviceModel);
+        MachineIdentity.SetAndroidSystemMemoryMb(cfg.SystemMemoryMb);
+        MachineIdentity.SetAndroidProcessorFrequency(cfg.ProcessorFrequencyMHz);
+        SystemLocale.SetAndroidLocale(cfg.SystemLocale);
+    }
+
     internal static void ApplyProjectIdentity(AndroidBootConfig cfg)
     {
         ProjectInfo.ProductName = cfg.ProductName;
@@ -1373,7 +1382,7 @@ public static unsafe class AndroidEntry
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 6)
+        if (version < 1 || version > 7)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1446,6 +1455,11 @@ public static unsafe class AndroidEntry
             cfg.CloudProjectId = r.ReadStr();
         if (version >= 6)
             cfg.SystemMemoryMb = r.ReadI32();
+        if (version >= 7)
+        {
+            cfg.SystemLocale = r.ReadStr();
+            cfg.ProcessorFrequencyMHz = r.ReadI32();
+        }
         return cfg;
     }
 

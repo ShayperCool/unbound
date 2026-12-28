@@ -56,6 +56,7 @@ namespace Unbound.Runtime
         static string s_AndroidOperatingSystem;
         static string s_AndroidDeviceModel;
         static int s_AndroidSystemMemoryMb;
+        static int s_AndroidProcessorFrequencyMHz;
 
         /// <summary>Sets the live Android GPU identity read from `wgpu::Adapter::get_info()`.</summary>
         internal static void SetAndroidGpu(string name, string vendor, string version, int vendorId, int deviceId, int memoryMb = 1024)
@@ -96,9 +97,16 @@ namespace Unbound.Runtime
             s_AndroidSystemMemoryMb = memoryMb > 0 ? memoryMb : 0;
         }
 
+        /// <summary>Sets the Android CPU max frequency in MHz read natively at startup.</summary>
+        internal static void SetAndroidProcessorFrequency(int frequencyMHz)
+        {
+            s_AndroidProcessorFrequencyMHz = frequencyMHz > 0 ? frequencyMHz : 0;
+        }
+
         internal static string AndroidOperatingSystem => s_AndroidOperatingSystem;
         internal static string AndroidDeviceModel => s_AndroidDeviceModel;
         internal static int AndroidSystemMemoryMb => s_AndroidSystemMemoryMb;
+        internal static int AndroidProcessorFrequencyMHz => s_AndroidProcessorFrequencyMHz;
 
         /// <summary>The GPU's identity as the run's graphics device reads it, null when it could
         /// not be read.</summary>
@@ -250,6 +258,122 @@ namespace Unbound.Runtime
             tbfrequency.HasValue ? (int)((double)tbfrequency.Value / 10000.0) : 0;
 
         internal static string CpuField(string name) => s_Cpu.Value.TryGetValue(name, out var value) ? value : null;
+
+        /// <summary>Parses a Linux/Android sysfs cpufreq kHz string (e.g. <c>"2419200\n"</c>) into
+        /// whole MHz, returning 0 for invalid, negative, or sub-1 MHz values.</summary>
+        internal static int ParseCpuFreqKhzToMhz(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return 0;
+            if (!long.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long khz))
+                return 0;
+            if (khz < 1000) return 0;
+            long mhz = khz / 1000L;
+            return mhz >= int.MaxValue ? int.MaxValue : (int)mhz;
+        }
+
+        /// <summary>Parses <c>/proc/cpuinfo</c> text for the highest positive <c>cpu MHz</c> in
+        /// whole MHz, falling back to <c>BogoMIPS</c> when <c>cpu MHz</c> is absent.</summary>
+        internal static int ParseProcCpuInfoFrequencyMHz(string cpuInfo)
+        {
+            if (string.IsNullOrEmpty(cpuInfo)) return 0;
+            int maxCpuMhz = 0;
+            int maxBogoMips = 0;
+            using var reader = new StringReader(cpuInfo);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                int colon = line.IndexOf(':');
+                if (colon <= 0) continue;
+                var key = line.AsSpan(0, colon).Trim();
+                bool isCpuMhz = key.Equals("cpu MHz", StringComparison.OrdinalIgnoreCase);
+                bool isBogoMips = !isCpuMhz && key.Equals("BogoMIPS", StringComparison.OrdinalIgnoreCase);
+                if (!isCpuMhz && !isBogoMips) continue;
+                var val = line.AsSpan(colon + 1).Trim();
+                if (!double.TryParse(val, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                    continue;
+                if (!double.IsFinite(parsed) || parsed < 1.0) continue;
+                int mhz = parsed >= int.MaxValue ? int.MaxValue : (int)parsed;
+                if (isCpuMhz)
+                {
+                    if (mhz > maxCpuMhz) maxCpuMhz = mhz;
+                }
+                else if (mhz > maxBogoMips)
+                {
+                    maxBogoMips = mhz;
+                }
+            }
+            return maxCpuMhz > 0 ? maxCpuMhz : maxBogoMips;
+        }
+
+        static bool IsIndexedSysfsDir(string name, string prefix)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length <= prefix.Length
+                || !name.StartsWith(prefix, StringComparison.Ordinal))
+                return false;
+            for (int i = prefix.Length; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        }
+
+        static int ReadCpuFreqDirMhz(string cpufreqDir)
+        {
+            foreach (var file in new[] { "cpuinfo_max_freq", "scaling_max_freq" })
+            {
+                try
+                {
+                    string path = Path.Combine(cpufreqDir, file);
+                    if (!File.Exists(path)) continue;
+                    int mhz = ParseCpuFreqKhzToMhz(File.ReadAllText(path));
+                    if (mhz > 0) return mhz;
+                }
+                catch (Exception) { }
+            }
+            return 0;
+        }
+
+        /// <summary>Reads the maximum CPU frequency in MHz across big.LITTLE clusters from sysfs
+        /// (<c>cpu&lt;N&gt;/cpufreq/{cpuinfo_max_freq,scaling_max_freq}</c> and
+        /// <c>cpufreq/policy&lt;N&gt;/...</c>), falling back to <c>/proc/cpuinfo</c>.</summary>
+        internal static int ReadCpuMaxFrequencyMHz(string sysCpuRoot, string procCpuInfoPath)
+        {
+            int maxMhz = 0;
+            try
+            {
+                if (!string.IsNullOrEmpty(sysCpuRoot) && Directory.Exists(sysCpuRoot))
+                {
+                    foreach (var dir in Directory.EnumerateDirectories(sysCpuRoot))
+                    {
+                        var name = Path.GetFileName(dir);
+                        if (!IsIndexedSysfsDir(name, "cpu")) continue;
+                        int mhz = ReadCpuFreqDirMhz(Path.Combine(dir, "cpufreq"));
+                        if (mhz > maxMhz) maxMhz = mhz;
+                    }
+                    var policyRoot = Path.Combine(sysCpuRoot, "cpufreq");
+                    if (Directory.Exists(policyRoot))
+                    {
+                        foreach (var dir in Directory.EnumerateDirectories(policyRoot))
+                        {
+                            var name = Path.GetFileName(dir);
+                            if (!IsIndexedSysfsDir(name, "policy")) continue;
+                            int mhz = ReadCpuFreqDirMhz(dir);
+                            if (mhz > maxMhz) maxMhz = mhz;
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+            if (maxMhz > 0) return maxMhz;
+            try
+            {
+                if (!string.IsNullOrEmpty(procCpuInfoPath) && File.Exists(procCpuInfoPath))
+                    return ParseProcCpuInfoFrequencyMHz(File.ReadAllText(procCpuInfoPath));
+            }
+            catch (Exception) { }
+            return 0;
+        }
 
         static Dictionary<string, string> ReadCpu()
         {

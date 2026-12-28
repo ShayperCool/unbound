@@ -56,6 +56,7 @@ static LIFECYCLE_QUEUE: OnceLock<Mutex<VecDeque<AndroidLifecycleEvent>>> = OnceL
 static MESSAGE_PENDING: AtomicUsize = AtomicUsize::new(0);
 static LIFECYCLE_PENDING: AtomicUsize = AtomicUsize::new(0);
 static LAST_INTENT_URI: OnceLock<Mutex<String>> = OnceLock::new();
+static DEFAULT_LOCALE_TAG: OnceLock<Mutex<String>> = OnceLock::new();
 static SEND_MESSAGE_CALLBACK: Mutex<Option<UnitySendMessageCallback>> = Mutex::new(None);
 static PROXY_INVOKE_CALLBACK: Mutex<Option<ProxyInvokeCallback>> = Mutex::new(None);
 static PROXY_RELEASE_CALLBACK: Mutex<Option<ProxyReleaseCallback>> = Mutex::new(None);
@@ -70,6 +71,66 @@ fn lifecycle_queue() -> &'static Mutex<VecDeque<AndroidLifecycleEvent>> {
 
 fn last_intent_uri_slot() -> &'static Mutex<String> {
     LAST_INTENT_URI.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn default_locale_tag_slot() -> &'static Mutex<String> {
+    DEFAULT_LOCALE_TAG.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// Returns whether a raw locale tag or primary subtag is empty or BCP-47 undetermined (`"und"`,
+/// `"und-US"`, `"und_US"`).
+fn is_undetermined_locale(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    let primary = trimmed.split(['-', '_', '.', '@']).next().unwrap_or("");
+    primary.is_empty() || primary.eq_ignore_ascii_case("und")
+}
+
+/// Normalizes a BCP-47 or POSIX locale tag returned by Java `Locale` or Android system properties,
+/// returning `None` for empty or undetermined (`"und"`, `"und-US"`) tags.
+pub fn normalize_android_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_undetermined_locale(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Formats `java.util.Locale` / Android system-property parts (`language`, optional `script`,
+/// optional `country`) into a BCP-47 language tag (e.g. `"en-US"`, `"zh-Hans-CN"`).
+pub fn format_locale_parts(language: &str, script: &str, country: &str) -> Option<String> {
+    let lang = normalize_android_locale_tag(language)?;
+    let mut tag = lang;
+    let sc = script.trim();
+    if !sc.is_empty() && !sc.eq_ignore_ascii_case("und") {
+        tag.push('-');
+        tag.push_str(sc);
+    }
+    let cc = country.trim();
+    if !cc.is_empty() && !cc.eq_ignore_ascii_case("und") {
+        tag.push('-');
+        tag.push_str(cc);
+    }
+    Some(tag)
+}
+
+/// Records the Android default locale tag captured from `java.util.Locale.getDefault()`.
+pub fn set_default_locale_tag(tag: &str) {
+    if let Some(normalized) = normalize_android_locale_tag(tag)
+        && let Ok(mut slot) = default_locale_tag_slot().lock()
+    {
+        *slot = normalized;
+    }
+}
+
+/// Returns the cached Android default locale tag captured via JNI (e.g. `"en-US"`, `"zh-Hans-CN"`),
+/// or an empty string if unavailable.
+pub fn default_locale_tag() -> String {
+    default_locale_tag_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
 }
 
 /// Queues a message from Java (`UnityPlayer.UnitySendMessage`) for delivery on the main loop.
@@ -314,6 +375,7 @@ mod android_impl {
             }
             replace_global_ref(env, &CURRENT_ACTIVITY, activity);
             replace_global_ref(env, &CLASS_LOADER, class_loader);
+            capture_default_locale_with_env(env);
         }
     }
 
@@ -566,6 +628,9 @@ mod android_impl {
                 if CURRENT_ACTIVITY.load(Ordering::Acquire).is_null() {
                     replace_global_ref(env, &CURRENT_ACTIVITY, activity as jobject);
                 }
+                if default_locale_tag().is_empty() {
+                    capture_default_locale_with_env(env);
+                }
                 if CLASS_LOADER.load(Ordering::Acquire).is_null() {
                     let act_cls = env_fn!(env, GetObjectClass)(env, activity as jobject);
                     if !act_cls.is_null() {
@@ -737,6 +802,103 @@ mod android_impl {
             }
         }
         None
+    }
+
+    unsafe fn call_string_no_arg(
+        env: *mut JNIEnv,
+        cls: jclass,
+        obj: jobject,
+        method_name: &std::ffi::CStr,
+    ) -> Option<String> {
+        let mid = unsafe {
+            env_fn!(env, GetMethodID)(
+                env,
+                cls,
+                method_name.as_ptr(),
+                c"()Ljava/lang/String;".as_ptr(),
+            )
+        };
+        if mid.is_null() || unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+            unsafe { env_fn!(env, ExceptionClear)(env) };
+            return None;
+        }
+        let jstr = unsafe { env_fn!(env, CallObjectMethod)(env, obj, mid) } as jstring;
+        if unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+            unsafe { env_fn!(env, ExceptionClear)(env) };
+            if !jstr.is_null() {
+                unsafe { env_fn!(env, DeleteLocalRef)(env, jstr as jobject) };
+            }
+            return None;
+        }
+        if jstr.is_null() {
+            return None;
+        }
+        let value = unsafe { jstring_to_rust(env, jstr) };
+        unsafe { env_fn!(env, DeleteLocalRef)(env, jstr as jobject) };
+        Some(value)
+    }
+
+    /// Queries `java.util.Locale.getDefault()` on an already-attached JNI thread and caches its
+    /// BCP-47 language tag (`toLanguageTag()`, falling back to `getLanguage()`/`getScript()`/`getCountry()`).
+    unsafe fn capture_default_locale_with_env(env: *mut JNIEnv) {
+        if env.is_null() {
+            return;
+        }
+        let locale_cls = unsafe { env_fn!(env, FindClass)(env, c"java/util/Locale".as_ptr()) };
+        if locale_cls.is_null() || unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+            unsafe { env_fn!(env, ExceptionClear)(env) };
+            if !locale_cls.is_null() {
+                unsafe { env_fn!(env, DeleteLocalRef)(env, locale_cls as jobject) };
+            }
+            return;
+        }
+        let get_default = unsafe {
+            env_fn!(env, GetStaticMethodID)(
+                env,
+                locale_cls,
+                c"getDefault".as_ptr(),
+                c"()Ljava/util/Locale;".as_ptr(),
+            )
+        };
+        if get_default.is_null() || unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+            unsafe { env_fn!(env, ExceptionClear)(env) };
+            unsafe { env_fn!(env, DeleteLocalRef)(env, locale_cls as jobject) };
+            return;
+        }
+        let locale_obj =
+            unsafe { env_fn!(env, CallStaticObjectMethod)(env, locale_cls, get_default) };
+        if locale_obj.is_null() || unsafe { env_fn!(env, ExceptionCheck)(env) } != 0 {
+            unsafe { env_fn!(env, ExceptionClear)(env) };
+            if !locale_obj.is_null() {
+                unsafe { env_fn!(env, DeleteLocalRef)(env, locale_obj) };
+            }
+            unsafe { env_fn!(env, DeleteLocalRef)(env, locale_cls as jobject) };
+            return;
+        }
+
+        let tag = unsafe { call_string_no_arg(env, locale_cls, locale_obj, c"toLanguageTag") }
+            .and_then(|s| normalize_android_locale_tag(&s))
+            .or_else(|| {
+                let lang =
+                    unsafe { call_string_no_arg(env, locale_cls, locale_obj, c"getLanguage") }
+                        .unwrap_or_default();
+                let script =
+                    unsafe { call_string_no_arg(env, locale_cls, locale_obj, c"getScript") }
+                        .unwrap_or_default();
+                let country =
+                    unsafe { call_string_no_arg(env, locale_cls, locale_obj, c"getCountry") }
+                        .unwrap_or_default();
+                format_locale_parts(&lang, &script, &country)
+            });
+
+        if let Some(resolved) = tag {
+            set_default_locale_tag(&resolved);
+        }
+
+        unsafe {
+            env_fn!(env, DeleteLocalRef)(env, locale_obj);
+            env_fn!(env, DeleteLocalRef)(env, locale_cls as jobject);
+        }
     }
 
     unsafe fn jstring_to_rust(env: *mut JNIEnv, value: jstring) -> String {
@@ -2464,5 +2626,45 @@ mod tests {
             crate::managed_host::unbound_android_internet_reachability(),
             NETWORK_REACHABILITY_LOCAL_AREA
         );
+    }
+
+    #[test]
+    fn android_locale_tag_normalization_and_formatting_handle_bcp47_and_und() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        assert_eq!(normalize_android_locale_tag("en-US"), Some("en-US".into()));
+        assert_eq!(
+            normalize_android_locale_tag("  zh-Hans-CN\n"),
+            Some("zh-Hans-CN".into())
+        );
+        assert_eq!(normalize_android_locale_tag(""), None);
+        assert_eq!(normalize_android_locale_tag("   "), None);
+        assert_eq!(normalize_android_locale_tag("und"), None);
+        assert_eq!(normalize_android_locale_tag("UND"), None);
+        assert_eq!(normalize_android_locale_tag("und-US"), None);
+        assert_eq!(normalize_android_locale_tag("und_US"), None);
+
+        assert_eq!(format_locale_parts("en", "", "US"), Some("en-US".into()));
+        assert_eq!(
+            format_locale_parts("zh", "Hans", "CN"),
+            Some("zh-Hans-CN".into())
+        );
+        assert_eq!(
+            format_locale_parts("zh", "Hant", "TW"),
+            Some("zh-Hant-TW".into())
+        );
+        assert_eq!(format_locale_parts("ja", "", ""), Some("ja".into()));
+        assert_eq!(format_locale_parts("", "", "US"), None);
+        assert_eq!(format_locale_parts("und", "", "US"), None);
+
+        let prev = default_locale_tag();
+        set_default_locale_tag("ru-RU");
+        assert_eq!(default_locale_tag(), "ru-RU");
+        // Undetermined/empty tags must not clobber a valid cached locale.
+        set_default_locale_tag("und");
+        set_default_locale_tag("   ");
+        assert_eq!(default_locale_tag(), "ru-RU");
+        if let Ok(mut slot) = default_locale_tag_slot().lock() {
+            *slot = prev;
+        }
     }
 }

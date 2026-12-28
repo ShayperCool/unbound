@@ -291,23 +291,40 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>The first processor's clock when first asked, in whole MHz (/proc/cpuinfo's
-        /// "cpu MHz", which follows frequency scaling). On macOS (tests/projects/macsysinfo),
+        /// <summary>The processor's clock in whole MHz (Read Only, 0 if unknown; Unity 6000.0
+        /// Scripting API: <c>SystemInfo.processorFrequency</c>). On Android, the maximum CPU clock
+        /// across big.LITTLE clusters from <c>/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq</c>
+        /// (falling back to <c>/proc/cpuinfo</c>). On Linux, <c>/proc/cpuinfo</c>'s "cpu MHz" (with
+        /// sysfs cpufreq fallback on ARM64). On macOS (tests/projects/macsysinfo),
         /// <c>hw.tbfrequency / 10000</c> (2400 on Apple silicon, 0 when unavailable).</summary>
         public static int processorFrequency
         {
             get
             {
+                if (ProjectInfo.IsAndroidPlayer && Unbound.Runtime.MachineIdentity.AndroidProcessorFrequencyMHz > 0)
+                    return Unbound.Runtime.MachineIdentity.AndroidProcessorFrequencyMHz;
                 if (Compat.MacSystemInfoMeasured)
                     return Unbound.Runtime.MachineIdentity.MacHost?.ProcessorFrequency ?? 0;
                 if (s_AppleSiliconFrequency.Value is int apple) return apple;
-                var mhz = OperatingSystem.IsLinux() ? Unbound.Runtime.MachineIdentity.CpuField("cpu MHz") : null;
-                if (mhz != null && double.TryParse(mhz, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double value))
-                    return (int)value;
+                if (OperatingSystem.IsAndroid() || ProjectInfo.IsAndroidPlayer)
+                {
+                    int androidFreq = s_LinuxFallbackProcessorFrequencyMHz.Value;
+                    if (androidFreq > 0) return androidFreq;
+                }
+                else if (OperatingSystem.IsLinux())
+                {
+                    var mhz = Unbound.Runtime.MachineIdentity.CpuField("cpu MHz");
+                    if (mhz != null && double.TryParse(mhz, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double value) && double.IsFinite(value) && value >= 1.0)
+                        return value >= int.MaxValue ? int.MaxValue : (int)value;
+                    int sysfsFreq = s_LinuxFallbackProcessorFrequencyMHz.Value;
+                    if (sysfsFreq > 0) return sysfsFreq;
+                }
                 Unbound.Runtime.Stubs.Ignored("SystemInfo.processorFrequency", "is not read on this machine: it answers 0");
                 return 0;
             }
         }
+        static readonly Lazy<int> s_LinuxFallbackProcessorFrequencyMHz = new Lazy<int>(() =>
+            Unbound.Runtime.MachineIdentity.ReadCpuMaxFrequencyMHz("/sys/devices/system/cpu", "/proc/cpuinfo"));
         /// <summary>Apple silicon's fallback answer on unmeasured releases; null elsewhere.</summary>
         static readonly Lazy<int?> s_AppleSiliconFrequency = new Lazy<int?>(() =>
             OperatingSystem.IsMacOS() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64

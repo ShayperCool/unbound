@@ -1,17 +1,53 @@
 using System;
 using System.Globalization;
+using System.Threading;
 using UnityEngine;
 
 namespace Unbound.Runtime
 {
     /// <summary>The OS's user interface language, as Application.systemLanguage reports it: on
-    /// macOS the first of the user's preferred languages, elsewhere the POSIX locale variables
+    /// Android the JVM's default locale (Java <c>Locale.getDefault()</c> / Android system properties),
+    /// on macOS the first of the user's preferred languages, elsewhere the POSIX locale variables
     /// (LC_ALL, LC_MESSAGES, LANG), else .NET's UI culture.</summary>
     internal static class SystemLocale
     {
-        static SystemLanguage? s_Language;
+        // Cached as a 32-bit int (-1 = uncached) so concurrent first reads on ARM64 cannot observe
+        // a torn Nullable<SystemLanguage> struct.
+        static int s_Language = -1;
+        static string s_AndroidLocale;
 
-        internal static SystemLanguage Language => s_Language ??= LanguageOf(Name());
+        internal static SystemLanguage Language
+        {
+            get
+            {
+                int cached = Volatile.Read(ref s_Language);
+                if (cached >= 0) return (SystemLanguage)cached;
+                var resolved = LanguageOf(Name());
+                Volatile.Write(ref s_Language, (int)resolved);
+                return resolved;
+            }
+        }
+
+        static bool IsUndeterminedLocale(string trimmed)
+        {
+            if (string.IsNullOrEmpty(trimmed)) return true;
+            int sep = trimmed.IndexOfAny(new[] { '-', '_', '.', '@' });
+            var primary = sep >= 0 ? trimmed.AsSpan(0, sep) : trimmed.AsSpan();
+            return primary.IsEmpty || primary.Equals("und", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Sets the Android locale tag read at startup from <c>java.util.Locale.getDefault()</c>
+        /// (or Android system properties) and invalidates the cached <see cref="Language"/>.</summary>
+        internal static void SetAndroidLocale(string locale)
+        {
+            var trimmed = string.IsNullOrWhiteSpace(locale) ? null : locale.Trim();
+            Volatile.Write(ref s_AndroidLocale, trimmed != null && IsUndeterminedLocale(trimmed) ? null : trimmed);
+            Volatile.Write(ref s_Language, -1);
+        }
+
+        internal static string AndroidLocale => Volatile.Read(ref s_AndroidLocale);
+
+        internal static void ResetCacheForTests() => Volatile.Write(ref s_Language, -1);
 
         /// <summary>
         /// Makes the OS culture the game's, with the invariant culture's string comparisons. Unity's
@@ -47,11 +83,18 @@ namespace Unbound.Runtime
             public override CompareInfo CompareInfo => InvariantCulture.CompareInfo;
         }
 
-        /// <summary>The locale name the language comes from. The Unity 6000.0.71f1 macOS Editor
-        /// follows the preferred-language list (German, Traditional Chinese) and ignores LANG and
-        /// LC_ALL (de_DE.UTF-8 stays English) and the locale (fr_FR stays English).</summary>
+        /// <summary>The locale name the language comes from. On Android uses the JVM default locale
+        /// passed from native boot; the Unity 6000.0.71f1 macOS Editor follows the preferred-language
+        /// list (German, Traditional Chinese) and ignores LANG and LC_ALL (de_DE.UTF-8 stays English)
+        /// and the locale (fr_FR stays English).</summary>
         internal static string Name()
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                var androidLocale = Volatile.Read(ref s_AndroidLocale);
+                if (!string.IsNullOrEmpty(androidLocale))
+                    return androidLocale;
+            }
             if (OperatingSystem.IsMacOS())
             {
                 try { return MacPreferences.PreferredLanguage() ?? ""; }
@@ -70,19 +113,30 @@ namespace Unbound.Runtime
         /// BCP 47 (<c>zh-Hant-HK</c>). Chinese is Simplified or Traditional by script or region.</summary>
         internal static SystemLanguage LanguageOf(string locale)
         {
-            if (string.IsNullOrEmpty(locale)) return SystemLanguage.Unknown;
+            if (string.IsNullOrWhiteSpace(locale)) return SystemLanguage.Unknown;
+            locale = locale.Trim();
             int cut = locale.IndexOfAny(new[] { '.', '@' });
-            var parts = (cut >= 0 ? locale.Substring(0, cut) : locale).Split('_', '-');
+            var parts = (cut >= 0 ? locale.Substring(0, cut) : locale).Split(new[] { '_', '-', '#' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return SystemLanguage.Unknown;
             var language = parts[0].ToLowerInvariant();
             if (language == "c" || language == "posix") return SystemLanguage.English;
             if (language == "zh")
             {
+                bool traditionalRegion = false;
                 for (int i = 1; i < parts.Length; i++)
                 {
-                    var part = parts[i].ToUpperInvariant();
-                    if (part == "HANT" || part == "TW" || part == "HK" || part == "MO") return SystemLanguage.ChineseTraditional;
+                    var part = parts[i];
+                    if (part.Length == 1) break; // BCP-47 extension / private-use singleton (u, t, x, ...)
+                    if (part.Equals("Hans", StringComparison.OrdinalIgnoreCase)) return SystemLanguage.ChineseSimplified;
+                    if (part.Equals("Hant", StringComparison.OrdinalIgnoreCase)) return SystemLanguage.ChineseTraditional;
+                    if (part.Equals("TW", StringComparison.OrdinalIgnoreCase)
+                        || part.Equals("HK", StringComparison.OrdinalIgnoreCase)
+                        || part.Equals("MO", StringComparison.OrdinalIgnoreCase))
+                    {
+                        traditionalRegion = true;
+                    }
                 }
-                return SystemLanguage.ChineseSimplified;
+                return traditionalRegion ? SystemLanguage.ChineseTraditional : SystemLanguage.ChineseSimplified;
             }
             switch (language)
             {
