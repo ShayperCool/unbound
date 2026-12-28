@@ -71,14 +71,29 @@ namespace UnityEngine
         /// script sets is kept by the active level: selecting that level again gives it back
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/mipmaplimit limitNeg,
         /// afterSetLevel1; other settings' setters are not measured so).</summary>
+        internal static System.Text.Json.JsonElement MakeIntJsonElement(int value)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return doc.RootElement.Clone();
+        }
+
         public static int globalTextureMipmapLimit
         {
             get => s_GlobalTextureMipmapLimit;
             set
             {
-                s_GlobalTextureMipmapLimit = Math.Max(0, value);
+                int clamped = Math.Max(0, value);
+                s_GlobalTextureMipmapLimit = clamped;
                 if (s_LevelSettings != null && s_Level >= 0 && s_Level < s_LevelSettings.Count && s_LevelSettings[s_Level] is { } level)
-                    level["globalTextureMipmapLimit"] = System.Text.Json.JsonSerializer.SerializeToElement(s_GlobalTextureMipmapLimit);
+                {
+                    if (!level.TryGetValue("globalTextureMipmapLimit", out var existing)
+                        || existing.ValueKind != System.Text.Json.JsonValueKind.Number
+                        || !existing.TryGetInt32(out int existingInt)
+                        || existingInt != clamped)
+                    {
+                        level["globalTextureMipmapLimit"] = MakeIntJsonElement(clamped);
+                    }
+                }
                 Texture.SetActiveMipmapLimit(s_GlobalTextureMipmapLimit);
             }
         }
@@ -141,6 +156,7 @@ namespace UnityEngine
             s_Level = Mathf.Clamp(index, 0, names.Length - 1);
             ApplyLevel(s_Level);
             Unbound.Runtime.GfxStream.SyncDefaultRenderingLayer();
+            Unbound.Runtime.PlayerLoopDriver.SyncPacingToNative();
             if (previous != s_Level) activeQualityLevelChanged?.Invoke(previous, s_Level);
         }
 
@@ -170,7 +186,7 @@ namespace UnityEngine
             streamingMipmapsAddAllCameras = B("streamingMipmapsAddAllCameras", streamingMipmapsAddAllCameras);
             streamingMipmapsMaxFileIORequests = I("streamingMipmapsMaxFileIORequests", streamingMipmapsMaxFileIORequests);
             skinWeights = (SkinWeights)I("skinWeights", (int)skinWeights);
-            globalTextureMipmapLimit = I("globalTextureMipmapLimit", globalTextureMipmapLimit);
+            globalTextureMipmapLimit = I("globalTextureMipmapLimit", I("textureQuality", globalTextureMipmapLimit));
             if (d.TryGetValue("textureMipmapLimitSettings", out var groups) && groups.ValueKind == System.Text.Json.JsonValueKind.Array && groups.GetArrayLength() > 0
                 && !Unbound.Runtime.Compat.MipmapLimitGroupsMeasured)
             {

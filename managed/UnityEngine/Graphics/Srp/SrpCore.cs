@@ -1,7 +1,10 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Unbound.Runtime;
 
 namespace UnityEngine.Rendering
@@ -624,9 +627,105 @@ namespace UnityEngine.Rendering
         internal static T LoadRef<T>((string Guid, long FileId)? reference) where T : Object =>
             reference.HasValue ? AssetDatabaseRuntime.Load(reference.Value.Guid, reference.Value.FileId, typeof(T)) as T : null;
 
-        /// <summary>Populates <see cref="Project"/>, light/sort flags, and quality-level pipeline
-        /// references from <c>ProjectSettings/GraphicsSettings.asset</c> and
-        /// <c>ProjectSettings/QualitySettings.asset</c> for standalone mobile hosts.</summary>
+        static bool TryReadFiniteDouble(YNode node, out double value)
+        {
+            value = 0;
+            if (node == null || node.Kind != YKind.Scalar) return false;
+            var s = node.Scalar;
+            return !string.IsNullOrEmpty(s)
+                && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+                && double.IsFinite(value);
+        }
+
+        /// <summary>Converts a <c>QualitySettings.asset</c> level YAML map into the JSON-element
+        /// dictionary expected by <see cref="QualitySettings.s_LevelSettings"/> without reflection
+        /// (NativeAOT-safe for Android and iOS players).</summary>
+        static Dictionary<string, JsonElement> ParseQualityLevelSettings(YNode lvl)
+        {
+            var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            if (lvl == null || lvl.Kind != YKind.Map || lvl.Keys == null || lvl.Values == null)
+                return result;
+
+            var buffer = new ArrayBufferWriter<byte>(512);
+            bool wroteAny = false;
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                for (int i = 0; i < lvl.Keys.Length; i++)
+                {
+                    string key = lvl.Keys[i];
+                    var val = lvl.Values[i];
+                    if (string.IsNullOrEmpty(key) || val == null) continue;
+                    if (key == "name" || key == "customRenderPipeline" || key == "excludedTargetPlatforms")
+                        continue;
+
+                    if (key == "textureMipmapLimitSettings")
+                    {
+                        if (val.Kind == YKind.Seq && val.Items != null)
+                        {
+                            writer.WritePropertyName(key);
+                            writer.WriteStartArray();
+                            for (int j = 0; j < val.Items.Length; j++)
+                            {
+                                var entry = val.Items[j];
+                                int mode = entry?.Get("limitBiasMode")?.AsInt() ?? 0;
+                                int bias = entry?.Get("limitBias")?.AsInt() ?? 0;
+                                writer.WriteStartObject();
+                                writer.WriteNumber("limitBiasMode", mode);
+                                writer.WriteNumber("limitBias", bias);
+                                writer.WriteEndObject();
+                            }
+                            writer.WriteEndArray();
+                            wroteAny = true;
+                        }
+                        continue;
+                    }
+
+                    if (TryReadFiniteDouble(val, out double scalarNum))
+                    {
+                        writer.WriteNumber(key, scalarNum);
+                        wroteAny = true;
+                    }
+                    else if (val.Kind == YKind.Map && val.Values != null && val.Values.Length > 0)
+                    {
+                        bool allNumeric = true;
+                        for (int j = 0; j < val.Values.Length; j++)
+                        {
+                            if (!TryReadFiniteDouble(val.Values[j], out _))
+                            {
+                                allNumeric = false;
+                                break;
+                            }
+                        }
+                        if (allNumeric)
+                        {
+                            writer.WritePropertyName(key);
+                            writer.WriteStartArray();
+                            for (int j = 0; j < val.Values.Length; j++)
+                            {
+                                TryReadFiniteDouble(val.Values[j], out double part);
+                                writer.WriteNumberValue(part);
+                            }
+                            writer.WriteEndArray();
+                            wroteAny = true;
+                        }
+                    }
+                }
+                writer.WriteEndObject();
+            }
+
+            if (!wroteAny) return result;
+            using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+                result[prop.Name] = prop.Value.Clone();
+            return result;
+        }
+
+        /// <summary>Populates <see cref="Project"/>, light/sort flags, shader modes, and
+        /// <see cref="QualitySettings"/> (including platform-filtered levels, per-level settings,
+        /// and <c>m_PerPlatformDefaultQuality</c> on standalone players) from
+        /// <c>ProjectSettings/GraphicsSettings.asset</c> and
+        /// <c>ProjectSettings/QualitySettings.asset</c>.</summary>
         internal static void LoadProjectRenderPipelinesFromSettings()
         {
             if ((!Native.IsReady && Native.DocumentLoaderOverride == null) || string.IsNullOrEmpty(ProjectInfo.ProjectPath))
@@ -650,6 +749,19 @@ namespace UnityEngine.Rendering
                 if (r.IsNull || string.IsNullOrEmpty(r.Guid))
                     return null;
                 return (r.Guid, r.FileId);
+            }
+
+            static string[] ReadExcludedPlatforms(YNode lvl)
+            {
+                if (lvl.Get("excludedTargetPlatforms") is not YNode seq || seq.Kind != YKind.Seq || seq.Items == null || seq.Items.Length == 0)
+                    return Array.Empty<string>();
+                var list = new List<string>(seq.Items.Length);
+                for (int i = 0; i < seq.Items.Length; i++)
+                {
+                    var p = seq.Items[i]?.AsString();
+                    if (!string.IsNullOrEmpty(p)) list.Add(p);
+                }
+                return list.Count > 0 ? list.ToArray() : Array.Empty<string>();
             }
 
             var project = new ProjectRenderPipeline();
@@ -677,8 +789,37 @@ namespace UnityEngine.Rendering
                             lightsUseColorTemperature = temp.AsInt() != 0;
                         if (body.Get("m_TransparencySortMode") is YNode sortMode)
                             transparencySortMode = (TransparencySortMode)sortMode.AsInt();
+                        if (body.Get("m_TransparencySortAxis") is YNode sortAxis && sortAxis.Kind == YKind.Map)
+                        {
+                            TryReadFiniteDouble(sortAxis.Get("x"), out double ax);
+                            TryReadFiniteDouble(sortAxis.Get("y"), out double ay);
+                            TryReadFiniteDouble(sortAxis.Get("z"), out double az);
+                            transparencySortAxis = new Vector3((float)ax, (float)ay, (float)az);
+                        }
+                        if (body.Get("m_DefaultRenderingPath") is YNode defPath)
+                            Camera.s_DefaultRenderingPath = (RenderingPath)defPath.AsInt();
                         if (body.Get("m_LightProbeOutsideHullStrategy") is YNode lp)
                             lightProbeOutsideHullStrategy = (LightProbeOutsideHullStrategy)lp.AsInt();
+                        if (body.Kind == YKind.Map && body.Keys != null)
+                        {
+                            Dictionary<string, int> shaderModes = null;
+                            Dictionary<string, (string, long)> shaderRefs = null;
+                            for (int i = 0; i < body.Keys.Length; i++)
+                            {
+                                var child = body.Values[i];
+                                if (child == null || child.Kind != YKind.Map) continue;
+                                if (child.Get("m_Mode") is not YNode modeNode || modeNode.Kind != YKind.Scalar) continue;
+                                shaderModes ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                                shaderModes[body.Keys[i]] = modeNode.AsInt();
+                                if (ReadAssetRef(child.Get("m_Shader")) is { } sRef)
+                                {
+                                    shaderRefs ??= new Dictionary<string, (string, long)>(StringComparer.Ordinal);
+                                    shaderRefs[body.Keys[i]] = sRef;
+                                }
+                            }
+                            if (shaderModes != null)
+                                LoadShaderModes(shaderModes, shaderRefs);
+                        }
                         break;
                     }
                 }
@@ -688,8 +829,16 @@ namespace UnityEngine.Rendering
                 Debug.LogWarning($"Unbound: reading GraphicsSettings: {e.Message}");
             }
 
+            string platformKey = ProjectInfo.IsAndroidPlayer ? "Android"
+                : ProjectInfo.IsIosPlayer ? "iPhone"
+                : ProjectInfo.IsDesktopPlayer ? "Standalone"
+                : null;
+
             var qualityPath = ResolveProjectSettingFile("QualitySettings.asset");
             string[] qualityLevelNames = null;
+            List<Dictionary<string, JsonElement>> qualityLevelSettings = null;
+            List<(string Name, (string Guid, long FileId)? Pipeline, string[] ExcludedPlatforms)> allQualityLevels = null;
+            List<string> mipmapLimitGroupNames = null;
             int initialQuality = -1;
             try
             {
@@ -699,19 +848,94 @@ namespace UnityEngine.Rendering
                     {
                         if (doc.ClassId != 47) continue;
                         var body = doc.Body;
+                        if (body.Get("m_TextureMipmapLimitGroupNames") is YNode groupsNode && groupsNode.Kind == YKind.Seq && groupsNode.Items != null)
+                        {
+                            mipmapLimitGroupNames = new List<string>(groupsNode.Items.Length);
+                            for (int i = 0; i < groupsNode.Items.Length; i++)
+                            {
+                                var g = groupsNode.Items[i]?.AsString();
+                                if (!string.IsNullOrEmpty(g)) mipmapLimitGroupNames.Add(g);
+                            }
+                        }
                         if (body.Get("m_QualitySettings") is YNode levels && levels.Kind == YKind.Seq && levels.Items != null && levels.Items.Length > 0)
                         {
-                            var levelNames = new List<string>(levels.Items.Length);
-                            for (int i = 0; i < levels.Items.Length; i++)
+                            int total = levels.Items.Length;
+                            allQualityLevels = new List<(string, (string, long)?, string[])>(total);
+                            var offered = new List<(int OrigIndex, string Name, (string Guid, long FileId)? Pipeline, Dictionary<string, JsonElement> Settings)>(total);
+
+                            for (int i = 0; i < total; i++)
                             {
                                 var lvl = levels.Items[i];
-                                levelNames.Add(lvl.Get("name")?.AsString() ?? "");
-                                project.QualityLevels.Add(ReadAssetRef(lvl.Get("customRenderPipeline")));
+                                string name = lvl.Get("name")?.AsString() ?? "";
+                                var pipeline = ReadAssetRef(lvl.Get("customRenderPipeline"));
+                                var excluded = ReadExcludedPlatforms(lvl);
+                                allQualityLevels.Add((name, pipeline, excluded));
+
+                                bool isExcluded = false;
+                                if (platformKey != null && excluded.Length > 0)
+                                {
+                                    for (int j = 0; j < excluded.Length; j++)
+                                    {
+                                        if (string.Equals(excluded[j], platformKey, StringComparison.Ordinal))
+                                        {
+                                            isExcluded = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!isExcluded)
+                                    offered.Add((i, name, pipeline, ParseQualityLevelSettings(lvl)));
                             }
-                            qualityLevelNames = levelNames.ToArray();
-                            int current = body.Get("m_CurrentQuality")?.AsInt() ?? 0;
-                            if (current >= 0 && current < levelNames.Count)
-                                initialQuality = current;
+
+                            if (offered.Count == 0)
+                            {
+                                for (int i = 0; i < total; i++)
+                                {
+                                    var lvl = levels.Items[i];
+                                    offered.Add((i, allQualityLevels[i].Name, allQualityLevels[i].Pipeline, ParseQualityLevelSettings(lvl)));
+                                }
+                            }
+
+                            var levelNames = new string[offered.Count];
+                            qualityLevelSettings = new List<Dictionary<string, JsonElement>>(offered.Count);
+                            for (int i = 0; i < offered.Count; i++)
+                            {
+                                levelNames[i] = offered[i].Name;
+                                project.QualityLevels.Add(offered[i].Pipeline);
+                                qualityLevelSettings.Add(offered[i].Settings);
+                            }
+                            qualityLevelNames = levelNames;
+
+                            int rawInitial = -1;
+                            if (platformKey != null
+                                && body.Get("m_PerPlatformDefaultQuality") is YNode perPlatform
+                                && perPlatform.Kind == YKind.Map
+                                && perPlatform.Get(platformKey) is YNode platformDefaultNode
+                                && platformDefaultNode.Kind == YKind.Scalar
+                                && int.TryParse(platformDefaultNode.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out int platformDefault))
+                            {
+                                rawInitial = platformDefault;
+                            }
+                            if (rawInitial < 0)
+                                rawInitial = body.Get("m_CurrentQuality")?.AsInt() ?? 0;
+                            if (rawInitial < 0) rawInitial = 0;
+
+                            if (rawInitial >= total)
+                            {
+                                initialQuality = offered.Count - 1;
+                            }
+                            else
+                            {
+                                initialQuality = 0;
+                                for (int i = 0; i < offered.Count; i++)
+                                {
+                                    if (offered[i].OrigIndex == rawInitial)
+                                    {
+                                        initialQuality = i;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         break;
                     }
@@ -731,8 +955,12 @@ namespace UnityEngine.Rendering
             if (qualityLevelNames != null && qualityLevelNames.Length > 0)
             {
                 QualitySettings.Internal_SetNames(qualityLevelNames);
+                QualitySettings.s_LevelSettings = qualityLevelSettings;
+                QualitySettings.Internal_SetTextureMipmapLimitGroupNames(mipmapLimitGroupNames);
+                QualitySettings.Internal_SetAllLevels(allQualityLevels);
                 if (initialQuality >= 0)
                     QualitySettings.Internal_SetInitialQualityLevel(initialQuality);
+                PlayerLoopDriver.SyncPacingToNative();
             }
             GfxStream.SyncDefaultRenderingLayer();
         }

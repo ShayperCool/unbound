@@ -257,7 +257,7 @@ namespace Unbound.Runtime
             s_ScreenShadows = false;
             s_ScreenShadowMask = null;
             var light = LightingGlobals.MainLightOf();
-            if (light == null || light.shadows == LightShadows.None || QualitySettings.shadows == ShadowQuality.Disable) return false;
+            if (light == null || light.shadows == LightShadows.None || QualitySettings.shadows == ShadowQuality.Disable || !(QualitySettings.shadowDistance > 0f)) return false;
             if (GraphicsSettings.ScreenShadowsDisabled()) return false;
             var shadow = RenderDirectionalShadow(light, camera, context, width, height, collectScreenSpace, out _);
             if (shadow == null) return false;
@@ -437,6 +437,7 @@ namespace Unbound.Runtime
             bool collectScreenSpace, out Matrix4x4 firstWorldToShadow)
         {
             firstWorldToShadow = Matrix4x4.identity;
+            if (QualitySettings.shadows == ShadowQuality.Disable || !(QualitySettings.shadowDistance > 0f)) return null;
             float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             if (distance <= context.NearClip) return null;
             Material collector = null;
@@ -697,7 +698,7 @@ namespace Unbound.Runtime
         /// collecting draws, skinning, or allocating shadow maps.</summary>
         internal static void CullBuiltinShadowVisibilityForSkipRender(CameraContext context)
         {
-            if (QualitySettings.shadows == ShadowQuality.Disable || LightingGlobals.UseSceneHeadlight) return;
+            if (QualitySettings.shadows == ShadowQuality.Disable || !(QualitySettings.shadowDistance > 0f) || LightingGlobals.UseSceneHeadlight) return;
             if (context.Camera != null && context.Camera.actualRenderingPath == RenderingPath.VertexLit) return;
             float shadowDist = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             bool dirEnabled = shadowDist > context.NearClip;
@@ -1207,7 +1208,7 @@ namespace Unbound.Runtime
         static void RenderAdditionalShadows(Camera camera, CameraContext context, int width, int height, bool collectScreenSpace)
         {
             ClearLightShadows();
-            if (QualitySettings.shadows == ShadowQuality.Disable) return;
+            if (QualitySettings.shadows == ShadowQuality.Disable || !(QualitySettings.shadowDistance > 0f)) return;
             bool any = false;
             foreach (var light in ForwardLights.Lights)
             {

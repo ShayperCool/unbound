@@ -3150,7 +3150,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 5;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 6;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -3400,6 +3400,52 @@ impl BootBinWriter {
     }
 }
 
+/// Parses `MemTotal:` from `/proc/meminfo` text and returns total physical RAM in MiB
+/// (`floor(MemTotal_kB / 1024)`), matching Unity's `SystemInfo.systemMemorySize`.
+pub(crate) fn parse_proc_meminfo_total_mb(content: &str) -> Option<i32> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        let mb = kb / 1024;
+        if mb > 0 {
+            return i32::try_from(mb).ok();
+        }
+        return None;
+    }
+    None
+}
+
+/// Queries total physical RAM in MiB (`floor(bytes / (1024 * 1024))`) once at startup.
+/// Prefers `/proc/meminfo` (`MemTotal`) and falls back to `sysconf(_SC_PHYS_PAGES) *
+/// sysconf(_SC_PAGE_SIZE)` so restricted SELinux environments still report real device memory.
+/// Returns `0` only if neither OS query succeeds.
+pub(crate) fn query_system_memory_mb() -> i32 {
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(mb) = parse_proc_meminfo_total_mb(&text)
+    {
+        return mb;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: POSIX/Bionic `sysconf` queries read-only kernel page count and page size.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
+        if pages > 0 && page_size > 0 {
+            let bytes = (pages as u128).saturating_mul(page_size as u128);
+            let mb = bytes / (1024 * 1024);
+            if mb > 0
+                && let Ok(v) = i32::try_from(mb)
+            {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_boot_config_binary(
     data_dir: &std::path::Path,
     managed_dir: &std::path::Path,
@@ -3407,6 +3453,7 @@ pub(crate) fn encode_boot_config_binary(
     manifest: &AndroidPackManifest,
     operating_system: &str,
     device_model: &str,
+    system_memory_mb: i32,
     builtins: &serde_json::Value,
     features: &[&str],
     input_axes: &[BootInputAxisJson],
@@ -3608,6 +3655,7 @@ pub(crate) fn encode_boot_config_binary(
 
     w.write_i32(manifest.active_input_handler);
     w.write_str(&manifest.cloud_project_id);
+    w.write_i32(system_memory_mb);
 
     w.buf
 }
@@ -4468,6 +4516,7 @@ mod android_coreclr {
         let t_cfg = std::time::Instant::now();
         let os_str = android_operating_system_string();
         let dev_model = android_device_model_string();
+        let system_memory_mb = super::query_system_memory_mb();
         let builtins = super::builtin_resources_for_version(&manifest.unity_version);
         let features = super::compat_features_for_version(&manifest.unity_version);
         let input_axes = super::load_input_axes(&data_dir, &manifest.unity_version);
@@ -4478,6 +4527,7 @@ mod android_coreclr {
             manifest,
             &os_str,
             &dev_model,
+            system_memory_mb,
             &builtins,
             &features,
             &input_axes,
@@ -6278,6 +6328,7 @@ InputManager:
             &manifest,
             "Android OS 15",
             "TestDevice",
+            3922,
             &builtins,
             &["ImplicitUguiReferences"],
             &axes,
@@ -6294,7 +6345,7 @@ InputManager:
         assert!(as_lossy.contains("Sprites-Default"));
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
         let cloud_id = b"264da68f-1111-2222-3333-444455556666";
-        let tail_start = bytes.len() - cloud_id.len() - 4 - 4;
+        let tail_start = bytes.len() - 4 - cloud_id.len() - 4 - 4;
         assert_eq!(
             i32::from_le_bytes(bytes[tail_start..tail_start + 4].try_into().unwrap()),
             2
@@ -6303,7 +6354,14 @@ InputManager:
             u32::from_le_bytes(bytes[tail_start + 4..tail_start + 8].try_into().unwrap()) as usize,
             cloud_id.len()
         );
-        assert_eq!(&bytes[tail_start + 8..], cloud_id);
+        assert_eq!(
+            &bytes[tail_start + 8..tail_start + 8 + cloud_id.len()],
+            cloud_id
+        );
+        assert_eq!(
+            i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+            3922
+        );
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",
@@ -7699,5 +7757,42 @@ InputManager:
 
         crate::bundles::close(id);
         let _ = trim_native_caches();
+    }
+
+    #[test]
+    fn parse_proc_meminfo_total_mb_parses_standard_and_rejects_invalid() {
+        let android_4gb = "MemTotal:        4016128 kB\nMemFree:          512000 kB\nMemAvailable:    1800000 kB\n";
+        assert_eq!(parse_proc_meminfo_total_mb(android_4gb), Some(3922));
+
+        let tabbed = "MemFree: 1000 kB\nMemTotal:\t8388608\tkB\n";
+        assert_eq!(parse_proc_meminfo_total_mb(tabbed), Some(8192));
+
+        // Truncates fractional MiB toward zero (`floor(kB / 1024)`).
+        assert_eq!(
+            parse_proc_meminfo_total_mb("MemTotal: 4017151 kB\n"),
+            Some(3922)
+        );
+
+        // Rejects missing, zero, sub-1MiB, or malformed lines.
+        assert_eq!(parse_proc_meminfo_total_mb("MemFree: 4016128 kB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_mb("MemTotal: 0 kB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_mb("MemTotal: 1023 kB\n"), None);
+        assert_eq!(
+            parse_proc_meminfo_total_mb("MemTotal: notanumber kB\n"),
+            None
+        );
+        assert_eq!(parse_proc_meminfo_total_mb(""), None);
+    }
+
+    #[test]
+    fn query_system_memory_mb_matches_linux_host() {
+        let mb = query_system_memory_mb();
+        assert!(mb > 0, "expected positive system memory in MiB, got {mb}");
+        #[cfg(target_os = "linux")]
+        {
+            let text = std::fs::read_to_string("/proc/meminfo").expect("read /proc/meminfo");
+            let expected = parse_proc_meminfo_total_mb(&text).expect("parse /proc/meminfo");
+            assert_eq!(mb, expected);
+        }
     }
 }

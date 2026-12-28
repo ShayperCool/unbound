@@ -160,6 +160,9 @@ namespace UnityEngine.Tests
             bool prevColorTemp = UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature;
             var prevSortMode = UnityEngine.Rendering.GraphicsSettings.transparencySortMode;
             string[] prevQualityNames = QualitySettings.names;
+            var prevLevelSettings = QualitySettings.s_LevelSettings;
+            var prevAllLevels = QualitySettings.s_AllLevels;
+            var prevMipGroups = new System.Collections.Generic.List<string>(QualitySettings.Internal_GetTextureMipmapLimitGroups());
             int prevQualityLevel = QualitySettings.GetQualityLevel();
             const string rpGuid = "1234567890abcdef1234567890abcdef";
             const string qualityRpGuid = "fedcba0987654321fedcba0987654321";
@@ -283,6 +286,9 @@ namespace UnityEngine.Tests
                 UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature = prevColorTemp;
                 UnityEngine.Rendering.GraphicsSettings.transparencySortMode = prevSortMode;
                 QualitySettings.Internal_SetNames(prevQualityNames);
+                QualitySettings.s_LevelSettings = prevLevelSettings;
+                QualitySettings.Internal_SetAllLevels(prevAllLevels);
+                QualitySettings.Internal_SetTextureMipmapLimitGroupNames(prevMipGroups);
                 QualitySettings.ClearPipelineCache();
                 QualitySettings.Internal_SetInitialQualityLevel(prevQualityLevel);
                 Native.DocumentLoaderOverride = prevLoader;

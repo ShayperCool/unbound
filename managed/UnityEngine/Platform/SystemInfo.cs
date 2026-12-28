@@ -14,6 +14,41 @@ namespace UnityEngine
     {
         public const string unsupportedIdentifier = "n/a";
 
+        /// <summary>Parses a single <c>/proc/meminfo</c> line for <c>MemTotal:</c> and returns
+        /// total physical RAM in MiB (<c>floor(MemTotal_kB / 1024)</c>).</summary>
+        internal static bool TryParseProcMemInfoLine(string line, out int memoryMb)
+        {
+            memoryMb = 0;
+            if (string.IsNullOrEmpty(line) || !line.StartsWith("MemTotal:", StringComparison.Ordinal))
+                return false;
+            var span = line.AsSpan("MemTotal:".Length).TrimStart();
+            int len = 0;
+            while (len < span.Length && !char.IsWhiteSpace(span[len])) len++;
+            if (len == 0) return false;
+            if (!long.TryParse(span.Slice(0, len), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out long kb) || kb <= 0)
+                return false;
+            long mb = kb / 1024;
+            if (mb <= 0 || mb > int.MaxValue) return false;
+            memoryMb = (int)mb;
+            return true;
+        }
+
+        /// <summary>Parses full <c>/proc/meminfo</c> text for <c>MemTotal:</c> in MiB.</summary>
+        internal static bool TryParseProcMemInfoTotalMb(string content, out int memoryMb)
+        {
+            memoryMb = 0;
+            if (string.IsNullOrEmpty(content)) return false;
+            using var reader = new StringReader(content);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (TryParseProcMemInfoLine(line, out memoryMb))
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>/proc/meminfo's MemTotal in MiB; on macOS hw.memsize in MiB (16384 on a 16 GB
         /// Mac, as the macOS Editor answers).</summary>
         static readonly Lazy<int> s_MemoryMb = new Lazy<int>(() =>
@@ -23,8 +58,8 @@ namespace UnityEngine
             try
             {
                 foreach (var line in File.ReadLines("/proc/meminfo"))
-                    if (line.StartsWith("MemTotal:"))
-                        return (int)(long.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]) / 1024);
+                    if (TryParseProcMemInfoLine(line, out int mb))
+                        return mb;
             }
             catch (Exception) { }
             return 8192;
@@ -294,6 +329,8 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("GetPhysicalMemoryMB");
+                if (ProjectInfo.IsAndroidPlayer && Unbound.Runtime.MachineIdentity.AndroidSystemMemoryMb > 0)
+                    return Unbound.Runtime.MachineIdentity.AndroidSystemMemoryMb;
                 if (Compat.MacSystemInfoMeasured && Unbound.Runtime.MachineIdentity.MacHost is { SystemMemoryMb: > 0 } mac)
                     return mac.SystemMemoryMb;
                 return s_MemoryMb.Value;

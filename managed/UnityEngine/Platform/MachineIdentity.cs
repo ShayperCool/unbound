@@ -55,6 +55,7 @@ namespace Unbound.Runtime
         static Gpu s_AndroidGpu;
         static string s_AndroidOperatingSystem;
         static string s_AndroidDeviceModel;
+        static int s_AndroidSystemMemoryMb;
 
         /// <summary>Sets the live Android GPU identity read from `wgpu::Adapter::get_info()`.</summary>
         internal static void SetAndroidGpu(string name, string vendor, string version, int vendorId, int deviceId, int memoryMb = 1024)
@@ -89,8 +90,15 @@ namespace Unbound.Runtime
             if (!string.IsNullOrEmpty(deviceModel)) s_AndroidDeviceModel = deviceModel;
         }
 
+        /// <summary>Sets the physical RAM in MiB queried once by the native Android host.</summary>
+        internal static void SetAndroidSystemMemoryMb(int memoryMb)
+        {
+            s_AndroidSystemMemoryMb = memoryMb > 0 ? memoryMb : 0;
+        }
+
         internal static string AndroidOperatingSystem => s_AndroidOperatingSystem;
         internal static string AndroidDeviceModel => s_AndroidDeviceModel;
+        internal static int AndroidSystemMemoryMb => s_AndroidSystemMemoryMb;
 
         /// <summary>The GPU's identity as the run's graphics device reads it, null when it could
         /// not be read.</summary>

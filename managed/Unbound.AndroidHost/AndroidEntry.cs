@@ -30,6 +30,7 @@ internal sealed class AndroidBootConfig
     public int GraphicsDeviceMemoryMb { get; set; }
     public string OperatingSystem { get; set; } = "";
     public string DeviceModel { get; set; } = "";
+    public int SystemMemoryMb { get; set; }
     public string FirstScene { get; set; } = "";
     public int ScreenWidth { get; set; } = 1080;
     public int ScreenHeight { get; set; } = 1920;
@@ -761,6 +762,7 @@ public static unsafe class AndroidEntry
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
 
             MachineIdentity.SetAndroidOs(cfg.OperatingSystem, cfg.DeviceModel);
+            MachineIdentity.SetAndroidSystemMemoryMb(cfg.SystemMemoryMb);
             // Match the Vulkan conventions baked into Android's precompiled `shaders.ushader`
             // bundle (reversed-Z and top-down wgpu NDC) on both Vulkan and GLES3 backends.
             GraphicsDeviceProfile.Select("Vulkan", "Direct");
@@ -892,7 +894,11 @@ public static unsafe class AndroidEntry
 
             s_Initialized = true;
             LogInfo($"Unbound.AndroidHost: boot stages {s_PrepareTimingSummary} gpuJni={msGpuJni}ms pipelines={msPipelines - msGpuJni}ms playerLoopBoot={msBoot - msPipelines}ms startTotal={msBoot}ms");
-            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={s_PreparedAssemblyCount}, sortingLayers={SortingLayer.s_Layers.Count}, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
+            int activeQuality = QualitySettings.GetQualityLevel();
+            string activeQualityName = activeQuality >= 0 && activeQuality < QualitySettings.names.Length
+                ? QualitySettings.names[activeQuality]
+                : "";
+            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={s_PreparedAssemblyCount}, sortingLayers={SortingLayer.s_Layers.Count}, quality={activeQuality}({activeQualityName}), shadows={QualitySettings.shadows}, ram={SystemInfo.systemMemorySize}MB, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
             return 0;
         }
         catch (Exception e)
@@ -1367,7 +1373,7 @@ public static unsafe class AndroidEntry
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 5)
+        if (version < 1 || version > 6)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1438,6 +1444,8 @@ public static unsafe class AndroidEntry
             cfg.ActiveInputHandler = r.ReadI32();
         if (version >= 5)
             cfg.CloudProjectId = r.ReadStr();
+        if (version >= 6)
+            cfg.SystemMemoryMb = r.ReadI32();
         return cfg;
     }
 

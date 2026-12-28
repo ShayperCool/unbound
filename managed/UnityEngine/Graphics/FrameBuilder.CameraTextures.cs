@@ -17,7 +17,7 @@ namespace Unbound.Runtime
         internal static bool NeedsShadowDepth(CameraContext context)
         {
             if (!GraphicsSettings.UsesScreenSpaceShadows) return false;
-            if (QualitySettings.shadows == ShadowQuality.Disable) return false;
+            if (QualitySettings.shadows == ShadowQuality.Disable || !(QualitySettings.shadowDistance > 0f)) return false;
             if (Mathf.Min(QualitySettings.shadowDistance, context.FarClip) <= context.NearClip) return false;
             var main = LightingGlobals.MainLightOf();
             if (main != null && main.shadows != LightShadows.None) return true;
