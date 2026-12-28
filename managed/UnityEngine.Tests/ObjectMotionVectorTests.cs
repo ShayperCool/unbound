@@ -264,13 +264,14 @@ namespace UnityEngine.Tests
             return skin;
         }
 
-        /// <summary>The motion pass's view of a skinned renderer's draw this frame, and its
-        /// deformed mesh (in world space, drawn with the identity).</summary>
-        static Mesh MotionDraw(SkinnedMeshRenderer skin, out bool moving, out Matrix4x4 previous)
+        /// <summary>The motion pass's view of a skinned renderer's draw this frame, its draw model
+        /// matrix (skin root local-to-world), and its deformed mesh (in skin root local space).</summary>
+        static Mesh MotionDraw(SkinnedMeshRenderer skin, out bool moving, out Matrix4x4 previous, out Matrix4x4 model)
         {
             Time.s_FrameCount++;
-            var mesh = skin.DrawGeometry(out var model);
-            Assert.Equal(Matrix4x4.identity, model);
+            var mesh = skin.DrawGeometry(out model);
+            var skinRoot = skin.rootBone != null ? skin.rootBone : skin.transform;
+            Assert.Equal(skinRoot.localToWorldMatrix, model);
             Assert.True(FrameBuilder.ObjectMotion(new FrameBuilder.DrawItem { Renderer = skin, Model = model }, out previous, out moving, out _));
             mesh.EnsureNativeSkinReadback();
             return mesh;
@@ -282,22 +283,22 @@ namespace UnityEngine.Tests
             var skin = Ribbon(out _);
             var root = skin.transform;
             root.position = new Vector3(5f, 0f, 0f);
-            MotionDraw(skin, out bool moving, out var previous);
+            MotionDraw(skin, out bool moving, out var previous, out var model);
             Assert.False(moving);
-            Assert.Equal(Matrix4x4.identity, previous);
-            // Turned a quarter and moved up: the previous matrix puts this frame's world-space
-            // skin back where the renderer was.
+            Assert.Equal(model, previous);
+            // Turned a quarter and moved up: the previous matrix puts this frame's SkinRoot-space
+            // vertices back where the renderer was in world space.
             root.SetPositionAndRotation(new Vector3(5f, 1f, 0f), Quaternion.Euler(0f, 0f, 90f));
-            var mesh = MotionDraw(skin, out moving, out previous);
+            var mesh = MotionDraw(skin, out moving, out previous, out model);
             Assert.True(moving);
             var was = new[] { new Vector3(5f, 0f, 0f), new Vector3(6f, 0f, 0f), new Vector3(5f, 2f, 0f), new Vector3(6f, 2f, 0f) };
             for (int i = 0; i < 4; i++)
                 Assert.True((previous.MultiplyPoint3x4(mesh.m_Vertices[i]) - was[i]).magnitude < 1e-4f, $"{i}");
-            // Kept again (a player-loop motion render's frame end): still.
+            // Kept again (a player-loop motion render's frame end): still (previous == model).
             skin.m_PreviousModel = root.localToWorldMatrix;
-            MotionDraw(skin, out moving, out previous);
+            MotionDraw(skin, out moving, out previous, out model);
             Assert.False(moving);
-            Assert.True((previous.MultiplyPoint3x4(Vector3.one) - Vector3.one).magnitude < 1e-5f);
+            Assert.True((previous.MultiplyPoint3x4(Vector3.one) - model.MultiplyPoint3x4(Vector3.one)).magnitude < 1e-5f);
         }
 
         /// <summary>Bending in place adds no motion, with skinnedMotionVectors or without
@@ -309,16 +310,22 @@ namespace UnityEngine.Tests
             {
                 var skin = Ribbon(out var upper);
                 skin.skinnedMotionVectors = skinnedMotionVectors;
-                MotionDraw(skin, out _, out _);
+                MotionDraw(skin, out _, out _, out _);
                 upper.localRotation = Quaternion.Euler(0f, 0f, 90f);
-                MotionDraw(skin, out bool moving, out var previous);
+                MotionDraw(skin, out bool moving, out var previous, out var model);
                 Assert.False(moving);
-                Assert.Equal(Matrix4x4.identity, previous);
+                Assert.Equal(model, previous);
             }
         }
 
-        /// <summary>Where the skin's vertices are (world space) after this frame's draw.</summary>
-        static Vector3[] Pose(Mesh mesh) => (Vector3[])mesh.m_Vertices.Clone();
+        /// <summary>Where the skin's vertices are in world space after this frame's draw.</summary>
+        static Vector3[] Pose(Mesh mesh, in Matrix4x4 model)
+        {
+            var world = new Vector3[mesh.m_Vertices.Length];
+            for (int i = 0; i < world.Length; i++)
+                world[i] = model.MultiplyPoint3x4(mesh.m_Vertices[i]);
+            return world;
+        }
 
         static void AssertPlaces(Matrix4x4 previous, Mesh mesh, Vector3[] was)
         {
@@ -334,10 +341,11 @@ namespace UnityEngine.Tests
             var skin = Ribbon(out var upper);
             var lower = upper.parent;
             skin.rootBone = lower;
-            var was = Pose(MotionDraw(skin, out bool moving, out _));
+            var wasMesh = MotionDraw(skin, out bool moving, out _, out var wasModel);
+            var was = Pose(wasMesh, wasModel);
             Assert.False(moving);
             lower.SetLocalPositionAndRotation(new Vector3(0.5f, 0.25f, 0f), Quaternion.Euler(0f, 30f, 10f));
-            var mesh = MotionDraw(skin, out moving, out var previous);
+            var mesh = MotionDraw(skin, out moving, out var previous, out _);
             Assert.True(moving);
             AssertPlaces(previous, mesh, was);
         }
@@ -351,10 +359,11 @@ namespace UnityEngine.Tests
             var lower = upper.parent;
             lower.localScale = new Vector3(2f, 0.5f, 1.5f);
             skin.rootBone = lower;
-            var was = Pose(MotionDraw(skin, out _, out _));
+            var wasMesh = MotionDraw(skin, out _, out _, out var wasModel);
+            var was = Pose(wasMesh, wasModel);
             Assert.Equal(Matrix4x4.TRS(lower.position, lower.rotation, Vector3.one), skin.MotionMatrix);
             lower.SetPositionAndRotation(new Vector3(-1f, 2f, 0.5f), Quaternion.Euler(10f, 0f, 45f));
-            var mesh = MotionDraw(skin, out bool moving, out var previous);
+            var mesh = MotionDraw(skin, out bool moving, out var previous, out _);
             Assert.True(moving);
             AssertPlaces(previous, mesh, was);
         }
@@ -367,11 +376,11 @@ namespace UnityEngine.Tests
             var skin = Ribbon(out var upper);
             var lower = upper.parent;
             skin.rootBone = lower;
-            MotionDraw(skin, out _, out _);
+            MotionDraw(skin, out _, out _, out _);
             lower.localScale = new Vector3(1.5f, 1.5f, 1.5f);
-            MotionDraw(skin, out bool moving, out var previous);
+            MotionDraw(skin, out bool moving, out var previous, out var model);
             Assert.False(moving);
-            Assert.Equal(Matrix4x4.identity, previous);
+            Assert.Equal(model, previous);
         }
 
         /// <summary>The renderer moves while its bones (another hierarchy) stay: the skin does
@@ -385,11 +394,11 @@ namespace UnityEngine.Tests
             m_Objects.Add(bones);
             lower.SetParent(bones.transform, false);
             skin.rootBone = lower;
-            MotionDraw(skin, out _, out _);
+            MotionDraw(skin, out _, out _, out _);
             skin.transform.SetPositionAndRotation(new Vector3(3f, 0f, 1f), Quaternion.Euler(0f, 90f, 0f));
-            MotionDraw(skin, out bool moving, out var previous);
+            MotionDraw(skin, out bool moving, out var previous, out var model);
             Assert.False(moving);
-            Assert.Equal(Matrix4x4.identity, previous);
+            Assert.Equal(model, previous);
             // Kept at a frame end: the bones' matrix, not the renderer's.
             typeof(FrameBuilder).GetField("s_MotionRendered", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.SetValue(null, true);
             FrameBuilder.EndFrameMotion();
