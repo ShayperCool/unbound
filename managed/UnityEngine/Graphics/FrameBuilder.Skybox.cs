@@ -165,14 +165,30 @@ namespace Unbound.Runtime
             // The sky's sun is RenderSettings.sun (SkySun), under the built-in pipeline and a
             // render pipeline alike, which need not be the main light the globals hold: without
             // one, the direction (0, 0, -1) and no colour (tests/projects/rendersettingssun,
-            // tests/projects/urpsunscenes).
-            var sun = LightingGlobals.SkySun();
-            var toSun = sun != null ? -sun.transform.forward : LightingGlobals.SkyWithoutSun;
-            // The ambient projection leaves out the light's colour, whatever the sky's shader
-            // (Compat.SkyAmbientWithoutLightColor).
-            var color = sun == null || (camera.m_EnvironmentCapture && Compat.SkyAmbientWithoutLightColor)
-                ? Vector4.zero
-                : (Vector4)sun.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear);
+            // tests/projects/urpsunscenes). During deferred automatic skybox baking, use the
+            // scene-load serialized sun snapshot so runtime-spawned directional lights do not
+            // alter the baked environment.
+            Vector3 toSun;
+            Vector4 color;
+            if (LightingGlobals.s_AutoSkyboxSunOverride is { } sunOverride)
+            {
+                toSun = sunOverride.HasSun ? sunOverride.ToSun : LightingGlobals.SkyWithoutSun;
+                color = !sunOverride.HasSun || (camera.m_EnvironmentCapture && Compat.SkyAmbientWithoutLightColor)
+                    ? Vector4.zero
+                    : (Vector4)(QualitySettings.activeColorSpace == ColorSpace.Linear
+                        ? sunOverride.LinearFinalColor
+                        : sunOverride.GammaFinalColor);
+            }
+            else
+            {
+                var sun = LightingGlobals.SkySun();
+                toSun = sun != null ? -sun.transform.forward : LightingGlobals.SkyWithoutSun;
+                // The ambient projection leaves out the light's colour, whatever the sky's shader
+                // (Compat.SkyAmbientWithoutLightColor).
+                color = sun == null || (camera.m_EnvironmentCapture && Compat.SkyAmbientWithoutLightColor)
+                    ? Vector4.zero
+                    : (Vector4)sun.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear);
+            }
             SetSkyVector(s_WorldSpaceLightPos0Id, new Vector4(toSun.x, toSun.y, toSun.z, 0f));
             SetSkyVector(s_LightColor0Id, color);
             return s_SkyLight;

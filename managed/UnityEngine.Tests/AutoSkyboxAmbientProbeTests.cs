@@ -49,7 +49,9 @@ namespace Unbound.Tests
 
         public void Dispose()
         {
+            RenderSettings.s_BakeAutoSkyboxProbeForTests = null;
             RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
+            LightingGlobals.s_AutoSkyboxSunOverride = null;
             FrameBuilder.InDrawingFrame = m_PrevInDrawingFrame;
             DynamicGI.InSkyRender = m_PrevInSkyRender;
             QualitySettings.s_ColorSpace = m_PrevColorSpace;
@@ -77,12 +79,17 @@ namespace Unbound.Tests
             int reflectionResolution = 128,
             int lightingSettingsVersion = 6,
             string lightingDataAssetRef = "{fileID: 0}",
-            bool includeSerializedZeroAmbientProbe = false)
+            bool includeSerializedZeroAmbientProbe = false,
+            Light serializedSun = null,
+            bool bindNamedSun = false,
+            bool? firstOverride = true)
         {
             var file = new LoadedFile { Path = scene.Path };
             const long skyFileId = 1001;
             const long lsFileId = 2001;
+            const long sunFileId = 3001;
             if (hasSkybox) file.Objects[skyFileId] = m_SkyMaterial;
+            if (serializedSun != null) file.Objects[sunFileId] = serializedSun;
 
             if (lightingSettingsGiWorkflowMode.HasValue)
             {
@@ -95,6 +102,7 @@ namespace Unbound.Tests
 
             string skyRef = hasSkybox ? $"{{fileID: {skyFileId}}}" : "{fileID: 0}";
             string lsRef = lightingSettingsGiWorkflowMode.HasValue ? $"{{fileID: {lsFileId}}}" : "{fileID: 0}";
+            string sunRef = serializedSun != null && bindNamedSun ? $"{{fileID: {sunFileId}}}" : "{fileID: 0}";
             string ambientProbeBlock = "";
             if (includeSerializedZeroAmbientProbe)
             {
@@ -105,12 +113,12 @@ namespace Unbound.Tests
             }
 
             var rsDoc = UnityYaml.Parse(
-                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 10\n  m_AmbientMode: {(int)ambientMode}\n  m_DefaultReflectionMode: {(int)reflectionMode}\n  m_DefaultReflectionResolution: {reflectionResolution}\n  m_SkyboxMaterial: {skyRef}\n{ambientProbeBlock}")[0];
+                $"%YAML 1.1\n--- !u!104 &104\nRenderSettings:\n  serializedVersion: 10\n  m_AmbientMode: {(int)ambientMode}\n  m_DefaultReflectionMode: {(int)reflectionMode}\n  m_DefaultReflectionResolution: {reflectionResolution}\n  m_SkyboxMaterial: {skyRef}\n  m_Sun: {sunRef}\n{ambientProbeBlock}")[0];
             var lmDoc = UnityYaml.Parse(
                 $"%YAML 1.1\n--- !u!157 &157\nLightmapSettings:\n  serializedVersion: {lightmapSettingsVersion}\n  m_GIWorkflowMode: {lightmapGiWorkflowMode}\n  m_BakeOnSceneLoad: {bakeOnSceneLoad}\n  m_LightingDataAsset: {lightingDataAssetRef}\n  m_LightingSettings: {lsRef}\n")[0];
 
-            SceneSettings.Apply(rsDoc, file, scene, firstOverride: true);
-            SceneSettings.Apply(lmDoc, file, scene, firstOverride: true);
+            SceneSettings.Apply(rsDoc, file, scene, firstOverride: firstOverride);
+            SceneSettings.Apply(lmDoc, file, scene, firstOverride: firstOverride);
         }
 
         [Fact]
@@ -686,6 +694,44 @@ namespace Unbound.Tests
                 Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
                 Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
 
+                // Measured on Unity 6000.0.71f1 standalone BuildPlayer: a non-null dangling
+                // m_LightingDataAsset GUID behaves identically to {fileID: 0} for v12 legacy
+                // AutoGenerate (LightingSettings serializedVersion 4, m_GIWorkflowMode 0) and
+                // v13 m_BakeOnSceneLoad: 1, while v12 manual LightingSettings does not auto-bake.
+                string dangling112Ref = $"{{fileID: 112000000, guid: {danglingGuid}, type: 2}}";
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    lightingDataAssetRef: dangling112Ref);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Positive control: {fileID: 0} with identical v12 AutoLegacy settings also schedules.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    lightingDataAssetRef: "{fileID: 0}");
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
+                // Negative control: v12 manual LightingSettings (m_GIWorkflowMode: 1) with dangling
+                // m_LightingDataAsset leaves ambientProbe zero and defaultReflection black.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 1, lightingSettingsVersion: 4,
+                    lightingDataAssetRef: dangling112Ref);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.False(RenderSettings.HasPendingAutoSkyboxReflection);
+                Assert.Equal(0f, RenderSettings.ambientProbe[0, 0], 5);
+                Assert.Same(ReflectionProbe.Black, ReflectionProbe.defaultTexture);
+
+                // Positive control: v13 m_BakeOnSceneLoad: 1 with dangling m_LightingDataAsset schedules.
+                ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
+                    lightingSettingsGiWorkflowMode: null, lightingDataAssetRef: dangling112Ref);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
+
                 ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: true,
                     lightmapSettingsVersion: 13, lightmapGiWorkflowMode: 1, bakeOnSceneLoad: 1,
                     lightingSettingsGiWorkflowMode: null, lightingDataAssetRef: validRef);
@@ -728,6 +774,229 @@ namespace Unbound.Tests
                 RealtimeGI.SceneUnloaded(data.Handle.Value);
                 SceneManagerInternal.Close(data, remove: true);
                 RenderSettings.ClearDomainState();
+            }
+        }
+
+        [Fact]
+        public void DeferredAutoSkyboxBakeUsesSerializedSceneSunNotRuntimeSpawnedDirectionalLights()
+        {
+            QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+            SupportedRenderingFeatures.active.ambientProbeBaking = true;
+            SupportedRenderingFeatures.active.defaultReflectionProbeBaking = true;
+            ProjectInfo.IsAndroidPlayer = true;
+
+            int lightPosId = Shader.PropertyToID("_WorldSpaceLightPos0");
+            int lightColorId = Shader.PropertyToID("_LightColor0");
+            var createdObjects = new List<Object>();
+
+            Light MakeDirectionalLight(string name, Vector3 euler, float intensity, GameObject parent = null)
+            {
+                var go = new GameObject(name);
+                createdObjects.Add(go);
+                if (parent != null) go.transform.SetParent(parent.transform, false);
+                go.transform.eulerAngles = euler;
+                var light = go.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.color = Color.white;
+                light.intensity = intensity;
+                return light;
+            }
+
+            var envCamGo = new GameObject("EnvCaptureCam");
+            createdObjects.Add(envCamGo);
+            var envCam = envCamGo.AddComponent<Camera>();
+            envCam.m_EnvironmentCapture = true;
+
+            var sceneCamGo = new GameObject("MainCam");
+            createdObjects.Add(sceneCamGo);
+            var sceneCam = sceneCamGo.AddComponent<Camera>();
+
+            var ambientDirs = new List<Vector4>();
+            var reflectionDirs = new List<Vector4>();
+            var ambientColors = new List<Vector4>();
+            var reflectionColors = new List<Vector4>();
+
+            RenderSettings.s_BakeAutoSkyboxProbeForTests = () =>
+            {
+                var props = FrameBuilder.SkyboxLightProperties(envCam, m_SkyMaterial);
+                ambientDirs.Add((Vector4)props[lightPosId]);
+                ambientColors.Add((Vector4)props[lightColorId]);
+                var sh = new SphericalHarmonicsL2();
+                sh[0, 0] = ambientDirs.Count * 0.1f;
+                return sh;
+            };
+            RenderSettings.s_BakeAutoSkyboxReflectionForTests = (size, _) =>
+            {
+                var props = FrameBuilder.SkyboxLightProperties(envCam, m_SkyMaterial);
+                reflectionDirs.Add((Vector4)props[lightPosId]);
+                reflectionColors.Add((Vector4)props[lightColorId]);
+                var cube = new Cubemap(size, TextureFormat.RGBAHalf, true) { name = $"AutoRefl-{reflectionDirs.Count}" };
+                createdObjects.Add(cube);
+                return cube;
+            };
+
+            var sceneA = SceneManager.CreateScene("AutoSkySunA");
+            var dataA = sceneA.Data;
+            dataA.Path = "Assets/AutoSkySunA.unity";
+            var sceneB = SceneManager.CreateScene("AutoSkySunB");
+            var dataB = sceneB.Data;
+            dataB.Path = "Assets/AutoSkySunB.unity";
+            SceneManager.SetActiveScene(sceneA);
+
+            static void AssertVec4Close(Vector4 expected, Vector4 actual)
+            {
+                Assert.Equal(expected.x, actual.x, 4);
+                Assert.Equal(expected.y, actual.y, 4);
+                Assert.Equal(expected.z, actual.z, 4);
+                Assert.Equal(expected.w, actual.w, 4);
+            }
+
+            try
+            {
+                var skyWithoutSun = new Vector4(
+                    LightingGlobals.SkyWithoutSun.x,
+                    LightingGlobals.SkyWithoutSun.y,
+                    LightingGlobals.SkyWithoutSun.z,
+                    0f);
+
+                // 1. Scene with m_Sun: {fileID: 0} and NO serialized directional light; a script
+                //    spawns a midday directional light before frame 1. Auto-bake must capture
+                //    SkyWithoutSun for both ambientProbe and defaultReflection while live
+                //    RenderSettings.sun and main-camera skybox still see the runtime-spawned sun.
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: null);
+                var runtimeSun = MakeDirectionalLight("RuntimeSpawnedSun", new Vector3(50f, -30f, 0f), 1f);
+                Assert.Same(runtimeSun, RenderSettings.sun);
+
+                _ = RenderSettings.ambientProbe;
+                var sunlessCube = ReflectionProbe.defaultTexture;
+                Assert.Single(ambientDirs);
+                Assert.Single(reflectionDirs);
+                AssertVec4Close(skyWithoutSun, ambientDirs[0]);
+                AssertVec4Close(skyWithoutSun, reflectionDirs[0]);
+                Assert.Equal(Vector4.zero, ambientColors[0]);
+                Assert.Equal(Vector4.zero, reflectionColors[0]);
+
+                // After auto-bake completes, live camera skybox sees the runtime-spawned sun.
+                var liveDir = -runtimeSun.transform.forward;
+                var liveProps = FrameBuilder.SkyboxLightProperties(sceneCam, m_SkyMaterial);
+                AssertVec4Close(new Vector4(liveDir.x, liveDir.y, liveDir.z, 0f), (Vector4)liveProps[lightPosId]);
+                Object.DestroyImmediate(runtimeSun.gameObject);
+
+                // 2. Positive control: scene WITH a serialized directional light (m_Sun: {fileID: 0})
+                //    captures the serialized sun direction and invalidates the sunless cache entry.
+                var serializedSun = MakeDirectionalLight("SerializedSun", new Vector3(50f, -30f, 0f), 1f);
+                var serializedDir = -serializedSun.transform.forward;
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: serializedSun);
+
+                // Mutate and destroy the serialized sun before deferred resolution: the load-time
+                // snapshot still preserves its serialized direction.
+                serializedSun.transform.eulerAngles = new Vector3(5f, 0f, 0f);
+                Object.DestroyImmediate(serializedSun.gameObject);
+
+                _ = RenderSettings.ambientProbe;
+                var sunlitCube = ReflectionProbe.defaultTexture;
+                Assert.Equal(2, ambientDirs.Count);
+                Assert.Equal(2, reflectionDirs.Count);
+                Assert.NotSame(sunlessCube, sunlitCube);
+                AssertVec4Close(new Vector4(serializedDir.x, serializedDir.y, serializedDir.z, 0f), ambientDirs[1]);
+                AssertVec4Close(new Vector4(serializedDir.x, serializedDir.y, serializedDir.z, 0f), reflectionDirs[1]);
+
+                // 3. Control: dim serialized directional light (m_Sun: {fileID: 0}) + brighter
+                //    runtime-spawned directional light before frame 1 must bake with the dim
+                //    serialized light, not the brighter runtime light (matches Unity 6000.0.71f1).
+                var dimSerializedSun = MakeDirectionalLight("DimSerializedSun", new Vector3(5f, 0f, 0f), 0.1f);
+                var dimDir = -dimSerializedSun.transform.forward;
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: dimSerializedSun);
+                var brighterRuntimeSun = MakeDirectionalLight("BrighterRuntimeSun", new Vector3(50f, -30f, 0f), 2f);
+                Assert.Same(brighterRuntimeSun, RenderSettings.sun);
+
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(3, ambientDirs.Count);
+                Assert.Equal(3, reflectionDirs.Count);
+                AssertVec4Close(new Vector4(dimDir.x, dimDir.y, dimDir.z, 0f), ambientDirs[2]);
+                AssertVec4Close(new Vector4(dimDir.x, dimDir.y, dimDir.z, 0f), reflectionDirs[2]);
+                Object.DestroyImmediate(dimSerializedSun.gameObject);
+
+                // 4. Control: serialized directional light under an inactive parent GameObject is
+                //    excluded from automatic sun selection (matches Unity 6000.0.71f1).
+                var inactiveParent = new GameObject("InactiveParent");
+                createdObjects.Add(inactiveParent);
+                inactiveParent.SetActive(false);
+                var inactiveChildSun = MakeDirectionalLight("InactiveChildSun", new Vector3(30f, 15f, 0f), 1.5f, inactiveParent);
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: inactiveChildSun);
+                _ = RenderSettings.ambientProbe;
+                var inactiveCube = ReflectionProbe.defaultTexture;
+                Assert.Equal(4, ambientDirs.Count);
+                Assert.Equal(4, reflectionDirs.Count);
+                AssertVec4Close(skyWithoutSun, ambientDirs[3]);
+                AssertVec4Close(skyWithoutSun, reflectionDirs[3]);
+                Object.DestroyImmediate(inactiveParent);
+
+                // 5. Multi-scene control: Scene A (active) has a serialized sun, Scene B is loaded
+                //    additively with no serialized sun while brighterRuntimeSun is alive in the world.
+                //    Switching active scene to B uses B's sunless snapshot (hitting the sunless cache
+                //    from step 4); switching back to A restores A's pending serialized sun snapshot.
+                var sceneASun = MakeDirectionalLight("SceneASun", new Vector3(25f, 40f, 0f), 1f);
+                var sceneADir = -sceneASun.transform.forward;
+                ApplySceneLighting(dataA, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: sceneASun, firstOverride: true);
+                ApplySceneLighting(dataB, AmbientMode.Skybox, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
+                    lightingSettingsGiWorkflowMode: 0, lightingSettingsVersion: 4,
+                    serializedSun: null, firstOverride: false);
+
+                SceneManager.SetActiveScene(sceneB);
+                var sceneBProbe = RenderSettings.ambientProbe;
+                var sceneBCube = ReflectionProbe.defaultTexture;
+                Assert.Equal(0.4f, sceneBProbe[0, 0], 4);
+                Assert.Same(inactiveCube, sceneBCube);
+                Assert.Equal(4, ambientDirs.Count);
+                Assert.Equal(4, reflectionDirs.Count);
+
+                SceneManager.SetActiveScene(sceneA);
+                _ = RenderSettings.ambientProbe;
+                _ = ReflectionProbe.defaultTexture;
+                Assert.Equal(5, ambientDirs.Count);
+                Assert.Equal(5, reflectionDirs.Count);
+                AssertVec4Close(new Vector4(sceneADir.x, sceneADir.y, sceneADir.z, 0f), ambientDirs[4]);
+                AssertVec4Close(new Vector4(sceneADir.x, sceneADir.y, sceneADir.z, 0f), reflectionDirs[4]);
+
+                Object.DestroyImmediate(sceneASun.gameObject);
+                Object.DestroyImmediate(brighterRuntimeSun.gameObject);
+            }
+            finally
+            {
+                RenderSettings.s_BakeAutoSkyboxProbeForTests = null;
+                RenderSettings.s_BakeAutoSkyboxReflectionForTests = null;
+                LightingGlobals.s_AutoSkyboxSunOverride = null;
+                if (dataA.IsLoaded)
+                {
+                    RealtimeGI.SceneUnloaded(dataA.Handle.Value);
+                    SceneManagerInternal.Close(dataA, remove: true);
+                }
+                if (dataB.IsLoaded)
+                {
+                    RealtimeGI.SceneUnloaded(dataB.Handle.Value);
+                    SceneManagerInternal.Close(dataB, remove: true);
+                }
+                RenderSettings.ClearDomainState();
+                foreach (var obj in createdObjects)
+                    if (obj != null && !obj.m_Destroyed) Object.DestroyImmediate(obj);
             }
         }
     }

@@ -401,6 +401,10 @@ namespace UnityEngine
             /// active and renders).</summary>
             internal bool PendingAutoSkyboxProbe;
             internal bool PendingAutoSkyboxReflection;
+            /// <summary>Snapshot of the scene's serialized sun captured at scene load time so
+            /// deferred automatic skybox baking uses the scene's serialized lighting rather than
+            /// directional lights spawned at runtime before the first render.</summary>
+            internal AutoSkyboxSunSnapshot? AutoSkyboxSunSnapshot;
             /// <summary>Edit-mode baselines captured on load/first-activation (and refreshed on
             /// save for <see cref="BaselineSerialized"/>) so unmarked Edit-mode RenderSettings
             /// mutations prevent discarding edits on Play-mode scene reload.</summary>
@@ -422,7 +426,7 @@ namespace UnityEngine
             nameof(s_AmbientSky), nameof(s_AmbientEquator), nameof(s_AmbientGround), nameof(s_AmbientIntensity), nameof(s_AmbientMode),
             nameof(s_CustomProbe), nameof(s_AmbientSkybox), nameof(s_BakedProbe), nameof(s_EnvironmentProbe), nameof(s_BakedReflection), nameof(s_SubtractiveShadowColor), nameof(s_IndirectSpecular), nameof(s_IndirectSpecularSerialized), nameof(s_ReflectionIntensity),
             nameof(s_ReflectionBounces), nameof(s_DefaultReflectionMode), nameof(s_DefaultReflectionResolution), nameof(s_CustomReflection),
-            nameof(s_SerializedProbe), nameof(s_SerializedReflection), nameof(s_PendingAutoSkyboxProbe), nameof(s_PendingAutoSkyboxReflection), nameof(s_HaloStrength), nameof(s_FlareStrength),
+            nameof(s_SerializedProbe), nameof(s_SerializedReflection), nameof(s_PendingAutoSkyboxProbe), nameof(s_PendingAutoSkyboxReflection), nameof(s_AutoSkyboxSunSnapshot), nameof(s_HaloStrength), nameof(s_FlareStrength),
             nameof(s_FlareFadeSpeed), nameof(s_HaloTexture), nameof(s_Skybox), nameof(s_Sun), nameof(s_PendingSun), nameof(s_SettingsOwner),
         }, n => typeof(RenderSettings).GetField(n, System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic));
 
@@ -474,6 +478,9 @@ namespace UnityEngine
                 s_EnvironmentProbe = null;
                 s_PendingAutoSkyboxProbe = next.PendingAutoSkyboxProbe && CanAutoBakeSkyboxProbe();
                 s_PendingAutoSkyboxReflection = next.PendingAutoSkyboxReflection && CanAutoBakeSkyboxReflection();
+                s_AutoSkyboxSunSnapshot = (s_PendingAutoSkyboxProbe || s_PendingAutoSkyboxReflection)
+                    ? next.AutoSkyboxSunSnapshot
+                    : null;
                 (next.BaselineSerialized, next.BaselineExtra) = SnapshotDigests();
             }
             s_SettingsOwner = next;
@@ -496,6 +503,7 @@ namespace UnityEngine
             s_SerializedReflection = null;
             s_PendingAutoSkyboxProbe = false;
             s_PendingAutoSkyboxReflection = false;
+            s_AutoSkyboxSunSnapshot = null;
             s_AutoSkyboxProbeKey = null;
             s_AutoSkyboxReflectionKey = null;
             s_AutoSkyboxReflectionCached = null;
@@ -567,6 +575,7 @@ namespace UnityEngine
         static readonly int s_IdxBakedReflection = StateIndex(nameof(s_BakedReflection));
         static readonly int s_IdxPendingAutoSkyboxProbe = StateIndex(nameof(s_PendingAutoSkyboxProbe));
         static readonly int s_IdxPendingAutoSkyboxReflection = StateIndex(nameof(s_PendingAutoSkyboxReflection));
+        static readonly int s_IdxAutoSkyboxSunSnapshot = StateIndex(nameof(s_AutoSkyboxSunSnapshot));
         static readonly int s_IdxSubtractiveShadowColor = StateIndex(nameof(s_SubtractiveShadowColor));
         static readonly int s_IdxReflectionIntensity = StateIndex(nameof(s_ReflectionIntensity));
         static readonly int s_IdxReflectionBounces = StateIndex(nameof(s_ReflectionBounces));
@@ -857,6 +866,7 @@ namespace UnityEngine
                 s_SerializedReflection = null;
                 s_PendingAutoSkyboxProbe = false;
                 s_PendingAutoSkyboxReflection = false;
+                s_AutoSkyboxSunSnapshot = null;
                 PruneUnreferencedAutoSkyboxReflections();
             }
             var entry = new SceneSettings();
@@ -924,6 +934,7 @@ namespace UnityEngine
             s_CustomProbe = null;
             s_PendingAutoSkyboxProbe = false;
             s_PendingAutoSkyboxReflection = false;
+            s_AutoSkyboxSunSnapshot = null;
             s_SubtractiveShadowColor = b.Color("m_SubtractiveShadowColor", s_SubtractiveShadowColor);
             s_IndirectSpecular = b.Color("m_IndirectSpecularColor", default);
             s_IndirectSpecularSerialized = b.Get("m_IndirectSpecularColor") != null;
@@ -995,6 +1006,7 @@ namespace UnityEngine
             s_EnvironmentProbe = probe;
             s_CustomProbe = null;
             s_PendingAutoSkyboxProbe = false;
+            ClearAutoSkyboxSunSnapshotIfDone();
         }
 
         /// <summary>What the stored ambient probe, kept at ambient intensity 1, is scaled by in the
@@ -1061,28 +1073,60 @@ namespace UnityEngine
         /// ready).</summary>
         internal static bool s_PendingAutoSkyboxProbe;
         internal static bool s_PendingAutoSkyboxReflection;
-        static (int SkyId, int SkyVersion, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB, int SunI)? s_AutoSkyboxProbeKey;
+        internal static AutoSkyboxSunSnapshot? s_AutoSkyboxSunSnapshot;
+        static (int SkyId, int SkyVersion, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB)? s_AutoSkyboxProbeKey;
         static SphericalHarmonicsL2 s_AutoSkyboxProbeCached;
-        static (int SkyId, int SkyVersion, int Resolution, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB, int SunI)? s_AutoSkyboxReflectionKey;
+        static (int SkyId, int SkyVersion, int Resolution, ColorSpace ColorSpace, bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB)? s_AutoSkyboxReflectionKey;
         static Cubemap s_AutoSkyboxReflectionCached;
         static readonly System.Collections.Generic.HashSet<Cubemap> s_OwnedAutoSkyboxReflections = new System.Collections.Generic.HashSet<Cubemap>();
+        internal static Func<SphericalHarmonicsL2?> s_BakeAutoSkyboxProbeForTests;
         internal static Func<int, bool, Cubemap> s_BakeAutoSkyboxReflectionForTests;
 
         internal static bool HasPendingAutoSkyboxProbe => s_PendingAutoSkyboxProbe;
         internal static bool HasPendingAutoSkyboxReflection => s_PendingAutoSkyboxReflection;
 
+        static void ClearAutoSkyboxSunSnapshotIfDone()
+        {
+            if (!s_PendingAutoSkyboxProbe && !s_PendingAutoSkyboxReflection)
+            {
+                s_AutoSkyboxSunSnapshot = null;
+                if (s_SettingsOwner != null) s_SettingsOwner.AutoSkyboxSunSnapshot = null;
+            }
+        }
+
+        static AutoSkyboxSunSnapshot? CaptureAutoSkyboxSun(YNode body, LoadedFile file)
+        {
+            if (file == null) return null;
+            if (body != null) return new AutoSkyboxSunSnapshot(SceneSun(body, file));
+            var named = NamedSun;
+            if (named != null) return new AutoSkyboxSunSnapshot(named);
+            Light best = null;
+            float bestValue = -1f;
+            foreach (var candidate in file.Objects.Values)
+                if (candidate is Light light && LightingGlobals.CanBeSun(light) && light.enabled && IsActiveInSerializedHierarchy(light.gameObject))
+                    LightingGlobals.KeepBrighter(light, ref best, ref bestValue);
+            return new AutoSkyboxSunSnapshot(best);
+        }
+
         internal static void ScheduleAutoSkyboxProbe(LoadedFile file)
         {
             var owner = SettingsOf(file);
+            var sunSnapshot = CaptureAutoSkyboxSun(owner?.Body, file);
             if (owner == null || owner == s_SettingsOwner)
             {
-                if (CanAutoBakeSkyboxProbe()) s_PendingAutoSkyboxProbe = true;
-                if (CanAutoBakeSkyboxReflection()) s_PendingAutoSkyboxReflection = true;
+                bool pendingProbe = CanAutoBakeSkyboxProbe();
+                bool pendingReflection = CanAutoBakeSkyboxReflection();
+                if (pendingProbe) s_PendingAutoSkyboxProbe = true;
+                if (pendingReflection) s_PendingAutoSkyboxReflection = true;
+                s_AutoSkyboxSunSnapshot = (pendingProbe || pendingReflection) ? sunSnapshot : null;
+                if (owner != null)
+                    owner.AutoSkyboxSunSnapshot = s_AutoSkyboxSunSnapshot;
             }
             else
             {
                 owner.PendingAutoSkyboxProbe = true;
                 owner.PendingAutoSkyboxReflection = true;
+                owner.AutoSkyboxSunSnapshot = sunSnapshot;
             }
         }
 
@@ -1110,23 +1154,36 @@ namespace UnityEngine
             return Mathf.ClosestPowerOfTwo(Mathf.Clamp(requested, 16, 2048));
         }
 
-        static (bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB, int SunI) CurrentSunKey()
+        static (bool HasSun, int SunX, int SunY, int SunZ, int SunR, int SunG, int SunB) CurrentSunKey(ColorSpace colorSpace)
         {
+            bool linear = colorSpace == ColorSpace.Linear;
+            if (s_AutoSkyboxSunSnapshot is { } snap)
+            {
+                var dir = snap.HasSun ? snap.ToSun : Vector3.zero;
+                var col = snap.HasSun ? (linear ? snap.LinearFinalColor : snap.GammaFinalColor) : Color.black;
+                return (
+                    snap.HasSun,
+                    Mathf.RoundToInt(dir.x * 1000f),
+                    Mathf.RoundToInt(dir.y * 1000f),
+                    Mathf.RoundToInt(dir.z * 1000f),
+                    Mathf.RoundToInt(col.r * 1000f),
+                    Mathf.RoundToInt(col.g * 1000f),
+                    Mathf.RoundToInt(col.b * 1000f)
+                );
+            }
             var sunLight = sun;
             bool hasSun = sunLight != null && !sunLight.m_Destroyed
                 && sunLight.type == LightType.Directional && sunLight.enabled && sunLight.gameObject.activeInHierarchy;
-            var dir = hasSun ? -sunLight.transform.forward : Vector3.zero;
-            var col = hasSun ? sunLight.color : Color.black;
-            float intensity = hasSun ? sunLight.intensity : 0f;
+            var fallbackDir = hasSun ? -sunLight.transform.forward : Vector3.zero;
+            var fallbackCol = hasSun ? sunLight.FinalColor(linear) : Color.black;
             return (
                 hasSun,
-                Mathf.RoundToInt(dir.x * 1000f),
-                Mathf.RoundToInt(dir.y * 1000f),
-                Mathf.RoundToInt(dir.z * 1000f),
-                Mathf.RoundToInt(col.r * 1000f),
-                Mathf.RoundToInt(col.g * 1000f),
-                Mathf.RoundToInt(col.b * 1000f),
-                Mathf.RoundToInt(intensity * 1000f)
+                Mathf.RoundToInt(fallbackDir.x * 1000f),
+                Mathf.RoundToInt(fallbackDir.y * 1000f),
+                Mathf.RoundToInt(fallbackDir.z * 1000f),
+                Mathf.RoundToInt(fallbackCol.r * 1000f),
+                Mathf.RoundToInt(fallbackCol.g * 1000f),
+                Mathf.RoundToInt(fallbackCol.b * 1000f)
             );
         }
 
@@ -1144,40 +1201,54 @@ namespace UnityEngine
         static void ResolvePendingAutoSkyboxAmbient()
         {
             if (!s_PendingAutoSkyboxProbe || DynamicGI.InSkyRender) return;
-            if (!Native.IsReady) return;
+            var testHook = s_BakeAutoSkyboxProbeForTests;
+            if (testHook == null && !Native.IsReady) return;
             if (!CanAutoBakeSkyboxProbe())
             {
                 s_PendingAutoSkyboxProbe = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxProbe = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
                 return;
             }
-            var sunKey = CurrentSunKey();
+            var colorSpace = QualitySettings.activeColorSpace;
+            var sunKey = CurrentSunKey(colorSpace);
             var key = (
                 s_Skybox.GetInstanceID(),
                 s_Skybox.m_Version,
-                QualitySettings.activeColorSpace,
+                colorSpace,
                 sunKey.HasSun,
                 sunKey.SunX,
                 sunKey.SunY,
                 sunKey.SunZ,
                 sunKey.SunR,
                 sunKey.SunG,
-                sunKey.SunB,
-                sunKey.SunI
+                sunKey.SunB
             );
             SphericalHarmonicsL2? probe;
             if (s_AutoSkyboxProbeKey.HasValue && s_AutoSkyboxProbeKey.Value == key)
             {
                 s_PendingAutoSkyboxProbe = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxProbe = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
                 probe = s_AutoSkyboxProbeCached;
             }
             else
             {
-                if (!DynamicGI.SkyReadable()) return;
+                if (testHook == null && !DynamicGI.SkyReadable()) return;
+                var sunSnapshot = s_AutoSkyboxSunSnapshot;
                 s_PendingAutoSkyboxProbe = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxProbe = false;
-                probe = DynamicGI.SkyboxProbe();
+                var prevOverride = LightingGlobals.s_AutoSkyboxSunOverride;
+                LightingGlobals.s_AutoSkyboxSunOverride = sunSnapshot;
+                try
+                {
+                    probe = testHook != null ? testHook() : DynamicGI.SkyboxProbe();
+                }
+                finally
+                {
+                    LightingGlobals.s_AutoSkyboxSunOverride = prevOverride;
+                }
+                ClearAutoSkyboxSunSnapshotIfDone();
                 if (probe.HasValue)
                 {
                     s_AutoSkyboxProbeKey = key;
@@ -1200,11 +1271,12 @@ namespace UnityEngine
             {
                 s_PendingAutoSkyboxReflection = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxReflection = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
                 return;
             }
             int size = AutoSkyboxReflectionResolution();
             var colorSpace = QualitySettings.activeColorSpace;
-            var sunKey = CurrentSunKey();
+            var sunKey = CurrentSunKey(colorSpace);
             var key = (
                 s_Skybox.GetInstanceID(),
                 s_Skybox.m_Version,
@@ -1216,8 +1288,7 @@ namespace UnityEngine
                 sunKey.SunZ,
                 sunKey.SunR,
                 sunKey.SunG,
-                sunKey.SunB,
-                sunKey.SunI
+                sunKey.SunB
             );
             Cubemap cube = null;
             if (s_AutoSkyboxReflectionKey.HasValue
@@ -1227,14 +1298,18 @@ namespace UnityEngine
             {
                 s_PendingAutoSkyboxReflection = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxReflection = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
                 cube = s_AutoSkyboxReflectionCached;
             }
             else
             {
                 if (testHook == null && !DynamicGI.SkyReadable()) return;
+                var sunSnapshot = s_AutoSkyboxSunSnapshot;
                 s_PendingAutoSkyboxReflection = false;
                 if (s_SettingsOwner != null) s_SettingsOwner.PendingAutoSkyboxReflection = false;
                 bool gamma = colorSpace == ColorSpace.Gamma;
+                var prevOverride = LightingGlobals.s_AutoSkyboxSunOverride;
+                LightingGlobals.s_AutoSkyboxSunOverride = sunSnapshot;
                 try
                 {
                     cube = testHook != null
@@ -1245,6 +1320,11 @@ namespace UnityEngine
                 {
                     Debug.LogWarning($"Unbound: automatic skybox default reflection bake failed: {e.Message}");
                 }
+                finally
+                {
+                    LightingGlobals.s_AutoSkyboxSunOverride = prevOverride;
+                }
+                ClearAutoSkyboxSunSnapshotIfDone();
                 if (cube != null && !cube.m_Destroyed)
                 {
                     s_OwnedAutoSkyboxReflections.Add(cube);
@@ -1399,12 +1479,14 @@ namespace UnityEngine
             s_EnvironmentProbe = null;
             s_PendingAutoSkyboxProbe = false;
             s_PendingAutoSkyboxReflection = false;
+            s_AutoSkyboxSunSnapshot = null;
             foreach (var entry in s_SceneSettings.Values)
             {
                 entry.BakedProbe = null;
                 entry.BakedReflection = null;
                 entry.PendingAutoSkyboxProbe = false;
                 entry.PendingAutoSkyboxReflection = false;
+                entry.AutoSkyboxSunSnapshot = null;
                 if (entry.Saved != null)
                 {
                     entry.Saved[s_IdxBakedProbe] = null;
@@ -1412,6 +1494,7 @@ namespace UnityEngine
                     entry.Saved[s_IdxEnvironmentProbe] = null;
                     entry.Saved[s_IdxPendingAutoSkyboxProbe] = false;
                     entry.Saved[s_IdxPendingAutoSkyboxReflection] = false;
+                    entry.Saved[s_IdxAutoSkyboxSunSnapshot] = null;
                 }
             }
 
@@ -1576,6 +1659,7 @@ namespace UnityEngine
                 s_EnvironmentProbe = null;
                 if (ambient.HasValue) s_PendingAutoSkyboxProbe = false;
                 if (reflection != null) s_PendingAutoSkyboxReflection = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
             }
             else
             {
@@ -1583,6 +1667,8 @@ namespace UnityEngine
                 owner.BakedReflection = reflection;
                 if (ambient.HasValue) owner.PendingAutoSkyboxProbe = false;
                 if (reflection != null) owner.PendingAutoSkyboxReflection = false;
+                if (!owner.PendingAutoSkyboxProbe && !owner.PendingAutoSkyboxReflection)
+                    owner.AutoSkyboxSunSnapshot = null;
                 if (owner.Saved != null)
                 {
                     owner.Saved[s_IdxBakedProbe] = ambient;
@@ -1590,6 +1676,8 @@ namespace UnityEngine
                     owner.Saved[s_IdxEnvironmentProbe] = null;
                     if (ambient.HasValue) owner.Saved[s_IdxPendingAutoSkyboxProbe] = false;
                     if (reflection != null) owner.Saved[s_IdxPendingAutoSkyboxReflection] = false;
+                    if (!(bool)owner.Saved[s_IdxPendingAutoSkyboxProbe] && !(bool)owner.Saved[s_IdxPendingAutoSkyboxReflection])
+                        owner.Saved[s_IdxAutoSkyboxSunSnapshot] = null;
                 }
             }
         }
@@ -1654,12 +1742,21 @@ namespace UnityEngine
             return true;
         }
 
+        static bool IsActiveInSerializedHierarchy(GameObject go)
+        {
+            if (go == null || go.m_Destroyed) return false;
+            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+                if (t.m_GameObject == null || t.m_GameObject.m_Destroyed || !t.m_GameObject.m_IsActive)
+                    return false;
+            return true;
+        }
+
         /// <summary>The sun of a scene being loaded (its objects are built, not yet active): the
-        /// light its RenderSettings name, else its brightest enabled directional light, as
-        /// <see cref="sun"/> chooses it (tests/projects/realtimegi legacynamedsun, a named light
-        /// that is turned; legacytwosuns, legacytwosunsturned). Not measured: a named light at the
-        /// default angles (the sun here, as any named light), a named object that is not a light
-        /// of the scene (the brightest light here).</summary>
+        /// light its RenderSettings name, else its brightest enabled directional light active in
+        /// its serialized hierarchy, as <see cref="sun"/> chooses it (tests/projects/realtimegi
+        /// legacynamedsun, a named light that is turned; legacytwosuns, legacytwosunsturned). Not
+        /// measured: a named light at the default angles (the sun here, as any named light), a
+        /// named object that is not a light of the scene (the brightest light here).</summary>
         static Light SceneSun(YNode body, LoadedFile file)
         {
             var named = body.Ref("m_Sun");
@@ -1667,7 +1764,7 @@ namespace UnityEngine
             Light best = null;
             float bestValue = -1f;
             foreach (var candidate in file.Objects.Values)
-                if (candidate is Light light && LightingGlobals.CanBeSun(light) && light.enabled && light.gameObject.activeSelf)
+                if (candidate is Light light && LightingGlobals.CanBeSun(light) && light.enabled && IsActiveInSerializedHierarchy(light.gameObject))
                     LightingGlobals.KeepBrighter(light, ref best, ref bestValue);
             return best;
         }
@@ -1770,6 +1867,7 @@ namespace UnityEngine
             {
                 s_CustomProbe = value;
                 s_PendingAutoSkyboxProbe = false;
+                ClearAutoSkyboxSunSnapshotIfDone();
                 DynamicGI.s_PendingEnvironmentUpdate = false;
                 AmbientChanged();
             }
@@ -1933,6 +2031,34 @@ namespace Unbound.Runtime
 {
     using UnityEngine;
 
+    /// <summary>Snapshot of a scene's serialized sun at load time for deferred automatic skybox
+    /// environment baking.</summary>
+    internal readonly struct AutoSkyboxSunSnapshot
+    {
+        internal readonly bool HasSun;
+        internal readonly Vector3 ToSun;
+        internal readonly Color GammaFinalColor;
+        internal readonly Color LinearFinalColor;
+
+        internal AutoSkyboxSunSnapshot(Light light)
+        {
+            if (light != null && !light.m_Destroyed)
+            {
+                HasSun = true;
+                ToSun = -light.transform.forward;
+                GammaFinalColor = light.FinalColor(linear: false);
+                LinearFinalColor = light.FinalColor(linear: true);
+            }
+            else
+            {
+                HasSun = false;
+                ToSun = LightingGlobals.SkyWithoutSun;
+                GammaFinalColor = Color.black;
+                LinearFinalColor = Color.black;
+            }
+        }
+    }
+
     /// <summary>
     /// The built-in shader variables of forward lighting, sent with each frame as global shader
     /// properties: the main directional light (`_WorldSpaceLightPos0`, `_LightColor0`), the ambient
@@ -1942,6 +2068,11 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class LightingGlobals
     {
+        /// <summary>Scoped override active only while resolving deferred automatic skybox
+        /// environment bakes so the skybox capture uses the scene's serialized sun rather than
+        /// directional lights spawned at runtime before the first render.</summary>
+        [ThreadStatic]
+        internal static AutoSkyboxSunSnapshot? s_AutoSkyboxSunOverride;
         /// <summary>Active camera's scene culling mask for filtering lights (defaults to GameViewObjects).</summary>
         internal static ulong ActiveSceneCullingMask = SceneConstants.GameViewObjects;
 
