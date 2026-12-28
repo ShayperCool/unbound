@@ -493,6 +493,102 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void CustomReflectionProbe_DeserializesAndBindsCustomBakedTextureAndHdrDecode()
+        {
+            var prevColorSpace = QualitySettings.s_ColorSpace;
+            Cubemap customCube = null;
+            GameObject rpGo = null;
+            GameObject emptyRpGo = null;
+            try
+            {
+                customCube = CreateBlank<Cubemap>();
+                byte[] faceBytes = new byte[6 * 4];
+                for (int i = 0; i < 6; i++)
+                {
+                    faceBytes[i * 4 + 0] = 200;
+                    faceBytes[i * 4 + 1] = 150;
+                    faceBytes[i * 4 + 2] = 100;
+                    faceBytes[i * 4 + 3] = 255;
+                }
+                customCube.ReadSerialized(YNode.MakeMap(
+                    ("m_Name", YNode.MakeScalar("CustomProbeCube")),
+                    ("m_Width", YNode.MakeScalar("1")),
+                    ("m_Height", YNode.MakeScalar("1")),
+                    ("m_TextureFormat", YNode.MakeScalar("4")),
+                    ("m_MipCount", YNode.MakeScalar("1")),
+                    ("m_ImageCount", YNode.MakeScalar("6")),
+                    ("m_LightmapFormat", YNode.MakeScalar("7")),
+                    ("m_ColorSpace", YNode.MakeScalar("1")),
+                    ("image data", YNode.MakeScalar(Convert.ToHexString(faceBytes)))
+                ), null);
+
+                var file = new LoadedFile();
+                file.Objects[2004] = customCube;
+
+                rpGo = new GameObject("CustomRP");
+                rpGo.transform.position = Vector3.zero;
+                var rp = rpGo.AddComponent<ReflectionProbe>();
+                rp.ReadSerialized(YNode.MakeMap(
+                    ("m_Mode", YNode.MakeScalar(((int)ReflectionProbeMode.Custom).ToString(CultureInfo.InvariantCulture))),
+                    ("m_BoxSize", YNode.MakeMap(("x", YNode.MakeScalar("10")), ("y", YNode.MakeScalar("10")), ("z", YNode.MakeScalar("10")))),
+                    ("m_IntensityMultiplier", YNode.MakeScalar("1.5")),
+                    ("m_CustomBakedTexture", YNode.MakeMap(("fileID", YNode.MakeScalar("2004")))),
+                    ("m_BakedTexture", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))
+                ), file);
+                rp.OnEngineEnable();
+
+                Assert.Equal(ReflectionProbeMode.Custom, rp.mode);
+                Assert.Same(customCube, rp.customBakedTexture);
+                Assert.Same(customCube, rp.texture);
+                Assert.Equal(1.5f, rp.intensity, 4);
+
+                int specCube0 = Shader.PropertyToID("unity_SpecCube0");
+                int specHdr0 = Shader.PropertyToID("unity_SpecCube0_HDR");
+                var rendererBounds = new Bounds(Vector3.zero, Vector3.one);
+
+                // Gamma color space: DoubleLDR cubemap HDR decode x = 2 * intensity (no gamma-to-linear curve on intensity).
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                var propsGamma = ReflectionProbe.Apply(rendererBounds, ReflectionProbeUsage.BlendProbes, null);
+                Assert.NotNull(propsGamma);
+                Assert.Same(customCube, propsGamma[specCube0]);
+                var hdrGamma = (Vector4)propsGamma[specHdr0];
+                Assert.Equal(rp.textureHDRDecodeValues, hdrGamma);
+                Assert.Equal(2.0f * 1.5f, hdrGamma.x, 4);
+
+                // Linear color space: intensity passes through GammaToLinearSpace.
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                var propsLinear = ReflectionProbe.Apply(rendererBounds, ReflectionProbeUsage.BlendProbes, null);
+                Assert.NotNull(propsLinear);
+                Assert.Same(customCube, propsLinear[specCube0]);
+                var hdrLinear = (Vector4)propsLinear[specHdr0];
+                Assert.Equal(rp.textureHDRDecodeValues, hdrLinear);
+                Assert.Equal(4.5947938f * Mathf.GammaToLinearSpace(1.5f), hdrLinear.x, 3);
+
+                // Control: Custom probe with null m_CustomBakedTexture does not claim specular slots.
+                rp.OnEngineDisable();
+                emptyRpGo = new GameObject("EmptyCustomRP");
+                emptyRpGo.transform.position = Vector3.zero;
+                var emptyRp = emptyRpGo.AddComponent<ReflectionProbe>();
+                emptyRp.ReadSerialized(YNode.MakeMap(
+                    ("m_Mode", YNode.MakeScalar(((int)ReflectionProbeMode.Custom).ToString(CultureInfo.InvariantCulture))),
+                    ("m_BoxSize", YNode.MakeMap(("x", YNode.MakeScalar("10")), ("y", YNode.MakeScalar("10")), ("z", YNode.MakeScalar("10")))),
+                    ("m_CustomBakedTexture", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))
+                ), file);
+                emptyRp.OnEngineEnable();
+                Assert.Null(emptyRp.texture);
+                var propsEmpty = ReflectionProbe.Apply(rendererBounds, ReflectionProbeUsage.BlendProbes, null);
+                Assert.Null(propsEmpty);
+            }
+            finally
+            {
+                if (rpGo != null) Object.DestroyImmediate(rpGo);
+                if (emptyRpGo != null) Object.DestroyImmediate(emptyRpGo);
+                if (customCube != null) Object.DestroyImmediate(customCube);
+                QualitySettings.s_ColorSpace = prevColorSpace;
+            }
+        }
+
         static YNode BuildShNode(float r0, float g0, float b0)
         {
             var pairs = new (string, YNode)[27];

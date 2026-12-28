@@ -484,8 +484,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
             }
         }
     } else if is_texture_ext(&ext) {
-        let meta_path = PathBuf::from(format!("{}.meta", file.display()));
-        let shape = unbound_assets::meta::peek_texture_meta_shape(&meta_path)
+        let shape = unbound_assets::meta::peek_texture_meta_shape(&file)
             .unwrap_or(unbound_assets::texture::TextureShape::Texture2D);
         let (tex_local_id, tex_class_id) = match shape {
             unbound_assets::texture::TextureShape::Cube => (8900000, 89),
@@ -4965,5 +4964,308 @@ mod tests {
         assert!(is_hidden_preview_clip(&preview));
         assert!(!is_hidden_preview_clip(&real_clip));
         assert!(!is_hidden_preview_clip(&visible_preview_name));
+    }
+
+    #[test]
+    fn custom_reflection_probe_exr_cubemap_inspected_and_rewritten_in_scene_and_prefab_bundles() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src_exr =
+            repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr");
+        let src_meta =
+            repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr.meta");
+        if !src_exr.is_file() || !src_meta.is_file() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_custom_rp_cubemap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        let exr_guid = "4a5b6c7d8e9f0123456789abcdef0123";
+        let png_guid = "5a5b6c7d8e9f0123456789abcdef0123";
+        let scene_guid = "6a5b6c7d8e9f0123456789abcdef0123";
+        let prefab_guid = "7a5b6c7d8e9f0123456789abcdef0123";
+
+        // Copy real HDR cubemap .exr (generateCubemap: 6, textureShape: 2) with fresh GUID.
+        fs::copy(&src_exr, assets.join("CustomProbe.exr")).unwrap();
+        let orig_meta = fs::read_to_string(&src_meta).unwrap();
+        let exr_meta = orig_meta
+            .lines()
+            .map(|l| {
+                if l.starts_with("guid:") {
+                    format!("guid: {exr_guid}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(exr_meta.contains("generateCubemap: 6"));
+        assert!(exr_meta.contains("textureShape: 2"));
+        fs::write(assets.join("CustomProbe.exr.meta"), exr_meta).unwrap();
+
+        // Control: ordinary 2D texture (textureShape: 1).
+        fs::write(assets.join("Plain2D.png"), [0u8; 8]).unwrap();
+        fs::write(
+            assets.join("Plain2D.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {png_guid}\nTextureImporter:\n  textureType: 0\n  textureShape: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let rp_yaml = format!(
+            concat!(
+                "%YAML 1.1\n",
+                "%TAG !u! tag:unity3d.com,2011:\n",
+                "--- !u!1 &100\n",
+                "GameObject:\n",
+                "  m_Component:\n",
+                "  - component: {{fileID: 101}}\n",
+                "  - component: {{fileID: 102}}\n",
+                "  m_Name: CustomProbeGO\n",
+                "  m_IsActive: 1\n",
+                "--- !u!4 &101\n",
+                "Transform:\n",
+                "  m_GameObject: {{fileID: 100}}\n",
+                "  m_Children: []\n",
+                "  m_Father: {{fileID: 0}}\n",
+                "--- !u!215 &102\n",
+                "ReflectionProbe:\n",
+                "  m_GameObject: {{fileID: 100}}\n",
+                "  m_Enabled: 1\n",
+                "  m_Type: 0\n",
+                "  m_Mode: 2\n",
+                "  m_IntensityMultiplier: 1.5\n",
+                "  m_BoxSize: {{x: 10, y: 10, z: 10}}\n",
+                "  m_CustomBakedTexture: {{fileID: 8900000, guid: {exr_guid}, type: 3}}\n",
+                "  m_BakedTexture: {{fileID: 0}}\n",
+            ),
+            exr_guid = exr_guid,
+        );
+        fs::write(assets.join("CustomProbeScene.unity"), &rp_yaml).unwrap();
+        fs::write(
+            assets.join("CustomProbeScene.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\nDefaultImporter:\n"),
+        )
+        .unwrap();
+        fs::write(assets.join("CustomProbePrefab.prefab"), &rp_yaml).unwrap();
+        fs::write(
+            assets.join("CustomProbePrefab.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid}\nPrefabImporter:\n"),
+        )
+        .unwrap();
+
+        let state = crate::state::test_runtime_state(&dir, false);
+
+        // 1. inspect_asset must report Cubemap (localId 8900000, classId 89) for textureShape: 2
+        //    and Texture2D (localId 2800000, classId 28) for the 2D control.
+        let exr_inspected: serde_json::Value = serde_json::from_str(
+            &inspect_asset(&state, &serde_json::json!({ "guid": exr_guid }).to_string()).unwrap(),
+        )
+        .unwrap();
+        let exr_objs = exr_inspected["objects"].as_array().unwrap();
+        assert_eq!(exr_objs.len(), 1);
+        let inspected_local_id = exr_objs[0]["localId"].as_i64().unwrap();
+        let inspected_class_id = exr_objs[0]["classId"].as_i64().unwrap();
+        assert_eq!(
+            inspected_local_id, 8900000,
+            "cubemap .exr must be inspected with Cubemap localId 8900000, got {inspected_local_id}"
+        );
+        assert_eq!(inspected_class_id, 89);
+
+        let png_inspected: serde_json::Value = serde_json::from_str(
+            &inspect_asset(&state, &serde_json::json!({ "guid": png_guid }).to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            png_inspected["objects"][0]["localId"].as_i64(),
+            Some(2800000)
+        );
+        assert_eq!(png_inspected["objects"][0]["classId"].as_i64(), Some(28));
+
+        // Both scene and prefab inspect_asset must report the m_CustomBakedTexture reference.
+        for (label, g) in [("scene", scene_guid), ("prefab", prefab_guid)] {
+            let insp: serde_json::Value = serde_json::from_str(
+                &inspect_asset(&state, &serde_json::json!({ "guid": g }).to_string()).unwrap(),
+            )
+            .unwrap();
+            let refs = insp["references"].as_array().unwrap();
+            assert!(
+                refs.iter().any(|r| {
+                    r["targetGuid"].as_str() == Some(exr_guid)
+                        && r["targetLocalId"].as_i64() == Some(8900000)
+                }),
+                "{label} inspect_asset must report m_CustomBakedTexture (8900000) dependency"
+            );
+        }
+
+        // 2. Feed inspect_asset's returned localId into write_serialized (just like SBP does) for
+        //    both a split scene bundle AND a prefab bundle, and verify m_CustomBakedTexture is
+        //    rewritten to the serialized Cubemap (not an unresolved external or placeholder Object).
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+
+        let scene_req = serde_json::json!({
+            "outputFolder": stage.to_string_lossy(),
+            "fileName": "CAB-customrp.sharedAssets",
+            "internalName": "archive:/CAB-customrp.sharedAssets/CAB-customrp.sharedAssets",
+            "scenePath": "Assets/CustomProbeScene.unity",
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": 13,
+            "serializeObjects": [
+                { "guid": exr_guid, "localId": inspected_local_id, "serializationIndex": 1001 }
+            ],
+            "referenceMap": [
+                {
+                    "guid": exr_guid,
+                    "localId": inspected_local_id,
+                    "internalFileName": "archive:/CAB-customrp.sharedAssets/CAB-customrp.sharedAssets",
+                    "serializationIndex": 1001
+                }
+            ],
+            "bundleInfo": {
+                "bundleName": "customrp_scene.bundle",
+                "isSceneBundle": true,
+                "assets": [
+                    {
+                        "address": "Assets/CustomProbeScene.unity",
+                        "internalName": "CAB-customrp",
+                        "preloadIndices": [1001]
+                    }
+                ]
+            }
+        });
+        let scene_resp: serde_json::Value =
+            serde_json::from_str(&write_serialized(&state, &scene_req.to_string()).unwrap())
+                .unwrap();
+        let scene_bundle = dir.join("customrp_scene.bundle");
+        archive_bundle(
+            &serde_json::json!({
+                "outputPath": scene_bundle.to_string_lossy(),
+                "compressionType": 2,
+                "unityVersion": "6000.0.71f1",
+                "files": scene_resp["resourceFiles"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reopened_scene = Bundle::parse(&fs::read(&scene_bundle).unwrap()).unwrap();
+        let scene_docs = reopened_scene.documents("CAB-customrp").unwrap();
+        let scene_rp = scene_docs
+            .iter()
+            .find(|d| d.class_id == 215)
+            .expect("scene ReflectionProbe (215)");
+        assert_eq!(
+            scene_rp.body.get("m_Mode").and_then(Value::as_str),
+            Some("2")
+        );
+        let custom_pptr = scene_rp
+            .body
+            .get("m_CustomBakedTexture")
+            .expect("m_CustomBakedTexture");
+        assert_eq!(
+            custom_pptr.get("fileID").and_then(Value::as_str),
+            Some("1001"),
+            "scene ReflectionProbe.m_CustomBakedTexture must point to serialized Cubemap 1001"
+        );
+        assert_ne!(
+            custom_pptr.get("guid").and_then(Value::as_str),
+            Some(exr_guid),
+            "scene ReflectionProbe.m_CustomBakedTexture must reference the bundle external, not the raw source asset GUID"
+        );
+        let shared_docs = reopened_scene
+            .documents("CAB-customrp.sharedAssets")
+            .unwrap();
+        let cube_doc = shared_docs
+            .iter()
+            .find(|d| d.class_id == 89 && d.file_id == 1001)
+            .expect("CustomProbe Cubemap (89) in sharedAssets");
+        assert_eq!(
+            cube_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            cube_doc
+                .body
+                .get("m_LightmapFormat")
+                .and_then(Value::as_str),
+            Some("7")
+        );
+
+        // Prefab bundle (same bundle file holds both prefab docs and Cubemap).
+        let prefab_req = serde_json::json!({
+            "outputFolder": stage.to_string_lossy(),
+            "fileName": "CAB-customrp-prefab",
+            "internalName": "archive:/CAB-customrp-prefab/CAB-customrp-prefab",
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": 24,
+            "serializeObjects": [
+                { "guid": prefab_guid, "localId": 100, "serializationIndex": 2001 },
+                { "guid": prefab_guid, "localId": 101, "serializationIndex": 2002 },
+                { "guid": prefab_guid, "localId": 102, "serializationIndex": 2003 },
+                { "guid": exr_guid, "localId": inspected_local_id, "serializationIndex": 2004 }
+            ],
+            "referenceMap": [
+                { "guid": prefab_guid, "localId": 100, "internalFileName": "archive:/CAB-customrp-prefab/CAB-customrp-prefab", "serializationIndex": 2001 },
+                { "guid": prefab_guid, "localId": 101, "internalFileName": "archive:/CAB-customrp-prefab/CAB-customrp-prefab", "serializationIndex": 2002 },
+                { "guid": prefab_guid, "localId": 102, "internalFileName": "archive:/CAB-customrp-prefab/CAB-customrp-prefab", "serializationIndex": 2003 },
+                { "guid": exr_guid, "localId": inspected_local_id, "internalFileName": "archive:/CAB-customrp-prefab/CAB-customrp-prefab", "serializationIndex": 2004 }
+            ]
+        });
+        let prefab_resp: serde_json::Value =
+            serde_json::from_str(&write_serialized(&state, &prefab_req.to_string()).unwrap())
+                .unwrap();
+        let prefab_bundle = dir.join("customrp_prefab.bundle");
+        archive_bundle(
+            &serde_json::json!({
+                "outputPath": prefab_bundle.to_string_lossy(),
+                "compressionType": 2,
+                "unityVersion": "6000.0.71f1",
+                "files": prefab_resp["resourceFiles"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reopened_prefab = Bundle::parse(&fs::read(&prefab_bundle).unwrap()).unwrap();
+        let prefab_docs = reopened_prefab.documents("CAB-customrp-prefab").unwrap();
+        let prefab_rp = prefab_docs
+            .iter()
+            .find(|d| d.class_id == 215 && d.file_id == 2003)
+            .expect("prefab ReflectionProbe (215)");
+        assert_eq!(
+            prefab_rp
+                .body
+                .get("m_CustomBakedTexture")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("2004"),
+            "prefab ReflectionProbe.m_CustomBakedTexture must point to serialized Cubemap 2004"
+        );
+        let prefab_cube = prefab_docs
+            .iter()
+            .find(|d| d.class_id == 89 && d.file_id == 2004)
+            .expect("prefab CustomProbe Cubemap (89)");
+        assert_eq!(
+            prefab_cube
+                .body
+                .get("m_TextureFormat")
+                .and_then(Value::as_str),
+            Some("20")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
