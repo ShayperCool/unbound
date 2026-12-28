@@ -9,9 +9,9 @@
     "ram_gb": 31,
     "gpu_model": "NVIDIA GeForce RTX 4060",
     "graphics_backend": "vulkan",
-    "git_sha": "092e07858744",
+    "git_sha": "79788e4aa315",
     "version": "v6.0.7",
-    "timestamp_utc": "2026-12-28T05:48:58Z"
+    "timestamp_utc": "2026-12-28T06:05:42Z"
   },
   "tier1_gates": {
     "rust_perf_gates": {
@@ -26,50 +26,50 @@
   "metrics": {
     "schema_version": 1,
     "draw_batch_parse_1k_us": {
-      "p50": 51.931,
-      "p95": 52.651,
+      "p50": 52.44,
+      "p95": 58.8,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "draw_batch_parse_5k_us": {
-      "p50": 268.655,
-      "p95": 329.936,
+      "p50": 272.214,
+      "p95": 283.225,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "draw_prep_and_sort_1k_us": {
-      "p50": 92.272,
-      "p95": 100.532,
+      "p50": 93.601,
+      "p95": 100.841,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "draw_prep_and_sort_5k_us": {
-      "p50": 442.819,
-      "p95": 454.039,
+      "p50": 461.347,
+      "p95": 477.327,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "transform_hierarchy_1k_us": {
-      "p50": 32.191,
-      "p95": 32.451,
+      "p50": 32.59,
+      "p95": 32.701,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "transform_hierarchy_4k_us": {
-      "p50": 131.842,
-      "p95": 137.403,
+      "p50": 132.522,
+      "p95": 139.192,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "culling_frustum_4k_us": {
-      "p50": 12.48,
-      "p95": 12.681,
+      "p50": 12.53,
+      "p95": 12.65,
       "alloc_count": 0,
       "alloc_bytes": 0
     },
     "utex_astc6x6_encode_256_ms": {
-      "p50": 4.535,
-      "p95": 4.672,
+      "p50": 3.814,
+      "p95": 4.675,
       "alloc_count": 2,
       "alloc_bytes": 59212,
       "compressed_bytes": 29628,
@@ -78,8 +78,8 @@
       "native_block_upload": true
     },
     "utex_etc2_encode_256_ms": {
-      "p50": 0.782,
-      "p95": 0.867,
+      "p50": 0.785,
+      "p95": 0.83,
       "alloc_count": 2,
       "alloc_bytes": 131116,
       "compressed_bytes": 65580,
@@ -88,8 +88,8 @@
       "native_block_upload": true
     },
     "udoc_pack_and_read_1k_ms": {
-      "p50": 2.021,
-      "p95": 2.248,
+      "p50": 2.063,
+      "p95": 2.299,
       "alloc_count": 4141,
       "alloc_bytes": 33634646,
       "compressed_bytes": 18261,
@@ -97,12 +97,12 @@
       "peak_live_bytes": 3005688
     },
     "shader_parse_and_lower_ms": {
-      "p50": 3.088,
-      "p95": 3.471,
+      "p50": 3.098,
+      "p95": 4.065,
       "alloc_count": 1098,
       "alloc_bytes": 131831,
       "wgsl_bytes": 4621
     },
-    "peak_rss_mb": 37.102
+    "peak_rss_mb": 36.438
   }
 }
