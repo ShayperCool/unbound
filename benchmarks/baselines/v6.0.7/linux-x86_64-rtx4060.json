@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "profile_id": "linux-x86_64-rtx4060",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 7 5700X3D 8-Core Processor",
+    "cpu_cores": 16,
+    "ram_gb": 31,
+    "gpu_model": "NVIDIA GeForce RTX 4060",
+    "graphics_backend": "vulkan",
+    "git_sha": "092e07858744",
+    "version": "v6.0.7",
+    "timestamp_utc": "2026-12-28T05:48:58Z"
+  },
+  "tier1_gates": {
+    "rust_perf_gates": {
+      "passed": true,
+      "exit_code": 0
+    },
+    "managed_alloc_gates": {
+      "passed": true,
+      "exit_code": 0
+    }
+  },
+  "metrics": {
+    "schema_version": 1,
+    "draw_batch_parse_1k_us": {
+      "p50": 51.931,
+      "p95": 52.651,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_batch_parse_5k_us": {
+      "p50": 268.655,
+      "p95": 329.936,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_prep_and_sort_1k_us": {
+      "p50": 92.272,
+      "p95": 100.532,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "draw_prep_and_sort_5k_us": {
+      "p50": 442.819,
+      "p95": 454.039,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "transform_hierarchy_1k_us": {
+      "p50": 32.191,
+      "p95": 32.451,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "transform_hierarchy_4k_us": {
+      "p50": 131.842,
+      "p95": 137.403,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "culling_frustum_4k_us": {
+      "p50": 12.48,
+      "p95": 12.681,
+      "alloc_count": 0,
+      "alloc_bytes": 0
+    },
+    "utex_astc6x6_encode_256_ms": {
+      "p50": 4.535,
+      "p95": 4.672,
+      "alloc_count": 2,
+      "alloc_bytes": 59212,
+      "compressed_bytes": 29628,
+      "vram_bytes_1024": 467856,
+      "rgba8_vram_bytes_1024": 4194304,
+      "native_block_upload": true
+    },
+    "utex_etc2_encode_256_ms": {
+      "p50": 0.782,
+      "p95": 0.867,
+      "alloc_count": 2,
+      "alloc_bytes": 131116,
+      "compressed_bytes": 65580,
+      "vram_bytes_1024": 1048576,
+      "rgba8_vram_bytes_1024": 4194304,
+      "native_block_upload": true
+    },
+    "udoc_pack_and_read_1k_ms": {
+      "p50": 2.021,
+      "p95": 2.248,
+      "alloc_count": 4141,
+      "alloc_bytes": 33634646,
+      "compressed_bytes": 18261,
+      "uncompressed_bytes": 1536000,
+      "peak_live_bytes": 3005688
+    },
+    "shader_parse_and_lower_ms": {
+      "p50": 3.088,
+      "p95": 3.471,
+      "alloc_count": 1098,
+      "alloc_bytes": 131831,
+      "wgsl_bytes": 4621
+    },
+    "peak_rss_mb": 37.102
+  }
+}
