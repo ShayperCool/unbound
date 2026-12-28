@@ -790,6 +790,8 @@ fn bench_draw_table() {
             sorting_order: 0,
             group_level_count: 0,
             sort_flags: 0,
+            renderer_instance_id: 0,
+            _pad0: 0,
         })
         .collect();
     let mut work = keys_tpl.clone();

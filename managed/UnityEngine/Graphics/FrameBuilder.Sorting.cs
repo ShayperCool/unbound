@@ -167,6 +167,7 @@ namespace Unbound.Runtime
                     Distance = it.Distance,
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
+                    RendererInstanceId = it.Renderer != null ? it.Renderer.GetInstanceID() : 0,
                 };
             }
 
@@ -444,6 +445,7 @@ namespace Unbound.Runtime
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
                     SortFlags = sortFlags,
+                    RendererInstanceId = it.Renderer != null ? it.Renderer.GetInstanceID() : 0,
                 };
             }
 
@@ -485,6 +487,13 @@ namespace Unbound.Runtime
                 c = distanceB.CompareTo(distanceA);
                 if (c != 0) return c;
                 if (groupA && groupB) return a.Groups[level].Id.CompareTo(b.Groups[level].Id);
+                if (!groupA && !groupB)
+                {
+                    int idA = a.Renderer != null ? a.Renderer.GetInstanceID() : 0;
+                    int idB = b.Renderer != null ? b.Renderer.GetInstanceID() : 0;
+                    c = idA.CompareTo(idB);
+                    if (c != 0) return c;
+                }
                 return a.Sequence.CompareTo(b.Sequence);
             }
         }

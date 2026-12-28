@@ -447,7 +447,7 @@ fn sort_optimize_state_list_to_out(
 }
 
 /// Sorts an ungrouped transparent subset `subset` (indices into `keys`) by
-/// `(sorting_layer asc, sorting_order asc, queue asc, distance desc, sequence asc)`,
+/// `(sorting_layer asc, sorting_order asc, queue asc, distance desc, renderer_instance_id asc, sequence asc)`,
 /// appending the sorted `NativeSortKey`s to `scratch.keys_out`.
 /// Returns `false` if duplicate `sequence` ties require falling back to `introsort_by`.
 fn sort_ungrouped_transparent_subset_append(
@@ -476,6 +476,28 @@ fn sort_ungrouped_transparent_subset_append(
     }
     if presort_subset_by_sequence(keys, subset, scratch) {
         return false;
+    }
+
+    let first_rid = keys[subset[0] as usize].renderer_instance_id;
+    let mut rid_varies = false;
+    for &idx in &subset[1..] {
+        if keys[idx as usize].renderer_instance_id != first_rid {
+            rid_varies = true;
+            break;
+        }
+    }
+    if rid_varies {
+        let in_b = build_and_radix_sort_key32(subset, scratch, |idx| {
+            i32_to_u32_asc(keys[idx as usize].renderer_instance_id)
+        });
+        let res = if in_b {
+            &scratch.key32_b[..n]
+        } else {
+            &scratch.key32_a[..n]
+        };
+        for (dst, item) in subset.iter_mut().zip(res.iter()) {
+            *dst = item.idx;
+        }
     }
 
     let k0 = &keys[subset[0] as usize];

@@ -191,6 +191,7 @@ namespace UnityEngine.Tests
             Assert.Equal(60, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.ShaderIdKey)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.SubmeshOrIndexStart)));
             Assert.Equal(128, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.TaggedBlockIdx)));
+            Assert.Equal(132, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.RendererInstanceId)));
             Assert.Equal(136, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
 
             Assert.Equal(36, Marshal.SizeOf<NativeStateOverride>());
@@ -199,13 +200,14 @@ namespace UnityEngine.Tests
             Assert.Equal(12, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.Blend)));
             Assert.Equal(28, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.Stencil)));
 
-            Assert.Equal(88, Marshal.SizeOf<NativeSortKey>());
+            Assert.Equal(96, Marshal.SizeOf<NativeSortKey>());
             Assert.Equal(8, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.QueueDist)));
             Assert.Equal(40, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Sequence)));
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.ShaderId)));
             Assert.Equal(56, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Index)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Distance)));
             Assert.Equal(84, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.GroupLevelCount)));
+            Assert.Equal(88, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.RendererInstanceId)));
 
             Assert.Equal(72, Marshal.SizeOf<NativeShadowEmitParams>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.SequenceStart)));
@@ -1690,6 +1692,66 @@ namespace UnityEngine.Tests
             Assert.True(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: false, byteLen: 256));
             Assert.False(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: true, byteLen: FrameBuilder.DirectSubmitMinBytes - 1));
             Assert.True(FrameBuilder.ShouldDirectSubmitSegment(canDirectSubmit: true, streamPending: true, byteLen: FrameBuilder.DirectSubmitMinBytes));
+        }
+
+        [Fact]
+        public void TransparentTieBreaksBySignedRendererInstanceIdBeforeSequence()
+        {
+            var goFirst = Track(new GameObject("TransparentFirst"));
+            var rFirst = goFirst.AddComponent<MeshRenderer>();
+            var goSecond = Track(new GameObject("TransparentSecond"));
+            var rSecond = goSecond.AddComponent<MeshRenderer>();
+
+            // Assign explicit signed instance IDs (including negative vs positive) opposite to Sequence
+            // so the test fails before the fix (which fell straight through to Sequence) and passes after.
+            rFirst.m_InstanceID = 250;
+            rSecond.m_InstanceID = -120;
+
+            var a = new FrameBuilder.DrawItem
+            {
+                Renderer = rFirst,
+                Queue = 3000,
+                SortingLayer = 0,
+                SortingOrder = 0,
+                Distance = 12.5f,
+                Sequence = 1,
+            };
+            var b = new FrameBuilder.DrawItem
+            {
+                Renderer = rSecond,
+                Queue = 3000,
+                SortingLayer = 0,
+                SortingOrder = 0,
+                Distance = 12.5f,
+                Sequence = 2,
+            };
+
+            Assert.True(
+                FrameBuilder.CompareForList(in b, in a, SortingCriteria.CommonTransparent) < 0,
+                "Lower signed Renderer instance ID (-120) must sort before higher (250) even with later Sequence");
+
+            var items = new List<FrameBuilder.DrawItem> { a, b };
+            FrameBuilder.SortForCamera(items, OpaqueSortMode.NoDistanceSort);
+            Assert.Same(rSecond, items[0].Renderer);
+            Assert.Same(rFirst, items[1].Renderer);
+
+            // Control: when the same renderer emits multiple transparent draws at equal distance,
+            // tie-breaking falls back to Sequence ascending.
+            var sameEarly = new FrameBuilder.DrawItem
+            {
+                Renderer = rSecond,
+                Queue = 3000,
+                Distance = 12.5f,
+                Sequence = 10,
+            };
+            var sameLate = new FrameBuilder.DrawItem
+            {
+                Renderer = rSecond,
+                Queue = 3000,
+                Distance = 12.5f,
+                Sequence = 20,
+            };
+            Assert.True(FrameBuilder.CompareForList(in sameEarly, in sameLate, SortingCriteria.CommonTransparent) < 0);
         }
     }
 }

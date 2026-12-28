@@ -154,6 +154,8 @@ pub unsafe fn cull_and_emit_shadow_split(
                                 } else {
                                     0
                                 },
+                                renderer_instance_id: e.renderer_instance_id,
+                                _pad0: 0,
                             });
                         }
                     }
@@ -389,6 +391,8 @@ pub unsafe fn collect_and_emit_visible(
                                 } else {
                                     0
                                 },
+                                renderer_instance_id: e.renderer_instance_id,
+                                _pad0: 0,
                             });
                         }
                     }

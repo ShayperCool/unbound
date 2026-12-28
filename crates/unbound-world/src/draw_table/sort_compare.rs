@@ -16,7 +16,8 @@ use std::cmp::Ordering;
 /// Transparent order matching `FrameBuilder.CompareTransparent`:
 /// `SortingGroup` hierarchy outermost-first -> `SortingLayer` -> `SortingOrder` ->
 /// (`Queue` when neither side is grouped at this level) -> `Distance` descending ->
-/// (`Group.Id` when both sides are grouped) / `Sequence` ascending.
+/// (`Group.Id` when both sides are grouped, or `Renderer` instance ID ascending when neither side
+/// is grouped) -> `Sequence` ascending.
 #[inline]
 pub(crate) fn compare_transparent(
     a: &NativeSortKey,
@@ -99,6 +100,12 @@ pub(crate) fn compare_transparent(
         let c = cmp_f32_csharp(dist_b, dist_a);
         if c != Ordering::Equal {
             return c;
+        }
+        if !group_a && !group_b {
+            let c = a.renderer_instance_id.cmp(&b.renderer_instance_id);
+            if c != Ordering::Equal {
+                return c;
+            }
         }
         return a.sequence.cmp(&b.sequence);
     }

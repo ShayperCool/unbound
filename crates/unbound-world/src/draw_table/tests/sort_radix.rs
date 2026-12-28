@@ -141,6 +141,8 @@ pub(super) fn make_fuzz_keys(
             sorting_order: order,
             group_level_count: 0,
             sort_flags: 0,
+            renderer_instance_id: (rng.next_u32() as i32) % 9 - 4,
+            _pad0: 0,
         });
     }
     out

@@ -462,7 +462,7 @@ namespace Unbound.Runtime
         internal int SortingOrder;
         internal int RendererPriority;
         internal uint TaggedBlockIdx;
-        internal uint _Pad0;
+        internal int RendererInstanceId;
         internal Matrix4x4 Model;
     }
 
@@ -486,6 +486,8 @@ namespace Unbound.Runtime
         internal int SortingOrder;
         internal ushort GroupLevelCount;
         internal ushort SortFlags;
+        internal int RendererInstanceId;
+        internal uint _Pad0;
     }
 
     [StructLayout(LayoutKind.Sequential)]

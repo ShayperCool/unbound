@@ -1020,3 +1020,155 @@ fn builtin_opaque_sorts_by_sorting_layer_order_and_sorting_group() {
         }
     }
 }
+
+#[test]
+fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_paths() {
+    let transparent_crit =
+        SORT_CRITERIA_SORTING_LAYER | SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_BACK_TO_FRONT;
+
+    for crit in [transparent_crit, SORT_MODE_BUILTIN_CAMERA] {
+        // 1. Small slice (introsort path): equal layer/order/queue/distance, sequence opposite to
+        //    signed renderer_instance_id (including negative runtime instance IDs vs positive
+        //    scene IDs), plus same-renderer tie falling back to sequence ascending.
+        let mut small = vec![
+            NativeSortKey {
+                queue: 3000,
+                distance: 10.0,
+                renderer_instance_id: 200,
+                sequence: 1,
+                index: 0,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 3000,
+                distance: 10.0,
+                renderer_instance_id: -50,
+                sequence: 4,
+                index: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 3000,
+                distance: 10.0,
+                renderer_instance_id: -50,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 3000,
+                distance: 10.0,
+                renderer_instance_id: 50,
+                sequence: 3,
+                index: 3,
+                ..Default::default()
+            },
+        ];
+        sort_keys_in_place(&mut small, &[], crit);
+        assert_eq!(
+            small.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![2, 1, 3, 0],
+            "crit={crit:#x}: small transparent ties must order by signed renderer_instance_id asc then sequence asc"
+        );
+
+        // 2. Large slice (> RADIX_SMALL_THRESHOLD, radix fast path): exercise all 3 key widths
+        //    (distance-only Key32, queue+distance Key64, layer+order+queue+distance Key128) and
+        //    verify exact equivalence with introsort reference.
+        for (tier, vary_queue, vary_layer) in [
+            ("key32", false, false),
+            ("key64", true, false),
+            ("key128", true, true),
+        ] {
+            let n = 80usize;
+            let mut keys = Vec::with_capacity(n);
+            for i in 0..n {
+                // Intentionally cluster distances/queues/layers so many draws tie on all primary
+                // keys while having reversed sequence vs signed renderer_instance_id.
+                let bucket = (i % 4) as i32;
+                let rid = if i % 2 == 0 {
+                    -((i as i32) * 3 + 1)
+                } else {
+                    (n as i32 - i as i32) * 5
+                };
+                keys.push(NativeSortKey {
+                    sorting_layer: if vary_layer { bucket % 2 } else { 0 },
+                    sorting_order: if vary_layer { (i % 3) as i32 - 1 } else { 0 },
+                    queue: if vary_queue {
+                        3000 + (bucket % 2)
+                    } else {
+                        3000
+                    },
+                    distance: 25.0 + (bucket as f32) * 5.0,
+                    renderer_instance_id: rid,
+                    sequence: (i as i64) * 2 + 1,
+                    index: i as i32,
+                    ..Default::default()
+                });
+            }
+            let mut expected = keys.clone();
+            sort_keys_introsort(&mut expected, &[], crit);
+            let mut scratch = SortScratch::default();
+            sort_keys_vec_with_scratch(&mut keys, &[], crit, &mut scratch);
+            assert_eq!(
+                keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+                expected.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "tier={tier} crit={crit:#x}: radix transparent tie-break must match introsort"
+            );
+        }
+    }
+
+    // 3. Control: distinct SortingGroups still tie-break by group.id (not renderer_instance_id),
+    //    while members of the SAME SortingGroup tie-break by signed renderer_instance_id.
+    let levels = vec![
+        NativeSortLevel {
+            id: 10,
+            sorting_layer: 0,
+            sorting_order: 0,
+            distance: 10.0,
+        },
+        NativeSortLevel {
+            id: 20,
+            sorting_layer: 0,
+            sorting_order: 0,
+            distance: 10.0,
+        },
+    ];
+    let mut grouped = vec![
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            group_level_start: 1,
+            group_level_count: 1,
+            renderer_instance_id: -999, // lower renderer ID, but higher group ID (20 > 10)
+            sequence: 1,
+            index: 0,
+            ..Default::default()
+        },
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            group_level_start: 0,
+            group_level_count: 1,
+            renderer_instance_id: 500, // higher renderer ID inside group 10
+            sequence: 2,
+            index: 1,
+            ..Default::default()
+        },
+        NativeSortKey {
+            queue: 3000,
+            distance: 10.0,
+            group_level_start: 0,
+            group_level_count: 1,
+            renderer_instance_id: 100, // lower renderer ID inside group 10
+            sequence: 3,
+            index: 2,
+            ..Default::default()
+        },
+    ];
+    sort_keys_in_place(&mut grouped, &levels, transparent_crit);
+    assert_eq!(
+        grouped.iter().map(|k| k.index).collect::<Vec<_>>(),
+        vec![2, 1, 0],
+        "group 10 (members ordered by renderer_instance_id 100 < 500) must precede group 20"
+    );
+}

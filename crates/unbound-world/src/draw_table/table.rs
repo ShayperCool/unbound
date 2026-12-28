@@ -243,6 +243,8 @@ impl DrawTable {
                             } else {
                                 0
                             },
+                            renderer_instance_id: e.renderer_instance_id,
+                            _pad0: 0,
                         });
                     }
                 }

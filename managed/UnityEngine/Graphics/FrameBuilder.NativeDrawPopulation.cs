@@ -509,6 +509,7 @@ namespace Unbound.Runtime
                     SortingLayer = sortLayerVal,
                     SortingOrder = sortOrder,
                     RendererPriority = mr.rendererPriority,
+                    RendererInstanceId = mr.GetInstanceID(),
                     Model = hasModel ? model : default,
                 };
             }
@@ -728,6 +729,7 @@ namespace Unbound.Runtime
                                     SortingOrder = sortOrder,
                                     RendererPriority = priority,
                                     TaggedBlockIdx = cm.TaggedBlockIdx,
+                                    RendererInstanceId = mr.GetInstanceID(),
                                     Model = hasModel ? model : default,
                                 };
                             }
@@ -1018,6 +1020,7 @@ namespace Unbound.Runtime
                     SortingOrder = sortOrder,
                     RendererPriority = priority,
                     TaggedBlockIdx = cm.TaggedBlockIdx,
+                    RendererInstanceId = smr.GetInstanceID(),
                     Model = model,
                 };
             }
