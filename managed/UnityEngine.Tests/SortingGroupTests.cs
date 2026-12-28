@@ -321,6 +321,42 @@ namespace UnityEngine.Tests
                     groupedManaged.Reverse();
                     groupedManaged.Sort((a, b) => FrameBuilder.CompareBuiltinDraw(in a, in b, noDist));
                     Assert.Equal("ABCD", string.Concat(groupedManaged.ConvertAll(i => (char)i.Color.r)));
+
+                    // Equal-(layer, order[, dist]) SortingGroups + interleaved-sequence ungrouped
+                    // draw must keep each SortingGroup atomic and preserve strict weak ordering.
+                    var tieItems = new List<FrameBuilder.DrawItem>
+                    {
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 1, Distance = 5f, Material = alphaTestMat, Sequence = 1, Groups = new[] { Group(20, 0, 5f) }, Color = new Color('E', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 0, Distance = 5f, Material = alphaTestMat, Sequence = 2, Color = new Color('A', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 0, Distance = 5f, Material = alphaTestMat, Sequence = 3, Groups = new[] { Group(20, 0, 5f) }, Color = new Color('D', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 1, Distance = 5f, Material = alphaTestMat, Sequence = 4, Groups = new[] { Group(10, 0, 5f) }, Color = new Color('C', 0, 0, 0) },
+                        new FrameBuilder.DrawItem { Queue = 2450, SortingOrder = 0, Distance = 5f, Material = alphaTestMat, Sequence = 5, Groups = new[] { Group(10, 0, 5f) }, Color = new Color('B', 0, 0, 0) },
+                    };
+                    for (int i = 0; i < tieItems.Count; i++)
+                    {
+                        var a = tieItems[i];
+                        Assert.Equal(0, FrameBuilder.CompareBuiltinDraw(in a, in a, noDist));
+                        for (int j = 0; j < tieItems.Count; j++)
+                        {
+                            var b = tieItems[j];
+                            int ab = System.Math.Sign(FrameBuilder.CompareBuiltinDraw(in a, in b, noDist));
+                            int ba = System.Math.Sign(FrameBuilder.CompareBuiltinDraw(in b, in a, noDist));
+                            Assert.Equal(-ba, ab);
+                            for (int k = 0; k < tieItems.Count; k++)
+                            {
+                                var c = tieItems[k];
+                                int bc = System.Math.Sign(FrameBuilder.CompareBuiltinDraw(in b, in c, noDist));
+                                int ac = System.Math.Sign(FrameBuilder.CompareBuiltinDraw(in a, in c, noDist));
+                                if (ab < 0 && bc < 0) Assert.True(ac < 0);
+                            }
+                        }
+                    }
+                    FrameBuilder.SortForCamera(tieItems, mode);
+                    Assert.Equal("ABCDE", string.Concat(tieItems.ConvertAll(i => (char)i.Color.r)));
+                    var tieManaged = new List<FrameBuilder.DrawItem>(tieItems);
+                    tieManaged.Reverse();
+                    tieManaged.Sort((a, b) => FrameBuilder.CompareBuiltinDraw(in a, in b, noDist));
+                    Assert.Equal("ABCDE", string.Concat(tieManaged.ConvertAll(i => (char)i.Color.r)));
                 }
             }
             finally

@@ -316,8 +316,6 @@ namespace Unbound.Runtime
                         if (c != 0) return c;
                         if (!noDist)
                         {
-                            c = QuantizeOpaqueDistance(a.Groups[level].Distance).CompareTo(QuantizeOpaqueDistance(b.Groups[level].Distance));
-                            if (c != 0) return c;
                             c = a.Groups[level].Distance.CompareTo(b.Groups[level].Distance);
                             if (c != 0) return c;
                         }
@@ -337,12 +335,12 @@ namespace Unbound.Runtime
                         {
                             float distA = groupA ? a.Groups[level].Distance : a.Distance;
                             float distB = groupB ? b.Groups[level].Distance : b.Distance;
-                            c = QuantizeOpaqueDistance(distA).CompareTo(QuantizeOpaqueDistance(distB));
-                            if (c != 0) return c;
                             c = distA.CompareTo(distB);
                             if (c != 0) return c;
                         }
-                        return a.Sequence.CompareTo(b.Sequence);
+                        // Keep each SortingGroup contiguous and preserve strict weak ordering
+                        // across equal-(layer, order[, dist]) ungrouped draws and distinct groups.
+                        return groupA.CompareTo(groupB);
                     }
                     break;
                 }

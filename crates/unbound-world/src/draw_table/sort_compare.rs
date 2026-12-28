@@ -211,11 +211,6 @@ pub(super) fn compare_builtin_camera_opaque(
                 return c;
             }
             if !no_dist {
-                let c = quantize_opaque_distance(la.distance)
-                    .cmp(&quantize_opaque_distance(lb.distance));
-                if c != Ordering::Equal {
-                    return c;
-                }
                 let c = cmp_f32_csharp(la.distance, lb.distance);
                 if c != Ordering::Equal {
                     return c;
@@ -263,16 +258,15 @@ pub(super) fn compare_builtin_camera_opaque(
                 } else {
                     b.distance
                 };
-                let c = quantize_opaque_distance(dist_a).cmp(&quantize_opaque_distance(dist_b));
-                if c != Ordering::Equal {
-                    return c;
-                }
                 let c = cmp_f32_csharp(dist_a, dist_b);
                 if c != Ordering::Equal {
                     return c;
                 }
             }
-            return a.sequence.cmp(&b.sequence);
+            // Keep each SortingGroup contiguous and preserve strict weak ordering across
+            // equal-(layer, order[, dist]) ungrouped draws and distinct groups (where two
+            // groups tie-break by `id`).
+            return group_a.cmp(&group_b);
         }
         break;
     }

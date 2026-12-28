@@ -1,3 +1,4 @@
+use super::super::sort_compare::compare_builtin_camera_opaque;
 use super::super::sort_dispatch::{sort_keys_introsort, sort_keys_vec_with_scratch};
 use super::super::sort_radix::RADIX_SMALL_THRESHOLD;
 use super::sort_radix::{Lcg, make_fuzz_keys};
@@ -840,12 +841,122 @@ fn builtin_opaque_sorts_by_sorting_layer_order_and_sorting_group() {
             grouped_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
         );
 
+        // Regression: two equal-(layer, order[, dist]) opaque SortingGroups plus an
+        // interleaved-sequence ungrouped opaque draw must satisfy strict weak ordering
+        // (antisymmetry + transitivity across all triples) and keep each group's children
+        // contiguous (never split by an ungrouped draw).
+        let tie_levels = vec![
+            NativeSortLevel {
+                id: 20,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 5.0,
+            },
+            NativeSortLevel {
+                id: 10,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 5.0,
+            },
+        ];
+        let mut tie_items = vec![
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 1,
+                distance: 5.0,
+                group_level_start: 0,
+                group_level_count: 1,
+                sequence: 1,
+                index: 101,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 5.0,
+                sequence: 2,
+                index: 200,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 5.0,
+                group_level_start: 0,
+                group_level_count: 1,
+                sequence: 3,
+                index: 100,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 1,
+                distance: 5.0,
+                group_level_start: 1,
+                group_level_count: 1,
+                sequence: 4,
+                index: 301,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2450,
+                sorting_layer: 0,
+                sorting_order: 0,
+                distance: 5.0,
+                group_level_start: 1,
+                group_level_count: 1,
+                sequence: 5,
+                index: 300,
+                ..Default::default()
+            },
+        ];
+        let no_dist = (crit & SORT_MODE_BUILTIN_NO_DISTANCE_SORT) != 0;
+        for a in &tie_items {
+            assert_eq!(
+                compare_builtin_camera_opaque(a, a, no_dist, &tie_levels),
+                std::cmp::Ordering::Equal
+            );
+            for b in &tie_items {
+                let ab = compare_builtin_camera_opaque(a, b, no_dist, &tie_levels);
+                let ba = compare_builtin_camera_opaque(b, a, no_dist, &tie_levels);
+                assert_eq!(ab, ba.reverse(), "antisymmetry violated for crit={crit:#x}");
+                for c in &tie_items {
+                    let bc = compare_builtin_camera_opaque(b, c, no_dist, &tie_levels);
+                    let ac = compare_builtin_camera_opaque(a, c, no_dist, &tie_levels);
+                    if ab == std::cmp::Ordering::Less && bc == std::cmp::Ordering::Less {
+                        assert_eq!(
+                            ac,
+                            std::cmp::Ordering::Less,
+                            "transitivity violated for crit={crit:#x}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut tie_exp = tie_items.clone();
+        sort_keys_introsort(&mut tie_exp, &tie_levels, crit);
+        sort_keys_vec_with_scratch(&mut tie_items, &tie_levels, crit, &mut scratch);
+        // Ungrouped (200) precedes Group id=10 (300, 301) precedes Group id=20 (100, 101).
+        assert_eq!(
+            tie_items.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![200, 300, 301, 100, 101],
+            "crit={crit:#x}: equal-(layer,order) ungrouped draw must not split SortingGroups"
+        );
+        assert_eq!(
+            tie_items.iter().map(|k| k.index).collect::<Vec<_>>(),
+            tie_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+        );
+
         // Large ungrouped opaque partitions (> RADIX_SMALL_THRESHOLD) spanning Key32, Key64,
         // and Key128 radix tiers with varying negative/positive sorting_layer & sorting_order.
-        for (tier, (layer_span, order_span, mesh_step, shader_step)) in [
-            ("key32", (3i32, 7i32, 1u64, 1u32)),
-            ("key64", (17i32, 500i32, 1u64 << 18, 1u32 << 8)),
-            ("key128", (1000i32, 30000i32, 1u64 << 42, 1u32 << 20)),
+        for (tier, (layer_span, order_span, mesh_step, shader_step, vary_dist)) in [
+            ("key32", (3i32, 7i32, 1u64, 1u32, false)),
+            ("key64", (17i32, 500i32, 1u64 << 18, 1u32 << 8, true)),
+            ("key128", (1000i32, 30000i32, 1u64 << 42, 1u32 << 20, true)),
         ] {
             let mut rng = Lcg(0x9e37_79b9_7f4a_7c15 ^ (order_span as u64));
             let mut large = Vec::with_capacity(96);
@@ -861,7 +972,11 @@ fn builtin_opaque_sorts_by_sorting_layer_order_and_sorting_group() {
                     queue,
                     sorting_layer: layer,
                     sorting_order: order,
-                    distance: 1.0 + (rng.next_u32() % 500) as f32,
+                    distance: if vary_dist {
+                        1.0 + (rng.next_u32() % 500) as f32
+                    } else {
+                        5.0
+                    },
                     shader_id: ((rng.next_u32() % 7) + 1).wrapping_mul(shader_step),
                     state_mat: ((rng.next_u32() % 11) + 1) as u64,
                     mesh: (((rng.next_u32() % 13) + 1) as u64).wrapping_mul(mesh_step),
