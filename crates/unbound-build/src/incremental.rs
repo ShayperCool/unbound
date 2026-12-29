@@ -999,6 +999,34 @@ pub fn read_binary_payload_at(path: &Path, payload_offset: u64) -> Result<Vec<u8
     Ok(payload)
 }
 
+/// Reads a binary payload from `path` starting at `payload_offset` and verifies that its exact
+/// byte length matches `expected_len` and its BLAKE3 hex digest matches `expected_blake3`.
+/// Returns `None` on any I/O error, truncation, trailing bytes, or bit-flip.
+pub fn read_verified_binary_payload_at(
+    path: &Path,
+    payload_offset: u64,
+    expected_len: u64,
+    expected_blake3: &str,
+) -> Option<Vec<u8>> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let actual_len = file_len.checked_sub(payload_offset)?;
+    if actual_len != expected_len {
+        return None;
+    }
+    f.seek(io::SeekFrom::Start(payload_offset)).ok()?;
+    let cap = usize::try_from(expected_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    f.read_to_end(&mut payload).ok()?;
+    if payload.len() as u64 != expected_len {
+        return None;
+    }
+    if blake3_hex(&payload) != expected_blake3 {
+        return None;
+    }
+    Some(payload)
+}
+
 /// Persisted input/output hash stamp for a cached built artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedArtifactStamp {
@@ -1171,6 +1199,26 @@ mod tests {
         let path = dir.join("entry.bin");
         fs::write(&path, b"HDR12345PAYLOAD_BYTES").unwrap();
         assert_eq!(read_binary_payload_at(&path, 8).unwrap(), b"PAYLOAD_BYTES");
+
+        let expected_hash = blake3_hex(b"PAYLOAD_BYTES");
+        assert_eq!(
+            read_verified_binary_payload_at(&path, 8, 13, &expected_hash),
+            Some(b"PAYLOAD_BYTES".to_vec())
+        );
+        // Truncated by 1 byte, truncated to 0 bytes, trailing byte, and 1-byte bit-flip all reject.
+        fs::write(&path, b"HDR12345PAYLOAD_BYTE").unwrap();
+        assert!(read_verified_binary_payload_at(&path, 8, 13, &expected_hash).is_none());
+        fs::write(&path, b"HDR12345").unwrap();
+        assert!(read_verified_binary_payload_at(&path, 8, 13, &expected_hash).is_none());
+        assert_eq!(
+            read_verified_binary_payload_at(&path, 8, 0, &blake3_hex(b"")),
+            Some(Vec::new())
+        );
+        fs::write(&path, b"HDR12345PAYLOAD_BYTES!").unwrap();
+        assert!(read_verified_binary_payload_at(&path, 8, 13, &expected_hash).is_none());
+        fs::write(&path, b"HDR12345PAYLOAD_BYTEZ").unwrap();
+        assert!(read_verified_binary_payload_at(&path, 8, 13, &expected_hash).is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,8 @@ pub(crate) use crate::incremental::{
 use crate::incremental::{
     load_versioned_json, manifest_path_for_root, metadata_is_executable,
     mtime_nanos_i128 as metadata_mtime_nanos, normalize_rel_path, prepare_dest_for_overwrite,
-    prune_empty_dirs_deepest_first, read_binary_payload_at, save_json_atomic, set_file_executable,
+    prune_empty_dirs_deepest_first, read_binary_payload_at, read_verified_binary_payload_at,
+    save_json_atomic, set_file_executable,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use walkdir::WalkDir;
 pub(crate) const DESKTOP_INCREMENTAL_FORMAT_VERSION: u32 = 1;
 
 /// Cache format version for per-asset `.udoc` scene/YAML/prefab cache entries.
-pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 6;
+pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 7;
 
 /// Cache format version for `ProjectSettings/*.asset.udoc` cache entries.
 pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 2;
@@ -66,7 +67,7 @@ pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 /// Cache format version for Editor `ScriptedImporter` baking.
 pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 5;
 
-const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC1";
+const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC2";
 
 /// Per-target cache directories under `<project-data>/desktop-build/cache/<target>/`.
 #[derive(Debug, Clone)]
@@ -609,17 +610,78 @@ pub(crate) struct UdocCacheHeader {
     pub(crate) prefab_root_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) prefab_root_name: Option<String>,
+    /// Exact expected byte length of the `.udoc` payload (`0` for explicit skip records).
+    pub(crate) payload_len: u64,
+    /// Lowercase hex BLAKE3 digest of the `.udoc` payload (`blake3(b"")` for explicit skip records).
+    pub(crate) payload_hash: String,
     /// Sorted list of `(guid_hex, Option<file_blake3_hex>)` for every transitive prefab dependency
     /// queried during flattening (including missing prefabs recorded as `None`).
     pub(crate) deps: Vec<(String, Option<String>)>,
 }
 
-/// Encodes a `.udoc` cache entry: `UDC1` + `header_len: u32 LE` + JSON header + `.udoc` bytes.
+impl UdocCacheHeader {
+    pub(crate) fn for_skip(
+        is_lighting_skip: bool,
+        is_empty_skip: bool,
+        deps: Vec<(String, Option<String>)>,
+    ) -> Self {
+        Self {
+            format_version: DESKTOP_UDOC_CACHE_VERSION,
+            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+            is_lighting_skip,
+            is_empty_skip,
+            prefab_root_id: 0,
+            prefab_root_name: None,
+            payload_len: 0,
+            payload_hash: hash_bytes_blake3(&[]),
+            deps,
+        }
+    }
+
+    pub(crate) fn for_payload(
+        prefab_root_id: i64,
+        prefab_root_name: Option<String>,
+        deps: Vec<(String, Option<String>)>,
+        udoc_payload: &[u8],
+    ) -> Self {
+        Self {
+            format_version: DESKTOP_UDOC_CACHE_VERSION,
+            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+            is_lighting_skip: false,
+            is_empty_skip: false,
+            prefab_root_id,
+            prefab_root_name,
+            payload_len: udoc_payload.len() as u64,
+            payload_hash: hash_bytes_blake3(udoc_payload),
+            deps,
+        }
+    }
+}
+
+/// Encodes a `.udoc` cache entry: `UDC2` + `header_len: u32 LE` + JSON header (with body length
+/// and BLAKE3 digest) + `.udoc` bytes.
 pub(crate) fn encode_udoc_cache_entry(
     header: &UdocCacheHeader,
     udoc_payload: &[u8],
 ) -> Result<Vec<u8>> {
-    let header_json = serde_json::to_vec(header)?;
+    let mut stamped = header.clone();
+    stamped.format_version = DESKTOP_UDOC_CACHE_VERSION;
+    stamped.payload_len = udoc_payload.len() as u64;
+    stamped.payload_hash = hash_bytes_blake3(udoc_payload);
+    if stamped.is_empty_skip || stamped.is_lighting_skip {
+        anyhow::ensure!(
+            udoc_payload.is_empty(),
+            "skip udoc cache record must have empty payload"
+        );
+    } else {
+        anyhow::ensure!(
+            unbound_bundle::udoc::is_udoc(udoc_payload),
+            "non-skip udoc cache payload must begin with a valid UDOC header"
+        );
+    }
+    let header_json = serde_json::to_vec(&stamped)?;
     let header_len: u32 = header_json
         .len()
         .try_into()
@@ -632,10 +694,12 @@ pub(crate) fn encode_udoc_cache_entry(
     Ok(out)
 }
 
-/// Reads ONLY the JSON header (and payload byte offset) from a `.udoc` cache file without
-/// loading the compressed `.udoc` payload into memory.
+/// Reads and validates the JSON header (and payload byte offset) from a `.udoc` cache file without
+/// loading the compressed `.udoc` payload into memory, rejecting truncated or trailing-garbage
+/// cache files immediately by checking the on-disk file size against `header.payload_len`.
 pub(crate) fn read_udoc_cache_header(path: &Path) -> Option<(UdocCacheHeader, u64)> {
     let mut f = fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
     let mut prefix = [0u8; 8];
     f.read_exact(&mut prefix).ok()?;
     if &prefix[..4] != UDOC_CACHE_MAGIC {
@@ -654,12 +718,40 @@ pub(crate) fn read_udoc_cache_header(path: &Path) -> Option<(UdocCacheHeader, u6
     {
         return None;
     }
-    Some((header, 8u64 + header_len as u64))
+    let payload_offset = 8u64 + header_len as u64;
+    let actual_payload_len = file_len.checked_sub(payload_offset)?;
+    if actual_payload_len != header.payload_len {
+        return None;
+    }
+    if header.is_empty_skip || header.is_lighting_skip {
+        if header.payload_len != 0 || header.payload_hash != hash_bytes_blake3(&[]) {
+            return None;
+        }
+    } else if header.payload_len < 8 || header.payload_hash.len() != 64 {
+        return None;
+    }
+    Some((header, payload_offset))
 }
 
-/// Reads the `.udoc` payload starting at `payload_offset` from a `.udoc` cache file.
-pub(crate) fn read_udoc_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
-    read_binary_payload_at(path, payload_offset)
+/// Reads and verifies the `.udoc` payload starting at `payload_offset` against `header.payload_len`,
+/// `header.payload_hash`, and `.udoc` magic. Returns `None` on truncation, bit-flip, or corruption
+/// so callers treat it as a clean cache miss and re-bake.
+pub(crate) fn read_udoc_cache_payload(
+    path: &Path,
+    payload_offset: u64,
+    header: &UdocCacheHeader,
+) -> Option<Vec<u8>> {
+    let payload = read_verified_binary_payload_at(
+        path,
+        payload_offset,
+        header.payload_len,
+        &header.payload_hash,
+    )?;
+    if !header.is_empty_skip && !header.is_lighting_skip && !unbound_bundle::udoc::is_udoc(&payload)
+    {
+        return None;
+    }
+    Some(payload)
 }
 
 /// Validates that every recorded transitive dependency in `header.deps` still has the exact same
