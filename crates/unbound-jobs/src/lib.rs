@@ -322,11 +322,6 @@ impl SmallKeys {
     }
 
     #[inline]
-    fn contains(&self, key: Key) -> bool {
-        self.first == Some(key) || self.rest.contains(&key)
-    }
-
-    #[inline]
     fn iter(&self) -> impl Iterator<Item = Key> + '_ {
         self.first.into_iter().chain(self.rest.iter().copied())
     }
@@ -355,6 +350,8 @@ struct Node {
 #[derive(Default)]
 struct Slot {
     generation: u32,
+    /// Per-call deduplication stamp used by [`Graph::insert`] so `CombineDependencies` is O(N).
+    dep_stamp: u32,
     node: Option<Node>,
 }
 
@@ -370,6 +367,8 @@ struct Graph {
     /// The length at which `unhelped` drops the runs nobody needs to help any more (doubling, so
     /// that pruning stays linear in the launches).
     unhelped_prune_at: usize,
+    /// Monotonic stamp for O(1) dependency deduplication in [`Graph::insert`].
+    dep_stamp: u32,
 }
 
 static GRAPH: Mutex<Graph> = Mutex::new(Graph {
@@ -379,6 +378,7 @@ static GRAPH: Mutex<Graph> = Mutex::new(Graph {
     callbacks: None,
     unhelped: Vec::new(),
     unhelped_prune_at: UNHELPED_PRUNE_MIN,
+    dep_stamp: 0,
 });
 
 /// The smallest length at which the list of runs launched without workers is pruned.
@@ -424,6 +424,18 @@ impl Graph {
         slot.node.as_mut()
     }
 
+    #[inline]
+    fn next_dep_stamp(&mut self) -> u32 {
+        self.dep_stamp = self.dep_stamp.wrapping_add(1);
+        if self.dep_stamp == 0 {
+            for slot in &mut self.slots {
+                slot.dep_stamp = 0;
+            }
+            self.dep_stamp = 1;
+        }
+        self.dep_stamp
+    }
+
     fn insert(
         &mut self,
         user: usize,
@@ -439,6 +451,7 @@ impl Graph {
             None => {
                 self.slots.push(Slot {
                     generation: 1,
+                    dep_stamp: 0,
                     node: None,
                 });
                 (self.slots.len() - 1) as u32
@@ -467,23 +480,41 @@ impl Graph {
             dependents: SmallKeys::default(),
             waiters: 0,
         };
-        for &dependency in dependencies {
-            let Some(dependency) = Key::of(dependency) else {
-                continue;
-            };
-            if node.dependencies.contains(dependency) {
-                continue;
+        if dependencies.len() == 1 {
+            // Single-dependency fast path (normal `schedule()` calls): no stamp needed.
+            if let Some(dependency) = Key::of(dependencies[0])
+                && let Some(other) = self.node_mut(dependency)
+                && other.state != State::Done
+            {
+                other.dependents.push(key);
+                node.pending += 1;
+                node.dependencies.push(dependency);
             }
-            // A released or done dependency is no dependency.
-            let Some(other) = self.node_mut(dependency) else {
-                continue;
-            };
-            if other.state == State::Done {
-                continue;
+        } else if dependencies.len() > 1 {
+            // O(N) first-seen-order deduplication using a generation-checked per-slot stamp.
+            let stamp = self.next_dep_stamp();
+            for &dependency in dependencies {
+                let Some(dependency) = Key::of(dependency) else {
+                    continue;
+                };
+                // A released or done dependency is no dependency.
+                let Some(dep_slot) = self.slots.get_mut(dependency.slot as usize) else {
+                    continue;
+                };
+                if dep_slot.generation != dependency.generation || dep_slot.dep_stamp == stamp {
+                    continue;
+                }
+                let Some(other) = dep_slot.node.as_mut() else {
+                    continue;
+                };
+                if other.state == State::Done {
+                    continue;
+                }
+                dep_slot.dep_stamp = stamp;
+                other.dependents.push(key);
+                node.pending += 1;
+                node.dependencies.push(dependency);
             }
-            other.dependents.push(key);
-            node.pending += 1;
-            node.dependencies.push(dependency);
         }
         if combination && node.pending == 0 {
             node.state = State::Done;
@@ -495,6 +526,7 @@ impl Graph {
     fn free(&mut self, key: Key) {
         let slot = &mut self.slots[key.slot as usize];
         slot.node = None;
+        slot.dep_stamp = 0;
         slot.generation = slot.generation.wrapping_add(1).max(1);
         self.free.push(key.slot);
     }

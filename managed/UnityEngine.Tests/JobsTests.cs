@@ -1176,5 +1176,143 @@ namespace UnityEngine.Tests
                 outBuf.Dispose();
             }
         }
+
+        [Fact]
+        public void CombineDependenciesPreservesOrderAndHandlesEdgeCasesAndDiamondDag()
+        {
+            var arrA = new NativeArray<int>(4, Allocator.TempJob);
+            var arrB = new NativeArray<int>(4, Allocator.TempJob);
+            var arrC = new NativeArray<int>(4, Allocator.TempJob);
+            var arrD = new NativeArray<int>(4, Allocator.TempJob);
+            var handles = new NativeArray<JobHandle>(14, Allocator.TempJob);
+            try
+            {
+                // Completed & released job whose slot will be reused.
+                var released = new EmptyJob().Schedule();
+                released.Complete();
+                var reused = new WriteJob { Data = arrD }.Schedule();
+                Assert.NotEqual(released, reused);
+
+                // Completed (synced) job.
+                var done = new EmptyJob().Schedule();
+                done.Complete();
+
+                var hA = new WriteJob { Data = arrA }.Schedule();
+                var hB = new WriteJob { Data = arrB }.Schedule();
+                var hC = new WriteJob { Data = arrC }.Schedule();
+
+                handles[0] = default;
+                handles[1] = released;
+                handles[2] = done;
+                handles[3] = hC;
+                handles[4] = hA;
+                handles[5] = hC;
+                handles[6] = reused;
+                handles[7] = hB;
+                handles[8] = hA;
+                handles[9] = default;
+                handles[10] = reused;
+                handles[11] = hB;
+                handles[12] = released;
+                handles[13] = done;
+
+                var combined = JobHandle.CombineDependencies(handles);
+                var rec = Unbound.Runtime.Jobs.JobSystem.RecordOf(combined);
+                Assert.NotNull(rec);
+                Assert.Equal(4, rec.Dependencies.Count);
+                Assert.Equal(hC.jobGroup, rec.Dependencies[0].Id);
+                Assert.Equal(hA.jobGroup, rec.Dependencies[1].Id);
+                Assert.Equal(reused.jobGroup, rec.Dependencies[2].Id);
+                Assert.Equal(hB.jobGroup, rec.Dependencies[3].Id);
+
+                // Diamond DAG + deep chain + stamp wraparound through uint.MaxValue -> 0 -> 1.
+                Unbound.Runtime.Jobs.JobSystem.SetCombineVisitStampForTests(uint.MaxValue - 1);
+                var left = new AddJob { Data = arrA, Amount = 10 }.Schedule(combined);
+                var right = new AddJob { Data = arrB, Amount = 20 }.Schedule(combined);
+                var diamond = JobHandle.CombineDependencies(left, right);
+                var chain = diamond;
+                for (int i = 0; i < 64; i++)
+                    chain = new EmptyJob().Schedule(chain);
+                var wrappedHandles = new NativeArray<JobHandle>(4, Allocator.TempJob);
+                try
+                {
+                    wrappedHandles[0] = chain;
+                    wrappedHandles[1] = left;
+                    wrappedHandles[2] = chain;
+                    wrappedHandles[3] = right;
+                    var finalHandle = JobHandle.CombineDependencies(wrappedHandles);
+                    finalHandle.Complete();
+                }
+                finally
+                {
+                    wrappedHandles.Dispose();
+                }
+
+                Assert.Equal(13, arrA[3]);
+                Assert.Equal(23, arrB[3]);
+                Assert.Equal(3, arrC[3]);
+                Assert.Equal(3, arrD[3]);
+            }
+            finally
+            {
+                handles.Dispose();
+                arrA.Dispose();
+                arrB.Dispose();
+                arrC.Dispose();
+                arrD.Dispose();
+            }
+        }
+
+        [Fact]
+        public void CombineDependenciesScalesLinearlyAndAllocatesZeroInSteadyState()
+        {
+            var counts = new[] { 64, 256, 1024, 8192 };
+            double t256Ms = 0;
+            double t8192Ms = 0;
+
+            foreach (int n in counts)
+            {
+                var handles = new NativeArray<JobHandle>(n + 16, Allocator.TempJob);
+                try
+                {
+                    // Warmup pass: populate record pools, t_CombineScratch, t_CombineIdScratch,
+                    // and the large combine-record pool.
+                    for (int i = 0; i < n; i++) handles[i] = new EmptyJob().Schedule();
+                    for (int i = 0; i < 16; i++) handles[n + i] = handles[i % n];
+                    var warm = JobHandle.CombineDependencies(handles);
+                    warm.Complete();
+
+                    // Steady-state measurement: schedule n jobs, then measure CombineDependencies alone
+                    // for both wall time and exact managed allocations.
+                    for (int i = 0; i < n; i++) handles[i] = new EmptyJob().Schedule();
+                    for (int i = 0; i < 16; i++) handles[n + i] = handles[i % n];
+
+                    long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var combined = JobHandle.CombineDependencies(handles);
+                    sw.Stop();
+                    long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+                    long allocBytes = allocAfter - allocBefore;
+
+                    var rec = Unbound.Runtime.Jobs.JobSystem.RecordOf(combined);
+                    Assert.NotNull(rec);
+                    Assert.Equal(n, rec.Dependencies.Count);
+
+                    combined.Complete();
+
+                    Assert.Equal(0L, allocBytes);
+                    if (n == 256) t256Ms = sw.Elapsed.TotalMilliseconds;
+                    if (n == 8192) t8192Ms = sw.Elapsed.TotalMilliseconds;
+                }
+                finally
+                {
+                    handles.Dispose();
+                }
+            }
+
+            Assert.True(
+                t8192Ms < 15.0,
+                $"CombineDependencies(8192) took {t8192Ms:F3} ms (t256={t256Ms:F3} ms); expected O(N) < 15 ms");
+        }
     }
 }

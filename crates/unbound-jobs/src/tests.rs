@@ -743,3 +743,224 @@ fn deep_serial_chain_and_fanout_complete_in_order_without_stack_overflow() {
         release(root);
     });
 }
+
+#[test]
+fn combine_preserves_first_seen_order_and_handles_edge_cases() {
+    run(|| {
+        let gate = Gate::new();
+        let blocked = new_job(1, move |_, _| gate.pass());
+        let done_job = schedule(noop().user(), 0);
+        flush();
+        wait(done_job);
+
+        let released_job = schedule(noop().user(), 0);
+        flush();
+        wait(released_job);
+        release(released_job);
+
+        // Reuse the freed slot so `reused_live` shares the same slot index as `released_job`
+        // with a bumped generation.
+        let reused_live = schedule(blocked.user(), 0);
+        assert_eq!(
+            Key::of(released_job).unwrap().slot,
+            Key::of(reused_live).unwrap().slot
+        );
+        assert_ne!(released_job, reused_live);
+
+        let a = schedule(blocked.user(), 0);
+        let b = schedule(blocked.user(), 0);
+        let c = schedule(blocked.user(), 0);
+
+        // Mix empty handles (0), completed handles, stale released handle (same slot as reused_live),
+        // live handles, and duplicates.
+        let input = [
+            0,
+            released_job,
+            done_job,
+            c,
+            a,
+            c,
+            reused_live,
+            b,
+            a,
+            0,
+            reused_live,
+            b,
+            released_job,
+        ];
+        let combined = combine(0, &input);
+        assert!(!is_done(combined));
+
+        // Verify exact deduplication and first-seen order in the graph node.
+        {
+            let g = graph();
+            let key = Key::of(combined).unwrap();
+            let node = g.node(key).unwrap();
+            let deps: Vec<u64> = node.dependencies.iter().map(Key::handle).collect();
+            assert_eq!(deps, vec![c, a, reused_live, b]);
+            assert_eq!(node.pending, 4);
+        }
+
+        // Diamond DAG: root -> (left, right) -> joined -> sink.
+        let root = schedule(blocked.user(), 0);
+        let left = schedule(noop().user(), root);
+        let right = schedule(noop().user(), root);
+        let diamond_join = combine(0, &[left, right, left, right]);
+        let sink_ran: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+        let sink = schedule(
+            new_job(1, move |_, _| {
+                sink_ran.fetch_add(1, Ordering::SeqCst);
+            })
+            .user(),
+            diamond_join,
+        );
+
+        flush();
+        assert!(!is_done(combined));
+        assert!(!is_done(diamond_join));
+        assert_eq!(sink_ran.load(Ordering::SeqCst), 0);
+
+        gate.open();
+        wait(combined);
+        wait(sink);
+        assert!(is_done(combined));
+        assert!(is_done(diamond_join));
+        assert_eq!(sink_ran.load(Ordering::SeqCst), 1);
+
+        for h in [
+            done_job,
+            reused_live,
+            a,
+            b,
+            c,
+            combined,
+            root,
+            left,
+            right,
+            diamond_join,
+            sink,
+        ] {
+            release(h);
+        }
+    });
+}
+
+#[test]
+fn combine_scales_linearly_for_large_dependency_counts() {
+    run(|| {
+        use std::time::Instant;
+
+        let mut timings_us = Vec::new();
+        for &n in &[64usize, 256, 1024, 8192] {
+            let handles: Vec<u64> = (0..n).map(|_| schedule(noop().user(), 0)).collect();
+            // Mix in duplicates at the tail to exercise both unique inserts and duplicate hits.
+            let mut with_dups = Vec::with_capacity(n + 32);
+            with_dups.extend_from_slice(&handles);
+            for i in 0..32 {
+                with_dups.push(handles[i % n]);
+            }
+
+            let start = Instant::now();
+            let combined = combine(0, &with_dups);
+            let elapsed_us = start.elapsed().as_secs_f64() * 1_000_000.0;
+            timings_us.push((n, elapsed_us));
+
+            {
+                let g = graph();
+                let node = g.node(Key::of(combined).unwrap()).unwrap();
+                assert_eq!(node.pending, n as u32);
+                let deps: Vec<u64> = node.dependencies.iter().map(Key::handle).collect();
+                assert_eq!(deps, handles);
+            }
+
+            wait(combined);
+            release(combined);
+            for h in handles {
+                release(h);
+            }
+        }
+
+        // On quadratic O(N^2) dedup, 8192 deps takes ~(8192/256)^2 = 1024x longer than 256.
+        // Linear O(N) scaling keeps the 32x input ratio well below 250x and absolute time < 10 ms.
+        let t_256 = timings_us[1].1.max(1.0);
+        let t_8192 = timings_us[3].1;
+        assert!(
+            t_8192 < 10_000.0,
+            "combine(8192) took {t_8192:.1} us (expected O(N) < 10 ms); timings={timings_us:?}"
+        );
+        assert!(
+            t_8192 / t_256 < 250.0,
+            "combine scaling looks quadratic: t(256)={t_256:.1} us, t(8192)={t_8192:.1} us, ratio={:.1}x",
+            t_8192 / t_256
+        );
+    });
+}
+
+#[test]
+fn combine_handles_dep_stamp_wraparound_and_deep_chain() {
+    run(|| {
+        let gate = Gate::new();
+        let blocked = new_job(1, move |_, _| gate.pass());
+        let a = schedule(blocked.user(), 0);
+        let b = schedule(blocked.user(), 0);
+
+        // Force `dep_stamp` right up to u32::MAX so the next two combines wrap through 0 -> 1.
+        {
+            let mut g = graph();
+            g.dep_stamp = u32::MAX - 1;
+        }
+        let c1 = combine(0, &[a, b, a]);
+        let c2 = combine(0, &[b, a, b, a]);
+        let c3 = combine(0, &[a, b, a, b]);
+        {
+            let g = graph();
+            assert_eq!(g.dep_stamp, 2);
+            let d1: Vec<u64> = g
+                .node(Key::of(c1).unwrap())
+                .unwrap()
+                .dependencies
+                .iter()
+                .map(Key::handle)
+                .collect();
+            let d2: Vec<u64> = g
+                .node(Key::of(c2).unwrap())
+                .unwrap()
+                .dependencies
+                .iter()
+                .map(Key::handle)
+                .collect();
+            let d3: Vec<u64> = g
+                .node(Key::of(c3).unwrap())
+                .unwrap()
+                .dependencies
+                .iter()
+                .map(Key::handle)
+                .collect();
+            assert_eq!(d1, vec![a, b]);
+            assert_eq!(d2, vec![b, a]);
+            assert_eq!(d3, vec![a, b]);
+        }
+
+        // Deep chain mixed with combine fan-in.
+        let mut chain = Vec::with_capacity(512);
+        let mut prev = c3;
+        for _ in 0..512 {
+            prev = schedule(noop().user(), prev);
+            chain.push(prev);
+        }
+        let tail_combine = combine(0, &[prev, c1, c2, prev]);
+        flush();
+        gate.open();
+        wait(tail_combine);
+        assert!(is_done(tail_combine));
+        assert!(is_done(prev));
+
+        release(tail_combine);
+        for h in chain {
+            release(h);
+        }
+        for h in [a, b, c1, c2, c3] {
+            release(h);
+        }
+    });
+}
