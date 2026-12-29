@@ -36,7 +36,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// Bump whenever the `<project-data>/android-build/` directory layout changes.
 pub const ANDROID_STAGE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever [`StageManifest`] serialization or semantics change.
-pub const STAGE_MANIFEST_VERSION: u32 = 1;
+pub const STAGE_MANIFEST_VERSION: u32 = 2;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
 pub const UDOC_CACHE_FORMAT_VERSION: u32 = 8;
 /// Bump whenever ScriptedImporter cache layout changes.
@@ -196,7 +196,9 @@ impl SurgicalSync {
             normalize_rel_path(rel_prefix)?
         };
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
-        for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(src_dir) {
+            let entry = entry
+                .with_context(|| format!("traversing source directory {}", src_dir.display()))?;
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -289,14 +291,65 @@ impl SurgicalSync {
 
     /// Commits all planned files to disk, pruning stale/untracked files outside `preserve_rel_dirs`
     /// and returning `(SyncStats, committed_manifest)`.
+    ///
+    /// The entire desired plan (normalized paths, case/path conflicts, protected-directory
+    /// conflicts, and source readability/hashes) is validated BEFORE touching disk so any error
+    /// leaves an existing staging tree and manifest completely intact.
     pub fn commit(self, preserve_rel_dirs: &[String]) -> Result<(SyncStats, StageManifest)> {
-        fs::create_dir_all(&self.root)?;
-        let preserve_norm: Vec<String> = preserve_rel_dirs
-            .iter()
-            .filter_map(|d| normalize_rel_path(d).ok())
-            .collect();
+        // 1. Validate preserve list and desired plan paths BEFORE touching disk.
+        let mut preserve_norm: Vec<String> = Vec::with_capacity(preserve_rel_dirs.len());
+        for d in preserve_rel_dirs {
+            preserve_norm.push(normalize_rel_path(d)?);
+        }
 
-        // 1. Compute content hashes & lengths for every planned entry in parallel.
+        let manifest_lower = self.manifest_rel.to_ascii_lowercase();
+        let mut seen_lower: HashMap<String, &str> = HashMap::with_capacity(self.planned.len());
+        let mut ancestor_dirs_lower: HashMap<String, &str> = HashMap::new();
+        for rel in self.planned.keys() {
+            let lower = rel.to_ascii_lowercase();
+            if lower == manifest_lower
+                || lower.starts_with(&format!("{manifest_lower}/"))
+                || manifest_lower.starts_with(&format!("{lower}/"))
+            {
+                anyhow::bail!(
+                    "planned sync path '{}' conflicts with manifest path '{}'",
+                    rel,
+                    self.manifest_rel
+                );
+            }
+            for preserved in &preserve_norm {
+                let p_lower = preserved.to_ascii_lowercase();
+                if lower == p_lower || p_lower.starts_with(&format!("{lower}/")) {
+                    anyhow::bail!(
+                        "planned sync file '{}' conflicts with preserved directory '{}'",
+                        rel,
+                        preserved
+                    );
+                }
+            }
+            if let Some(other) = seen_lower.insert(lower.clone(), rel.as_str()) {
+                anyhow::bail!(
+                    "conflicting case-differing planned sync paths: '{other}' and '{rel}'"
+                );
+            }
+            let mut cur = lower.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                ancestor_dirs_lower
+                    .entry(parent.to_string())
+                    .or_insert(rel.as_str());
+                cur = parent;
+            }
+        }
+        for (lower, rel) in &seen_lower {
+            if let Some(child_rel) = ancestor_dirs_lower.get(lower) {
+                anyhow::bail!(
+                    "conflicting file/directory planned sync paths: '{rel}' and '{child_rel}'"
+                );
+            }
+        }
+
+        // 2. Validate every source (existence, regular-file check, readability, content hash) in
+        //    parallel and fail cleanly BEFORE any create/delete/write touches `self.root`.
         let planned_vec: Vec<(String, PlannedSource)> = self.planned.into_iter().collect();
         let resolved: Vec<Result<(String, PlannedSource, String, u64)>> = planned_vec
             .into_par_iter()
@@ -317,9 +370,21 @@ impl SurgicalSync {
                 PlannedSource::File { path, known_hash } => {
                     let meta = fs::metadata(&path)
                         .with_context(|| format!("stat source file {}", path.display()))?;
+                    if !meta.is_file() {
+                        anyhow::bail!(
+                            "planned sync source {} is not a regular file",
+                            path.display()
+                        );
+                    }
                     let len = meta.len();
                     let hash = match known_hash {
-                        Some(h) => h,
+                        Some(h) => {
+                            // Confirm readability even when hashes were pre-resolved.
+                            File::open(&path).with_context(|| {
+                                format!("opening source file {}", path.display())
+                            })?;
+                            h
+                        }
                         None => hash_file_blake3(&path)?,
                     };
                     Ok((
@@ -335,63 +400,69 @@ impl SurgicalSync {
             })
             .collect();
 
+        let mut resolved_ok = Vec::with_capacity(resolved.len());
+        for item in resolved {
+            resolved_ok.push(item?);
+        }
+
+        // Plan is 100% validated; now we may touch `self.root`.
+        fs::create_dir_all(&self.root)?;
+        let canonical_root = fs::canonicalize(&self.root).ok();
+
         let mut new_files: BTreeMap<String, FileRecord> = BTreeMap::new();
         let mut stats = SyncStats::default();
         let mut removed = 0usize;
 
-        // 1b. Prune obsolete previously-tracked files BEFORE writing so path transitions
-        //     between file and directory (`foo` <-> `foo/bar.txt`) never collide.
-        let desired_keys: BTreeSet<String> = resolved
+        // 3. Prune obsolete previously-tracked files BEFORE writing so path transitions
+        //    between file and directory (`foo` <-> `foo/bar.txt`) and case-only renames
+        //    (`Foo.txt` -> `foo.txt`) never collide.
+        let desired_keys: BTreeSet<String> = resolved_ok
             .iter()
-            .filter_map(|item| item.as_ref().ok().map(|(rel, _, _, _)| rel.clone()))
+            .map(|(rel, _, _, _)| rel.clone())
             .collect();
         for old_rel in self.prev.files.keys() {
             if !desired_keys.contains(old_rel) && !is_under_preserved(old_rel, &preserve_norm) {
                 let p = self.root.join(old_rel);
-                if p.is_file() && fs::remove_file(&p).is_ok() {
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && !meta.is_dir()
+                {
+                    fs::remove_file(&p).with_context(|| {
+                        format!("removing obsolete staged file {}", p.display())
+                    })?;
                     removed += 1;
                 }
             }
         }
 
-        // 2a. Partition unchanged vs changed files in parallel (fallback hashing of existing
-        //     destination files runs concurrently across cores, preserving mtimes on unchanged files).
-        let prev_files = &self.prev.files;
+        // 4a. Partition unchanged vs changed files in parallel. Always verify destination content
+        //     bytes via BLAKE3 (never trusting mtime+size alone) while skipping writes when bytes
+        //     match so Gradle UP-TO-DATE timestamps stay intact.
         let root_ref = &self.root;
+        let canonical_root_ref = canonical_root.as_deref();
         enum SyncEntryAction {
             Unchanged(String, FileRecord),
             Write(String, PlannedSource, String, u64),
-        }
-        let mut resolved_ok = Vec::with_capacity(resolved.len());
-        for item in resolved {
-            resolved_ok.push(item?);
         }
         let actions: Vec<SyncEntryAction> = resolved_ok
             .into_par_iter()
             .map(|(rel, src, hash, len)| {
                 let dest = root_ref.join(&rel);
-                if let Ok(dest_meta) = fs::metadata(&dest)
-                    && dest_meta.is_file()
+                if let Ok(dest_meta) = fs::symlink_metadata(&dest)
+                    && dest_meta.file_type().is_file()
                     && dest_meta.len() == len
-                {
-                    let cur_mtime = mtime_nanos(&dest_meta);
-                    let matched = prev_files.get(&rel).is_some_and(|prev_rec| {
-                        prev_rec.hash == hash
-                            && prev_rec.len == len
-                            && prev_rec.mtime_nanos == cur_mtime
-                    }) || hash_file_blake3(&dest)
+                    && dest_casing_matches(canonical_root_ref, &dest, &rel)
+                    && hash_file_blake3(&dest)
                         .ok()
-                        .is_some_and(|dest_hash| dest_hash == hash);
-                    if matched {
-                        return SyncEntryAction::Unchanged(
-                            rel,
-                            FileRecord {
-                                hash,
-                                len,
-                                mtime_nanos: cur_mtime,
-                            },
-                        );
-                    }
+                        .is_some_and(|dest_hash| dest_hash == hash)
+                {
+                    return SyncEntryAction::Unchanged(
+                        rel,
+                        FileRecord {
+                            hash,
+                            len,
+                            mtime_nanos: mtime_nanos(&dest_meta),
+                        },
+                    );
                 }
                 SyncEntryAction::Write(rel, src, hash, len)
             })
@@ -410,8 +481,8 @@ impl SurgicalSync {
             }
         }
 
-        // 2b. Prepare destination directories and clear any blocking file ancestors or blocking
-        //     directories sequentially so parallel writers never race on ancestor creation/removal.
+        // 4b. Prepare destination directories and clear any blocking file ancestors, blocking
+        //     directories, or case-mismatched files sequentially before parallel writes.
         let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for (rel, _, _, _) in &to_write {
             let dest = self.root.join(rel);
@@ -419,46 +490,33 @@ impl SurgicalSync {
                 clear_blocking_file_ancestors(&self.root, parent, &preserve_norm, &mut removed)?;
                 parent_dirs.insert(parent.to_path_buf());
             }
-            if let Ok(meta) = fs::symlink_metadata(&dest)
-                && meta.is_dir()
-                && !is_under_preserved(rel, &preserve_norm)
-            {
-                removed += count_files_under(&dest);
-                fs::remove_dir_all(&dest).with_context(|| {
-                    format!(
-                        "removing blocking directory {} before writing file",
-                        dest.display()
-                    )
-                })?;
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                if meta.is_dir() && !is_under_preserved(rel, &preserve_norm) {
+                    removed += count_files_under(&dest);
+                    fs::remove_dir_all(&dest).with_context(|| {
+                        format!(
+                            "removing blocking directory {} before writing file",
+                            dest.display()
+                        )
+                    })?;
+                } else if !meta.is_dir() && !dest_casing_matches(canonical_root_ref, &dest, rel) {
+                    fs::remove_file(&dest).with_context(|| {
+                        format!(
+                            "removing case-mismatched file {} before writing '{}'",
+                            dest.display(),
+                            rel
+                        )
+                    })?;
+                    removed += 1;
+                }
             }
         }
         for parent in parent_dirs {
             fs::create_dir_all(&parent)?;
         }
 
-        // 2c. Write changed files in parallel when no planned file path collides (case-insensitively,
-        //     for APFS/NTFS safety) with another planned file or with an ancestor directory of
-        //     another planned file (checking all ancestor prefixes handles non-adjacent ASCII
-        //     ordering such as `["a", "a.txt", "a/b"]` where `'.' < '/'`).
-        let mut lower_targets: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(to_write.len());
-        let mut has_case_duplicate = false;
-        let mut ancestor_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (rel, _, _, _) in &to_write {
-            let lower = rel.to_ascii_lowercase();
-            if !lower_targets.insert(lower.clone()) {
-                has_case_duplicate = true;
-            }
-            let mut cur = lower.as_str();
-            while let Some((parent, _)) = cur.rsplit_once('/') {
-                if !ancestor_dirs.insert(parent.to_string()) {
-                    break;
-                }
-                cur = parent;
-            }
-        }
-        let has_parallel_hazard =
-            has_case_duplicate || lower_targets.iter().any(|l| ancestor_dirs.contains(l));
+        // 4c. Write changed files in parallel (plan validation in step 1 already proved there are
+        //     no case-insensitive duplicates or file/directory prefix conflicts).
         let write_one = |(rel, src, hash, len): (String, PlannedSource, String, u64)| {
             let dest = root_ref.join(&rel);
             match src {
@@ -480,24 +538,24 @@ impl SurgicalSync {
                 },
             ))
         };
-        let written_records: Vec<Result<(String, FileRecord)>> =
-            if !has_parallel_hazard && to_write.len() >= 2 {
-                to_write.into_par_iter().map(write_one).collect()
-            } else {
-                to_write.into_iter().map(write_one).collect()
-            };
+        let written_records: Vec<Result<(String, FileRecord)>> = if to_write.len() >= 2 {
+            to_write.into_par_iter().map(write_one).collect()
+        } else {
+            to_write.into_iter().map(write_one).collect()
+        };
         for item in written_records {
             let (rel, rec) = item?;
             new_files.insert(rel, rec);
             stats.written += 1;
         }
 
-        // 3. Prune any stray untracked files and empty directories outside `preserve_norm`.
+        // 5. Prune any stray untracked files and empty directories outside `preserve_norm`.
         removed +=
             prune_untracked_tree(&self.root, &self.manifest_rel, &new_files, &preserve_norm)?;
         stats.removed = removed;
         stats.total = new_files.len();
 
+        // 6. Persist manifest last so partial/failed syncs never advance manifest state.
         let manifest = StageManifest {
             format_version: STAGE_MANIFEST_VERSION,
             files: new_files,
@@ -505,6 +563,27 @@ impl SurgicalSync {
         let manifest_path = self.root.join(&self.manifest_rel);
         save_json_atomic(&manifest_path, &manifest, false)?;
         Ok((stats, manifest))
+    }
+}
+
+/// On case-insensitive filesystems (macOS/Windows), verifies that the actual on-disk relative path
+/// casing of `dest` under `canonical_root` matches `expected_rel` verbatim so a stray/renamed file
+/// differing only in case is never mistaken for an up-to-date destination and subsequently pruned.
+fn dest_casing_matches(canonical_root: Option<&Path>, dest: &Path, expected_rel: &str) -> bool {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let Some(canon_root) = canonical_root else {
+            return true;
+        };
+        let Ok(canon_dest) = fs::canonicalize(dest) else {
+            return false;
+        };
+        let Ok(rel) = canon_dest.strip_prefix(canon_root) else {
+            return false;
+        };
+        rel.to_string_lossy().replace('\\', "/") == expected_rel
+    } else {
+        let _ = (canonical_root, dest, expected_rel);
+        true
     }
 }
 
@@ -534,7 +613,13 @@ fn prune_untracked_tree(
     let mut removed = 0usize;
     let mut dirs_to_check: Vec<PathBuf> = Vec::new();
     let mut iter = WalkDir::new(root).into_iter();
-    while let Some(Ok(entry)) = iter.next() {
+    while let Some(next_entry) = iter.next() {
+        let entry = next_entry.with_context(|| {
+            format!(
+                "traversing staging directory {} during prune",
+                root.display()
+            )
+        })?;
         let path = entry.path();
         if path == root {
             continue;
@@ -556,7 +641,9 @@ fn prune_untracked_tree(
         if rel_str == manifest_rel {
             continue;
         }
-        if !desired.contains_key(&rel_str) && fs::remove_file(path).is_ok() {
+        if !desired.contains_key(&rel_str) {
+            fs::remove_file(path)
+                .with_context(|| format!("pruning untracked file {}", path.display()))?;
             removed += 1;
         }
     }
@@ -1925,6 +2012,239 @@ mod tests {
         .unwrap();
         assert!(load_udoc_cache_hit(&root, &key, &HashMap::new()).is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn surgical_sync_detects_tampered_dest_with_identical_size_and_mtime() {
+        let root = temp_test_dir("surgical_tamper_mtime");
+        let src_dir = root.join("src");
+        let stage = root.join("stage");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_a = src_dir.join("a.bin");
+        let src_b = src_dir.join("b.bin");
+        fs::write(&src_a, b"good").unwrap();
+        fs::write(&src_b, b"stay").unwrap();
+
+        let mut sync1 = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync1.add_file("assets/a.bin", &src_a).unwrap();
+        sync1.add_file("assets/b.bin", &src_b).unwrap();
+        let (s1, _) = sync1.commit(&[]).unwrap();
+        assert_eq!(s1.written, 2);
+        assert_eq!(s1.unchanged, 0);
+
+        let dest_a = stage.join("assets/a.bin");
+        let dest_b = stage.join("assets/b.bin");
+        let orig_modified_a = fs::metadata(&dest_a).unwrap().modified().unwrap();
+        let orig_mtime_b = mtime_nanos(&fs::metadata(&dest_b).unwrap());
+
+        // Tamper with dest_a using identical byte length and restored mtime!
+        fs::write(&dest_a, b"xxxx").unwrap();
+        File::options()
+            .write(true)
+            .open(&dest_a)
+            .unwrap()
+            .set_modified(orig_modified_a)
+            .unwrap();
+        assert_eq!(
+            mtime_nanos(&fs::metadata(&dest_a).unwrap()),
+            orig_modified_a
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        assert_eq!(fs::read(&dest_a).unwrap(), b"xxxx");
+
+        // SurgicalSync MUST verify content bytes, repair a.bin, and leave b.bin's mtime untouched.
+        let mut sync2 = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync2.add_file("assets/a.bin", &src_a).unwrap();
+        sync2.add_file("assets/b.bin", &src_b).unwrap();
+        let (s2, _) = sync2.commit(&[]).unwrap();
+        assert_eq!(s2.written, 1);
+        assert_eq!(s2.unchanged, 1);
+        assert_eq!(fs::read(&dest_a).unwrap(), b"good");
+        assert_eq!(mtime_nanos(&fs::metadata(&dest_b).unwrap()), orig_mtime_b);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn surgical_sync_missing_or_unreadable_input_leaves_staging_and_manifest_untouched() {
+        let root = temp_test_dir("surgical_fail_clean");
+        let src_dir = root.join("src");
+        let stage = root.join("stage");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_a = src_dir.join("a.txt");
+        let src_b = src_dir.join("b.txt");
+        fs::write(&src_a, b"alpha-v1").unwrap();
+        fs::write(&src_b, b"beta-v1").unwrap();
+
+        let mut sync1 = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync1.add_file("assets/a.txt", &src_a).unwrap();
+        sync1.add_file("assets/b.txt", &src_b).unwrap();
+        let (s1, _) = sync1.commit(&[]).unwrap();
+        assert_eq!(s1.written, 2);
+
+        let manifest_before = fs::read(stage.join(".manifest.json")).unwrap();
+        let mtime_a_before = mtime_nanos(&fs::metadata(stage.join("assets/a.txt")).unwrap());
+        let mtime_b_before = mtime_nanos(&fs::metadata(stage.join("assets/b.txt")).unwrap());
+
+        // Case 1: Remove one source file (and also drop b.txt from the desired plan):
+        // commit MUST fail cleanly with ZERO deletions of a.txt or b.txt and manifest untouched!
+        fs::remove_file(&src_a).unwrap();
+        let mut sync_missing = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_missing.add_file("assets/a.txt", &src_a).unwrap();
+        assert!(sync_missing.commit(&[]).is_err());
+
+        assert_eq!(fs::read(stage.join("assets/a.txt")).unwrap(), b"alpha-v1");
+        assert_eq!(fs::read(stage.join("assets/b.txt")).unwrap(), b"beta-v1");
+        assert_eq!(
+            fs::read(stage.join(".manifest.json")).unwrap(),
+            manifest_before
+        );
+        assert_eq!(
+            mtime_nanos(&fs::metadata(stage.join("assets/a.txt")).unwrap()),
+            mtime_a_before
+        );
+        assert_eq!(
+            mtime_nanos(&fs::metadata(stage.join("assets/b.txt")).unwrap()),
+            mtime_b_before
+        );
+
+        // Case 2: Restore input -> subsequent sync succeeds cleanly.
+        fs::write(&src_a, b"alpha-v2").unwrap();
+        let mut sync_recovered = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_recovered.add_file("assets/a.txt", &src_a).unwrap();
+        sync_recovered.add_file("assets/b.txt", &src_b).unwrap();
+        let (s_rec, _) = sync_recovered.commit(&[]).unwrap();
+        assert_eq!(s_rec.written, 1);
+        assert_eq!(s_rec.unchanged, 1);
+        assert_eq!(fs::read(stage.join("assets/a.txt")).unwrap(), b"alpha-v2");
+        assert_eq!(fs::read(stage.join("assets/b.txt")).unwrap(), b"beta-v1");
+
+        // Case 3 (Unix): Unreadable input file fails cleanly with zero staging mutations.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let manifest_v2 = fs::read(stage.join(".manifest.json")).unwrap();
+            let mut perms = fs::metadata(&src_a).unwrap().permissions();
+            perms.set_mode(0o000);
+            fs::set_permissions(&src_a, perms).unwrap();
+            // Skip if running as root where mode 000 is still readable.
+            if File::open(&src_a).is_err() {
+                let mut sync_unreadable = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+                sync_unreadable.add_file("assets/a.txt", &src_a).unwrap();
+                assert!(sync_unreadable.commit(&[]).is_err());
+                assert_eq!(fs::read(stage.join("assets/a.txt")).unwrap(), b"alpha-v2");
+                assert_eq!(fs::read(stage.join("assets/b.txt")).unwrap(), b"beta-v1");
+                assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v2);
+            }
+            let mut restore = fs::metadata(&src_a).unwrap().permissions();
+            restore.set_mode(0o644);
+            fs::set_permissions(&src_a, restore).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn surgical_sync_rejects_case_and_prefix_and_preserved_conflicts_and_handles_case_rename() {
+        let root = temp_test_dir("surgical_conflicts");
+        let stage = root.join("stage");
+        let preserve = vec!["keep/sub".to_string()];
+
+        let mut sync1 = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync1
+            .add_bytes("assets/Foo.txt", b"case-v1".to_vec())
+            .unwrap();
+        sync1.commit(&preserve).unwrap();
+        fs::create_dir_all(stage.join("keep/sub")).unwrap();
+        fs::write(stage.join("keep/sub/protected.bin"), b"keep-me").unwrap();
+        let manifest_v1 = fs::read(stage.join(".manifest.json")).unwrap();
+
+        // 1. Case-differing paths in the same plan must fail cleanly without mutating disk.
+        let mut sync_case = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_case
+            .add_bytes("assets/Foo.txt", b"one".to_vec())
+            .unwrap();
+        sync_case
+            .add_bytes("assets/foo.txt", b"two".to_vec())
+            .unwrap();
+        assert!(sync_case.commit(&preserve).is_err());
+        assert_eq!(fs::read(stage.join("assets/Foo.txt")).unwrap(), b"case-v1");
+        assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
+
+        // 2. File-vs-directory prefix conflict in the same plan must fail cleanly.
+        let mut sync_prefix = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_prefix.add_bytes("assets/node", b"f".to_vec()).unwrap();
+        sync_prefix
+            .add_bytes("assets/node/child.txt", b"c".to_vec())
+            .unwrap();
+        assert!(sync_prefix.commit(&preserve).is_err());
+        assert_eq!(fs::read(stage.join("assets/Foo.txt")).unwrap(), b"case-v1");
+        assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
+
+        // 3. Planned file conflicting with preserved directory ancestor must fail cleanly.
+        let mut sync_preserved = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_preserved
+            .add_bytes("keep", b"clobber".to_vec())
+            .unwrap();
+        assert!(sync_preserved.commit(&preserve).is_err());
+        assert_eq!(
+            fs::read(stage.join("keep/sub/protected.bin")).unwrap(),
+            b"keep-me"
+        );
+        assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
+
+        // 4. Case-only rename across commits with identical content succeeds cleanly without
+        //    pruning the renamed file on case-insensitive filesystems.
+        let mut sync_rename = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_rename
+            .add_bytes("assets/foo.txt", b"case-v1".to_vec())
+            .unwrap();
+        let (s_ren, _) = sync_rename.commit(&preserve).unwrap();
+        assert_eq!(s_ren.written, 1);
+        assert_eq!(fs::read(stage.join("assets/foo.txt")).unwrap(), b"case-v1");
+        assert_eq!(
+            fs::read(stage.join("keep/sub/protected.bin")).unwrap(),
+            b"keep-me"
+        );
+        let actual_names: Vec<String> = fs::read_dir(stage.join("assets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(actual_names, vec!["foo.txt".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn surgical_sync_surfaces_prune_traversal_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_test_dir("surgical_prune_err");
+        let stage = root.join("stage");
+        let locked_dir = stage.join("locked_stray");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::write(locked_dir.join("inner.txt"), b"x").unwrap();
+
+        let mut perms = fs::metadata(&locked_dir).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&locked_dir, perms).unwrap();
+
+        // Only assert if non-root (root ignores mode 000).
+        if fs::read_dir(&locked_dir).is_err() {
+            let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+            sync.add_bytes("assets/ok.txt", b"ok".to_vec()).unwrap();
+            assert!(
+                sync.commit(&[]).is_err(),
+                "prune_untracked_tree must surface WalkDir traversal errors instead of returning Ok"
+            );
+        }
+
+        let mut restore = fs::metadata(&locked_dir).unwrap().permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(&locked_dir, restore).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }
