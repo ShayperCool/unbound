@@ -7641,10 +7641,55 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         }
     }
 
+    /// Global fallback subscriber for unit tests that capture thread-local tracing events:
+    /// returning `Interest::sometimes()` prevents parallel test threads running without a
+    /// subscriber from caching `Interest::never()` on newly registered callsites.
+    struct AlwaysSometimesNoop;
+
+    impl tracing::Subscriber for AlwaysSometimesNoop {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
     #[derive(Clone, Default)]
     struct CapturedTracingEvents(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
     impl CapturedTracingEvents {
+        fn capture<R>(f: impl FnOnce() -> R) -> (Self, R) {
+            static INIT_GLOBAL: std::sync::Once = std::sync::Once::new();
+            INIT_GLOBAL.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(AlwaysSometimesNoop);
+            });
+            let events = Self::default();
+            let result = tracing::subscriber::with_default(events.clone(), || {
+                tracing::callsite::rebuild_interest_cache();
+                f()
+            });
+            (events, result)
+        }
+
         fn at_level(&self, level: tracing::Level) -> Vec<String> {
             self.0
                 .lock()
@@ -7860,16 +7905,14 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             pragma_fail_src,
             vec![Vec::new()],
         );
-        let gen_pragma_events = CapturedTracingEvents::default();
-        let gen_pragma_variants =
-            tracing::subscriber::with_default(gen_pragma_events.clone(), || {
-                compile_job_variants(
-                    &mut compiler,
-                    &gen_pragma_job,
-                    &assets_root,
-                    &generated_root,
-                )
-            });
+        let (gen_pragma_events, gen_pragma_variants) = CapturedTracingEvents::capture(|| {
+            compile_job_variants(
+                &mut compiler,
+                &gen_pragma_job,
+                &assets_root,
+                &generated_root,
+            )
+        });
         assert!(gen_pragma_variants.is_empty());
         let gen_pragma_warns = gen_pragma_events.at_level(tracing::Level::WARN);
         assert!(
@@ -7887,16 +7930,14 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             pragma_fail_src,
             vec![Vec::new()],
         );
-        let pkg_pragma_events = CapturedTracingEvents::default();
-        let pkg_pragma_variants =
-            tracing::subscriber::with_default(pkg_pragma_events.clone(), || {
-                compile_job_variants(
-                    &mut compiler,
-                    &pkg_pragma_job,
-                    &assets_root,
-                    &generated_root,
-                )
-            });
+        let (pkg_pragma_events, pkg_pragma_variants) = CapturedTracingEvents::capture(|| {
+            compile_job_variants(
+                &mut compiler,
+                &pkg_pragma_job,
+                &assets_root,
+                &generated_root,
+            )
+        });
         assert!(pkg_pragma_variants.is_empty());
         assert!(
             pkg_pragma_events.at_level(tracing::Level::WARN).is_empty(),
@@ -7927,11 +7968,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             unsupported_src,
             vec![Vec::new()],
         );
-        let gen_unsup_events = CapturedTracingEvents::default();
-        let gen_unsup_variants =
-            tracing::subscriber::with_default(gen_unsup_events.clone(), || {
-                compile_job_variants(&mut compiler, &gen_unsup_job, &assets_root, &generated_root)
-            });
+        let (gen_unsup_events, gen_unsup_variants) = CapturedTracingEvents::capture(|| {
+            compile_job_variants(&mut compiler, &gen_unsup_job, &assets_root, &generated_root)
+        });
         assert!(gen_unsup_variants.is_empty());
         let gen_unsup_warns = gen_unsup_events.at_level(tracing::Level::WARN);
         assert!(
@@ -7950,11 +7989,9 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             unsupported_src,
             vec![Vec::new()],
         );
-        let pkg_unsup_events = CapturedTracingEvents::default();
-        let pkg_unsup_variants =
-            tracing::subscriber::with_default(pkg_unsup_events.clone(), || {
-                compile_job_variants(&mut compiler, &pkg_unsup_job, &assets_root, &generated_root)
-            });
+        let (pkg_unsup_events, pkg_unsup_variants) = CapturedTracingEvents::capture(|| {
+            compile_job_variants(&mut compiler, &pkg_unsup_job, &assets_root, &generated_root)
+        });
         assert!(pkg_unsup_variants.is_empty());
         assert!(
             pkg_unsup_events.at_level(tracing::Level::WARN).is_empty(),
@@ -7986,8 +8023,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             broken_base_src,
             vec![Vec::new()],
         );
-        let gen_base_events = CapturedTracingEvents::default();
-        let gen_base_variants = tracing::subscriber::with_default(gen_base_events.clone(), || {
+        let (gen_base_events, gen_base_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &gen_base_job, &assets_root, &generated_root)
         });
         assert!(gen_base_variants.is_empty());
@@ -8016,8 +8052,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             broken_base_src,
             vec![Vec::new()],
         );
-        let pkg_base_events = CapturedTracingEvents::default();
-        let pkg_base_variants = tracing::subscriber::with_default(pkg_base_events.clone(), || {
+        let (pkg_base_events, pkg_base_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &pkg_base_job, &assets_root, &generated_root)
         });
         assert!(pkg_base_variants.is_empty());
@@ -8051,8 +8086,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             broken_mandatory_kw_src,
             vec![Vec::new(), vec!["MODE_BETA".to_string()]],
         );
-        let gen_kw_events = CapturedTracingEvents::default();
-        let gen_kw_variants = tracing::subscriber::with_default(gen_kw_events.clone(), || {
+        let (gen_kw_events, gen_kw_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &gen_kw_job, &assets_root, &generated_root)
         });
         assert!(gen_kw_variants.is_empty());
@@ -8080,8 +8114,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             broken_mandatory_kw_src,
             vec![Vec::new(), vec!["MODE_BETA".to_string()]],
         );
-        let asset_kw_events = CapturedTracingEvents::default();
-        let asset_kw_variants = tracing::subscriber::with_default(asset_kw_events.clone(), || {
+        let (asset_kw_events, asset_kw_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &asset_kw_job, &assets_root, &generated_root)
         });
         assert!(asset_kw_variants.is_empty());
@@ -8103,8 +8136,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             broken_mandatory_kw_src,
             vec![Vec::new(), vec!["MODE_BETA".to_string()]],
         );
-        let pkg_kw_events = CapturedTracingEvents::default();
-        let pkg_kw_variants = tracing::subscriber::with_default(pkg_kw_events.clone(), || {
+        let (pkg_kw_events, pkg_kw_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &pkg_kw_job, &assets_root, &generated_root)
         });
         assert!(pkg_kw_variants.is_empty());
@@ -8136,8 +8168,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             partial_ok_src,
             vec![Vec::new(), vec!["MODE_BROKEN".to_string()]],
         );
-        let partial_events = CapturedTracingEvents::default();
-        let partial_variants = tracing::subscriber::with_default(partial_events.clone(), || {
+        let (partial_events, partial_variants) = CapturedTracingEvents::capture(|| {
             compile_job_variants(&mut compiler, &partial_job, &assets_root, &generated_root)
         });
         assert_eq!(
