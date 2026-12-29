@@ -63,8 +63,12 @@ namespace Unbound.Runtime.Humanoid
         /// <summary>Globals of every node: node 0 keeps its local, the others are parent * local.</summary>
         public static void ComputeGlobal(Skeleton s, SkeletonPose local, SkeletonPose global)
         {
-            global.X[0] = local.X[0];
-            for (int i = 1; i < s.Count; i++) global.X[i] = M.Mul(global.X[s.Parent[i]], local.X[i]);
+            var gx = global.X;
+            var lx = local.X;
+            var parents = s.Parent;
+            int count = parents.Length;
+            gx[0] = lx[0];
+            for (int i = 1; i < count; i++) gx[i] = M.Mul(in gx[parents[i]], in lx[i]);
         }
 
         /// <summary>The globals from <paramref name="index"/> up the parents to <paramref name="stop"/>
@@ -78,14 +82,17 @@ namespace Unbound.Runtime.Humanoid
                 return;
             }
             if (index != stop) ComputeGlobal(s, local, global, parent, stop);
-            global.X[index] = M.Mul(global.X[parent], local.X[index]);
+            global.X[index] = M.Mul(in global.X[parent], in local.X[index]);
         }
 
         /// <summary>Locals of every node (from the last, so the poses may be the same).</summary>
         public static void ComputeLocal(Skeleton s, SkeletonPose global, SkeletonPose local)
         {
-            for (int i = s.Count - 1; i > 0; i--) local.X[i] = M.InvMul(global.X[s.Parent[i]], global.X[i]);
-            local.X[0] = global.X[0];
+            var gx = global.X;
+            var lx = local.X;
+            var parents = s.Parent;
+            for (int i = parents.Length - 1; i > 0; i--) lx[i] = M.InvMul(in gx[parents[i]], in gx[i]);
+            lx[0] = gx[0];
         }
 
         /// <summary>The locals from <paramref name="index"/> up to <paramref name="stop"/>.</summary>

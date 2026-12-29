@@ -60,6 +60,7 @@ namespace Unbound.Runtime.Humanoid
             m_Bound = AvatarBinding.Bind(animator.AvatarRootTransform(), constant);
             int n = constant.AvatarSkeleton.Count, h = constant.Human.Skeleton.Count;
             m_AvatarPose = new SkeletonPose(n);
+            if (constant.AvatarSkeletonPose != null) m_AvatarPose.CopyFrom(constant.AvatarSkeletonPose);
             m_W0 = new SkeletonPose(h);
             m_W1 = new SkeletonPose(h);
             m_W2 = new SkeletonPose(h);
@@ -374,7 +375,21 @@ namespace Unbound.Runtime.Humanoid
         ulong m_IKPlayableLayerMask;
         int m_IKLayers;
         bool m_HasPrevFeet;
+        bool m_HintsDirty;
         Trs m_PrevLeftFoot, m_PrevRightFoot;
+
+        /// <summary>Computes the four default limb IK hints from <see cref="m_W0"/> lazily when
+        /// <see cref="ApplyPose"/> skipped eager hint evaluation (no Foot IK on this update).</summary>
+        internal void EnsureHintsInitialized()
+        {
+            if (!m_HintsDirty) return;
+            m_HintsDirty = false;
+            var human = m_Constant.Human;
+            m_W0.X[0] = Output.RootX;
+            Skel.ComputeGlobal(human.Skeleton, m_W0, m_W1);
+            for (int g = 0; g < HumanIK.GoalCount; g++)
+                Output.Goals[g].HintT = HumanIK.HintPositionOf(human, m_W1, g);
+        }
 
         /// <summary>Retargets and writes the pose the layers wrote, before any IK pass. Returns the
         /// number of layers whose IK pass <see cref="RunIK"/> may run (0 when nothing was posed).</summary>
@@ -402,20 +417,23 @@ namespace Unbound.Runtime.Humanoid
                 HumanClipImport.PoseFromCurves(m_MassCenterValues, m_Present, m_Base);
                 if (m_HasSample) HumanRootMotion.ApplyToPose(m_Base, m_Sample, placed);
             }
-            HumanIK.Retarget(human, m_Base, m_Pose, !massCenter, AvatarX(), Output, m_W0, m_W1, true);
+            var avatarX = AvatarX();
+            HumanIK.Retarget(human, m_Base, m_Pose, !massCenter, avatarX, Output, m_W0, m_W1, true);
             HasOutput = true;
             // Foot IK: after the retarget step, the feet goals take full weight, left foot first,
             // and the solve below moves the legs onto them.
             if (footIK)
             {
-                var avatarX = AvatarX();
                 bool firstFootEval = !m_HasPrevFeet;
                 HumanIK.SetIKOnFeet(true, human, Output, avatarX, m_Animator.m_StabilizeFeet, firstFootEval, m_PrevLeftFoot);
                 HumanIK.SetIKOnFeet(false, human, Output, avatarX, m_Animator.m_StabilizeFeet, firstFootEval, m_PrevRightFoot);
             }
-            HumanIK.EvaluateIK(human, Output, m_W0, m_W1, m_W2, true, out m_PrevLeftFoot, out m_PrevRightFoot);
+            // Only compute globals/hints eagerly when Foot IK will solve them; otherwise defer
+            // until RunIK or GetIKHintPosition/SetIKHintPosition accesses hints.
+            HumanIK.EvaluateIK(human, Output, m_W0, m_W1, m_W2, footIK, out m_PrevLeftFoot, out m_PrevRightFoot);
+            m_HintsDirty = !footIK;
             m_HasPrevFeet = true;
-            HumanIK.EvaluateEnd(m_Constant, AvatarX(), m_W0, m_W1, m_W2, m_AvatarPose);
+            HumanIK.EvaluateEnd(m_Constant, avatarX, m_W0, m_W1, m_W2, m_AvatarPose);
             Write();
             m_IKPlayer = player;
             m_IKPlayable = playableIK;
@@ -444,6 +462,7 @@ namespace Unbound.Runtime.Humanoid
         internal void RunIK(int layer)
         {
             if (!HasIKPass(layer)) return;
+            EnsureHintsInitialized();
             InIKPass = true;
             var player = m_IKPlayer != null && m_IKPlayer.Attached ? m_IKPlayer : null;
             bool outer = player?.EnterDeferred() ?? false;
@@ -561,17 +580,38 @@ namespace Unbound.Runtime.Humanoid
                 return;
             }
             Transform.SyncJobs();
-            for (int i = 1; i < m_Bound.Length; i++)
+            Span<byte> dirtyMarks = stackalloc byte[512];
+            var dirtyBatch = new Transform.AnimatedDirtyBatch(dirtyMarks);
+            try
             {
-                var t = m_Bound[i];
-                if (t == null) continue;
-                var x = m_AvatarPose.X[i];
-                var pos = new Vector3(x.t.x, x.t.y, x.t.z);
-                var rawRot = Rotation(x.q);
-                var normRot = AnimationBindings.NormalizedForSetLocalPosRot(rawRot);
-                if (FloatBits.Same(pos, t.GetLocalPosition()) && AnimationBindings.SameQuat(normRot, t.m_LocalRotation))
-                    continue;
-                t.SetLocalPositionAndRotation(pos, rawRot);
+                var bound = m_Bound;
+                var poseX = m_AvatarPose.X;
+                for (int i = 1; i < bound.Length; i++)
+                {
+                    var t = bound[i];
+                    if (t == null || t.m_Destroyed) continue;
+                    ref readonly var x = ref poseX[i];
+                    var pos = new Vector3(x.t.x, x.t.y, x.t.z);
+                    var rawRot = Rotation(x.q);
+                    var normRot = AnimationBindings.NormalizedForSetLocalPosRot(rawRot);
+                    if (FloatBits.Same(pos, t.GetLocalPosition()) && AnimationBindings.SameQuat(normRot, t.m_LocalRotation))
+                        continue;
+                    if (t is not RectTransform && float.IsFinite(pos.x) && float.IsFinite(pos.y) && float.IsFinite(pos.z))
+                    {
+                        t.m_LocalPosition = pos;
+                        t.m_LocalRotation = normRot;
+                        dirtyBatch.Mark(t);
+                    }
+                    else
+                    {
+                        dirtyBatch.Flush();
+                        t.SetLocalPositionAndRotation(pos, rawRot);
+                    }
+                }
+            }
+            finally
+            {
+                dirtyBatch.Flush();
             }
         }
 

@@ -375,5 +375,69 @@ namespace UnityEngine.Tests
             Assert.Equal(inputPose.muscles[0], outputPose.muscles[0], 2);
             Assert.Equal(inputPose.muscles[40], outputPose.muscles[40], 2);
         }
+
+        [Fact]
+        public void LazyHumanoidIKHintsMatchEagerEvaluationAndWriteBonesBatched()
+        {
+            var root = Track(AnimationHumanStreamTests.Humanoid(out var animator));
+            var clip = Track(new AnimationClip { name = "Walk" });
+            clip.SetCurve("", typeof(Animator), "RootT.y", AnimationCurve.Linear(0f, 0.9f, 1f, 0.9f));
+            clip.SetCurve("", typeof(Animator), "RootQ.w", AnimationCurve.Linear(0f, 1f, 1f, 1f));
+            clip.SetCurve("", typeof(Animator), "Left Upper Leg Front-Back", AnimationCurve.Linear(0f, 0.4f, 1f, -0.4f));
+            clip.SetCurve("", typeof(Animator), "Left Lower Leg Stretch", AnimationCurve.Linear(0f, -0.6f, 1f, -0.1f));
+            clip.SetCurve("", typeof(Animator), "Right Arm Down-Up", AnimationCurve.Linear(0f, -0.3f, 1f, 0.5f));
+
+            var ctrl = Track(new AnimatorController());
+            ctrl.AddLayer("Base Layer");
+            var state = ctrl.layers[0].stateMachine.AddState("Walk");
+            state.motion = clip;
+            state.iKOnFeet = false;
+            animator.runtimeAnimatorController = ctrl;
+            animator.logWarnings = false;
+
+            var leftLowerLeg = animator.GetBoneTransform(HumanBodyBones.LeftLowerLeg);
+            var rightUpperArm = animator.GetBoneTransform(HumanBodyBones.RightUpperArm);
+
+            animator.Update(0f);
+            var rot0Leg = leftLowerLeg.localRotation;
+            var rot0Arm = rightUpperArm.localRotation;
+
+            // Reading a hint when FootIK=false triggers lazy initialization matching the posed lower leg.
+            var leftKneeHint = animator.GetIKHintPosition(AvatarIKHint.LeftKnee);
+            Assert.True(leftKneeHint.sqrMagnitude > 1e-4f);
+            Assert.True(Vector3.Distance(leftKneeHint, leftLowerLeg.position) < 0.6f);
+
+            // Setting one hint must preserve the other lazily initialized hints.
+            var customKnee = new Vector3(1f, 2f, 3f);
+            animator.SetIKHintPosition(AvatarIKHint.LeftKnee, customKnee);
+            var rightElbowHint = animator.GetIKHintPosition(AvatarIKHint.RightElbow);
+            Assert.Equal(customKnee, animator.GetIKHintPosition(AvatarIKHint.LeftKnee));
+            Assert.True(rightElbowHint.sqrMagnitude > 1e-4f);
+
+            // Advancing the clip updates bone transforms via batched AnimatedDirtyBatch writes and recomputes hints.
+            animator.Update(0.5f);
+            Assert.NotEqual(rot0Leg, leftLowerLeg.localRotation);
+            Assert.NotEqual(rot0Arm, rightUpperArm.localRotation);
+            var nextKneeHint = animator.GetIKHintPosition(AvatarIKHint.LeftKnee);
+            Assert.NotEqual(customKnee, nextKneeHint);
+            Assert.True(Vector3.Distance(nextKneeHint, leftLowerLeg.position) < 0.6f);
+        }
+
+        [Fact]
+        public void HumanoidMathQNormalizeAndHalfTanPreserveExactValues()
+        {
+            var q = new Unbound.Runtime.Humanoid.F4(0.3f, -0.5f, 0.7f, 0.4f);
+            var n = Unbound.Runtime.Humanoid.M.QNormalize(q);
+            float a0 = q.y * q.y + q.x * q.x, a1 = q.z * q.z + q.y * q.y, a2 = q.w * q.w + q.z * q.z, a3 = q.x * q.x + q.w * q.w;
+            Assert.Equal(BitConverter.SingleToInt32Bits(1f / MathF.Sqrt(a2 + a0) * q.x), BitConverter.SingleToInt32Bits(n.x));
+            Assert.Equal(BitConverter.SingleToInt32Bits(1f / MathF.Sqrt(a3 + a1) * q.y), BitConverter.SingleToInt32Bits(n.y));
+            Assert.Equal(BitConverter.SingleToInt32Bits(1f / MathF.Sqrt(a0 + a2) * q.z), BitConverter.SingleToInt32Bits(n.z));
+            Assert.Equal(BitConverter.SingleToInt32Bits(1f / MathF.Sqrt(a1 + a3) * q.w), BitConverter.SingleToInt32Bits(n.w));
+
+            var ht = Unbound.Runtime.Humanoid.M.HalfTan(new Unbound.Runtime.Humanoid.F4(0f, -0f, 0.5f, 0f));
+            Assert.Equal(BitConverter.SingleToInt32Bits(0f), BitConverter.SingleToInt32Bits(ht.x));
+            Assert.Equal(BitConverter.SingleToInt32Bits(-0f), BitConverter.SingleToInt32Bits(ht.y));
+            Assert.Equal(BitConverter.SingleToInt32Bits(MathF.Tan(0.25f)), BitConverter.SingleToInt32Bits(ht.z));
+        }
     }
 }

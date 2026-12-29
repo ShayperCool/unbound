@@ -114,13 +114,22 @@ namespace UnityEngine
         public Vector3 GetIKHintPosition(AvatarIKHint hint)
         {
             CheckIfInIKPass();
-            return IKPose is { } p && Goal((int)hint) ? V(HumanIK.GetHintPosition(p, HumanIK.GoalOfHint((int)hint))) : Vector3.zero;
+            if (IKPose is { } p && Goal((int)hint))
+            {
+                m_Human.EnsureHintsInitialized();
+                return V(HumanIK.GetHintPosition(p, HumanIK.GoalOfHint((int)hint)));
+            }
+            return Vector3.zero;
         }
 
         public void SetIKHintPosition(AvatarIKHint hint, Vector3 hintPosition)
         {
             CheckIfInIKPass();
-            if (IKPose is { } p && Goal((int)hint)) HumanIK.SetHintPosition(p, HumanIK.GoalOfHint((int)hint), AvatarBuild.V(hintPosition));
+            if (IKPose is { } p && Goal((int)hint))
+            {
+                m_Human.EnsureHintsInitialized();
+                HumanIK.SetHintPosition(p, HumanIK.GoalOfHint((int)hint), AvatarBuild.V(hintPosition));
+            }
         }
 
         public float GetIKHintPositionWeight(AvatarIKHint hint)

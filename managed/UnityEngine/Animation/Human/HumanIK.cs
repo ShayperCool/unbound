@@ -126,14 +126,10 @@ namespace Unbound.Runtime.Humanoid
         internal static void Retarget(Human h, HumanPose basePose, HumanPose pose, bool rootFromPose, Trs avatarX,
             HumanPose ikPose, SkeletonPose local, SkeletonPose ws, bool adjustMissingBones)
         {
-            HumanPose prev;
             if (rootFromPose)
-            {
-                CopyPoseFields(basePose, pose);
-                prev = null;
-            }
-            else prev = pose;
-            HumanOps.RetargetTo(h, basePose, prev, avatarX, ikPose, local, ws, adjustMissingBones);
+                HumanOps.RetargetTo(h, pose, null, avatarX, ikPose, local, ws, adjustMissingBones);
+            else
+                HumanOps.RetargetTo(h, basePose, pose, avatarX, ikPose, local, ws, adjustMissingBones);
             ClearIKWeights(ikPose);
         }
 
@@ -290,18 +286,40 @@ namespace Unbound.Runtime.Humanoid
             humanWs.CopyFrom(local);
             HumanOps.TwistSolve(human, humanWs, twistWs);
             int hipsParent = c.HumanSkeletonIndexArray[0];
-            avatarPose.CopyFrom(c.AvatarSkeletonPose);
-            avatarPose.X[0] = avatarX;
             Skel.ComputeGlobal(human.Skeleton, humanWs, humanWs, 1, 1);
-            Skel.ComputeGlobal(c.AvatarSkeleton, avatarPose, avatarPose, hipsParent, 0);
-            humanWs.X[0] = avatarPose.X[hipsParent];
-            Skel.ComputeLocal(c.AvatarSkeleton, avatarPose, avatarPose, hipsParent, 0);
-            Skel.ComputeLocal(human.Skeleton, humanWs, humanWs, 1, 1);
-            humanWs.X[0] = avatarPose.X[hipsParent];
-            for (int i = 0; i < c.HumanSkeletonIndexArray.Length; i++)
+            if (hipsParent == 0)
             {
-                int a = c.HumanSkeletonIndexArray[i];
-                if (a >= 0) avatarPose.X[a] = humanWs.X[i];
+                avatarPose.X[0] = avatarX;
+                humanWs.X[0] = avatarX;
+                Skel.ComputeLocal(human.Skeleton, humanWs, humanWs, 1, 1);
+                humanWs.X[0] = avatarX;
+            }
+            else
+            {
+                // Restore only the ancestor chain from hipsParent up to 0 from the T-pose;
+                // all unmapped nodes in avatarPose stay initialized from c.AvatarSkeletonPose.
+                var parents = c.AvatarSkeleton.Parent;
+                var srcPose = c.AvatarSkeletonPose?.X;
+                var dstPose = avatarPose.X;
+                if (srcPose != null)
+                {
+                    for (int n = hipsParent; n > 0; n = parents[n])
+                        dstPose[n] = srcPose[n];
+                }
+                dstPose[0] = avatarX;
+                Skel.ComputeGlobal(c.AvatarSkeleton, avatarPose, avatarPose, hipsParent, 0);
+                humanWs.X[0] = dstPose[hipsParent];
+                Skel.ComputeLocal(c.AvatarSkeleton, avatarPose, avatarPose, hipsParent, 0);
+                Skel.ComputeLocal(human.Skeleton, humanWs, humanWs, 1, 1);
+                humanWs.X[0] = dstPose[hipsParent];
+            }
+            var map = c.HumanSkeletonIndexArray;
+            var dst = avatarPose.X;
+            var src = humanWs.X;
+            for (int i = 0; i < map.Length; i++)
+            {
+                int a = map[i];
+                if (a >= 0) dst[a] = src[i];
             }
         }
 

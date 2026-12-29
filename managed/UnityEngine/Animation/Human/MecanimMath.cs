@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Unbound.Runtime.Humanoid
 {
@@ -65,9 +66,11 @@ namespace Unbound.Runtime.Humanoid
     {
         public const float Epsilon = 1e-15f;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Dot3(F4 a, F4 b) => a.x * b.x + a.y * b.y + a.z * b.z;
 
         /// <summary>The length of the xyz part, summed as (y² + x²) + (z² + 0).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float Length3(F4 v)
         {
             float a = v.y * v.y + v.x * v.x;
@@ -75,9 +78,11 @@ namespace Unbound.Runtime.Humanoid
             return MathF.Sqrt(b + a);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 Cross(F4 a, F4 b) =>
             new F4(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x, 0);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 Normalize3(F4 v)
         {
             float l = Length3(v);
@@ -85,15 +90,20 @@ namespace Unbound.Runtime.Humanoid
         }
 
         /// <summary>A normalized quaternion: q * (1 / sqrt((w² + z²) + (y² + x²))).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 QNormalize(F4 q)
         {
             float a0 = q.y * q.y + q.x * q.x, a1 = q.z * q.z + q.y * q.y, a2 = q.w * q.w + q.z * q.z, a3 = q.x * q.x + q.w * q.w;
-            return new F4(1f / MathF.Sqrt(a2 + a0) * q.x, 1f / MathF.Sqrt(a3 + a1) * q.y, 1f / MathF.Sqrt(a0 + a2) * q.z, 1f / MathF.Sqrt(a1 + a3) * q.w);
+            float invXZ = 1f / MathF.Sqrt(a2 + a0);
+            float invYW = 1f / MathF.Sqrt(a3 + a1);
+            return new F4(invXZ * q.x, invYW * q.y, invXZ * q.z, invYW * q.w);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 QConj(F4 q) => new F4(-q.x, -q.y, -q.z, q.w);
 
         /// <summary>The quaternion product l * r.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 QMul(F4 l, F4 r) => new F4(
             -(((l.z * r.y - l.y * r.z) - l.w * r.x) - l.x * r.w),
             -(((l.x * r.z - l.z * r.x) - l.w * r.y) - l.y * r.w),
@@ -101,6 +111,7 @@ namespace Unbound.Runtime.Humanoid
             ((l.w * r.w - l.x * r.x) - l.z * r.z) - l.y * r.y);
 
         /// <summary>v rotated by q.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 QRotate(F4 q, F4 v)
         {
             float x = q.x, y = q.y, z = q.z, w = q.w;
@@ -113,15 +124,19 @@ namespace Unbound.Runtime.Humanoid
 
         /// <summary>A reciprocal that is 0 where |v| is below 1e-9 (the w
         /// component's threshold is 0).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 RcpSafe(F4 v) => new F4(Rcp(v.x, 1e-9f), Rcp(v.y, 1e-9f), Rcp(v.z, 1e-9f), Rcp(v.w, 0f));
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static float Rcp(float v, float eps) => MathF.Abs(v) < eps ? 0f : 1f / v;
 
         /// <summary>The transform a * b (a parent, b local).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Trs Mul(in Trs a, in Trs b) =>
             new Trs(QRotate(a.q, b.t * a.s) + a.t, QMul(a.q, b.q), a.s * b.s);
 
         /// <summary>The transform b in a's space.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Trs InvMul(in Trs a, in Trs b)
         {
             var inv = RcpSafe(a.s);
@@ -175,8 +190,10 @@ namespace Unbound.Runtime.Humanoid
             return new F4(q.x / q.w, q.y / q.w, q.z / q.w, 1);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 Qtan2Quat(F4 qtan) => QNormalize(new F4(qtan.x, qtan.y, qtan.z, 1f));
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 Quat2ZYRoll(F4 q)
         {
             var t = Quat2Qtan(q);
@@ -184,6 +201,7 @@ namespace Unbound.Runtime.Humanoid
             return new F4(t.x, (t.y - t.z * t.x) / d, (t.y * t.x + t.z) / d, 0);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 Quat2RollZY(F4 q)
         {
             var t = Quat2Qtan(q);
@@ -191,19 +209,31 @@ namespace Unbound.Runtime.Humanoid
             return new F4(t.x, (t.z * t.x + t.y) / d, (t.z - t.y * t.x) / d, 0);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 ZYRoll2Quat(F4 v) => QNormalize(new F4(v.x, v.y + v.x * v.z, v.z - v.x * v.y, 1f));
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static F4 RollZY2Quat(F4 v) => QNormalize(new F4(v.x, v.y - v.x * v.z, v.z + v.x * v.y, 1f));
 
-        public static F4 DoubleAtan(F4 v) => new F4(2f * MathF.Atan(v.x), 2f * MathF.Atan(v.y), 2f * MathF.Atan(v.z), 0);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static F4 DoubleAtan(F4 v) => new F4(
+            v.x == 0f ? v.x : 2f * MathF.Atan(v.x),
+            v.y == 0f ? v.y : 2f * MathF.Atan(v.y),
+            v.z == 0f ? v.z : 2f * MathF.Atan(v.z), 0);
 
-        public static F4 HalfTan(F4 v) => new F4(MathF.Tan(0.5f * v.x), MathF.Tan(0.5f * v.y), MathF.Tan(0.5f * v.z), 0);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static F4 HalfTan(F4 v) => new F4(
+            v.x == 0f ? v.x : MathF.Tan(0.5f * v.x),
+            v.y == 0f ? v.y : MathF.Tan(0.5f * v.y),
+            v.z == 0f ? v.z : MathF.Tan(0.5f * v.z), 0);
 
         /// <summary>An angle to a muscle value (v / -min below 0, v / max above).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float LimitProject(float min, float max, float v) =>
             v < 0f ? (min < 0f ? -v / min : 0f) : (max > 0f ? v / max : 0f);
 
         /// <summary>A muscle value to an angle.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float LimitUnproject(float min, float max, float v) => v < 0f ? -v * min : v * max;
     }
 }
