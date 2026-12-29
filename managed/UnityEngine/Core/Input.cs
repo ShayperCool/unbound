@@ -843,6 +843,7 @@ namespace UnityEngine
         internal static Vector3 s_MousePosition;
         static Vector3 s_PreviousMouse;
         static Vector2 s_MouseDelta;
+        static bool s_PointerKnown;
         static Vector2 s_Scroll;
         static string s_InputString = "";
         static bool s_AnyKeyDown;
@@ -867,6 +868,15 @@ namespace UnityEngine
             s_HasAndroidTouches = false;
             s_AndroidTouches.Clear();
             s_Touches.Clear();
+            ResetPointerForTests();
+        }
+
+        internal static void ResetPointerForTests()
+        {
+            s_PointerKnown = false;
+            s_MousePosition = Vector3.zero;
+            s_PreviousMouse = Vector3.zero;
+            s_MouseDelta = Vector2.zero;
         }
         static Vector2 s_TouchStart;
         static bool s_SimulatedTouchDown;
@@ -962,12 +972,34 @@ namespace UnityEngine
                 if (s_KeysDown[i]) s_AnyKeyDown = true;
             }
             s_PreviousMouse = s_MousePosition;
-            // The native side reports pixels from the top-left; Unity counts from the bottom-left.
-            s_MousePosition = new Vector3(input->MouseX, Screen.height - input->MouseY, 0f);
-            var deltaOrigin = input->WarpApplied != 0
-                ? new Vector3(input->WarpX, Screen.height - input->WarpY, 0f)
-                : s_PreviousMouse;
-            s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
+            if (input->PointerKnown != 0 || input->WarpApplied != 0)
+            {
+                // The native side reports pixels from the top-left; Unity counts from the bottom-left.
+                bool hadPointer = s_PointerKnown;
+                s_PointerKnown = true;
+                s_MousePosition = new Vector3(input->MouseX, Screen.height - input->MouseY, 0f);
+                if (input->WarpApplied != 0)
+                {
+                    var deltaOrigin = new Vector3(input->WarpX, Screen.height - input->WarpY, 0f);
+                    s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
+                }
+                else
+                {
+                    s_MouseDelta = Time.frameCount <= 1 || !hadPointer
+                        ? Vector2.zero
+                        : (Vector2)(s_MousePosition - s_PreviousMouse);
+                }
+            }
+            else
+            {
+                // Before any pointer or touch has been reported, Unity 6000.0.71f1 reports
+                // bottom-left (0, 0, 0) rather than top-left (0, Screen.height, 0). Once a pointer
+                // has been seen, losing host visibility preserves the last known position with
+                // zero delta.
+                if (!s_PointerKnown)
+                    s_MousePosition = Vector3.zero;
+                s_MouseDelta = Vector2.zero;
+            }
             // On mobile touch-to-mouse simulation, tapping at a new location starts with zero
             // pointer delta and multi-touch primary handoff reports the active finger's delta
             // rather than jumping from the previous finger's position.
@@ -1421,6 +1453,7 @@ namespace UnityEngine
                 var primary = s_Touches[primaryIdx];
                 var nextPos = new Vector3(primary.position.x, primary.position.y, 0f);
                 s_PreviousMouse = s_MousePosition;
+                s_PointerKnown = true;
                 if (anyDown)
                 {
                     if (primary.phase != TouchPhase.Began)

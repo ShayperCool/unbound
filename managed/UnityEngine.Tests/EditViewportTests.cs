@@ -753,6 +753,7 @@ namespace UnityEngine.Tests
                     ScreenHeight = 720,
                     MouseX = 640f,
                     MouseY = 360f,
+                    PointerKnown = 1,
                     ScrollY = 2f,
                     Keys = keys,
                     KeyEvents = &keyEvent,

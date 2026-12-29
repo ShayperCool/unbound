@@ -336,7 +336,8 @@ impl App {
         } else {
             None
         };
-        let (resolved_mouse, pointer_known) = resolve_pointer_position(
+        #[cfg_attr(not(feature = "remote"), allow(unused_mut))]
+        let (resolved_mouse, mut pointer_known) = resolve_pointer_position(
             host_position,
             active_pointer_state.physical_cursor_position(),
             last_cursor_moved,
@@ -364,6 +365,7 @@ impl App {
                 && (self.driver.remote.active || self.driver.remote.buttons != 0)
             {
                 self.driver.mouse = pointer * size;
+                pointer_known = true;
             }
             mouse_buttons |= self.driver.remote.buttons;
             for bit in 0..5 {

@@ -369,6 +369,56 @@ namespace UnityEngine.Tests
                 NativeInput.Enabled = false;
             }
         }
+
+        [Fact]
+        public void UnknownPointerReportsBottomLeftOriginAndAvoidsSpuriousDeltaOnFirstKnownFrame()
+        {
+            int prevW = Screen.width, prevH = Screen.height;
+            int prevFrame = Time.s_FrameCount;
+            try
+            {
+                Input.ResetPointerForTests();
+                Screen.SetInitialSize(1080, 2400);
+                Time.s_FrameCount = 5;
+
+                // Before any pointer/touch has been reported (PointerKnown == 0, MouseX/Y == 0),
+                // Unity 6000.0.71f1 reports Input.mousePosition == (0, 0, 0) (bottom-left), NOT
+                // (0, Screen.height, 0) (top-left).
+                var unknown = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 0f, MouseY = 0f, PointerKnown = 0 };
+                Input.BeginFrame(&unknown);
+                Assert.Equal(Vector3.zero, Input.mousePosition);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+
+                // Transitioning PointerKnown 0 -> 1 must report exact bottom-left coordinates
+                // without a spurious delta jump from (0, 0).
+                Time.s_FrameCount = 6;
+                var firstKnown = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 120f, MouseY = 300f, PointerKnown = 1 };
+                Input.BeginFrame(&firstKnown);
+                Assert.Equal(new Vector3(120f, 2100f, 0f), Input.mousePosition);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+
+                // Subsequent known movement reports exact pixel delta.
+                Time.s_FrameCount = 7;
+                var moved = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 140f, MouseY = 280f, PointerKnown = 1 };
+                Input.BeginFrame(&moved);
+                Assert.Equal(new Vector3(140f, 2120f, 0f), Input.mousePosition);
+                Assert.Equal(new Vector3(20f, 20f, 0f), Input.mousePositionDelta);
+
+                // Losing host pointer visibility (e.g. cursor leaving window) preserves last known
+                // mousePosition with zero delta instead of snapping to origin or top-left.
+                Time.s_FrameCount = 8;
+                var leftWindow = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 0f, MouseY = 0f, PointerKnown = 0 };
+                Input.BeginFrame(&leftWindow);
+                Assert.Equal(new Vector3(140f, 2120f, 0f), Input.mousePosition);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+            }
+            finally
+            {
+                Input.ResetPointerForTests();
+                Screen.SetInitialSize(prevW, prevH);
+                Time.s_FrameCount = prevFrame;
+            }
+        }
     }
 
     static class StringReverse
