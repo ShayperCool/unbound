@@ -499,6 +499,8 @@ fn fs() -> @location(0) vec4<f32> {
 }
 "#;
 
+    let setup_oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let setup_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("unbound gl float-depth clip probe"),
         source: wgpu::ShaderSource::Wgsl(PROBE_WGSL.into()),
@@ -529,8 +531,20 @@ fn fs() -> @location(0) vec4<f32> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    let setup_internal_err = crate::device::block_on(setup_internal_scope.pop());
+    let setup_oom_err = crate::device::block_on(setup_oom_scope.pop());
+    if let Some(err) = setup_internal_err.or(setup_oom_err) {
+        tracing::warn!(
+            "GL float-depth clip probe setup failed on {} ({}): {err}; keeping float depth formats",
+            adapter_info.name,
+            adapter_info.driver_info
+        );
+        return (true, true);
+    }
 
     let probe_one = |depth_format: wgpu::TextureFormat| -> bool {
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unbound gl float-depth clip probe depth"),
             size: wgpu::Extent3d {
@@ -574,7 +588,10 @@ fn fs() -> @location(0) vec4<f32> {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                // `Always` isolates frustum Z-clipping from depth-compare rejection: on drivers
+                // that disable Z-clipping on float depth FBOs without clamping window Z to [0, 1],
+                // `GreaterEqual` against clear 0.0 would reject `z = -0.05` and mask the leak.
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -642,7 +659,20 @@ fn fs() -> @location(0) vec4<f32> {
             let _ = tx.send(res);
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let internal_err = crate::device::block_on(internal_scope.pop());
+        let oom_err = crate::device::block_on(oom_scope.pop());
         let mapped_ok = matches!(rx.try_recv(), Ok(Ok(())));
+        if let Some(err) = internal_err.or(oom_err) {
+            tracing::warn!(
+                "GL float-depth clip probe GPU error for {depth_format:?} on {} ({}): {err}; keeping format",
+                adapter_info.name,
+                adapter_info.driver_info
+            );
+            if mapped_ok {
+                readback.unmap();
+            }
+            return true;
+        }
         if !mapped_ok {
             tracing::warn!(
                 "GL float-depth clip probe readback failed for {depth_format:?} on {} ({}); keeping format",
