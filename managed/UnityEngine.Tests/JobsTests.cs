@@ -938,5 +938,243 @@ namespace UnityEngine.Tests
                 mainThread.SetValue(null, previousMainThread);
             }
         }
+
+        [NativeContainer]
+        struct SecondaryVersionContainer : IDisposable
+        {
+            internal AtomicSafetyHandle m_Safety;
+
+            public static SecondaryVersionContainer Create()
+            {
+                var c = new SecondaryVersionContainer
+                {
+                    m_Safety = AtomicSafetyHandle.Create(),
+                };
+                return c;
+            }
+
+            public AtomicSafetyHandle CreateSecondaryView()
+            {
+                var h = m_Safety;
+                AtomicSafetyHandle.UseSecondaryVersion(ref h);
+                return h;
+            }
+
+            public void Dispose()
+            {
+                AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
+                AtomicSafetyHandle.Release(m_Safety);
+            }
+        }
+
+        struct TouchSecondaryContainerJob : IJob
+        {
+            public SecondaryVersionContainer Container;
+            public bool Bump;
+
+            public void Execute()
+            {
+                if (Bump) AtomicSafetyHandle.CheckWriteAndBumpSecondaryVersion(Container.m_Safety);
+                else AtomicSafetyHandle.CheckWriteAndThrow(Container.m_Safety);
+            }
+        }
+
+        /// <summary>Verifies concurrent Complete() across a diamond dependency DAG never deadlocks
+        /// and never exposes a dependent job as synced while an upstream dependency is still unsynced.</summary>
+        [Fact]
+        public void ConcurrentCompleteOnSharedDiamondDependenciesPreservesSafetyAndNeverDeadlocks()
+        {
+            var a = new NativeArray<int>(4, Allocator.TempJob);
+            var b = new NativeArray<int>(4, Allocator.TempJob);
+            var c = new NativeArray<int>(4, Allocator.TempJob);
+            try
+            {
+                using var barrier = new Barrier(3);
+                for (int iter = 0; iter < 150; iter++)
+                {
+                    a[0] = iter;
+                    b[0] = 0;
+                    c[0] = 0;
+                    var hRoot = new AddJob { Data = a, Amount = 1 }.Schedule();
+                    var hA = new AddJob { Data = a, Amount = 2 }.Schedule(hRoot);
+                    var hB = new ReadWritePairJob { Input = a, Output = b }.Schedule(hA);
+                    var hAB = JobHandle.CombineDependencies(hA, hB);
+                    var hC = new ReadWritePairJob { Input = b, Output = c }.Schedule(hAB);
+                    JobHandle.ScheduleBatchedJobs();
+
+                    Exception errB = null, errC = null;
+                    int expectedA = iter + 3;
+                    var tB = new Thread(() =>
+                    {
+                        try
+                        {
+                            barrier.SignalAndWait();
+                            hB.Complete();
+                            // Immediately after Complete(hB), upstream `a` must already be unlocked and synced.
+                            if (a[0] != expectedA) throw new InvalidOperationException($"hB saw stale a[0]={a[0]} != {expectedA}");
+                            if (b[0] != expectedA) throw new InvalidOperationException($"hB saw stale b[0]={b[0]} != {expectedA}");
+                        }
+                        catch (Exception ex) { errB = ex; }
+                    });
+                    var tC = new Thread(() =>
+                    {
+                        try
+                        {
+                            barrier.SignalAndWait();
+                            hC.Complete();
+                            if (a[0] != expectedA) throw new InvalidOperationException($"hC saw stale a[0]={a[0]} != {expectedA}");
+                            if (c[0] != expectedA) throw new InvalidOperationException($"hC saw stale c[0]={c[0]} != {expectedA}");
+                        }
+                        catch (Exception ex) { errC = ex; }
+                    });
+                    tB.Start();
+                    tC.Start();
+                    barrier.SignalAndWait();
+                    hA.Complete();
+                    Assert.Equal(expectedA, a[0]);
+
+                    Assert.True(tB.Join(TimeSpan.FromSeconds(10)), "Concurrent diamond Complete(hB) deadlocked");
+                    Assert.True(tC.Join(TimeSpan.FromSeconds(10)), "Concurrent diamond Complete(hC) deadlocked");
+                    Assert.Null(errB);
+                    Assert.Null(errC);
+                }
+                Assert.Equal(0, Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests);
+            }
+            finally
+            {
+                a.Dispose();
+                b.Dispose();
+                c.Dispose();
+            }
+        }
+
+        /// <summary>Verifies JobsSyncedBatch only unlocks jobs belonging to its own batch and never
+        /// unlocks a concurrently syncing job before its shadow secondary-version bumps propagate.</summary>
+        [Fact]
+        public void ConcurrentSyncBatchDoesNotUnlockConcurrentWriterBeforeSecondaryVersionPropagates()
+        {
+            var dummy = new NativeArray<int>(1, Allocator.TempJob);
+            try
+            {
+                using var barrier = new Barrier(2);
+                for (int iter = 0; iter < 150; iter++)
+                {
+                    var container = SecondaryVersionContainer.Create();
+                    try
+                    {
+                        var staleView = container.CreateSecondaryView();
+                        // Give hA a dependency so Complete(hA) runs Sync() -> Safety.JobsSyncedBatch.
+                        var hRoot = new AddJob { Data = dummy, Amount = 1 }.Schedule();
+                        var hA = new TouchSecondaryContainerJob { Container = container, Bump = false }.Schedule(hRoot);
+                        var hC = new TouchSecondaryContainerJob { Container = container, Bump = true }.Schedule(hA);
+                        JobHandle.ScheduleBatchedJobs();
+
+                        Exception probeErr = null;
+                        int done = 0;
+                        var tProbe = new Thread(() =>
+                        {
+                            while (Volatile.Read(ref done) == 0)
+                            {
+                                try
+                                {
+                                    // Must NEVER pass: either hC is still writing (locked) or hC synced
+                                    // and bumped the secondary version (staleView invalidated).
+                                    AtomicSafetyHandle.CheckReadAndThrow(staleView);
+                                    probeErr = new InvalidOperationException("staleView passed CheckReadAndThrow before secondary version bump propagated!");
+                                    return;
+                                }
+                                catch (InvalidOperationException) { }
+                            }
+                        });
+                        Exception errC = null;
+                        var tC = new Thread(() =>
+                        {
+                            try
+                            {
+                                barrier.SignalAndWait();
+                                hC.Complete();
+                            }
+                            catch (Exception ex) { errC = ex; }
+                        });
+                        tProbe.Start();
+                        tC.Start();
+                        barrier.SignalAndWait();
+                        hA.Complete();
+                        Assert.True(tC.Join(TimeSpan.FromSeconds(10)), "Concurrent Complete(hC) deadlocked");
+                        Volatile.Write(ref done, 1);
+                        Assert.True(tProbe.Join(TimeSpan.FromSeconds(10)));
+                        Assert.Null(errC);
+                        Assert.Null(probeErr);
+
+                        // Primary handle is valid after hC completes; stale secondary view must throw.
+                        AtomicSafetyHandle.CheckReadAndThrow(container.m_Safety);
+                        Assert.ThrowsAny<Exception>(() => AtomicSafetyHandle.CheckReadAndThrow(staleView));
+                    }
+                    finally
+                    {
+                        container.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                dummy.Dispose();
+            }
+        }
+
+        /// <summary>Verifies concurrent scheduling on a shared dependency chain always publishes
+        /// ChainId/ChainDepth before registering safety uses so conflicting schedules are never missed.</summary>
+        [Fact]
+        public void ConcurrentScheduleOnSharedDependencyChainAlwaysDetectsConflicts()
+        {
+            var a = new NativeArray<int>(4, Allocator.TempJob);
+            var outBuf = new NativeArray<int>(4, Allocator.TempJob);
+            try
+            {
+                using var barrier = new Barrier(2);
+                for (int iter = 0; iter < 150; iter++)
+                {
+                    var h0 = new AddJob { Data = a, Amount = 1 }.Schedule();
+                    var h1 = new AddJob { Data = a, Amount = 1 }.Schedule(h0);
+                    var h2 = new AddJob { Data = a, Amount = 1 }.Schedule(h1);
+                    var h3 = new AddJob { Data = a, Amount = 1 }.Schedule(h2);
+
+                    bool conflictCaught = false;
+                    Exception errConflictThread = null;
+                    JobHandle rogue = default;
+                    var tConflict = new Thread(() =>
+                    {
+                        try
+                        {
+                            barrier.SignalAndWait();
+                            // Must ALWAYS conflict with h3 (and/or reader B) since h0 is an ancestor, not h3.
+                            rogue = new AddJob { Data = a, Amount = 1 }.Schedule(h0);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            conflictCaught = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            errConflictThread = ex;
+                        }
+                    });
+                    tConflict.Start();
+                    barrier.SignalAndWait();
+                    var hRead = new ReadOnlyCheckJob { Data = a, Out = outBuf }.Schedule(h3);
+                    Assert.True(tConflict.Join(TimeSpan.FromSeconds(10)));
+                    hRead.Complete();
+                    rogue.Complete();
+
+                    Assert.Null(errConflictThread);
+                    Assert.True(conflictCaught, $"Iteration {iter}: conflicting schedule off ancestor h0 was not rejected!");
+                }
+            }
+            finally
+            {
+                a.Dispose();
+                outBuf.Dispose();
+            }
+        }
     }
 }

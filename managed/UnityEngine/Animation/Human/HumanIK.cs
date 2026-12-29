@@ -273,8 +273,9 @@ namespace Unbound.Runtime.Humanoid
         }
 
         /// <summary>The end of the IK step: the twists spread over the limbs and the human skeleton
-        /// pose written into the avatar's skeleton pose (unmapped nodes keep the avatar's T-pose, node 0
-        /// the avatar root's transform, the hips relative to their avatar parent).</summary>
+        /// pose written into the avatar's skeleton pose (callers pre-initialize <paramref name="avatarPose"/>
+        /// from <see cref="AvatarConstant.AvatarSkeletonPose"/> so unmapped nodes keep the avatar's T-pose;
+        /// node 0 gets the avatar root's transform and the hips are written relative to their avatar parent).</summary>
         /// <param name="local">Input: the human skeleton pose, local (node 0 the world body root).</param>
         /// <param name="humanWs">Workspace: the twist-solved copy of <paramref name="local"/>.</param>
         /// <param name="twistWs">Workspace: the twist fix's globals.</param>
@@ -889,20 +890,6 @@ namespace Unbound.Runtime.Humanoid
             float p = f * f * 0.31772992f + (f * 0.6822701f + 1f);
             float pow2 = BitConverter.Int32BitsToSingle(((int)fl << 23) + ExponentOne);
             return pow2 * p;
-        }
-
-        /// <summary>The fields a full human pose copy takes: root, look-at, goals, body, finger and
-        /// translation DoFs.</summary>
-        static void CopyPoseFields(HumanPose dst, HumanPose src)
-        {
-            dst.RootX = src.RootX;
-            dst.LookAtPosition = src.LookAtPosition;
-            dst.LookAtWeight = src.LookAtWeight;
-            Array.Copy(src.Goals, dst.Goals, dst.Goals.Length);
-            Array.Copy(src.DoF, dst.DoF, dst.DoF.Length);
-            Array.Copy(src.LeftHand.DoF, dst.LeftHand.DoF, dst.LeftHand.DoF.Length);
-            Array.Copy(src.RightHand.DoF, dst.RightHand.DoF, dst.RightHand.DoF.Length);
-            Array.Copy(src.TDoF, dst.TDoF, dst.TDoF.Length);
         }
     }
 }

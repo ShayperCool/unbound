@@ -547,8 +547,8 @@ namespace Unbound.Runtime.Jobs
                 if (depCount == 0) return default;
                 if (depCount == 1) return dependencies[0].Handle;
                 var combined = RentRecord("CombineDependencies", null);
-                combined.ChainId = Interlocked.Increment(ref s_NextChainId);
                 combined.ChainDepth = 0;
+                combined.ChainId = Interlocked.Increment(ref s_NextChainId);
                 for (int i = 0; i < depCount; i++) combined.Dependencies.Add(dependencies[i]);
                 dependencies.Clear();
                 try
@@ -637,13 +637,13 @@ namespace Unbound.Runtime.Jobs
             parent.Dependencies.Add(dependency);
             if (dependency.ChainId != 0 && Interlocked.Exchange(ref dependency.ChainContinued, 1) == 0)
             {
-                parent.ChainId = dependency.ChainId;
                 parent.ChainDepth = dependency.ChainDepth + 1;
+                parent.ChainId = dependency.ChainId;
             }
             else
             {
-                parent.ChainId = Interlocked.Increment(ref s_NextChainId);
                 parent.ChainDepth = 0;
+                parent.ChainId = Interlocked.Increment(ref s_NextChainId);
             }
         }
 
@@ -655,12 +655,14 @@ namespace Unbound.Runtime.Jobs
         [ThreadStatic] static IntPtr[] t_MainRangesPool;
         [ThreadStatic] static int t_MainRangesPoolCount;
 
+        static bool UseMainThreadRangesPool => PlayerLoopDriver.MainThreadId >= 0 && PlayerLoopDriver.IsMainThread;
+
         static JobRanges* RentRanges(int n)
         {
             if (n <= PooledRangesMaxJobs)
             {
                 IntPtr ptr = IntPtr.Zero;
-                if (PlayerLoopDriver.IsMainThread && t_MainRangesPoolCount > 0)
+                if (UseMainThreadRangesPool && t_MainRangesPoolCount > 0)
                 {
                     ptr = t_MainRangesPool[--t_MainRangesPoolCount];
                 }
@@ -688,7 +690,7 @@ namespace Unbound.Runtime.Jobs
             if (ranges == null) return;
             if (ranges->NumJobs <= PooledRangesMaxJobs)
             {
-                if (PlayerLoopDriver.IsMainThread)
+                if (UseMainThreadRangesPool)
                 {
                     var local = t_MainRangesPool ??= new IntPtr[PooledRangesMaxCount];
                     if (t_MainRangesPoolCount < PooledRangesMaxCount)
@@ -934,18 +936,22 @@ namespace Unbound.Runtime.Jobs
                     for (int ni = 0; ni < layout.NullOnSchedule.Count; ni++)
                         *(IntPtr*)(record.Data + layout.NullOnSchedule[ni]) = IntPtr.Zero;
 
+                    // Assign dependency edges and chain identity BEFORE Safety.CheckAndRegisterJob
+                    // publishes `record` under Safety.s_Lock so concurrent readers always observe
+                    // finalized ChainDepth/ChainId values.
+                    if (activeDependency != null) AddDependency(record, activeDependency);
+                    else
+                    {
+                        record.ChainDepth = 0;
+                        record.ChainId = Interlocked.Increment(ref s_NextChainId);
+                    }
+
                     // Validate container conflicts, patch job copies, and register uses in one lock acquisition.
                     if (handles.Count > 0 || layout.Unchecked.Count > 0)
                     {
                         var error = Safety.CheckAndRegisterJob(record, record.Data, handles, layout.Unchecked, reflection.Name, activeDependency);
                         if (error != null)
                             throw new InvalidOperationException(error);
-                    }
-                    if (activeDependency != null) AddDependency(record, activeDependency);
-                    else
-                    {
-                        record.ChainId = Interlocked.Increment(ref s_NextChainId);
-                        record.ChainDepth = 0;
                     }
 
                     // Register [DeallocateOnJobCompletion] once per container (checked or unchecked).
@@ -1502,107 +1508,155 @@ namespace Unbound.Runtime.Jobs
                     }
                 }
 
-                if (Trace.JobsOn)
+                int unpublished = batch.Count;
+                try
                 {
-                    for (int i = batch.Count - 1; i >= 0; i--)
-                        Trace.Jobs($"synced {batch[i].Name} #{batch[i].Id}");
-                }
-
-                Safety.JobsSyncedBatch(batch);
-
-                lock (s_RecordsLock)
-                {
-                    for (int i = 0; i < batch.Count; i++)
-                        RemoveRecordLocked(batch[i].Id);
-                }
-
-                // Batch-return pooled ranges (lock-free on main thread, one lock elsewhere).
-                bool isMain = PlayerLoopDriver.IsMainThread;
-                IntPtr[] localRanges = isMain ? (t_MainRangesPool ??= new IntPtr[PooledRangesMaxCount]) : null;
-                bool anyOverflow = false;
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    var ranges = batch[i].Ranges;
-                    if (ranges == null) continue;
-                    if (ranges->NumJobs <= PooledRangesMaxJobs)
+                    if (Trace.JobsOn)
                     {
-                        if (isMain && t_MainRangesPoolCount < PooledRangesMaxCount)
-                        {
-                            batch[i].Ranges = null;
-                            localRanges[t_MainRangesPoolCount++] = (IntPtr)ranges;
-                            continue;
-                        }
-                        anyOverflow = true;
+                        for (int i = batch.Count - 1; i >= 0; i--)
+                            Trace.Jobs($"synced {batch[i].Name} #{batch[i].Id}");
                     }
-                    else
-                    {
-                        batch[i].Ranges = null;
-                        NativeMemory.Free(ranges);
-                    }
-                }
-                if (anyOverflow)
-                {
-                    lock (s_RangesPoolLock)
+
+                    Safety.JobsSyncedBatch(batch);
+
+                    lock (s_RecordsLock)
                     {
                         for (int i = 0; i < batch.Count; i++)
+                            RemoveRecordLocked(batch[i].Id);
+                    }
+
+                    // Batch-return pooled ranges (lock-free on main thread, one lock elsewhere).
+                    bool isMain = UseMainThreadRangesPool;
+                    IntPtr[] localRanges = isMain ? (t_MainRangesPool ??= new IntPtr[PooledRangesMaxCount]) : null;
+                    bool anyOverflow = false;
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        var ranges = batch[i].Ranges;
+                        if (ranges == null) continue;
+                        if (ranges->NumJobs <= PooledRangesMaxJobs)
                         {
-                            var ranges = batch[i].Ranges;
-                            if (ranges == null) continue;
+                            if (isMain && t_MainRangesPoolCount < PooledRangesMaxCount)
+                            {
+                                batch[i].Ranges = null;
+                                localRanges[t_MainRangesPoolCount++] = (IntPtr)ranges;
+                                continue;
+                            }
+                            anyOverflow = true;
+                        }
+                        else
+                        {
                             batch[i].Ranges = null;
-                            if (ranges->NumJobs <= PooledRangesMaxJobs && s_RangesPoolCount < PooledRangesMaxCount)
-                                s_RangesPool[s_RangesPoolCount++] = (IntPtr)ranges;
-                            else
-                                NativeMemory.Free(ranges);
+                            NativeMemory.Free(ranges);
                         }
                     }
-                }
-
-                int transformCount = 0;
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    var rec = batch[i];
-                    rec.BufferRangePatchData = IntPtr.Zero;
-                    if (rec.Transform)
+                    if (anyOverflow)
                     {
-                        transformCount++;
-                        if (rec.AdditionalData != IntPtr.Zero)
-                            TransformAccessArrayData.ReleaseJobData(rec.AdditionalData);
-                    }
-                    rec.AdditionalData = IntPtr.Zero;
-                }
-                if (transformCount > 0) Interlocked.Add(ref s_PendingTransformJobs, -transformCount);
-
-                // Remove any rare BeforeStart entries and finalize sync state + release s_Records refs.
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    var rec = batch[i];
-                    bool removedFromBeforeStart = false;
-                    if (Volatile.Read(ref rec.InBeforeStart))
-                    {
-                        lock (s_BeforeStartLock)
+                        lock (s_RangesPoolLock)
                         {
-                            if (rec.InBeforeStart)
+                            for (int i = 0; i < batch.Count; i++)
                             {
-                                s_BeforeStart.Remove(rec);
-                                rec.InBeforeStart = false;
-                                removedFromBeforeStart = true;
+                                var ranges = batch[i].Ranges;
+                                if (ranges == null) continue;
+                                batch[i].Ranges = null;
+                                if (ranges->NumJobs <= PooledRangesMaxJobs && s_RangesPoolCount < PooledRangesMaxCount)
+                                    s_RangesPool[s_RangesPoolCount++] = (IntPtr)ranges;
+                                else
+                                    NativeMemory.Free(ranges);
                             }
                         }
                     }
-                    Volatile.Write(ref rec.m_SyncState, 2);
-                    if (removedFromBeforeStart) ReleaseRecordRef(rec);
-                    ReleaseRecordRef(rec);
-                }
 
-                // Wait for any dependency claimed concurrently by another thread.
-                for (int i = 0; i < waitList.Count; i++)
-                {
-                    var w = waitList[i];
-                    if (Volatile.Read(ref w.m_SyncState) == 1)
+                    int transformCount = 0;
+                    for (int i = 0; i < batch.Count; i++)
                     {
-                        var spin = default(SpinWait);
-                        while (Volatile.Read(ref w.m_SyncState) == 1) spin.SpinOnce();
+                        var rec = batch[i];
+                        rec.BufferRangePatchData = IntPtr.Zero;
+                        if (rec.Transform)
+                        {
+                            transformCount++;
+                            if (rec.AdditionalData != IntPtr.Zero)
+                                TransformAccessArrayData.ReleaseJobData(rec.AdditionalData);
+                        }
+                        rec.AdditionalData = IntPtr.Zero;
                     }
+                    if (transformCount > 0) Interlocked.Add(ref s_PendingTransformJobs, -transformCount);
+
+                    // Remove any rare BeforeStart entries before publishing sync completion.
+                    for (int i = 0; i < batch.Count; i++)
+                    {
+                        var rec = batch[i];
+                        if (Volatile.Read(ref rec.InBeforeStart))
+                        {
+                            bool removedFromBeforeStart = false;
+                            lock (s_BeforeStartLock)
+                            {
+                                if (rec.InBeforeStart)
+                                {
+                                    s_BeforeStart.Remove(rec);
+                                    rec.InBeforeStart = false;
+                                    removedFromBeforeStart = true;
+                                }
+                            }
+                            if (removedFromBeforeStart) ReleaseRecordRef(rec);
+                        }
+                    }
+
+                    if (waitList.Count == 0)
+                    {
+                        // No dependencies were claimed concurrently by other threads: publish
+                        // dependencies before dependents in one pass.
+                        for (int i = unpublished - 1; i >= 0; i--)
+                            Volatile.Write(ref batch[i].m_SyncState, 2);
+                        unpublished = 0;
+                    }
+                    else
+                    {
+                        // Publish each record in `batch` only once all of its direct dependencies
+                        // have reached m_SyncState == 2. Publishing minimal records immediately
+                        // avoids AB-BA deadlocks across concurrent diamond DAG completions while
+                        // guaranteeing no record becomes visible as synced while any dependency
+                        // is still unsynced.
+                        var spin = default(SpinWait);
+                        while (unpublished > 0)
+                        {
+                            bool progressed = false;
+                            for (int i = unpublished - 1; i >= 0; i--)
+                            {
+                                var rec = batch[i];
+                                var deps = rec.Dependencies;
+                                bool ready = true;
+                                for (int d = 0; d < deps.Count; d++)
+                                {
+                                    if (Volatile.Read(ref deps[d].m_SyncState) != 2)
+                                    {
+                                        ready = false;
+                                        break;
+                                    }
+                                }
+                                if (ready)
+                                {
+                                    Volatile.Write(ref rec.m_SyncState, 2);
+                                    unpublished--;
+                                    if (i != unpublished)
+                                    {
+                                        batch[i] = batch[unpublished];
+                                        batch[unpublished] = rec;
+                                    }
+                                    progressed = true;
+                                }
+                            }
+                            if (!progressed) spin.SpinOnce();
+                        }
+                    }
+                }
+                finally
+                {
+                    // Ensure no record stays stuck in m_SyncState == 1 if an exception occurred,
+                    // and release the s_Records reference held for every claimed batch entry.
+                    for (int i = 0; i < unpublished; i++)
+                        Volatile.Write(ref batch[i].m_SyncState, 2);
+                    for (int i = 0; i < batch.Count; i++)
+                        ReleaseRecordRef(batch[i]);
                 }
             }
             finally

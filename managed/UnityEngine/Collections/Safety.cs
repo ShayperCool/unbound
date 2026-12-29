@@ -925,6 +925,8 @@ namespace Unbound.Runtime
             if (job.Nodes.Count == 0 && job.Shadows.Count == 0) return;
             lock (s_Lock)
             {
+                // Propagate shadow secondary-version bumps before UpdateBits unlocks lock-free readers.
+                if (job.Shadows.Count > 0) ReleaseShadowsLocked(job);
                 var nodes = job.Nodes;
                 for (int n = 0; n < nodes.Count; n++)
                 {
@@ -956,17 +958,27 @@ namespace Unbound.Runtime
                     if (changed && !node.Released) UpdateBits(node);
                 }
                 nodes.Clear();
-                ReleaseShadowsLocked(job);
             }
         }
 
         /// <summary>Batched release of safety state for a synced dependency graph under one
-        /// <see cref="s_Lock"/> acquisition. Every job in <paramref name="jobs"/> must already have
-        /// <c>m_SyncState != 0</c>.</summary>
+        /// <see cref="s_Lock"/> acquisition. Only jobs belonging to <paramref name="jobs"/> are
+        /// cleared, so another thread's concurrently syncing job (<c>m_SyncState == 1</c>) keeps
+        /// its safety locks until it runs its own shadow propagation and release.</summary>
         internal static void JobsSyncedBatch(List<Jobs.JobRecord> jobs)
         {
             lock (s_Lock)
             {
+                long syncStamp = ++s_DepVisitStamp;
+                // Pass 1: mark every job in this batch and propagate shadow version bumps before
+                // UpdateBits unlocks any container for lock-free access.
+                for (int j = 0; j < jobs.Count; j++)
+                {
+                    var job = jobs[j];
+                    job.DepVisitStamp = syncStamp;
+                    if (job.Shadows.Count > 0) ReleaseShadowsLocked(job);
+                }
+                // Pass 2: release only entries owned by jobs in this batch.
                 for (int j = 0; j < jobs.Count; j++)
                 {
                     var job = jobs[j];
@@ -975,14 +987,14 @@ namespace Unbound.Runtime
                     {
                         var node = nodes[n];
                         bool changed = false;
-                        if (node.Writer != null && Volatile.Read(ref node.Writer.m_SyncState) != 0)
+                        if (node.Writer != null && node.Writer.DepVisitStamp == syncStamp)
                         {
                             node.Writer = null;
                             node.WriterField = null;
                             node.WriterVerifiedBy = null;
                             changed = true;
                         }
-                        else if (node.WriterVerifiedBy != null && Volatile.Read(ref node.WriterVerifiedBy.m_SyncState) != 0)
+                        else if (node.WriterVerifiedBy != null && node.WriterVerifiedBy.DepVisitStamp == syncStamp)
                         {
                             node.WriterVerifiedBy = null;
                         }
@@ -994,7 +1006,7 @@ namespace Unbound.Runtime
                             for (int i = 0; i < rc; i++)
                             {
                                 var entry = readers[i];
-                                if (Volatile.Read(ref entry.Job.m_SyncState) == 0)
+                                if (entry.Job.DepVisitStamp != syncStamp)
                                 {
                                     if (write != i) readers[write] = entry;
                                     write++;
@@ -1009,7 +1021,6 @@ namespace Unbound.Runtime
                         if (changed && !node.Released) UpdateBits(node);
                     }
                     nodes.Clear();
-                    if (job.Shadows.Count > 0) ReleaseShadowsLocked(job);
                 }
             }
         }
@@ -1173,6 +1184,7 @@ namespace Unbound.Runtime
             lock (s_Lock)
             {
                 node = RealNode(handle);
+                word = Volatile.Read(ref *(int*)handle.versionNode);
                 if (node == null || (handle.version & VersionMask) != (word & VersionMask)) throw Deallocated(handle);
                 if (node.ExternalWriter && operation == Dispose) throw ExternalWriteError();
                 writerName = node.Writer?.Name;
