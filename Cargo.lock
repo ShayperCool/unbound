@@ -6441,6 +6441,7 @@ dependencies = [
  "unbound-bundle",
  "unbound-compat",
  "unbound-graphics",
+ "unbound-mobile-runtime",
  "unbound-plugin-api",
  "unbound-project",
  "unbound-shaders",

@@ -58,7 +58,8 @@ use crate::pack::shaders::{
 use crate::pack::streaming::collect_additional_streaming_assets_rel;
 use crate::pack::textures::{
     DESKTOP_TEXTURE_META_POLICY, encode_hdr_subresources_rgba16f, flatten_imported_subresources,
-    hdr_encoding_tag, is_all_subresources_opaque, is_valid_utex_cache_file, parse_texture_meta,
+    hdr_encoding_tag, is_all_subresources_opaque, is_valid_utex_cache_file,
+    orient_subresource_for_block_compression, parse_texture_meta,
 };
 use crate::pack::{
     ESSENTIAL_PROJECT_SETTINGS_FILES, is_editor_path, is_excluded_player_assembly,
@@ -4073,21 +4074,16 @@ fn bake_desktop_textures_inner(
                         } else {
                             (BlockFormat::Bc1, UtexFormat::Bc1)
                         };
-                        let flip_cube = dim == UtexDimension::Cube;
                         let mut out_subs = Vec::with_capacity(flat_subs.len());
                         for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                            let compressed = if flip_cube && mh > 1 {
-                                let mut flipped = slice_data.to_vec();
-                                let row = flipped.len() / mh as usize;
-                                unbound_assets::texture::flip_rows(&mut flipped, row);
-                                unbound_assets::texture::compress_bcn_level(
-                                    &flipped, mw, mh, block_fmt,
-                                )?
-                            } else {
-                                unbound_assets::texture::compress_bcn_level(
-                                    slice_data, mw, mh, block_fmt,
-                                )?
-                            };
+                            let oriented =
+                                orient_subresource_for_block_compression(dim, mh, slice_data);
+                            let compressed = unbound_assets::texture::compress_bcn_level(
+                                oriented.as_ref(),
+                                mw,
+                                mh,
+                                block_fmt,
+                            )?;
                             out_subs.push((mw, mh, compressed));
                         }
                         (utex_fmt, out_subs)

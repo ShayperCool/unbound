@@ -900,7 +900,7 @@ fn handle_texture_pixels(request: &str) -> Result<String> {
             utex.layer_count
         );
     };
-    let (format_code, pixels) = if utex.format.is_hdr() {
+    let (format_code, mut pixels) = if utex.format.is_hdr() {
         (
             2,
             unbound_bundle::utex::decode_to_rgba32f(utex.format, mip.width, mip.height, &mip.data)?,
@@ -911,6 +911,12 @@ fn handle_texture_pixels(request: &str) -> Result<String> {
             unbound_bundle::utex::decode_to_rgba8(utex.format, mip.width, mip.height, &mip.data)?,
         )
     };
+    unbound_mobile_runtime::assets::orient_decoded_utex_subresource_cpu_bottom_up(
+        utex.dimension,
+        utex.format,
+        mip.height,
+        &mut pixels,
+    );
     Ok(json!({
         "width": mip.width.max(1),
         "height": mip.height.max(1),

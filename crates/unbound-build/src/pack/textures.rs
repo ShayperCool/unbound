@@ -74,6 +74,25 @@ pub(crate) fn encode_hdr_subresources_rgba16f(
     Ok((encoded, total_bytes))
 }
 
+/// Returns slice bytes oriented for GPU block compression: 2D, array, and volume slices stay in
+/// Unity's bottom-up row order, whereas cubemap faces (`UtexDimension::Cube`, `height > 1`) are
+/// flipped from bottom-up CPU order (`import_cubemap`) to top-down D3D/Vulkan/Metal cubemap face
+/// order so hardware `texCUBE` sampling matches Unity across Android, iOS, and Desktop packs.
+pub(crate) fn orient_subresource_for_block_compression<'a>(
+    dim: UtexDimension,
+    height: u32,
+    slice_data: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if dim == UtexDimension::Cube && height > 1 {
+        let mut flipped = slice_data.to_vec();
+        let row = flipped.len() / height as usize;
+        unbound_assets::texture::flip_rows(&mut flipped, row);
+        std::borrow::Cow::Owned(flipped)
+    } else {
+        std::borrow::Cow::Borrowed(slice_data)
+    }
+}
+
 /// Flattens an [`unbound_assets::texture::ImportedTexture`] into the `.utex` v3 subresource order
 /// `(dimension, layer_count, mip_count, Vec<(width, height, level_idx, slice_bytes)>)`.
 ///
@@ -619,5 +638,50 @@ mod tests {
         assert!((jsp.pixels_per_unit - 50.0).abs() < 1e-3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orient_subresource_for_block_compression_flips_only_cubemap_faces() {
+        // 2x2 RGBA8 (row 0 = blue, row 1 = red).
+        let rgba8 = vec![
+            0, 0, 255, 255, 0, 0, 255, 255, // y=0
+            255, 0, 0, 255, 255, 0, 0, 255, // y=1
+        ];
+        let rgba8_flipped = vec![
+            255, 0, 0, 255, 255, 0, 0, 255, // y=0
+            0, 0, 255, 255, 0, 0, 255, 255, // y=1
+        ];
+        let cube_out = orient_subresource_for_block_compression(UtexDimension::Cube, 2, &rgba8);
+        assert!(matches!(cube_out, std::borrow::Cow::Owned(_)));
+        assert_eq!(cube_out.as_ref(), rgba8_flipped.as_slice());
+
+        // 2x2 RGBA32F (16 bpp) flips cleanly by row stride.
+        let mut rgba32f = Vec::with_capacity(2 * 2 * 16);
+        for v in [1.0f32, 1.0, 4.0, 4.0] {
+            for c in [v, 0.0, 0.0, 1.0] {
+                rgba32f.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let cube_hdr = orient_subresource_for_block_compression(UtexDimension::Cube, 2, &rgba32f);
+        assert!(matches!(cube_hdr, std::borrow::Cow::Owned(_)));
+        let top_r = f32::from_le_bytes(cube_hdr[0..4].try_into().unwrap());
+        let bot_r = f32::from_le_bytes(cube_hdr[2 * 16..2 * 16 + 4].try_into().unwrap());
+        assert_eq!(top_r, 4.0);
+        assert_eq!(bot_r, 1.0);
+
+        // Controls: 2D, 2DArray, 3D, and 1x1 cube mip borrow unchanged without copying.
+        for (dim, h) in [
+            (UtexDimension::Tex2D, 2),
+            (UtexDimension::Tex2DArray, 2),
+            (UtexDimension::Tex3D, 2),
+            (UtexDimension::Cube, 1),
+        ] {
+            let out = orient_subresource_for_block_compression(dim, h, &rgba8);
+            assert!(
+                matches!(out, std::borrow::Cow::Borrowed(_)),
+                "dim={dim:?} h={h} must borrow unchanged"
+            );
+            assert_eq!(out.as_ref(), rgba8.as_slice());
+        }
     }
 }

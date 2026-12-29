@@ -1385,9 +1385,27 @@ fn prepare_imported_android_texture(
         };
         let is_cube = is_cubemap_meta && w == h;
         let (dim, layers, data) = if is_cube {
-            let mut buf = Vec::with_capacity(face_bytes.len().saturating_mul(6));
+            // Raw decoded pixels and generated mips are bottom-up; GPU cubemap faces are top-down.
+            let mut face_top_down = face_bytes;
+            let mut offset = 0usize;
+            for level in 0..mips {
+                let mw = (w >> level).max(1) as usize;
+                let mh = (h >> level).max(1) as usize;
+                let len = mw * mh * 4;
+                if offset + len > face_top_down.len() {
+                    break;
+                }
+                if mh > 1 {
+                    unbound_mobile_runtime::assets::flip_rows_by_height(
+                        &mut face_top_down[offset..offset + len],
+                        mh,
+                    );
+                }
+                offset += len;
+            }
+            let mut buf = Vec::with_capacity(face_top_down.len().saturating_mul(6));
             for _ in 0..6 {
-                buf.extend_from_slice(&face_bytes);
+                buf.extend_from_slice(&face_top_down);
             }
             (4, 6, buf)
         } else {
@@ -1882,22 +1900,34 @@ pub unsafe extern "C" fn unbound_android_call(
                     let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
                     if let Some(sub) = utex.subresource(layer_opt.unwrap_or(0), mip_idx) {
                         if utex.format.is_hdr() {
-                            let f32s = unbound_bundle::utex::decode_to_rgba32f(
+                            let mut f32s = unbound_bundle::utex::decode_to_rgba32f(
                                 utex.format,
                                 sub.width,
                                 sub.height,
                                 &sub.data,
                             )
                             .ok()?;
+                            unbound_mobile_runtime::assets::orient_decoded_utex_subresource_cpu_bottom_up(
+                                utex.dimension,
+                                utex.format,
+                                sub.height,
+                                &mut f32s,
+                            );
                             Some((sub.width, sub.height, 2, f32s))
                         } else {
-                            let rgba8 = unbound_bundle::utex::decode_to_rgba8(
+                            let mut rgba8 = unbound_bundle::utex::decode_to_rgba8(
                                 utex.format,
                                 sub.width,
                                 sub.height,
                                 &sub.data,
                             )
                             .ok()?;
+                            unbound_mobile_runtime::assets::orient_decoded_utex_subresource_cpu_bottom_up(
+                                utex.dimension,
+                                utex.format,
+                                sub.height,
+                                &mut rgba8,
+                            );
                             Some((sub.width, sub.height, 0, rgba8))
                         }
                     } else if mip_idx > 0

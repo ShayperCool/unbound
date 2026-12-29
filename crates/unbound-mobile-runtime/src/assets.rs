@@ -19,11 +19,14 @@ pub fn resolve_unbound_path(data_dir: &Path, rel_path: &str) -> PathBuf {
     }
 }
 
-/// Flips RGBA8 pixel rows vertically in place (converting top-down image rows to Unity bottom-up
-/// texture coordinates).
-pub fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
-    let row_bytes = width * 4;
-    if row_bytes == 0 || height < 2 || data.len() < row_bytes * height {
+/// Flips pixel rows vertically in place given row count `height` and any fixed bytes-per-pixel
+/// (e.g. 4 for RGBA8, 16 for expanded RGBA32F).
+pub fn flip_rows_by_height(data: &mut [u8], height: usize) {
+    if height < 2 || data.is_empty() {
+        return;
+    }
+    let row_bytes = data.len() / height;
+    if row_bytes == 0 || row_bytes * height != data.len() {
         return;
     }
     for y in 0..(height / 2) {
@@ -31,6 +34,34 @@ pub fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
         let bot = (height - 1 - y) * row_bytes;
         let (left, right) = data.split_at_mut(bot);
         left[top..top + row_bytes].swap_with_slice(&mut right[..row_bytes]);
+    }
+}
+
+/// Flips RGBA8 pixel rows vertically in place (converting top-down image rows to Unity bottom-up
+/// texture coordinates).
+pub fn flip_rows_rgba8(data: &mut [u8], width: usize, height: usize) {
+    let row_bytes = width * 4;
+    if row_bytes == 0 || height < 2 || data.len() < row_bytes * height {
+        return;
+    }
+    flip_rows_by_height(&mut data[..row_bytes * height], height);
+}
+
+/// Ensures decoded `.utex` subresource pixels are in the importer's bottom-up `texture-pixels`
+/// row order (which `Cubemap.cs` flips to top-left for `Cubemap.GetPixels`): block-compressed
+/// cubemaps are stored top-down for direct GPU upload, so CPU readback flips them back to
+/// bottom-up, whereas 2D/array/volume and uncompressed cubemaps are already bottom-up.
+pub fn orient_decoded_utex_subresource_cpu_bottom_up(
+    dimension: unbound_bundle::utex::UtexDimension,
+    format: unbound_bundle::utex::UtexFormat,
+    height: u32,
+    data: &mut [u8],
+) {
+    if dimension == unbound_bundle::utex::UtexDimension::Cube
+        && format.is_compressed()
+        && height > 1
+    {
+        flip_rows_by_height(data, height as usize);
     }
 }
 
@@ -140,16 +171,25 @@ fn append_utex_mip(format: unbound_bundle::utex::UtexFormat, data: &[u8], buf: &
 ///
 /// - `Tex2D`, `Cube` (6 distinct faces), and `Tex2DArray`: layer-major, mip-minor.
 /// - `Tex3D`: mip-major, depth-slice-minor.
+/// - Uncompressed `Cube` faces are stored bottom-up in `.utex` (matching `import_cubemap` /
+///   `texture-pixels` order) and flipped in place to top-down GPU cubemap order on upload;
+///   block-compressed `Cube` faces are already oriented top-down at pack time.
 /// - `Rgba16F` and `R11G11B10F` expand to tightly packed `f32` RGBA (`16` bytes/texel) for
 ///   `texture_format::RGBA_HALF`, preserving unclamped HDR values `> 1.0`.
 pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i32, Vec<u8>) {
     let dimension = utex.dimension.unity_dimension();
     let layers = utex.layer_count.max(1) as i32;
     let mip_count = i32::from(utex.mip_count.max(1));
+    let flip_uncompressed_cube =
+        utex.dimension == unbound_bundle::utex::UtexDimension::Cube && !utex.format.is_compressed();
 
     let mut buf = Vec::with_capacity(packed_gpu_byte_len(utex.format, &utex.mips));
     for mip in &utex.mips {
+        let start = buf.len();
         append_utex_mip(utex.format, &mip.data, &mut buf);
+        if flip_uncompressed_cube && mip.height > 1 {
+            flip_rows_by_height(&mut buf[start..], mip.height as usize);
+        }
     }
     (dimension, layers, mip_count, buf)
 }
@@ -157,23 +197,34 @@ pub fn pack_utex_for_gpu(utex: &unbound_bundle::utex::UtexImage) -> (i32, i32, i
 /// Owned counterpart to [`pack_utex_for_gpu`] that avoids duplicating decoded texture pixel
 /// buffers in RAM during GPU upload:
 ///
-/// - Single-mip non-HDR `.utex` images move their backing `Vec<u8>` directly with zero copy.
-/// - Multi-mip and HDR `.utex` images drop each source mip buffer as it is packed/expanded into
-///   the contiguous GPU upload payload.
+/// - Single-mip non-HDR non-cubemap `.utex` images move their backing `Vec<u8>` directly with
+///   zero copy.
+/// - Multi-mip, HDR, and uncompressed cubemap `.utex` images drop each source mip buffer as it is
+///   packed/expanded (and, for uncompressed cubemaps, flipped in place to top-down GPU face order)
+///   into the contiguous GPU upload payload.
 pub fn pack_utex_into_gpu(mut utex: unbound_bundle::utex::UtexImage) -> (i32, i32, i32, Vec<u8>) {
     use unbound_bundle::utex::UtexFormat as U;
     let dimension = utex.dimension.unity_dimension();
     let layers = utex.layer_count.max(1) as i32;
     let mip_count = i32::from(utex.mip_count.max(1));
+    let flip_uncompressed_cube =
+        utex.dimension == unbound_bundle::utex::UtexDimension::Cube && !utex.format.is_compressed();
 
-    if utex.mips.len() == 1 && !matches!(utex.format, U::Rgba16F | U::R11G11B10F) {
+    if utex.mips.len() == 1
+        && !flip_uncompressed_cube
+        && !matches!(utex.format, U::Rgba16F | U::R11G11B10F)
+    {
         let data = utex.mips.pop().map_or_else(Vec::new, |m| m.data);
         return (dimension, layers, mip_count, data);
     }
 
     let mut buf = Vec::with_capacity(packed_gpu_byte_len(utex.format, &utex.mips));
     for mip in utex.mips {
+        let start = buf.len();
         append_utex_mip(utex.format, &mip.data, &mut buf);
+        if flip_uncompressed_cube && mip.height > 1 {
+            flip_rows_by_height(&mut buf[start..], mip.height as usize);
+        }
     }
     (dimension, layers, mip_count, buf)
 }
@@ -596,6 +647,225 @@ mod tests {
         assert_eq!(owned_cube, expected_cube);
         assert_eq!(owned_cube.0, 4); // Unity TextureDimension.Cube
         assert_eq!(owned_cube.1, 6);
+    }
+
+    #[test]
+    fn pack_utex_flips_uncompressed_cubemap_faces_and_cpu_readback_flips_compressed_cubemap_faces()
+    {
+        use unbound_bundle::utex::{UtexDimension, UtexFormat, encode_layered, f32_to_f16};
+
+        // 1) Multi-mip uncompressed RGBA8 cubemap (4x4 + 2x2 per face) stored bottom-up in `.utex`.
+        // Bottom row (y=0 in bottom-up) is blue; top row (y=h-1 in bottom-up) is red.
+        let mut rgba_subs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(12);
+        for face in 0u8..6 {
+            for size in [4u32, 2u32] {
+                let mut buf = Vec::with_capacity((size * size * 4) as usize);
+                for y in 0..size {
+                    let color = if y < size / 2 {
+                        [face * 20, 10, 240, 255] // lower half (bottom-up y=0..h/2)
+                    } else {
+                        [240, face * 20, 10, 255] // upper half (bottom-up y=h/2..h)
+                    };
+                    for _x in 0..size {
+                        buf.extend_from_slice(&color);
+                    }
+                }
+                rgba_subs.push((size, size, buf));
+            }
+        }
+        let encoded_cube = encode_layered(
+            UtexFormat::Rgba8,
+            true,
+            UtexDimension::Cube,
+            4,
+            4,
+            6,
+            2,
+            1,
+            1,
+            1,
+            1,
+            &rgba_subs,
+        )
+        .unwrap();
+        let decoded_cube = unbound_bundle::utex::decode(&encoded_cube).unwrap();
+        let (dim_ref, layers_ref, mips_ref, gpu_ref) = pack_utex_for_gpu(&decoded_cube);
+        let (dim_own, layers_own, mips_own, gpu_own) = pack_utex_into_gpu(decoded_cube);
+        assert_eq!((dim_ref, layers_ref, mips_ref), (4, 6, 2));
+        assert_eq!((dim_own, layers_own, mips_own), (4, 6, 2));
+        assert_eq!(gpu_ref, gpu_own);
+
+        let mut off = 0usize;
+        for face in 0u8..6 {
+            for size in [4usize, 2usize] {
+                let row_bytes = size * 4;
+                let mip_bytes = size * row_bytes;
+                let slice = &gpu_ref[off..off + mip_bytes];
+                // After flipping bottom-up -> top-down for GPU cubemap sampling:
+                // GPU row 0 must be the upper half (red), GPU last row must be the lower half (blue).
+                assert_eq!(
+                    &slice[0..4],
+                    &[240, face * 20, 10, 255],
+                    "face {face} {size}x{size} GPU top row should be upper-hemisphere red"
+                );
+                assert_eq!(
+                    &slice[(size - 1) * row_bytes..(size - 1) * row_bytes + 4],
+                    &[face * 20, 10, 240, 255],
+                    "face {face} {size}x{size} GPU bottom row should be lower-hemisphere blue"
+                );
+                off += mip_bytes;
+            }
+        }
+        assert_eq!(off, gpu_ref.len());
+
+        // 2) HDR RGBA16F cubemap (2x2 per face) also flips top-down on GPU upload after f16->f32 expansion.
+        let mut hdr_subs: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(6);
+        for face in 0u32..6 {
+            let mut m0 = Vec::with_capacity(2 * 2 * 8);
+            // y=0 (bottom-up lower row): 0.25, y=1 (bottom-up upper row): 4.0 + face
+            for y in 0..2 {
+                let r = if y == 0 { 0.25f32 } else { 4.0 + face as f32 };
+                for _x in 0..2 {
+                    for c in [r, 0.5, 1.0, 1.0] {
+                        m0.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+                    }
+                }
+            }
+            hdr_subs.push((2, 2, m0));
+        }
+        let encoded_hdr_cube = encode_layered(
+            UtexFormat::Rgba16F,
+            false,
+            UtexDimension::Cube,
+            2,
+            2,
+            6,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &hdr_subs,
+        )
+        .unwrap();
+        let decoded_hdr_cube = unbound_bundle::utex::decode(&encoded_hdr_cube).unwrap();
+        let (_, _, _, hdr_gpu_ref) = pack_utex_for_gpu(&decoded_hdr_cube);
+        let (_, _, _, hdr_gpu_own) = pack_utex_into_gpu(decoded_hdr_cube);
+        assert_eq!(hdr_gpu_ref, hdr_gpu_own);
+        let hdr_face_stride = 2 * 2 * 16;
+        for face in 0..6 {
+            let foff = face * hdr_face_stride;
+            let top_r = f32::from_le_bytes(hdr_gpu_ref[foff..foff + 4].try_into().unwrap());
+            let bot_r = f32::from_le_bytes(
+                hdr_gpu_ref[foff + 2 * 16..foff + 2 * 16 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(
+                (top_r - (4.0 + face as f32)).abs() < 1e-2,
+                "HDR face {face} GPU top_r={top_r}"
+            );
+            assert!(
+                (bot_r - 0.25).abs() < 1e-2,
+                "HDR face {face} GPU bot_r={bot_r}"
+            );
+        }
+
+        // 3) Control: 2D uncompressed RGBA8 texture must NOT be flipped.
+        let mut tex2d = Vec::with_capacity(2 * 2 * 4);
+        tex2d.extend_from_slice(&[10, 20, 240, 255, 10, 20, 240, 255]); // y=0
+        tex2d.extend_from_slice(&[240, 20, 10, 255, 240, 20, 10, 255]); // y=1
+        let encoded_2d = encode_layered(
+            UtexFormat::Rgba8,
+            true,
+            UtexDimension::Tex2D,
+            2,
+            2,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &[(2, 2, tex2d.clone())],
+        )
+        .unwrap();
+        let decoded_2d = unbound_bundle::utex::decode(&encoded_2d).unwrap();
+        assert_eq!(pack_utex_for_gpu(&decoded_2d).3, tex2d);
+        assert_eq!(pack_utex_into_gpu(decoded_2d).3, tex2d);
+
+        // 4) Control: block-compressed cubemap payload bytes are already top-down and must NOT be flipped on GPU upload.
+        let comp_subs: Vec<(u32, u32, Vec<u8>)> = (0u8..6)
+            .map(|face| (4, 4, vec![face, 1, 2, 3, 4, 5, 6, 7]))
+            .collect();
+        let encoded_comp = encode_layered(
+            UtexFormat::Etc2Rgb8,
+            true,
+            UtexDimension::Cube,
+            4,
+            4,
+            6,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &comp_subs,
+        )
+        .unwrap();
+        let decoded_comp = unbound_bundle::utex::decode(&encoded_comp).unwrap();
+        let expected_comp: Vec<u8> = comp_subs
+            .iter()
+            .flat_map(|(_, _, d)| d.iter().copied())
+            .collect();
+        assert_eq!(pack_utex_for_gpu(&decoded_comp).3, expected_comp);
+        assert_eq!(pack_utex_into_gpu(decoded_comp).3, expected_comp);
+
+        // 5) CPU readback helper flips ONLY block-compressed cubemap subresources back to bottom-up.
+        let top_down_2x2 = vec![
+            240, 0, 0, 255, 240, 0, 0, 255, // row 0 (top)
+            0, 0, 240, 255, 0, 0, 240, 255, // row 1 (bottom)
+        ];
+        let bottom_up_2x2 = vec![
+            0, 0, 240, 255, 0, 0, 240, 255, // row 0 (bottom)
+            240, 0, 0, 255, 240, 0, 0, 255, // row 1 (top)
+        ];
+        let mut etc_cube = top_down_2x2.clone();
+        orient_decoded_utex_subresource_cpu_bottom_up(
+            UtexDimension::Cube,
+            UtexFormat::Etc2Rgb8,
+            2,
+            &mut etc_cube,
+        );
+        assert_eq!(etc_cube, bottom_up_2x2);
+
+        let mut astc_cube = top_down_2x2.clone();
+        orient_decoded_utex_subresource_cpu_bottom_up(
+            UtexDimension::Cube,
+            UtexFormat::Astc4x4,
+            2,
+            &mut astc_cube,
+        );
+        assert_eq!(astc_cube, bottom_up_2x2);
+
+        // Uncompressed cubemap and compressed 2D control remain untouched.
+        let mut raw_cube = bottom_up_2x2.clone();
+        orient_decoded_utex_subresource_cpu_bottom_up(
+            UtexDimension::Cube,
+            UtexFormat::Rgba8,
+            2,
+            &mut raw_cube,
+        );
+        assert_eq!(raw_cube, bottom_up_2x2);
+
+        let mut etc_2d = bottom_up_2x2.clone();
+        orient_decoded_utex_subresource_cpu_bottom_up(
+            UtexDimension::Tex2D,
+            UtexFormat::Etc2Rgb8,
+            2,
+            &mut etc_2d,
+        );
+        assert_eq!(etc_2d, bottom_up_2x2);
     }
 
     #[test]

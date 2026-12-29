@@ -2211,7 +2211,7 @@ impl StandalonePack {
             let sub = utex
                 .subresource(layer, mip)
                 .context("texture-pixels: subresource out of range")?;
-            let (fmt, data) = if utex.format.is_hdr() {
+            let (fmt, mut data) = if utex.format.is_hdr() {
                 (
                     2,
                     unbound_bundle::utex::decode_to_rgba32f(
@@ -2232,6 +2232,13 @@ impl StandalonePack {
                     )?,
                 )
             };
+            if utex.dimension == unbound_bundle::utex::UtexDimension::Cube
+                && utex.format.is_compressed()
+                && sub.height > 1
+            {
+                let row = data.len() / sub.height as usize;
+                unbound_assets::texture::flip_rows(&mut data, row);
+            }
             return Ok(json!({
                 "width": sub.width,
                 "height": sub.height,

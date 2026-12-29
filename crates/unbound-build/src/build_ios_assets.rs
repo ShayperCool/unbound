@@ -19,7 +19,9 @@ use crate::pack::models::{
 use crate::pack::shaders::{
     compact_shaderlab_header, merge_precompiled_shader_headers, synthesize_shadergraph_header,
 };
-use crate::pack::textures::{flatten_imported_subresources, hdr_encoding_tag};
+use crate::pack::textures::{
+    flatten_imported_subresources, hdr_encoding_tag, orient_subresource_for_block_compression,
+};
 use crate::pack::{ESSENTIAL_PROJECT_SETTINGS_FILES, parse_meta_guid};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -32,7 +34,7 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 8;
+const IOS_UTEX_CACHE_VERSION: u32 = 9;
 const IOS_UMESH_CACHE_VERSION: u32 = 7;
 const IOS_UDOC_CACHE_VERSION: u32 = 7;
 
@@ -3095,8 +3097,9 @@ fn pack_single_texture_output(
             } else {
                 slice_data
             };
+            let oriented = orient_subresource_for_block_compression(dimension, mh, rgba_slice);
             let blocks = unbound_assets::texture::compress_astc_rgba(
-                rgba_slice,
+                oriented.as_ref(),
                 mw,
                 mh,
                 astc_block_side,
@@ -4274,6 +4277,183 @@ mod tests {
             decoded_vol.subresource(1, 0).unwrap().data
         );
         assert!(decoded_vol.subresource(0, 2).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_single_texture_orients_ios_cubemap_faces_top_down_for_astc_and_preserves_controls() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_cubemap_orient_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out");
+        fs::create_dir_all(&tex_out).unwrap();
+
+        // 2:1 LatLong PNG (64x32 -> 16x16 cubemap faces >= 8x8 so ASTC triggers):
+        // upper hemisphere (top half of PNG) = bright red, lower hemisphere = bright blue.
+        let mut latlong = image::RgbaImage::new(64, 32);
+        for y in 0..32 {
+            let px = if y < 16 {
+                image::Rgba([240, 20, 20, 255])
+            } else {
+                image::Rgba([20, 20, 240, 255])
+            };
+            for x in 0..64 {
+                latlong.put_pixel(x, y, px);
+            }
+        }
+        let cube_path = dir.join("EnvLatLong.png");
+        latlong.save(&cube_path).unwrap();
+
+        let cube_astc_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+        let cube_raw_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  isReadable: 1\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+        let tex2d_path = dir.join("Control2D.png");
+        let mut tex2d = image::RgbaImage::new(16, 16);
+        for y in 0..16 {
+            let px = if y < 8 {
+                image::Rgba([240, 20, 20, 255])
+            } else {
+                image::Rgba([20, 20, 240, 255])
+            };
+            for x in 0..16 {
+                tex2d.put_pixel(x, y, px);
+            }
+        }
+        tex2d.save(&tex2d_path).unwrap();
+        let tex2d_meta = unbound_yaml::parse_meta_value(
+            "fileFormatVersion: 2\nguid: 20000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  textureShape: 1\n  enableMipMap: 0\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        let mut index = PackedIosAssetIndex::default();
+        let mut summary = IosAssetPackSummary::default();
+        pack_single_texture(
+            &cube_path,
+            "20000000000000000000000000000001",
+            &cube_astc_meta,
+            IosTexturePackContext::default(),
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        pack_single_texture(
+            &cube_path,
+            "20000000000000000000000000000002",
+            &cube_raw_meta,
+            IosTexturePackContext::default(),
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+        pack_single_texture(
+            &tex2d_path,
+            "20000000000000000000000000000003",
+            &tex2d_meta,
+            IosTexturePackContext::default(),
+            &tex_out,
+            None,
+            &mut index,
+            &mut summary,
+        )
+        .unwrap();
+
+        // 1) ASTC cubemap: side faces (+X=0, -X=1, +Z=4, -Z=5) must be stored top-down for GPU
+        //    sampling (row 0 = red upper hemisphere, last row = blue lower hemisphere) across mips.
+        let astc_cube = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("20000000000000000000000000000001.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(astc_cube.dimension, UtexDimension::Cube);
+        assert!(astc_cube.format.is_compressed());
+        for face in [0u32, 1, 4, 5] {
+            for mip in [0u16, 1] {
+                let sub = astc_cube.subresource(face, mip).unwrap();
+                let rgba = unbound_bundle::utex::decode_to_rgba8(
+                    astc_cube.format,
+                    sub.width,
+                    sub.height,
+                    &sub.data,
+                )
+                .unwrap();
+                let w = sub.width as usize;
+                let h = sub.height as usize;
+                let top_px = &rgba[(w / 2) * 4..(w / 2) * 4 + 4];
+                let bot_off = ((h - 1) * w + (w / 2)) * 4;
+                let bot_px = &rgba[bot_off..bot_off + 4];
+                assert!(
+                    top_px[0] > 180 && top_px[2] < 80,
+                    "iOS ASTC face {face} mip {mip} row 0 must be red upper hemisphere, got {top_px:?}"
+                );
+                assert!(
+                    bot_px[2] > 180 && bot_px[0] < 80,
+                    "iOS ASTC face {face} mip {mip} last row must be blue lower hemisphere, got {bot_px:?}"
+                );
+            }
+        }
+
+        // 2) Readable uncompressed cubemap: `.utex` stays bottom-up for CPU GetPixels
+        //    (row 0 = blue lower hemisphere, last row = red upper hemisphere); GPU upload flips it.
+        let raw_cube = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("20000000000000000000000000000002.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw_cube.dimension, UtexDimension::Cube);
+        assert_eq!(raw_cube.format, UtexFormat::Rgba8);
+        let raw_f0 = raw_cube.subresource(0, 0).unwrap();
+        let w = raw_f0.width as usize;
+        let h = raw_f0.height as usize;
+        let raw_row0 = &raw_f0.data[(w / 2) * 4..(w / 2) * 4 + 4];
+        let raw_last_off = ((h - 1) * w + (w / 2)) * 4;
+        let raw_last = &raw_f0.data[raw_last_off..raw_last_off + 4];
+        assert!(
+            raw_row0[2] > 180 && raw_row0[0] < 80,
+            "uncompressed iOS cubemap `.utex` row 0 must stay bottom-up blue, got {raw_row0:?}"
+        );
+        assert!(
+            raw_last[0] > 180 && raw_last[2] < 80,
+            "uncompressed iOS cubemap `.utex` last row must stay bottom-up red, got {raw_last:?}"
+        );
+
+        // 3) Control: 2D ASTC texture stays bottom-up (row 0 = blue, last row = red).
+        let ctrl_2d = unbound_bundle::utex::decode(
+            &fs::read(tex_out.join("20000000000000000000000000000003.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ctrl_2d.dimension, UtexDimension::Tex2D);
+        assert!(ctrl_2d.format.is_compressed());
+        let sub_2d = ctrl_2d.subresource(0, 0).unwrap();
+        let rgba_2d = unbound_bundle::utex::decode_to_rgba8(
+            ctrl_2d.format,
+            sub_2d.width,
+            sub_2d.height,
+            &sub_2d.data,
+        )
+        .unwrap();
+        let w2 = sub_2d.width as usize;
+        let h2 = sub_2d.height as usize;
+        let r0_2d = &rgba_2d[(w2 / 2) * 4..(w2 / 2) * 4 + 4];
+        let rl_2d_off = ((h2 - 1) * w2 + (w2 / 2)) * 4;
+        let rl_2d = &rgba_2d[rl_2d_off..rl_2d_off + 4];
+        assert!(
+            r0_2d[2] > 180 && r0_2d[0] < 80,
+            "iOS 2D ASTC control row 0 must remain bottom-up blue, got {r0_2d:?}"
+        );
+        assert!(
+            rl_2d[0] > 180 && rl_2d[2] < 80,
+            "iOS 2D ASTC control last row must remain bottom-up red, got {rl_2d:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

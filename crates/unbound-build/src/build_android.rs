@@ -34,7 +34,8 @@ use crate::pack::streaming::{
 };
 use crate::pack::textures::{
     ANDROID_TEXTURE_META_POLICY, encode_hdr_subresources_rgba16f, flatten_imported_subresources,
-    hdr_encoding_tag, is_all_subresources_opaque, parse_texture_meta,
+    hdr_encoding_tag, is_all_subresources_opaque, orient_subresource_for_block_compression,
+    parse_texture_meta,
 };
 use crate::pack::{
     ESSENTIAL_PROJECT_SETTINGS_FILES, is_editor_path, is_excluded_player_assembly,
@@ -6629,18 +6630,21 @@ fn build_android_2d_mip_chain(
 }
 
 /// Block-compresses every subresource slice (full mip chain / cube faces / array layers) into the
-/// selected Android `.utex` block format. Returns `None` if any subresource fails compression.
+/// selected Android `.utex` block format, orienting cubemap faces top-down before block encoding.
+/// Returns `None` if any subresource fails compression.
 fn encode_android_block_subresources<'a>(
     fmt: unbound_bundle::utex::UtexFormat,
+    dim: unbound_bundle::utex::UtexDimension,
     subs: impl ExactSizeIterator<Item = (u32, u32, &'a [u8])>,
     compression_quality: i32,
     astc_channel: u8,
 ) -> Option<Vec<(u32, u32, Vec<u8>)>> {
     let mut out = Vec::with_capacity(subs.len());
     for (mw, mh, slice_data) in subs {
+        let oriented = orient_subresource_for_block_compression(dim, mh, slice_data);
         let blocks = compress_android_block_slice_channel(
             fmt,
-            slice_data,
+            oriented.as_ref(),
             mw,
             mh,
             compression_quality,
@@ -6758,8 +6762,8 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 26;
-    const SKIP_MARKER: &[u8] = b"v26-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 27;
+    const SKIP_MARKER: &[u8] = b"v27-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
@@ -6933,8 +6937,10 @@ pub fn compress_android_textures_incremental(
                 && let Some(out_subs) = flat_subs
                     .iter()
                     .map(|&(mw, mh, _level_idx, slice_data)| {
+                        let oriented =
+                            orient_subresource_for_block_compression(dim, mh, slice_data);
                         unbound_assets::texture::compress_astc_hdr_rgba_f32(
-                            slice_data,
+                            oriented.as_ref(),
                             mw,
                             mh,
                             hdr_fmt.block_dim(),
@@ -7043,6 +7049,7 @@ pub fn compress_android_textures_incremental(
             let encoded_blocks = target_fmt.and_then(|fmt| {
                 encode_android_block_subresources(
                     fmt,
+                    dim,
                     flat_subs.iter().map(|&(mw, mh, _, data)| (mw, mh, data)),
                     job.meta.settings.compression_quality,
                     astc_channel,
@@ -7478,6 +7485,7 @@ pub fn compress_android_textures_incremental(
                     });
                     encode_android_block_subresources(
                         fmt,
+                        UtexDimension::Tex2D,
                         mips.iter()
                             .map(|m| (m.width.max(1), m.height.max(1), m.data.as_slice())),
                         job.meta.settings.compression_quality,
@@ -7525,6 +7533,7 @@ pub fn compress_android_textures_incremental(
                     });
                     encode_android_block_subresources(
                         fmt,
+                        UtexDimension::Tex2D,
                         mips.iter()
                             .map(|m| (m.width.max(1), m.height.max(1), m.data.as_slice())),
                         job.meta.settings.compression_quality,
@@ -11948,6 +11957,330 @@ mod tests {
         assert_ne!(s3["assets/Assets/Big.png.utex"], utex_1);
         let s4 = run_tex(AndroidTextureCompression::Etc2, false);
         assert_ne!(s4["assets/Assets/Big.png.utex"], utex_1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_textures_orients_cubemap_faces_top_down_and_preserves_controls() {
+        use unbound_bundle::utex::{UtexDimension, UtexFormat};
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_cubemap_orient_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        // 2:1 LatLong PNG (64x32 -> 16x16 cubemap faces): upper hemisphere red, lower hemisphere blue.
+        let mut latlong = image::RgbaImage::new(64, 32);
+        for y in 0..32 {
+            let c = if y < 16 {
+                image::Rgba([240, 20, 20, 255])
+            } else {
+                image::Rgba([20, 20, 240, 255])
+            };
+            for x in 0..64 {
+                latlong.put_pixel(x, y, c);
+            }
+        }
+        let cube_comp = root.join("Assets/EnvComp.png");
+        let cube_raw = root.join("Assets/EnvRaw.png");
+        latlong.save(&cube_comp).unwrap();
+        latlong.save(&cube_raw).unwrap();
+
+        // 2:1 LatLong HDR EXR (32x16 -> 8x8 cubemap faces) with explicit ASTC_HDR_4x4 override.
+        // `encode_rgba_f32(..., true)` writes top-down rows directly to OpenEXR:
+        // upper hemisphere (y=0..8) = [4.0, 0.25, 0.25, 1.0], lower hemisphere = [0.25, 0.25, 4.0, 1.0].
+        let mut exr_px = Vec::with_capacity(32 * 16 * 4);
+        for y in 0..16 {
+            let c = if y < 8 {
+                [4.0f32, 0.25, 0.25, 1.0]
+            } else {
+                [0.25f32, 0.25, 4.0, 1.0]
+            };
+            for _x in 0..32 {
+                exr_px.extend_from_slice(&c);
+            }
+        }
+        let exr_bytes = unbound_assets::image_io::encode_rgba_f32(32, 16, &exr_px, true).unwrap();
+        let cube_hdr = root.join("Assets/EnvHdr.exr");
+        fs::write(&cube_hdr, &exr_bytes).unwrap();
+
+        // 2D control (16x16 PNG: top half red, bottom half blue).
+        let mut ctrl = image::RgbaImage::new(16, 16);
+        for y in 0..16 {
+            let c = if y < 8 {
+                image::Rgba([240, 20, 20, 255])
+            } else {
+                image::Rgba([20, 20, 240, 255])
+            };
+            for x in 0..16 {
+                ctrl.put_pixel(x, y, c);
+            }
+        }
+        let ctrl_2d = root.join("Assets/Ctrl2D.png");
+        ctrl.save(&ctrl_2d).unwrap();
+
+        fs::write(
+            root.join("Assets/EnvComp.png.meta"),
+            "fileFormatVersion: 2\nguid: 30000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/EnvRaw.png.meta"),
+            "fileFormatVersion: 2\nguid: 30000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  isReadable: 1\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/EnvHdr.exr.meta"),
+            "fileFormatVersion: 2\nguid: 30000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  sRGBTexture: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    textureFormat: 66\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Ctrl2D.png.meta"),
+            "fileFormatVersion: 2\nguid: 30000000000000000000000000000004\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 1\n  enableMipMap: 0\n  sRGBTexture: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let make_entry = |guid: &str,
+                          name: &str,
+                          srgb: bool,
+                          readable: bool,
+                          is_cubemap: bool,
+                          mipmaps: bool| {
+            PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: format!("Assets/{name}"),
+                pack_path: format!("assets/Assets/{name}"),
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: Some(PackedTextureMeta {
+                    srgb,
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 1,
+                    aniso_level: 1,
+                    readable,
+                    alpha_is_transparency: false,
+                    is_cubemap,
+                    mipmaps,
+                    usage_mode: 0,
+                    ignore_mipmap_limit: false,
+                    sprites: Vec::new(),
+                    secondary_textures: Vec::new(),
+                }),
+            }
+        };
+
+        for (mode, expected_fmt) in [
+            (AndroidTextureCompression::Etc2, UtexFormat::Etc2Rgb8),
+            (AndroidTextureCompression::Astc4x4, UtexFormat::Astc4x4),
+        ] {
+            let mut packed_assets = vec![
+                "assets/Assets/EnvComp.png".to_string(),
+                "assets/Assets/EnvRaw.png".to_string(),
+                "assets/Assets/EnvHdr.exr".to_string(),
+                "assets/Assets/Ctrl2D.png".to_string(),
+            ];
+            let mut asset_index = vec![
+                make_entry(
+                    "30000000000000000000000000000001",
+                    "EnvComp.png",
+                    true,
+                    false,
+                    true,
+                    true,
+                ),
+                make_entry(
+                    "30000000000000000000000000000002",
+                    "EnvRaw.png",
+                    true,
+                    true,
+                    true,
+                    true,
+                ),
+                make_entry(
+                    "30000000000000000000000000000003",
+                    "EnvHdr.exr",
+                    false,
+                    false,
+                    true,
+                    true,
+                ),
+                make_entry(
+                    "30000000000000000000000000000004",
+                    "Ctrl2D.png",
+                    true,
+                    false,
+                    false,
+                    false,
+                ),
+            ];
+            let mut sources = BTreeMap::new();
+            sources.insert("assets/Assets/EnvComp.png".into(), cube_comp.clone());
+            sources.insert("assets/Assets/EnvRaw.png".into(), cube_raw.clone());
+            sources.insert("assets/Assets/EnvHdr.exr".into(), cube_hdr.clone());
+            sources.insert("assets/Assets/Ctrl2D.png".into(), ctrl_2d.clone());
+
+            compress_android_textures_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+                mode,
+            )
+            .unwrap();
+
+            // 1) Compressed LDR cubemap (ETC2 / ASTC): top-down on every side face across mips.
+            let comp_utex = unbound_bundle::utex::decode(
+                &fs::read(&sources["assets/Assets/EnvComp.png.utex"]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(comp_utex.dimension, UtexDimension::Cube);
+            assert_eq!(comp_utex.format, expected_fmt);
+            for face in [0u32, 1, 4, 5] {
+                for mip in [0u16, 1] {
+                    let sub = comp_utex.subresource(face, mip).unwrap();
+                    let rgba = unbound_bundle::utex::decode_to_rgba8(
+                        comp_utex.format,
+                        sub.width,
+                        sub.height,
+                        &sub.data,
+                    )
+                    .unwrap();
+                    let w = sub.width as usize;
+                    let h = sub.height as usize;
+                    let top = &rgba[(w / 2) * 4..(w / 2) * 4 + 4];
+                    let bot_off = ((h - 1) * w + (w / 2)) * 4;
+                    let bot = &rgba[bot_off..bot_off + 4];
+                    assert!(
+                        top[0] > 180 && top[2] < 80,
+                        "{mode:?} face {face} mip {mip} top row must be red upper hemisphere, got {top:?}"
+                    );
+                    assert!(
+                        bot[2] > 180 && bot[0] < 80,
+                        "{mode:?} face {face} mip {mip} bottom row must be blue lower hemisphere, got {bot:?}"
+                    );
+                }
+            }
+
+            // 2) Compressed ASTC_HDR cubemap: top-down on side faces (row 0 high-red, last row high-blue).
+            let hdr_utex = unbound_bundle::utex::decode(
+                &fs::read(&sources["assets/Assets/EnvHdr.exr.utex"]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(hdr_utex.dimension, UtexDimension::Cube);
+            assert_eq!(hdr_utex.format, UtexFormat::AstcHdr4x4);
+            for face in [0u32, 1, 4, 5] {
+                let sub = hdr_utex.subresource(face, 0).unwrap();
+                let f32_bytes = unbound_bundle::utex::decode_to_rgba32f(
+                    hdr_utex.format,
+                    sub.width,
+                    sub.height,
+                    &sub.data,
+                )
+                .unwrap();
+                let w = sub.width as usize;
+                let h = sub.height as usize;
+                let top_off = (w / 2) * 16;
+                let bot_off = ((h - 1) * w + (w / 2)) * 16;
+                let top_r = f32::from_le_bytes(f32_bytes[top_off..top_off + 4].try_into().unwrap());
+                let top_b =
+                    f32::from_le_bytes(f32_bytes[top_off + 8..top_off + 12].try_into().unwrap());
+                let bot_r = f32::from_le_bytes(f32_bytes[bot_off..bot_off + 4].try_into().unwrap());
+                let bot_b =
+                    f32::from_le_bytes(f32_bytes[bot_off + 8..bot_off + 12].try_into().unwrap());
+                assert!(
+                    top_r > 1.5 && top_b < 0.75 && top_r > top_b * 2.0,
+                    "{mode:?} HDR face {face} top row must be upper-hemisphere red radiance, got r={top_r} b={top_b}"
+                );
+                assert!(
+                    bot_b > 1.5 && bot_r < 0.75 && bot_b > bot_r * 2.0,
+                    "{mode:?} HDR face {face} bottom row must be lower-hemisphere blue radiance, got r={bot_r} b={bot_b}"
+                );
+            }
+
+            // 3) Uncompressed readable cubemap: `.utex` stays bottom-up for CPU GetPixels
+            //    (row 0 = blue, last row = red); mobile runtime flips it on GPU upload.
+            let raw_utex = unbound_bundle::utex::decode(
+                &fs::read(&sources["assets/Assets/EnvRaw.png.utex"]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(raw_utex.dimension, UtexDimension::Cube);
+            assert_eq!(raw_utex.format, UtexFormat::Rgba8);
+            let raw_f0 = raw_utex.subresource(0, 0).unwrap();
+            let rw = raw_f0.width as usize;
+            let rh = raw_f0.height as usize;
+            let r0 = &raw_f0.data[(rw / 2) * 4..(rw / 2) * 4 + 4];
+            let rl_off = ((rh - 1) * rw + (rw / 2)) * 4;
+            let rl = &raw_f0.data[rl_off..rl_off + 4];
+            assert!(
+                r0[2] > 180 && r0[0] < 80,
+                "{mode:?} uncompressed cubemap `.utex` row 0 must stay bottom-up blue, got {r0:?}"
+            );
+            assert!(
+                rl[0] > 180 && rl[2] < 80,
+                "{mode:?} uncompressed cubemap `.utex` last row must stay bottom-up red, got {rl:?}"
+            );
+
+            // 4) Control: 2D compressed texture stays bottom-up (row 0 = blue, last row = red).
+            let c2d_utex = unbound_bundle::utex::decode(
+                &fs::read(&sources["assets/Assets/Ctrl2D.png.utex"]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(c2d_utex.dimension, UtexDimension::Tex2D);
+            assert_eq!(c2d_utex.format, expected_fmt);
+            let sub2d = c2d_utex.subresource(0, 0).unwrap();
+            let rgba2d = unbound_bundle::utex::decode_to_rgba8(
+                c2d_utex.format,
+                sub2d.width,
+                sub2d.height,
+                &sub2d.data,
+            )
+            .unwrap();
+            let w2 = sub2d.width as usize;
+            let h2 = sub2d.height as usize;
+            let t0 = &rgba2d[(w2 / 2) * 4..(w2 / 2) * 4 + 4];
+            let tl_off = ((h2 - 1) * w2 + (w2 / 2)) * 4;
+            let tl = &rgba2d[tl_off..tl_off + 4];
+            assert!(
+                t0[2] > 180 && t0[0] < 80,
+                "{mode:?} 2D control row 0 must remain bottom-up blue, got {t0:?}"
+            );
+            assert!(
+                tl[0] > 180 && tl[2] < 80,
+                "{mode:?} 2D control last row must remain bottom-up red, got {tl:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
