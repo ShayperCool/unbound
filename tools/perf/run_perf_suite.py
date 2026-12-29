@@ -18,6 +18,7 @@ import argparse
 import datetime as dt
 import getpass
 import json
+import math
 import os
 import platform
 import re
@@ -25,6 +26,7 @@ import socket
 import statistics
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,13 @@ METRIC_SPECS: list[tuple[str, str, str | None, str, str]] = [
     ("shader_parse_and_lower_ms", "Shader parse & lower", "p50", "ms", "timing"),
     ("peak_rss_mb", "Peak RSS", None, "MiB", "memory"),
 ]
+
+REQUIRED_METRIC_KEYS: tuple[str, ...] = tuple(spec[0] for spec in METRIC_SPECS)
+_METRIC_FIELD_BY_KEY: dict[str, str | None] = {key: field for key, _, field, _, _ in METRIC_SPECS}
+
+COMPARISON_STATUS_COMPARED = "compared"
+COMPARISON_STATUS_MISSING_BASELINE = "missing_baseline"
+COMPARISON_STATUS_INCOMPLETE_METRICS = "incomplete_metrics"
 
 ZERO_ALLOC_TIMING_KEYS = (
     "draw_batch_parse_1k_us",
@@ -536,25 +545,95 @@ def run_tier2_benchmarks(
     return aggregate_bench_runs(samples)
 
 
-def extract_metric_value(metrics: dict[str, Any], key: str, field: str | None) -> float | None:
-    if key not in metrics:
+def _as_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def extract_metric_value(metrics: Any, key: str, field: str | None) -> float | None:
+    if not isinstance(metrics, dict) or key not in metrics:
         return None
     val = metrics[key]
     if field is None:
-        return float(val) if isinstance(val, (int, float)) else None
-    if isinstance(val, dict) and field in val and isinstance(val[field], (int, float)):
-        return float(val[field])
+        return _as_finite_float(val)
+    if isinstance(val, dict) and field in val:
+        return _as_finite_float(val[field])
     return None
 
 
+def find_missing_required_metrics(
+    metrics: Any,
+    required_metrics: Sequence[str] = REQUIRED_METRIC_KEYS,
+) -> list[str]:
+    """Return required metric keys that are absent or have non-numeric/non-finite values."""
+    missing: list[str] = []
+    for key in required_metrics:
+        field = _METRIC_FIELD_BY_KEY.get(key)
+        if extract_metric_value(metrics, key, field) is None:
+            missing.append(key)
+    return missing
+
+
 def compare_baselines(
-    baseline_doc: dict[str, Any],
+    baseline_doc: dict[str, Any] | None,
     current_doc: dict[str, Any],
     fail_on_timing_regression_pct: float | None = None,
+    required_metrics: Sequence[str] = REQUIRED_METRIC_KEYS,
+    requested_baseline: str | None = None,
 ) -> dict[str, Any]:
-    """Compare current metrics against a recorded baseline and classify regressions."""
-    base_metrics = baseline_doc.get("metrics", baseline_doc)
-    curr_metrics = current_doc.get("metrics", current_doc)
+    """Compare current metrics against a recorded baseline and classify regressions.
+
+    Explicitly distinguishes:
+      - ``"compared"``: baseline exists and all required metrics are present in both docs.
+      - ``"missing_baseline"``: baseline is absent, current metrics are complete (``passed=False``).
+      - ``"incomplete_metrics"``: one or more required metrics are missing/invalid in either doc,
+        or zero comparable rows were produced (``passed=False``).
+    """
+    curr_metrics = current_doc.get("metrics", current_doc) if isinstance(current_doc, dict) else {}
+    curr_hw = current_doc.get("hardware", {}) if isinstance(current_doc, dict) else {}
+    curr_profile = curr_hw.get("profile_id", "unknown") if isinstance(curr_hw, dict) else "unknown"
+    curr_version = curr_hw.get("version", "unknown") if isinstance(curr_hw, dict) else "unknown"
+    missing_current = find_missing_required_metrics(curr_metrics, required_metrics)
+
+    if baseline_doc is None:
+        if missing_current:
+            status = COMPARISON_STATUS_INCOMPLETE_METRICS
+            missing_baseline = list(required_metrics)
+            reason = (
+                f"No baseline found for {requested_baseline!r} (profile {curr_profile!r}) "
+                f"and current metrics are missing {len(missing_current)} required metric(s)."
+            )
+        else:
+            status = COMPARISON_STATUS_MISSING_BASELINE
+            missing_baseline = []
+            reason = (
+                f"No matching baseline found for {requested_baseline!r} "
+                f"(profile {curr_profile!r})."
+            )
+        return {
+            "status": status,
+            "passed": False,
+            "baseline_found": False,
+            "requested_baseline": requested_baseline,
+            "baseline_profile": None,
+            "baseline_version": None,
+            "current_profile": curr_profile,
+            "current_version": curr_version,
+            "rows": [],
+            "missing_baseline_metrics": missing_baseline,
+            "missing_current_metrics": missing_current,
+            "deterministic_failures": [],
+            "timing_failures": [],
+            "reason": reason,
+        }
+
+    base_metrics = baseline_doc.get("metrics", baseline_doc) if isinstance(baseline_doc, dict) else {}
+    base_hw = baseline_doc.get("hardware", {}) if isinstance(baseline_doc, dict) else {}
+    base_profile = base_hw.get("profile_id", "unknown") if isinstance(base_hw, dict) else "unknown"
+    base_version = base_hw.get("version", "unknown") if isinstance(base_hw, dict) else "unknown"
+    missing_baseline = find_missing_required_metrics(base_metrics, required_metrics)
 
     rows: list[dict[str, Any]] = []
     deterministic_failures: list[str] = []
@@ -571,16 +650,16 @@ def compare_baselines(
         else:
             delta_pct = ((curr_val - base_val) / base_val) * 100.0
 
-        status = "OK"
+        row_status = "OK"
         if kind == "timing" and fail_on_timing_regression_pct is not None and delta_pct > fail_on_timing_regression_pct:
-            status = "FAIL"
+            row_status = "FAIL"
             timing_failures.append(
                 f"{label}: +{delta_pct:.1f}% exceeds threshold +{fail_on_timing_regression_pct:.1f}%"
             )
         elif delta_pct > 15.0:
-            status = "WARN"
+            row_status = "WARN"
         elif delta_pct < -5.0:
-            status = "IMPROVED"
+            row_status = "IMPROVED"
 
         rows.append(
             {
@@ -590,56 +669,78 @@ def compare_baselines(
                 "baseline": round(base_val, 3),
                 "current": round(curr_val, 3),
                 "delta_pct": round(delta_pct, 2),
-                "status": status,
+                "status": row_status,
             }
         )
 
     # Deterministic allocation & VRAM checks (zero tolerance for regressions).
-    for key in ZERO_ALLOC_TIMING_KEYS:
-        curr_entry = curr_metrics.get(key)
-        base_entry = base_metrics.get(key)
-        if isinstance(curr_entry, dict) and isinstance(base_entry, dict):
-            curr_allocs = int(curr_entry.get("alloc_count", 0))
-            base_allocs = int(base_entry.get("alloc_count", 0))
-            if curr_allocs > base_allocs:
-                deterministic_failures.append(
-                    f"{key}.alloc_count regressed: {base_allocs} -> {curr_allocs}"
-                )
-
-    for key in TEXTURE_VRAM_KEYS:
-        curr_entry = curr_metrics.get(key)
-        base_entry = base_metrics.get(key)
-        if isinstance(curr_entry, dict):
-            if curr_entry.get("native_block_upload") is False:
-                deterministic_failures.append(f"{key}.native_block_upload became false")
-            if isinstance(base_entry, dict):
-                base_vram = int(base_entry.get("vram_bytes_1024", 0))
-                curr_vram = int(curr_entry.get("vram_bytes_1024", 0))
-                if base_vram > 0 and curr_vram > base_vram:
+    if isinstance(curr_metrics, dict) and isinstance(base_metrics, dict):
+        for key in ZERO_ALLOC_TIMING_KEYS:
+            curr_entry = curr_metrics.get(key)
+            base_entry = base_metrics.get(key)
+            if isinstance(curr_entry, dict) and isinstance(base_entry, dict):
+                curr_allocs = int(curr_entry.get("alloc_count", 0))
+                base_allocs = int(base_entry.get("alloc_count", 0))
+                if curr_allocs > base_allocs:
                     deterministic_failures.append(
-                        f"{key}.vram_bytes_1024 regressed: {base_vram} -> {curr_vram}"
+                        f"{key}.alloc_count regressed: {base_allocs} -> {curr_allocs}"
                     )
 
-    curr_udoc = curr_metrics.get("udoc_pack_and_read_1k_ms")
-    base_udoc = base_metrics.get("udoc_pack_and_read_1k_ms")
-    if isinstance(curr_udoc, dict) and isinstance(base_udoc, dict):
-        base_comp = int(base_udoc.get("compressed_bytes", 0))
-        curr_comp = int(curr_udoc.get("compressed_bytes", 0))
-        if base_comp > 0 and curr_comp > int(base_comp * 1.05):
-            deterministic_failures.append(
-                f"udoc_pack_and_read_1k_ms.compressed_bytes regressed >5%: {base_comp} -> {curr_comp}"
-            )
+        for key in TEXTURE_VRAM_KEYS:
+            curr_entry = curr_metrics.get(key)
+            base_entry = base_metrics.get(key)
+            if isinstance(curr_entry, dict):
+                if curr_entry.get("native_block_upload") is False:
+                    deterministic_failures.append(f"{key}.native_block_upload became false")
+                if isinstance(base_entry, dict):
+                    base_vram = int(base_entry.get("vram_bytes_1024", 0))
+                    curr_vram = int(curr_entry.get("vram_bytes_1024", 0))
+                    if base_vram > 0 and curr_vram > base_vram:
+                        deterministic_failures.append(
+                            f"{key}.vram_bytes_1024 regressed: {base_vram} -> {curr_vram}"
+                        )
 
-    passed = not deterministic_failures and not timing_failures
+        curr_udoc = curr_metrics.get("udoc_pack_and_read_1k_ms")
+        base_udoc = base_metrics.get("udoc_pack_and_read_1k_ms")
+        if isinstance(curr_udoc, dict) and isinstance(base_udoc, dict):
+            base_comp = int(base_udoc.get("compressed_bytes", 0))
+            curr_comp = int(curr_udoc.get("compressed_bytes", 0))
+            if base_comp > 0 and curr_comp > int(base_comp * 1.05):
+                deterministic_failures.append(
+                    f"udoc_pack_and_read_1k_ms.compressed_bytes regressed >5%: {base_comp} -> {curr_comp}"
+                )
+
+    if missing_baseline or missing_current or not rows:
+        status = COMPARISON_STATUS_INCOMPLETE_METRICS
+        passed = False
+        parts: list[str] = []
+        if missing_baseline:
+            parts.append(f"baseline missing {len(missing_baseline)} required metric(s)")
+        if missing_current:
+            parts.append(f"current missing {len(missing_current)} required metric(s)")
+        if not rows and not parts:
+            parts.append("no comparable metrics were found")
+        reason = "Incomplete metrics: " + "; ".join(parts) + "."
+    else:
+        status = COMPARISON_STATUS_COMPARED
+        passed = not deterministic_failures and not timing_failures
+        reason = None
+
     return {
+        "status": status,
         "passed": passed,
-        "baseline_profile": baseline_doc.get("hardware", {}).get("profile_id", "unknown"),
-        "baseline_version": baseline_doc.get("hardware", {}).get("version", "unknown"),
-        "current_profile": current_doc.get("hardware", {}).get("profile_id", "unknown"),
-        "current_version": current_doc.get("hardware", {}).get("version", "unknown"),
+        "baseline_found": True,
+        "requested_baseline": requested_baseline,
+        "baseline_profile": base_profile,
+        "baseline_version": base_version,
+        "current_profile": curr_profile,
+        "current_version": curr_version,
         "rows": rows,
+        "missing_baseline_metrics": missing_baseline,
+        "missing_current_metrics": missing_current,
         "deterministic_failures": deterministic_failures,
         "timing_failures": timing_failures,
+        "reason": reason,
     }
 
 
@@ -691,10 +792,19 @@ def render_standalone_markdown(
 
 def render_comparison_markdown(comparison: dict[str, Any], tier1: dict[str, Any] | None = None) -> str:
     lines: list[str] = []
-    lines.append(
-        f"### Performance comparison (`{comparison['current_profile']}` vs "
-        f"`{comparison['baseline_version']}/{comparison['baseline_profile']}`)"
-    )
+    if comparison.get("baseline_found", True) and comparison.get("baseline_profile"):
+        lines.append(
+            f"### Performance comparison (`{comparison['current_profile']}` vs "
+            f"`{comparison['baseline_version']}/{comparison['baseline_profile']}`)"
+        )
+    else:
+        lines.append(f"### Performance comparison (`{comparison['current_profile']}` — no baseline)")
+    lines.append("")
+    comp_status = comparison.get("status", COMPARISON_STATUS_COMPARED)
+    verdict = "PASS" if comparison.get("passed") else "FAIL"
+    lines.append(f"Comparison status: `{comp_status}` ({verdict})")
+    if comparison.get("reason"):
+        lines.append(f"> {comparison['reason']}")
     lines.append("")
     if tier1:
         gate_parts = [
@@ -704,13 +814,30 @@ def render_comparison_markdown(comparison: dict[str, Any], tier1: dict[str, Any]
         lines.append("Tier 1 gates: " + ", ".join(gate_parts))
         lines.append("")
 
-    lines.append("| Metric | Baseline | Current | Delta % | Status |")
-    lines.append("| --- | ---: | ---: | ---: | :---: |")
-    for row in comparison["rows"]:
-        sign = "+" if row["delta_pct"] > 0 else ""
+    if comparison["rows"]:
+        lines.append("| Metric | Baseline | Current | Delta % | Status |")
+        lines.append("| --- | ---: | ---: | ---: | :---: |")
+        for row in comparison["rows"]:
+            sign = "+" if row["delta_pct"] > 0 else ""
+            lines.append(
+                f"| {row['label']} | {_fmt_val(row['baseline'], row['unit'])} | "
+                f"{_fmt_val(row['current'], row['unit'])} | {sign}{row['delta_pct']:.1f}% | {row['status']} |"
+            )
+    else:
+        lines.append("No comparable metrics were evaluated.")
+
+    if comparison.get("missing_baseline_metrics"):
+        lines.append("")
         lines.append(
-            f"| {row['label']} | {_fmt_val(row['baseline'], row['unit'])} | "
-            f"{_fmt_val(row['current'], row['unit'])} | {sign}{row['delta_pct']:.1f}% | {row['status']} |"
+            "Missing baseline metrics: "
+            + ", ".join(f"`{k}`" for k in comparison["missing_baseline_metrics"])
+        )
+
+    if comparison.get("missing_current_metrics"):
+        lines.append("")
+        lines.append(
+            "Missing current metrics: "
+            + ", ".join(f"`{k}`" for k in comparison["missing_current_metrics"])
         )
 
     if comparison["deterministic_failures"]:
@@ -888,6 +1015,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Write anonymized baseline JSON to benchmarks/baselines/<VERSION>/<profile_id>.json")
     parser.add_argument("--compare-baseline", metavar="VERSION_OR_PATH", default=None,
                         help="Compare against baseline version (e.g. v6.0.7, latest) or JSON path")
+    baseline_policy = parser.add_mutually_exclusive_group()
+    baseline_policy.add_argument(
+        "--require-baseline",
+        action="store_true",
+        help="Fail with non-zero exit code if --compare-baseline cannot resolve a baseline.",
+    )
+    baseline_policy.add_argument(
+        "--allow-missing-baseline",
+        action="store_true",
+        help=(
+            "Allow exit code 0 when --compare-baseline latest finds no baseline for this profile "
+            "(still records comparison.status='missing_baseline' and warns; never bypasses "
+            "incomplete_metrics, explicit missing baselines, or Tier 1 failures)."
+        ),
+    )
     parser.add_argument("--fail-on-timing-regression", type=float, default=None, metavar="PCT",
                         help="Fail if median timing regresses by more than PCT percent")
     parser.add_argument("--render-release-notes", metavar="VERSION", default=None,
@@ -939,11 +1081,19 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 1
 
     if args.record_baseline:
+        missing_for_record = find_missing_required_metrics(metrics)
         if exit_code != 0:
             print(
                 "[FAIL] Refusing to record baseline because Tier 1 gates failed.",
                 file=sys.stderr,
             )
+        elif missing_for_record:
+            print(
+                "[FAIL] Refusing to record baseline because required metrics are missing: "
+                + ", ".join(missing_for_record),
+                file=sys.stderr,
+            )
+            exit_code = 1
         else:
             out_path = BASELINES_DIR / args.record_baseline / f"{hardware['profile_id']}.json"
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -954,23 +1104,72 @@ def main(argv: list[str] | None = None) -> int:
 
     markdown_text = ""
     if args.compare_baseline:
-        base_path = resolve_baseline_path(args.compare_baseline, hardware["profile_id"])
+        base_path = resolve_baseline_path(
+            args.compare_baseline,
+            hardware["profile_id"],
+            baselines_root=BASELINES_DIR,
+        )
         if base_path is None:
-            if args.compare_baseline != "latest":
+            comparison = compare_baselines(
+                None,
+                report,
+                fail_on_timing_regression_pct=args.fail_on_timing_regression,
+                requested_baseline=args.compare_baseline,
+            )
+            report["comparison"] = comparison
+            strict_missing = (
+                args.require_baseline
+                or args.compare_baseline != "latest"
+                or (
+                    (args.fail_on_timing_regression is not None or args.mode == "ci")
+                    and not args.allow_missing_baseline
+                )
+            )
+            if comparison["status"] == COMPARISON_STATUS_INCOMPLETE_METRICS:
+                exit_code = 1
                 print(
-                    f"[FAIL] Baseline not found for {args.compare_baseline!r} "
-                    f"(profile {hardware['profile_id']!r})",
+                    f"[FAIL] Performance comparison failed (status={comparison['status']}): "
+                    f"{comparison['reason']}",
                     file=sys.stderr,
                 )
-                return 1
+                note = (
+                    f"Comparison status: `{comparison['status']}` (FAIL). "
+                    f"Missing current metrics: "
+                    + ", ".join(f"`{k}`" for k in comparison["missing_current_metrics"])
+                    + "."
+                )
+            elif strict_missing:
+                exit_code = 1
+                print(
+                    f"[FAIL] Baseline not found for {args.compare_baseline!r} "
+                    f"(profile {hardware['profile_id']!r}); status={comparison['status']}.",
+                    file=sys.stderr,
+                )
+                note = (
+                    f"Comparison status: `{comparison['status']}` (FAIL — timing regression gate "
+                    f"could not be enforced; no baseline found for `{args.compare_baseline}` / "
+                    f"`{hardware['profile_id']}`)."
+                )
+            else:
+                warn_msg = (
+                    f"Performance comparison status={comparison['status']}: timing regression gate "
+                    f"NOT enforced (no baseline found for {args.compare_baseline!r} / "
+                    f"{hardware['profile_id']!r})."
+                )
+                print(f"[WARN] {warn_msg}", file=sys.stderr)
+                if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+                    print(f"::warning::{warn_msg}")
+                note = (
+                    f"> [!WARNING]\n"
+                    f"> Comparison status: `{comparison['status']}` — timing regression gate "
+                    f"**NOT enforced** (no baseline found for `{args.compare_baseline}` / "
+                    f"`{hardware['profile_id']}` yet; displaying current measurements)."
+                )
             markdown_text = render_standalone_markdown(
                 hardware["profile_id"],
                 metrics,
                 tier1=tier1,
-                note=(
-                    f"No matching baseline found for `{args.compare_baseline}` / "
-                    f"`{hardware['profile_id']}` yet; displaying current measurements."
-                ),
+                note=note,
             )
             sys.stdout.write(markdown_text)
         else:
@@ -979,11 +1178,16 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_doc,
                 report,
                 fail_on_timing_regression_pct=args.fail_on_timing_regression,
+                requested_baseline=args.compare_baseline,
             )
             report["comparison"] = comparison
             markdown_text = render_comparison_markdown(comparison, tier1=tier1)
             sys.stdout.write(markdown_text)
             if not comparison["passed"]:
+                print(
+                    f"[FAIL] Performance comparison failed (status={comparison['status']}).",
+                    file=sys.stderr,
+                )
                 exit_code = 1
     else:
         markdown_text = render_standalone_markdown(

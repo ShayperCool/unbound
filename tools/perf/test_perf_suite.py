@@ -206,11 +206,98 @@ class AggregationAndComparisonTests(unittest.TestCase):
         curr = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.05)
         comp = perf.compare_baselines(base, curr, fail_on_timing_regression_pct=20.0)
         self.assertTrue(comp["passed"])
+        self.assertEqual(comp["status"], "compared")
+        self.assertEqual(comp["missing_baseline_metrics"], [])
+        self.assertEqual(comp["missing_current_metrics"], [])
         self.assertEqual(comp["deterministic_failures"], [])
         self.assertEqual(comp["timing_failures"], [])
         md = perf.render_comparison_markdown(comp, tier1=curr["tier1_gates"])
         self.assertIn("| Metric | Baseline | Current | Delta % | Status |", md)
         self.assertIn("Draw batch parse (1k)", md)
+
+    def test_compare_fails_with_incomplete_metrics_on_empty_partial_or_invalid_docs(self):
+        full_base = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        empty_curr = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        empty_curr["metrics"] = {}
+
+        # Empty current metrics must never silently pass.
+        comp_empty_curr = perf.compare_baselines(
+            full_base, empty_curr, fail_on_timing_regression_pct=100.0
+        )
+        self.assertFalse(comp_empty_curr["passed"])
+        self.assertEqual(comp_empty_curr["status"], "incomplete_metrics")
+        self.assertEqual(comp_empty_curr["rows"], [])
+        self.assertEqual(comp_empty_curr["missing_baseline_metrics"], [])
+        self.assertEqual(
+            len(comp_empty_curr["missing_current_metrics"]),
+            len(perf.METRIC_SPECS),
+        )
+
+        # Both empty must fail as incomplete_metrics.
+        empty_base = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        empty_base["metrics"] = {}
+        comp_both_empty = perf.compare_baselines(
+            empty_base, empty_curr, fail_on_timing_regression_pct=100.0
+        )
+        self.assertFalse(comp_both_empty["passed"])
+        self.assertEqual(comp_both_empty["status"], "incomplete_metrics")
+        self.assertEqual(
+            len(comp_both_empty["missing_baseline_metrics"]),
+            len(perf.METRIC_SPECS),
+        )
+        self.assertEqual(
+            len(comp_both_empty["missing_current_metrics"]),
+            len(perf.METRIC_SPECS),
+        )
+
+        # Missing a single required metric fails while still reporting present regressions.
+        partial_curr = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.5)
+        del partial_curr["metrics"]["peak_rss_mb"]
+        comp_partial = perf.compare_baselines(
+            full_base, partial_curr, fail_on_timing_regression_pct=20.0
+        )
+        self.assertFalse(comp_partial["passed"])
+        self.assertEqual(comp_partial["status"], "incomplete_metrics")
+        self.assertEqual(comp_partial["missing_current_metrics"], ["peak_rss_mb"])
+        self.assertEqual(comp_partial["missing_baseline_metrics"], [])
+        self.assertTrue(len(comp_partial["timing_failures"]) > 0)
+        md = perf.render_comparison_markdown(comp_partial)
+        self.assertIn("incomplete_metrics", md)
+        self.assertIn("peak_rss_mb", md)
+
+        # Booleans and NaN/Inf must not be accepted as valid numeric metrics.
+        bad_curr = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        bad_curr["metrics"]["peak_rss_mb"] = True
+        bad_curr["metrics"]["draw_batch_parse_1k_us"]["p50"] = float("nan")
+        comp_bad = perf.compare_baselines(
+            full_base, bad_curr, fail_on_timing_regression_pct=100.0
+        )
+        self.assertFalse(comp_bad["passed"])
+        self.assertEqual(comp_bad["status"], "incomplete_metrics")
+        self.assertIn("peak_rss_mb", comp_bad["missing_current_metrics"])
+        self.assertIn("draw_batch_parse_1k_us", comp_bad["missing_current_metrics"])
+
+    def test_compare_missing_baseline_distinguishes_missing_baseline_vs_incomplete_metrics(self):
+        full_curr = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        comp_missing = perf.compare_baselines(None, full_curr, fail_on_timing_regression_pct=100.0)
+        self.assertFalse(comp_missing["passed"])
+        self.assertEqual(comp_missing["status"], "missing_baseline")
+        self.assertFalse(comp_missing["baseline_found"])
+        self.assertEqual(comp_missing["rows"], [])
+        self.assertEqual(comp_missing["missing_current_metrics"], [])
+
+        empty_curr = _sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)
+        empty_curr["metrics"] = {}
+        comp_missing_and_empty = perf.compare_baselines(
+            None, empty_curr, fail_on_timing_regression_pct=100.0
+        )
+        self.assertFalse(comp_missing_and_empty["passed"])
+        self.assertEqual(comp_missing_and_empty["status"], "incomplete_metrics")
+        self.assertFalse(comp_missing_and_empty["baseline_found"])
+        self.assertEqual(
+            len(comp_missing_and_empty["missing_current_metrics"]),
+            len(perf.METRIC_SPECS),
+        )
 
     def test_compare_fails_on_timing_regression_past_threshold(self):
         base = _sample_doc("v6.0.7", "linux-x86_64-rtx4060", scale=1.0)
@@ -302,6 +389,153 @@ class ReleaseNotesRenderingTests(unittest.TestCase):
 
             self.assertEqual(rc, 1)
             self.assertEqual(existing_file.read_text(encoding="utf-8"), sentinel)
+
+
+class MainBaselineGateTests(unittest.TestCase):
+    def _run_main_mocked(
+        self,
+        argv: list[str],
+        baselines_root: Path,
+        profile_id: str = "ci-linux-x86_64",
+        metrics: dict | None = None,
+        tier1_passed: bool = True,
+    ) -> tuple[int, dict | None, str | None]:
+        fake_hw = _sample_doc("v6.0.7", profile_id)["hardware"]
+        curr_metrics = _sample_metrics() if metrics is None else metrics
+        with tempfile.TemporaryDirectory() as out_tmp:
+            md_out = Path(out_tmp) / "perf-summary.md"
+            json_out = Path(out_tmp) / "perf-summary.json"
+            full_argv = [*argv, "--markdown-out", str(md_out), "--json-out", str(json_out)]
+            with (
+                mock.patch.object(perf, "BASELINES_DIR", baselines_root),
+                mock.patch.object(perf, "build_hardware_passport", return_value=fake_hw),
+                mock.patch.object(
+                    perf,
+                    "run_tier1_gates",
+                    return_value={
+                        "rust_perf_gates": {"passed": tier1_passed, "exit_code": 0 if tier1_passed else 1},
+                    },
+                ),
+                mock.patch.object(perf, "run_tier2_benchmarks", return_value=curr_metrics),
+            ):
+                rc = perf.main(full_argv)
+            json_doc = json.loads(json_out.read_text(encoding="utf-8")) if json_out.is_file() else None
+            md_text = md_out.read_text(encoding="utf-8") if md_out.is_file() else None
+            return rc, json_doc, md_text
+
+    def test_ci_missing_baseline_fails_strictly_by_default_and_writes_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, doc, md = self._run_main_mocked(
+                [
+                    "--mode",
+                    "ci",
+                    "--compare-baseline",
+                    "latest",
+                    "--fail-on-timing-regression",
+                    "100",
+                ],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIsNotNone(doc)
+            self.assertEqual(doc["comparison"]["status"], "missing_baseline")
+            self.assertFalse(doc["comparison"]["passed"])
+            self.assertFalse(doc["comparison"]["baseline_found"])
+            self.assertIsNotNone(md)
+            self.assertIn("missing_baseline", md)
+
+    def test_allow_missing_baseline_warns_on_complete_metrics_but_fails_on_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc_ok, doc_ok, md_ok = self._run_main_mocked(
+                [
+                    "--mode",
+                    "ci",
+                    "--compare-baseline",
+                    "latest",
+                    "--fail-on-timing-regression",
+                    "100",
+                    "--allow-missing-baseline",
+                ],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertIsNotNone(doc_ok)
+            self.assertEqual(doc_ok["comparison"]["status"], "missing_baseline")
+            self.assertFalse(doc_ok["comparison"]["passed"])
+            self.assertIsNotNone(md_ok)
+            self.assertIn("missing_baseline", md_ok)
+            self.assertIn("NOT enforced", md_ok)
+
+            # Empty current metrics must STILL fail even with --allow-missing-baseline.
+            rc_empty, doc_empty, md_empty = self._run_main_mocked(
+                [
+                    "--mode",
+                    "ci",
+                    "--compare-baseline",
+                    "latest",
+                    "--fail-on-timing-regression",
+                    "100",
+                    "--allow-missing-baseline",
+                ],
+                baselines_root=Path(tmp),
+                metrics={},
+            )
+            self.assertEqual(rc_empty, 1)
+            self.assertIsNotNone(doc_empty)
+            self.assertEqual(doc_empty["comparison"]["status"], "incomplete_metrics")
+            self.assertFalse(doc_empty["comparison"]["passed"])
+            self.assertEqual(
+                len(doc_empty["comparison"]["missing_current_metrics"]),
+                len(perf.METRIC_SPECS),
+            )
+            self.assertIsNotNone(md_empty)
+            self.assertIn("incomplete_metrics", md_empty)
+
+    def test_explicit_missing_baseline_and_require_baseline_fail_and_write_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Explicit version missing fails even if --allow-missing-baseline is passed.
+            rc_explicit, doc_explicit, md_explicit = self._run_main_mocked(
+                [
+                    "--mode",
+                    "local",
+                    "--compare-baseline",
+                    "v9.9.9",
+                    "--allow-missing-baseline",
+                ],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc_explicit, 1)
+            self.assertIsNotNone(doc_explicit)
+            self.assertEqual(doc_explicit["comparison"]["status"], "missing_baseline")
+            self.assertFalse(doc_explicit["comparison"]["passed"])
+            self.assertIsNotNone(md_explicit)
+            self.assertIn("missing_baseline", md_explicit)
+
+            # --require-baseline fails on local latest when no baseline exists.
+            rc_req, doc_req, _ = self._run_main_mocked(
+                [
+                    "--mode",
+                    "local",
+                    "--compare-baseline",
+                    "latest",
+                    "--require-baseline",
+                ],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc_req, 1)
+            self.assertIsNotNone(doc_req)
+            self.assertEqual(doc_req["comparison"]["status"], "missing_baseline")
+
+            # Conflicting flags are rejected by argument parser.
+            with self.assertRaises(SystemExit):
+                perf.parse_args(
+                    [
+                        "--compare-baseline",
+                        "latest",
+                        "--require-baseline",
+                        "--allow-missing-baseline",
+                    ]
+                )
 
 
 if __name__ == "__main__":
