@@ -44,6 +44,8 @@ namespace Unbound.Runtime.Jobs
         public readonly List<JobRecord> Dependencies = new List<JobRecord>(2);
         internal int RefCount;
         internal long DepVisitStamp;
+        /// Per-call deduplication stamp for <see cref="JobSystem.Combine"/> (owned by <c>s_RecordsLock</c>).
+        internal uint CombineVisitStamp;
         /// <summary>Linear dependency chain identity and 0-based position along that chain.
         /// At most one child extends a parent's chain (via <see cref="ChainContinued"/>), so
         /// two unsynced records sharing a non-zero <see cref="ChainId"/> are ordered iff
@@ -114,11 +116,18 @@ namespace Unbound.Runtime.Jobs
         static readonly object s_RecordPoolLock = new object();
         static readonly Stack<JobRecord> s_RecordPool = new Stack<JobRecord>(128);
         const int MaxPooledRecords = 8192;
+        const int CombineSmallThreshold = 64;
+        const int MaxPooledCombineRecords = 64;
+        static readonly object s_CombineRecordPoolLock = new object();
+        static readonly Stack<JobRecord> s_CombineRecordPool = new Stack<JobRecord>(16);
+        static uint s_CombineVisitStamp;
         static readonly List<JobRecord> s_ReclaimScratch = new List<JobRecord>();
         static int s_PendingTransformJobs;
         static long s_NextChainId;
         [ThreadStatic] static Stack<JobRecord> t_MainRecordPool;
+        [ThreadStatic] static Stack<JobRecord> t_MainCombineRecordPool;
         [ThreadStatic] static List<JobRecord> t_CombineScratch;
+        [ThreadStatic] static ulong[] t_CombineIdScratch;
         [ThreadStatic] static List<JobHandle> t_PendingTransforms;
         [ThreadStatic] static bool t_SyncingTransforms;
         [ThreadStatic] static bool t_RunningBeforeStart;
@@ -521,48 +530,81 @@ namespace Unbound.Runtime.Jobs
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static uint NextCombineStampLocked()
+        {
+            uint stamp = unchecked(++s_CombineVisitStamp);
+            if (stamp == 0)
+            {
+                var slots = s_Slots;
+                int limit = Math.Min(s_MaxSlotUsed, slots.Length);
+                for (int i = 0; i < limit; i++)
+                {
+                    var rec = slots[i];
+                    if (rec != null) rec.CombineVisitStamp = 0;
+                }
+                stamp = ++s_CombineVisitStamp;
+            }
+            return stamp;
+        }
+
+        internal static void SetCombineVisitStampForTests(uint stamp)
+        {
+            lock (s_RecordsLock) s_CombineVisitStamp = stamp;
+        }
+
         internal static JobHandle Combine(JobHandle* handles, int count)
         {
-            if (count <= 0) return default;
-            var dependencies = t_CombineScratch ??= new List<JobRecord>();
+            if (handles == null || count <= 0) return default;
+            var dependencies = t_CombineScratch ??= new List<JobRecord>(CombineSmallThreshold);
             dependencies.Clear();
             try
             {
                 lock (s_RecordsLock)
                 {
+                    uint stamp = NextCombineStampLocked();
                     for (int i = 0; i < count; i++)
                     {
                         ulong group = handles[i].jobGroup;
                         if (group == 0) continue;
                         var record = TryGetRecordLocked(group);
-                        if (record == null) continue;
-                        if (!record.Synced && !dependencies.Contains(record))
-                        {
-                            Interlocked.Increment(ref record.RefCount);
-                            dependencies.Add(record);
-                        }
+                        if (record == null || record.Synced || record.CombineVisitStamp == stamp) continue;
+                        record.CombineVisitStamp = stamp;
+                        Interlocked.Increment(ref record.RefCount);
+                        dependencies.Add(record);
                     }
                 }
                 int depCount = dependencies.Count;
                 if (depCount == 0) return default;
                 if (depCount == 1) return dependencies[0].Handle;
-                var combined = RentRecord("CombineDependencies", null);
+                var combined = RentCombineRecord(depCount);
                 combined.ChainDepth = 0;
                 combined.ChainId = Interlocked.Increment(ref s_NextChainId);
-                for (int i = 0; i < depCount; i++) combined.Dependencies.Add(dependencies[i]);
+                var combinedDeps = combined.Dependencies;
+                if (combinedDeps.Capacity < depCount)
+                    combinedDeps.Capacity = depCount;
+                for (int i = 0; i < depCount; i++) combinedDeps.Add(dependencies[i]);
                 dependencies.Clear();
                 try
                 {
-                    if (depCount <= 64)
+                    if (depCount <= CombineSmallThreshold)
                     {
                         ulong* ids = stackalloc ulong[depCount];
-                        for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                        for (int i = 0; i < depCount; i++) ids[i] = combinedDeps[i].Id;
                         combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), ids, depCount);
                     }
                     else
                     {
-                        var ids = new ulong[depCount];
-                        for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                        var ids = t_CombineIdScratch;
+                        if (ids == null || ids.Length < depCount)
+                        {
+                            int newSize = ids == null ? 256 : ids.Length;
+                            while (newSize < depCount)
+                                newSize = newSize <= (int.MaxValue / 2) ? newSize * 2 : depCount;
+                            ids = new ulong[newSize];
+                            t_CombineIdScratch = ids;
+                        }
+                        for (int i = 0; i < depCount; i++) ids[i] = combinedDeps[i].Id;
                         fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, depCount);
                     }
                     var handle = combined.Handle;
@@ -580,6 +622,25 @@ namespace Unbound.Runtime.Jobs
                 for (int i = 0; i < dependencies.Count; i++) ReleaseRecordRef(dependencies[i]);
                 dependencies.Clear();
             }
+        }
+
+        static JobRecord RentCombineRecord(int depCount)
+        {
+            JobRecord record = null;
+            if (depCount > CombineSmallThreshold)
+            {
+                if (PlayerLoopDriver.IsMainThread)
+                {
+                    var local = t_MainCombineRecordPool;
+                    if (local != null && local.Count > 0) record = local.Pop();
+                }
+                if (record == null)
+                {
+                    lock (s_CombineRecordPoolLock)
+                        record = s_CombineRecordPool.Count > 0 ? s_CombineRecordPool.Pop() : null;
+                }
+            }
+            return record != null ? InitRentedRecord(record, "CombineDependencies", null) : RentRecord("CombineDependencies", null);
         }
 
         static JobRecord RentRecord(string name, JobReflection reflection)
@@ -600,6 +661,11 @@ namespace Unbound.Runtime.Jobs
                 record = new JobRecord();
                 record.Self = GCHandle.Alloc(record);
             }
+            return InitRentedRecord(record, name, reflection);
+        }
+
+        static JobRecord InitRentedRecord(JobRecord record, string name, JobReflection reflection)
+        {
             record.Id = 0;
             record.Name = name;
             record.Reflection = reflection;
@@ -624,6 +690,7 @@ namespace Unbound.Runtime.Jobs
             record.Nodes.Clear();
             record.Shadows.Clear();
             record.Deallocations.Clear();
+            record.CombineVisitStamp = 0;
             record.ChainId = 0;
             record.ChainDepth = 0;
             record.ChainContinued = 0;
@@ -757,7 +824,30 @@ namespace Unbound.Runtime.Jobs
                     cur.Shadows.Clear();
                     cur.Deallocations.Clear();
                     bool pooled = false;
-                    if (PlayerLoopDriver.IsMainThread)
+                    if (deps.Capacity > CombineSmallThreshold)
+                    {
+                        if (PlayerLoopDriver.IsMainThread)
+                        {
+                            var localCombine = t_MainCombineRecordPool ??= new Stack<JobRecord>(16);
+                            if (localCombine.Count < MaxPooledCombineRecords)
+                            {
+                                localCombine.Push(cur);
+                                pooled = true;
+                            }
+                        }
+                        if (!pooled)
+                        {
+                            lock (s_CombineRecordPoolLock)
+                            {
+                                if (s_CombineRecordPool.Count < MaxPooledCombineRecords)
+                                {
+                                    s_CombineRecordPool.Push(cur);
+                                    pooled = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!pooled && PlayerLoopDriver.IsMainThread)
                     {
                         var local = t_MainRecordPool ??= new Stack<JobRecord>(128);
                         if (local.Count < MaxPooledRecords)
