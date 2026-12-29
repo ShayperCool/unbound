@@ -7,10 +7,11 @@ use super::types::{
     NativeSortKey, NativeVisibleEmitParams, SORT_CRITERIA_BACK_TO_FRONT, SORT_KEY_FLAG_GRAB_PASS,
     SORT_MODE_BUILTIN_CAMERA,
 };
-use crate::culling::{self, ShadowSplitCullParams};
+use crate::bvh::is_empty_extents;
+use crate::culling::{self, PlaneSet, ShadowSplitCullParams};
 use crate::render_world::{
     NativeSortLevel, RENDERER_FLAG_ALIVE, RENDERER_FLAG_BOUNDS_DIRTY, RENDERER_FLAG_MOTION_OBJECT,
-    RenderWorld, SHADOW_CASTING_SHADOWS_ONLY,
+    RENDERER_FLAG_TRUSTS_BOUNDS, RenderWorld, SHADOW_CASTING_SHADOWS_ONLY,
 };
 
 /// Culls one shadow split, refreshes cached `TransformWorld` matrices, collects native sort keys,
@@ -244,6 +245,15 @@ pub unsafe fn collect_and_emit_visible(
     let sort_layer_min = params.sorting_layer_min as i32;
     let sort_layer_max = params.sorting_layer_max as i32;
     let strip_bits = params.strip_slot_bits != 0;
+    let include_shadows_only = params.include_shadows_only != 0;
+    let cull_planes = if params.cull_plane_count > 0 && !params.cull_planes.is_null() {
+        let count = (params.cull_plane_count as usize).min(10);
+        // SAFETY: caller provides at least `cull_plane_count` valid `NativePlane`s.
+        let slice = unsafe { std::slice::from_raw_parts(params.cull_planes, count) };
+        Some(PlaneSet::<10>::from_planes(slice))
+    } else {
+        None
+    };
     let seq_base = params.sequence_start;
     const SLOT_SEQ_STRIDE: i64 = 1 << 16;
     const ZERO_DIST_KEY: u32 = 0x8000_0000;
@@ -278,7 +288,10 @@ pub unsafe fn collect_and_emit_visible(
             if (flags & RENDERER_FLAG_ALIVE) == 0 {
                 continue;
             }
-            if check_shadows_only && renderers.shadow_modes[slot] == SHADOW_CASTING_SHADOWS_ONLY {
+            if check_shadows_only
+                && !include_shadows_only
+                && renderers.shadow_modes[slot] == SHADOW_CASTING_SHADOWS_ONLY
+            {
                 continue;
             }
             if check_layer && (layer_mask & (1u32 << (renderers.layers[slot] & 31))) == 0 {
@@ -289,6 +302,44 @@ pub unsafe fn collect_and_emit_visible(
             }
             if exclude_motion && (flags & RENDERER_FLAG_MOTION_OBJECT) != 0 {
                 continue;
+            }
+            if let Some(ref planes) = cull_planes {
+                if (flags & RENDERER_FLAG_TRUSTS_BOUNDS) != 0 {
+                    let (c, e) = if (flags & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        renderers
+                            .get_world_bounds(raw_slot, transform_measured, bounds_measured)
+                            .unwrap_or((
+                                [
+                                    renderers.world_cx[slot],
+                                    renderers.world_cy[slot],
+                                    renderers.world_cz[slot],
+                                ],
+                                [
+                                    renderers.world_ex[slot],
+                                    renderers.world_ey[slot],
+                                    renderers.world_ez[slot],
+                                ],
+                            ))
+                    } else {
+                        (
+                            [
+                                renderers.world_cx[slot],
+                                renderers.world_cy[slot],
+                                renderers.world_cz[slot],
+                            ],
+                            [
+                                renderers.world_ex[slot],
+                                renderers.world_ey[slot],
+                                renderers.world_ez[slot],
+                            ],
+                        )
+                    };
+                    if !is_empty_extents(e[0], e[1], e[2])
+                        && !planes.inside_plus_scalar(c[0], c[1], c[2], e[0], e[1], e[2])
+                    {
+                        continue;
+                    }
+                }
             }
             let gslot = if has_groups {
                 renderers
@@ -447,7 +498,7 @@ pub unsafe fn collect_and_emit_visible(
             all_sorting_layers: params.all_sorting_layers,
             sorting_layer_min: params.sorting_layer_min,
             sorting_layer_max: params.sorting_layer_max,
-            is_shadows: 0,
+            is_shadows: if include_shadows_only { 1 } else { 0 },
             has_scissor: params.has_scissor,
             _pad0: [0; 2],
             scissor: params.scissor,

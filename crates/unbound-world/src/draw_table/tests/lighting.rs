@@ -570,3 +570,125 @@ fn builtin_spherical_sh_converts_gamma_colors_to_linear_and_preserves_linear_con
         );
     }
 }
+
+#[test]
+fn explicit_shadow_casters_include_shadows_only_and_cull_by_split_planes() {
+    use crate::culling::NativePlane;
+    use crate::render_world::{RENDERER_FLAG_TRUSTS_BOUNDS, SHADOW_CASTING_SHADOWS_ONLY};
+
+    let mut rw = RenderWorld::default();
+    let flags = RENDERER_FLAG_ALIVE | RENDERER_FLAG_TRUSTS_BOUNDS;
+    // Slot 0: ShadowsOnly caster inside split plane (x >= 0).
+    let s_in = rw.renderers.add(
+        flags,
+        0,
+        SHADOW_CASTING_SHADOWS_ONLY,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [5.0, 0.0, 0.0],
+        [1.0; 3],
+    );
+    // Slot 1: Normal caster outside split plane (x = -10, extent 1 => max x = -9 < 0).
+    let s_out = rw.renderers.add(
+        flags,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [-10.0, 0.0, 0.0],
+        [1.0; 3],
+    );
+    // Slot 2: Untrusted-bounds caster at x = -10 (must survive plane cull).
+    let s_untrusted = rw.renderers.add(
+        RENDERER_FLAG_ALIVE,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [-10.0, 0.0, 0.0],
+        [1.0; 3],
+    );
+
+    rw.draw_table_mut(0).reset(1);
+    let mut seq = 1i64;
+    for (slot, mesh_h, mat_h) in [
+        (s_in, 100u64, 200u64),
+        (s_out, 101, 201),
+        (s_untrusted, 102, 202),
+    ] {
+        let mut entry = make_entry(mesh_h, 0, mat_h, 1, 1, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+        entry.renderer_slot = slot;
+        entry.explicit_pass = 2;
+        entry.rendering_layer_mask = 0;
+        rw.draw_table_mut(0).set_slot(
+            slot,
+            1,
+            DRAW_SLOT_NATIVE,
+            ptr::null_mut(),
+            0,
+            0,
+            &[entry],
+            None,
+            false,
+            i32::MIN,
+            i32::MAX,
+            false,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+    }
+
+    let plane = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 0.0,
+    };
+    let params = NativeVisibleEmitParams {
+        sequence_start: 1,
+        stamp: 1,
+        layer_mask: u32::MAX,
+        rendering_layer_mask: u32::MAX,
+        range_low: i32::MIN,
+        range_high: i32::MAX,
+        sorting_criteria: SORT_CRITERIA_NONE,
+        can_direct_emit: 1,
+        all_sorting_layers: 1,
+        pass_mode: PASS_MODE_EXPLICIT,
+        include_shadows_only: 1,
+        cull_plane_count: 1,
+        cull_planes: &plane,
+        ..Default::default()
+    };
+    let res = unsafe { collect_and_emit_visible(&mut rw, 0, &[s_in, s_out, s_untrusted], &params) };
+    assert_eq!(res.emitted_direct, 1);
+    let dt = rw.draw_table_mut(0);
+    assert_eq!(dt.segments.len(), 1);
+    // s_in (ShadowsOnly inside) and s_untrusted survive; s_out is plane-culled.
+    assert_eq!(dt.segments[0].draw_commands, 2);
+    assert_eq!(dt.used_meshes, vec![100, 102]);
+}

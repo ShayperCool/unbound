@@ -884,7 +884,10 @@ namespace Unbound.Runtime
             GfxStream.RebindTarget();
         }
 
-        static void EmitItem(in DrawItem item, int i, RenderDispatchContext dispatch)
+        static void EmitItem(in DrawItem item, int i, RenderDispatchContext dispatch) =>
+            EmitItemWithHandle(in item, s_MaterialHandles[i], dispatch);
+
+        static void EmitItemWithHandle(in DrawItem item, ulong matHandle, RenderDispatchContext dispatch)
         {
             GammaImgui(item.GammaImgui);
             // A maximum LOD that leaves the shader no SubShader hides it (measured).
@@ -907,7 +910,7 @@ namespace Unbound.Runtime
                     s_ShadowmaskLight = main;
                     s_ShadowmaskLightScreenShadows = shadowKeyword != null;
                 }
-                try { EmitForward(item, s_MaterialHandles[i], true, true, null, shadowKeyword, dispatch: dispatch); }
+                try { EmitForward(item, matHandle, true, true, null, shadowKeyword, dispatch: dispatch); }
                 finally
                 {
                     if (mixedMain)
@@ -923,7 +926,7 @@ namespace Unbound.Runtime
             {
                 s_VertexLitProperties.Clear();
                 ForwardLights.VertexLitProperties(bounds, layer, s_CameraView, s_VertexLitProperties);
-                try { EmitForward(item, s_MaterialHandles[i], true, true, s_VertexLitProperties, dispatch: dispatch); }
+                try { EmitForward(item, matHandle, true, true, s_VertexLitProperties, dispatch: dispatch); }
                 finally { s_VertexLitProperties.Clear(); }
                 return;
             }
@@ -993,16 +996,16 @@ namespace Unbound.Runtime
                         {
                             if (item.Material.PassDisabled(mixedInfo.BuiltinLightMode(p))) continue;
                             if (IsLitAlwaysPass(mixedInfo, p))
-                                EmitDraw(item, s_MaterialHandles[i], p, true, true, s_VertexLitProperties, dispatch: dispatch);
+                                EmitDraw(item, matHandle, p, true, true, s_VertexLitProperties, dispatch: dispatch);
                             else
-                                EmitDraw(item, s_MaterialHandles[i], p, true, true, extra, keyword, shadowKeyword, dispatch: dispatch);
+                                EmitDraw(item, matHandle, p, true, true, extra, keyword, shadowKeyword, dispatch: dispatch);
                         }
                     }
                     finally { s_VertexLitProperties.Clear(); }
                 }
                 else
                 {
-                    EmitForward(item, s_MaterialHandles[i], true, true, extra, keyword, shadowKeyword, dispatch);
+                    EmitForward(item, matHandle, true, true, extra, keyword, shadowKeyword, dispatch);
                 }
             }
             finally
@@ -1027,7 +1030,7 @@ namespace Unbound.Runtime
                 Unbound.Runtime.Profiling.RenderStats.NextDrawLight(light);
                 s_ShadowmaskLight = light;
                 s_ShadowmaskLightScreenShadows = false;
-                try { EmitDraw(item, s_MaterialHandles[i], addPass, false, false, addProperties, lightKeyword, shadowDepth, shadowSoft, dispatch); }
+                try { EmitDraw(item, matHandle, addPass, false, false, addProperties, lightKeyword, shadowDepth, shadowSoft, dispatch); }
                 finally
                 {
                     s_ShadowmaskLight = null;

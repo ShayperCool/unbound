@@ -1032,17 +1032,25 @@ namespace Unbound.Runtime
 
         static void CullBuiltinCameraVisibility(CameraContext context, Camera camera, int mask)
         {
+            context.BuiltinVisibleCount = -1;
+            context.BuiltinVisibleValid = false;
             if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
                 int frameCount = Time.frameCount;
                 RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
-                var np = BuildBuiltinCullParams(context, mask, frameCount, markVisible: true, includeUntrusted: false);
+                var np = BuildBuiltinCullParams(context, mask, frameCount, markVisible: true, includeUntrusted: true);
                 var counts = RenderWorldNative.CullCameraBuiltin(in np, out var visBuf, out var newVisBuf);
                 int visCount = (int)counts.VisibleCount;
                 for (int i = 0; i < visCount; i++)
                 {
-                    var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
-                    if (r) r.m_RenderedFrame = frameCount;
+                    uint entry = visBuf[i];
+                    if ((entry & RenderWorldNative.BuiltinInViewBit) == 0) continue;
+                    var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                    if (r)
+                    {
+                        r.m_RenderedFrame = frameCount;
+                        if (r is SpriteRenderer || r is SpriteMask) Sprite.RetainVisibleGeometry(r);
+                    }
                 }
                 int newCount = (int)counts.NewlyVisibleCount;
                 if (newCount > 0)
@@ -1061,6 +1069,16 @@ namespace Unbound.Runtime
                     {
                         RenderWorldNative.ReturnRendererList(snap);
                     }
+                }
+                else
+                {
+                    if (context.BuiltinVisibleSlots == null || context.BuiltinVisibleSlots.Length < visCount)
+                        context.BuiltinVisibleSlots = new uint[Math.Max(visCount, 64)];
+                    if (visCount > 0)
+                        visBuf.AsSpan(0, visCount).CopyTo(context.BuiltinVisibleSlots);
+                    context.BuiltinVisibleCount = visCount;
+                    context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+                    context.BuiltinVisibleValid = true;
                 }
             }
             else
@@ -1089,8 +1107,52 @@ namespace Unbound.Runtime
             SpriteMasking.Begin(camera, context);
             int mask = context.CullingMask;
             CullBuiltinCameraVisibility(context, camera, mask);
+            bool anyWillRenderScripts = Renderer.s_WillRenderScriptCount > 0;
             Renderer.SendWillRenderObject(context.Projection * context.View, mask);
+            if (anyWillRenderScripts)
+            {
+                // OnWillRenderObject scripts may have mutated transforms, bounds, or active state.
+                context.BuiltinVisibleValid = false;
+                context.BuiltinVisibleCount = -1;
+            }
             return context;
+        }
+
+        /// <summary>Populates <see cref="CameraContext.BuiltinVisibleSlots"/> via a single native
+        /// Built-in cull when not already captured cleanly during <see cref="CullCamera"/>.</summary>
+        static bool EnsureBuiltinVisibleSlots(CameraContext context)
+        {
+            if (context.BuiltinVisibleValid
+                && context.BuiltinVisibleCount >= 0
+                && context.BuiltinVisibleLayoutEpoch == RenderRegistry.Renderers.SlotLayoutEpoch
+                && RenderRegistry.Renderers.EnsureNativeSynced())
+                return true;
+            if (!RenderRegistry.Renderers.EnsureNativeSynced())
+            {
+                context.BuiltinVisibleCount = -1;
+                context.BuiltinVisibleValid = false;
+                return false;
+            }
+            int mask = context.CullingMask;
+            RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
+            var np = BuildBuiltinCullParams(context, mask, Time.frameCount, markVisible: false, includeUntrusted: true);
+            var counts = RenderWorldNative.CullCameraBuiltin(in np, out var visBuf, out _);
+            int visCount = (int)counts.VisibleCount;
+            if (context.BuiltinVisibleSlots == null || context.BuiltinVisibleSlots.Length < visCount)
+                context.BuiltinVisibleSlots = new uint[Math.Max(visCount, 64)];
+            if (visCount > 0)
+                visBuf.AsSpan(0, visCount).CopyTo(context.BuiltinVisibleSlots);
+            context.BuiltinVisibleCount = visCount;
+            context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+            context.BuiltinVisibleValid = true;
+            for (int i = 0; i < visCount; i++)
+            {
+                uint entry = visBuf[i];
+                if ((entry & RenderWorldNative.BuiltinInViewBit) == 0) continue;
+                var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                if (r is SpriteRenderer || r is SpriteMask) Sprite.RetainVisibleGeometry(r);
+            }
+            return true;
         }
 
         static void FlushBuiltinSkinBatch()
@@ -1112,29 +1174,20 @@ namespace Unbound.Runtime
             s_Items.Clear();
             int mask = context.CullingMask;
             s_Visible.Clear();
-            context.BuiltinVisibleCount = -1;
             bool skipParticles = EditModeView.IsRenderingEditorCamera(context.Camera) && !EditModeView.ShowParticles;
-            if (RenderRegistry.Renderers.EnsureNativeSynced())
+            if (EnsureBuiltinVisibleSlots(context))
             {
-                RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
-                var np = BuildBuiltinCullParams(context, mask, Time.frameCount, markVisible: false, includeUntrusted: true);
-                var counts = RenderWorldNative.CullCameraBuiltin(in np, out var visBuf, out _);
-                int visCount = (int)counts.VisibleCount;
-                if (context.BuiltinVisibleSlots == null || context.BuiltinVisibleSlots.Length < visCount)
-                    context.BuiltinVisibleSlots = new uint[Math.Max(visCount, 64)];
-                if (visCount > 0)
-                    visBuf.AsSpan(0, visCount).CopyTo(context.BuiltinVisibleSlots);
-                context.BuiltinVisibleCount = visCount;
-                context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+                int visCount = context.BuiltinVisibleCount;
+                var visSlots = context.BuiltinVisibleSlots;
                 bool skippedAnyParticle = false;
-                if (!skipParticles)
-                    ParticleSystemRenderer.PrepareBatchNative(context, visBuf, visCount);
+                if (!skipParticles && visCount > 0)
+                    ParticleSystemRenderer.PrepareBatchNative(context, visSlots, visCount);
                 if (SkinningNative.HasBatch && visCount >= 2)
                 {
                     s_BuiltinSkinBatch.Clear();
                     for (int i = 0; i < visCount; i++)
                     {
-                        var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                        var r = RenderRegistry.Renderers.SlotAt((int)(visSlots[i] & RenderWorldNative.SlotMask));
                         if (r is SkinnedMeshRenderer smr && !smr.m_Destroyed && smr.NeedsSkinForCurrentPass)
                             s_BuiltinSkinBatch.Add(smr);
                     }
@@ -1142,7 +1195,7 @@ namespace Unbound.Runtime
                 }
                 for (int i = 0; i < visCount; i++)
                 {
-                    uint entry = visBuf[i];
+                    uint entry = visSlots[i];
                     var renderer = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
                     if (!renderer) continue;
                     if (skipParticles && renderer is ParticleSystemRenderer)
@@ -1163,9 +1216,14 @@ namespace Unbound.Runtime
                     }
                 }
                 if (skippedAnyParticle)
+                {
                     context.BuiltinVisibleCount = -1;
+                    context.BuiltinVisibleValid = false;
+                }
                 return;
             }
+            context.BuiltinVisibleCount = -1;
+            context.BuiltinVisibleValid = false;
             var culling = Culler.ForContext(context);
             ulong camSceneMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             foreach (var renderer in RenderRegistry.Renderers)
@@ -1196,6 +1254,38 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static List<DrawItem> CollectedItemsForTests => s_Items;
+        static void EnsureBuiltinItemsMaterialized()
+        {
+            if (!s_DeferredBuiltinItemsPending) return;
+            s_DeferredBuiltinItemsPending = false;
+            var ctx = s_DeferredBuiltinItemsContext;
+            var cam = s_DeferredBuiltinItemsCamera;
+            if (ctx == null || cam == null) return;
+            CollectAndSortBuiltinItems(cam, ctx, cam.actualRenderingPath == RenderingPath.VertexLit);
+        }
+
+        static void CollectAndSortBuiltinItems(Camera camera, CameraContext context, bool vertexLit)
+        {
+            CollectCameraItems(context);
+            CollectProjectorDraws(context, s_Visible, s_Items);
+            foreach (var source in Sources)
+            {
+                try { source.CollectCameraDraws(context, s_Items); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+            CollectQueued(context, s_Items);
+            ReplaceShaders(camera, s_Items);
+            if (vertexLit) VertexLitShaders(s_Items);
+            SortForCamera(s_Items, camera.opaqueSortMode);
+        }
+
+        internal static List<DrawItem> CollectedItemsForTests
+        {
+            get
+            {
+                EnsureBuiltinItemsMaterialized();
+                return s_Items;
+            }
+        }
     }
 }

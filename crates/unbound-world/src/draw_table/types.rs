@@ -1,3 +1,4 @@
+use crate::culling::NativePlane;
 use crate::hierarchy::TransformHierarchyHeader;
 use std::cmp::Ordering;
 use std::ptr;
@@ -485,7 +486,7 @@ impl NativeSortKey {
 /// Parameters controlling native non-shadow visible 3D/Built-in draw collection, sorting, batching,
 /// and direct binary `GfxStream` emission.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct NativeVisibleEmitParams {
     pub sequence_start: i64,
     pub stamp: u32,
@@ -520,8 +521,56 @@ pub struct NativeVisibleEmitParams {
     pub strip_slot_bits: u8,
     /// When non-zero, stamps `scissor` (`[x, y, width, height]`) and `GFX_DRAW_FLAG_CLIP` on every emitted draw.
     pub has_scissor: u8,
-    pub _pad0: [u8; 5],
+    /// When non-zero, keeps `ShadowCastingMode::ShadowsOnly` renderers (used by Built-in `DrawCasters`).
+    pub include_shadows_only: u8,
+    /// Optional number of inward-facing split culling planes (`0..=10`) pointed to by `cull_planes`.
+    pub cull_plane_count: u8,
+    pub _pad0: [u8; 3],
     pub scissor: [f32; 4],
+    /// Optional pointer to `cull_plane_count` `NativePlane`s for per-split caster culling.
+    pub cull_planes: *const NativePlane,
+}
+
+impl Default for NativeVisibleEmitParams {
+    fn default() -> Self {
+        Self {
+            sequence_start: 0,
+            stamp: 0,
+            layer_mask: 0,
+            rendering_layer_mask: 0,
+            range_low: 0,
+            range_high: 0,
+            sorting_criteria: 0,
+            per_object_data: 0,
+            global_keyword_bits: 0,
+            default_rendering_layer_mask: 0,
+            rendering_layer_str_id: 0,
+            cam_pos: [0.0; 3],
+            cam_axis: [0.0; 3],
+            sorting_layer_min: 0,
+            sorting_layer_max: 0,
+            all_sorting_layers: 0,
+            exclude_motion_object: 0,
+            use_queue: 0,
+            use_front_to_back: 0,
+            optimize_state: 0,
+            allow_auto_instancing: 0,
+            srp_batcher_set_pass: 0,
+            can_direct_emit: 0,
+            distance_axis_mode: 0,
+            transform_measured: 0,
+            bounds_measured: 0,
+            pass_mode: 0,
+            direct_submit: 0,
+            strip_slot_bits: 0,
+            has_scissor: 0,
+            include_shadows_only: 0,
+            cull_plane_count: 0,
+            _pad0: [0; 3],
+            scissor: [0.0; 4],
+            cull_planes: ptr::null(),
+        }
+    }
 }
 
 /// Parameters controlling native shadow/mixed key collection, sorting, batching, and binary emission.

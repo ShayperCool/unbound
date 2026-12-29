@@ -263,7 +263,7 @@ fn draw_table_ffi_struct_layouts() {
     assert_eq!(offset_of!(NativeShadowEmitParams, has_scissor), 53);
     assert_eq!(offset_of!(NativeShadowEmitParams, scissor), 56);
 
-    assert_eq!(size_of::<NativeVisibleEmitParams>(), 112);
+    assert_eq!(size_of::<NativeVisibleEmitParams>(), 120);
     assert_eq!(offset_of!(NativeVisibleEmitParams, stamp), 8);
     assert_eq!(offset_of!(NativeVisibleEmitParams, sorting_criteria), 28);
     assert_eq!(offset_of!(NativeVisibleEmitParams, cam_pos), 48);
@@ -271,7 +271,13 @@ fn draw_table_ffi_struct_layouts() {
     assert_eq!(offset_of!(NativeVisibleEmitParams, distance_axis_mode), 84);
     assert_eq!(offset_of!(NativeVisibleEmitParams, direct_submit), 88);
     assert_eq!(offset_of!(NativeVisibleEmitParams, has_scissor), 90);
+    assert_eq!(
+        offset_of!(NativeVisibleEmitParams, include_shadows_only),
+        91
+    );
+    assert_eq!(offset_of!(NativeVisibleEmitParams, cull_plane_count), 92);
     assert_eq!(offset_of!(NativeVisibleEmitParams, scissor), 96);
+    assert_eq!(offset_of!(NativeVisibleEmitParams, cull_planes), 112);
 
     assert_eq!(size_of::<NativeEmitSegment>(), 88);
     assert_eq!(offset_of!(NativeEmitSegment, first_material), 48);

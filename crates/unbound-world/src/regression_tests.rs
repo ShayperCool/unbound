@@ -2056,8 +2056,7 @@ fn steady_state_hot_paths_zero_heap_allocations() {
         direct_submit: 0,
         strip_slot_bits: 0,
         has_scissor: 0,
-        _pad0: [0; 5],
-        scissor: [0.0; 4],
+        ..Default::default()
     };
     for _ in 0..3 {
         unsafe { draw_table::collect_and_emit_visible(&mut rw_dt, 0, &dt_slots, &dt_params) };
@@ -3261,8 +3260,7 @@ fn draw_table_property_reuse_wind_gate_and_32bit_opaque_sort_parity() {
         direct_submit: 0,
         strip_slot_bits: 0,
         has_scissor: 0,
-        _pad0: [0; 5],
-        scissor: [0.0; 4],
+        ..Default::default()
     };
 
     let res = unsafe { draw_table::collect_and_emit_visible(&mut rw, 0, &vis[..3], &emit_params) };

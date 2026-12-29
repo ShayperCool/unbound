@@ -332,6 +332,62 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static unsafe bool TryEmitBuiltinMixedSpriteBatch(ReadOnlySpan<DrawItem> emitItems, NativeEmitSegment* segmentsPtr,
+            ReadOnlySpan<ulong> materialHandles, int startSeg, int segCount, RenderDispatchContext dispatch, out int consumed)
+        {
+            consumed = 0;
+            int headFi = segmentsPtr[startSeg].FallbackIndex;
+            if (headFi < 0) return false;
+            ref readonly var head = ref emitItems[headFi];
+            if (!CanStartSpriteBatch(in head, head.Material, isSrp: false, hasOverride: false,
+                out bool bakeColor, out bool mirrored, out var headMasked, out var headMaskInteraction, out uint headRlm))
+                return false;
+            ulong headMatHandle = materialHandles[headFi];
+            int runLen = 1;
+            for (int sj = startSeg + 1; sj < segCount; sj++)
+            {
+                int nextFi = segmentsPtr[sj].FallbackIndex;
+                if (nextFi < 0) break;
+                if (!CanJoinSpriteBatch(in head, headMatHandle, bakeColor, mirrored, headMasked, headMaskInteraction, headRlm,
+                    in emitItems[nextFi], materialHandles[nextFi], hasOverride: false))
+                    break;
+                runLen++;
+            }
+            if (runLen < 2) return false;
+
+            EnsureSpriteBatchScratch(runLen);
+            byte bakeByte = bakeColor ? (byte)1 : (byte)0;
+            byte mirrorByte = mirrored ? (byte)1 : (byte)0;
+            bool isCanvas = head.CanvasDraw;
+            for (int k = 0; k < runLen; k++)
+                FillSpriteBatchItem(k, in emitItems[segmentsPtr[startSeg + k].FallbackIndex], isCanvas, bakeByte, mirrorByte);
+            int chunkCount = UploadSpriteBatchScratch(runLen);
+            if (chunkCount <= 0) return false;
+
+            for (int c = 0; c < chunkCount; c++)
+            {
+                ref readonly var chunk = ref s_SpriteBatchChunks[c];
+                int firstSeg = startSeg + (int)chunk.FirstItem;
+                int firstFi = segmentsPtr[firstSeg].FallbackIndex;
+                if (chunk.MeshHandle == 0)
+                {
+                    int endSeg = firstSeg + (int)chunk.ItemCount;
+                    for (int k = firstSeg; k < endSeg; k++)
+                    {
+                        int fi = segmentsPtr[k].FallbackIndex;
+                        EmitItemWithHandle(in emitItems[fi], materialHandles[fi], dispatch);
+                    }
+                }
+                else
+                {
+                    var merged = MakeMergedSpriteDrawItem(in emitItems[firstFi], in chunk, bakeColor, mirrored);
+                    EmitItemWithHandle(in merged, materialHandles[firstFi], dispatch);
+                }
+            }
+            consumed = runLen;
+            return true;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         static ulong MixSrpSetPassKey(ulong variantKey, bool windingFlip, uint drawMode)
         {

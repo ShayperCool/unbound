@@ -41,6 +41,11 @@ namespace Unbound.Runtime
             internal bool DepthNormalsDrawn;
             internal bool ScreenShadows;
             internal RenderTexture ScreenShadowMask;
+            internal uint[] BuiltinCasterSlots;
+            internal int BuiltinCasterCount;
+            internal int BuiltinCasterLayoutEpoch;
+            internal CameraContext BuiltinCasterContext;
+            internal bool BuiltinCastersMaterialized;
 
             internal void ClearReferences()
             {
@@ -58,11 +63,23 @@ namespace Unbound.Runtime
                 DepthNormalsDrawn = false;
                 ScreenShadows = false;
                 ScreenShadowMask = null;
+                BuiltinCasterSlots = null;
+                BuiltinCasterCount = 0;
+                BuiltinCasterLayoutEpoch = 0;
+                BuiltinCasterContext = null;
+                BuiltinCastersMaterialized = true;
             }
         }
 
         static List<DrawItem> s_Casters = new List<DrawItem>();
         static List<ResolvedCaster> s_ResolvedCasters = new List<ResolvedCaster>();
+        static uint[] s_BuiltinCasterSlots;
+        static int s_BuiltinCasterCount;
+        static int s_BuiltinCasterLayoutEpoch;
+        static CameraContext s_BuiltinCasterContext;
+        static readonly CameraContext s_FallbackCasterContext = new CameraContext();
+        static bool s_BuiltinCastersMaterialized = true;
+        static readonly Stack<uint[]> s_BuiltinCasterSlotsPool = new Stack<uint[]>(4);
         static readonly Func<ShaderPassInfo, bool> s_HasShadowCaster = info => info.ShadowCasterPass >= 0;
         static List<RenderTexture> s_ShadowTemporaries = new List<RenderTexture>();
         static readonly Stack<ShadowCameraState> s_ShadowStatePool = new Stack<ShadowCameraState>(4);
@@ -125,6 +142,11 @@ namespace Unbound.Runtime
             saved.DepthNormalsDrawn = s_DepthNormalsDrawn;
             saved.ScreenShadows = s_ScreenShadows;
             saved.ScreenShadowMask = s_ScreenShadowMask;
+            saved.BuiltinCasterSlots = s_BuiltinCasterSlots;
+            saved.BuiltinCasterCount = s_BuiltinCasterCount;
+            saved.BuiltinCasterLayoutEpoch = s_BuiltinCasterLayoutEpoch;
+            saved.BuiltinCasterContext = s_BuiltinCasterContext;
+            saved.BuiltinCastersMaterialized = s_BuiltinCastersMaterialized;
 
             s_Casters = s_CasterListPool.Count > 0 ? s_CasterListPool.Pop() : new List<DrawItem>();
             s_ResolvedCasters = s_ResolvedCasterListPool.Count > 0 ? s_ResolvedCasterListPool.Pop() : new List<ResolvedCaster>();
@@ -140,6 +162,11 @@ namespace Unbound.Runtime
             s_DepthNormalsDrawn = false;
             s_ScreenShadows = false;
             s_ScreenShadowMask = null;
+            s_BuiltinCasterSlots = s_BuiltinCasterSlotsPool.Count > 0 ? s_BuiltinCasterSlotsPool.Pop() : null;
+            s_BuiltinCasterCount = 0;
+            s_BuiltinCasterLayoutEpoch = 0;
+            s_BuiltinCasterContext = null;
+            s_BuiltinCastersMaterialized = true;
             return saved;
         }
 
@@ -155,6 +182,8 @@ namespace Unbound.Runtime
             if (s_ShadowTempListPool.Count < 8) s_ShadowTempListPool.Push(s_ShadowTemporaries);
             ClearLightShadows();
             if (s_LightShadowDictPool.Count < 8) s_LightShadowDictPool.Push(s_LightShadows);
+            if (s_BuiltinCasterSlots != null && s_BuiltinCasterSlotsPool.Count < 8)
+                s_BuiltinCasterSlotsPool.Push(s_BuiltinCasterSlots);
 
             s_Casters = saved.Casters;
             s_ResolvedCasters = saved.ResolvedCasters;
@@ -174,6 +203,11 @@ namespace Unbound.Runtime
             s_DepthNormalsDrawn = saved.DepthNormalsDrawn;
             s_ScreenShadows = saved.ScreenShadows;
             s_ScreenShadowMask = saved.ScreenShadowMask;
+            s_BuiltinCasterSlots = saved.BuiltinCasterSlots;
+            s_BuiltinCasterCount = saved.BuiltinCasterCount;
+            s_BuiltinCasterLayoutEpoch = saved.BuiltinCasterLayoutEpoch;
+            s_BuiltinCasterContext = saved.BuiltinCasterContext;
+            s_BuiltinCastersMaterialized = saved.BuiltinCastersMaterialized;
             saved.ClearReferences();
             if (s_ShadowStatePool.Count < 8) s_ShadowStatePool.Push(saved);
 
@@ -192,6 +226,12 @@ namespace Unbound.Runtime
         internal static void ClearShadowCachesForDomainReload()
         {
             s_ResolvedCasters.Clear();
+            s_BuiltinCasterCount = 0;
+            s_BuiltinCasterLayoutEpoch = 0;
+            s_BuiltinCasterContext = null;
+            s_BuiltinCastersMaterialized = true;
+            s_BuiltinCasterSlots = null;
+            s_BuiltinCasterSlotsPool.Clear();
             s_CollectorProperties.Clear();
             s_LastCollectorShader = null;
             s_LastCollectorDecls = null;
@@ -280,49 +320,53 @@ namespace Unbound.Runtime
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
             GfxStream.GlobalVector(s_LightShadowBiasId, Vector4.zero);
-            var items = CollectionsMarshal.AsSpan(s_Items);
-            Material lastSourceMat = null;
-            Material lastDrawnMat = null;
-            ulong lastDrawnHandle = 0;
-            int lastPass = -1;
-            bool lastHasPass = false;
-            for (int i = 0; i < items.Length; i++)
+            if (camera == null || !TryDrawBuiltinCameraDepthNative(camera, context))
             {
-                ref readonly var item = ref items[i];
-                if (item.Queue > 2500 || !IsLit(item)) continue;
-                var srcMat = item.Material;
-                Material material;
-                ulong matHandle;
-                int pass;
-                if (ReferenceEquals(srcMat, lastSourceMat))
+                EnsureBuiltinItemsMaterialized();
+                var items = CollectionsMarshal.AsSpan(s_Items);
+                Material lastSourceMat = null;
+                Material lastDrawnMat = null;
+                ulong lastDrawnHandle = 0;
+                int lastPass = -1;
+                bool lastHasPass = false;
+                for (int i = 0; i < items.Length; i++)
                 {
-                    if (!lastHasPass) continue;
-                    material = lastDrawnMat;
-                    matHandle = lastDrawnHandle;
-                    pass = lastPass;
-                }
-                else
-                {
-                    lastSourceMat = srcMat;
-                    lastHasPass = ShadowCaster(srcMat, out material, out pass);
-                    if (!lastHasPass)
+                    ref readonly var item = ref items[i];
+                    if (item.Queue > 2500 || !IsLit(item)) continue;
+                    var srcMat = item.Material;
+                    Material material;
+                    ulong matHandle;
+                    int pass;
+                    if (ReferenceEquals(srcMat, lastSourceMat))
                     {
-                        lastDrawnMat = null;
-                        lastDrawnHandle = 0;
-                        lastPass = -1;
-                        continue;
+                        if (!lastHasPass) continue;
+                        material = lastDrawnMat;
+                        matHandle = lastDrawnHandle;
+                        pass = lastPass;
                     }
-                    lastDrawnMat = material;
-                    lastDrawnHandle = matHandle = material.Sync();
-                    lastPass = pass;
-                }
-                if (ReferenceEquals(material, srcMat))
-                    EmitDraw(in item, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
-                else
-                {
-                    var draw = item;
-                    draw.Material = material;
-                    EmitDraw(in draw, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    else
+                    {
+                        lastSourceMat = srcMat;
+                        lastHasPass = ShadowCaster(srcMat, out material, out pass);
+                        if (!lastHasPass)
+                        {
+                            lastDrawnMat = null;
+                            lastDrawnHandle = 0;
+                            lastPass = -1;
+                            continue;
+                        }
+                        lastDrawnMat = material;
+                        lastDrawnHandle = matHandle = material.Sync();
+                        lastPass = pass;
+                    }
+                    if (ReferenceEquals(material, srcMat))
+                        EmitDraw(in item, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    else
+                    {
+                        var draw = item;
+                        draw.Material = material;
+                        EmitDraw(in draw, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    }
                 }
             }
             GfxStream.Keyword("SHADOWS_DEPTH", false);
@@ -821,6 +865,10 @@ namespace Unbound.Runtime
         {
             s_Casters.Clear();
             s_ResolvedCasters.Clear();
+            s_BuiltinCasterCount = 0;
+            s_BuiltinCasterLayoutEpoch = 0;
+            s_BuiltinCasterContext = null;
+            s_BuiltinCastersMaterialized = true;
             using var stripShadows = new StripShadowScope(context, true, light);
             var camDistances = Compat.RenderingMeasured ? context.LayerCullDistanceSpan : ReadOnlySpan<float>.Empty;
             bool spherical = Compat.RenderingMeasured && context.LayerCullSpherical;
@@ -889,6 +937,44 @@ namespace Unbound.Runtime
                             RenderWorldNative.ReturnShadowVisList(snapVis);
                         }
                     }
+                    else if (RenderWorldNative.HasDrawTable && !Trace.RenderDetailOn)
+                    {
+                        if (visCount > 0)
+                        {
+                            if (s_BuiltinCasterSlots == null || s_BuiltinCasterSlots.Length < visCount)
+                                s_BuiltinCasterSlots = new uint[Math.Max(visCount, 64)];
+                            int slotOut = 0;
+                            for (int i = 0; i < visCount; i++)
+                            {
+                                uint entry = visBuf[i];
+                                var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                                if (!r) continue;
+                                bool seen = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
+                                if (!BakedLighting.CastsRealtimeShadow(light, r))
+                                {
+                                    if (seen) RenderWorldNative.UpdateRendererVisibility(r);
+                                    continue;
+                                }
+                                if (seen) r.m_RenderedFrame = frameCount;
+                                if (r is MeshRenderer || r is SkinnedMeshRenderer)
+                                {
+                                    s_BuiltinCasterSlots[slotOut++] = entry;
+                                }
+                                else
+                                {
+                                    try { r.CollectDraws(context, s_Casters); }
+                                    catch (Exception e) { Debug.LogException(e, r); }
+                                }
+                            }
+                            if (slotOut > 0)
+                            {
+                                s_BuiltinCasterCount = slotOut;
+                                s_BuiltinCasterLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+                                s_BuiltinCasterContext = context;
+                                s_BuiltinCastersMaterialized = false;
+                            }
+                        }
+                    }
                     else
                     {
                         if (SkinningNative.HasBatch && visCount >= 2)
@@ -955,8 +1041,33 @@ namespace Unbound.Runtime
             // Pre-resolve ShadowCaster material/pass/handle and culling bounds once per light so
             // multi-cascade directional (up to 4x) and point-cube (6x) passes avoid redundant
             // ShaderPassInfo scans, Material.Sync calls, and CullingBounds recomputations.
+            ResolveCollectedCasters();
+        }
+
+        static void EnsureBuiltinCastersMaterialized()
+        {
+            if (s_BuiltinCastersMaterialized) return;
+            s_BuiltinCastersMaterialized = true;
+            int count = s_BuiltinCasterCount;
+            var slots = s_BuiltinCasterSlots;
+            if (count <= 0 || slots == null) return;
+            var context = s_BuiltinCasterContext ?? s_FallbackCasterContext;
+            BatchSkinSlotArray(slots, count);
+            for (int i = 0; i < count; i++)
+            {
+                var r = RenderRegistry.Renderers.SlotAt((int)(slots[i] & RenderWorldNative.SlotMask));
+                if (!r) continue;
+                try { r.CollectDraws(context, s_Casters); }
+                catch (Exception e) { Debug.LogException(e, r); }
+            }
+            ResolveCollectedCasters();
+        }
+
+        static void ResolveCollectedCasters()
+        {
             int casterCount = s_Casters.Count;
-            if (casterCount > 0)
+            int startIdx = s_ResolvedCasters.Count;
+            if (casterCount > startIdx)
             {
                 if (s_ResolvedCasters.Capacity < casterCount) s_ResolvedCasters.Capacity = casterCount;
                 var casterSpan = CollectionsMarshal.AsSpan(s_Casters);
@@ -965,7 +1076,7 @@ namespace Unbound.Runtime
                 ulong lastMatHandle = 0;
                 int lastPass = -1;
                 bool lastHasPass = false;
-                for (int i = 0; i < casterCount; i++)
+                for (int i = startIdx; i < casterCount; i++)
                 {
                     ref readonly var source = ref casterSpan[i];
                     var srcMat = source.Material;
@@ -1027,7 +1138,14 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static List<DrawItem> CollectedCastersForTests => s_Casters;
+        internal static List<DrawItem> CollectedCastersForTests
+        {
+            get
+            {
+                EnsureBuiltinCastersMaterialized();
+                return s_Casters;
+            }
+        }
         internal static RenderTexture CameraDepthForTests => s_CameraDepth;
         internal static RenderTexture ScreenShadowMaskForTests => s_ScreenShadowMask;
         internal static bool HasScreenShadowsForTests => s_ScreenShadows;
@@ -1062,6 +1180,17 @@ namespace Unbound.Runtime
         /// pass's culling off).</summary>
         static void DrawCasters(ShadowSplitData split = default)
         {
+            if (!s_BuiltinCastersMaterialized && s_BuiltinCasterCount > 0)
+            {
+                if (TryDrawBuiltinCastersNative(s_BuiltinCasterContext, s_BuiltinCasterSlots, s_BuiltinCasterCount, s_BuiltinCasterLayoutEpoch, in split))
+                {
+                    if (s_Casters.Count == 0) return;
+                }
+                else
+                {
+                    EnsureBuiltinCastersMaterialized();
+                }
+            }
             bool twoSided = false;
             var casters = CollectionsMarshal.AsSpan(s_Casters);
             bool hasPlanes = split.cullingPlaneCount > 0;
@@ -1498,6 +1627,7 @@ namespace Unbound.Runtime
             s_ShadowTemporaries.Clear();
             ClearLightShadows();
             s_ResolvedCasters.Clear();
+            s_BuiltinCasterContext = null;
             s_CameraDepth = null;
             s_CameraDepthNormals = null;
             s_CameraResolvedDepth = null;

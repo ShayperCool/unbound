@@ -520,7 +520,7 @@ namespace Unbound.Runtime
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    internal struct NativeVisibleEmitParams
+    internal unsafe struct NativeVisibleEmitParams
     {
         internal long SequenceStart;
         internal uint Stamp;
@@ -552,12 +552,13 @@ namespace Unbound.Runtime
         internal byte DirectSubmit;
         internal byte StripSlotBits;
         internal byte HasScissor;
-        internal byte Pad0;
-        internal byte Pad1;
+        internal byte IncludeShadowsOnly;
+        internal byte CullPlaneCount;
         internal byte Pad2;
         internal byte Pad3;
         internal byte Pad4;
         internal Rect Scissor;
+        internal NativePlane* CullPlanes;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -2104,8 +2105,17 @@ namespace Unbound.Runtime
         {
             result = default;
             var api = s_Api;
-            if (api == null || api->DrawTableCollectAndEmitVisible == null || visibleCount <= 0 || visibleSlots == null) return;
+            if (api == null || api->DrawTableCollectAndEmitVisible == null) return;
             Transform.SyncJobs();
+            if (visibleCount <= 0 || visibleSlots == null)
+            {
+                fixed (NativeVisibleEmitParams* ep = &emitParams)
+                fixed (NativeShadowEmitResult* rp = &result)
+                {
+                    api->DrawTableCollectAndEmitVisible(tableId, null, 0u, ep, rp);
+                }
+                return;
+            }
             fixed (uint* vsPtr = visibleSlots)
             fixed (NativeVisibleEmitParams* ep = &emitParams)
             fixed (NativeShadowEmitResult* rp = &result)

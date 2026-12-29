@@ -691,8 +691,7 @@ fn bench_draw_table() {
         direct_submit: 0,
         strip_slot_bits: 0,
         has_scissor: 0,
-        _pad0: [0; 5],
-        scissor: [0.0; 4],
+        ..Default::default()
     };
 
     for _ in 0..5 {

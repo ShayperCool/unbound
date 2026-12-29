@@ -521,6 +521,10 @@ namespace Unbound.Runtime
             ForgetMotionChanges();
             PurgeMotionTextures();
             s_Items.Clear();
+            s_DeferredBuiltinItemsPending = false;
+            s_DeferredBuiltinItemsContext = null;
+            s_DeferredBuiltinItemsCamera = null;
+            s_BuiltinFallbackItems.Clear();
             s_Visible.Clear();
             s_EditSingleCamera.Clear();
             s_MotionDynamic.Clear();

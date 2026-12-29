@@ -24,7 +24,7 @@ pub struct NativePlane {
 
 /// Precomputed plane SoA for up to 18 planes (camera frustum = 6, SRP = <=10, shadow hull = <=18).
 #[derive(Clone, Copy)]
-struct PlaneSet<const N: usize> {
+pub(crate) struct PlaneSet<const N: usize> {
     count: usize,
     nx: [f32; N],
     ny: [f32; N],
@@ -36,7 +36,7 @@ struct PlaneSet<const N: usize> {
 }
 
 impl<const N: usize> PlaneSet<N> {
-    fn from_planes(planes: &[NativePlane]) -> Self {
+    pub(crate) fn from_planes(planes: &[NativePlane]) -> Self {
         let count = planes.len().min(N);
         let mut set = Self {
             count,
@@ -191,7 +191,15 @@ impl<const N: usize> PlaneSet<N> {
     /// Scalar exact plane test matching `FrameBuilder.InFrustum` / `SplitCullContext.Sees`:
     /// `distance + radius < 0.0`.
     #[inline]
-    fn inside_plus_scalar(&self, cx: f32, cy: f32, cz: f32, ex: f32, ey: f32, ez: f32) -> bool {
+    pub(crate) fn inside_plus_scalar(
+        &self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        ex: f32,
+        ey: f32,
+        ez: f32,
+    ) -> bool {
         for i in 0..self.count {
             let dist = ((self.nx[i] * cx + self.ny[i] * cy) + self.nz[i] * cz) + self.d[i];
             let radius = (self.ax[i] * ex + self.ay[i] * ey) + self.az[i] * ez;

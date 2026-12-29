@@ -217,14 +217,17 @@ namespace UnityEngine.Tests
             Assert.Equal(53, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.HasScissor)));
             Assert.Equal(56, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.Scissor)));
 
-            Assert.Equal(112, Marshal.SizeOf<NativeVisibleEmitParams>());
+            Assert.Equal(120, Marshal.SizeOf<NativeVisibleEmitParams>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.SequenceStart)));
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamPos)));
             Assert.Equal(60, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamAxis)));
             Assert.Equal(84, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.AxisMode)));
             Assert.Equal(88, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.DirectSubmit)));
             Assert.Equal(90, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.HasScissor)));
+            Assert.Equal(91, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.IncludeShadowsOnly)));
+            Assert.Equal(92, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CullPlaneCount)));
             Assert.Equal(96, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.Scissor)));
+            Assert.Equal(112, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CullPlanes)));
 
             Assert.Equal(88, Marshal.SizeOf<NativeEmitSegment>());
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeEmitSegment>(nameof(NativeEmitSegment.FirstMaterial)));
@@ -396,6 +399,8 @@ namespace UnityEngine.Tests
                 byte op = buf[pos++];
                 switch (op)
                 {
+                    case 1: pos += 16; break; // BeginFrameOp
+                    case 2: break; // EndFrameOp
                     case 3: pos += 24; break; // SetTargetOp
                     case 4: pos += 25; break; // ClearOp
                     case 5: pos += 16; break; // ViewportOp
@@ -409,7 +414,7 @@ namespace UnityEngine.Tests
                     case 8: pos += 5; break; // KeywordOp
                     case 9: // DrawOp
                     {
-                        ulong mat = BitConverter.ToUInt64(buf.Slice(pos + 8, 8));
+                        ulong mat = BitConverter.ToUInt64(buf.Slice(pos + 12, 8));
                         var m = new Matrix4x4();
                         int mPos = pos + 24;
                         for (int i = 0; i < 16; i++)
@@ -437,7 +442,15 @@ namespace UnityEngine.Tests
                         pos += 4 + (int)n * 4;
                         break;
                     }
+                    case 17: pos += 8; break; // DepthBiasOp
+                    case 18: // StateOverrideOp
+                    {
+                        byte has = buf[pos++];
+                        if (has != 0) pos += 35;
+                        break;
+                    }
                     case 19: pos += 1; break; // ColorSpaceOp
+                    case 40: pos += 10; break; // ShadowSamplingModeOp
                     case 41: pos += 4; break; // DefaultRenderingLayerOp
                     case 44: // DefineStringOp
                     {
@@ -459,6 +472,7 @@ namespace UnityEngine.Tests
                     }
                     case 46: pos += 12; break; // DrawIndexRangeOp
                     case 47: pos += 1; break;  // SrpBatchingOp
+                    case 48: pos += 1; break;  // ViewportTagOp
                     default:
                         throw new InvalidOperationException($"Unexpected opcode {op} at offset {pos - 1} (len={buf.Length})");
                 }
@@ -1763,6 +1777,193 @@ namespace UnityEngine.Tests
             {
                 rFirst.m_InstanceID = origFirstId;
                 rSecond.m_InstanceID = origSecondId;
+            }
+        }
+
+        [Fact]
+        public void BuiltinForwardMixedNativeAndFallbackPreservesOrderAndTransparentQueueIsolation()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            var prevRp = GraphicsSettings.defaultRenderPipeline;
+            GraphicsSettings.defaultRenderPipeline = null;
+            try
+            {
+                var cam = MakeCamera();
+                cam.transform.position = Vector3.zero;
+                cam.transform.rotation = Quaternion.identity;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.allowMSAA = false;
+                cam.allowHDR = false;
+
+                var rt = Track(new RenderTexture(64, 64, 24));
+                rt.Create();
+                cam.targetTexture = rt;
+
+                var mesh = MakeQuadMesh("BuiltinMixQuad");
+                var fwdShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinMixFwd\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } } }"));
+                var opqMatA = Track(new Material(fwdShader) { name = "OpqMatA", renderQueue = 2000 });
+                var opqMatB = Track(new Material(fwdShader) { name = "OpqMatB", renderQueue = 2050 });
+                var transMat = Track(new Material(fwdShader) { name = "TransMat", renderQueue = 3000 });
+
+                // Native opaque MeshRenderer (queue 2000)
+                var nativeMr = MakeMeshRenderer("NativeOpq", new Vector3(-1f, 0f, 5f), mesh, opqMatA);
+
+                // Fallback opaque MeshRenderer via MaterialPropertyBlock (queue 2050 -> must sort after queue 2000)
+                var mpbMr = MakeMeshRenderer("MpbOpq", new Vector3(1f, 0f, 5f), mesh, opqMatB);
+                var mpb = new MaterialPropertyBlock();
+                mpb.SetFloat("_TestProp", 1f);
+                mpbMr.SetPropertyBlock(mpb);
+
+                // SkinnedMeshRenderer (native skinned slot, queue 2000)
+                var smrGo = Track(new GameObject("BuiltinSkinned"));
+                smrGo.transform.position = new Vector3(0f, 1f, 5f);
+                var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = mesh;
+                smr.sharedMaterial = opqMatA;
+
+                // Transparent ParticleSystemRenderer (queue 3000 -> must NOT appear in opaque pass and must draw in transparent pass)
+                var psGo = Track(new GameObject("BuiltinParticles"));
+                psGo.transform.position = new Vector3(0f, 0f, 6f);
+                var ps = psGo.AddComponent<ParticleSystem>();
+                var psr = psGo.GetComponent<ParticleSystemRenderer>();
+                psr.sharedMaterial = transMat;
+                ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 5f, startSize = 1f }, 1);
+
+                ulong opqAHandle = opqMatA.Sync(profileDraw: false);
+                ulong opqBHandle = opqMatB.Sync(profileDraw: false);
+                ulong transHandle = transMat.Sync(profileDraw: false);
+
+                List<(ulong Material, Matrix4x4 Model)> RenderBuiltinFrame()
+                {
+                    GfxStream.Flush();
+                    GfxStream.BeginFrame(64, 64, ColorSpace.Gamma);
+                    FrameBuilder.RenderCamera(cam, automatic: false);
+                    var ops = ReadDrawOps(GfxStream.Recorded);
+                    GfxStream.EndFrame();
+                    FrameBuilder.EndFrameShadowSlotCache();
+                    return ops;
+                }
+
+                // Run both cold-populate (frame 0) and warm-cached (frame 1) passes.
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    var ops = RenderBuiltinFrame();
+                    Assert.Equal(4, ops.Count);
+                    // Queue 2000 native + skinned before queue 2050 MPB fallback before queue 3000 transparent particles.
+                    Assert.Equal(opqAHandle, ops[0].Material);
+                    Assert.Equal(opqAHandle, ops[1].Material);
+                    // MPB renderer uses a derived material handle distinct from base opqAHandle/opqBHandle/transHandle.
+                    Assert.NotEqual(0UL, ops[2].Material);
+                    Assert.NotEqual(opqAHandle, ops[2].Material);
+                    Assert.NotEqual(transHandle, ops[2].Material);
+                    Assert.Equal(1f, ops[2].Model.m03, 3);
+                    Assert.Equal(transHandle, ops[3].Material);
+                }
+
+                // Control: disabling all renderers yields 0 draws across repeated frames without stale DrawTable keys.
+                nativeMr.enabled = false;
+                mpbMr.enabled = false;
+                smr.enabled = false;
+                psr.enabled = false;
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    var ops = RenderBuiltinFrame();
+                    Assert.Empty(ops);
+                }
+            }
+            finally
+            {
+                GraphicsSettings.defaultRenderPipeline = prevRp;
+            }
+        }
+
+        [Fact]
+        public void BuiltinCameraDepthAndShadowCastersNativeExplicitPass()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            var prevRp = GraphicsSettings.defaultRenderPipeline;
+            var prevShadows = QualitySettings.shadows;
+            var prevCascades = QualitySettings.shadowCascades;
+            var prevDist = QualitySettings.shadowDistance;
+            GraphicsSettings.defaultRenderPipeline = null;
+            QualitySettings.shadows = ShadowQuality.All;
+            QualitySettings.shadowCascades = 2;
+            QualitySettings.shadowDistance = 50f;
+            try
+            {
+                var cam = MakeCamera();
+                cam.transform.position = new Vector3(0f, 2f, -8f);
+                cam.transform.LookAt(Vector3.zero);
+                cam.depthTextureMode = DepthTextureMode.Depth;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.allowMSAA = false;
+                cam.allowHDR = false;
+
+                var rt = Track(new RenderTexture(64, 64, 24));
+                rt.Create();
+                cam.targetTexture = rt;
+
+                var lightGo = Track(new GameObject("BuiltinShadowDirLight"));
+                lightGo.transform.rotation = Quaternion.Euler(45f, -30f, 0f);
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Hard;
+
+                var mesh = MakeQuadMesh("BuiltinShadowQuad");
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinShadowExplicit\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } } }"));
+                var mat = Track(new Material(shader) { name = "ShadowExplicitMat", renderQueue = 2000 });
+
+                var mrOn = MakeMeshRenderer("CasterOn", new Vector3(-1f, 0f, 0f), mesh, mat);
+                mrOn.shadowCastingMode = ShadowCastingMode.On;
+
+                var mrShadowsOnly = MakeMeshRenderer("CasterShadowsOnly", new Vector3(1f, 0f, 0f), mesh, mat);
+                mrShadowsOnly.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+
+                var mrTwoSided = MakeMeshRenderer("CasterTwoSided", new Vector3(0f, 1f, 0f), mesh, mat);
+                mrTwoSided.shadowCastingMode = ShadowCastingMode.TwoSided;
+
+                var mrOff = MakeMeshRenderer("CasterOff", new Vector3(0f, -1f, 0f), mesh, mat);
+                mrOff.shadowCastingMode = ShadowCastingMode.Off;
+
+                int RenderAndCount()
+                {
+                    GfxStream.Flush();
+                    GfxStream.BeginFrame(64, 64, ColorSpace.Gamma);
+                    FrameBuilder.RenderCamera(cam, automatic: false);
+                    var ops = ReadDrawOps(GfxStream.Recorded);
+                    GfxStream.EndFrame();
+                    FrameBuilder.EndFrameShadowSlotCache();
+                    return ops.Count;
+                }
+
+                // Cold populate (frame 0) and warm cached native PassModeExplicit (frame 1) must emit identical draw counts.
+                int coldCount = RenderAndCount();
+                int warmCount = RenderAndCount();
+                Assert.True(coldCount > 0);
+                Assert.Equal(coldCount, warmCount);
+
+                var casters = FrameBuilder.CollectedCastersForTests;
+                Assert.Contains(casters, d => ReferenceEquals(d.Renderer, mrOn));
+                Assert.Contains(casters, d => ReferenceEquals(d.Renderer, mrShadowsOnly));
+                Assert.Contains(casters, d => ReferenceEquals(d.Renderer, mrTwoSided));
+                Assert.DoesNotContain(casters, d => ReferenceEquals(d.Renderer, mrOff));
+
+                // Control: disabling shadow casting on mrOn immediately drops its draws on the next frame.
+                mrOn.shadowCastingMode = ShadowCastingMode.Off;
+                int afterDisableCount = RenderAndCount();
+                Assert.True(afterDisableCount < warmCount, $"Expected fewer draws after disabling shadow caster ({afterDisableCount} vs {warmCount})");
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, mrOn));
+            }
+            finally
+            {
+                GraphicsSettings.defaultRenderPipeline = prevRp;
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowCascades = prevCascades;
+                QualitySettings.shadowDistance = prevDist;
             }
         }
     }

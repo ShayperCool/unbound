@@ -183,11 +183,12 @@ namespace Unbound.Runtime
                 }
             }
 
-            /// <summary>Native visible renderer slots captured by <see cref="CollectCameraItems"/> for
-            /// direct Built-in forward native draw-table emission (<c>-1</c> when unavailable).</summary>
+            /// <summary>Native visible renderer slots captured by Built-in culling for
+            /// direct Built-in forward/depth native draw-table emission (<c>-1</c> when unavailable).</summary>
             internal uint[] BuiltinVisibleSlots;
             internal int BuiltinVisibleCount = -1;
             internal int BuiltinVisibleLayoutEpoch = -1;
+            internal bool BuiltinVisibleValid;
 
             internal void ResetReferences()
             {
@@ -199,6 +200,7 @@ namespace Unbound.Runtime
                 CanvasCopies = 1;
                 BuiltinVisibleCount = -1;
                 BuiltinVisibleLayoutEpoch = -1;
+                BuiltinVisibleValid = false;
             }
         }
 
@@ -813,6 +815,12 @@ namespace Unbound.Runtime
         static NativeSortLevel[] s_FallbackNativeSortLevels = new NativeSortLevel[32];
         static DrawItem[] s_SortForCameraScratch = new DrawItem[64];
         static readonly List<SkinnedMeshRenderer> s_BuiltinSkinBatch = new List<SkinnedMeshRenderer>();
+        static readonly List<DrawItem> s_BuiltinFallbackItems = new List<DrawItem>(64);
+        static ulong[] s_BuiltinFallbackMatHandles = new ulong[64];
+        static uint[] s_BuiltinExtraFallbackSlots = new uint[64];
+        static bool s_DeferredBuiltinItemsPending;
+        static CameraContext s_DeferredBuiltinItemsContext;
+        static Camera s_DeferredBuiltinItemsCamera;
 
         /// <summary>Monotonically increasing counter bumped on each <see cref="RenderCameraCore"/>
         /// invocation so per-camera render passes (e.g. shadow caster + main draw collection) can

@@ -30,10 +30,12 @@ namespace Unbound.Runtime
         struct CachedDrawTableMaterial
         {
             internal Material Material;
+            internal Material DrawnMaterial;
             internal int Version;
             internal int Queue;
             internal int PassCount;
             internal int ShaderId;
+            internal int ExplicitPass;
             internal int ForwardAddPass;
             internal ulong VariantKey;
             internal ulong Handle;
@@ -563,7 +565,8 @@ namespace Unbound.Runtime
                     for (int i = 0; i < table.MaterialCount; i++)
                     {
                         var m = table.Materials[i].Material;
-                        if (m == null || m.m_Destroyed) { drop = true; break; }
+                        var dm = table.Materials[i].DrawnMaterial;
+                        if (m == null || m.m_Destroyed || (dm != null && dm.m_Destroyed)) { drop = true; break; }
                     }
                 }
                 if (!drop)
@@ -624,9 +627,10 @@ namespace Unbound.Runtime
                 {
                     ref var cm = ref table.Materials[i];
                     var mat = cm.Material;
-                    if (mat == null || mat.m_Destroyed) { reusable = false; break; }
+                    var prevDrawn = cm.DrawnMaterial;
+                    if (mat == null || mat.m_Destroyed || (prevDrawn != null && prevDrawn.m_Destroyed)) { reusable = false; break; }
                     mat.Inherit();
-                    if (mat.m_Version != cm.Version || texSyncChanged)
+                    if (mat.m_Version != cm.Version || texSyncChanged || (prevDrawn != null && prevDrawn.m_Dirty))
                     {
                         if (passMode == RenderWorldNative.PassModeBuiltinForward)
                         {
@@ -650,6 +654,28 @@ namespace Unbound.Runtime
                             if (hp && !hd)
                             {
                                 ulong newHandle = mat.SyncFast();
+                                if (newHandle != cm.Handle)
+                                {
+                                    cm.Handle = newHandle;
+                                    RenderWorldNative.DrawTableUpdateMaterialHandle(table.TableId, (uint)i, newHandle);
+                                }
+                            }
+                        }
+                        else if (passMode == RenderWorldNative.PassModeExplicit)
+                        {
+                            ulong srcHandle = mat.SyncFast();
+                            int q = mat.QueueForDraw();
+                            bool hp = ShadowCaster(mat, out var drawnMat, out int explicitPass);
+                            int sid = hp && drawnMat?.shader != null ? drawnMat.shader.GetInstanceID() : 0;
+                            if (hp != cm.HasPass || q != cm.Queue || explicitPass != cm.ExplicitPass
+                                || sid != cm.ShaderId || !ReferenceEquals(drawnMat, cm.DrawnMaterial))
+                            {
+                                reusable = false;
+                                break;
+                            }
+                            if (hp)
+                            {
+                                ulong newHandle = ReferenceEquals(drawnMat, mat) ? srcHandle : drawnMat.SyncFast();
                                 if (newHandle != cm.Handle)
                                 {
                                     cm.Handle = newHandle;
@@ -704,6 +730,11 @@ namespace Unbound.Runtime
                             {
                                 var sh = mat.shader;
                                 hp = sh == null || !sh.IsLodHidden;
+                                q = hp ? mat.QueueForDraw() : 0;
+                            }
+                            else if (passMode == RenderWorldNative.PassModeExplicit)
+                            {
+                                hp = ShadowCaster(mat, out _, out _);
                                 q = hp ? mat.QueueForDraw() : 0;
                             }
                             else
@@ -803,10 +834,13 @@ namespace Unbound.Runtime
             bool hasPass;
             bool enableInst = mat.enableInstancing;
             bool supportsInst = false;
+            int explicitPass = -1;
             int addPass = -1;
             bool isVertexLit = false;
             bool hasGrabPass = false;
             uint taggedBlockIdx = 0u;
+            Material drawnMat = mat;
+            ulong handle;
             if (passMode == RenderWorldNative.PassModeBuiltinForward)
             {
                 queue = mat.QueueForDraw();
@@ -819,6 +853,18 @@ namespace Unbound.Runtime
                 shaderId = sh != null ? sh.GetInstanceID() : 0;
                 addPass = mat.PassDisabled("ForwardAdd") ? -1 : ForwardAddPass(sh);
                 isVertexLit = ClassifyVertexLit(sh) != VertexLitKind.None;
+                handle = hasPass && !hasDisabled ? mat.SyncFast() : 0UL;
+            }
+            else if (passMode == RenderWorldNative.PassModeExplicit)
+            {
+                // Preserve Sync of the source material even when it lacks a ShadowCaster pass.
+                ulong srcHandle = mat.SyncFast();
+                queue = mat.QueueForDraw();
+                hasDisabled = false;
+                hasPass = ShadowCaster(mat, out drawnMat, out explicitPass);
+                passCount = hasPass ? 1 : 0;
+                shaderId = hasPass && drawnMat?.shader != null ? drawnMat.shader.GetInstanceID() : 0;
+                handle = hasPass ? (ReferenceEquals(drawnMat, mat) ? srcHandle : drawnMat.SyncFast()) : 0UL;
             }
             else
             {
@@ -830,18 +876,20 @@ namespace Unbound.Runtime
                     int bi = tagged.IndexFor(mat, firstPass);
                     if (tagged.Block(bi).HasValue) taggedBlockIdx = (uint)(bi + 1);
                 }
+                handle = hasPass && !hasDisabled ? mat.SyncFast() : 0UL;
             }
-            ulong handle = hasPass && !hasDisabled ? mat.SyncFast() : 0UL;
             int idx = table.MaterialCount++;
             if (idx == table.Materials.Length)
                 Array.Resize(ref table.Materials, table.Materials.Length * 2);
             table.Materials[idx] = new CachedDrawTableMaterial
             {
                 Material = mat,
+                DrawnMaterial = drawnMat,
                 Version = mat.m_Version,
                 Queue = queue,
                 PassCount = passCount,
                 ShaderId = shaderId,
+                ExplicitPass = explicitPass,
                 ForwardAddPass = addPass,
                 VariantKey = variantKey,
                 Handle = handle,
@@ -851,7 +899,7 @@ namespace Unbound.Runtime
                 HasGrabPass = hasGrabPass,
                 EnableInstancing = enableInst,
                 SupportsInstancing = supportsInst,
-                HasEnabledMotionVectorsPass = passMode != RenderWorldNative.PassModeBuiltinForward && HasEnabledMotionVectorsPass(mat),
+                HasEnabledMotionVectorsPass = passMode == RenderWorldNative.PassModeSrpTagged && HasEnabledMotionVectorsPass(mat),
                 TaggedBlockIdx = taggedBlockIdx,
             };
             matSlot = (uint)idx;

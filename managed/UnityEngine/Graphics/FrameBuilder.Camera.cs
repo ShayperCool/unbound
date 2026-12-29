@@ -90,6 +90,9 @@ namespace Unbound.Runtime
             var effects = s_EmptyImageEffects;
             var opaqueEffects = s_EmptyImageEffects;
             var savedShadowState = PushShadowCameraState();
+            bool prevDeferredPending = s_DeferredBuiltinItemsPending;
+            var prevDeferredContext = s_DeferredBuiltinItemsContext;
+            var prevDeferredCamera = s_DeferredBuiltinItemsCamera;
             try
             {
                 // From the camera's first callback to its last.
@@ -108,20 +111,42 @@ namespace Unbound.Runtime
                     StaticBatchingUtility.CombineSceneStaticIfNeeded();
                 using var contextScope = RentContext();
                 var context = CullCamera(camera, contextScope.Context);
-                CollectCameraItems(context);
-                CollectProjectorDraws(context, s_Visible, s_Items);
-                foreach (var source in Sources)
-                {
-                    try { source.CollectCameraDraws(context, s_Items); }
-                    catch (Exception e) { Debug.LogException(e); }
-                }
-                CollectQueued(context, s_Items);
-                ReplaceShaders(camera, s_Items);
                 var path = camera.actualRenderingPath;
                 bool deferred = path == RenderingPath.DeferredShading;
                 bool vertexLit = path == RenderingPath.VertexLit;
-                if (vertexLit) VertexLitShaders(s_Items);
-                SortForCamera(s_Items, camera.opaqueSortMode);
+                bool skipParticles = EditModeView.IsRenderingEditorCamera(camera) && !EditModeView.ShowParticles;
+                bool onlyCanvasSources = true;
+                for (int si = 0; si < Sources.Count; si++)
+                {
+                    if (Sources[si] is not CanvasSystem) { onlyCanvasSources = false; break; }
+                }
+                var preMode = camera.depthTextureMode;
+                bool canDeferBuiltinItems = !deferred && !vertexLit && !skipParticles && onlyCanvasSources
+                    && (preMode & (DepthTextureMode.DepthNormals | DepthTextureMode.MotionVectors)) == 0
+                    && RenderWorldNative.HasDrawTable
+                    && s_ShadowSlotCacheDepth == 0
+                    && s_Queued.Count == 0
+                    && Immediate.Queued.Count == 0
+                    && Projector.s_Enabled.Count == 0
+                    && camera.m_ReplacementShader == null
+                    && !Trace.RenderDetailOn
+                    && !SpriteMasking.HasActiveMasks
+                    && EnsureBuiltinVisibleSlots(context);
+                if (canDeferBuiltinItems)
+                {
+                    s_Items.Clear();
+                    s_Visible.Clear();
+                    s_DeferredBuiltinItemsContext = context;
+                    s_DeferredBuiltinItemsCamera = camera;
+                    s_DeferredBuiltinItemsPending = true;
+                }
+                else
+                {
+                    s_DeferredBuiltinItemsPending = false;
+                    s_DeferredBuiltinItemsContext = null;
+                    s_DeferredBuiltinItemsCamera = null;
+                    CollectAndSortBuiltinItems(camera, context, vertexLit);
+                }
                 ForwardLights.BeginCamera(camera);
                 s_CameraView = context.View;
                 if (messages)
@@ -374,7 +399,11 @@ namespace Unbound.Runtime
                 // after it; the Vertex Lit path has no shadows.
                 if (!deferred && ((mode & (DepthTextureMode.Depth | DepthTextureMode.MotionVectors)) != 0 || (!vertexLit && NeedsShadowDepth(context))))
                     CameraDepth(context, width, height, camera);
-                if ((mode & DepthTextureMode.DepthNormals) != 0) RenderDepthNormals(camera, context, width, height);
+                if ((mode & DepthTextureMode.DepthNormals) != 0)
+                {
+                    EnsureBuiltinItemsMaterialized();
+                    RenderDepthNormals(camera, context, width, height);
+                }
                 if (!deferred && !vertexLit) RenderShadows(camera, context, width, height);
                 ulong target = sceneTarget != null ? TextureHandles.Of(sceneTarget) : 0;
                 RenderTexture.SetActiveQuietly(sceneTarget);
@@ -394,7 +423,10 @@ namespace Unbound.Runtime
                         GfxStream.Clear((byte)(GfxStream.ClearDepth | GfxStream.ClearStencil), Color.black);
                 }
                 int transparent = 0;
-                while (transparent < s_Items.Count && s_Items[transparent].Queue <= 2500) transparent++;
+                if (!s_DeferredBuiltinItemsPending)
+                {
+                    while (transparent < s_Items.Count && s_Items[transparent].Queue <= 2500) transparent++;
+                }
                 int forwardOpaque = 0;
                 bool ownTargetDepth = false;
                 ulong depthAttachment = 0;
@@ -449,6 +481,12 @@ namespace Unbound.Runtime
                     if (!(!deferred && !vertexLit && context.BuiltinVisibleCount >= 0
                         && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, int.MinValue, 2500, s_ScreenShadows)))
                     {
+                        if (s_DeferredBuiltinItemsPending)
+                        {
+                            EnsureBuiltinItemsMaterialized();
+                            transparent = 0;
+                            while (transparent < s_Items.Count && s_Items[transparent].Queue <= 2500) transparent++;
+                        }
                         EmitItems(forwardOpaque, transparent, !deferred && !vertexLit
                             ? RenderDispatchContext.BuiltinForwardOpaque : RenderDispatchContext.Unknown);
                     }
@@ -462,7 +500,16 @@ namespace Unbound.Runtime
                 CameraPlanes?.Invoke(camera, false);
                 if (sky) RunEvent(camera, CameraEvent.AfterSkybox, sceneTarget);
                 // Motion vectors after the sky, before the opaque image effects (measured).
-                if (motion) RenderMotionVectors(camera, context, width, height, transparent, automatic);
+                if (motion)
+                {
+                    if (s_DeferredBuiltinItemsPending)
+                    {
+                        EnsureBuiltinItemsMaterialized();
+                        transparent = 0;
+                        while (transparent < s_Items.Count && s_Items[transparent].Queue <= 2500) transparent++;
+                    }
+                    RenderMotionVectors(camera, context, width, height, transparent, automatic);
+                }
                 RunEvent(camera, CameraEvent.BeforeImageEffectsOpaque, sceneTarget);
                 if (opaqueEffects.Count > 0) RunOpaqueImageEffects(opaqueEffects, sceneTarget, ref temporaries);
                 RunEvent(camera, CameraEvent.AfterImageEffectsOpaque, sceneTarget);
@@ -482,6 +529,12 @@ namespace Unbound.Runtime
                     if (!(!deferred && !vertexLit && context.BuiltinVisibleCount >= 0
                         && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, 2501, int.MaxValue, s_ScreenShadows)))
                     {
+                        if (s_DeferredBuiltinItemsPending)
+                        {
+                            EnsureBuiltinItemsMaterialized();
+                            transparent = 0;
+                            while (transparent < s_Items.Count && s_Items[transparent].Queue <= 2500) transparent++;
+                        }
                         EmitItems(transparent, s_Items.Count);
                     }
                     CameraPlanes?.Invoke(camera, true);
@@ -645,6 +698,9 @@ namespace Unbound.Runtime
                 if (screenStandIn != null) RenderTexture.ReleaseTemporary(screenStandIn);
                 ReleaseShadowTemporaries();
                 PopShadowCameraState(savedShadowState);
+                s_DeferredBuiltinItemsPending = prevDeferredPending;
+                s_DeferredBuiltinItemsContext = prevDeferredContext;
+                s_DeferredBuiltinItemsCamera = prevDeferredCamera;
                 CommandBuffer.ReleaseNamedTemporaries();
                 Camera.Internal_SetCurrent(previousCamera);
                 // RenderDontRestore leaves the camera's target active (measured).

@@ -60,8 +60,9 @@ namespace Unbound.Runtime
             for (int u = 0; u < usedSlots; u++)
             {
                 ref readonly var cm = ref table.Materials[res.UsedMatSlotsPtr[u]];
-                if (cm.Material != null && cm.Material.m_Handle == cm.Handle)
-                    cm.Material.MarkProfilerDrawEmitted();
+                var dm = cm.DrawnMaterial ?? cm.Material;
+                if (dm != null && dm.m_Handle == cm.Handle)
+                    dm.MarkProfilerDrawEmitted();
             }
         }
 
