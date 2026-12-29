@@ -332,5 +332,56 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(mesh); }
         }
+
+        [Fact]
+        public void EmptyParticleSystemPrepareCullingBoundsUsesEmitterAndMinExtent()
+        {
+            var go = new GameObject("empty_ps");
+            try
+            {
+                go.transform.position = new Vector3(3f, -2f, 5f);
+                var ps = go.AddComponent<ParticleSystem>();
+                var pr = go.GetComponent<ParticleSystemRenderer>();
+                Assert.NotNull(pr);
+                Assert.Equal(0, ps.particleCount);
+
+                pr.PrepareCullingBounds();
+                Near.Equal(new Vector3(3f, -2f, 5f), pr.CullingBounds.center, 1e-5f);
+                Assert.True(pr.CullingBounds.size.x > 0f && pr.CullingBounds.size.x <= 1e-3f);
+                Assert.True(pr.CullingBounds.size.y > 0f && pr.CullingBounds.size.y <= 1e-3f);
+                Assert.True(pr.CullingBounds.size.z > 0f && pr.CullingBounds.size.z <= 1e-3f);
+
+                // Frozen-bounds follow-up when emitter moves on a zero-dt frame.
+                ps.m_BoundsFrozen = true;
+                go.transform.position = new Vector3(10f, 4f, -1f);
+                pr.PrepareCullingBounds();
+                Near.Equal(new Vector3(10f, 4f, -1f), pr.CullingBounds.center, 1e-4f);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void PrepareDynamicRenderersForWillRenderRefreshesOnTransformOrInvalidation()
+        {
+            var skin = body.AddComponent<SkinnedMeshRenderer>();
+            skin.rootBone = rig.transform;
+            skin.localBounds = new Bounds(Vector3.zero, new Vector3(2f, 2f, 2f));
+            body.layer = 5;
+            rig.transform.position = new Vector3(4f, 0f, 0f);
+
+            RenderWorldNative.PrepareDynamicRenderersForWillRender(1 << 5);
+            Near.Equal(new Vector3(4f, 0f, 0f), skin.bounds.center, 1e-5f);
+
+            // Moving rootBone invalidates transform epoch; re-preparing must refresh bounds.
+            rig.transform.position = new Vector3(9f, 1f, -2f);
+            RenderWorldNative.PrepareDynamicRenderersForWillRender(1 << 5);
+            Near.Equal(new Vector3(9f, 1f, -2f), skin.bounds.center, 1e-5f);
+
+            // Local bounds write calls InvalidateDynamicSync; re-preparing must pick it up.
+            skin.localBounds = new Bounds(new Vector3(1f, 0f, 0f), new Vector3(4f, 4f, 4f));
+            RenderWorldNative.PrepareDynamicRenderersForWillRender(1 << 5);
+            Near.Equal(new Vector3(10f, 1f, -2f), skin.bounds.center, 1e-5f);
+            Near.Equal(new Vector3(4f, 4f, 4f), skin.bounds.size, 1e-5f);
+        }
     }
 }

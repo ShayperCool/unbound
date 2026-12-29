@@ -940,6 +940,15 @@ namespace UnityEngine
                     m_CullingBounds = bounds;
                 return;
             }
+            int count = ps.m_Count;
+            if (count <= 0)
+            {
+                var emptyEmitter = m_GameObject.m_Transform.position;
+                m_CullingBounds = new Bounds(emptyEmitter, new Vector3(MinCullingExtent, MinCullingExtent, MinCullingExtent));
+                m_ComputedCullingBounds = m_CullingBounds;
+                m_CullingBoundsToWorld = ps.SimulationToWorld();
+                return;
+            }
             float reach;
             switch (m_RenderMode)
             {
@@ -974,7 +983,6 @@ namespace UnityEngine
             bool constantSize = !ps.m_Size.enabled && !ps.m_SizeBySpeed.enabled && !ps.m_Noise.enabled;
             bool storage3DSize = ps.m_Storage3DSize;
             var particles = ps.m_Particles;
-            int count = ps.m_Count;
             for (int i = 0; i < count; i++)
             {
                 ref var p = ref particles[i];

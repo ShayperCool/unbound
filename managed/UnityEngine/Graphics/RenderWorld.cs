@@ -832,6 +832,10 @@ namespace Unbound.Runtime
         static uint s_SyncedPreparedMask;
         static uint s_SyncedAnyMask;
         static bool s_SyncedUseCullingBounds;
+        static int s_WillRenderPreparedEpoch = -1;
+        static int s_WillRenderPreparedFrame = int.MinValue;
+        static ulong s_WillRenderPreparedTransformEpoch;
+        static uint s_WillRenderPreparedMask;
         static bool s_InSyncDynamicRenderers;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -977,6 +981,8 @@ namespace Unbound.Runtime
             s_SyncedDynamicEpoch = -1;
             s_SyncedPreparedMask = 0;
             s_SyncedAnyMask = 0;
+            s_WillRenderPreparedEpoch = -1;
+            s_WillRenderPreparedMask = 0;
             RenderRegistry.Renderers.MarkNativeDesynced();
             for (int i = 0; i < LODGroup.s_Live.Count; i++)
                 LODGroup.s_Live[i].m_NativeLodSlot = -1;
@@ -1575,10 +1581,20 @@ namespace Unbound.Runtime
             uint maskToSync = cullingMask & ~alreadySynced;
             if (sameSnapshot && maskToSync == 0) return;
 
+            uint alreadyWillRenderPrepared = s_TransformEpochPtr != null
+                && s_WillRenderPreparedEpoch == epochBefore
+                && s_WillRenderPreparedFrame == frame
+                && s_WillRenderPreparedTransformEpoch == tEpoch
+                ? s_WillRenderPreparedMask
+                : 0u;
+            uint prepareMask = prepare ? (maskToSync & ~alreadyWillRenderPrepared) : 0u;
+            uint batchMask = maskToSync & ~alreadyWillRenderPrepared;
+
             s_InSyncDynamicRenderers = true;
             try
             {
-                ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, maskToSync, prepare);
+                if (batchMask != 0)
+                    ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, batchMask, prepare && prepareMask != 0);
                 bool canBatchBounds = api->RendererSetWorldBoundsBatch != null;
                 int batchCount = 0;
                 for (int i = 0; i < s_DynamicRenderers.Count; i++)
@@ -1587,9 +1603,12 @@ namespace Unbound.Runtime
                     if (r == null || r.m_Destroyed || r.m_NativeRenderSlot < 0) continue;
                     var go = r.m_GameObject;
                     if (go == null || !go.ActiveInHierarchyNoThrow || !r.m_Enabled || r.forceRenderingOff) continue;
-                    if ((maskToSync & (1u << go.m_Layer)) == 0) continue;
+                    uint layerBit = 1u << go.m_Layer;
+                    if ((maskToSync & layerBit) == 0) continue;
                     bool nothingToDraw = r.NothingToDraw;
-                    if (prepare && !nothingToDraw) r.PrepareCullingBounds();
+                    if ((prepareMask & layerBit) != 0 && !nothingToDraw
+                        && (r is SkinnedMeshRenderer || r is ParticleSystemRenderer))
+                        r.PrepareCullingBounds();
                     var b = useCullingBounds ? r.CullingBounds : r.BoundsFast;
                     if (canBatchBounds)
                     {
@@ -1656,29 +1675,83 @@ namespace Unbound.Runtime
                     s_SyncedAnyMask = cullingMask;
                     s_SyncedPreparedMask = prepare ? cullingMask : 0u;
                 }
+                if (prepare)
+                {
+                    if (s_WillRenderPreparedEpoch == epochBefore
+                        && s_WillRenderPreparedFrame == frame
+                        && s_WillRenderPreparedTransformEpoch == tEpoch)
+                        s_WillRenderPreparedMask |= cullingMask;
+                    else
+                    {
+                        s_WillRenderPreparedEpoch = epochBefore;
+                        s_WillRenderPreparedFrame = frame;
+                        s_WillRenderPreparedTransformEpoch = tEpoch;
+                        s_WillRenderPreparedMask = cullingMask;
+                    }
+                }
             }
             else
             {
                 s_SyncedDynamicEpoch = -1;
                 s_SyncedPreparedMask = 0;
                 s_SyncedAnyMask = 0;
+                if (prepare)
+                {
+                    s_WillRenderPreparedEpoch = -1;
+                    s_WillRenderPreparedMask = 0;
+                }
             }
         }
 
         /// <summary>Prepares culling bounds only for dynamic-bounds renderers reachable by
         /// <paramref name="cullingMask"/> (used by <see cref="Renderer.SendWillRenderObject"/>
-        /// when zero scripts declare OnWillRenderObject).</summary>
+        /// when zero scripts declare OnWillRenderObject). Shares the snapshot epoch with
+        /// <see cref="SyncDynamicRenderers"/> so repeated camera passes and the immediately
+        /// following culling sync skip redundant bounds recomputation.</summary>
         internal static void PrepareDynamicRenderersForWillRender(int cullingMask)
         {
             if (HasNative) RenderRegistry.Renderers.EnsureNativeSynced();
-            ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, (uint)cullingMask, prepareCulling: true);
+            uint mask = (uint)cullingMask;
+            if (s_DynamicRenderers.Count == 0 || mask == 0) return;
+
+            int frame = Time.frameCount;
+            int epochBefore = s_DynamicSyncEpoch;
+            ulong tEpoch = s_TransformEpochPtr != null ? *s_TransformEpochPtr : 0UL;
+            bool samePrepSnapshot = s_TransformEpochPtr != null
+                && s_WillRenderPreparedEpoch == epochBefore
+                && s_WillRenderPreparedFrame == frame
+                && s_WillRenderPreparedTransformEpoch == tEpoch;
+            uint alreadyPrepared = samePrepSnapshot ? s_WillRenderPreparedMask : 0u;
+            uint maskToPrep = mask & ~alreadyPrepared;
+            if (samePrepSnapshot && maskToPrep == 0) return;
+
+            ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, maskToPrep, prepareCulling: true);
             for (int i = 0; i < s_DynamicRenderers.Count; i++)
             {
                 var r = s_DynamicRenderers[i];
-                if (r == null || r.m_Destroyed || r.forceRenderingOff || !r.m_Enabled) continue;
+                if (r is not SkinnedMeshRenderer && r is not ParticleSystemRenderer) continue;
+                if (r.m_Destroyed || r.forceRenderingOff || !r.m_Enabled) continue;
                 var go = r.m_GameObject;
-                if (go == null || (cullingMask & (1 << go.m_Layer)) == 0 || !go.ActiveInHierarchyNoThrow || r.NothingToDraw) continue;
+                if (go == null || (maskToPrep & (1u << go.m_Layer)) == 0 || !go.ActiveInHierarchyNoThrow || r.NothingToDraw) continue;
                 r.PrepareCullingBounds();
+            }
+
+            if (s_TransformEpochPtr != null && s_DynamicSyncEpoch == epochBefore && *s_TransformEpochPtr == tEpoch)
+            {
+                if (samePrepSnapshot)
+                    s_WillRenderPreparedMask |= mask;
+                else
+                {
+                    s_WillRenderPreparedEpoch = epochBefore;
+                    s_WillRenderPreparedFrame = frame;
+                    s_WillRenderPreparedTransformEpoch = tEpoch;
+                    s_WillRenderPreparedMask = mask;
+                }
+            }
+            else
+            {
+                s_WillRenderPreparedEpoch = -1;
+                s_WillRenderPreparedMask = 0;
             }
         }
 

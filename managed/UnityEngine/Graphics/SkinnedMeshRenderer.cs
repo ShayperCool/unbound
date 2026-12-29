@@ -882,6 +882,7 @@ namespace UnityEngine
             set
             {
                 m_Bones = value != null ? (Transform[])value.Clone() : Array.Empty<Transform>();
+                if (m_Bones.Length == 1 && m_Bones[0] != null) m_Bones[0].MarkRenderLinked();
                 m_SkinCache.Valid = false;
                 m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
@@ -894,6 +895,7 @@ namespace UnityEngine
             set
             {
                 m_RootBone = value;
+                if (value != null) value.MarkRenderLinked();
                 m_SkinCache.Valid = false;
                 m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
@@ -1767,9 +1769,36 @@ namespace UnityEngine
         internal override void PrepareCullingBounds()
         {
             if (!Compat.SkinnedBoundsMeasured) return;
+            var root = m_RootBone;
+            if (root != null && !root.m_RenderLinked) root.MarkRenderLinked();
+            // Fast path for the common case (authored local bounds, updateWhenOffscreen == false):
+            // avoids redundant EnsureLocalBounds/ReportBoundsLimitation/GetLocalBounds checks.
+            if (!m_UpdateWhenOffscreen && m_AuthoredLocalBounds && m_HasLocalBounds)
+            {
+                m_CullingBounds = TransformBoundsToWorld(m_LocalBounds, RootMatrix);
+                return;
+            }
+            EnsureLocalBounds();
+            if (m_UpdateWhenOffscreen)
+            {
+                if (m_Bones.Length == 1 && m_Bones[0] != null && !m_Bones[0].m_RenderLinked)
+                    m_Bones[0].MarkRenderLinked();
+                if (RigidBounds(out var dynamicBounds))
+                    m_CullingBounds = TransformBoundsToWorld(dynamicBounds, RootMatrix);
+                else
+                {
+                    ReportBoundsLimitation();
+                    m_CullingBounds = null;
+                }
+                return;
+            }
+            if (m_AuthoredLocalBounds || (m_ExactLocalBounds && RigidBounds(out _)))
+            {
+                m_CullingBounds = TransformBoundsToWorld(m_LocalBounds, RootMatrix);
+                return;
+            }
             ReportBoundsLimitation();
-            if (!HasMeasuredCullingBounds) { m_CullingBounds = null; return; }
-            m_CullingBounds = TransformBoundsToWorld(localBounds, RootMatrix);
+            m_CullingBounds = null;
         }
 
         /// <summary>The mesh has bones to skin it by.</summary>

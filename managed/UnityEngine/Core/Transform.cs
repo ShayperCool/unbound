@@ -816,9 +816,23 @@ namespace UnityEngine
                         EditorHooks.Current.MarkObjectDirtyDirect(pending[i]);
         }
 
+        /// <summary>True when another object's render-world bounds depend on this transform
+        /// (for example a <see cref="SkinnedMeshRenderer.rootBone"/>), so mutating it bumps
+        /// the render-world transform epoch even when this GameObject has no Renderer.</summary>
+        internal bool m_RenderLinked;
+
+        internal void MarkRenderLinked()
+        {
+            m_RenderLinked = true;
+            var h = m_Header;
+            if (h != null) h->Flags |= TransformHierarchyHeader.HierarchyFlagHasRenderLink;
+        }
+
         /// <summary>This transform changed: it and every descendant must recompute their world state.</summary>
         internal void SyncRenderWorldLink()
         {
+            if (m_RenderLinked && m_Header != null)
+                m_Header->Flags |= TransformHierarchyHeader.HierarchyFlagHasRenderLink;
             var go = m_GameObject;
             if (go == null || !go.m_HasRenderWorldComponent) return;
             var comps = go.m_Components;
@@ -843,6 +857,7 @@ namespace UnityEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         void NotifyLeafRenderWorldDirty()
         {
+            if (m_RenderLinked) RenderWorldNative.BumpTransformEpoch();
             var go = m_GameObject;
             if (go == null || !go.m_HasRenderWorldComponent) return;
             var comps = go.m_Components;
@@ -1052,7 +1067,7 @@ namespace UnityEngine
                 else
                 {
                     var go = t.m_GameObject;
-                    if (go != null && go.m_HasRenderWorldComponent)
+                    if (t.m_RenderLinked || (go != null && go.m_HasRenderWorldComponent))
                         t.NotifyLeafRenderWorldDirty();
                 }
             }
