@@ -489,4 +489,40 @@ fn packed_utex_cubemap_gpu_readback_matches_hemisphere_orientation_across_format
     let (_, _, _, astc_gpu) = pack_utex_for_gpu(&astc_utex);
     let astc_pixels = upload_and_sample("astc_utex_pack_for_gpu", UtexFormat::Astc4x4, astc_gpu);
     assert_probe_matches("astc_utex_pack_for_gpu", &astc_pixels, 12);
+
+    // 4) Top-down AssetBundle Cubemap (class 89) payload uploaded directly to GPU (matching
+    //    `content_build::encode_bundle_texture_payload` -> `Cubemap.ReadSerialized` ->
+    //    `UploadStorage`), plus a control verifying that unflipped bottom-up faces fail.
+    let mut bundle_top_down_bytes = Vec::new();
+    let mut bundle_bottom_up_bytes = Vec::new();
+    for m in &imported.mips {
+        bundle_bottom_up_bytes.extend_from_slice(&m.data);
+        let start = bundle_top_down_bytes.len();
+        bundle_top_down_bytes.extend_from_slice(&m.data);
+        if m.height > 1 {
+            let row = m.data.len() / m.height as usize;
+            flip_rows(&mut bundle_top_down_bytes[start..], row);
+        }
+    }
+    let bundle_top_down_pixels = upload_and_sample(
+        "assetbundle_top_down_cubemap_rgba8",
+        UtexFormat::Rgba8,
+        bundle_top_down_bytes,
+    );
+    assert_probe_matches(
+        "assetbundle_top_down_cubemap_rgba8",
+        &bundle_top_down_pixels,
+        2,
+    );
+    let bundle_bottom_up_pixels = upload_and_sample(
+        "assetbundle_bottom_up_control",
+        UtexFormat::Rgba8,
+        bundle_bottom_up_bytes,
+    );
+    // Negative control: unflipped bottom-up faces invert the upper/lower hemispheres on side faces.
+    assert!(
+        bundle_bottom_up_pixels[0][2] > 180 && bundle_bottom_up_pixels[0][0] < 80,
+        "unflipped bottom-up control must invert upper hemisphere to blue, got {:?}",
+        bundle_bottom_up_pixels[0]
+    );
 }

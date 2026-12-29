@@ -1187,10 +1187,22 @@ fn encode_bundle_texture_payload(
         unbound_assets::texture::TextureFormat::Rgba8 => 4, // RGBA32
         unbound_assets::texture::TextureFormat::Rgba32F => 20, // RGBAFloat
     };
+    // `import_cubemap` stores each cubemap face bottom-up to match `ImportedTexture`'s uniform
+    // bottom-up CPU mip convention, whereas Unity 6000.0.71f1 AssetBundle Cubemap (class 89)
+    // streams, `Cubemap.ReadSerialized`, and GPU `textureSample(texture_cube<f32>, ...)` expect
+    // cubemap faces top-down.
+    let flip_cube_faces = imported.settings.shape == unbound_assets::texture::TextureShape::Cube;
     let total_bytes: usize = imported.mips.iter().map(|m| m.data.len()).sum();
     let mut buf = Vec::with_capacity(total_bytes);
     for mip in &imported.mips {
-        buf.extend_from_slice(&mip.data);
+        if flip_cube_faces && mip.height > 1 {
+            let row_bytes = mip.data.len() / mip.height as usize;
+            let start = buf.len();
+            buf.extend_from_slice(&mip.data);
+            unbound_assets::texture::flip_rows(&mut buf[start..], row_bytes);
+        } else {
+            buf.extend_from_slice(&mip.data);
+        }
     }
     Ok((texture_format, mip_count, buf))
 }
@@ -5274,5 +5286,301 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_cubemap_serializes_faces_top_down_for_android_and_standalone() {
+        // Matches Unity 6000.0.71f1 AssetBundle Cubemap (class 89) serialization: each face mip
+        // is stored top-down (row 0 = upper hemisphere, last row = lower hemisphere), matching
+        // `Cubemap.ReadSerialized` and GPU `textureSample(texture_cube<f32>, ...)`.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_cb_cube_orient_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a 64x32 2:1 LatLong TGA with vertically asymmetric hemispheres:
+        // y=0..8 yellow (+Y pole), y=8..16 red (upper mid), y=16..24 blue (lower mid),
+        // y=24..32 cyan (-Y pole).
+        let tga_path = dir.join("AsymCube.tga");
+        {
+            let mut out = Vec::with_capacity(18 + 64 * 32 * 4);
+            out.extend_from_slice(&[
+                0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 32, 0, 32, 0x28, // top-left BGRA
+            ]);
+            for y in 0..32u32 {
+                let [r, g, b, a] = if y < 8 {
+                    [240, 240, 20, 255]
+                } else if y < 16 {
+                    [240, 20, 20, 255]
+                } else if y < 24 {
+                    [20, 20, 240, 255]
+                } else {
+                    [20, 240, 240, 255]
+                };
+                for _ in 0..64 {
+                    out.extend_from_slice(&[b, g, r, a]);
+                }
+            }
+            fs::write(&tga_path, out).unwrap();
+        }
+        let cube_meta = "fileFormatVersion: 2\nguid: 11112222333344445555666677778888\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 1\n  textureType: 0\n  textureShape: 2\n  generateCubemap: 6\n  npotScale: 0\n  isReadable: 1\n  sRGBTexture: 1\n  alphaSource: 1\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 32\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 0\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n";
+        fs::write(dir.join("AsymCube.tga.meta"), cube_meta).unwrap();
+
+        // 2D control (same image, textureShape: 1) must keep Unity's bottom-up Texture2D row order.
+        let flat_path = dir.join("AsymFlat.tga");
+        fs::copy(&tga_path, &flat_path).unwrap();
+        let flat_meta = cube_meta
+            .replace(
+                "11112222333344445555666677778888",
+                "88887777666655554444333322221111",
+            )
+            .replace("textureShape: 2", "textureShape: 1")
+            .replace("enableMipMap: 1", "enableMipMap: 0");
+        fs::write(dir.join("AsymFlat.tga.meta"), flat_meta).unwrap();
+
+        // Also build an asymmetric 64x32 LatLong HDR EXR so Standalone RGBAFloat (format 20) is covered.
+        let exr_path = dir.join("AsymCubeHdr.exr");
+        write_asymmetric_latlong_exr(&exr_path, 64, 32);
+        let exr_meta = "fileFormatVersion: 2\nguid: aaaabbbbccccddddeeeeffff00001111\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 1\n  textureType: 0\n  textureShape: 2\n  generateCubemap: 6\n  npotScale: 0\n  isReadable: 1\n  sRGBTexture: 0\n  alphaSource: 0\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 32\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 0\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n";
+        fs::write(dir.join("AsymCubeHdr.exr.meta"), exr_meta).unwrap();
+
+        let imports = unbound_assets::AssetCache::new(&dir.join("cache"));
+
+        // 1) Android RGBA32 cubemap (targetPlatform = 13).
+        let android_imp = test_importer("Android");
+        let (docs, payload) = synthesize_texture_and_sprites(
+            &imports,
+            &android_imp,
+            13,
+            &tga_path,
+            "CAB-cube-android.resS",
+        )
+        .unwrap();
+        let cube_doc = docs
+            .into_iter()
+            .find(|d| d.class_id == 89)
+            .expect("Cubemap doc");
+        let w: usize = cube_doc
+            .body
+            .get("m_Width")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mips: usize = cube_doc
+            .body
+            .get("m_MipCount")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(mips >= 2, "expected cubemap mip chain, got {mips}");
+        let face_stride: usize = (0..mips)
+            .map(|m| {
+                let s = (w >> m).max(1);
+                s * s * 4
+            })
+            .sum();
+        assert_eq!(payload.len(), face_stride * 6);
+        // Check all 4 side faces (+X=0, -X=1, +Z=4, -Z=5) at mip 0 AND mip 1:
+        // top row (row 0) must be red (upper hemisphere), bottom row (last row) must be blue (lower hemisphere).
+        for face in [0usize, 1, 4, 5] {
+            let mip0 = &payload[face * face_stride..face * face_stride + w * w * 4];
+            let top_px = sample_rgba(mip0, w, w / 2, 0);
+            let bot_px = sample_rgba(mip0, w, w / 2, w - 1);
+            assert!(
+                top_px[0] > 180 && top_px[2] < 80,
+                "Android cubemap face {face} mip 0 row 0 must be red (top-down), got {top_px:?}"
+            );
+            assert!(
+                bot_px[2] > 180 && bot_px[0] < 80,
+                "Android cubemap face {face} mip 0 last row must be blue (top-down), got {bot_px:?}"
+            );
+            let w1 = (w / 2).max(1);
+            let mip1_off = face * face_stride + w * w * 4;
+            let mip1 = &payload[mip1_off..mip1_off + w1 * w1 * 4];
+            let top1 = sample_rgba(mip1, w1, w1 / 2, 0);
+            let bot1 = sample_rgba(mip1, w1, w1 / 2, w1 - 1);
+            assert!(
+                top1[0] > 180 && top1[2] < 80,
+                "Android cubemap face {face} mip 1 row 0 must be red (top-down), got {top1:?}"
+            );
+            assert!(
+                bot1[2] > 180 && bot1[0] < 80,
+                "Android cubemap face {face} mip 1 last row must be blue (top-down), got {bot1:?}"
+            );
+        }
+
+        // 2) Standalone HDR RGBAFloat cubemap (targetPlatform = 24, m_TextureFormat = 20).
+        let standalone_imp = test_importer("StandaloneLinux64");
+        let (hdr_docs, hdr_payload) = synthesize_texture_and_sprites(
+            &imports,
+            &standalone_imp,
+            24,
+            &exr_path,
+            "CAB-cube-hdr.resS",
+        )
+        .unwrap();
+        let hdr_doc = hdr_docs
+            .into_iter()
+            .find(|d| d.class_id == 89)
+            .expect("HDR Cubemap doc");
+        assert_eq!(
+            hdr_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("20")
+        );
+        let hw: usize = hdr_doc
+            .body
+            .get("m_Width")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hmips: usize = hdr_doc
+            .body
+            .get("m_MipCount")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hdr_face_stride: usize = (0..hmips)
+            .map(|m| {
+                let s = (hw >> m).max(1);
+                s * s * 16
+            })
+            .sum();
+        assert_eq!(hdr_payload.len(), hdr_face_stride * 6);
+        let pz_mip0 = &hdr_payload[4 * hdr_face_stride..4 * hdr_face_stride + hw * hw * 16];
+        let read_f32_rgba = |buf: &[u8], x: usize, y: usize| -> [f32; 4] {
+            let o = (y * hw + x) * 16;
+            [
+                f32::from_le_bytes(buf[o..o + 4].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 12..o + 16].try_into().unwrap()),
+            ]
+        };
+        let hdr_top = read_f32_rgba(pz_mip0, hw / 2, 0);
+        let hdr_bot = read_f32_rgba(pz_mip0, hw / 2, hw - 1);
+        assert!(
+            hdr_top[0] > 1.4 && hdr_top[2] < 0.5 && hdr_top[0] > hdr_top[2] * 3.0,
+            "Standalone HDR cubemap +Z row 0 must be red (top-down), got {hdr_top:?}"
+        );
+        assert!(
+            hdr_bot[2] > 1.4 && hdr_bot[0] < 0.5 && hdr_bot[2] > hdr_bot[0] * 3.0,
+            "Standalone HDR cubemap +Z last row must be blue (top-down), got {hdr_bot:?}"
+        );
+
+        // 3) Control: 2D Texture2D must remain bottom-up (row 0 = cyan bottom, last row = yellow top).
+        let (flat_docs, flat_payload) =
+            synthesize_texture_and_sprites(&imports, &android_imp, 13, &flat_path, "CAB-flat.resS")
+                .unwrap();
+        let flat_doc = flat_docs
+            .into_iter()
+            .find(|d| d.class_id == 28)
+            .expect("Texture2D doc");
+        let fw: usize = flat_doc
+            .body
+            .get("m_Width")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let fh: usize = flat_doc
+            .body
+            .get("m_Height")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let fmt: i32 = flat_doc
+            .body
+            .get("m_TextureFormat")
+            .and_then(Value::as_str)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let bpp = if fmt == 3 { 3 } else { 4 };
+        let row0 = &flat_payload[0..bpp];
+        let last_row = &flat_payload[(fh - 1) * fw * bpp..(fh - 1) * fw * bpp + bpp];
+        assert!(
+            row0[1] > 180 && row0[2] > 180 && row0[0] < 80,
+            "2D Texture2D control row 0 must stay bottom-up (cyan), got {row0:?}"
+        );
+        assert!(
+            last_row[0] > 180 && last_row[1] > 180 && last_row[2] < 80,
+            "2D Texture2D control last row must stay bottom-up (yellow), got {last_row:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_asymmetric_latlong_exr(path: &Path, width: u32, height: u32) {
+        // Minimal uncompressed scanline OpenEXR (FLOAT R/G/B channels) with bright red (>2.0) upper
+        // hemisphere and bright blue (>2.0) lower hemisphere.
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x76, 0x2f, 0x31, 0x01]); // EXR magic
+        out.extend_from_slice(&2u32.to_le_bytes()); // version 2, scanline
+        let mut attr = |name: &[u8], ty: &[u8], val: &[u8]| {
+            out.extend_from_slice(name);
+            out.push(0);
+            out.extend_from_slice(ty);
+            out.push(0);
+            out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+            out.extend_from_slice(val);
+        };
+        let mut chlist = Vec::new();
+        for ch in ["B", "G", "R"] {
+            chlist.extend_from_slice(ch.as_bytes());
+            chlist.push(0);
+            chlist.extend_from_slice(&2i32.to_le_bytes()); // FLOAT
+            chlist.extend_from_slice(&[0, 0, 0, 0]);
+            chlist.extend_from_slice(&1i32.to_le_bytes());
+            chlist.extend_from_slice(&1i32.to_le_bytes());
+        }
+        chlist.push(0);
+        attr(b"channels", b"chlist", &chlist);
+        attr(b"compression", b"compression", &[0]); // NO_COMPRESSION
+        let mut box2i = Vec::new();
+        box2i.extend_from_slice(&0i32.to_le_bytes());
+        box2i.extend_from_slice(&0i32.to_le_bytes());
+        box2i.extend_from_slice(&(width as i32 - 1).to_le_bytes());
+        box2i.extend_from_slice(&(height as i32 - 1).to_le_bytes());
+        attr(b"dataWindow", b"box2i", &box2i);
+        attr(b"displayWindow", b"box2i", &box2i);
+        attr(b"lineOrder", b"lineOrder", &[0]); // INCREASING_Y
+        attr(b"pixelAspectRatio", b"float", &1.0f32.to_le_bytes());
+        attr(b"screenWindowCenter", b"v2f", &[0u8; 8]);
+        attr(b"screenWindowWidth", b"float", &1.0f32.to_le_bytes());
+        out.push(0); // end of header
+
+        let line_payload = (width as usize) * 3 * 4;
+        let line_chunk = 8 + line_payload;
+        let table_start = out.len();
+        let data_start = table_start + (height as usize) * 8;
+        for y in 0..height as usize {
+            let offset = (data_start + y * line_chunk) as u64;
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        for y in 0..height {
+            let (r, g, b): (f32, f32, f32) = if y < height / 2 {
+                (2.5, 0.1, 0.1)
+            } else {
+                (0.1, 0.1, 2.5)
+            };
+            out.extend_from_slice(&(y as i32).to_le_bytes());
+            out.extend_from_slice(&(line_payload as i32).to_le_bytes());
+            for ch in [b, g, r] {
+                for _ in 0..width {
+                    out.extend_from_slice(&ch.to_le_bytes());
+                }
+            }
+        }
+        fs::write(path, out).unwrap();
     }
 }
