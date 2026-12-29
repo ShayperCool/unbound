@@ -303,7 +303,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 38;
+const PRECOMPILE_CACHE_VERSION: u32 = 39;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -2063,6 +2063,97 @@ fn build_candidate_keyword_sets_with_profile(
             "LIGHTMAP_SHADOW_MIXING",
             "SHADOWS_SCREEN",
             "FOG_LINEAR",
+        ]);
+        // Built-in Shadowmask mode (`QualitySettings.shadowmaskMode == Shadowmask`) enables
+        // `LIGHTMAP_SHADOW_MIXING` on dynamic (non-lightmapped) renderers too, and
+        // `SHADOWS_SHADOWMASK` (plus `LIGHTMAP_SHADOW_MIXING` in Shadowmask mode, or alone in
+        // DistanceShadowmask mode) on lightmapped renderers (`Lightmapping.ApplyShadowmask`).
+        dynamic_extras.push(&["LIGHTMAP_SHADOW_MIXING"]);
+        dynamic_extras.push(&["LIGHTMAP_SHADOW_MIXING", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_SHADOW_MIXING"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_SHADOW_MIXING", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_SHADOW_MIXING", "FOG_LINEAR"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_SHADOW_MIXING", "FOG_EXP2"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "FOG_EXP2",
+        ]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON", "SHADOWS_SHADOWMASK"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "SHADOWS_SHADOWMASK",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "SHADOWS_SHADOWMASK",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SHADOWMASK",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SHADOWMASK",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SHADOWMASK",
+            "SHADOWS_SCREEN",
         ]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
@@ -6074,6 +6165,39 @@ SubShader {
                 "SHADOWS_SCREEN".to_string(),
             ]),
             "ForwardBase must precompile Subtractive LIGHTMAP_SHADOW_MIXING variant"
+        );
+        assert!(
+            base_job.candidate_keyword_sets.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "LIGHTMAP_SHADOW_MIXING".to_string(),
+            ]),
+            "ForwardBase must precompile dynamic Shadowmask LIGHTMAP_SHADOW_MIXING variant without LIGHTMAP_ON"
+        );
+        assert!(
+            base_job.candidate_keyword_sets.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "LIGHTMAP_SHADOW_MIXING".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+            ]),
+            "ForwardBase must precompile dynamic Shadowmask LIGHTMAP_SHADOW_MIXING + SHADOWS_SCREEN variant"
+        );
+        assert!(
+            base_job.candidate_keyword_sets.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "LIGHTMAP_ON".to_string(),
+                "SHADOWS_SHADOWMASK".to_string(),
+            ]),
+            "ForwardBase must precompile lightmapped DistanceShadowmask SHADOWS_SHADOWMASK variant"
+        );
+        assert!(
+            base_job.candidate_keyword_sets.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "LIGHTMAP_ON".to_string(),
+                "LIGHTMAP_SHADOW_MIXING".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+                "SHADOWS_SHADOWMASK".to_string(),
+            ]),
+            "ForwardBase must precompile lightmapped Shadowmask LIGHTMAP_SHADOW_MIXING + SHADOWS_SHADOWMASK variant"
         );
         assert!(
             add_job
