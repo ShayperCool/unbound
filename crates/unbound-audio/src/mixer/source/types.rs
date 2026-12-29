@@ -314,6 +314,8 @@ pub struct Source {
     pub(in crate::mixer) last_published: Option<PublishedSourceSnapshot>,
     /// Set whenever a control mutation or virtualization transition may alter published state.
     pub(in crate::mixer) state_may_have_changed: bool,
+    /// Per-batch stamp for O(1) coalescing of repeated dirty source handles during RT drains.
+    pub(in crate::mixer) dirty_stamp: u64,
 }
 
 impl Source {

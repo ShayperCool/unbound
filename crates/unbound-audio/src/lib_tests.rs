@@ -8,6 +8,7 @@ pub(super) mod allocations {
     };
     thread_local! {
         static COUNT: Cell<Option<u64>> = const { Cell::new(None) };
+        static REALLOC_COUNT: Cell<Option<u64>> = const { Cell::new(None) };
         static DEALLOC_COUNT: Cell<Option<u64>> = const { Cell::new(None) };
     }
     struct Allocator;
@@ -36,21 +37,35 @@ pub(super) mod allocations {
                     count.set(Some(n + 1));
                 }
             });
+            let _ = REALLOC_COUNT.try_with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
             unsafe { System.realloc(ptr, layout, size) }
         }
     }
     pub fn start() {
         COUNT.with(|count| count.set(Some(0)));
+        REALLOC_COUNT.with(|count| count.set(Some(0)));
         DEALLOC_COUNT.with(|count| count.set(Some(0)));
     }
     pub fn finish() -> u64 {
+        REALLOC_COUNT.with(|count| count.set(None));
         DEALLOC_COUNT.with(|count| count.set(None));
         COUNT.with(|count| count.replace(None).unwrap())
     }
     pub fn finish_with_deallocs() -> (u64, u64) {
+        REALLOC_COUNT.with(|count| count.set(None));
         let allocs = COUNT.with(|count| count.replace(None).unwrap());
         let deallocs = DEALLOC_COUNT.with(|count| count.replace(None).unwrap());
         (allocs, deallocs)
+    }
+    pub fn finish_detailed() -> (u64, u64, u64) {
+        let total_allocs = COUNT.with(|count| count.replace(None).unwrap());
+        let reallocs = REALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        let deallocs = DEALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        (total_allocs - reallocs, reallocs, deallocs)
     }
 }
 
@@ -3084,4 +3099,395 @@ fn rt_play_one_shot_burst_and_empty_capacity_params_allocate_and_free_nothing() 
     );
     let (pk_l, pk_r, _) = engine.read_meter_peaks();
     assert!(pk_l.is_finite() && pk_r.is_finite());
+}
+
+#[test]
+fn rt_command_bursts_across_capacity_boundaries_allocate_nothing_and_preserve_fifo() {
+    let engine = Engine::new(
+        ProjectAudioSettings {
+            sample_rate: 48000,
+            dsp_buffer_size: 256,
+            ..Default::default()
+        },
+        false,
+    );
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.mixer().discard_output = false;
+    // Constant 0.5 mono clip so output PCM directly reflects the applied volume.
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.5; 48000]));
+
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+
+    // Pre-register 4 sources so steady-state bursts update existing sources.
+    for handle in 1..=4u64 {
+        engine.update_source(
+            handle,
+            SourceParams {
+                clip: 1,
+                volume: 0.25,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            engine.source_command(
+                handle,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+    }
+    let _ = engine.frame(&frame_pkt);
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 256 * 2];
+    render(&mut out, 2);
+
+    // Measure every burst size across the 256 / 512 / 1024 / 1500 capacity boundaries.
+    for &burst in &[256usize, 257, 512, 513, 1024, 1500] {
+        let mut expected_vol = [0.0f32; 4];
+        for i in 0..burst {
+            let slot = i % 4;
+            let handle = (slot + 1) as u64;
+            let vol = 0.1 + ((i + 1) as f32 / (burst + 1) as f32) * 0.7;
+            expected_vol[slot] = vol;
+            engine.update_source(
+                handle,
+                SourceParams {
+                    clip: 1,
+                    volume: vol,
+                    pitch: 1.0,
+                    flags: source_flags::LOOP,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut total_allocs = 0u64;
+        let mut total_reallocs = 0u64;
+        let mut total_deallocs = 0u64;
+        let mut blocks = 0usize;
+        while engine.cmd_queue.has_pending() && blocks < 64 {
+            allocations::start();
+            render(&mut out, 2);
+            let (a, r, d) = allocations::finish_detailed();
+            total_allocs += a;
+            total_reallocs += r;
+            total_deallocs += d;
+            blocks += 1;
+        }
+        assert!(
+            !engine.cmd_queue.has_pending(),
+            "burst {burst} did not finish draining within {blocks} blocks"
+        );
+        assert_eq!(
+            (total_allocs, total_reallocs, total_deallocs),
+            (0, 0, 0),
+            "burst {burst} allocated/reallocated/freed on RT audio thread across {blocks} blocks"
+        );
+
+        // Verify strict FIFO: final volume on each source equals its exact last enqueued value,
+        // and rendered PCM matches the summed source amplitudes (each playing constant 0.5).
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(
+            allocations::finish_detailed(),
+            (0, 0, 0),
+            "post-burst steady render allocated on RT thread for burst {burst}"
+        );
+        // Equal-power mono-to-stereo center pan law scales each mono source by 1/sqrt(2) per channel.
+        let expected_sum: f32 = expected_vol
+            .iter()
+            .map(|v| v * 0.5 * std::f32::consts::FRAC_1_SQRT_2)
+            .sum();
+        let last_sample = out[out.len() - 1];
+        assert!(
+            (last_sample - expected_sum).abs() < 0.02,
+            "burst {burst}: expected steady PCM ~{expected_sum:.4}, got {last_sample:.4}"
+        );
+
+        // Confirm `in_flight` returned to 0 for every source.
+        {
+            let pub_state = engine.published.read().unwrap();
+            for handle in 1..=4u64 {
+                assert_eq!(
+                    pub_state.sources.get(&handle).unwrap().in_flight,
+                    0,
+                    "burst {burst}: handle {handle} has leaked in_flight count"
+                );
+            }
+        }
+    }
+
+    // Verify Play / Seek / Stop / Frame boundaries interspersed in a >256 burst are never dropped
+    // or reordered.
+    for i in 0..300 {
+        engine.update_source(
+            1,
+            SourceParams {
+                clip: 1,
+                volume: 0.2 + (i as f32) * 0.001,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: 4096.0,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&frame_pkt);
+    for _ in 0..300 {
+        engine.update_source(
+            1,
+            SourceParams {
+                clip: 1,
+                volume: 0.6,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+    }
+    let mut blocks = 0usize;
+    while engine.cmd_queue.has_pending() && blocks < 32 {
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(
+            allocations::finish_detailed(),
+            (0, 0, 0),
+            "interleaved control burst allocated on block {blocks}"
+        );
+        blocks += 1;
+    }
+    assert!(!engine.cmd_queue.has_pending());
+    assert_eq!(engine.source_state(2).main, voice_state::NONE);
+    assert_eq!(engine.source_state(1).main, voice_state::PLAYING);
+    assert!(
+        engine.source_state(1).position >= 4096.0,
+        "SEEK inside burst must not be dropped or reordered (got {})",
+        engine.source_state(1).position
+    );
+}
+
+#[test]
+fn rt_burst_with_contended_publish_retire_backpressure_and_speaker_modes_allocates_nothing() {
+    for (speaker_mode, channels) in [
+        (mixer::speaker_mode::MONO, 1usize),
+        (mixer::speaker_mode::STEREO, 2usize),
+        (mixer::speaker_mode::MODE_5POINT1, 6usize),
+    ] {
+        let engine = Engine::with_virtual_channels(
+            ProjectAudioSettings {
+                sample_rate: 48000,
+                dsp_buffer_size: 256,
+                speaker_mode,
+                ..Default::default()
+            },
+            false,
+            channels,
+        );
+        engine.has_device_flag.store(true, Ordering::Release);
+        engine.mixer().discard_output = false;
+        engine.add_clip(1, Clip::new(1, 48000, vec![0.4; 48000]));
+
+        let frame_pkt = AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        };
+        engine.update_source(
+            1,
+            SourceParams {
+                clip: 1,
+                volume: 0.5,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            engine.source_command(
+                1,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+        let _ = engine.frame(&frame_pkt);
+
+        let mut render = engine.build_render_fn();
+        let mut out = vec![0.0f32; 256 * channels];
+        render(&mut out, channels);
+
+        // 1. Hold `published.read()` while rendering across a 1200-command burst so
+        //    `published.try_write()` returns WouldBlock and `pending_in_flight` fills to capacity.
+        for i in 0..1200 {
+            engine.update_source(
+                1,
+                SourceParams {
+                    clip: 1,
+                    volume: 0.25 + (i as f32 / 1200.0) * 0.5,
+                    pitch: 1.0,
+                    flags: source_flags::LOOP,
+                    ..Default::default()
+                },
+            );
+        }
+        {
+            let _hold_published = engine.published.read().unwrap();
+            for block in 0..6 {
+                allocations::start();
+                render(&mut out, channels);
+                assert_eq!(
+                    allocations::finish_detailed(),
+                    (0, 0, 0),
+                    "speaker_mode={speaker_mode} contended block {block} allocated on RT thread"
+                );
+                assert!(out.iter().any(|&s| s.abs() > 0.01));
+            }
+        }
+        // Once published lock is released, all remaining commands drain cleanly with zero allocs.
+        let mut blocks = 0;
+        while engine.cmd_queue.has_pending() && blocks < 64 {
+            allocations::start();
+            render(&mut out, channels);
+            assert_eq!(
+                allocations::finish_detailed(),
+                (0, 0, 0),
+                "speaker_mode={speaker_mode} post-contention block {blocks} allocated on RT thread"
+            );
+            blocks += 1;
+        }
+        assert!(!engine.cmd_queue.has_pending());
+        assert_eq!(engine.published.read().unwrap().sources[&1].in_flight, 0);
+
+        // 2. Burst of 1300 heap-owning `SourceParams` updates (each retires `old_params` into
+        //    `retire_queue`, exceeding its 1024-node pool) without calling `frame()` until mid-way:
+        //    RT callback must apply backpressure with zero allocations, then finish draining cleanly
+        //    once the control thread reclaims retired payloads.
+        for i in 0..1300 {
+            engine.update_source(
+                1,
+                SourceParams {
+                    clip: 1,
+                    volume: 0.2 + (i as f32 / 1300.0) * 0.6,
+                    pitch: 1.0,
+                    flags: source_flags::LOOP,
+                    rolloff_curve: vec![1.0, 0.5],
+                    ..Default::default()
+                },
+            );
+        }
+        for block in 0..8 {
+            allocations::start();
+            render(&mut out, channels);
+            assert_eq!(
+                allocations::finish_detailed(),
+                (0, 0, 0),
+                "speaker_mode={speaker_mode} retire-backpressure block {block} allocated on RT thread"
+            );
+        }
+        // Reclaim retired payloads on the main thread (as `frame()` does), then finish draining.
+        engine.reclaim_retired_payloads();
+        let mut drain_blocks = 0;
+        while engine.cmd_queue.has_pending() && drain_blocks < 64 {
+            allocations::start();
+            render(&mut out, channels);
+            assert_eq!(
+                allocations::finish_detailed(),
+                (0, 0, 0),
+                "speaker_mode={speaker_mode} post-reclaim block {drain_blocks} allocated on RT thread"
+            );
+            drain_blocks += 1;
+        }
+        assert!(!engine.cmd_queue.has_pending());
+        engine.reclaim_retired_payloads();
+        assert_eq!(engine.published.read().unwrap().sources[&1].in_flight, 0);
+    }
+}
+
+#[test]
+fn rt_release_source_burst_beyond_capacity_allocates_nothing_and_releases_all() {
+    let engine = Engine::new(
+        ProjectAudioSettings {
+            sample_rate: 48000,
+            dsp_buffer_size: 256,
+            ..Default::default()
+        },
+        false,
+    );
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.mixer().discard_output = false;
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 48000]));
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 256 * 2];
+
+    // Pre-create 160 sources and drain them before measuring the release burst.
+    for h in 1..=160u64 {
+        engine.update_source(
+            h,
+            SourceParams {
+                clip: 1,
+                volume: 0.5,
+                pitch: 1.0,
+                flags: source_flags::KEEP_OUTPUT,
+                ..Default::default()
+            },
+        );
+    }
+    while engine.cmd_queue.has_pending() {
+        render(&mut out, 2);
+    }
+    engine.reclaim_retired_payloads();
+
+    // Release all 160 sources in one burst (> 64 `released` cap and > 128 `pending_released` cap).
+    for h in 1..=160u64 {
+        engine.release_source(h);
+    }
+    let mut blocks = 0;
+    while engine.cmd_queue.has_pending() && blocks < 32 {
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(
+            allocations::finish_detailed(),
+            (0, 0, 0),
+            "release burst block {blocks} allocated on RT thread"
+        );
+        blocks += 1;
+    }
+    assert!(!engine.cmd_queue.has_pending());
+    engine.reclaim_retired_payloads();
+    assert!(engine.published.read().unwrap().sources.is_empty());
+    assert!(engine.mixer().source(1).is_none());
+    assert!(engine.mixer().source(160).is_none());
 }

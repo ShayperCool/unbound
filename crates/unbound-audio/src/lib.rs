@@ -424,6 +424,20 @@ impl Default for PublishedState {
     }
 }
 
+/// Preallocated per-quantum scratch capacities for RT command draining. The RT audio callback
+/// stops draining before any scratch buffer or the deferred retirement pool can grow, carrying
+/// overflow to the next audio block in strict FIFO order.
+const RT_DRAIN_IN_FLIGHT_CAP: usize = 256;
+const RT_DRAIN_RELEASED_CAP: usize = 64;
+const RT_DRAIN_DIRTY_CAP: usize = 256;
+const RT_DRAIN_SNAPSHOT_CAP: usize = 256;
+const RT_DRAIN_PENDING_IN_FLIGHT_CAP: usize = 512;
+const RT_DRAIN_PENDING_RELEASED_CAP: usize = 128;
+/// Preallocated `retire_queue` nodes kept in reserve on the RT audio thread so executing one more
+/// command plus post-drain `publish_after_mixer_update` / `mixer.render` retirements never falls
+/// back to heap allocation (`Box::new`).
+const RT_RETIRE_MIN_HEADROOM: usize = 32;
+
 /// Reusable scratch buffers owned by a drainer so RT command drains and publishes allocate nothing
 /// and never nest `ClipStore` inside `PublishedState`.
 struct DrainScratch {
@@ -440,14 +454,33 @@ struct DrainScratch {
 impl DrainScratch {
     fn new() -> Self {
         Self {
-            in_flight: Vec::with_capacity(256),
-            released: Vec::with_capacity(64),
-            dirty_handles: Vec::with_capacity(256),
-            state_snapshot: Vec::with_capacity(256),
-            pending_in_flight: Vec::with_capacity(512),
-            pending_released: Vec::with_capacity(128),
+            in_flight: Vec::with_capacity(RT_DRAIN_IN_FLIGHT_CAP),
+            released: Vec::with_capacity(RT_DRAIN_RELEASED_CAP),
+            dirty_handles: Vec::with_capacity(RT_DRAIN_DIRTY_CAP),
+            state_snapshot: Vec::with_capacity(RT_DRAIN_SNAPSHOT_CAP),
+            pending_in_flight: Vec::with_capacity(RT_DRAIN_PENDING_IN_FLIGHT_CAP),
+            pending_released: Vec::with_capacity(RT_DRAIN_PENDING_RELEASED_CAP),
             publish_retry: false,
         }
+    }
+
+    /// True iff all RT scratch buffers and the optional deferred retirement queue have enough
+    /// preallocated headroom to pop and execute at least one more command without heap allocation.
+    #[inline]
+    fn has_rt_headroom(&self, retire: Option<&LockFreeQueue<RetiredPayload>>) -> bool {
+        let in_flight_ok = self.in_flight.len() < self.in_flight.capacity()
+            && self.pending_in_flight.len() + self.in_flight.len()
+                < self.pending_in_flight.capacity();
+        let released_ok = self.released.len() < self.released.capacity()
+            && self.pending_released.len() + self.released.len() < self.pending_released.capacity();
+        let dirty_ok = self.dirty_handles.len() < self.dirty_handles.capacity()
+            && self.dirty_handles.len() < self.state_snapshot.capacity();
+        let retire_ok = retire.is_none_or(|r| {
+            let reserved =
+                self.pending_released.len() + self.released.len() + RT_RETIRE_MIN_HEADROOM;
+            r.available_pool_nodes() > reserved
+        });
+        in_flight_ok && released_ok && dirty_ok && retire_ok
     }
 }
 
@@ -516,10 +549,17 @@ fn drain_commands_locked(
     scratch.in_flight.clear();
     scratch.released.clear();
     scratch.dirty_handles.clear();
+    let dirty_stamp = mixer.next_dirty_stamp();
     let mut drained_any = false;
     let mut saw_frame = false;
     let mut inconsistent_spins = 0u32;
     loop {
+        // On the RT audio thread, stop draining before any scratch buffer or the deferred
+        // retirement node pool can grow; remaining commands stay in `queue` in strict FIFO order
+        // (preserving Frame boundaries and every Play/Stop/Seek/Release command) for the next block.
+        if !blocking_on_inconsistent && !scratch.has_rt_headroom(retire) {
+            break;
+        }
         // SAFETY: Caller holds `Engine::mixer`, guaranteeing single-consumer access to `queue`.
         match unsafe { queue.try_pop() } {
             Pop::Data(cmd) => {
@@ -545,7 +585,9 @@ fn drain_commands_locked(
                             retire.push(RetiredPayload::Params(old_params));
                         }
                         scratch.in_flight.push(handle);
-                        scratch.dirty_handles.push(handle);
+                        if mixer.mark_dirty_if_unseen(handle, dirty_stamp) {
+                            scratch.dirty_handles.push(handle);
+                        }
                     }
                     AudioCommand::SourceCommand {
                         handle,
@@ -567,7 +609,9 @@ fn drain_commands_locked(
                             retire,
                         );
                         scratch.in_flight.push(handle);
-                        scratch.dirty_handles.push(handle);
+                        if mixer.mark_dirty_if_unseen(handle, dirty_stamp) {
+                            scratch.dirty_handles.push(handle);
+                        }
                     }
                     AudioCommand::ReleaseSource { handle } => {
                         let removed = mixer.release_source_returning(handle);
@@ -590,7 +634,9 @@ fn drain_commands_locked(
                             prepared_buffers,
                             retire,
                         );
-                        scratch.dirty_handles.push(handle);
+                        if mixer.mark_dirty_if_unseen(handle, dirty_stamp) {
+                            scratch.dirty_handles.push(handle);
+                        }
                     }
                     AudioCommand::AttachOutputRing { handle, ring } => {
                         if let Some(unused) = mixer.attach_source_output_ring(handle, ring, false)
@@ -760,7 +806,10 @@ fn publish_after_mixer_update(
         scratch.publish_retry = false;
     }
     if has_tokens {
-        mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+        mixer.drain_completed_stream_tokens_bounded(
+            &mut pub_state.completed_stream_tokens,
+            nonblocking,
+        );
         if !pub_state.completed_stream_tokens.is_empty() {
             has_completed_stream_tokens.store(true, Ordering::Release);
         }

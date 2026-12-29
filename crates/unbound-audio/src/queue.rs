@@ -17,7 +17,7 @@ use std::{
     cell::{Cell, UnsafeCell},
     mem::MaybeUninit,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
+    sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering},
 };
 
 thread_local! {
@@ -196,6 +196,10 @@ struct NodePool<T> {
     slots: Box<[PoolSlot<T>]>,
     enqueue_pos: AtomicUsize,
     dequeue_pos: AtomicUsize,
+    /// Conservative count of published, poppable nodes (`try_push` increments after publishing
+    /// `slot.seq`; `try_pop` decrements after claiming a slot). Signed so a concurrent pop racing
+    /// ahead of the increment transiently observes `-1` and clamps to `0` instead of underflowing.
+    available: AtomicIsize,
 }
 
 impl<T> NodePool<T> {
@@ -210,6 +214,7 @@ impl<T> NodePool<T> {
             slots: slots.into_boxed_slice(),
             enqueue_pos: AtomicUsize::new(0),
             dequeue_pos: AtomicUsize::new(0),
+            available: AtomicIsize::new(0),
         };
         for _ in 0..prealloc.min(POOL_CAP) {
             let node = Node::new_empty();
@@ -220,6 +225,11 @@ impl<T> NodePool<T> {
             }
         }
         pool
+    }
+
+    #[inline]
+    fn available_nodes(&self) -> usize {
+        self.available.load(Ordering::Acquire).max(0) as usize
     }
 
     fn try_push(&self, ptr: *mut Node<T>) -> Result<(), *mut Node<T>> {
@@ -239,6 +249,7 @@ impl<T> NodePool<T> {
                         // SAFETY: Exclusive slot ownership for cycle `pos`.
                         unsafe { *slot.ptr.get() = ptr };
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        self.available.fetch_add(1, Ordering::Release);
                         return Ok(());
                     }
                     Err(next) => pos = next,
@@ -269,6 +280,7 @@ impl<T> NodePool<T> {
                         let ptr = unsafe { *slot.ptr.get() };
                         slot.seq
                             .store(pos.wrapping_add(POOL_CAP), Ordering::Release);
+                        self.available.fetch_sub(1, Ordering::AcqRel);
                         return Some(ptr);
                     }
                     Err(next) => pos = next,
@@ -328,6 +340,13 @@ impl<T> LockFreeQueue<T> {
     #[inline]
     pub(crate) fn has_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire) > 0
+    }
+
+    /// Lower bound on preallocated/recycled nodes currently ready in the pool for zero-alloc
+    /// [`Self::push`] calls on the real-time audio thread.
+    #[inline]
+    pub(crate) fn available_pool_nodes(&self) -> usize {
+        self.pool.available_nodes()
     }
 
     /// Enqueues `value` in strict FIFO order without locking.
@@ -497,6 +516,23 @@ mod tests {
         }
         assert!(matches!(unsafe { queue.try_pop() }, Pop::Empty));
         queue.reclaim_overflow();
+    }
+
+    #[test]
+    fn available_pool_nodes_tracks_prealloc_push_and_recycle() {
+        let queue = LockFreeQueue::<u64>::with_prealloc(16);
+        assert_eq!(queue.available_pool_nodes(), 16);
+        for i in 0..10 {
+            queue.push(i);
+        }
+        assert_eq!(queue.available_pool_nodes(), 6);
+        for i in 0..10 {
+            match unsafe { queue.try_pop() } {
+                Pop::Data(v) => assert_eq!(v, i),
+                _ => panic!("expected item {i}"),
+            }
+        }
+        assert_eq!(queue.available_pool_nodes(), 16);
     }
 
     #[test]
