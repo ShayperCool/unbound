@@ -149,5 +149,81 @@ namespace UnityEngine.Tests
             for (int i = 0; i < 1000; i++) body.constraints = RigidbodyConstraints.FreezeRotationX;
             Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
         }
+
+        [Fact]
+        public void InertiaTensorMasksFrozenRotationalAxesAndRestoresOnUnfreeze()
+        {
+            var go = new GameObject("inertia-constraints"); objects.Add(go);
+            var box = go.AddComponent<BoxCollider>();
+            box.size = new Vector3(1f, 2f, 3f);
+            var body = go.AddComponent<Rigidbody>();
+            body.mass = 10f;
+
+            var baseline = body.inertiaTensor;
+            Assert.True(baseline.x > 1f && baseline.y > 1f && baseline.z > 1f);
+
+            body.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationY;
+            Assert.Equal(new Vector3(0f, 0f, baseline.z), body.inertiaTensor);
+
+            body.constraints = RigidbodyConstraints.FreezeRotation;
+            Assert.Equal(Vector3.zero, body.inertiaTensor);
+
+            body.constraints = RigidbodyConstraints.None;
+            Assert.Equal(baseline, body.inertiaTensor);
+
+            // Explicit inertia tensor + non-identity inertiaTensorRotation still masks frozen axes
+            // and restores the full assigned tensor when unfrozen (Unity 6000.0.71f1).
+            body.inertiaTensor = new Vector3(2f, 3f, 4f);
+            body.inertiaTensorRotation = Quaternion.Euler(0f, 45f, 0f);
+            body.constraints = RigidbodyConstraints.FreezeRotationX;
+            Assert.Equal(new Vector3(0f, 3f, 4f), body.inertiaTensor);
+            body.constraints = RigidbodyConstraints.None;
+            Assert.Equal(new Vector3(2f, 3f, 4f), body.inertiaTensor);
+
+            // Kinematic bodies and assignments made while frozen obey the same masking rule.
+            body.isKinematic = true;
+            body.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationY;
+            Assert.Equal(new Vector3(0f, 0f, 4f), body.inertiaTensor);
+            body.inertiaTensor = new Vector3(5f, 6f, 7f);
+            Assert.Equal(new Vector3(0f, 0f, 7f), body.inertiaTensor);
+            body.constraints = RigidbodyConstraints.None;
+            Assert.Equal(new Vector3(5f, 6f, 7f), body.inertiaTensor);
+
+            // Control: unmeasured release families retain the unmasked tensor.
+            body.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationY;
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.Equal(new Vector3(5f, 6f, 7f), body.inertiaTensor);
+        }
+
+        [Fact]
+        public void SlowRotationPublishesTransformRotationEveryStepWithoutDrift()
+        {
+            var go = new GameObject("slow-rot"); objects.Add(go);
+            go.AddComponent<BoxCollider>();
+            var body = go.AddComponent<Rigidbody>();
+            body.useGravity = false;
+            body.angularDamping = 0f;
+            body.angularVelocity = new Vector3(0f, 0f, 0.01f);
+
+            // 0.01 rad/s * 0.02 s = 0.0002 rad/step (dot ~ 1 - 5e-9 > 1 - 1e-7); Transform.rotation
+            // must still track Rigidbody.rotation on every step without accumulating drift.
+            for (int step = 1; step <= 20; step++)
+            {
+                Physics.Simulate(0.02f);
+                Assert.Equal(body.rotation, go.transform.rotation);
+            }
+            Assert.InRange(go.transform.rotation.z, 0.0019f, 0.0021f);
+
+            // Control: a stationary dynamic body does not dirty Transform.m_Version on idle steps.
+            var idle = new GameObject("idle-rot"); objects.Add(idle);
+            idle.transform.position = new Vector3(0f, 0f, 50f);
+            idle.AddComponent<BoxCollider>();
+            var idleBody = idle.AddComponent<Rigidbody>();
+            idleBody.useGravity = false;
+            Physics.Simulate(0.02f);
+            int versionAfterFirst = idle.transform.m_Version;
+            for (int step = 0; step < 5; step++) Physics.Simulate(0.02f);
+            Assert.Equal(versionAfterFirst, idle.transform.m_Version);
+        }
     }
 }

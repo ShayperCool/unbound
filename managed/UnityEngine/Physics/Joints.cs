@@ -391,6 +391,44 @@ namespace UnityEngine
             return text == "Infinity" || text == "inf" ? float.PositiveInfinity : body.Float(key, float.PositiveInfinity);
         }
 
+        // Measured in Unity 6000.0.71f1: twist/swing limits keep a 3-degree margin from +/-180,
+        // twist setters clamp low <= high, and non-zero linear limits clamp to >= 0.001.
+        internal const float AngularLimitMarginDegrees = 3f;
+        internal const float AngularLimitMaxDegrees = 180f - AngularLimitMarginDegrees;
+        internal const float LinearLimitMinNonZero = 0.001f;
+
+        internal static SoftJointLimit ClampLowTwistLimit(SoftJointLimit value, float highLimit)
+        {
+            if (!Compat.HingeLimitClampingMeasured) return value;
+            float max = Mathf.Clamp(highLimit, -AngularLimitMaxDegrees, AngularLimitMaxDegrees);
+            value.limit = Mathf.Clamp(value.limit, -AngularLimitMaxDegrees, max);
+            return value;
+        }
+
+        internal static SoftJointLimit ClampHighTwistLimit(SoftJointLimit value, float lowLimit)
+        {
+            if (!Compat.HingeLimitClampingMeasured) return value;
+            float min = Mathf.Clamp(lowLimit, -AngularLimitMaxDegrees, AngularLimitMaxDegrees);
+            value.limit = Mathf.Clamp(value.limit, min, AngularLimitMaxDegrees);
+            return value;
+        }
+
+        internal static SoftJointLimit ClampSwingLimit(SoftJointLimit value)
+        {
+            if (!Compat.HingeLimitClampingMeasured) return value;
+            if (value.limit != 0f)
+                value.limit = Mathf.Clamp(value.limit, AngularLimitMarginDegrees, AngularLimitMaxDegrees);
+            return value;
+        }
+
+        internal static SoftJointLimit ClampLinearLimit(SoftJointLimit value)
+        {
+            if (!Compat.HingeLimitClampingMeasured) return value;
+            if (value.limit != 0f)
+                value.limit = Mathf.Max(LinearLimitMinNonZero, value.limit);
+            return value;
+        }
+
         internal static SoftJointLimit ReadSoft(YNode n) => new SoftJointLimit
         {
             limit = n?.Float("limit") ?? 0f,
@@ -476,9 +514,8 @@ namespace UnityEngine
             {
                 // The solver keeps a three-degree margin at the edge of its angular range
                 // (Unity 6000.0.71f1, physicsccdhinge). Stored JointLimits values stay unchanged.
-                const float LimitMarginDegrees = 3f;
                 float extent = Compat.HingeLimitClampingMeasured
-                    ? (m_ExtendedLimits ? 360f : 180f) - LimitMarginDegrees : float.PositiveInfinity;
+                    ? (m_ExtendedLimits ? 360f : 180f) - AngularLimitMarginDegrees : float.PositiveInfinity;
                 float contact = AngularContact(m_Limits.contactDistance);
                 if (Compat.HingeLimitClampingMeasured)
                     contact = m_Limits.bounciness > 0f ? 0f : DefaultedContact(m_Limits.contactDistance);
@@ -601,8 +638,8 @@ namespace UnityEngine
         public Vector3 swingAxis { get => m_SwingAxis; set { m_SwingAxis = value; FramesChanged(); } }
         public SoftJointLimitSpring twistLimitSpring { get => m_TwistLimitSpring; set { m_TwistLimitSpring = value; Changed(); } }
         public SoftJointLimitSpring swingLimitSpring { get => m_SwingLimitSpring; set { m_SwingLimitSpring = value; Changed(); } }
-        public SoftJointLimit lowTwistLimit { get => m_LowTwistLimit; set { m_LowTwistLimit = value; Changed(); } }
-        public SoftJointLimit highTwistLimit { get => m_HighTwistLimit; set { m_HighTwistLimit = value; Changed(); } }
+        public SoftJointLimit lowTwistLimit { get => m_LowTwistLimit; set { m_LowTwistLimit = ClampLowTwistLimit(value, m_HighTwistLimit.limit); Changed(); } }
+        public SoftJointLimit highTwistLimit { get => m_HighTwistLimit; set { m_HighTwistLimit = ClampHighTwistLimit(value, m_LowTwistLimit.limit); Changed(); } }
         public SoftJointLimit swing1Limit { get => m_Swing1Limit; set { m_Swing1Limit = value; Changed(); } }
         public SoftJointLimit swing2Limit { get => m_Swing2Limit; set { m_Swing2Limit = value; Changed(); } }
         public bool enableProjection { get => m_EnableProjection; set { m_EnableProjection = value; Changed(); } }
@@ -688,11 +725,11 @@ namespace UnityEngine
         public SoftJointLimitSpring linearLimitSpring { get => m_LinearLimitSpring; set { m_LinearLimitSpring = value; Changed(); } }
         public SoftJointLimitSpring angularXLimitSpring { get => m_AngularXLimitSpring; set { m_AngularXLimitSpring = value; Changed(); } }
         public SoftJointLimitSpring angularYZLimitSpring { get => m_AngularYZLimitSpring; set { m_AngularYZLimitSpring = value; Changed(); } }
-        public SoftJointLimit linearLimit { get => m_LinearLimit; set { m_LinearLimit = value; Changed(); } }
-        public SoftJointLimit lowAngularXLimit { get => m_LowAngularXLimit; set { m_LowAngularXLimit = value; Changed(); } }
-        public SoftJointLimit highAngularXLimit { get => m_HighAngularXLimit; set { m_HighAngularXLimit = value; Changed(); } }
-        public SoftJointLimit angularYLimit { get => m_AngularYLimit; set { m_AngularYLimit = value; Changed(); } }
-        public SoftJointLimit angularZLimit { get => m_AngularZLimit; set { m_AngularZLimit = value; Changed(); } }
+        public SoftJointLimit linearLimit { get => m_LinearLimit; set { m_LinearLimit = ClampLinearLimit(value); Changed(); } }
+        public SoftJointLimit lowAngularXLimit { get => m_LowAngularXLimit; set { m_LowAngularXLimit = ClampLowTwistLimit(value, m_HighAngularXLimit.limit); Changed(); } }
+        public SoftJointLimit highAngularXLimit { get => m_HighAngularXLimit; set { m_HighAngularXLimit = ClampHighTwistLimit(value, m_LowAngularXLimit.limit); Changed(); } }
+        public SoftJointLimit angularYLimit { get => m_AngularYLimit; set { m_AngularYLimit = ClampSwingLimit(value); Changed(); } }
+        public SoftJointLimit angularZLimit { get => m_AngularZLimit; set { m_AngularZLimit = ClampSwingLimit(value); Changed(); } }
         public Vector3 targetPosition { get => m_TargetPosition; set { m_TargetPosition = value; Changed(); } }
         public Vector3 targetVelocity { get => m_TargetVelocity; set { m_TargetVelocity = value; Changed(); } }
         public JointDrive xDrive { get => m_XDrive; set { m_XDrive = JointDrive.Normalize(value); Changed(); } }
@@ -714,16 +751,31 @@ namespace UnityEngine
 
         internal override void Configure()
         {
+            float lowX = m_LowAngularXLimit.limit;
+            float highX = m_HighAngularXLimit.limit;
+            if (Compat.HingeLimitClampingMeasured)
+            {
+                lowX = Mathf.Clamp(lowX, -AngularLimitMaxDegrees, AngularLimitMaxDegrees);
+                highX = Mathf.Clamp(highX, lowX, AngularLimitMaxDegrees);
+            }
+            // Measured in Unity 6000.0.71f1: Limited angular X with low == high locks twist rigidly
+            // rather than emitting a zero-width PhysX angular limit pair that drops the constraint.
+            bool lockTwist = Compat.HingeLimitClampingMeasured
+                && m_AngularXMotion == ConfigurableJointMotion.Limited
+                && lowX >= highX;
             B3.ua3_d6_set_motion(m_Joint, 0, (int)m_XMotion);
             B3.ua3_d6_set_motion(m_Joint, 1, (int)m_YMotion);
             B3.ua3_d6_set_motion(m_Joint, 2, (int)m_ZMotion);
-            B3.ua3_d6_set_motion(m_Joint, 3, (int)m_AngularXMotion);
+            B3.ua3_d6_set_motion(m_Joint, 3, lockTwist ? (int)ConfigurableJointMotion.Locked : (int)m_AngularXMotion);
             B3.ua3_d6_set_motion(m_Joint, 4, (int)m_AngularYMotion);
             B3.ua3_d6_set_motion(m_Joint, 5, (int)m_AngularZMotion);
             B3.ua3_d6_set_linear_limit(m_Joint, Mathf.Max(0f, m_LinearLimit.limit), m_LinearLimitSpring.spring, m_LinearLimitSpring.damper,
                 Mathf.Clamp01(m_LinearLimit.bounciness), BounceThreshold(0f), m_LinearLimit.contactDistance);
-            B3.ua3_d6_set_twist_limit(m_Joint, Rad(m_LowAngularXLimit.limit), Rad(m_HighAngularXLimit.limit), m_AngularXLimitSpring.spring, m_AngularXLimitSpring.damper,
-                Mathf.Clamp01(m_LowAngularXLimit.bounciness), BounceThreshold(0f), DefaultedContact(m_LowAngularXLimit.contactDistance));
+            if (!lockTwist)
+            {
+                B3.ua3_d6_set_twist_limit(m_Joint, Rad(lowX), Rad(highX), m_AngularXLimitSpring.spring, m_AngularXLimitSpring.damper,
+                    Mathf.Clamp01(m_LowAngularXLimit.bounciness), BounceThreshold(0f), DefaultedContact(m_LowAngularXLimit.contactDistance));
+            }
             B3.ua3_d6_set_swing_limit(m_Joint, Rad(Mathf.Max(m_AngularYLimit.limit, 0.01f)), Rad(Mathf.Max(m_AngularZLimit.limit, 0.01f)), m_AngularYZLimitSpring.spring,
                 m_AngularYZLimitSpring.damper, Mathf.Clamp01(m_AngularYLimit.bounciness), BounceThreshold(0f), DefaultedContact(m_AngularYLimit.contactDistance));
             SetDrive(m_Joint, 0, m_XDrive);

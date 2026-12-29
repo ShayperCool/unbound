@@ -197,10 +197,20 @@ namespace UnityEngine
                 center = m_ImplicitCom ? Vector3.zero : m_CenterOfMass;
                 inertia = Diagonal(Vector3.one, Quaternion.identity);
             }
-            if (!m_ImplicitTensor) inertia = Diagonal(m_InertiaTensor, m_InertiaRotation);
             m_AppliedCenter = center;
-            m_AppliedInertia = inertia;
-            Principal(inertia, out m_AppliedMoments, out m_AppliedAxes);
+            if (!m_ImplicitTensor)
+            {
+                var rot = QuaternionMath.Normalize(m_InertiaRotation);
+                inertia = Diagonal(m_InertiaTensor, rot);
+                m_AppliedInertia = inertia;
+                m_AppliedMoments = m_InertiaTensor;
+                m_AppliedAxes = rot;
+            }
+            else
+            {
+                m_AppliedInertia = inertia;
+                Principal(inertia, out m_AppliedMoments, out m_AppliedAxes);
+            }
             B3.ua3_body_set_mass(body, mass, center, inertia);
             B3.ua3_body_freeze_inertia(body, Locks);
         }
@@ -548,8 +558,10 @@ namespace UnityEngine
             get
             { MainThreadCheck.Check("get_inertiaTensor");
                 EnsureMass();
-                if (m_Body == 0 || m_IsKinematic) return m_InertiaTensor;
-                return m_AppliedMoments;
+                var moments = m_Body == 0 || m_IsKinematic ? m_InertiaTensor : m_AppliedMoments;
+                return Compat.ConstrainedBodyStateMeasured
+                    ? MaskVelocityAxes(moments, ((int)m_Constraints >> 4) & 7)
+                    : moments;
             }
             set
             { MainThreadCheck.Check("set_inertiaTensor");

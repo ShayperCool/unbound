@@ -121,5 +121,129 @@ namespace UnityEngine.Tests
             var expected = 0.3f * Mathf.Sign(Vector3.Dot(new Vector3(2f, 1f, 0.5f), direction)) * direction;
             Assert.True((moved - expected).magnitude < 2e-3f, $"moved {moved}, expected {expected}");
         }
+
+        [Fact]
+        public void ConfigurableAndCharacterJointLimitSettersClampToUnityBounds()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var go = new GameObject("joint-limits");
+                m_Made.Add(go);
+                var cj = go.AddComponent<ConfigurableJoint>();
+
+                // High cannot drop below current low (0), and low cannot exceed current high.
+                cj.highAngularXLimit = new SoftJointLimit { limit = -10f };
+                Assert.Equal(0f, cj.highAngularXLimit.limit);
+                cj.lowAngularXLimit = new SoftJointLimit { limit = -20f };
+                Assert.Equal(-20f, cj.lowAngularXLimit.limit);
+                cj.highAngularXLimit = new SoftJointLimit { limit = -10f };
+                Assert.Equal(-10f, cj.highAngularXLimit.limit);
+                cj.lowAngularXLimit = new SoftJointLimit { limit = 15f };
+                Assert.Equal(-10f, cj.lowAngularXLimit.limit);
+
+                // Twist limits stay within [-177, 177].
+                cj.highAngularXLimit = new SoftJointLimit { limit = 320f };
+                cj.lowAngularXLimit = new SoftJointLimit { limit = -320f };
+                Assert.Equal(-177f, cj.lowAngularXLimit.limit);
+                Assert.Equal(177f, cj.highAngularXLimit.limit);
+
+                // Swing limits preserve 0 and clamp non-zero values to [3, 177].
+                cj.angularYLimit = new SoftJointLimit { limit = 0f };
+                Assert.Equal(0f, cj.angularYLimit.limit);
+                cj.angularYLimit = new SoftJointLimit { limit = -10f };
+                Assert.Equal(3f, cj.angularYLimit.limit);
+                cj.angularYLimit = new SoftJointLimit { limit = 0.5f };
+                Assert.Equal(3f, cj.angularYLimit.limit);
+                cj.angularYLimit = new SoftJointLimit { limit = 200f };
+                Assert.Equal(177f, cj.angularYLimit.limit);
+                cj.angularZLimit = new SoftJointLimit { limit = -5f };
+                Assert.Equal(3f, cj.angularZLimit.limit);
+                cj.angularZLimit = new SoftJointLimit { limit = 180f };
+                Assert.Equal(177f, cj.angularZLimit.limit);
+
+                // Linear limit preserves 0 and clamps non-zero values to >= 0.001.
+                cj.linearLimit = new SoftJointLimit { limit = 0f };
+                Assert.Equal(0f, cj.linearLimit.limit);
+                cj.linearLimit = new SoftJointLimit { limit = -5f };
+                Assert.Equal(0.001f, cj.linearLimit.limit);
+                cj.linearLimit = new SoftJointLimit { limit = 0.0001f };
+                Assert.Equal(0.001f, cj.linearLimit.limit);
+                cj.linearLimit = new SoftJointLimit { limit = 0.5f };
+                Assert.Equal(0.5f, cj.linearLimit.limit);
+
+                // CharacterJoint twist limits obey the same [-177, 177] ordering clamp.
+                var ch = go.AddComponent<CharacterJoint>();
+                ch.lowTwistLimit = new SoftJointLimit { limit = -300f };
+                ch.highTwistLimit = new SoftJointLimit { limit = 300f };
+                Assert.Equal(-177f, ch.lowTwistLimit.limit);
+                Assert.Equal(177f, ch.highTwistLimit.limit);
+                ch.highTwistLimit = new SoftJointLimit { limit = -200f };
+                Assert.Equal(-177f, ch.highTwistLimit.limit);
+            }
+
+            // Control: unmeasured release families keep unclamped setter values.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var go = new GameObject("joint-limits-unmeasured");
+                m_Made.Add(go);
+                var cj = go.AddComponent<ConfigurableJoint>();
+                cj.highAngularXLimit = new SoftJointLimit { limit = -10f };
+                Assert.Equal(-10f, cj.highAngularXLimit.limit);
+                cj.angularYLimit = new SoftJointLimit { limit = 200f };
+                Assert.Equal(200f, cj.angularYLimit.limit);
+            }
+        }
+
+        [Fact]
+        public void ConfigurableJoint_LimitedAngularXWithEqualLimitsLocksTwistRigidly()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+
+            Rigidbody MakeTwister(Vector3 offset, float low, float high, ConfigurableJointMotion motion)
+            {
+                var anchor = Body(Origin + offset, 1f, kinematic: true);
+                var child = Body(Origin + offset + new Vector3(0f, -0.5f, 0f), 1f);
+                child.useGravity = false;
+                var j = child.gameObject.AddComponent<ConfigurableJoint>();
+                j.connectedBody = anchor;
+                j.xMotion = j.yMotion = j.zMotion = ConfigurableJointMotion.Locked;
+                j.angularYMotion = j.angularZMotion = ConfigurableJointMotion.Locked;
+                j.angularXMotion = motion;
+                if (high > j.highAngularXLimit.limit)
+                {
+                    j.highAngularXLimit = new SoftJointLimit { limit = high };
+                    j.lowAngularXLimit = new SoftJointLimit { limit = low };
+                }
+                else
+                {
+                    j.lowAngularXLimit = new SoftJointLimit { limit = low };
+                    j.highAngularXLimit = new SoftJointLimit { limit = high };
+                }
+                Assert.Equal(low, j.lowAngularXLimit.limit);
+                Assert.Equal(high, j.highAngularXLimit.limit);
+                return child;
+            }
+
+            // Equal zero limits under a strong twist impulse remain locked at 0 (matches Unity 6000.0.71f1).
+            var zeroEqual = MakeTwister(new Vector3(0f, 0f, 40f), 0f, 0f, ConfigurableJointMotion.Limited);
+            var lockedRef = MakeTwister(new Vector3(5f, 0f, 40f), 0f, 0f, ConfigurableJointMotion.Locked);
+            // Equal non-zero limits (30, 30) also lock at 0 rather than snapping to 30.
+            var thirtyEqual = MakeTwister(new Vector3(10f, 0f, 40f), 30f, 30f, ConfigurableJointMotion.Limited);
+            // Control: non-equal limits (29, 30) stay limited and snap into the [-30, -29] window.
+            var nonEqual = MakeTwister(new Vector3(15f, 0f, 40f), 29f, 30f, ConfigurableJointMotion.Limited);
+
+            zeroEqual.AddTorque(new Vector3(50f, 0f, 0f), ForceMode.Impulse);
+            lockedRef.AddTorque(new Vector3(50f, 0f, 0f), ForceMode.Impulse);
+
+            for (int i = 0; i < 10; i++) Physics.Simulate(Dt);
+
+            Assert.InRange(Mathf.Abs(zeroEqual.rotation.x), 0f, 1e-4f);
+            Assert.InRange(Mathf.Abs(zeroEqual.angularVelocity.x), 0f, 1e-3f);
+            Assert.InRange(Mathf.Abs(lockedRef.rotation.x), 0f, 1e-4f);
+            Assert.InRange(Mathf.Abs(thirtyEqual.rotation.x), 0f, 1e-4f);
+            Assert.InRange(Mathf.Abs(thirtyEqual.angularVelocity.x), 0f, 1e-3f);
+            // Control must have rotated to ~-29 deg (qx ~ -0.2504).
+            Assert.InRange(nonEqual.rotation.x, -0.27f, -0.23f);
+        }
     }
 }
