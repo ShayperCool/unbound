@@ -17,11 +17,16 @@ enum PoolItem {
         data: usize,
         remaining: usize,
     },
+    JobRun {
+        run: Arc<crate::Run>,
+        remaining: usize,
+    },
 }
 
 enum ClaimedWork {
     Boxed(Task),
     Parallel(fn(usize), usize),
+    JobRun(Arc<crate::Run>),
 }
 
 thread_local! {
@@ -61,16 +66,17 @@ impl PoolShared {
         self.condvar.notify_one();
     }
 
-    pub(crate) fn spawn_n(&self, count: usize, mut make: impl FnMut() -> Task) {
+    pub(crate) fn spawn_run(&self, count: usize, run: Arc<crate::Run>) {
         let count = count.min(self.num_threads);
         if count == 0 {
             return;
         }
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            for _ in 0..count {
-                state.queue.push_back(PoolItem::Boxed(make()));
-            }
+            state.queue.push_back(PoolItem::JobRun {
+                run,
+                remaining: count,
+            });
         }
         if count >= self.num_threads {
             self.condvar.notify_all();
@@ -162,8 +168,8 @@ impl JobPool {
         self.shared.spawn(task);
     }
 
-    pub(crate) fn spawn_n(&self, count: usize, make: impl FnMut() -> Task) {
-        self.shared.spawn_n(count, make);
+    pub(crate) fn spawn_run(&self, count: usize, run: Arc<crate::Run>) {
+        self.shared.spawn_run(count, run);
     }
 
     pub(crate) fn spawn_parallel(&self, count: usize, func: fn(usize), data: usize) -> usize {
@@ -214,6 +220,18 @@ fn worker_loop(shared: &PoolShared) {
                         }
                         break Some(ClaimedWork::Parallel(f, d));
                     }
+                    Some(PoolItem::JobRun { run, remaining }) => {
+                        *remaining -= 1;
+                        let run = if *remaining == 0 {
+                            let Some(PoolItem::JobRun { run, .. }) = state.queue.pop_front() else {
+                                unreachable!();
+                            };
+                            run
+                        } else {
+                            Arc::clone(run)
+                        };
+                        break Some(ClaimedWork::JobRun(run));
+                    }
                     None => {}
                 }
                 if state.shutting_down {
@@ -231,6 +249,9 @@ fn worker_loop(shared: &PoolShared) {
         let res = match work {
             ClaimedWork::Boxed(task) => catch_unwind(AssertUnwindSafe(task)),
             ClaimedWork::Parallel(func, data) => catch_unwind(AssertUnwindSafe(|| func(data))),
+            ClaimedWork::JobRun(run) => {
+                catch_unwind(AssertUnwindSafe(|| crate::run_participants(&run)))
+            }
         };
         if let Err(panic) = res {
             tracing::error!(

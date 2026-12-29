@@ -676,3 +676,70 @@ fn parallel_for_visits_each_index_once_and_handles_edge_cases() {
         }
     });
 }
+
+#[test]
+fn deep_serial_chain_and_fanout_complete_in_order_without_stack_overflow() {
+    run(|| {
+        const CHAIN_LEN: usize = 1500;
+        let counter: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+        let mut handles = Vec::with_capacity(CHAIN_LEN);
+        let mut dep = 0u64;
+        for expected in 0..CHAIN_LEN as u32 {
+            let job = new_job(1, move |_, _| {
+                let prev = counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(prev, expected);
+            });
+            dep = schedule(job.user(), dep);
+            handles.push(dep);
+            if expected % 17 == 16 {
+                flush();
+            }
+        }
+        flush();
+        wait(dep);
+        assert_eq!(counter.load(Ordering::SeqCst), CHAIN_LEN as u32);
+        for h in handles {
+            release(h);
+        }
+
+        // Fan-out > 1 exercises SmallKeys and SmallRuns spilling beyond inline-1 storage.
+        let root_done: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+        let branch_sum: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+        let root = schedule(
+            new_job(1, move |_, _| {
+                root_done.store(1, Ordering::SeqCst);
+            })
+            .user(),
+            0,
+        );
+        let mut branches = Vec::new();
+        for b in 0..8u32 {
+            let h = schedule(
+                new_job(2, move |_, _| {
+                    assert_eq!(root_done.load(Ordering::SeqCst), 1);
+                    branch_sum.fetch_add(b + 1, Ordering::SeqCst);
+                })
+                .user(),
+                root,
+            );
+            branches.push(h);
+        }
+        let joined = combine(0, &branches);
+        let tail = schedule(
+            new_job(1, move |_, _| {
+                // 2 participants per branch * sum(1..=8) = 2 * 36 = 72
+                assert_eq!(branch_sum.load(Ordering::SeqCst), 72);
+            })
+            .user(),
+            joined,
+        );
+        flush();
+        wait(tail);
+        release(tail);
+        release(joined);
+        for h in branches {
+            release(h);
+        }
+        release(root);
+    });
+}

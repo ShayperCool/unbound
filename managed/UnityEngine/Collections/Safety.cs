@@ -42,6 +42,9 @@ namespace Unbound.Runtime
             public int* Memory;
             public int Index;
             public bool Temp;
+            /// <summary>True when owned exclusively by a single-threaded <see cref="TempScope"/>;
+            /// reused locally without acquiring <see cref="s_Lock"/>.</summary>
+            public bool ScopeOwned;
             public bool Released = true;
             public bool AllowSecondaryWriting = true;
             public bool BumpSecondaryOnScheduleWrite;
@@ -53,6 +56,9 @@ namespace Unbound.Runtime
             /// <summary>The unsynced job that writes the container, and the field it uses.</summary>
             public Jobs.JobRecord Writer;
             public string WriterField;
+            /// <summary>Most recent unsynced job confirmed to transitively depend on <see cref="Writer"/>;
+            /// enables O(1) dependency checks along sequential job chains.</summary>
+            public Jobs.JobRecord WriterVerifiedBy;
             /// <summary>The unsynced jobs that read the container.</summary>
             public readonly List<(Jobs.JobRecord Job, string Field)> Readers = new List<(Jobs.JobRecord, string)>();
         }
@@ -77,6 +83,7 @@ namespace Unbound.Runtime
         static int s_ShadowCount;
         static readonly Stack<Shadow> s_FreeShadows = new Stack<Shadow>();
         static int s_NextVersion = AtomicSafetyHandle.VersionIncrement;
+        static long s_DepVisitStamp;
 
         static int* AllocateNodeMemory()
         {
@@ -111,7 +118,12 @@ namespace Unbound.Runtime
                 else
                 {
                     node = new Node { Memory = AllocateNodeMemory(), Index = s_NodeCount };
-                    if (s_NodeCount == s_Nodes.Length) Array.Resize(ref s_Nodes, s_Nodes.Length * 2);
+                    if (s_NodeCount == s_Nodes.Length)
+                    {
+                        var grown = new Node[s_Nodes.Length * 2];
+                        Array.Copy(s_Nodes, grown, s_Nodes.Length);
+                        Volatile.Write(ref s_Nodes, grown);
+                    }
                     s_Nodes[s_NodeCount++] = node;
                     node.Memory[2] = node.Index;
                     node.Memory[3] = KindReal;
@@ -120,6 +132,7 @@ namespace Unbound.Runtime
                 int version = NextVersion();
                 node.Released = false;
                 node.Temp = temp;
+                node.ScopeOwned = false;
                 node.AllowSecondaryWriting = true;
                 node.BumpSecondaryOnScheduleWrite = false;
                 node.AllowReadOrWrite = true;
@@ -129,6 +142,7 @@ namespace Unbound.Runtime
                 node.ExternalWriter = false;
                 node.Writer = null;
                 node.WriterField = null;
+                node.WriterVerifiedBy = null;
                 node.Readers.Clear();
                 int tempBit = temp ? AtomicSafetyHandle.TempVersion : 0;
                 Volatile.Write(ref node.Memory[0], version | tempBit);
@@ -141,21 +155,66 @@ namespace Unbound.Runtime
             };
         }
 
+        /// <summary>Allocates a dedicated <see cref="Node"/> owned by a single-threaded
+        /// <see cref="TempScope"/> so subsequent temp handle creation/release avoids <see cref="s_Lock"/>.</summary>
+        static Node AllocateScopeOwnedNode()
+        {
+            Node node;
+            lock (s_Lock)
+            {
+                node = new Node { Memory = AllocateNodeMemory(), Index = s_NodeCount };
+                if (s_NodeCount == s_Nodes.Length)
+                {
+                    var grown = new Node[s_Nodes.Length * 2];
+                    Array.Copy(s_Nodes, grown, s_Nodes.Length);
+                    Volatile.Write(ref s_Nodes, grown);
+                }
+                s_Nodes[s_NodeCount++] = node;
+                node.Memory[2] = node.Index;
+                node.Memory[3] = KindReal;
+                node.Temp = true;
+                node.ScopeOwned = true;
+                node.Released = true;
+                int word = AtomicSafetyHandle.VersionIncrement | AtomicSafetyHandle.TempVersion;
+                Volatile.Write(ref node.Memory[0], word);
+                Volatile.Write(ref node.Memory[1], word);
+            }
+            return node;
+        }
+
+        static int AdvanceScopeNodeVersion(Node node)
+        {
+            int v0 = Volatile.Read(ref node.Memory[0]) & VersionMask;
+            int v1 = Volatile.Read(ref node.Memory[1]) & VersionMask;
+            int next = (v0 >= v1 ? v0 : v1) + AtomicSafetyHandle.VersionIncrement;
+            if (next <= 0) next = AtomicSafetyHandle.VersionIncrement;
+            int word = next | AtomicSafetyHandle.TempVersion;
+            Volatile.Write(ref node.Memory[0], word);
+            Volatile.Write(ref node.Memory[1], word);
+            return word;
+        }
+
         /// <summary>The live node a handle belongs to, or null (default handle, released, shadow).</summary>
         static Node RealNode(in AtomicSafetyHandle handle)
         {
             if (handle.versionNode == IntPtr.Zero) return null;
             var node = NodeBase(handle.versionNode);
             if (node[3] != KindReal) return null;
-            var n = s_Nodes[node[2]];
-            return n.Released ? null : n;
+            var nodes = Volatile.Read(ref s_Nodes);
+            int idx = node[2];
+            if ((uint)idx >= (uint)nodes.Length) return null;
+            var n = nodes[idx];
+            return n == null || n.Released ? null : n;
         }
 
         static Shadow ShadowOf(in AtomicSafetyHandle handle)
         {
             if (handle.versionNode == IntPtr.Zero) return null;
             var node = NodeBase(handle.versionNode);
-            return node[3] == KindShadow ? s_Shadows[node[2]] : null;
+            if (node[3] != KindShadow) return null;
+            var shadows = Volatile.Read(ref s_Shadows);
+            int idx = node[2];
+            return (uint)idx < (uint)shadows.Length ? shadows[idx] : null;
         }
 
         static bool IsSecondary(in AtomicSafetyHandle handle) => (long)handle.versionNode != (long)NodeBase(handle.versionNode);
@@ -164,10 +223,11 @@ namespace Unbound.Runtime
         /// (data acquired read-only, such as Mesh.AcquireReadOnlyMeshData).</summary>
         internal static bool IsReadOnlyView(in AtomicSafetyHandle handle)
         {
+            if (handle.versionNode == IntPtr.Zero || !IsSecondary(handle)) return false;
             lock (s_Lock)
             {
                 var node = RealNode(handle);
-                return node != null && IsSecondary(handle) && !node.AllowSecondaryWriting;
+                return node != null && !node.AllowSecondaryWriting;
             }
         }
 
@@ -181,13 +241,38 @@ namespace Unbound.Runtime
             return node != null && node.Temp && Matches(handle);
         }
 
+        /// <summary>Returns the live real node when <paramref name="handle"/> is currently valid, else null.
+        /// Allows <see cref="Jobs.JobSystem.Schedule"/> to resolve a container node once instead of repeatedly.</summary>
+        internal static Node ResolveAliveNode(in AtomicSafetyHandle handle)
+        {
+            var node = RealNode(handle);
+            return node != null && Matches(handle) ? node : null;
+        }
+
+        internal static bool IsReadOnlyView(in AtomicSafetyHandle handle, Node node) =>
+            IsSecondary(handle) && !node.AllowSecondaryWriting;
+
         internal static void Release(in AtomicSafetyHandle handle)
         {
+            var fastNode = RealNode(handle);
+            if (fastNode != null && fastNode.ScopeOwned)
+            {
+                if (!Matches(handle)) return;
+                AdvanceScopeNodeVersion(fastNode);
+                fastNode.Released = true;
+                return;
+            }
             lock (s_Lock)
             {
                 var node = RealNode(handle);
                 // Releasing an already released handle is allowed (Unity ignores it).
                 if (node == null || !Matches(handle)) return;
+                if (node.ScopeOwned)
+                {
+                    AdvanceScopeNodeVersion(node);
+                    node.Released = true;
+                    return;
+                }
                 if (node.ExternalWriter) throw ExternalWriteError();
                 ReleaseNode(node);
             }
@@ -202,6 +287,8 @@ namespace Unbound.Runtime
             Volatile.Write(ref node.Memory[1], next | tempBit);
             node.Released = true;
             node.Writer = null;
+            node.WriterField = null;
+            node.WriterVerifiedBy = null;
             node.Readers.Clear();
             s_FreeNodes.Push(node);
         }
@@ -377,7 +464,11 @@ namespace Unbound.Runtime
         internal sealed class TempScope
         {
             readonly List<AtomicSafetyHandle> m_Handles = new List<AtomicSafetyHandle>();
+            readonly List<Node> m_LocalNodes;
+            int m_LocalUsed;
+            readonly bool m_SingleThreadedOwner;
             readonly HashSet<IntPtr> m_Allocations = new HashSet<IntPtr>();
+            int m_AllocationCount;
             /// <summary>The stack block (allocated at the first use), its size, and how much of it
             /// the scope uses.</summary>
             IntPtr m_Block;
@@ -388,10 +479,12 @@ namespace Unbound.Runtime
             /// for that; another thread's never ends, so its memory is freed when disposed.</summary>
             internal readonly bool Ends;
 
-            internal TempScope(bool ends = true, int blockSize = 0)
+            internal TempScope(bool ends = true, int blockSize = 0, bool singleThreadedOwner = false)
             {
                 Ends = ends;
                 m_BlockSize = ends ? (nuint)blockSize : 0;
+                m_SingleThreadedOwner = ends && singleThreadedOwner;
+                if (m_SingleThreadedOwner) m_LocalNodes = new List<Node>(4);
             }
 
             /// <summary>The next <paramref name="size"/> bytes of the stack at <paramref name="alignment"/>
@@ -407,6 +500,14 @@ namespace Unbound.Runtime
                     block = Interlocked.CompareExchange(ref m_Block, made, IntPtr.Zero);
                     if (block == IntPtr.Zero) block = made;
                     else NativeMemory.AlignedFree((void*)made);
+                }
+                if (m_SingleThreadedOwner)
+                {
+                    long used = m_Used;
+                    nuint start = (((nuint)block + (nuint)used + alignment - 1) & ~(alignment - 1)) - (nuint)block;
+                    if (start > m_BlockSize || m_BlockSize - start < size) return null;
+                    m_Used = (long)(start + size);
+                    return (byte*)block + start;
                 }
                 while (true)
                 {
@@ -429,11 +530,43 @@ namespace Unbound.Runtime
 
             public void RemoveAllocation(IntPtr memory)
             {
-                lock (m_Allocations) m_Allocations.Remove(memory);
+                lock (m_Allocations)
+                {
+                    if (m_Allocations.Remove(memory))
+                        Volatile.Write(ref m_AllocationCount, m_Allocations.Count);
+                }
             }
 
             public AtomicSafetyHandle NewHandle()
             {
+                if (m_SingleThreadedOwner)
+                {
+                    Node node;
+                    if (m_LocalUsed < m_LocalNodes.Count)
+                    {
+                        node = m_LocalNodes[m_LocalUsed++];
+                    }
+                    else
+                    {
+                        node = AllocateScopeOwnedNode();
+                        m_LocalNodes.Add(node);
+                        m_LocalUsed++;
+                    }
+                    node.AllowSecondaryWriting = true;
+                    node.BumpSecondaryOnScheduleWrite = false;
+                    node.AllowReadOrWrite = true;
+                    node.Nested = false;
+                    node.ExclusiveWeak = false;
+                    node.Undisposable = false;
+                    node.ExternalWriter = false;
+                    int word = AdvanceScopeNodeVersion(node);
+                    node.Released = false;
+                    return new AtomicSafetyHandle
+                    {
+                        versionNode = (IntPtr)node.Memory,
+                        version = word,
+                    };
+                }
                 var handle = Create(temp: true);
                 lock (m_Handles) m_Handles.Add(handle);
                 return handle;
@@ -441,42 +574,74 @@ namespace Unbound.Runtime
 
             public void AddAllocation(IntPtr memory)
             {
-                lock (m_Allocations) m_Allocations.Add(memory);
+                lock (m_Allocations)
+                {
+                    if (m_Allocations.Add(memory))
+                        Volatile.Write(ref m_AllocationCount, m_Allocations.Count);
+                }
             }
 
 
             /// <summary>Invalidates the scope's temp handles and frees its temp memory.</summary>
             public void End()
             {
-                lock (m_Handles)
+                if (m_SingleThreadedOwner)
                 {
-                    if (m_Handles.Count > 0)
+                    int used = m_LocalUsed;
+                    if (used > 0)
                     {
-                        lock (s_Lock)
+                        for (int i = 0; i < used; i++)
                         {
-                            foreach (var handle in m_Handles)
+                            var node = m_LocalNodes[i];
+                            if (!node.Released)
                             {
-                                var node = RealNode(handle);
-                                if (node != null && Matches(handle)) ReleaseNode(node);
+                                AdvanceScopeNodeVersion(node);
+                                node.Released = true;
                             }
                         }
-                        m_Handles.Clear();
+                        m_LocalUsed = 0;
                     }
+                    m_Used = 0;
+                    if (Volatile.Read(ref m_AllocationCount) == 0) return;
                 }
-                Volatile.Write(ref m_Used, 0);
+                else
+                {
+                    lock (m_Handles)
+                    {
+                        if (m_Handles.Count > 0)
+                        {
+                            lock (s_Lock)
+                            {
+                                foreach (var handle in m_Handles)
+                                {
+                                    var node = RealNode(handle);
+                                    if (node != null && Matches(handle)) ReleaseNode(node);
+                                }
+                            }
+                            m_Handles.Clear();
+                        }
+                    }
+                    Volatile.Write(ref m_Used, 0);
+                    if (Volatile.Read(ref m_AllocationCount) == 0) return;
+                }
                 List<IntPtr> allocations;
                 lock (m_Allocations)
                 {
-                    if (m_Allocations.Count == 0) return;
+                    if (m_Allocations.Count == 0)
+                    {
+                        Volatile.Write(ref m_AllocationCount, 0);
+                        return;
+                    }
                     allocations = new List<IntPtr>(m_Allocations);
                     m_Allocations.Clear();
+                    Volatile.Write(ref m_AllocationCount, 0);
                 }
                 Allocation.FreeScope(allocations);
             }
         }
 
         [ThreadStatic] static TempScope t_ThreadScope;
-        static readonly TempScope s_MainScope = new TempScope(blockSize: MainTempBlockSize);
+        static readonly TempScope s_MainScope = new TempScope(blockSize: MainTempBlockSize, singleThreadedOwner: true);
         /// <summary>The main thread's scope before a game has booted (tools, tests), when every
         /// thread counts as the main thread: its memory comes from the heap.</summary>
         static readonly TempScope s_UnbootedScope = new TempScope();
@@ -507,36 +672,157 @@ namespace Unbound.Runtime
         /// not do; the copy is pointed at it.</summary>
         internal static void PatchForJob(ref AtomicSafetyHandle handle, Jobs.JobRecord job, int access, int deny)
         {
-            var real = RealNode(handle);
-            Shadow shadow;
             lock (s_Lock)
+                PatchForJobLocked(ref handle, RealNode(handle), job, access, deny);
+        }
+
+        static void PatchForJobLocked(ref AtomicSafetyHandle handle, Node real, Jobs.JobRecord job, int access, int deny)
+        {
+            Shadow shadow;
+            if (s_FreeShadows.Count > 0)
             {
-                if (s_FreeShadows.Count > 0)
-                {
-                    shadow = s_FreeShadows.Pop();
-                }
-                else
-                {
-                    shadow = new Shadow { Memory = AllocateNodeMemory(), Index = s_ShadowCount };
-                    if (s_ShadowCount == s_Shadows.Length) Array.Resize(ref s_Shadows, s_Shadows.Length * 2);
-                    s_Shadows[s_ShadowCount++] = shadow;
-                    shadow.Memory[2] = shadow.Index;
-                    shadow.Memory[3] = KindShadow;
-                }
-                shadow.Real = real;
-                shadow.Job = job;
-                shadow.Access = access;
-                var node = NodeBase(handle.versionNode);
-                int primary = node[0] & VersionMask, secondary = node[1] & VersionMask;
-                int secondaryDeny = deny | (real != null && !real.AllowSecondaryWriting ? Write : 0);
-                shadow.Memory[0] = primary | deny;
-                shadow.Memory[1] = secondary | secondaryDeny;
-                shadow.SecondaryAtSchedule = secondary;
+                shadow = s_FreeShadows.Pop();
             }
+            else
+            {
+                shadow = new Shadow { Memory = AllocateNodeMemory(), Index = s_ShadowCount };
+                if (s_ShadowCount == s_Shadows.Length)
+                {
+                    var grown = new Shadow[s_Shadows.Length * 2];
+                    Array.Copy(s_Shadows, grown, s_Shadows.Length);
+                    Volatile.Write(ref s_Shadows, grown);
+                }
+                s_Shadows[s_ShadowCount++] = shadow;
+                shadow.Memory[2] = shadow.Index;
+                shadow.Memory[3] = KindShadow;
+            }
+            shadow.Real = real;
+            shadow.Job = job;
+            shadow.Access = access;
+            var node = NodeBase(handle.versionNode);
+            int primary = node[0] & VersionMask, secondary = node[1] & VersionMask;
+            int secondaryDeny = deny | (real != null && !real.AllowSecondaryWriting ? Write : 0);
+            shadow.Memory[0] = primary | deny;
+            shadow.Memory[1] = secondary | secondaryDeny;
+            shadow.SecondaryAtSchedule = secondary;
             bool secondaryHandle = IsSecondary(handle);
             handle.versionNode = (IntPtr)(shadow.Memory + (secondaryHandle ? 1 : 0));
             handle.version &= VersionMask;
             job.Shadows.Add(shadow);
+        }
+
+        static bool IsDependencyLocked(Jobs.JobRecord dependency, Jobs.JobRecord target)
+        {
+            if (dependency == null || dependency.Synced) return false;
+            if (dependency == target) return true;
+            if (dependency.Dependencies.Count == 0) return false;
+            long stamp = ++s_DepVisitStamp;
+            return Jobs.JobSystem.IsDependencyStamped(dependency, target, stamp);
+        }
+
+        static bool IsDependencyFastOrMarked(
+            Jobs.JobRecord dependency,
+            Jobs.JobRecord target,
+            Jobs.JobRecord verifiedBy,
+            ref long activeStamp,
+            ref bool ancestorsMarked)
+        {
+            if (dependency == null || dependency.Synced) return false;
+            if (verifiedBy != null && verifiedBy.Synced) verifiedBy = null;
+            if (dependency == target || (verifiedBy != null && dependency == verifiedBy)) return true;
+            long depChain = dependency.ChainId;
+            if (depChain != 0)
+            {
+                int depDepth = dependency.ChainDepth;
+                if (target.ChainId == depChain && target.ChainDepth <= depDepth) return true;
+                if (verifiedBy != null && verifiedBy.ChainId == depChain && verifiedBy.ChainDepth <= depDepth) return true;
+            }
+            var direct = dependency.Dependencies;
+            int directCount = direct.Count;
+            if (directCount == 0) return false;
+            for (int i = 0; i < directCount; i++)
+            {
+                var d = direct[i];
+                if (d == target || (verifiedBy != null && d == verifiedBy)) return true;
+            }
+            if (!ancestorsMarked)
+            {
+                activeStamp = ++s_DepVisitStamp;
+                Jobs.JobSystem.MarkAncestors(dependency, activeStamp);
+                ancestorsMarked = true;
+            }
+            return target.DepVisitStamp == activeStamp || (verifiedBy != null && verifiedBy.DepVisitStamp == activeStamp);
+        }
+
+        /// <summary>Validates all checked containers against unsynced jobs, then patches both unchecked
+        /// and checked job data handles and registers job uses under a single <see cref="s_Lock"/>
+        /// acquisition. Returns an error message on conflict without mutating any state.</summary>
+        internal static string CheckAndRegisterJob(
+            Jobs.JobRecord record,
+            byte* recordData,
+            List<(Jobs.JobLayout.Container Container, int Offset, AtomicSafetyHandle Handle, Node Node)> handles,
+            List<Jobs.JobLayout.Container> uncheckedContainers,
+            string jobName,
+            Jobs.JobRecord dependency)
+        {
+            lock (s_Lock)
+            {
+                long activeStamp = 0;
+                bool ancestorsMarked = false;
+
+                // Phase 1: validate every checked container before mutating any node or shadow.
+                for (int i = 0; i < handles.Count; i++)
+                {
+                    var (container, _, handle, node) = handles[i];
+                    if (node == null || node.Released) continue;
+                    if (node.ExternalWriter) return ExternalWriteError().Message;
+                    bool writes = (container.Access & Jobs.ContainerAccess.Write) != 0;
+                    var writer = node.Writer;
+                    if (writer != null && writer != record && !IsDependencyFastOrMarked(dependency, writer, node.WriterVerifiedBy, ref activeStamp, ref ancestorsMarked))
+                        return Conflict(writer.Name, "writes to", node.WriterField, jobName, writes, TypeName(handle.staticSafetyId), container.Path);
+                    if (writes)
+                    {
+                        var readers = node.Readers;
+                        for (int r = 0; r < readers.Count; r++)
+                        {
+                            var (reader, readerField) = readers[r];
+                            if (reader != record && !IsDependencyFastOrMarked(dependency, reader, null, ref activeStamp, ref ancestorsMarked))
+                                return Conflict(reader.Name, "reads from", readerField, jobName, true, TypeName(handle.staticSafetyId), container.Path);
+                        }
+                    }
+                }
+
+                // Phase 2: patch unchecked containers in recordData.
+                for (int i = 0; i < uncheckedContainers.Count; i++)
+                {
+                    var container = uncheckedContainers[i];
+                    var offsets = container.Handles;
+                    for (int h = 0; h < offsets.Count; h++)
+                    {
+                        ref var handle = ref *(AtomicSafetyHandle*)(recordData + offsets[h]);
+                        if (handle.versionNode != IntPtr.Zero)
+                        {
+                            var unNode = ResolveAliveNode(handle);
+                            if (unNode != null)
+                                PatchForJobLocked(ref handle, unNode, record, Jobs.ContainerAccess.ReadWrite, 0);
+                        }
+                    }
+                }
+
+                // Phase 3: patch checked containers in recordData and register writer/reader uses.
+                for (int i = 0; i < handles.Count; i++)
+                {
+                    var (container, offset, handle, node) = handles[i];
+                    bool writes = (container.Access & Jobs.ContainerAccess.Write) != 0;
+                    if (offset >= 0)
+                    {
+                        int deny = AtomicSafetyHandle.Dispose | (writes ? 0 : AtomicSafetyHandle.Write) | ((container.Access & Jobs.ContainerAccess.Read) != 0 ? 0 : AtomicSafetyHandle.Read);
+                        PatchForJobLocked(ref *(AtomicSafetyHandle*)(recordData + offset), node, record, container.Access, deny);
+                    }
+                    AddJobUseLocked(node, record, writes, container.Path, dependency, singleJobLock: true);
+                }
+                return null;
+            }
         }
 
         /// <summary>Checks a container a job is about to use against the unsynced jobs using it;
@@ -548,12 +834,12 @@ namespace Unbound.Runtime
                 var node = RealNode(handle);
                 if (node == null) return null;
                 if (node.ExternalWriter) return ExternalWriteError().Message;
-                if (node.Writer != null && node.Writer != job && !Jobs.JobSystem.IsDependency(dependency, node.Writer))
+                if (node.Writer != null && node.Writer != job && !IsDependencyLocked(dependency, node.Writer))
                     return Conflict(node.Writer.Name, "writes to", node.WriterField, jobName, writes, containerType, field);
                 if (writes)
                 {
                     foreach (var (reader, readerField) in node.Readers)
-                        if (reader != job && !Jobs.JobSystem.IsDependency(dependency, reader))
+                        if (reader != job && !IsDependencyLocked(dependency, reader))
                             return Conflict(reader.Name, "reads from", readerField, jobName, true, containerType, field);
                 }
                 return null;
@@ -567,27 +853,47 @@ namespace Unbound.Runtime
         internal static void AddJobUse(in AtomicSafetyHandle handle, Jobs.JobRecord job, bool writes, string field)
         {
             lock (s_Lock)
+                AddJobUseLocked(RealNode(handle), job, writes, field, null, singleJobLock: false);
+        }
+
+        static void AddJobUseLocked(Node node, Jobs.JobRecord job, bool writes, string field, Jobs.JobRecord dependency, bool singleJobLock)
+        {
+            if (node == null || node.Released) return;
+            bool bitsMayChange;
+            if (writes)
             {
-                var node = RealNode(handle);
-                if (node == null) return;
-                if (writes)
+                // The previous users are dependencies of this job: syncing it syncs them.
+                bitsMayChange = node.Writer == null;
+                node.Writer = job;
+                node.WriterField = field;
+                node.WriterVerifiedBy = null;
+                node.Readers.Clear();
+                if (node.BumpSecondaryOnScheduleWrite)
+                    Interlocked.Add(ref node.Memory[1], AtomicSafetyHandle.VersionIncrement);
+            }
+            else
+            {
+                if (node.Writer != null && dependency != null)
+                    node.WriterVerifiedBy = job;
+                var readers = node.Readers;
+                int rc = readers.Count;
+                bool known = false;
+                if (singleJobLock)
                 {
-                    // The previous users are dependencies of this job: syncing it syncs them.
-                    node.Writer = job;
-                    node.WriterField = field;
-                    node.Readers.Clear();
-                    if (node.BumpSecondaryOnScheduleWrite)
-                        Interlocked.Add(ref node.Memory[1], AtomicSafetyHandle.VersionIncrement);
+                    // Under one continuous s_Lock acquisition for a freshly scheduled job, any
+                    // duplicate read of the same node by this job is already at the tail.
+                    known = rc > 0 && readers[rc - 1].Job == job;
                 }
                 else
                 {
-                    bool known = false;
-                    foreach (var (reader, _) in node.Readers) known |= reader == job;
-                    if (!known) node.Readers.Add((job, field));
+                    for (int r = 0; r < rc; r++)
+                        if (readers[r].Job == job) { known = true; break; }
                 }
-                UpdateBits(node);
-                job.Nodes.Add(node);
+                if (!known) readers.Add((job, field));
+                bitsMayChange = rc == 0 && node.Writer == null;
             }
+            if (bitsMayChange) UpdateBits(node);
+            job.Nodes.Add(node);
         }
 
         /// <summary>Whether <paramref name="job"/> is still registered as the writer or a reader of
@@ -616,33 +922,114 @@ namespace Unbound.Runtime
         /// versions it bumped (a list resized in the job) reach the containers.</summary>
         internal static void JobSynced(Jobs.JobRecord job)
         {
+            if (job.Nodes.Count == 0 && job.Shadows.Count == 0) return;
             lock (s_Lock)
             {
-                foreach (var node in job.Nodes)
+                var nodes = job.Nodes;
+                for (int n = 0; n < nodes.Count; n++)
                 {
+                    var node = nodes[n];
+                    bool changed = false;
                     if (node.Writer == job)
                     {
                         node.Writer = null;
                         node.WriterField = null;
+                        node.WriterVerifiedBy = null;
+                        changed = true;
                     }
-                    for (int i = node.Readers.Count - 1; i >= 0; i--)
-                        if (node.Readers[i].Job == job) node.Readers.RemoveAt(i);
-                    if (!node.Released) UpdateBits(node);
+                    else if (node.WriterVerifiedBy == job)
+                    {
+                        node.WriterVerifiedBy = null;
+                    }
+                    var readers = node.Readers;
+                    for (int i = readers.Count - 1; i >= 0; i--)
+                    {
+                        if (readers[i].Job == job)
+                        {
+                            int last = readers.Count - 1;
+                            if (i != last) readers[i] = readers[last];
+                            readers.RemoveAt(last);
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if (changed && !node.Released) UpdateBits(node);
                 }
-                job.Nodes.Clear();
-                foreach (var shadow in job.Shadows)
-                {
-                    int bumped = (shadow.Memory[1] & VersionMask) - shadow.SecondaryAtSchedule;
-                    if (bumped != 0 && shadow.Real != null && !shadow.Real.Released)
-                        Interlocked.Add(ref shadow.Real.Memory[1], bumped);
-                    // Stale copies of the job's data no longer match anything.
-                    shadow.Memory[0] = shadow.Memory[1] = 0;
-                    shadow.Real = null;
-                    shadow.Job = null;
-                    s_FreeShadows.Push(shadow);
-                }
-                job.Shadows.Clear();
+                nodes.Clear();
+                ReleaseShadowsLocked(job);
             }
+        }
+
+        /// <summary>Batched release of safety state for a synced dependency graph under one
+        /// <see cref="s_Lock"/> acquisition. Every job in <paramref name="jobs"/> must already have
+        /// <c>m_SyncState != 0</c>.</summary>
+        internal static void JobsSyncedBatch(List<Jobs.JobRecord> jobs)
+        {
+            lock (s_Lock)
+            {
+                for (int j = 0; j < jobs.Count; j++)
+                {
+                    var job = jobs[j];
+                    var nodes = job.Nodes;
+                    for (int n = 0; n < nodes.Count; n++)
+                    {
+                        var node = nodes[n];
+                        bool changed = false;
+                        if (node.Writer != null && Volatile.Read(ref node.Writer.m_SyncState) != 0)
+                        {
+                            node.Writer = null;
+                            node.WriterField = null;
+                            node.WriterVerifiedBy = null;
+                            changed = true;
+                        }
+                        else if (node.WriterVerifiedBy != null && Volatile.Read(ref node.WriterVerifiedBy.m_SyncState) != 0)
+                        {
+                            node.WriterVerifiedBy = null;
+                        }
+                        var readers = node.Readers;
+                        int rc = readers.Count;
+                        if (rc > 0)
+                        {
+                            int write = 0;
+                            for (int i = 0; i < rc; i++)
+                            {
+                                var entry = readers[i];
+                                if (Volatile.Read(ref entry.Job.m_SyncState) == 0)
+                                {
+                                    if (write != i) readers[write] = entry;
+                                    write++;
+                                }
+                            }
+                            if (write < rc)
+                            {
+                                readers.RemoveRange(write, rc - write);
+                                changed = true;
+                            }
+                        }
+                        if (changed && !node.Released) UpdateBits(node);
+                    }
+                    nodes.Clear();
+                    if (job.Shadows.Count > 0) ReleaseShadowsLocked(job);
+                }
+            }
+        }
+
+        static void ReleaseShadowsLocked(Jobs.JobRecord job)
+        {
+            var shadows = job.Shadows;
+            for (int i = 0; i < shadows.Count; i++)
+            {
+                var shadow = shadows[i];
+                int bumped = (shadow.Memory[1] & VersionMask) - shadow.SecondaryAtSchedule;
+                if (bumped != 0 && shadow.Real != null && !shadow.Real.Released)
+                    Interlocked.Add(ref shadow.Real.Memory[1], bumped);
+                // Stale copies of the job's data no longer match anything.
+                shadow.Memory[0] = shadow.Memory[1] = 0;
+                shadow.Real = null;
+                shadow.Job = null;
+                s_FreeShadows.Push(shadow);
+            }
+            shadows.Clear();
         }
 
         /// <summary>Handles of the unsynced jobs that use a container (value-type snapshot safe against
@@ -698,6 +1085,7 @@ namespace Unbound.Runtime
         // ------------------------------------------------------------------ static safety ids and errors
 
         static readonly List<string> s_TypeNames = new List<string> { null };
+        static string[] s_TypeNamesSnapshot = new string[] { null };
         static readonly Dictionary<string, int> s_TypeIds = new Dictionary<string, int>();
         static readonly Dictionary<(int, AtomicSafetyErrorType), string> s_CustomMessages = new Dictionary<(int, AtomicSafetyErrorType), string>();
 
@@ -710,6 +1098,7 @@ namespace Unbound.Runtime
                 s_TypeNames.Add(ownerTypeName);
                 id = s_TypeNames.Count - 1;
                 s_TypeIds[ownerTypeName] = id;
+                Volatile.Write(ref s_TypeNamesSnapshot, s_TypeNames.ToArray());
                 return id;
             }
         }
@@ -726,8 +1115,8 @@ namespace Unbound.Runtime
 
         internal static string TypeName(int staticSafetyId)
         {
-            lock (s_TypeNames)
-                return staticSafetyId > 0 && staticSafetyId < s_TypeNames.Count ? s_TypeNames[staticSafetyId] : UnknownType;
+            var snap = Volatile.Read(ref s_TypeNamesSnapshot);
+            return staticSafetyId > 0 && staticSafetyId < snap.Length ? snap[staticSafetyId] : UnknownType;
         }
 
         static string CustomMessage(int staticSafetyId, AtomicSafetyErrorType errorType)

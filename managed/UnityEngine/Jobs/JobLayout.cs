@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 
@@ -51,8 +52,21 @@ namespace Unbound.Runtime.Jobs
         public readonly List<int> ThreadIndexOffsets = new List<int>();
         public readonly List<int> NullOnSchedule = new List<int>();
         public bool HasDeallocateOnCompletion;
+        public bool HasDeferredConvert;
         /// <summary>The first reason the job may not be scheduled, or null.</summary>
         public string Error;
+        /// <summary>Cached unmanaged range-patch table for parallel jobs (count, then min/max offset pairs),
+        /// or IntPtr.Zero when no writable min/max-restricted containers exist.</summary>
+        public IntPtr ParallelRangePatchData;
+
+        ~JobLayout()
+        {
+            if (ParallelRangePatchData != IntPtr.Zero)
+            {
+                unsafe { NativeMemory.Free((void*)ParallelRangePatchData); }
+                ParallelRangePatchData = IntPtr.Zero;
+            }
+        }
 
         static readonly ConcurrentDictionary<Type, JobLayout> s_Layouts = new ConcurrentDictionary<Type, JobLayout>();
 
@@ -68,8 +82,42 @@ namespace Unbound.Runtime.Jobs
         {
             var layout = new JobLayout();
             layout.Scan(t, 0, t.Name, 0, Inherited.None);
+            layout.BuildParallelRangePatchData();
             return layout;
         });
+
+        unsafe void BuildParallelRangePatchData()
+        {
+            for (int i = 0; i < Containers.Count; i++)
+                if (Containers[i].DeferredConvert) { HasDeferredConvert = true; break; }
+            if (!HasDeferredConvert)
+                for (int i = 0; i < Unchecked.Count; i++)
+                    if (Unchecked[i].DeferredConvert) { HasDeferredConvert = true; break; }
+            int count = 0;
+            for (int i = 0; i < Containers.Count; i++)
+            {
+                var container = Containers[i];
+                if (container.SupportsMinMax && container.MinOffset >= 0 && container.MaxOffset >= 0 && !container.DisableParallelForRestriction &&
+                    (container.Access & ContainerAccess.Write) != 0)
+                    count++;
+            }
+            if (count == 0) return;
+            var data = (int*)NativeMemory.Alloc((nuint)(4 * (1 + 2 * count)));
+            data[0] = count;
+            int slot = 0;
+            for (int i = 0; i < Containers.Count; i++)
+            {
+                var container = Containers[i];
+                if (container.SupportsMinMax && container.MinOffset >= 0 && container.MaxOffset >= 0 && !container.DisableParallelForRestriction &&
+                    (container.Access & ContainerAccess.Write) != 0)
+                {
+                    data[1 + 2 * slot] = container.MinOffset;
+                    data[2 + 2 * slot] = container.MaxOffset;
+                    slot++;
+                }
+            }
+            ParallelRangePatchData = (IntPtr)data;
+        }
 
         const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 

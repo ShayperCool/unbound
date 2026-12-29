@@ -66,7 +66,7 @@ namespace Unbound.Runtime
             if (allocator == Allocator.Temp)
             {
                 // Temp memory of a scope's stack block, or of an ended scope (gone already).
-                if (!s_TempOwners.TryGetValue((IntPtr)memory, out var scope) || scope.Ends) return;
+                if (s_TempOwners.IsEmpty || !s_TempOwners.TryGetValue((IntPtr)memory, out var scope) || scope.Ends) return;
                 if (!s_TempOwners.TryRemove((IntPtr)memory, out _)) return;
                 scope.RemoveAllocation((IntPtr)memory);
             }

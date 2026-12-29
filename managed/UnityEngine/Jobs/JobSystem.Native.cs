@@ -14,26 +14,28 @@ namespace Unbound.Runtime.Jobs
         /// <summary>(prepare, execute, finish): the callbacks every job's user value goes to.</summary>
         internal delegate* unmanaged<delegate* unmanaged<nint, uint>, delegate* unmanaged<nint, int, int, void>, delegate* unmanaged<nint, void>, void> SetCallbacks;
         /// <summary>(user, dependency handle or 0) -> handle: a job into the batch.</summary>
-        internal delegate* unmanaged<nint, ulong, ulong> Schedule;
+        internal delegate* unmanaged[SuppressGCTransition]<nint, ulong, ulong> Schedule;
         /// <summary>(user, handles, count) -> handle: a combination of dependencies.</summary>
-        internal delegate* unmanaged<nint, ulong*, int, ulong> Combine;
+        internal delegate* unmanaged[SuppressGCTransition]<nint, ulong*, int, ulong> Combine;
         /// <summary>(handle, held) -> whether the job is still batched.</summary>
-        internal delegate* unmanaged<ulong, int, int> SetHeld;
+        internal delegate* unmanaged[SuppressGCTransition]<ulong, int, int> SetHeld;
         internal delegate* unmanaged<void> Flush;
         internal delegate* unmanaged<ulong, void> Start;
         /// <summary>(handle) -> whether the job was not done yet: runs or waits for it.</summary>
         internal delegate* unmanaged<ulong, int> Wait;
-        internal delegate* unmanaged<ulong, int> IsDone;
-        internal delegate* unmanaged<ulong, void> Release;
-        internal delegate* unmanaged<int> ProcessorCount;
-        internal delegate* unmanaged<int> MaxWorkers;
-        internal delegate* unmanaged<int> WorkerCount;
+        internal delegate* unmanaged[SuppressGCTransition]<ulong, int> IsDone;
+        internal delegate* unmanaged[SuppressGCTransition]<ulong, void> Release;
+        internal delegate* unmanaged[SuppressGCTransition]<int> ProcessorCount;
+        internal delegate* unmanaged[SuppressGCTransition]<int> MaxWorkers;
+        internal delegate* unmanaged[SuppressGCTransition]<int> WorkerCount;
         internal delegate* unmanaged<int, void> SetWorkerCount;
     }
 
     internal static unsafe partial class JobSystem
     {
         static JobsApi* s_Api;
+        static int s_CachedProcessorCount;
+        static int s_CachedMaximumWorkers;
 
         internal static bool HasNative => s_Api != null;
 
@@ -47,6 +49,8 @@ namespace Unbound.Runtime.Jobs
             if (api->Version != JobsApi.CurrentVersion)
                 throw new InvalidOperationException($"native job system version {api->Version}, managed expects {JobsApi.CurrentVersion}");
             api->SetCallbacks(&OnPrepare, &OnExecute, &OnFinish);
+            s_CachedProcessorCount = api->ProcessorCount();
+            s_CachedMaximumWorkers = api->MaxWorkers();
             s_Api = api;
         }
 
@@ -61,8 +65,10 @@ namespace Unbound.Runtime.Jobs
             try
             {
                 record = RecordOfUser(user);
-                RunBeforeStart(record);
-                PrepareToRun(record);
+                if (System.Threading.Volatile.Read(ref record.BeforeStart) != null)
+                    RunBeforeStart(record);
+                if (record.NeedsPrepare)
+                    PrepareToRun(record);
                 return (uint)Math.Max(1, record.Participants);
             }
             catch (Exception e)
@@ -91,7 +97,10 @@ namespace Unbound.Runtime.Jobs
         {
             try
             {
-                Finish(RecordOfUser(user));
+                var record = RecordOfUser(user);
+                if (!Trace.JobsOn && record.Deallocations.Count == 0 && record.OnFinished == null)
+                    return;
+                Finish(record);
             }
             catch (Exception e)
             {

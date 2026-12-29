@@ -244,7 +244,7 @@ impl Key {
 }
 
 /// What the threads running a job's participants share.
-struct Run {
+pub(crate) struct Run {
     key: Key,
     user: usize,
     callbacks: Callbacks,
@@ -260,6 +260,83 @@ struct Run {
     remaining: AtomicU32,
 }
 
+/// Stores up to one [`Arc<Run>`] inline without heap allocation, spilling to a [`Vec`] only when
+/// more than one dependent becomes ready at once.
+#[derive(Default)]
+struct SmallRuns {
+    first: Option<Arc<Run>>,
+    rest: Vec<Arc<Run>>,
+}
+
+impl SmallRuns {
+    #[inline]
+    fn push(&mut self, run: Arc<Run>) {
+        if self.first.is_none() {
+            self.first = Some(run);
+        } else {
+            self.rest.push(run);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    fn has_multiple(&self) -> bool {
+        !self.rest.is_empty()
+    }
+
+    #[inline]
+    fn take_first(&mut self) -> Option<Arc<Run>> {
+        let first = self.first.take()?;
+        if !self.rest.is_empty() {
+            self.first = self.rest.pop();
+        }
+        Some(first)
+    }
+
+    #[inline]
+    fn into_iter(self) -> impl Iterator<Item = Arc<Run>> {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+/// Stores up to one [`Key`] inline without heap allocation, spilling to a [`Vec`] only when a job
+/// has multiple dependencies or dependents (e.g. `CombineDependencies` or fan-out).
+#[derive(Default)]
+struct SmallKeys {
+    first: Option<Key>,
+    rest: Vec<Key>,
+}
+
+impl SmallKeys {
+    #[inline]
+    fn push(&mut self, key: Key) {
+        if self.first.is_none() {
+            self.first = Some(key);
+        } else {
+            self.rest.push(key);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: Key) -> bool {
+        self.first == Some(key) || self.rest.contains(&key)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = Key> + '_ {
+        self.first.into_iter().chain(self.rest.iter().copied())
+    }
+
+    #[inline]
+    fn take(&mut self) -> (Option<Key>, Vec<Key>) {
+        (self.first.take(), std::mem::take(&mut self.rest))
+    }
+}
+
 struct Node {
     run: Arc<Run>,
     combination: bool,
@@ -269,8 +346,8 @@ struct Node {
     /// Dependencies not done.
     pending: u32,
     /// The dependencies that were not done when it was scheduled.
-    dependencies: Vec<Key>,
-    dependents: Vec<Key>,
+    dependencies: SmallKeys,
+    dependents: SmallKeys,
     /// Threads blocked in [`wait`] on it.
     waiters: u32,
 }
@@ -386,15 +463,15 @@ impl Graph {
             state,
             held: false,
             pending: 0,
-            dependencies: Vec::new(),
-            dependents: Vec::new(),
+            dependencies: SmallKeys::default(),
+            dependents: SmallKeys::default(),
             waiters: 0,
         };
         for &dependency in dependencies {
             let Some(dependency) = Key::of(dependency) else {
                 continue;
             };
-            if node.dependencies.contains(&dependency) {
+            if node.dependencies.contains(dependency) {
                 continue;
             }
             // A released or done dependency is no dependency.
@@ -424,7 +501,7 @@ impl Graph {
 
     /// Marks a job done, and the combinations that completes; collects the dependents now ready to
     /// run. Returns whether a thread waits for one of them.
-    fn complete(&mut self, key: Key, ready: &mut Vec<Arc<Run>>) -> bool {
+    fn complete(&mut self, key: Key, ready: &mut SmallRuns) -> bool {
         let mut wake = false;
         // Combinations completed on the way (allocated only for them).
         let mut combinations = Vec::new();
@@ -435,7 +512,8 @@ impl Graph {
             };
             node.state = State::Done;
             wake |= node.waiters != 0;
-            for dependent in std::mem::take(&mut node.dependents) {
+            let (first_dep, rest_deps) = node.dependents.take();
+            for dependent in first_dep.into_iter().chain(rest_deps) {
                 let Some(node) = self.node_mut(dependent) else {
                     continue;
                 };
@@ -477,7 +555,7 @@ impl Graph {
                 continue;
             }
             stack.push((key, true));
-            stack.extend(node.dependencies.iter().map(|&d| (d, false)));
+            stack.extend(node.dependencies.iter().map(|d| (d, false)));
         }
         order
     }
@@ -521,7 +599,7 @@ pub fn set_held(handle: u64, held: bool) -> bool {
 /// Hands the batch to the workers (`ScheduleBatchedJobs`): the jobs whose dependencies are done
 /// start, the others when they are. Held jobs stay batched.
 pub fn flush() {
-    let mut ready = Vec::new();
+    let mut ready = SmallRuns::default();
     {
         let mut graph = graph();
         let mut batch = std::mem::take(&mut graph.batch);
@@ -599,6 +677,12 @@ pub fn wait(handle: u64) -> bool {
         return false;
     };
     let mut graph = graph();
+    if graph
+        .node(target)
+        .is_none_or(|node| node.state == State::Done)
+    {
+        return false;
+    }
     let mut order = graph.in_dependency_order(target);
     let open =
         |graph: &Graph, key: Key| key == target || graph.node(key).is_some_and(Node::open_here);
@@ -671,15 +755,15 @@ fn runnable_here(graph: &mut Graph, keys: &[Key]) -> Option<(Arc<Run>, bool)> {
     None
 }
 
-/// Prepares a launched job, unless another thread already does, and runs its participants: on
-/// this thread too when `here`.
-fn launch(run: Arc<Run>, here: bool) {
+/// Claims preparation of `run`, runs its prepare callback, spawns any helper participants, and
+/// returns whether the caller should run participants on this thread (`here` and claimed).
+fn prepare_and_spawn(run: &Arc<Run>, here: bool) -> bool {
     if run.preparing.swap(true, Ordering::AcqRel) {
-        return;
+        return false;
     }
     let participants = catch_unwind(AssertUnwindSafe(|| (run.callbacks.prepare)(run.user)))
         .unwrap_or_else(|panic| {
-            report_panic("preparing", &run, &panic);
+            report_panic("preparing", run, &panic);
             run.prepare_failed.store(true, Ordering::Relaxed);
             1
         })
@@ -691,12 +775,9 @@ fn launch(run: Arc<Run>, here: bool) {
         if let Some(shared) = workers::current_worker_pool() {
             // On a worker of the current pool: its own queue, without the workers' lock.
             let count = helpers.min(max_helpers_per_launch(shared.num_threads()));
-            shared.spawn_n(count, || {
-                let run = run.clone();
-                Box::new(move || run_participants(&run))
-            });
+            shared.spawn_run(count, Arc::clone(run));
         } else if let Some(pool) = workers::pool() {
-            spawn_helpers(&pool, &run, helpers);
+            spawn_helpers(&pool, run, helpers);
         } else {
             // No workers (JobWorkerCount 0): a thread waiting for the job runs its participants,
             // or the next workers do.
@@ -706,7 +787,7 @@ fn launch(run: Arc<Run>, here: bool) {
                     graph.unhelped.retain(|run| run.unclaimed() != 0);
                     graph.unhelped_prune_at = UNHELPED_PRUNE_MIN.max(2 * graph.unhelped.len());
                 }
-                graph.unhelped.push(run.clone());
+                graph.unhelped.push(Arc::clone(run));
                 if graph.node(run.key).is_some_and(|node| node.waiters != 0) {
                     CHANGED.notify_all();
                 }
@@ -717,7 +798,13 @@ fn launch(run: Arc<Run>, here: bool) {
             }
         }
     }
-    if here {
+    here
+}
+
+/// Prepares a launched job, unless another thread already does, and runs its participants: on
+/// this thread too when `here`.
+fn launch(run: Arc<Run>, here: bool) {
+    if prepare_and_spawn(&run, here) {
         run_participants(&run);
     }
 }
@@ -737,10 +824,7 @@ fn max_helpers_per_launch(pool_threads: usize) -> usize {
 
 fn spawn_helpers(pool: &workers::JobPool, run: &Arc<Run>, helpers: usize) {
     let count = helpers.min(max_helpers_per_launch(pool.num_threads()));
-    pool.spawn_n(count, || {
-        let run = run.clone();
-        Box::new(move || run_participants(&run))
-    });
+    pool.spawn_run(count, Arc::clone(run));
 }
 
 /// Sets `JobsUtility.JobWorkerCount` ([`workers::set_worker_count`]); the participants left of
@@ -776,18 +860,23 @@ fn help_unhelped() {
 /// flush, or a worker of a pool the worker count replaced) go
 /// to the workers in one task, which launches them there: one wake-up of the pool instead of one
 /// per job.
-fn launch_all(mut ready: Vec<Arc<Run>>) {
-    if ready.len() > 1 && !workers::on_current_worker() {
+fn launch_all(mut ready: SmallRuns) {
+    if ready.is_empty() {
+        return;
+    }
+    if ready.has_multiple() && !workers::on_current_worker() {
         if let Some(pool) = workers::pool() {
             pool.spawn(move || ready.into_iter().for_each(|run| launch(run, false)));
             return;
         }
     }
-    if ready.len() == 1 {
-        launch(ready.pop().unwrap(), false);
+    if !ready.has_multiple() {
+        if let Some(run) = ready.take_first() {
+            launch(run, false);
+        }
         return;
     }
-    for run in ready {
+    for run in ready.into_iter() {
         launch(run, false);
     }
 }
@@ -800,38 +889,62 @@ impl Run {
     }
 }
 
-/// Claims and runs the job's participants until none is left.
-fn run_participants(run: &Run) {
-    let participants = run.participants.load(Ordering::Acquire);
+/// Claims and runs the job's participants until none is left. On a current worker thread, if
+/// finishing the job unlocks a ready dependent, continues running one dependent inline in a tail
+/// loop instead of round-tripping through the pool queue and condvar.
+pub(crate) fn run_participants(initial: &Run) {
+    let mut owned_current: Option<Arc<Run>> = None;
     loop {
-        let index = run.next.fetch_add(1, Ordering::Relaxed);
-        if index >= participants {
+        let run: &Run = owned_current.as_deref().unwrap_or(initial);
+        let participants = run.participants.load(Ordering::Acquire);
+        let mut finished_this = false;
+        loop {
+            let index = run.next.fetch_add(1, Ordering::Relaxed);
+            if index >= participants {
+                break;
+            }
+            let thread = thread_index();
+            if run.prepare_failed.load(Ordering::Relaxed) {
+                // Its body would run unprepared; it only completes.
+            } else if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                (run.callbacks.execute)(run.user, index as i32, thread)
+            })) {
+                report_panic("running", run, &panic);
+            }
+            if run.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                finished_this = true;
+                break;
+            }
+        }
+        if !finished_this {
             return;
         }
-        let thread = thread_index();
-        if run.prepare_failed.load(Ordering::Relaxed) {
-            // Its body would run unprepared; it only completes.
-        } else if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
-            (run.callbacks.execute)(run.user, index as i32, thread)
-        })) {
-            report_panic("running", run, &panic);
+        let Some(next_run) = finish(run, workers::on_current_worker()) else {
+            return;
+        };
+        if !prepare_and_spawn(&next_run, true) {
+            return;
         }
-        if run.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            finish(run);
-        }
+        owned_current = Some(next_run);
     }
 }
 
-fn finish(run: &Run) {
+fn finish(run: &Run, take_inline_next: bool) -> Option<Arc<Run>> {
     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| (run.callbacks.finish)(run.user))) {
         report_panic("finishing", run, &panic);
     }
-    let mut ready = Vec::new();
+    let mut ready = SmallRuns::default();
     let wake = graph().complete(run.key, &mut ready);
     if wake {
         CHANGED.notify_all();
     }
+    let inline_next = if take_inline_next {
+        ready.take_first()
+    } else {
+        None
+    };
     launch_all(ready);
+    inline_next
 }
 
 fn report_panic(what: &str, run: &Run, panic: &Box<dyn std::any::Any + Send>) {

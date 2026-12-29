@@ -787,5 +787,156 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.Allocation.LeakDetectionMode = prevMode;
             }
         }
+
+        struct ReadWritePairJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Input;
+            public NativeArray<int> Output;
+
+            public void Execute()
+            {
+                Output[0] += Input[0];
+            }
+        }
+
+        struct ReadOnlyCheckJob : IJob
+        {
+            [ReadOnly] public NativeArray<int> Data;
+            public NativeArray<int> Out;
+
+            public void Execute()
+            {
+                Out[0] += Data[0];
+            }
+        }
+
+        /// <summary>Verifies deep linear job chains sharing containers exercise O(1) chain ancestry,
+        /// batched sync, and still reject conflicting jobs scheduled off earlier chain nodes.</summary>
+        [Fact]
+        public void DeepSerialChainPreservesOrderingAndRejectsNonTailConflicts()
+        {
+            var a = new NativeArray<int>(4, Allocator.TempJob);
+            var b = new NativeArray<int>(4, Allocator.TempJob);
+            var c = new NativeArray<int>(4, Allocator.TempJob);
+            JobHandle tail = default;
+            try
+            {
+                a[0] = 1;
+                b[0] = 0;
+                c[0] = 0;
+                JobHandle midHandle = default;
+                const int ChainLen = 1200;
+                for (int i = 0; i < ChainLen; i++)
+                {
+                    if ((i & 1) == 0)
+                        tail = new ReadWritePairJob { Input = a, Output = b }.Schedule(tail);
+                    else
+                        tail = new ReadWritePairJob { Input = b, Output = c }.Schedule(tail);
+                    if (i == 100) midHandle = tail;
+                    if ((i % 17) == 16) JobHandle.ScheduleBatchedJobs();
+                }
+
+                // Control: scheduling a writer to `b` depending only on midHandle (not the latest writer on the chain) must still throw.
+                Assert.Throws<InvalidOperationException>(() =>
+                    new AddJob { Data = b, Amount = 1 }.Schedule(midHandle));
+                // Control: scheduling a writer to `c` with no dependency must still throw.
+                Assert.Throws<InvalidOperationException>(() =>
+                    new AddJob { Data = c, Amount = 1 }.Schedule());
+
+                tail.Complete();
+                Assert.Equal(ChainLen / 2, b[0]);
+                // c accumulates b[0] after each even step: sum_{k=1..600} k = 600 * 601 / 2 = 180300.
+                Assert.Equal((ChainLen / 2) * (ChainLen / 2 + 1) / 2, c[0]);
+                Assert.Equal(0, Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests);
+            }
+            finally
+            {
+                tail.Complete();
+                a.Dispose();
+                b.Dispose();
+                c.Dispose();
+            }
+        }
+
+        /// <summary>Verifies diamond CombineDependencies ancestry (cross-chain MarkAncestors fallback,
+        /// WriterVerifiedBy caching, and conflict rejection when a branch is omitted).</summary>
+        [Fact]
+        public void DiamondCombineDependenciesVerifiesAncestryAndDetectsMissingBranch()
+        {
+            var shared = new NativeArray<int>(4, Allocator.TempJob);
+            var out1 = new NativeArray<int>(4, Allocator.TempJob);
+            var out2 = new NativeArray<int>(4, Allocator.TempJob);
+            JobHandle finalHandle = default;
+            try
+            {
+                shared[0] = 3;
+                var rootWrite = new AddJob { Data = shared, Amount = 4 }.Schedule();
+                var branch1 = new ReadOnlyCheckJob { Data = shared, Out = out1 }.Schedule(rootWrite);
+                var branch2 = new ReadOnlyCheckJob { Data = shared, Out = out2 }.Schedule(rootWrite);
+
+                // Control: depending on only branch1 cannot write `shared` because branch2 also reads it.
+                Assert.Throws<InvalidOperationException>(() =>
+                    new AddJob { Data = shared, Amount = 1 }.Schedule(branch1));
+
+                var joined = JobHandle.CombineDependencies(branch1, branch2);
+                // Chain after CombineDependencies must verify across the diamond back to rootWrite/branches.
+                var post1 = new ReadOnlyCheckJob { Data = shared, Out = out1 }.Schedule(joined);
+                var post2 = new AddJob { Data = shared, Amount = 5 }.Schedule(post1);
+                var post3 = new ReadOnlyCheckJob { Data = shared, Out = out2 }.Schedule(post2);
+                finalHandle = post3;
+                finalHandle.Complete();
+
+                Assert.Equal(14, out1[0]); // 7 + 7
+                Assert.Equal(19, out2[0]); // 7 + 12
+                Assert.Equal(12, shared[0]);
+            }
+            finally
+            {
+                finalHandle.Complete();
+                shared.Dispose();
+                out1.Dispose();
+                out2.Dispose();
+            }
+        }
+
+        /// <summary>Steady-state scheduling and completion of pooled jobs must not allocate per job.</summary>
+        [Fact]
+        public void SteadyStateJobScheduleAndCompleteAllocatesZeroManagedBytes()
+        {
+            var mainThread = typeof(PlayerLoopDriver).GetField("s_MainThreadId", BindingFlags.Static | BindingFlags.NonPublic);
+            var previousMainThread = mainThread.GetValue(null);
+            mainThread.SetValue(null, Environment.CurrentManagedThreadId);
+            var a = new NativeArray<int>(16, Allocator.TempJob);
+            var b = new NativeArray<int>(16, Allocator.TempJob);
+            try
+            {
+                void RunBurst()
+                {
+                    JobHandle dep = default;
+                    for (int i = 0; i < 64; i++)
+                    {
+                        dep = new ReadWritePairJob { Input = a, Output = b }.Schedule(dep);
+                        if ((i & 15) == 15) JobHandle.ScheduleBatchedJobs();
+                    }
+                    dep.Complete();
+                }
+
+                // Warm up pools and JIT.
+                for (int w = 0; w < 3; w++) RunBurst();
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int iter = 0; iter < 5; iter++) RunBurst();
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+                // 320 scheduled+completed jobs on main thread must allocate 0 bytes in steady state.
+                Assert.Equal(0L, allocated);
+            }
+            finally
+            {
+                a.Dispose();
+                b.Dispose();
+                mainThread.SetValue(null, previousMainThread);
+            }
+        }
     }
 }
