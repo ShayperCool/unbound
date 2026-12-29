@@ -103,6 +103,8 @@ impl UnityRenderer {
                         // touched the screen in the pending batch or the batch budget was reached.
                         if self.targets.screen_in_pending_batch
                             || self.exceeds_pending_budget(&passes)
+                            || (!self.gpu.view_formats_supported
+                                && color_space.clamp(0, 1) != self.targets.color_space)
                         {
                             self.flush_ops(&mut passes, &mut open);
                         } else if !passes.is_empty() {
@@ -114,7 +116,7 @@ impl UnityRenderer {
                         }
                         self.targets.screen_size =
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
-                        self.targets.color_space = color_space.clamp(0, 1);
+                        self.set_color_space(color_space);
                         self.frame.fixed_game_view = fixed_game_view;
                         self.frame.frame_is_scene_view = false;
                         self.frame.frame_stats = crate::RenderStats::default();
@@ -842,7 +844,13 @@ impl UnityRenderer {
                         self.state.state_override = o;
                         self.state.state_override_hash = state_override_hash(o.as_ref());
                     }
-                    &Command::ColorSpace(space) => self.targets.color_space = space.clamp(0, 1),
+                    &Command::ColorSpace(space) => {
+                        let space = space.clamp(0, 1);
+                        if !self.gpu.view_formats_supported && space != self.targets.color_space {
+                            self.flush_ops(&mut passes, &mut open);
+                        }
+                        self.set_color_space(space);
+                    }
                     &Command::DefaultRenderingLayer(bits) => {
                         self.targets.default_rendering_layer = bits
                     }
@@ -911,6 +919,12 @@ impl UnityRenderer {
                                 .textures
                                 .values_mut()
                                 .chain(self.resources.defaults.values_mut())
+                                .chain(
+                                    self.resources
+                                        .defaults_srgb
+                                        .iter_mut()
+                                        .flat_map(|m| m.values_mut()),
+                                )
                             {
                                 texture.bind_groups = [None, None];
                             }

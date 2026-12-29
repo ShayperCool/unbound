@@ -245,6 +245,40 @@ pub fn install_unity_renderer_with_preview(
     )
 }
 
+/// Like [`install_unity_renderer`], also seeding the project's initial color space (`0` = Gamma,
+/// `1` = Linear) before any textures are uploaded so downlevel adapters without `VIEW_FORMATS`
+/// create primary sRGB textures directly without first-frame re-uploads.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+pub fn install_unity_renderer_with_color_space(
+    resources: &device::RenderResources,
+    backend: &std::sync::Arc<backend::GpuBackend>,
+    shader_roots: &[std::path::PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<std::sync::Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    viewport_slots: Option<(
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    )>,
+    metal_packed_measured: bool,
+    initial_color_space: i32,
+) -> GpuCapabilities {
+    install_unity_renderer_inner(
+        resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        precompiled,
+        latest,
+        viewport_slots,
+        None,
+        None,
+        metal_packed_measured,
+        Some(initial_color_space),
+    )
+}
+
 #[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 pub fn install_unity_renderer_with_editor_slots(
@@ -265,6 +299,43 @@ pub fn install_unity_renderer_with_editor_slots(
         std::sync::Arc<std::sync::Mutex<Vec<executor::PublishedPreviewTexture>>>,
     >,
     metal_packed_measured: bool,
+) -> GpuCapabilities {
+    install_unity_renderer_inner(
+        resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        precompiled,
+        latest,
+        viewport_slots,
+        preview_slot,
+        thumbnail_slot,
+        metal_packed_measured,
+        None,
+    )
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn install_unity_renderer_inner(
+    resources: &device::RenderResources,
+    backend: &std::sync::Arc<backend::GpuBackend>,
+    shader_roots: &[std::path::PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<std::sync::Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    viewport_slots: Option<(
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    )>,
+    preview_slot: Option<
+        std::sync::Arc<std::sync::Mutex<Option<executor::PublishedPreviewTexture>>>,
+    >,
+    thumbnail_slot: Option<
+        std::sync::Arc<std::sync::Mutex<Vec<executor::PublishedPreviewTexture>>>,
+    >,
+    metal_packed_measured: bool,
+    initial_color_space: Option<i32>,
 ) -> GpuCapabilities {
     let resolver = backend.take_resolver(shader_roots);
     let mut caps = GpuCapabilities::from_device(&resources.device);
@@ -308,6 +379,9 @@ pub fn install_unity_renderer_with_editor_slots(
         rendering_measured,
         resources.pipeline_cache.clone(),
     );
+    if let Some(color_space) = initial_color_space {
+        renderer = renderer.with_color_space(color_space);
+    }
     if let Some((scene_slot, game_slot)) = viewport_slots {
         renderer = renderer.with_viewport_slots(scene_slot, game_slot);
     }

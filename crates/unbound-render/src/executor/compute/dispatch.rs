@@ -456,9 +456,10 @@ impl UnityRenderer {
                                     );
                                     return None;
                                 }
-                                None if *dim == TextureDim::D2 => {
-                                    self.texture_or_default(0, "white").view_for(space).clone()
-                                }
+                                None if *dim == TextureDim::D2 => self
+                                    .texture_or_default(0, "white", space)
+                                    .view_for(space)
+                                    .clone(),
                                 None => self.dim_default(*dim, "white"),
                             };
                             (None, view)

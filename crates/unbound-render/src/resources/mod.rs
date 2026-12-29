@@ -43,8 +43,13 @@ pub use texels::{
     packed_bits, packed_clear, rg11b10_to_f32, rgba8_texel_to_rgba, unorm8_clear,
     unorm8_clear_color, unpack_metal_packed_texel, widen_bits,
 };
-pub use texture::{GpuTexture, NativeDepthResolve, default_textures, is_depth_only, view_usage};
-pub use upload::{upload_texture, upload_texture_with, upload_texture_with_packed};
+pub use texture::{
+    GpuTexture, NativeDepthResolve, default_textures, default_textures_with_options, is_depth_only,
+    view_usage,
+};
+pub use upload::{
+    upload_texture, upload_texture_with, upload_texture_with_options, upload_texture_with_packed,
+};
 
 #[allow(unused_imports)]
 pub(crate) use compression::decode_blocks_mobile;

@@ -771,6 +771,16 @@ struct ResourceTables {
     /// `QualitySettings.globalTextureMipmapLimit` ([`Command::MipmapLimit`]).
     mipmap_limit: u32,
     defaults: HashMap<&'static str, GpuTexture>,
+    /// Primary-sRGB default textures used in Linear color space on adapters without
+    /// `DownlevelFlags::VIEW_FORMATS` (e.g. OpenGL ES 3). `None` when `VIEW_FORMATS` is supported.
+    defaults_srgb: Option<HashMap<&'static str, GpuTexture>>,
+    /// Color textures uploaded before the first `ColorSpace`/`BeginFrame` on adapters without
+    /// `DownlevelFlags::VIEW_FORMATS`, retained only until `color_space_known` becomes true so a
+    /// late transition to Linear color space can re-upload them in primary sRGB format.
+    early_srgb_uploads: HashMap<u64, owned::Texture>,
+    /// Metadata packets (empty pixel payload) for color `RenderTexture`s on adapters without
+    /// `DownlevelFlags::VIEW_FORMATS` so color-space transitions recreate them in matching format.
+    rt_srgb_packets: HashMap<u64, owned::Texture>,
     /// Default textures of other dimensions (cube, 3D, array): views by (dimension, default).
     dim_defaults: HashMap<(unbound_shaders::TextureDim, String), wgpu::TextureView>,
     /// Far-plane depth textures (2D, cube) that unbound depth slots read.
@@ -965,6 +975,9 @@ struct RenderTargetState {
     grab_last_frame: HashMap<u64, u64>,
     grabbed: HashSet<String>,
     color_space: i32,
+    /// True once `color_space` has been explicitly initialized or received via `ColorSpace` /
+    /// `BeginFrame`.
+    color_space_known: bool,
     /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
     default_rendering_layer: u32,
 }

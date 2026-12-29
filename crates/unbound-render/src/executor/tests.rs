@@ -2295,3 +2295,945 @@ fn write_mesh_buffer_uses_exact_size_initially_and_pow2_on_growth() {
         "growing an existing mesh buffer must amortize reallocations via next_power_of_two"
     );
 }
+
+fn fullscreen_quad_mesh() -> owned::Mesh {
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+    owned::Mesh {
+        positions: vec![
+            Vector3 {
+                x: -1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            Vector3 {
+                x: -1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+        normals: vec![],
+        tangents: vec![],
+        colors: vec![],
+        uv: [
+            vec![
+                Vector4 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                Vector4 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                Vector4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                Vector4 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+            ],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            base_vertex: 0,
+            topology: 0,
+        }],
+    }
+}
+
+fn present_blit_pixel(
+    renderer: &mut UnityRenderer,
+    frame: &Presented,
+    output_format: wgpu::TextureFormat,
+) -> [u8; 4] {
+    let device = renderer.gpu.device.clone();
+    let queue = renderer.gpu.queue.clone();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test present blit output"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: output_format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let params = crate::surface::present_params(&device);
+    let mode = crate::surface::present_mode_uniform(frame, output_format.is_srgb());
+    queue.write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+    let bg = crate::surface::create_present_bind_group(
+        &device,
+        &renderer.shaders.pipelines.blit_layout,
+        &sampler,
+        frame,
+        &params,
+    );
+    let pipeline = renderer.shaders.pipelines.blit(&device, output_format);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("test present blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        crate::surface::draw_present(&mut pass, (&pipeline, &bg), (4, 4), frame.size, false);
+    }
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test present readback"),
+        size: 256 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(4),
+            },
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let px = [mapped[0], mapped[1], mapped[2], mapped[3]];
+    drop(mapped);
+    readback.unmap();
+    px
+}
+
+/// Regression test for downlevel adapters without `DownlevelFlags::VIEW_FORMATS` (e.g. OpenGL ES
+/// 3.0 on Android). In Linear color space (`color_space == 1`), sRGB color textures, sRGB render
+/// targets, the screen target, and present blit must use primary sRGB physical formats so hardware
+/// sRGB-to-Linear decode and Linear-to-sRGB encode match Unity 6000.0.71f1 instead of washing out
+/// dark/midtone colors by +70..+135/255.
+///
+/// Unity 6000.0.71f1 GPU player reference values (Linear color space):
+/// - Sampling sRGB `[69, 69, 69]` into an sRGB target -> `[69, 69, 69]`
+/// - Control: sampling Linear-data `[69, 69, 69]` into an sRGB target -> `[142, 142, 142]`
+/// - Clearing sRGB RT to `0.5` -> `[188, 188, 188]`
+/// - Control: clearing Linear RT to `0.5` -> `[127, 127, 127]`
+#[cfg(feature = "runtime-shader-compile")]
+fn test_renderer_with_unlit_shader() -> Option<(
+    UnityRenderer,
+    std::sync::MutexGuard<'static, ()>,
+    std::path::PathBuf,
+)> {
+    let guard = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let adapter = crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()?;
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_srgb_downlevel_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("UnlitSample.shader"),
+        r#"
+Shader "Test/UnlitSample" {
+Properties {
+    _MainTex ("Texture", 2D) = "gray" {}
+}
+SubShader {
+    Pass {
+        Cull Off
+        ZWrite Off
+        ZTest Always
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        struct appdata {
+            float4 vertex : POSITION;
+            float2 uv : TEXCOORD0;
+        };
+        struct v2f {
+            float4 pos : SV_POSITION;
+            float2 uv : TEXCOORD0;
+        };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = float4(v.vertex.xy, 0.5, 1.0);
+            o.uv = v.uv;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return _MainTex.Sample(sampler_MainTex, i.uv);
+        }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines: vec!["SHADER_API_MOBILE".into()],
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    Some((
+        UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            true,
+            None,
+        ),
+        guard,
+        tmp_dir,
+    ))
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
+fn downlevel_no_view_formats_linear_srgb_sampling_and_render_targets_match_unity() {
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_unlit_shader() else {
+        return;
+    };
+    renderer.set_view_formats_supported_for_test(false);
+
+    let quad = fullscreen_quad_mesh();
+    renderer.apply(Upload::UploadMesh(1, quad));
+
+    // Enter Linear color space first, then upload sRGB and Linear textures and render targets.
+    renderer.execute(vec![Command::ColorSpace(1)].into());
+    assert!(renderer.targets.color_space_known);
+    assert_eq!(renderer.targets.color_space, 1);
+
+    // sRGB Texture2D (format 0) with byte [69, 69, 69, 255].
+    renderer.apply(Upload::UploadTexture(
+        10,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: [69u8, 69, 69, 255].repeat(16),
+            ..Default::default()
+        },
+    ));
+    // Control: Linear-data Texture2D (format 1) with byte [69, 69, 69, 255].
+    renderer.apply(Upload::UploadTexture(
+        11,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 1,
+            data: [69u8, 69, 69, 255].repeat(16),
+            ..Default::default()
+        },
+    ));
+    // sRGB RenderTexture (format 0).
+    renderer.apply(Upload::UploadTexture(
+        20,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    // Control: Linear RenderTexture (format 1).
+    renderer.apply(Upload::UploadTexture(
+        21,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 1,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    // Verify primary sRGB physical formats with no alternate sRGB view (no VIEW_FORMATS usage).
+    let srgb_tex = &renderer.resources.textures[&10];
+    assert_eq!(
+        srgb_tex.texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert!(srgb_tex.srgb_view.is_none());
+    assert!(srgb_tex.is_srgb());
+
+    let lin_tex = &renderer.resources.textures[&11];
+    assert_eq!(lin_tex.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert!(!lin_tex.is_srgb());
+
+    let srgb_rt = &renderer.resources.textures[&20];
+    assert_eq!(
+        srgb_rt.texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert!(srgb_rt.srgb_view.is_none());
+    assert!(srgb_rt.is_srgb());
+
+    let lin_rt = &renderer.resources.textures[&21];
+    assert_eq!(lin_rt.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert!(!lin_rt.is_srgb());
+
+    let draw_with_tex = |tex_handle: u64| {
+        let mut mat = owned::Material {
+            shader: "Test/UnlitSample".into(),
+            ..Default::default()
+        };
+        if tex_handle != 0 {
+            mat.properties.push((
+                PropName::intern("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: tex_handle,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ));
+        }
+        mat
+    };
+    let draw_cmd = |material: u64| {
+        Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        })
+    };
+    renderer.apply(Upload::UpdateMaterial(10, draw_with_tex(10)));
+    renderer.apply(Upload::UpdateMaterial(11, draw_with_tex(11)));
+    // Material 12 leaves _MainTex unbound so the ShaderLab default "gray" texture is sampled.
+    renderer.apply(Upload::UpdateMaterial(12, draw_with_tex(0)));
+    let set_target = |color: u64| Command::SetTarget {
+        color,
+        depth: commands::NO_TEXTURE,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    };
+
+    // 1. Sample sRGB [69] into sRGB RT -> must read back [69] (±1), NOT [142] washout.
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            set_target(20),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            draw_cmd(10),
+            // Also draw sRGB [69] to the screen target (handle 0) for present-blit verification.
+            set_target(0),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            draw_cmd(10),
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    let srgb_sampled = renderer
+        .read_texture(20, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read sRGB RT");
+    assert!(
+        (srgb_sampled[0] as i32 - 69).abs() <= 1,
+        "sRGB [69] sampled into sRGB RT in Linear mode must match Unity (69), got {:?}",
+        srgb_sampled
+    );
+
+    // Verify screen target format and present blit on BOTH sRGB and UNORM swapchains (zero
+    // double-encoding).
+    let screen_slot = renderer.targets.screen_slot;
+    assert_eq!(
+        renderer.targets.screens[screen_slot]
+            .as_ref()
+            .unwrap()
+            .texture
+            .format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    let screen_px = renderer
+        .read_texture(0, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read screen");
+    assert!(
+        (screen_px[0] as i32 - 69).abs() <= 1,
+        "screen ReadPixels must return sRGB byte 69, got {:?}",
+        screen_px
+    );
+    let presented = renderer
+        .frame
+        .presented
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("presented frame");
+    let blit_srgb = present_blit_pixel(
+        &mut renderer,
+        &presented,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let blit_unorm = present_blit_pixel(&mut renderer, &presented, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(
+        (blit_srgb[0] as i32 - 69).abs() <= 1,
+        "present blit into sRGB swapchain must output 69 without double-encoding, got {:?}",
+        blit_srgb
+    );
+    assert!(
+        (blit_unorm[0] as i32 - 69).abs() <= 1,
+        "present blit into UNORM swapchain must output 69 without double-encoding, got {:?}",
+        blit_unorm
+    );
+
+    // 2. Control: sample Linear-data [69] into sRGB RT -> must read back [142] (±1).
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            set_target(20),
+            draw_cmd(11),
+            // Also sample unbound default "gray" (128/255) into Linear RT (21): in Linear mode,
+            // hardware sRGB decode of 128/255 gives ~0.216 (~55/255), NOT 128/255.
+            set_target(21),
+            draw_cmd(12),
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    let linear_sampled = renderer
+        .read_texture(20, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read sRGB RT after linear-data draw");
+    assert!(
+        (linear_sampled[0] as i32 - 142).abs() <= 1,
+        "control: Linear-data [69] sampled into sRGB RT must encode to ~142, got {:?}",
+        linear_sampled
+    );
+    let default_gray_linear = renderer
+        .read_texture(21, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read Linear RT after default gray draw");
+    assert!(
+        (default_gray_linear[0] as i32 - 55).abs() <= 2,
+        "default 'gray' sampled in Linear mode into Linear RT must decode sRGB (~55), got {:?}",
+        default_gray_linear
+    );
+
+    // 3. sRGB RT clear(0.5) -> 188 vs Linear RT clear(0.5) -> 127.
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            set_target(20),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.5, 0.5, 0.5, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            set_target(21),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.5, 0.5, 0.5, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    let rt_srgb_clear = renderer
+        .read_texture(20, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read sRGB RT clear");
+    let rt_lin_clear = renderer
+        .read_texture(21, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read Linear RT clear");
+    assert!(
+        (rt_srgb_clear[0] as i32 - 188).abs() <= 1,
+        "sRGB RT clear(0.5) must match Unity (188), got {:?}",
+        rt_srgb_clear
+    );
+    assert!(
+        (rt_lin_clear[0] as i32 - 127).abs() <= 1,
+        "control: Linear RT clear(0.5) must match Unity (127), got {:?}",
+        rt_lin_clear
+    );
+
+    // 4. Control: Gamma color space (color_space == 0) keeps UNORM storage and clear(0.5) == 127.
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            set_target(20),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.5, 0.5, 0.5, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            set_target(21),
+            draw_cmd(12),
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    assert_eq!(
+        renderer.resources.textures[&20].texture.format(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        "Gamma color space must keep sRGB-flagged RTs in UNORM"
+    );
+    let gamma_clear = renderer
+        .read_texture(20, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read RT in Gamma mode");
+    assert!(
+        (gamma_clear[0] as i32 - 127).abs() <= 1,
+        "control: Gamma RT clear(0.5) must stay 127, got {:?}",
+        gamma_clear
+    );
+    let default_gray_gamma = renderer
+        .read_texture(21, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read Linear RT after default gray draw in Gamma mode");
+    assert!(
+        (default_gray_gamma[0] as i32 - 128).abs() <= 1,
+        "control: default 'gray' in Gamma mode must stay un-decoded (~128), got {:?}",
+        default_gray_gamma
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Regression test for downlevel (`!VIEW_FORMATS`) edge cases:
+/// - Early sRGB texture & RT uploads before the first `BeginFrame { color_space: 1 }` auto-upgrade
+///   and release their retained CPU copy once color space is known.
+/// - `with_color_space(1)` uploads directly as primary sRGB with zero retained copies.
+/// - Compressed sRGB block textures (`ETC2_RGB_COLOR`) use primary `*Srgb` format (hardware or
+///   software-decoded fallback).
+/// - MSAA sRGB RTs (`samples: 4` when supported) resolve cleanly in `Rgba8UnormSrgb`.
+/// - `enableRandomWrite` (`random_write: true`) stays `Rgba8Unorm` without validation panics.
+/// - `ResolveFramebuffer` from screen into an sRGB RT succeeds without view-format errors.
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
+fn downlevel_no_view_formats_early_uploads_compressed_msaa_and_random_write() {
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_unlit_shader() else {
+        return;
+    };
+    renderer.set_view_formats_supported_for_test(false);
+
+    let quad = fullscreen_quad_mesh();
+    renderer.apply(Upload::UploadMesh(1, quad));
+    let mut mat30 = owned::Material {
+        shader: "Test/UnlitSample".into(),
+        ..Default::default()
+    };
+    mat30.properties.push((
+        PropName::intern("_MainTex"),
+        owned::PropertyValue::Texture {
+            handle: 30,
+            st: [1.0, 1.0, 0.0, 0.0],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(1, mat30));
+
+    // Upload sRGB texture and sRGB RT BEFORE color_space is known (defaults to Gamma 0).
+    assert!(!renderer.targets.color_space_known);
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: [69u8, 69, 69, 255].repeat(16),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        31,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        renderer.resources.textures[&30].texture.format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    assert_eq!(renderer.resources.early_srgb_uploads.len(), 1);
+
+    // First BeginFrame reveals Linear color space: early uploads must upgrade to Rgba8UnormSrgb
+    // and early_srgb_uploads must be drained immediately.
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 31,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 30,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::SetTarget {
+                color: 0,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 30,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::ResolveFramebuffer {
+                source: 0,
+                destination: 31,
+                retained: false,
+                screen_camera: true,
+                screen_rect: None,
+            },
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    assert!(renderer.resources.early_srgb_uploads.is_empty());
+    assert_eq!(
+        renderer.resources.textures[&30].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert_eq!(
+        renderer.resources.textures[&31].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    let resolved_px = renderer
+        .read_texture(31, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read resolved sRGB RT");
+    assert!(
+        (resolved_px[0] as i32 - 69).abs() <= 1,
+        "early-uploaded sRGB texture + ResolveFramebuffer must read 69, got {:?}",
+        resolved_px
+    );
+
+    // Compressed sRGB block texture (ETC2 RGB color, 1 block = 8 bytes for 4x4) in Linear mode:
+    // whether hardware ETC2 or software-decoded RGBA8, physical format must be sRGB.
+    renderer.apply(Upload::UploadTexture(
+        32,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: texture_format::ETC_RGB_COLOR,
+            data: vec![0u8; 8],
+            ..Default::default()
+        },
+    ));
+    let etc2_tex = &renderer.resources.textures[&32];
+    assert!(
+        etc2_tex.texture.format().is_srgb(),
+        "ETC2 color texture on !VIEW_FORMATS in Linear mode must use primary sRGB format, got {:?}",
+        etc2_tex.texture.format()
+    );
+    assert!(etc2_tex.srgb_view.is_none());
+    assert!(
+        renderer.resources.early_srgb_uploads.is_empty(),
+        "uploads after color_space_known must not retain CPU copies"
+    );
+
+    // Control: enableRandomWrite (STORAGE_BINDING) on SRGB_RGBA8 must stay Rgba8Unorm.
+    renderer.apply(Upload::UploadTexture(
+        33,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            random_write: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        renderer.resources.textures[&33].texture.format(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        "random_write textures cannot use sRGB primary format (WebGPU forbids STORAGE_BINDING on sRGB)"
+    );
+
+    // MSAA sRGB RenderTexture (samples = 4 when adapter supports 4x MSAA on Rgba8UnormSrgb).
+    let msaa_flags = renderer
+        .gpu
+        .adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgba8UnormSrgb)
+        .flags;
+    if msaa_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4) {
+        renderer.apply(Upload::UploadTexture(
+            34,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                layers: 1,
+                mip_count: 1,
+                format: 0,
+                render_target: true,
+                samples: 4,
+                ..Default::default()
+            },
+        ));
+        let msaa_rt = &renderer.resources.textures[&34];
+        assert_eq!(
+            msaa_rt.texture.format(),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        let (msaa_view, msaa_srgb) = msaa_rt.msaa.as_ref().expect("4x MSAA attachment");
+        assert_eq!(
+            msaa_view.texture().format(),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        assert!(msaa_srgb.is_none());
+
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 4,
+                    screen_height: 4,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 34,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        let msaa_px = renderer
+            .read_texture(34, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+            .expect("read MSAA sRGB RT");
+        assert!(
+            (msaa_px[0] as i32 - 188).abs() <= 1,
+            "4x MSAA sRGB RT clear(0.5) must resolve to 188, got {:?}",
+            msaa_px
+        );
+    }
+
+    // Default "gray" texture must use Rgba8UnormSrgb in Linear mode and Rgba8Unorm in Gamma mode.
+    assert_eq!(
+        renderer.texture_or_default(0, "gray", 1).texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert_eq!(
+        renderer.texture_or_default(0, "gray", 0).texture.format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    assert_eq!(
+        renderer
+            .texture_or_default(0, "linearGray", 1)
+            .texture
+            .format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn with_color_space_avoids_early_srgb_retention_on_downlevel_adapters() {
+    let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+        return;
+    };
+    renderer.set_view_formats_supported_for_test(false);
+    let mut renderer = renderer.with_color_space(1);
+    renderer.apply(Upload::UploadTexture(
+        40,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: [69u8, 69, 69, 255].repeat(16),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        renderer.resources.textures[&40].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert!(renderer.resources.early_srgb_uploads.is_empty());
+}

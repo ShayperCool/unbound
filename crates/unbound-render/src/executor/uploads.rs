@@ -322,14 +322,24 @@ impl UnityRenderer {
         let vulkan_timing = vulkan_timing::VulkanFrameTiming::new(&device, &queue, &adapter_info);
         let pipelines = Pipelines::new(&device, pipeline_cache.clone());
         let mipmaps = mipmaps::Mipmaps::with_pipeline_cache(pipeline_cache.clone());
-        let defaults = resources::default_textures(&device, &queue);
-        let readback_hub = readback::AsyncReadbackHub::new(device.clone());
         let downlevel = adapter.get_downlevel_capabilities().flags;
         let indirect_execution = downlevel.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
         let indirect_first_instance = device
             .features()
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let view_formats_supported = downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        let defaults = resources::default_textures_with_options(
+            &device,
+            &queue,
+            Some(view_formats_supported),
+            false,
+        );
+        let defaults_srgb = (!view_formats_supported).then(|| {
+            resources::default_textures_with_options(&device, &queue, Some(false), true)
+                .into_iter()
+                .collect()
+        });
+        let readback_hub = readback::AsyncReadbackHub::new(device.clone());
         #[cfg(target_os = "linux")]
         let vulkan_plugins = (unbound_graphics::current_device()
             == unbound_compat::GraphicsDevice::Vulkan)
@@ -405,6 +415,9 @@ impl UnityRenderer {
                 texture_mip_limits: HashMap::default(),
                 mipmap_limit: 0,
                 defaults: defaults.into_iter().collect(),
+                defaults_srgb,
+                early_srgb_uploads: HashMap::default(),
+                rt_srgb_packets: HashMap::default(),
                 dim_defaults: HashMap::default(),
                 depth_default: [None, None],
                 integer_defaults: [None, None],
@@ -491,6 +504,7 @@ impl UnityRenderer {
                 grab_last_frame: HashMap::default(),
                 grabbed: HashSet::default(),
                 color_space: 0,
+                color_space_known: false,
                 default_rendering_layer: 1,
             },
             batch: DrawBatchAndStagingState {
@@ -660,6 +674,146 @@ impl UnityRenderer {
     ) -> Self {
         self.frame.published_thumbnails = Some(published_thumbnails);
         self
+    }
+
+    /// Sets the project's initial color space (`0` = Gamma, `1` = Linear) before any textures
+    /// are uploaded, avoiding downlevel primary-sRGB re-uploads on the first frame.
+    pub fn with_color_space(mut self, color_space: i32) -> Self {
+        self.targets.color_space = color_space.clamp(0, 1);
+        self.targets.color_space_known = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_view_formats_supported_for_test(&mut self, supported: bool) {
+        self.gpu.view_formats_supported = supported;
+        let defaults = resources::default_textures_with_options(
+            &self.gpu.device,
+            &self.gpu.queue,
+            Some(supported),
+            false,
+        );
+        self.resources.defaults = defaults.into_iter().collect();
+        self.resources.defaults_srgb = (!supported).then(|| {
+            resources::default_textures_with_options(
+                &self.gpu.device,
+                &self.gpu.queue,
+                Some(false),
+                true,
+            )
+            .into_iter()
+            .collect()
+        });
+        self.resources.integer_array_defaults.clear();
+        self.targets.screens = [None, None, None, None];
+        self.targets.feedback_copies.clear();
+        self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1).max(1);
+        self.shaders.program_texture_groups.clear();
+        for mat in self.resources.materials.values_mut() {
+            mat.fast_texture_bgs.clear();
+            mat.srp_cache.clear();
+        }
+        self.resources.generation += 1;
+    }
+
+    /// Updates the active project color space (`0` = Gamma, `1` = Linear). On downlevel adapters
+    /// without `VIEW_FORMATS` (e.g. OpenGL ES 3.0), primary sRGB textures cannot switch encoding
+    /// via alternate `TextureView`s, so any early color uploads (received before the first
+    /// `BeginFrame` / `ColorSpace`) and metadata-only color render targets are recreated in the
+    /// matching physical format.
+    pub(super) fn set_color_space(&mut self, space: i32) {
+        let space = space.clamp(0, 1);
+        let prev_space = self.targets.color_space;
+        self.targets.color_space = space;
+        self.targets.color_space_known = true;
+        let early = std::mem::take(&mut self.resources.early_srgb_uploads);
+        if self.gpu.view_formats_supported || space == prev_space {
+            return;
+        }
+        let linear = space == 1;
+        let mut reuploaded_any = false;
+        for (handle, mut packet) in early {
+            if let Some(existing) = self.resources.textures.get(&handle)
+                && existing.texture.format().is_srgb() != linear
+            {
+                packet.depth_compare = existing.depth_compare;
+                self.reupload_primary_srgb_texture(handle, &packet, linear);
+                reuploaded_any = true;
+            }
+        }
+        let rt_handles: Vec<u64> = self
+            .resources
+            .rt_srgb_packets
+            .keys()
+            .copied()
+            .filter(|h| {
+                self.resources
+                    .textures
+                    .get(h)
+                    .is_some_and(|t| t.texture.format().is_srgb() != linear)
+            })
+            .collect();
+        for handle in rt_handles {
+            if let Some(mut packet) = self.resources.rt_srgb_packets.get(&handle).cloned() {
+                if let Some(existing) = self.resources.textures.get(&handle) {
+                    packet.depth_compare = existing.depth_compare;
+                }
+                self.reupload_primary_srgb_texture(handle, &packet, linear);
+                reuploaded_any = true;
+            }
+        }
+        self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1).max(1);
+        self.shaders.program_texture_groups.clear();
+        for mat in self.resources.materials.values_mut() {
+            mat.fast_texture_bgs.clear();
+            mat.srp_cache.clear();
+        }
+        if reuploaded_any {
+            self.resources.generation += 1;
+        }
+    }
+
+    fn reupload_primary_srgb_texture(
+        &mut self,
+        handle: u64,
+        packet: &owned::Texture,
+        linear: bool,
+    ) {
+        let device = self.gpu.device.clone();
+        self.resources.generation += 1;
+        let old = self.resources.textures.remove(&handle);
+        let prev_depth = old.as_ref().and_then(|g| g.depth_texture.clone());
+        let prev_msaa = old
+            .as_ref()
+            .and_then(|g| g.msaa.as_ref().map(|(v, _)| v.texture().clone()));
+        let previous = old
+            .as_ref()
+            .map(|gpu| (gpu.texture.clone(), gpu.sampler_key));
+        let gpu = resources::upload_texture_with_options(
+            &device,
+            &self.gpu.queue,
+            old,
+            packet,
+            self.resources.generation,
+            self.gpu.conventions.native_metal_packed,
+            self.gpu.view_formats_supported,
+            linear,
+            &mut |desc| device.create_texture(desc),
+        );
+        if let Some(prev_d) = prev_depth.as_ref() {
+            self.targets
+                .clean_depth_only_clear
+                .retain(|v, _| v.texture() != prev_d);
+            if gpu.depth_texture.as_ref() != Some(prev_d) {
+                self.shaders.depth_textures_sampled.remove(prev_d);
+            }
+        }
+        if let Some(prev_m) = prev_msaa.as_ref()
+            && gpu.msaa.as_ref().map(|(v, _)| v.texture()) != Some(prev_m)
+        {
+            self.targets.discarded_msaa.remove(prev_m);
+        }
+        self.install_texture(handle, gpu, previous, packet);
     }
 
     /// Puts a texture's new storage in place of `previous` (its texture and sampler): what
@@ -2768,13 +2922,15 @@ impl UnityRenderer {
                         dropped_full_res_msaa = full.gpu.msaa.map(|(v, _)| v.texture().clone());
                     }
                 }
-                let gpu = resources::upload_texture_with_packed(
+                let gpu = resources::upload_texture_with_options(
                     &device,
                     &self.gpu.queue,
                     old,
                     &texture,
                     self.resources.generation,
                     self.gpu.conventions.native_metal_packed,
+                    self.gpu.view_formats_supported,
+                    self.targets.color_space == 1,
                     &mut |desc| device.create_texture(desc),
                 );
                 // What it had when it was scaled, if it is the one kept: its pending automatic
@@ -2816,6 +2972,43 @@ impl UnityRenderer {
                 }
                 if let Some(dropped_m) = dropped_full_res_msaa.as_ref() {
                     self.targets.discarded_msaa.remove(dropped_m);
+                }
+                if !self.gpu.view_formats_supported {
+                    let is_color_format =
+                        texture.format == 0 || texture_format::block_color(texture.format);
+                    if texture.render_target
+                        && texture.data.is_empty()
+                        && !texture.random_write
+                        && is_color_format
+                    {
+                        self.resources.early_srgb_uploads.remove(&handle);
+                        self.resources
+                            .rt_srgb_packets
+                            .insert(handle, texture.clone());
+                    } else if !self.targets.color_space_known
+                        && !texture.render_target
+                        && is_color_format
+                    {
+                        self.resources.rt_srgb_packets.remove(&handle);
+                        if texture.data.is_empty() {
+                            if let Some(prev) = self.resources.early_srgb_uploads.get_mut(&handle) {
+                                prev.filter_mode = texture.filter_mode;
+                                prev.wrap_u = texture.wrap_u;
+                                prev.wrap_v = texture.wrap_v;
+                                prev.wrap_w = texture.wrap_w;
+                                prev.aniso_level = texture.aniso_level;
+                                prev.depth_compare = texture.depth_compare;
+                                prev.logical = texture.logical;
+                            }
+                        } else {
+                            self.resources
+                                .early_srgb_uploads
+                                .insert(handle, texture.clone());
+                        }
+                    } else {
+                        self.resources.early_srgb_uploads.remove(&handle);
+                        self.resources.rt_srgb_packets.remove(&handle);
+                    }
                 }
                 self.install_texture(handle, gpu, previous, &texture);
             }
@@ -2862,6 +3055,8 @@ impl UnityRenderer {
                     }
                 }
                 self.release_plugin_texture(handle);
+                self.resources.early_srgb_uploads.remove(&handle);
+                self.resources.rt_srgb_packets.remove(&handle);
                 self.resources.texture_mip_biases.remove(&handle);
                 self.resources.texture_mip_limits.remove(&handle);
                 self.shaders.bit_views.retain(|(h, _), _| *h != handle);
@@ -2924,6 +3119,20 @@ impl UnityRenderer {
                 self.apply_mip_base(handle);
             }
             Upload::TextureSampler(handle, [filter, wrap_u, wrap_v, wrap_w, aniso]) => {
+                if let Some(packet) = self.resources.early_srgb_uploads.get_mut(&handle) {
+                    packet.filter_mode = filter;
+                    packet.wrap_u = wrap_u;
+                    packet.wrap_v = wrap_v;
+                    packet.wrap_w = wrap_w;
+                    packet.aniso_level = aniso;
+                }
+                if let Some(packet) = self.resources.rt_srgb_packets.get_mut(&handle) {
+                    packet.filter_mode = filter;
+                    packet.wrap_u = wrap_u;
+                    packet.wrap_v = wrap_v;
+                    packet.wrap_w = wrap_w;
+                    packet.aniso_level = aniso;
+                }
                 self.evict_texture_groups(handle);
                 if let Some(texture) = self.resources.textures.get_mut(&handle) {
                     self.resources.generation += 1;

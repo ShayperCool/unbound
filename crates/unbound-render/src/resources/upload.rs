@@ -65,6 +65,35 @@ pub fn upload_texture_with_packed(
     native_metal_packed: bool,
     allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
 ) -> GpuTexture {
+    let caps = norm_format_caps();
+    upload_texture_with_options(
+        device,
+        queue,
+        existing,
+        t,
+        generation,
+        native_metal_packed,
+        caps.view_formats,
+        false,
+        allocate,
+    )
+}
+
+/// Full texture upload entry point supporting both alternate sRGB texture views
+/// (`view_formats == true`) and primary sRGB texture formats on downlevel adapters such as
+/// OpenGL ES 3 (`view_formats == false`, `linear_color_space == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn upload_texture_with_options(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    existing: Option<GpuTexture>,
+    t: &owned::Texture,
+    generation: u64,
+    native_metal_packed: bool,
+    view_formats_supported: bool,
+    linear_color_space: bool,
+    allocate: &mut dyn FnMut(&wgpu::TextureDescriptor) -> wgpu::Texture,
+) -> GpuTexture {
     let _tex_scope =
         (!t.data.is_empty() || existing.is_none()).then(crate::stage_profile::scope_texture);
     // A packet without pixels only changes the sampler state: a block-compressed import (whose
@@ -179,6 +208,12 @@ pub fn upload_texture_with_packed(
         lod_bias_bits: 0,
         base_level_only: false,
     };
+    let allow_srgb_view = color && !depth_only && view_formats_supported;
+    let primary_srgb = color
+        && !depth_only
+        && !view_formats_supported
+        && linear_color_space
+        && !effective_random_write;
     let reuse = existing.filter(|e| {
         e.width == width
             && e.height == height
@@ -194,6 +229,7 @@ pub fn upload_texture_with_packed(
             && e.screen_order == screen_order_for_storage
             && e.packed == t.packed
             && e.native_packed == native_packed
+            && e.texture.format().is_srgb() == primary_srgb
             && e.depth_format()
                 == (t.depth_bits != 0).then(|| depth_format_with_caps(device, t.depth_bits, &caps))
     });
@@ -220,12 +256,13 @@ pub fn upload_texture_with_packed(
             if effective_random_write && !depth_only {
                 usage |= wgpu::TextureUsages::STORAGE_BINDING;
             }
-            let allow_srgb_view = color && !depth_only && caps.view_formats;
             let srgb_formats = [srgb_format];
             let view_formats: &[wgpu::TextureFormat] =
                 if allow_srgb_view { &srgb_formats } else { &[] };
             let physical_format = if depth_only {
                 wgpu::TextureFormat::Rgba8Unorm
+            } else if primary_srgb {
+                srgb_format
             } else {
                 format
             };
@@ -362,7 +399,7 @@ pub fn upload_texture_with_packed(
                     mip_level_count: 1,
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
-                    format,
+                    format: physical_format,
                     // Vulkan needs sampled usage only when shaders access the samples.
                     // Keep GL storage as a texture for native plugin interop.
                     usage: multisample_color_usage(device, t.bind_ms),

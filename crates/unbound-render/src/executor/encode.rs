@@ -1818,6 +1818,7 @@ impl UnityRenderer {
                                 let target_format = match kind {
                                     CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
                                     CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
+                                    _ if !self.gpu.view_formats_supported => c.destination.format(),
                                     _ => c.destination.format().remove_srgb_suffix(),
                                 };
                                 (pipeline, group, target_format, kind.native_packed())

@@ -2585,10 +2585,14 @@ impl UnityRenderer {
         self.targets
             .grab_last_frame
             .insert(handle, self.frame.frame_number);
+        let want_primary_srgb =
+            !self.gpu.view_formats_supported && self.targets.color_space == 1 && format == 0;
         let fits = self.resources.textures.get(&handle).is_some_and(|t| {
             t.width == width
                 && t.height == height
                 && same_storage(t.texture.format(), source.format())
+                && (self.gpu.view_formats_supported
+                    || t.texture.format().is_srgb() == want_primary_srgb)
                 && t.samples == samples
                 && t.native_packed == native_packed
         });
@@ -2637,20 +2641,27 @@ impl UnityRenderer {
             });
             let device = self.gpu.device.clone();
             let view_formats_supported = self.gpu.view_formats_supported;
-            let gpu = resources::upload_texture_with_packed(
+            let gpu = resources::upload_texture_with_options(
                 &self.gpu.device,
                 &self.gpu.queue,
                 old,
                 &texture,
                 self.resources.generation,
                 packed != 0,
+                view_formats_supported,
+                self.targets.color_space == 1,
                 &mut |desc| {
                     if stored == wgpu::TextureFormat::Bgra8Unorm
-                        && desc.format == wgpu::TextureFormat::Rgba8Unorm
+                        && desc.format.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm
                     {
+                        let bgra_format = if desc.format.is_srgb() {
+                            stored.add_srgb_suffix()
+                        } else {
+                            stored
+                        };
                         let stored_srgb = [stored.add_srgb_suffix()];
                         device.create_texture(&wgpu::TextureDescriptor {
-                            format: stored,
+                            format: bgra_format,
                             view_formats: if view_formats_supported {
                                 &stored_srgb
                             } else {
@@ -2791,7 +2802,11 @@ impl UnityRenderer {
             (&screen.texture, &screen.color, Some(&screen.srgb))
         } else {
             let texture = self.resources.textures.get(&source)?;
-            (&texture.texture, &texture.view, texture.srgb_view.as_ref())
+            let encoded = texture
+                .srgb_view
+                .as_ref()
+                .or_else(|| texture.texture.format().is_srgb().then_some(&texture.view));
+            (&texture.texture, &texture.view, encoded)
         };
         let encoded_view = encoded_view.filter(|_| use_srgb_view);
         let stored_display_color = matches!(
@@ -2837,7 +2852,9 @@ impl UnityRenderer {
             return None;
         }
         let destination_srgb = if screen_camera { linear } else { write_srgb };
-        let destination_format = if destination_srgb && target.srgb_view.is_some() {
+        let destination_format = if !self.gpu.view_formats_supported {
+            dst.format()
+        } else if destination_srgb && target.srgb_view.is_some() {
             format.add_srgb_suffix()
         } else {
             format
@@ -3143,13 +3160,18 @@ impl UnityRenderer {
                 .resources
                 .textures
                 .get(&source)
-                .is_some_and(|t| t.srgb_view.is_some());
+                .is_some_and(resources::GpuTexture::is_srgb);
             let dst_srgb = self
                 .resources
                 .textures
                 .get(&destination)
-                .is_some_and(|t| t.srgb_view.is_some());
-            match (src.format(), src_srgb, dst.format(), dst_srgb) {
+                .is_some_and(resources::GpuTexture::is_srgb);
+            match (
+                src.format().remove_srgb_suffix(),
+                src_srgb,
+                dst.format().remove_srgb_suffix(),
+                dst_srgb,
+            ) {
                 (wgpu::TextureFormat::Rg8Unorm, false, wgpu::TextureFormat::Rgba8Unorm, true) => {
                     Some(CopyKind::Rg8ToRgba8Srgb)
                 }
@@ -3316,6 +3338,7 @@ impl UnityRenderer {
                 ChannelTransfer::Storage(CopyKind::Rgba8SrgbToRg8) => {
                     src.format().add_srgb_suffix()
                 }
+                _ if !self.gpu.view_formats_supported => src.format(),
                 _ => src.format().remove_srgb_suffix(),
             };
             ChannelCopy {

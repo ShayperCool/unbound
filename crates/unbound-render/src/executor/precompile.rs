@@ -1042,7 +1042,13 @@ impl UnityRenderer {
                 space
             };
             let base = self.gpu.conventions.screen_format();
-            let format = if screen_space == 1 && self.gpu.view_formats_supported {
+            let format = if self.gpu.view_formats_supported {
+                if screen_space == 1 {
+                    base.add_srgb_suffix()
+                } else {
+                    base
+                }
+            } else if scan.color_space == 1 {
                 base.add_srgb_suffix()
             } else {
                 base

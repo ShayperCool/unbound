@@ -403,7 +403,7 @@ impl UnityRenderer {
         let depth = gpu.depth_texture.as_ref().map(gl_name).transpose()?;
         let samples = gpu.msaa.as_ref().map(|(samples, _)| samples.texture());
         let samples = samples.map(gl_name).transpose()?;
-        let (srgb, color_space) = (gpu.srgb_view.is_some(), self.targets.color_space);
+        let (srgb, color_space) = (gpu.is_srgb(), self.targets.color_space);
         let shape = Shape::of(gpu);
         let texture = gpu.texture.clone();
         #[cfg(target_os = "android")]

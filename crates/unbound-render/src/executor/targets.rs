@@ -37,20 +37,25 @@ impl ScreenTarget {
 }
 
 impl UnityRenderer {
-    /// The screen target of a ring slot, (re)created at the frame's size.
+    /// The screen target of a ring slot, (re)created at the frame's size and color-space storage.
     pub(super) fn ensure_screen(&mut self, slot: usize) -> &ScreenTarget {
         let (width, height) = self.targets.screen_size;
-        let fits = self.targets.screens[slot]
-            .as_ref()
-            .is_some_and(|s| s.width == width && s.height == height);
+        let base_format = self.gpu.conventions.screen_format();
+        let format = if !self.gpu.view_formats_supported && self.targets.color_space == 1 {
+            base_format.add_srgb_suffix()
+        } else {
+            base_format
+        };
+        let fits = self.targets.screens[slot].as_ref().is_some_and(|s| {
+            s.width == width && s.height == height && s.texture.format() == format
+        });
         if !fits {
             let size = wgpu::Extent3d {
                 width,
                 height,
                 depth_or_array_layers: 1,
             };
-            let format = self.gpu.conventions.screen_format();
-            let srgb_formats = [format.add_srgb_suffix()];
+            let srgb_formats = [base_format.add_srgb_suffix()];
             let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unbound screen"),
                 size,
@@ -70,7 +75,7 @@ impl UnityRenderer {
             });
             let color = texture.create_view(&Default::default());
             let (srgb, srgb_format) = if self.gpu.view_formats_supported {
-                let srgb_fmt = format.add_srgb_suffix();
+                let srgb_fmt = base_format.add_srgb_suffix();
                 (
                     texture.create_view(&wgpu::TextureViewDescriptor {
                         format: Some(srgb_fmt),

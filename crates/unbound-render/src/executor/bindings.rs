@@ -1416,13 +1416,23 @@ impl UnityRenderer {
         integer
     }
 
-    pub(super) fn texture_or_default(&self, handle: u64, default: &str) -> &GpuTexture {
-        self.resources.textures.get(&handle).unwrap_or_else(|| {
+    pub(super) fn default_texture(&self, default: &str, space: i32) -> &GpuTexture {
+        let table = if space == 1 {
             self.resources
-                .defaults
-                .get(default)
-                .unwrap_or_else(|| &self.resources.defaults["white"])
-        })
+                .defaults_srgb
+                .as_ref()
+                .unwrap_or(&self.resources.defaults)
+        } else {
+            &self.resources.defaults
+        };
+        table.get(default).unwrap_or_else(|| &table["white"])
+    }
+
+    pub(super) fn texture_or_default(&self, handle: u64, default: &str, space: i32) -> &GpuTexture {
+        self.resources
+            .textures
+            .get(&handle)
+            .unwrap_or_else(|| self.default_texture(default, space))
     }
 
     /// The main-texture bind group of a texture handle (or default), cached on the texture; a
@@ -1533,7 +1543,7 @@ impl UnityRenderer {
         }
         self.fill_depth_copy(handle);
         let mut key = {
-            let t = self.texture_or_default(handle, default);
+            let t = self.texture_or_default(handle, default, space);
             if let Some(bg) = &t.bind_groups[slot] {
                 return (bg.clone(), t.alpha_only);
             }
@@ -1548,12 +1558,20 @@ impl UnityRenderer {
         let device = self.gpu.device.clone();
         let use_default = !self.resources.textures.contains_key(&handle);
         let t = if use_default {
-            let name = if self.resources.defaults.contains_key(default) {
+            let table = if space == 1 {
+                self.resources
+                    .defaults_srgb
+                    .as_mut()
+                    .unwrap_or(&mut self.resources.defaults)
+            } else {
+                &mut self.resources.defaults
+            };
+            let name = if table.contains_key(default) {
                 default
             } else {
                 "white"
             };
-            self.resources.defaults.get_mut(name).unwrap()
+            table.get_mut(name).unwrap()
         } else {
             self.resources.textures.get_mut(&handle).unwrap()
         };
@@ -2277,7 +2295,7 @@ impl UnityRenderer {
                 cached = false;
             }
             let generation = if entry.is_2d {
-                self.texture_or_default(base, &entry.default_name)
+                self.texture_or_default(base, &entry.default_name, space)
                     .generation
             } else {
                 self.resources
@@ -2360,7 +2378,7 @@ impl UnityRenderer {
             // less-or-equal (Unity's shadow maps, without reversed depth).
             let mut key = match slot.inline {
                 Some(inline) => resources::SamplerKey::inline(inline),
-                None if is_2d(dim) => self.texture_or_default(h, default).sampler_key,
+                None if is_2d(dim) => self.texture_or_default(h, default, space).sampler_key,
                 None => self
                     .resources
                     .textures
@@ -2561,14 +2579,20 @@ impl UnityRenderer {
                 samplers.push(self.sampler(key));
                 let view = match self.depth_element_view(h) {
                     Some(view) => view,
-                    None => self.texture_or_default(0, default).view_for(space).clone(),
+                    None => self
+                        .texture_or_default(0, default, space)
+                        .view_for(space)
+                        .clone(),
                 };
                 views.push(view);
             } else if (depth_element && !slot.depth()) || stencil_element {
                 // A depth or stencil element the slot or the texture cannot provide: the slot's default.
                 samplers.push(self.sampler(key));
                 views.push(match is_2d(dim) {
-                    true => self.texture_or_default(0, default).view_for(space).clone(),
+                    true => self
+                        .texture_or_default(0, default, space)
+                        .view_for(space)
+                        .clone(),
                     false => self.dim_default(dim, default),
                 });
             } else if slot.depth() {
@@ -2601,12 +2625,17 @@ impl UnityRenderer {
                 samplers.push(self.sampler(key));
                 let view = match self.feedback_view(h, space) {
                     Some(view) => view,
-                    None => self.texture_or_default(0, default).view_for(space).clone(),
+                    None => self
+                        .texture_or_default(0, default, space)
+                        .view_for(space)
+                        .clone(),
                 };
                 views.push(view);
             } else if is_2d(dim) {
                 samplers.push(self.sampler(key));
-                views.push(self.sampled_texture_view(self.texture_or_default(h, default), space));
+                views.push(
+                    self.sampled_texture_view(self.texture_or_default(h, default, space), space),
+                );
             } else if self.drawn_into(h) {
                 samplers.push(self.sampler(key));
                 let name = name.clone();

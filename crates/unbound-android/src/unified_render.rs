@@ -650,7 +650,7 @@ impl AndroidUnifiedRenderer {
                 resources.queue.clone(),
                 resources.adapter_info.backend,
             );
-            let mut caps = unbound_render::install_unity_renderer(
+            let mut caps = unbound_render::install_unity_renderer_with_color_space(
                 &resources,
                 &global.backend,
                 &[],
@@ -659,6 +659,7 @@ impl AndroidUnifiedRenderer {
                 global.latest.clone(),
                 None,
                 false,
+                manifest.color_space,
             );
             // When the adapter cannot render to signed-normalized GBuffer normal targets
             // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering

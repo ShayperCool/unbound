@@ -1,5 +1,5 @@
 use super::sampler::SamplerKey;
-use super::upload::upload_texture;
+use super::upload::{upload_texture, upload_texture_with_options};
 use crate::protocol::{owned, texture_format};
 use std::collections::HashMap;
 
@@ -175,6 +175,12 @@ impl GpuTexture {
         self.cube && self.format != 5
     }
 
+    /// Whether this texture uses sRGB encoding/decoding in Linear color space, either via an
+    /// alternate sRGB view (`VIEW_FORMATS`) or because its primary format is itself sRGB.
+    pub fn is_srgb(&self) -> bool {
+        self.srgb_view.is_some() || self.texture.format().is_srgb()
+    }
+
     /// The format a camera renders into this texture with.
     pub fn target_format(&self, color_space: i32) -> wgpu::TextureFormat {
         match (self.srgb_view.is_some(), color_space) {
@@ -216,6 +222,17 @@ pub fn is_depth_only(
 pub fn default_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+) -> HashMap<&'static str, GpuTexture> {
+    default_textures_with_options(device, queue, None, false)
+}
+
+/// Like [`default_textures`], allowing callers without `DownlevelFlags::VIEW_FORMATS` to create
+/// primary-sRGB default textures for Linear color space without alternate texture views.
+pub fn default_textures_with_options(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view_formats: Option<bool>,
+    linear_color_space: bool,
 ) -> HashMap<&'static str, GpuTexture> {
     let pixel = |rgba: [u8; 4], format: i32| owned::Texture {
         width: 1,
@@ -259,15 +276,39 @@ pub fn default_textures(
         ("bump", [127, 127, 255, 255], LINEAR_RGBA8),
         ("red", [255, 0, 0, 0], SRGB_RGBA8),
     ] {
-        map.insert(
-            name,
-            upload_texture(device, queue, None, &pixel(rgba, format), 0),
-        );
+        let pkt = pixel(rgba, format);
+        let gpu = match view_formats {
+            Some(vf) => upload_texture_with_options(
+                device,
+                queue,
+                None,
+                &pkt,
+                0,
+                false,
+                vf,
+                linear_color_space,
+                &mut |desc| device.create_texture(desc),
+            ),
+            None => upload_texture(device, queue, None, &pkt, 0),
+        };
+        map.insert(name, gpu);
     }
-    map.insert(
-        "unity_NHxRoughness",
-        upload_texture(device, queue, None, &nh_roughness_lut(), 0),
-    );
+    let nh = nh_roughness_lut();
+    let nh_gpu = match view_formats {
+        Some(vf) => upload_texture_with_options(
+            device,
+            queue,
+            None,
+            &nh,
+            0,
+            false,
+            vf,
+            linear_color_space,
+            &mut |desc| device.create_texture(desc),
+        ),
+        None => upload_texture(device, queue, None, &nh, 0),
+    };
+    map.insert("unity_NHxRoughness", nh_gpu);
     map
 }
 
