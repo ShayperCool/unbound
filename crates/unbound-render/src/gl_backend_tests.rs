@@ -2283,3 +2283,405 @@ SubShader {
         "occluded receiver past zFar must remain shadowed"
     );
 }
+
+/// Regression test for GL/GLES float-depth frustum-clipping probe and 24-bit fixed-point fallback
+/// under Vulkan reversed-Z conventions (`GraphicsDevice::Vulkan` on `wgpu::Backend::Gl`).
+///
+/// Verifies against the Unity 6000.0.71f1 Editor reference (64x64 viewport, camera at
+/// `(0, 46.05, 0)` looking `+Z`, fov 65 deg, near 0.1, far 1000, horizontal plane at `y = -45.45`
+/// spanning `z = 10..2800`, `ZWrite Off`, `ZTest LEqual`, `ZClip On`):
+/// - `NormFormatCaps::with_gl_float_depth_clip_probe` executes cleanly on `wgpu::Backend::Gl`
+///   with zero validation errors (and is a no-op on non-GL adapters).
+/// - When `avoid_depth32f` / `avoid_depth32f_stencil8` are set, `upload_texture` allocates
+///   `Depth24Plus` / `Depth24PlusStencil8` (and reallocates when reused in place).
+/// - Far-clipped plane draws exactly 27 rows (`y = 0..26`) at `far = 1000` across both normal
+///   and downgraded depth attachments, while the `far = 3000` control draws 30 rows (`y = 0..29`).
+#[test]
+fn gl_backend_float_depth_clip_probe_and_far_plane_clipping() {
+    use crate::commands::{self, ArenaRange, Command, CommandBatch, Draw, DrawTint};
+    use crate::device::DeviceConventions;
+    use crate::executor::{UnityRenderer, Upload};
+    use crate::materials::Resolver;
+    use crate::protocol::{Vector3, owned};
+    use crate::shaderlab::ShaderIndex;
+    use std::sync::{Arc, Mutex};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    struct RestoreCaps(super::resources::NormFormatCaps);
+    impl Drop for RestoreCaps {
+        fn drop(&mut self) {
+            super::resources::set_norm_format_caps(self.0);
+        }
+    }
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+        .into_iter()
+        .find(|a| a.get_info().backend == wgpu::Backend::Gl)
+    else {
+        return;
+    };
+    let adapter_info = adapter.get_info();
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gl float-depth clip probe test"),
+            required_features: adapter.features(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("gl device");
+
+    let _restore_caps = RestoreCaps(super::resources::norm_format_caps());
+
+    // 1. Probe runs with zero wgpu validation errors on GL and is a no-op for non-GL metadata.
+    let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let probed_caps = super::resources::NormFormatCaps::query_with_swizzle(
+        &adapter,
+        device.features(),
+        device.supports_texture_view_swizzle(),
+    )
+    .with_gl_float_depth_clip_probe(&device, &queue, &adapter_info);
+    assert!(
+        crate::device::block_on(guard.pop()).is_none(),
+        "GL float-depth clip probe must not trigger validation errors"
+    );
+
+    let non_gl_info = wgpu::AdapterInfo {
+        backend: wgpu::Backend::Vulkan,
+        ..adapter_info.clone()
+    };
+    let untouched = super::resources::NormFormatCaps::NONE.with_gl_float_depth_clip_probe(
+        &device,
+        &queue,
+        &non_gl_info,
+    );
+    assert!(!untouched.avoid_depth32f);
+    assert!(!untouched.avoid_depth32f_stencil8);
+
+    // 2. Verify upload_texture downgrades 32F / 32FS8 to 24-bit fixed-point when flagged and
+    // reallocates on in-place reuse when the depth format changes.
+    let make_rt_packet = |depth_bits: i32| crate::protocol::owned::Texture {
+        width: 64,
+        height: 64,
+        format: 0, // RGBA32
+        mip_count: 1,
+        render_target: true,
+        depth_bits,
+        samples: 1,
+        layers: 1,
+        dimension: 2,
+        ..Default::default()
+    };
+
+    super::resources::set_norm_format_caps(super::resources::NormFormatCaps {
+        avoid_depth32f: false,
+        avoid_depth32f_stencil8: false,
+        ..probed_caps
+    });
+    let rt_32f = super::resources::upload_texture(&device, &queue, None, &make_rt_packet(32), 1);
+    assert_eq!(
+        rt_32f.depth_format(),
+        Some(wgpu::TextureFormat::Depth32Float)
+    );
+    let rt_32fs8 = super::resources::upload_texture(
+        &device,
+        &queue,
+        None,
+        &make_rt_packet(crate::protocol::DEPTH32_STENCIL_BITS),
+        1,
+    );
+    if device
+        .features()
+        .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+    {
+        assert_eq!(
+            rt_32fs8.depth_format(),
+            Some(wgpu::TextureFormat::Depth32FloatStencil8)
+        );
+    }
+
+    let fallback_caps = super::resources::NormFormatCaps {
+        avoid_depth32f: true,
+        avoid_depth32f_stencil8: true,
+        ..probed_caps
+    };
+    super::resources::set_norm_format_caps(fallback_caps);
+    let rt_32f_reused =
+        super::resources::upload_texture(&device, &queue, Some(rt_32f), &make_rt_packet(32), 2);
+    assert_eq!(
+        rt_32f_reused.depth_format(),
+        Some(wgpu::TextureFormat::Depth24Plus),
+        "avoid_depth32f must downgrade Depth32Float to Depth24Plus"
+    );
+    let rt_32fs8_reused = super::resources::upload_texture(
+        &device,
+        &queue,
+        Some(rt_32fs8),
+        &make_rt_packet(crate::protocol::DEPTH32_STENCIL_BITS),
+        2,
+    );
+    assert_eq!(
+        rt_32fs8_reused.depth_format(),
+        Some(wgpu::TextureFormat::Depth24PlusStencil8),
+        "avoid_depth32f_stencil8 must downgrade Depth32FloatStencil8 to Depth24PlusStencil8"
+    );
+
+    // 3. End-to-end UnityRenderer reversed-Z far-clip parity check on wgpu::Backend::Gl with
+    // GraphicsDevice::Vulkan conventions, matching the Unity 6000.0.71f1 Editor probe.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_gl_vk_far_clip_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    std::fs::write(
+        tmp_dir.join("WaterFarClip.shader"),
+        r#"Shader "Test/WaterFarClip" {
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Pass {
+        Cull Off
+        ZWrite Off
+        ZTest LEqual
+        ZClip On
+        Blend SrcAlpha OneMinusSrcAlpha
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma target 3.5
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+
+        struct appdata {
+            float4 vertex : POSITION;
+        };
+        float4 vert(appdata v) : SV_POSITION {
+            return mul(unity_MatrixVP, mul(unity_ObjectToWorld, v.vertex));
+        }
+        float4 frag() : SV_Target {
+            return float4(0.0, 1.0, 0.0, 1.0);
+        }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+
+    // Unity worldToCameraMatrix for camera at (0, 46.05, 0) looking +Z (right-handed camera
+    // space: x_cam = x, y_cam = y - 46.05, z_cam = -z). Column-major storage (`m[col*4 + row]`).
+    let to_col_major = |rows: [[f32; 4]; 4]| -> [f32; 16] {
+        let mut out = [0.0_f32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[c * 4 + r] = rows[r][c];
+            }
+        }
+        out
+    };
+    let cam_view = to_col_major([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, -46.05],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    // Standard Unity OpenGL-convention perspective projection (converted to Vulkan reversed-Z
+    // by `UnityRenderer` under `GraphicsDevice::Vulkan` conventions).
+    let make_proj = |far_clip: f32| -> [f32; 16] {
+        let fov = 65.0_f32.to_radians();
+        let f = 1.0 / (fov * 0.5).tan();
+        let n = 0.1_f32;
+        to_col_major([
+            [f, 0.0, 0.0, 0.0],
+            [0.0, f, 0.0, 0.0],
+            [
+                0.0,
+                0.0,
+                -(far_clip + n) / (far_clip - n),
+                -(2.0 * far_clip * n) / (far_clip - n),
+            ],
+            [0.0, 0.0, -1.0, 0.0],
+        ])
+    };
+    let ident = [
+        1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+
+    let resolver = Resolver::new(ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = crate::compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines: vec!["SHADER_API_MOBILE".into()],
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_graphics::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    let plane_mesh = owned::Mesh {
+        positions: vec![
+            Vector3 {
+                x: -4000.0,
+                y: -45.45,
+                z: 10.0,
+            },
+            Vector3 {
+                x: 4000.0,
+                y: -45.45,
+                z: 10.0,
+            },
+            Vector3 {
+                x: 4000.0,
+                y: -45.45,
+                z: 2800.0,
+            },
+            Vector3 {
+                x: -4000.0,
+                y: -45.45,
+                z: 2800.0,
+            },
+        ],
+        indices: vec![0, 2, 1, 0, 3, 2],
+        ..Default::default()
+    };
+    renderer.apply(Upload::UploadMesh(1, plane_mesh));
+    renderer.apply(Upload::UpdateMaterial(
+        20,
+        owned::Material {
+            shader: "Test/WaterFarClip".into(),
+            ..Default::default()
+        },
+    ));
+
+    let mut run_case = |rt_handle: u64,
+                        depth_bits: i32,
+                        far_clip: f32,
+                        caps: super::resources::NormFormatCaps|
+     -> (usize, usize, usize) {
+        super::resources::set_norm_format_caps(caps);
+        renderer.apply(Upload::UploadTexture(rt_handle, make_rt_packet(depth_bits)));
+
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: 64,
+            screen_height: 64,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: rt_handle,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 64.0, 64.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR | commands::clear::DEPTH,
+            color: [0.0, 0.0, 1.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Camera {
+            view: cam_view,
+            projection: make_proj(far_clip),
+            flags: 0,
+            clip_planes: None,
+        });
+        batch.push(Command::Draw(Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 20,
+            pass: 0,
+            model: ident,
+            color: [1.0; 4],
+            tint: DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            properties: ArenaRange::EMPTY,
+        }));
+        batch.push(Command::EndFrame);
+        renderer.execute(batch);
+
+        let px = renderer
+            .read_pixels(rt_handle, [0, 0, 64, 64], false)
+            .expect("readback");
+        let mut count = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for y in 0..64 {
+            let o = (y * 64 + 32) * 4;
+            if px[o + 1] > 200 {
+                count += 1;
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        (count, min_y, max_y)
+    };
+
+    // Match Unity 6000.0.71f1 Editor reference: far=1000 clips to 27 rows (y=0..26).
+    assert_eq!(
+        run_case(
+            20,
+            crate::protocol::DEPTH32_STENCIL_BITS,
+            1000.0,
+            fallback_caps
+        ),
+        (27, 0, 26),
+        "downgraded D32FS8 -> Depth24PlusStencil8 must clip spanning plane at far=1000"
+    );
+    assert_eq!(
+        run_case(21, 32, 1000.0, fallback_caps),
+        (27, 0, 26),
+        "downgraded D32F -> Depth24Plus must clip spanning plane at far=1000"
+    );
+    assert_eq!(
+        run_case(
+            22,
+            crate::protocol::DEPTH32_STENCIL_BITS,
+            1000.0,
+            probed_caps
+        ),
+        (27, 0, 26),
+        "conformant D32FS8 must clip spanning plane at far=1000"
+    );
+    // Negative control: extending far clip to 3000 draws the full plane up to z=2800 (30 rows).
+    assert_eq!(
+        run_case(
+            23,
+            crate::protocol::DEPTH32_STENCIL_BITS,
+            3000.0,
+            fallback_caps
+        ),
+        (30, 0, 29),
+        "control far=3000 must draw unclipped to z=2800 (30 rows, y=0..29)"
+    );
+}

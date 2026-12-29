@@ -1,4 +1,4 @@
-use super::formats::norm_format_caps;
+use super::formats::{NormFormatCaps, norm_format_caps};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SamplerKey {
@@ -344,21 +344,61 @@ pub(crate) fn depth_texture_usage(samples: u32) -> wgpu::TextureUsages {
 }
 
 pub fn depth_format(device: &wgpu::Device, bits: i32) -> wgpu::TextureFormat {
+    depth_format_with_caps(device, bits, &norm_format_caps())
+}
+
+pub fn depth_format_with_caps(
+    device: &wgpu::Device,
+    bits: i32,
+    caps: &NormFormatCaps,
+) -> wgpu::TextureFormat {
+    depth_format_for_bits(
+        device
+            .features()
+            .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8),
+        bits,
+        caps,
+    )
+}
+
+pub(crate) fn depth_format_for_bits(
+    has_depth32f_stencil8: bool,
+    bits: i32,
+    caps: &NormFormatCaps,
+) -> wgpu::TextureFormat {
     use crate::protocol::{DEPTH24_BITS, DEPTH32_STENCIL_BITS};
     match bits {
         16 => wgpu::TextureFormat::Depth16Unorm,
         DEPTH24_BITS => wgpu::TextureFormat::Depth24Plus,
-        32 => wgpu::TextureFormat::Depth32Float,
-        DEPTH32_STENCIL_BITS
-            if device
-                .features()
-                .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) =>
-        {
+        32 if !caps.avoid_depth32f => wgpu::TextureFormat::Depth32Float,
+        32 => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "32-bit float depth uses 24-bit fixed-point storage: \
+                     Depth32Float disables frustum Z-clipping on this GL driver"
+                )
+            });
+            wgpu::TextureFormat::Depth24Plus
+        }
+        DEPTH32_STENCIL_BITS if !caps.avoid_depth32f_stencil8 && has_depth32f_stencil8 => {
             wgpu::TextureFormat::Depth32FloatStencil8
         }
         DEPTH32_STENCIL_BITS => {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("32-bit depth with stencil uses 24-bit storage: this device lacks DEPTH32FLOAT_STENCIL8"));
+            WARNED.call_once(|| {
+                if caps.avoid_depth32f_stencil8 {
+                    tracing::warn!(
+                        "32-bit float depth-stencil uses 24-bit fixed-point storage: \
+                         Depth32FloatStencil8 disables frustum Z-clipping on this GL driver"
+                    );
+                } else {
+                    tracing::warn!(
+                        "32-bit depth with stencil uses 24-bit storage: \
+                         this device lacks DEPTH32FLOAT_STENCIL8"
+                    );
+                }
+            });
             wgpu::TextureFormat::Depth24PlusStencil8
         }
         _ => wgpu::TextureFormat::Depth24PlusStencil8,

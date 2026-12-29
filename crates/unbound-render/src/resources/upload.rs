@@ -3,7 +3,7 @@ use super::formats::{
     FormatFallback, format_supports_storage_binding, integer_format, norm_format_caps,
     report_fallback, screen_ordered, texture_storage,
 };
-use super::sampler::{SamplerKey, TEX2D_ARRAY, depth_format, depth_texture_usage};
+use super::sampler::{SamplerKey, TEX2D_ARRAY, depth_format_with_caps, depth_texture_usage};
 use super::texels::{f32_to_f16, metal_packed_format, norm_texels};
 use super::texture::{
     GpuTexture, NativeDepthResolve, create_sampled_view, gpu_mip_count, is_depth_only, view_usage,
@@ -194,7 +194,8 @@ pub fn upload_texture_with_packed(
             && e.screen_order == screen_order_for_storage
             && e.packed == t.packed
             && e.native_packed == native_packed
-            && e.depth_format() == (t.depth_bits != 0).then(|| depth_format(device, t.depth_bits))
+            && e.depth_format()
+                == (t.depth_bits != 0).then(|| depth_format_with_caps(device, t.depth_bits, &caps))
     });
     let mut gpu = match reuse {
         Some(mut e) => {
@@ -333,7 +334,7 @@ pub fn upload_texture_with_packed(
                     mip_level_count: if samples == 1 { mip_count } else { 1 },
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
-                    format: depth_format(device, t.depth_bits),
+                    format: depth_format_with_caps(device, t.depth_bits, &caps),
                     // Single-sample depth targets support whole-subresource depth copies
                     // (`Graphics.CopyTexture` / `CommandBuffer.CopyTexture`, tests/projects/depthrt);
                     // multisampled ones are read by the depth copy only.

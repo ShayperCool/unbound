@@ -48,6 +48,14 @@ pub struct NormFormatCaps {
     /// Bitmask of MSAA sample counts (`1 | 2 | 4 | 8`) supported across color and depth render
     /// targets on this device (`0` when device capabilities have not been queried yet).
     pub msaa_sample_mask: u8,
+    /// Set by [`Self::with_gl_float_depth_clip_probe`] when a GL/GLES driver fails clip-volume
+    /// Z-clipping on `Depth32Float` (`GL_DEPTH_COMPONENT32F`) FBO attachments, so 32-bit
+    /// depth-only targets downgrade to 24-bit fixed-point `Depth24Plus`.
+    pub avoid_depth32f: bool,
+    /// Set by [`Self::with_gl_float_depth_clip_probe`] when a GL/GLES driver fails clip-volume
+    /// Z-clipping on `Depth32FloatStencil8` (`GL_DEPTH32F_STENCIL8`) FBO attachments, so 32-bit
+    /// depth-stencil targets downgrade to 24-bit fixed-point `Depth24PlusStencil8`.
+    pub avoid_depth32f_stencil8: bool,
 }
 
 /// The formats of the integer codes, in code order ([`texture_format::integer`]).
@@ -302,6 +310,8 @@ impl NormFormatCaps {
         r16f_storage: false,
         rg16f_storage: false,
         msaa_sample_mask: 0,
+        avoid_depth32f: false,
+        avoid_depth32f_stencil8: false,
     };
 
     /// Clamps a requested MSAA sample count (rounded up to the next power of two in `[1, 8]`)
@@ -402,8 +412,297 @@ impl NormFormatCaps {
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING),
             msaa_sample_mask,
+            avoid_depth32f: false,
+            avoid_depth32f_stencil8: false,
         }
     }
+
+    /// On OpenGL / OpenGL ES (`wgpu::Backend::Gl`), runs a tiny headless render pass to verify
+    /// that floating-point depth FBO attachments (`Depth32Float`, `Depth32FloatStencil8`)
+    /// actually clip primitives outside `z ∈ [0, w]`.
+    ///
+    /// Some GLES translation layers (measured on Android Emulator OpenGL ES Translator over
+    /// macOS `4.1 Metal - 90.5`) disable clip-volume Z-clipping whenever a `GL_DEPTH_COMPONENT32F`
+    /// or `GL_DEPTH32F_STENCIL8` attachment is bound, while fixed-point `GL_DEPTH_COMPONENT24`
+    /// and `GL_DEPTH24_STENCIL8` clip cleanly. When the probe detects unclipped fragments on a
+    /// float depth format, the corresponding `avoid_depth32f*` flag is set so
+    /// [`super::depth_format_with_caps`] selects 24-bit fixed-point depth storage instead.
+    ///
+    /// Non-GL backends return `self` untouched with zero GPU work.
+    pub fn with_gl_float_depth_clip_probe(
+        mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapter_info: &wgpu::AdapterInfo,
+    ) -> Self {
+        if adapter_info.backend != wgpu::Backend::Gl {
+            return self;
+        }
+        let (clips_32f, clips_32fs8) = probe_gl_float_depth_clipping(device, queue, adapter_info);
+        self.avoid_depth32f = !clips_32f;
+        self.avoid_depth32f_stencil8 = !clips_32fs8;
+        self
+    }
+}
+
+/// Interprets the green-channel readback `[in_frustum, below_zero, above_one]` from the GL
+/// float-depth frustum-clipping probe:
+/// - `Some(true)`: positive control drew and both out-of-frustum quads (`z < 0`, `z > 1`) clipped.
+/// - `Some(false)`: positive control drew and at least one out-of-frustum quad was NOT clipped.
+/// - `None`: positive control did not draw (probe inconclusive; callers assume clipping works).
+pub(crate) fn evaluate_float_depth_clip_readback(
+    in_frustum_g: u8,
+    below_zero_g: u8,
+    above_one_g: u8,
+) -> Option<bool> {
+    if in_frustum_g < 128 {
+        return None;
+    }
+    Some(below_zero_g < 128 && above_one_g < 128)
+}
+
+fn probe_gl_float_depth_clipping(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    adapter_info: &wgpu::AdapterInfo,
+) -> (bool, bool) {
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 4;
+    const ROW_BYTES: u32 = WIDTH * 4;
+    const PROBE_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let quad = vid / 6u;
+    let corner = vid % 6u;
+    let x0 = -1.0 + f32(quad) * 0.5;
+    let x1 = x0 + 0.5;
+    var x = x0;
+    var y = -1.0;
+    if (corner == 1u || corner == 2u || corner == 4u) {
+        x = x1;
+    }
+    if (corner == 2u || corner == 4u || corner == 5u) {
+        y = 1.0;
+    }
+    var z = 0.5;
+    if (quad == 1u) {
+        z = -0.05;
+    } else if (quad == 2u) {
+        z = 1.10;
+    }
+    return vec4<f32>(x, y, z, 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("unbound gl float-depth clip probe"),
+        source: wgpu::ShaderSource::Wgsl(PROBE_WGSL.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("unbound gl float-depth clip probe layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound gl float-depth clip probe color"),
+        size: wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound gl float-depth clip probe readback"),
+        size: u64::from(ROW_BYTES * HEIGHT),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let probe_one = |depth_format: wgpu::TextureFormat| -> bool {
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unbound gl float-depth clip probe depth"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: super::sampler::depth_texture_usage(1),
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("unbound gl float-depth clip probe pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                unclipped_depth: false,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("unbound gl float-depth clip probe encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound gl float-depth clip probe pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: depth_format
+                        .has_stencil_aspect()
+                        .then_some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..18, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            color_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ROW_BYTES),
+                    rows_per_image: Some(HEIGHT),
+                },
+            },
+            wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped_ok = matches!(rx.try_recv(), Ok(Ok(())));
+        if !mapped_ok {
+            tracing::warn!(
+                "GL float-depth clip probe readback failed for {depth_format:?} on {} ({}); keeping format",
+                adapter_info.name,
+                adapter_info.driver_info
+            );
+            return true;
+        }
+        let result = {
+            let mapped = match slice.get_mapped_range() {
+                Ok(m) => m,
+                Err(_) => return true,
+            };
+            let row_offset = 2 * ROW_BYTES as usize;
+            let g0 = mapped[row_offset + 8 * 4 + 1];
+            let g1 = mapped[row_offset + 24 * 4 + 1];
+            let g2 = mapped[row_offset + 40 * 4 + 1];
+            (g0, g1, g2)
+        };
+        readback.unmap();
+
+        match evaluate_float_depth_clip_readback(result.0, result.1, result.2) {
+            Some(true) => true,
+            Some(false) => {
+                tracing::warn!(
+                    "GL driver {} ({}) disables frustum Z-clipping on {depth_format:?} \
+                     (probe green: in_frustum={}, z<0={}, z>1={}); downgrading to 24-bit fixed-point depth",
+                    adapter_info.name,
+                    adapter_info.driver_info,
+                    result.0,
+                    result.1,
+                    result.2,
+                );
+                false
+            }
+            None => {
+                tracing::warn!(
+                    "GL float-depth clip probe inconclusive for {depth_format:?} on {} ({}) \
+                     (in_frustum={}, z<0={}, z>1={}); keeping format",
+                    adapter_info.name,
+                    adapter_info.driver_info,
+                    result.0,
+                    result.1,
+                    result.2,
+                );
+                true
+            }
+        }
+    };
+
+    let clips_32f = probe_one(wgpu::TextureFormat::Depth32Float);
+    let clips_32fs8 = if device
+        .features()
+        .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+    {
+        probe_one(wgpu::TextureFormat::Depth32FloatStencil8)
+    } else {
+        true
+    };
+    (clips_32f, clips_32fs8)
 }
 
 /// The renderer's device's [`NormFormatCaps`] (none until the renderer reads them).

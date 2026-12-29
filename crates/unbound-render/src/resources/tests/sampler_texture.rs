@@ -295,3 +295,97 @@ fn nh_roughness_lut_matches_brdf3_table_shape_and_bounds() {
     // Smooth surfaces peak higher than fully rough surfaces at R.L == 1.
     assert!(at(255, 10) > at(255, 63));
 }
+
+#[test]
+fn depth_format_falls_back_to_24bit_fixed_when_float_depth_clip_broken() {
+    use crate::protocol::{DEPTH24_BITS, DEPTH32_STENCIL_BITS};
+    use wgpu::TextureFormat as F;
+
+    let normal = NormFormatCaps::NONE;
+    assert_eq!(depth_format_for_bits(true, 16, &normal), F::Depth16Unorm);
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH24_BITS, &normal),
+        F::Depth24Plus
+    );
+    assert_eq!(
+        depth_format_for_bits(true, 24, &normal),
+        F::Depth24PlusStencil8
+    );
+    assert_eq!(depth_format_for_bits(true, 32, &normal), F::Depth32Float);
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH32_STENCIL_BITS, &normal),
+        F::Depth32FloatStencil8
+    );
+    assert_eq!(
+        depth_format_for_bits(false, DEPTH32_STENCIL_BITS, &normal),
+        F::Depth24PlusStencil8
+    );
+
+    // When only Depth32Float breaks frustum Z-clipping, only depth-only 32-bit downgrades.
+    let avoid_32f = NormFormatCaps {
+        avoid_depth32f: true,
+        ..NormFormatCaps::NONE
+    };
+    assert_eq!(depth_format_for_bits(true, 32, &avoid_32f), F::Depth24Plus);
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH32_STENCIL_BITS, &avoid_32f),
+        F::Depth32FloatStencil8
+    );
+
+    // When only Depth32FloatStencil8 breaks frustum Z-clipping, only 32F+S8 downgrades.
+    let avoid_32fs8 = NormFormatCaps {
+        avoid_depth32f_stencil8: true,
+        ..NormFormatCaps::NONE
+    };
+    assert_eq!(
+        depth_format_for_bits(true, 32, &avoid_32fs8),
+        F::Depth32Float
+    );
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH32_STENCIL_BITS, &avoid_32fs8),
+        F::Depth24PlusStencil8
+    );
+
+    // When both float depth formats break Z-clipping, both downgrade to 24-bit fixed-point
+    // while keeping depth-only vs depth+stencil separation intact.
+    let avoid_both = NormFormatCaps {
+        avoid_depth32f: true,
+        avoid_depth32f_stencil8: true,
+        ..NormFormatCaps::NONE
+    };
+    assert_eq!(
+        depth_format_for_bits(true, 16, &avoid_both),
+        F::Depth16Unorm
+    );
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH24_BITS, &avoid_both),
+        F::Depth24Plus
+    );
+    assert_eq!(
+        depth_format_for_bits(true, 24, &avoid_both),
+        F::Depth24PlusStencil8
+    );
+    assert_eq!(depth_format_for_bits(true, 32, &avoid_both), F::Depth24Plus);
+    assert_eq!(
+        depth_format_for_bits(true, DEPTH32_STENCIL_BITS, &avoid_both),
+        F::Depth24PlusStencil8
+    );
+}
+
+#[test]
+fn evaluate_float_depth_clip_readback_handles_clip_leak_and_inconclusive() {
+    // Positive control drew, both out-of-frustum quads clipped.
+    assert_eq!(evaluate_float_depth_clip_readback(255, 0, 0), Some(true));
+    // Below-zero (z < 0, reversed-Z far plane) leaked through unclipped.
+    assert_eq!(evaluate_float_depth_clip_readback(255, 255, 0), Some(false));
+    // Above-one (z > 1, standard far / reversed-Z near plane) leaked through unclipped.
+    assert_eq!(evaluate_float_depth_clip_readback(255, 0, 255), Some(false));
+    // Both out-of-frustum quads leaked through unclipped.
+    assert_eq!(
+        evaluate_float_depth_clip_readback(255, 255, 255),
+        Some(false)
+    );
+    // Positive control failed to draw -> inconclusive (None), callers must not falsely downgrade.
+    assert_eq!(evaluate_float_depth_clip_readback(0, 0, 0), None);
+    assert_eq!(evaluate_float_depth_clip_readback(0, 255, 255), None);
+}

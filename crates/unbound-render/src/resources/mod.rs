@@ -32,10 +32,10 @@ pub use mesh::{
 };
 pub use sampler::{
     STORED_DEPTH, SamplerKey, TEX2D_ARRAY, compare_function, create_sampler, depth_comparison_mode,
-    depth_copy_fills_color, depth_copy_view, depth_format, filled_depth_copy,
-    float_depth_copy_format, normalized_depth_copy_format, sampler_compare_function,
-    stored_depth_reads, stored_depth_warning, uses_vulkan_strict_shadow_compare,
-    warns_stored_depth_fallback,
+    depth_copy_fills_color, depth_copy_view, depth_format, depth_format_with_caps,
+    filled_depth_copy, float_depth_copy_format, normalized_depth_copy_format,
+    sampler_compare_function, stored_depth_reads, stored_depth_warning,
+    uses_vulkan_strict_shadow_compare, warns_stored_depth_fallback,
 };
 pub use texels::{
     PACKED_565_BITS, PACKED_4444_BITS, PACKED_5551_BITS, f16_to_f32, integer_clear,
@@ -60,9 +60,9 @@ pub(crate) use texture::create_sampled_view;
 #[cfg(test)]
 use compression::{decode_blocks, packet_images, resolve_block_packet, volume_blocks};
 #[cfg(test)]
-use formats::screen_ordered;
+use formats::{evaluate_float_depth_clip_readback, screen_ordered};
 #[cfg(test)]
-use sampler::NVIDIA_VENDOR_ID;
+use sampler::{NVIDIA_VENDOR_ID, depth_format_for_bits};
 #[cfg(test)]
 use texels::f32_to_f16;
 #[cfg(test)]

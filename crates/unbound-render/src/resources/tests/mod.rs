@@ -40,6 +40,8 @@ pub(self) fn full_caps() -> NormFormatCaps {
         r16f_storage: true,
         rg16f_storage: true,
         msaa_sample_mask: 1 | 2 | 4 | 8,
+        avoid_depth32f: false,
+        avoid_depth32f_stencil8: false,
     }
 }
 

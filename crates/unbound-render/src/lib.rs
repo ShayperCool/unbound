@@ -272,6 +272,11 @@ pub fn install_unity_renderer_with_editor_slots(
         &resources.adapter,
         resources.device.features(),
         resources.device.supports_texture_view_swizzle(),
+    )
+    .with_gl_float_depth_clip_probe(
+        &resources.device,
+        &resources.queue,
+        &resources.adapter_info,
     );
     caps.msaa_sample_mask = norm_caps.msaa_sample_mask;
     resources::set_norm_format_caps(norm_caps);
