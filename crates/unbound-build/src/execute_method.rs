@@ -742,30 +742,14 @@ fn prepare_editor_build_domain(
         }),
     )?;
 
-    let mut scripts_by_asm: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let scripts_by_asm = collect_execute_method_scripts(project, &graph);
     let mut assembly_meta: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     for graph_asm in &graph.assemblies {
-        let mut entries = Vec::new();
-        let mut unity_sources = Vec::with_capacity(graph_asm.sources.len());
-        for src in &graph_asm.sources {
-            unity_sources.push(unbound_runtime::view::unity_path(project, &src.file));
-            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-            let Some(guid) = unbound_project::assetdb::read_meta_guid(&meta_path) else {
-                continue;
-            };
-            entries.push(json!({
-                "className": stem,
-                "guid": guid.to_string(),
-                "namespace": "",
-                "fileName": stem,
-            }));
-        }
-        if !entries.is_empty() {
-            scripts_by_asm.insert(graph_asm.name.clone(), entries);
-        }
+        let unity_sources: Vec<String> = graph_asm
+            .sources
+            .iter()
+            .map(|src| unbound_runtime::view::unity_path(project, &src.file))
+            .collect();
         assembly_meta.insert(
             graph_asm.name.clone(),
             json!({
@@ -1172,6 +1156,15 @@ fn builtin_resources_tables(raw_json: &str) -> serde_json::Value {
     table
 }
 
+fn collect_execute_method_scripts(
+    project: &Project,
+    graph: &unbound_project::assemblies::Graph,
+) -> BTreeMap<String, Vec<serde_json::Value>> {
+    // Share Play mode's cached `(namespace, className)` + compat GUID alias resolution so
+    // AssetBundle / SBP builds resolve same-named scripts in different namespaces identically.
+    unbound_runtime::config::scripts_by_assembly(project, graph, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,5 +1231,82 @@ mod tests {
         assert_eq!(extra["10752"]["class"].as_i64(), Some(48));
         assert_eq!(extra["10753"]["class"].as_i64(), Some(48));
         assert!(obj["default"].is_object());
+    }
+
+    #[test]
+    fn execute_method_scripts_preserve_namespaces_for_duplicate_class_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_exec_method_ns_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let asm_dir = dir.join("Assets").join("SharedAsm");
+        let ns_a = asm_dir.join("NsA");
+        let ns_b = asm_dir.join("NsB");
+        fs::create_dir_all(&ns_a).unwrap();
+        fs::create_dir_all(&ns_b).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            asm_dir.join("SharedAsm.asmdef"),
+            "{\"name\":\"SharedAsm\"}\n",
+        )
+        .unwrap();
+
+        let guid_a = "11111111111111111111111111111111";
+        let guid_b = "22222222222222222222222222222222";
+        fs::write(
+            ns_a.join("DupTarget.cs"),
+            "using UnityEngine;\nnamespace NsA { public class DupTarget : MonoBehaviour {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            ns_a.join("DupTarget.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_a}\nMonoImporter:\n"),
+        )
+        .unwrap();
+        fs::write(
+            ns_b.join("DupTarget.cs"),
+            "using UnityEngine;\nnamespace NsB { public class DupTarget : MonoBehaviour {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            ns_b.join("DupTarget.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_b}\nMonoImporter:\n"),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let graph = project
+            .script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &[])
+            .expect("build script graph");
+        let scripts = collect_execute_method_scripts(&project, &graph);
+        let entries = scripts
+            .get("SharedAsm")
+            .expect("SharedAsm entries in execute-method scripts map");
+        let find_ns = |guid: &str| {
+            entries
+                .iter()
+                .find(|e| e["guid"].as_str() == Some(guid))
+                .and_then(|e| e["namespace"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(find_ns(guid_a).as_deref(), Some("NsA"));
+        assert_eq!(find_ns(guid_b).as_deref(), Some("NsB"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -339,7 +339,7 @@ public static partial class BuildCallbacksHost
                     if (string.IsNullOrEmpty(guid)) continue;
                     string stem = Path.GetFileNameWithoutExtension(srcFile);
                     if (!string.IsNullOrEmpty(stem))
-                        assembly.Scripts.Add((stem, guid, "", stem));
+                        assembly.Scripts.Add((stem, guid, null, stem));
                 }
             }
             assemblies.Add(assembly);

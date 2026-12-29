@@ -1,6 +1,5 @@
 //! Shared Editor build-callback preparation and invocation helpers for mobile and desktop builds
 //! (`build_ios`, `build_android`, and `build_desktop`).
-use crate::pack::parse_meta_guid;
 use crate::pack::streaming::collect_additional_streaming_assets_rel;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -348,59 +347,6 @@ pub fn ensure_managed_runtime(
     Ok(slot.as_ref().expect("managed runtime initialized"))
 }
 
-fn collect_scripts_by_assembly(
-    project: &Project,
-    graph: &unbound_project::assemblies::Graph,
-) -> BTreeMap<String, Vec<serde_json::Value>> {
-    let file_aliases = project.compat_guid_aliases_by_file();
-    let mut scripts_by_asm: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
-    for graph_asm in &graph.assemblies {
-        let mut entries = Vec::new();
-        for src in &graph_asm.sources {
-            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-            let Some(guid) = fs::read_to_string(&meta_path)
-                .ok()
-                .and_then(|t| parse_meta_guid(&t))
-            else {
-                continue;
-            };
-            let class = unbound_project::script_class::read_source_text(&src.file)
-                .and_then(|text| unbound_project::script_class::script_class(&text, stem));
-            let (namespace, class_name) = match class {
-                Some((ns, name)) => (Some(ns), name),
-                None => (None, stem.to_string()),
-            };
-            let primary_guid = guid.to_string();
-            if let Some(aliases) = file_aliases
-                .get(&src.file)
-                .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
-            {
-                for alias in aliases {
-                    if alias != &primary_guid {
-                        entries.push(json!({
-                            "className": class_name,
-                            "guid": alias,
-                            "namespace": namespace,
-                            "fileName": stem,
-                        }));
-                    }
-                }
-            }
-            entries.push(json!({
-                "className": class_name,
-                "guid": primary_guid,
-                "namespace": namespace,
-                "fileName": stem,
-            }));
-        }
-        scripts_by_asm.insert(graph_asm.name.clone(), entries);
-    }
-    scripts_by_asm
-}
-
 fn collect_packages_json(project: &Project) -> Vec<serde_json::Value> {
     project
         .packages
@@ -576,7 +522,7 @@ fn prepare_editor_build_callbacks_inner(
         }),
     )?;
 
-    let scripts_by_asm = collect_scripts_by_assembly(project, &graph);
+    let scripts_by_asm = unbound_runtime::config::scripts_by_assembly(project, &graph, None);
     let packages_json = collect_packages_json(project);
     let view_dir = unbound_runtime::view::build(project).ok();
     let (native_plugins, preloaded_native_plugins) = collect_native_plugin_view_paths(project);
