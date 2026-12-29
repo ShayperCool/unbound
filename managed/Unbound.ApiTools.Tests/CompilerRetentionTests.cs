@@ -677,4 +677,97 @@ public class CompilerRetentionTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void SourceEditWithPreservedAgedMtimeAndIdenticalLengthRecompilesInSameAndFreshService()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var src = Path.Combine(root, "ValueHolder.cs");
+            var agedUtc = DateTime.UtcNow.AddMinutes(-10);
+
+            const string v1 = "public static class ValueHolder { public static int Get() => 1; }";
+            const string v2 = "public static class ValueHolder { public static int Get() => 2; }";
+            const string v3 = "public static class ValueHolder { public static int Get() => 3; }";
+            Assert.Equal(v1.Length, v2.Length);
+            Assert.Equal(v1.Length, v3.Length);
+
+            File.WriteAllText(src, v1);
+            File.SetLastWriteTimeUtc(src, agedUtc);
+
+            CompileRequest MakeReq() => new()
+            {
+                CacheDir = cacheDir,
+                LanguageVersion = "latest",
+                ProjectPath = root,
+                BclReferences = TrustedPlatformAssemblies(),
+                Assemblies =
+                {
+                    new AssemblySpec
+                    {
+                        Name = "ValueHolderAsm",
+                        Sources = { src },
+                        NoEngineReferences = true,
+                    },
+                },
+            };
+
+            // 1. Initial compile on a 10-minute-old file.
+            var service = new CompilerService();
+            var r1 = service.Compile(MakeReq());
+            Assert.Equal(1, r1.Compiled);
+            Assert.Equal(0, r1.Failed);
+            Assert.Equal(1, InvokeIntMethod(r1.Assemblies[0].Dll!, "ValueHolder", "Get"));
+
+            // Control: immutable runtime assembly vs mutable project source classification.
+            Assert.True(FileHashCache.IsImmutableArtifact(typeof(object).Assembly.Location));
+            Assert.False(FileHashCache.IsImmutableArtifact(src));
+
+            // 2. Experiment A (same CompilerService): edit bytes with identical length and exact
+            //    same 10-minute-old mtime -> MUST detect content change and compile new constant 2.
+            File.WriteAllText(src, v2);
+            File.SetLastWriteTimeUtc(src, agedUtc);
+            var r2 = service.Compile(MakeReq());
+            Assert.Equal(1, r2.Compiled);
+            Assert.Equal(0, r2.Cached);
+            Assert.Equal(0, r2.Failed);
+            Assert.Equal("compiled", r2.Assemblies[0].Status);
+            Assert.Equal(2, InvokeIntMethod(r2.Assemblies[0].Dll!, "ValueHolder", "Get"));
+
+            // Control: warm fresh service with no edit hits disk cache.
+            var rWarm = new CompilerService().Compile(MakeReq());
+            Assert.Equal(0, rWarm.Compiled);
+            Assert.Equal(1, rWarm.Cached);
+            Assert.Equal(2, InvokeIntMethod(rWarm.Assemblies[0].Dll!, "ValueHolder", "Get"));
+
+            // 3. Experiment B (fresh CompilerService sharing file-hashes-v2.bin): edit bytes with
+            //    identical length and exact same 10-minute-old mtime -> MUST compile new constant 3.
+            File.WriteAllText(src, v3);
+            File.SetLastWriteTimeUtc(src, agedUtc);
+            var r3 = new CompilerService().Compile(MakeReq());
+            Assert.Equal(1, r3.Compiled);
+            Assert.Equal(0, r3.Cached);
+            Assert.Equal(0, r3.Failed);
+            Assert.Equal("compiled", r3.Assemblies[0].Status);
+            Assert.Equal(3, InvokeIntMethod(r3.Assemblies[0].Dll!, "ValueHolder", "Get"));
+
+            // 4. Write-event invalidation clears both in-memory state and persisted hash-index entries.
+            var freshCache = FileHashCache.Load(cacheDir);
+            var hBefore = freshCache.GetHash(src);
+            freshCache.Invalidate(src);
+            freshCache.SaveIfDirty();
+            service.InvalidateFiles(new[] { src });
+            var rAfterInvalidate = service.Compile(MakeReq());
+            Assert.Equal(0, rAfterInvalidate.Failed);
+            Assert.Equal("cached", rAfterInvalidate.Assemblies[0].Status);
+            Assert.Equal(3, InvokeIntMethod(rAfterInvalidate.Assemblies[0].Dll!, "ValueHolder", "Get"));
+            Assert.Equal(hBefore, FileHashCache.Load(cacheDir).GetHash(src));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }
