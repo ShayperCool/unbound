@@ -49,10 +49,13 @@ public sealed class ILPostProcessing
     {
         if (hashCache != null)
             return hashCache.GetHash(path);
-        var (_, ticks, length, _) = FileHashCache.StatTarget(path);
-        if (_fileHashes.TryGetValue(path, out var known) && known.Item1 == ticks && known.Item2 == length) return known.Item3;
-        var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
-        _fileHashes[path] = (ticks, length, hash);
+        var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
+        if (FileHashCache.IsImmutableArtifact(resolved)
+            && _fileHashes.TryGetValue(resolved, out var known)
+            && known.Item1 == ticks && known.Item2 == length)
+            return known.Item3;
+        var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(resolved)));
+        _fileHashes[resolved] = (ticks, length, hash);
         return hash;
     }
 

@@ -57,6 +57,7 @@ public sealed partial class CompilerService
     readonly ConcurrentDictionary<string, AssemblyState> _states = new();
     readonly ILPostProcessing _ilpp = new();
     readonly ConcurrentDictionary<string, FileReference> _fileReferences = new();
+    readonly HashSet<string> _pendingHashInvalidations = new(StringComparer.Ordinal);
     readonly object _lock = new();
 
     /// <summary>Whether the most recent IL post-processing pass confirmed its collectible
@@ -337,6 +338,12 @@ public sealed partial class CompilerService
         {
             var watch = Stopwatch.StartNew();
             var hashCache = FileHashCache.Load(request.CacheDir);
+            if (_pendingHashInvalidations.Count > 0)
+            {
+                foreach (var invalidated in _pendingHashInvalidations)
+                    hashCache.Invalidate(invalidated);
+                _pendingHashInvalidations.Clear();
+            }
             var batch = new CompileBatch(request, hashCache);
             using var compileSlots = new SemaphoreSlim(MaxConcurrentCompiles, MaxConcurrentCompiles);
             int count = request.Assemblies.Count;
@@ -635,6 +642,48 @@ public sealed partial class CompilerService
             }
             _fileReferences.Clear();
             _ilpp.ReleaseMemory();
+        }
+    }
+
+    /// <summary>Invalidates in-memory source/reference caches and schedules disk hash-index
+    /// invalidation for files modified by write events.</summary>
+    public void InvalidateFiles(IEnumerable<string> paths)
+    {
+        lock (_lock)
+        {
+            var targets = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var path in paths)
+            {
+                if (string.IsNullOrEmpty(path)) continue;
+                targets.Add(path);
+                var full = Path.GetFullPath(path);
+                targets.Add(full);
+                _pendingHashInvalidations.Add(path);
+                _pendingHashInvalidations.Add(full);
+                _fileReferences.TryRemove(path, out _);
+                _fileReferences.TryRemove(full, out _);
+            }
+            if (targets.Count == 0) return;
+            foreach (var state in _states.Values)
+            {
+                lock (state)
+                {
+                    bool removedAny = false;
+                    foreach (var target in targets)
+                    {
+                        if (state.Sources.Remove(target))
+                            removedAny = true;
+                    }
+                    if (removedAny)
+                    {
+                        state.Key = null;
+                        state.GeneratorsKey = null;
+                        state.Compilation = null;
+                        state.Generated = null;
+                        state.Generators = null;
+                    }
+                }
+            }
         }
     }
 
@@ -1003,6 +1052,10 @@ public sealed partial class CompilerService
                 WriteAtomically(refDll, refStream);
                 WriteAtomically(warnings, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result.WarningList));
                 WriteAtomically(dll, peStream);
+                hashCache.Invalidate(dll);
+                hashCache.Invalidate(pdb);
+                _fileReferences.TryRemove(dll, out _);
+                _fileReferences.TryRemove(refDll, out _);
                 var refImage = refStream.ToArray();
                 var refHints = DefineSensitivityCache.ScanMetadataHintsFromStream(refStream);
                 batch.RecordPeMetadataHints(refDll, refHints);
@@ -1123,11 +1176,9 @@ public sealed partial class CompilerService
             Interlocked.Add(ref totalBytes, length);
             var stamp = (ticks, length);
             state.Sources.TryGetValue(path, out var previous);
-            if (previous != null && previous.Stamp == stamp)
-            {
-                updated[i] = (path, previous);
-                return;
-            }
+            // Always verify content bytes via the unified FileHashCache on every compilation entry
+            // instead of short-circuiting on (mtime, length), so preserved-mtime same-length edits
+            // are never missed.
             byte[]? pendingBytes = null;
             string hash;
             if (hashCache != null)
@@ -1139,17 +1190,29 @@ public sealed partial class CompilerService
                 pendingBytes = File.ReadAllBytes(resolved);
                 hash = Hash(pendingBytes);
             }
-            var tree = previous != null && previous.Hash == hash ? previous.Tree : null;
+            if (previous != null && string.Equals(previous.Hash, hash, StringComparison.Ordinal))
+            {
+                if (previous.Stamp == stamp && previous.HintsScanned)
+                {
+                    updated[i] = (path, previous);
+                    return;
+                }
+                updated[i] = (path, new SourceFile
+                {
+                    Stamp = stamp,
+                    Hash = hash,
+                    Hints = previous.HintsScanned ? previous.Hints : (pendingBytes != null ? FinalizerGuard.ScanSourceBytes(pendingBytes) : SourceScanHints.All),
+                    HintsScanned = previous.HintsScanned || pendingBytes != null,
+                    Tree = previous.Tree,
+                    PendingBytes = null,
+                });
+                return;
+            }
             SourceScanHints hints;
             bool hintsScanned;
             if (pendingBytes != null)
             {
                 hints = FinalizerGuard.ScanSourceBytes(pendingBytes);
-                hintsScanned = true;
-            }
-            else if (previous != null && previous.Hash == hash && previous.HintsScanned)
-            {
-                hints = previous.Hints;
                 hintsScanned = true;
             }
             else
@@ -1163,8 +1226,8 @@ public sealed partial class CompilerService
                 Hash = hash,
                 Hints = hints,
                 HintsScanned = hintsScanned,
-                Tree = tree,
-                PendingBytes = tree == null ? pendingBytes : null,
+                Tree = null,
+                PendingBytes = pendingBytes,
             });
         }
         if (paths.Count >= ParallelSourceFileThreshold)
@@ -1387,11 +1450,9 @@ public sealed partial class CompilerService
     {
         var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
         var stamp = (ticks, length);
-        // Guard against same-tick, same-length DLL replacements both when the file is currently
-        // within the 2-second racy filesystem mtime window AND when the cached entry was recorded
-        // while racy (even if a later lookup occurs after 2 seconds).
+        bool immutable = FileHashCache.IsImmutableArtifact(resolved);
         bool racyNow = (DateTime.UtcNow.Ticks - ticks) < TimeSpan.TicksPerSecond * 2;
-        string? contentHash = racyNow ? Hash(File.ReadAllBytes(resolved)) : null;
+        string? contentHash = (!immutable || racyNow) ? Hash(File.ReadAllBytes(resolved)) : null;
         var cached = _fileReferences.AddOrUpdate(
             path,
             p => new FileReference
@@ -1403,33 +1464,30 @@ public sealed partial class CompilerService
             },
             (p, existing) =>
             {
-                if (existing.Stamp == stamp && !existing.WasRacy && !racyNow)
+                if (immutable && existing.Stamp == stamp && !existing.WasRacy && !racyNow)
                     return existing;
-                if (existing.Stamp == stamp)
+                contentHash ??= Hash(File.ReadAllBytes(resolved));
+                if (existing.ContentHash.Length > 0 && string.Equals(existing.ContentHash, contentHash, StringComparison.Ordinal))
                 {
-                    contentHash ??= Hash(File.ReadAllBytes(resolved));
-                    if (existing.ContentHash.Length > 0 && existing.ContentHash == contentHash)
-                    {
-                        return existing.WasRacy == racyNow
-                            ? existing
-                            : new FileReference
-                            {
-                                Stamp = stamp,
-                                WasRacy = racyNow,
-                                ContentHash = contentHash,
-                                Reference = existing.Reference,
-                            };
-                    }
+                    return existing.Stamp == stamp && existing.WasRacy == racyNow
+                        ? existing
+                        : new FileReference
+                        {
+                            Stamp = stamp,
+                            WasRacy = racyNow,
+                            ContentHash = contentHash,
+                            Reference = existing.Reference,
+                        };
                 }
                 return new FileReference
                 {
                     Stamp = stamp,
                     WasRacy = racyNow,
-                    ContentHash = contentHash ?? "",
+                    ContentHash = contentHash,
                     Reference = MetadataReference.CreateFromFile(p),
                 };
             });
-        return ($"{path}:{stamp.Item1}:{stamp.Item2}", cached.Reference);
+        return ($"{path}:{cached.ContentHash}", cached.Reference);
     }
 
     static (string BaseKey, string FullKey) Keys(

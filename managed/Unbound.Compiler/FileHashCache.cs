@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -9,10 +11,12 @@ namespace Unbound.Compiler;
 /// <summary>
 /// Persistent, stamp-validated SHA-256 content-hash cache stored under the compiler cache
 /// directory (<c>file-hashes-v2.bin</c>) plus per-compile memoization of file identity strings.
-/// Entries are validated against each target file's <c>(LastWriteTimeUtc.Ticks, Length)</c>
-/// stamp (resolving symbolic links and enforcing a 2-second racy-mtime guard so same-tick edits
-/// can never serve stale digests), eliminating full-file reads and SHA-256 hashing of unchanged
-/// sources and reference assemblies on warm boots.
+///
+/// Confirmed immutable runtime artifacts (e.g. CoreCLR/BCL assemblies under the .NET runtime
+/// directory) reuse persisted digests when their <c>(LastWriteTimeUtc.Ticks, Length)</c> stamp
+/// matches outside the 2-second racy-mtime guard. Mutable project sources, references, plugins,
+/// analyzers, and additional files always verify content bytes once per compilation entry so
+/// same-length, preserved-mtime edits can never serve stale outputs.
 /// </summary>
 internal sealed class FileHashCache
 {
@@ -21,6 +25,10 @@ internal sealed class FileHashCache
     const int MaxEntries = 65536;
     const long RacyMtimeMarginTicks = TimeSpan.TicksPerSecond * 2;
     internal const string FileName = "file-hashes-v2.bin";
+
+    static readonly StringComparison s_PathComparison =
+        OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+    static readonly string[] s_ImmutableRoots = BuildImmutableRoots();
 
     readonly string? _path;
     readonly long _openedAtTicks;
@@ -37,6 +45,50 @@ internal sealed class FileHashCache
     {
         _path = path;
         _openedAtTicks = openedAtTicks ?? DateTime.UtcNow.Ticks;
+    }
+
+    static string[] BuildImmutableRoots()
+    {
+        var roots = new List<string>(2);
+        void AddRoot(string? dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                var full = Path.GetFullPath(dir);
+                if (!full.EndsWith(Path.DirectorySeparatorChar))
+                    full += Path.DirectorySeparatorChar;
+                bool exists = false;
+                for (int i = 0; i < roots.Count; i++)
+                {
+                    if (string.Equals(roots[i], full, s_PathComparison))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists)
+                    roots.Add(full);
+            }
+            catch (Exception) { }
+        }
+        AddRoot(RuntimeEnvironment.GetRuntimeDirectory());
+        AddRoot(Path.GetDirectoryName(typeof(object).Assembly.Location));
+        return roots.ToArray();
+    }
+
+    /// <summary>Returns whether <paramref name="resolvedPath"/> belongs to a confirmed immutable
+    /// runtime distribution directory (where stamp-only cache reuse is sound).</summary>
+    internal static bool IsImmutableArtifact(string resolvedPath)
+    {
+        if (string.IsNullOrEmpty(resolvedPath))
+            return false;
+        for (int i = 0; i < s_ImmutableRoots.Length; i++)
+        {
+            if (resolvedPath.StartsWith(s_ImmutableRoots[i], s_PathComparison))
+                return true;
+        }
+        return false;
     }
 
     bool IsStampSafe(long ticks) =>
@@ -116,8 +168,8 @@ internal sealed class FileHashCache
     }
 
     /// <summary>Returns the memoized content-addressed <c>path=sha256</c> identity string for this
-    /// compile run (reusing the persisted stamp-validated SHA-256 cache when unchanged so mtime-only
-    /// rewrites of identical reference, plugin, or analyzer DLLs never invalidate compilation keys).</summary>
+    /// compile run (verifying content bytes once per compile for mutable files, while allowing the
+    /// stamp-validated fast path for confirmed immutable runtime artifacts).</summary>
     internal string GetFileIdentity(string path)
     {
         return _identities.GetOrAdd(path, p =>
@@ -137,8 +189,9 @@ internal sealed class FileHashCache
         });
     }
 
-    /// <summary>Returns the SHA-256 hex digest of <paramref name="path"/>, reusing the persisted
-    /// digest when its resolved target <c>(LastWriteTimeUtc.Ticks, Length)</c> stamp matches.</summary>
+    /// <summary>Returns the SHA-256 hex digest of <paramref name="path"/>, verifying bytes on
+    /// first access in this compile run for mutable files and reusing persisted stamps for
+    /// confirmed immutable runtime artifacts.</summary>
     internal string GetHash(string path)
     {
         var (resolved, ticks, length, _) = StatTarget(path);
@@ -146,16 +199,15 @@ internal sealed class FileHashCache
     }
 
     /// <summary>Same as <see cref="GetHash(string)"/> when the caller already has the file's
-    /// target stamp (for plain non-symlink files, avoiding a duplicate stat).</summary>
+    /// resolved target stamp (avoiding a duplicate stat).</summary>
     internal string GetHashForPlainFile(string path, long ticks, long length)
     {
         return GetHashWithStamp(path, path, ticks, length, out _);
     }
 
     /// <summary>Like <see cref="GetHashForPlainFile"/>, returning the raw bytes in
-    /// <paramref name="readBytes"/> when a cache miss required reading the file from disk so cold
-    /// compiles can reuse the buffer for Roslyn parsing and source-store persistence without
-    /// re-reading the file.</summary>
+    /// <paramref name="readBytes"/> when reading the file from disk was required so compiles can
+    /// reuse the buffer for Roslyn parsing and source-store persistence without re-reading.</summary>
     internal string GetHashForPlainFile(string path, long ticks, long length, out byte[]? readBytes)
     {
         return GetHashWithStamp(path, path, ticks, length, out readBytes);
@@ -168,7 +220,8 @@ internal sealed class FileHashCache
         {
             if (_sessionHashes.TryGetValue((cacheKey, ticks, length), out var sessionHash))
                 return sessionHash;
-            if (_hashes.TryGetValue(cacheKey, out var cached)
+            if (IsImmutableArtifact(cacheKey)
+                && _hashes.TryGetValue(cacheKey, out var cached)
                 && cached.Ticks == ticks
                 && cached.Length == length
                 && IsStampSafe(cached.Ticks))
@@ -183,7 +236,19 @@ internal sealed class FileHashCache
         if (ticks != 0)
         {
             _sessionHashes[(cacheKey, ticks, length)] = hash;
-            if (_hashes.ContainsKey(cacheKey) || _hashes.Count < MaxEntries)
+            if (_hashes.TryGetValue(cacheKey, out var existing))
+            {
+                bool sameEntry = existing.Ticks == ticks
+                    && existing.Length == length
+                    && string.Equals(existing.Hash, hash, StringComparison.Ordinal);
+                bool needsStampCutoffRefresh = IsImmutableArtifact(cacheKey) && !IsStampSafe(existing.Ticks);
+                if (!sameEntry || needsStampCutoffRefresh)
+                {
+                    _hashes[cacheKey] = (ticks, length, hash);
+                    _dirty = true;
+                }
+            }
+            else if (_hashes.Count < MaxEntries)
             {
                 _hashes[cacheKey] = (ticks, length, hash);
                 _dirty = true;
@@ -192,16 +257,47 @@ internal sealed class FileHashCache
         return hash;
     }
 
+    /// <summary>Invalidates in-memory and persisted cache entries for <paramref name="path"/>
+    /// (and its resolved symlink target, if any) after an external or compiler write event.</summary>
+    internal void Invalidate(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        _identities.TryRemove(path, out _);
+        string resolved;
+        try
+        {
+            resolved = StatTarget(path).ResolvedPath;
+        }
+        catch (Exception)
+        {
+            resolved = Path.GetFullPath(path);
+        }
+        _identities.TryRemove(resolved, out _);
+        foreach (var key in _sessionHashes.Keys)
+        {
+            if (string.Equals(key.Key, path, StringComparison.Ordinal)
+                || string.Equals(key.Key, resolved, StringComparison.Ordinal))
+            {
+                _sessionHashes.TryRemove(key, out _);
+            }
+        }
+        if (_hashes.TryRemove(path, out _))
+            _dirty = true;
+        if (!string.Equals(resolved, path, StringComparison.Ordinal) && _hashes.TryRemove(resolved, out _))
+            _dirty = true;
+    }
+
     internal void RecordHash(string path, long ticks, long length, string hash)
     {
         if (ticks == 0) return;
+        Invalidate(path);
         _sessionHashes[(path, ticks, length)] = hash;
         if (!_hashes.ContainsKey(path) && _hashes.Count >= MaxEntries) return;
         if (_hashes.TryGetValue(path, out var existing)
             && existing.Ticks == ticks
             && existing.Length == length
             && existing.Hash == hash
-            && IsStampSafe(existing.Ticks))
+            && (!IsImmutableArtifact(path) || IsStampSafe(existing.Ticks)))
             return;
         _hashes[path] = (ticks, length, hash);
         _dirty = true;
