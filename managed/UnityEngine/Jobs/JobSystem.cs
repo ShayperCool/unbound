@@ -1571,15 +1571,23 @@ namespace Unbound.Runtime.Jobs
                     {
                         var rec = batch[i];
                         rec.BufferRangePatchData = IntPtr.Zero;
-                        if (rec.Transform)
+                        if (rec.Transform) transformCount++;
+                        else rec.AdditionalData = IntPtr.Zero;
+                    }
+                    if (transformCount > 0)
+                    {
+                        // Decrement s_PendingTransformJobs BEFORE ReleaseJobData so the last draining
+                        // transform job observes TransformJobsPending == false and flushes listeners.
+                        Interlocked.Add(ref s_PendingTransformJobs, -transformCount);
+                        for (int i = batch.Count - 1; i >= 0; i--)
                         {
-                            transformCount++;
+                            var rec = batch[i];
+                            if (!rec.Transform) continue;
                             if (rec.AdditionalData != IntPtr.Zero)
                                 TransformAccessArrayData.ReleaseJobData(rec.AdditionalData);
+                            rec.AdditionalData = IntPtr.Zero;
                         }
-                        rec.AdditionalData = IntPtr.Zero;
                     }
-                    if (transformCount > 0) Interlocked.Add(ref s_PendingTransformJobs, -transformCount);
 
                     // Remove any rare BeforeStart entries before publishing sync completion.
                     for (int i = 0; i < batch.Count; i++)
