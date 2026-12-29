@@ -409,8 +409,7 @@ pub fn setup_draw_table_world(count: usize) -> (RenderWorld, Vec<u32>, NativeVis
         direct_submit: 0,
         strip_slot_bits: 0,
         has_scissor: 0,
-        _pad0: [0; 5],
-        scissor: [0.0; 4],
+        ..Default::default()
     };
 
     (rw, visible_slots, params)
