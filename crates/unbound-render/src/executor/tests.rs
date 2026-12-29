@@ -3237,3 +3237,393 @@ fn with_color_space_avoids_early_srgb_retention_on_downlevel_adapters() {
     );
     assert!(renderer.resources.early_srgb_uploads.is_empty());
 }
+
+/// Regression tests for downlevel (`!VIEW_FORMATS`) edge cases:
+/// - `CopyTexture` red/blue swap between primary-sRGB textures preserves raw bytes without
+///   wgpu pipeline/attachment format mismatches.
+/// - `ResolveFramebuffer` with `NO_SRGB_WRITE` on a `screen_camera` intermediate matches the
+///   hardware view-formats result without panicking, and reuses cached `repack_textures` entries
+///   across frames (including HDR `Rgba16Float` intermediates).
+/// - `grab()` keeps Linear (`Rgba8Unorm`) render targets linear while grabbing sRGB targets as sRGB.
+/// - Sampler-only `UploadTexture` before `color_space_known` preserves `early_srgb_uploads`
+///   tracking for compressed sRGB textures and preserves `sampler_key.filter` across upgrade.
+/// - Mid-frame `Command::ColorSpace(1)` re-resolves the active `SetTarget` so an immediate clear
+///   writes to the upgraded `Rgba8UnormSrgb` attachment.
+#[test]
+fn downlevel_no_view_formats_resolve_grab_copy_and_midframe_color_space() {
+    let Some((mut ref_renderer, _gpu_lock)) = test_renderer() else {
+        return;
+    };
+    let run_no_srgb_resolve = |renderer: &mut UnityRenderer| -> (Vec<u8>, usize, usize) {
+        renderer.apply(Upload::UploadTexture(
+            52,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                layers: 1,
+                mip_count: 1,
+                format: 0,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        renderer.apply(Upload::UploadTexture(
+            53,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                layers: 1,
+                mip_count: 1,
+                format: 0,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        renderer.apply(Upload::UploadTexture(
+            54,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                layers: 1,
+                mip_count: 1,
+                format: 2, // Rgba16Float HDR intermediate
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        let frame_cmds = || {
+            vec![
+                Command::BeginFrame {
+                    screen_width: 4,
+                    screen_height: 4,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 52,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::SetTarget {
+                    color: 54,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: commands::camera::NO_SRGB_WRITE,
+                    clip_planes: None,
+                },
+                Command::ResolveFramebuffer {
+                    source: 52,
+                    destination: 53,
+                    retained: false,
+                    screen_camera: true,
+                    screen_rect: None,
+                },
+                Command::ResolveFramebuffer {
+                    source: 54,
+                    destination: 53,
+                    retained: false,
+                    screen_camera: true,
+                    screen_rect: None,
+                },
+                Command::ResolveFramebuffer {
+                    source: 52,
+                    destination: 53,
+                    retained: false,
+                    screen_camera: true,
+                    screen_rect: None,
+                },
+                Command::EndFrame,
+            ]
+        };
+        renderer.execute(frame_cmds().into());
+        let after_first = renderer.targets.repack_textures.len();
+        renderer.execute(frame_cmds().into());
+        let after_second = renderer.targets.repack_textures.len();
+        let px = renderer
+            .read_texture(53, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+            .expect("read resolved destination");
+        (px, after_first, after_second)
+    };
+
+    let (ref_px, _, _) = run_no_srgb_resolve(&mut ref_renderer);
+    drop((ref_renderer, _gpu_lock));
+
+    let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+        return;
+    };
+    renderer.set_view_formats_supported_for_test(false);
+
+    // 1. Compressed early upload + sampler-only update + mid-frame Command::ColorSpace(1).
+    renderer.apply(Upload::UploadTexture(
+        60,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: texture_format::ETC_RGB_COLOR,
+            filter_mode: 1,
+            data: vec![0u8; 8],
+            ..Default::default()
+        },
+    ));
+    // Sampler-only update before color_space_known must keep handle 60 tracked and update filter.
+    renderer.apply(Upload::UploadTexture(
+        60,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: texture_format::ETC_RGB_COLOR,
+            filter_mode: 0, // Point / Nearest
+            data: Vec::new(),
+            ..Default::default()
+        },
+    ));
+    assert!(
+        renderer.resources.early_srgb_uploads.contains_key(&60),
+        "sampler-only upload must keep early compressed sRGB texture tracked"
+    );
+
+    // First BeginFrame reveals Linear color space: handle 60 upgrades to sRGB and preserves
+    // the filter mode set by the sampler-only upload.
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    assert!(
+        renderer.resources.textures[&60].texture.format().is_srgb(),
+        "compressed texture must upgrade to sRGB on BeginFrame(color_space: 1)"
+    );
+    assert_eq!(
+        renderer.resources.textures[&60].sampler_key.filter, 0,
+        "sampler filter mode from sampler-only update must survive sRGB upgrade"
+    );
+
+    // Mid-frame Command::ColorSpace(1) after SetTarget(61) in Gamma mode must re-resolve the
+    // active target so an immediate Clear(0.5) writes to the upgraded Rgba8UnormSrgb attachment.
+    renderer.apply(Upload::UploadTexture(
+        61,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 61,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::ColorSpace(1),
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.5, 0.5, 0.5, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    assert_eq!(
+        renderer.resources.textures[&61].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    let midframe_px = renderer
+        .read_texture(61, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read RT cleared after mid-frame ColorSpace(1)");
+    assert!(
+        (midframe_px[0] as i32 - 188).abs() <= 1,
+        "mid-frame ColorSpace(1) must re-resolve active target so Clear(0.5) writes 188, got {midframe_px:?}"
+    );
+
+    // 2. ResolveFramebuffer with NO_SRGB_WRITE + HDR intermediate: exact parity & cache reuse.
+    let (novf_px, repacks_1, repacks_2) = run_no_srgb_resolve(&mut renderer);
+    assert!(
+        (novf_px[0] as i32 - ref_px[0] as i32).abs() <= 1,
+        "NO_SRGB_WRITE ResolveFramebuffer mismatch: ref={ref_px:?}, novf={novf_px:?}"
+    );
+    assert_eq!(
+        repacks_1, repacks_2,
+        "repack_textures must reuse cached sampled entries across frames on !VIEW_FORMATS"
+    );
+
+    // 3. CopyTexture red/blue swap between primary-sRGB textures preserves raw sRGB bytes.
+    renderer.gpu.conventions.bgra_copies_bytes = true;
+    renderer.apply(Upload::UploadTexture(
+        50,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            blue_first: true,
+            data: [10u8, 20, 200, 255].repeat(16),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        51,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        renderer.resources.textures[&50].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    assert_eq!(
+        renderer.resources.textures[&51].texture.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: 4,
+                screen_height: 4,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::CopyTexture {
+                source: 50,
+                source_slice: 0,
+                source_mip: 0,
+                source_rect: [0, 0, -1, -1],
+                destination: 51,
+                destination_slice: 0,
+                destination_mip: 0,
+                destination_x: 0,
+                destination_y: 0,
+            },
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+    let swapped = renderer
+        .read_texture(51, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+        .expect("read swapped sRGB copy");
+    assert_eq!(
+        swapped,
+        vec![200, 20, 10, 255],
+        "SwapRedBlueSrgb must preserve raw sRGB bytes"
+    );
+
+    // 4. grab() keeps Linear RTs as Rgba8Unorm and sRGB RTs as Rgba8UnormSrgb in Linear mode.
+    renderer.apply(Upload::UploadTexture(
+        55,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 1, // LINEAR_RGBA8
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    let linear_tex = renderer.resources.textures[&55].texture.clone();
+    let srgb_tex = renderer.resources.textures[&52].texture.clone();
+    assert_eq!(linear_tex.format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(srgb_tex.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+    let _ = renderer.grab(
+        "_TestGrabLinear",
+        Some((linear_tex, 0, 0)),
+        (4, 4),
+        false,
+        wgpu::MetalPackedFormat::None,
+    );
+    let grab_linear_handle = renderer.targets.grabs.handle(
+        "_TestGrabLinear",
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::MetalPackedFormat::None,
+        1,
+    );
+    assert_eq!(
+        renderer.resources.textures[&grab_linear_handle]
+            .texture
+            .format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    let _ = renderer.grab(
+        "_TestGrabSrgb",
+        Some((srgb_tex, 0, 0)),
+        (4, 4),
+        false,
+        wgpu::MetalPackedFormat::None,
+    );
+    let grab_srgb_handle = renderer.targets.grabs.handle(
+        "_TestGrabSrgb",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::MetalPackedFormat::None,
+        1,
+    );
+    assert_eq!(
+        renderer.resources.textures[&grab_srgb_handle]
+            .texture
+            .format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    );
+}

@@ -14,13 +14,16 @@ pub(super) struct RepackTexture {
 }
 
 impl RepackTexture {
-    pub(super) fn sample(&self, srgb: bool) -> &wgpu::TextureView {
+    /// Returns the view matching `srgb`, or `(&self.target, true)` when `!view_formats_supported`
+    /// prevents creating an alternate sRGB/UNORM view so the caller can apply a software transfer
+    /// conversion instead of panicking.
+    pub(super) fn sample_or_fallback(&self, srgb: bool) -> (&wgpu::TextureView, bool) {
         if self.texture.format().is_srgb() == srgb {
-            &self.target
+            (&self.target, false)
+        } else if let Some(alternate) = self.alternate.as_ref() {
+            (alternate, false)
         } else {
-            self.alternate
-                .as_ref()
-                .expect("sampled display format has two views")
+            (&self.target, true)
         }
     }
 }
@@ -111,6 +114,9 @@ pub(super) enum CopyKind {
     /// RGBA8 texels with red and blue traded: the stored bytes of a texture stored blue first
     /// copied into one stored red first, or back (`DeviceConventions::bgra_copies_bytes`).
     SwapRedBlue,
+    /// Same as [`Self::SwapRedBlue`], writing into `Rgba8UnormSrgb` when `!view_formats_supported`
+    /// forces sampling a primary-sRGB source so sRGB decode + encode round-trips the stored bytes.
+    SwapRedBlueSrgb,
     /// An RGBA8 target's texels as a 5-6-5, 5-5-5-1 or 4-4-4-4 target keeps them
     /// (`PACKED_TEXELS_WGSL`: the Editor's devices keep a value drawn into such a target at its
     /// channels' bits, measured by tests/projects/samplerstates Packed.*; Unbound stores RGBA8
@@ -129,7 +135,7 @@ pub(super) enum CopyKind {
 pub(super) const COPY_SAMPLE_CLASSES: usize = 4;
 
 impl CopyKind {
-    pub(super) const COUNT: usize = 20;
+    pub(super) const COUNT: usize = 21;
 
     pub(super) fn index(self) -> usize {
         self as usize
@@ -185,7 +191,9 @@ pub(super) enum FramebufferTransfer {
     LinearToDisplay,
     ResizeToDisplay,
     SrgbToTexture,
+    UnormDisplayToSrgbTexture,
     UnormToTexture,
+    SrgbDisplayToUnormTexture,
 }
 
 /// The [`ChannelCopy`] kind from `source` storage into `destination` storage: between R8 and
@@ -659,6 +667,22 @@ fn resample_display(pixel: vec2<f32>) -> vec4<f32> {
 
 // The OpenGL Core framebuffer copy expands its normalized colors and truncates them when the
 // destination is half precision (Unity 6000.0.71f1, tests/projects/textureformats screenColor).
+pub(super) const FRAMEBUFFER_SRGB_TRANSFER_WGSL: &str = r#"
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = cc / 12.92;
+    let hi = pow((cc + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, cc <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = cc * 12.92;
+    let hi = 1.055 * pow(cc, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, cc <= vec3<f32>(0.0031308));
+}
+"#;
+
 pub(super) const FRAMEBUFFER_UNORM_COPY_WGSL: &str = r#"
 fn expand_byte(byte: u32) -> f32 {
     if (byte == 0u) {
@@ -1114,7 +1138,11 @@ impl UnityRenderer {
                 entry.texture.format() == format
                     && entry.native_packed == native_packed
                     && entry.texture.size() == size
-                    && entry.alternate.is_some() == sampled
+                    && entry
+                        .texture
+                        .usage()
+                        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                        == sampled
             })
         {
             *last_frame = self.frame.frame_number;
@@ -1268,7 +1296,14 @@ impl UnityRenderer {
             FramebufferTransfer::SrgbToTexture => {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rgb, 1.0);")
             }
-            FramebufferTransfer::UnormToTexture => {
+            FramebufferTransfer::UnormDisplayToSrgbTexture => {
+                CHANNEL_COPY_WGSL.replace(
+                    "return texel;",
+                    "return vec4<f32>(srgb_to_linear(texel.rgb), 1.0);",
+                ) + FRAMEBUFFER_SRGB_TRANSFER_WGSL
+            }
+            FramebufferTransfer::UnormToTexture
+            | FramebufferTransfer::SrgbDisplayToUnormTexture => {
                 let output = match format {
                     wgpu::TextureFormat::R16Float
                     | wgpu::TextureFormat::Rg16Float
@@ -1277,14 +1312,25 @@ impl UnityRenderer {
                     }
                     _ => "rgb",
                 };
+                let encoded = if transfer == FramebufferTransfer::SrgbDisplayToUnormTexture {
+                    "linear_to_srgb(texel.rgb)"
+                } else {
+                    "clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0))"
+                };
+                let extra = if transfer == FramebufferTransfer::SrgbDisplayToUnormTexture {
+                    FRAMEBUFFER_SRGB_TRANSFER_WGSL
+                } else {
+                    ""
+                };
                 CHANNEL_COPY_WGSL.replace(
                     "return texel;",
                     &format!(
-                        "let bytes = vec3<u32>(round(clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+                        "let bytes = vec3<u32>(round({encoded} * 255.0));
                                       let rgb = vec3<f32>(expand_byte(bytes.r), expand_byte(bytes.g), expand_byte(bytes.b));
                                       return vec4<f32>({output}, 1.0);"
                     ),
                 ) + FRAMEBUFFER_UNORM_COPY_WGSL
+                    + extra
             }
         }
     }
@@ -1321,7 +1367,7 @@ impl UnityRenderer {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rg, 0.0, 1.0);")
             }
             CopyKind::Rgba8SrgbToRg8 => CHANNEL_COPY_WGSL.into(),
-            CopyKind::SwapRedBlue => {
+            CopyKind::SwapRedBlue | CopyKind::SwapRedBlueSrgb => {
                 CHANNEL_COPY_WGSL.replace("return texel;", "return texel.bgra;")
             }
             CopyKind::Packed565 | CopyKind::Packed5551 | CopyKind::Packed4444 => {
@@ -1423,7 +1469,9 @@ impl UnityRenderer {
             | CopyKind::ToMetalB5g6r5
             | CopyKind::ToMetalA1bgr5
             | CopyKind::ToMetalAbgr4 => wgpu::TextureFormat::Rg8Unorm,
-            CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            CopyKind::Rg8ToRgba8Srgb | CopyKind::SwapRedBlueSrgb => {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            }
             CopyKind::ToRgba8
             | CopyKind::AlphaToRgba8
             | CopyKind::SwapRedBlue
@@ -2585,8 +2633,8 @@ impl UnityRenderer {
         self.targets
             .grab_last_frame
             .insert(handle, self.frame.frame_number);
-        let want_primary_srgb =
-            !self.gpu.view_formats_supported && self.targets.color_space == 1 && format == 0;
+        let source_is_srgb = source.format().is_srgb();
+        let want_primary_srgb = !self.gpu.view_formats_supported && format == 0 && source_is_srgb;
         let fits = self.resources.textures.get(&handle).is_some_and(|t| {
             t.width == width
                 && t.height == height
@@ -2649,7 +2697,11 @@ impl UnityRenderer {
                 self.resources.generation,
                 packed != 0,
                 view_formats_supported,
-                self.targets.color_space == 1,
+                if view_formats_supported {
+                    self.targets.color_space == 1
+                } else {
+                    source_is_srgb
+                },
                 &mut |desc| {
                     if stored == wgpu::TextureFormat::Bgra8Unorm
                         && desc.format.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm
@@ -3211,7 +3263,18 @@ impl UnityRenderer {
                     destination_packed,
                 }),
                 None => bytes_swap
-                    .then(|| swapped_copy_kind(src.format(), dst.format()))
+                    .then(|| {
+                        swapped_copy_kind(src.format(), dst.format()).map(|kind| {
+                            if !self.gpu.view_formats_supported
+                                && src.format().is_srgb()
+                                && kind == CopyKind::SwapRedBlue
+                            {
+                                CopyKind::SwapRedBlueSrgb
+                            } else {
+                                kind
+                            }
+                        })
+                    })
                     .flatten()
                     .or(rg8_srgb_kind)
                     .or_else(|| {
@@ -3427,11 +3490,23 @@ mod tests {
                 wgpu::TextureFormat::Rgba8Unorm,
             ),
             (
+                FramebufferTransfer::UnormDisplayToSrgbTexture,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
                 FramebufferTransfer::UnormToTexture,
                 wgpu::TextureFormat::Rgba8Unorm,
             ),
             (
                 FramebufferTransfer::UnormToTexture,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            (
+                FramebufferTransfer::SrgbDisplayToUnormTexture,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
+                FramebufferTransfer::SrgbDisplayToUnormTexture,
                 wgpu::TextureFormat::Rgba16Float,
             ),
         ] {
@@ -3456,6 +3531,7 @@ mod tests {
             CopyKind::Rg8ToRgba8Srgb,
             CopyKind::Rgba8SrgbToRg8,
             CopyKind::SwapRedBlue,
+            CopyKind::SwapRedBlueSrgb,
             CopyKind::Packed565,
             CopyKind::Packed5551,
             CopyKind::Packed4444,

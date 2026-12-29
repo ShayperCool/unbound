@@ -1816,9 +1816,10 @@ impl UnityRenderer {
                                 let group =
                                     Self::channel_copy_group(&device, &layout, &channels.source);
                                 let target_format = match kind {
-                                    CopyKind::Rg8ToRgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+                                    CopyKind::Rg8ToRgba8Srgb | CopyKind::SwapRedBlueSrgb => {
+                                        wgpu::TextureFormat::Rgba8UnormSrgb
+                                    }
                                     CopyKind::Rgba8SrgbToRg8 => wgpu::TextureFormat::Rg8Unorm,
-                                    _ if !self.gpu.view_formats_supported => c.destination.format(),
                                     _ => c.destination.format().remove_srgb_suffix(),
                                 };
                                 (pipeline, group, target_format, kind.native_packed())
@@ -1846,7 +1847,7 @@ impl UnityRenderer {
                                 destination_packed,
                             } => {
                                 let repack;
-                                let view = if let Some(FramebufferDisplay {
+                                let (view, software_convert) = if let Some(FramebufferDisplay {
                                     format,
                                     resize_uniform,
                                 }) = display
@@ -1876,14 +1877,15 @@ impl UnityRenderer {
                                         resize_uniform
                                             .map(|offset| (draw_bg.as_ref().unwrap(), offset)),
                                     );
-                                    repack.sample(srgb)
+                                    repack.sample_or_fallback(srgb)
                                 } else {
-                                    &channels.source
+                                    (&channels.source, false)
                                 };
-                                let transfer = if srgb {
-                                    FramebufferTransfer::SrgbToTexture
-                                } else {
-                                    FramebufferTransfer::UnormToTexture
+                                let transfer = match (srgb, software_convert) {
+                                    (true, false) => FramebufferTransfer::SrgbToTexture,
+                                    (true, true) => FramebufferTransfer::UnormDisplayToSrgbTexture,
+                                    (false, false) => FramebufferTransfer::UnormToTexture,
+                                    (false, true) => FramebufferTransfer::SrgbDisplayToUnormTexture,
                                 };
                                 let (pipeline, group) = self.framebuffer_copy_resources(
                                     view,

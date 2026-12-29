@@ -737,6 +737,7 @@ impl UnityRenderer {
                 && existing.texture.format().is_srgb() != linear
             {
                 packet.depth_compare = existing.depth_compare;
+                packet.filter_mode = existing.sampler_key.filter;
                 self.reupload_primary_srgb_texture(handle, &packet, linear);
                 reuploaded_any = true;
             }
@@ -757,6 +758,7 @@ impl UnityRenderer {
             if let Some(mut packet) = self.resources.rt_srgb_packets.get(&handle).cloned() {
                 if let Some(existing) = self.resources.textures.get(&handle) {
                     packet.depth_compare = existing.depth_compare;
+                    packet.filter_mode = existing.sampler_key.filter;
                 }
                 self.reupload_primary_srgb_texture(handle, &packet, linear);
                 reuploaded_any = true;
@@ -2975,10 +2977,10 @@ impl UnityRenderer {
                 }
                 if !self.gpu.view_formats_supported {
                     let is_color_format =
-                        texture.format == 0 || texture_format::block_color(texture.format);
-                    if texture.render_target
+                        gpu.format == 0 || texture_format::block_color(gpu.format);
+                    if gpu.render_target
                         && texture.data.is_empty()
-                        && !texture.random_write
+                        && !gpu.random_write
                         && is_color_format
                     {
                         self.resources.early_srgb_uploads.remove(&handle);
@@ -2986,7 +2988,7 @@ impl UnityRenderer {
                             .rt_srgb_packets
                             .insert(handle, texture.clone());
                     } else if !self.targets.color_space_known
-                        && !texture.render_target
+                        && !gpu.render_target
                         && is_color_format
                     {
                         self.resources.rt_srgb_packets.remove(&handle);

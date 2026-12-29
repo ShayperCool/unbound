@@ -430,6 +430,90 @@ impl UnityRenderer {
         Some(target)
     }
 
+    /// Resolves a primary target plus any MRT `extra` attachments into one [`Target`].
+    pub(super) fn resolve_target_with_extras(
+        &mut self,
+        color: u64,
+        depth: u64,
+        mip: i32,
+        slice: i32,
+        extra: &[u64],
+    ) -> Option<Target> {
+        let mut resolved_target = self.resolve_target(color, depth, mip, slice);
+        let stand_in = self.targets.screen_stand_in;
+        if stand_in != 0 && color != stand_in && extra.contains(&stand_in) {
+            self.warn_once(WarnKey::Tag(WarnKind::StandInExtra), || {
+                "the screen camera's target is a further color of a target: it is drawn as the first color is stored (unmeasured)".into()
+            });
+        }
+        let size = resolved_target
+            .as_ref()
+            .map(|t| (t.width, t.height, t.samples));
+        if let Some((width, height, samples)) = size.filter(|_| !extra.is_empty()) {
+            let limits = self.gpu.device.limits();
+            let max_attachments = limits.max_color_attachments as usize;
+            let max_bytes = limits.max_color_attachment_bytes_per_sample;
+            let mut used_bytes = resolved_target
+                .as_ref()
+                .and_then(|t| t.format)
+                .and_then(|f| f.target_pixel_byte_cost())
+                .unwrap_or(0);
+            let mut further = Vec::new();
+            for e in extra {
+                if 1 + further.len() >= max_attachments {
+                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
+                        format!("render target {e} exceeds device max_color_attachments ({max_attachments}): not bound")
+                    });
+                    break;
+                }
+                let Some(t) = self.resolve_target(*e, commands::NO_TEXTURE, mip, slice) else {
+                    continue;
+                };
+                if t.width != width || t.height != height || t.samples != samples {
+                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
+                        format!("render target {e} differs in size or samples from the first color: not bound")
+                    });
+                    continue;
+                }
+                let (Some(color_view), Some(format)) = (t.color, t.format) else {
+                    continue;
+                };
+                let align = format.target_component_alignment().unwrap_or(1).max(1);
+                let cost = format.target_pixel_byte_cost().unwrap_or(0);
+                let next_bytes = used_bytes.next_multiple_of(align).saturating_add(cost);
+                if next_bytes > max_bytes {
+                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
+                        format!("render target {e} ({format:?}) would use {next_bytes} bytes/sample exceeding device limit {max_bytes}: not bound")
+                    });
+                    break;
+                }
+                used_bytes = next_bytes;
+                further.push(ExtraColor {
+                    color: color_view,
+                    depth_slice: t.depth_slice,
+                    resolve: t.resolve,
+                    format,
+                    alpha_one: t.alpha_one,
+                    texture: t.texture,
+                    auto_mips: t.auto_mips,
+                    defer_mips: t.defer_mips,
+                    packed: t.packed,
+                    native_packed: t.native_packed,
+                    color_bind_ms: t.color_bind_ms,
+                    color_plugin_shared: t.color_plugin_shared,
+                });
+            }
+            let fmt_key = {
+                let target = resolved_target.as_mut().unwrap();
+                target.extra = further;
+                target.refresh_cached_formats();
+                target.format_key()
+            };
+            resolved_target.as_mut().unwrap().format_id = self.intern_target_format(fmt_key);
+        }
+        resolved_target
+    }
+
     /// Whether a target command keeps the same framebuffer attachments.
     pub(super) fn same_target(
         &self,
