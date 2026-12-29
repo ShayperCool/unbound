@@ -304,6 +304,8 @@ pub struct Mixer {
     root_mixers: Vec<u64>,
     /// Monotonic epoch bumped once per top-level render/advance call so sub-blocks reuse spatialization.
     spatial_epoch: u64,
+    /// Monotonic stamp for O(1) dirty-handle deduplication during RT command drain / snapshots.
+    dirty_stamp: u64,
     /// Signal sent to each Receive or Duck Volume unit (by unit id) in the current block.
     sidechains: HashMap<String, Vec<f32>>,
     activated_mixers: HashSet<u64>,
@@ -432,6 +434,7 @@ impl Mixer {
             group_order: Vec::new(),
             root_mixers: Vec::new(),
             spatial_epoch: 1,
+            dirty_stamp: 0,
             sidechains: HashMap::new(),
             activated_mixers: HashSet::new(),
             active_roots: HashSet::new(),

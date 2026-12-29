@@ -180,7 +180,54 @@ impl Mixer {
     }
 
     pub(crate) fn drain_completed_stream_tokens(&mut self, out: &mut Vec<(u64, i32)>) {
-        out.extend(self.completed_stream_tokens.drain(..));
+        self.drain_completed_stream_tokens_bounded(out, false);
+    }
+
+    /// Drains completed stream tokens into `out`; when `bounded` is true (RT nonblocking path),
+    /// transfers at most `out.capacity() - out.len()` entries so `out` never reallocates.
+    pub(crate) fn drain_completed_stream_tokens_bounded(
+        &mut self,
+        out: &mut Vec<(u64, i32)>,
+        bounded: bool,
+    ) {
+        if !bounded {
+            out.extend(self.completed_stream_tokens.drain(..));
+            return;
+        }
+        let room = out.capacity().saturating_sub(out.len());
+        if room == 0 {
+            return;
+        }
+        let take = self.completed_stream_tokens.len().min(room);
+        out.extend(self.completed_stream_tokens.drain(..take));
+    }
+
+    /// Advances and returns a fresh non-zero stamp for O(1) per-source coalescing during RT drains
+    /// and handle snapshots, resetting source stamps on wraparound.
+    #[inline]
+    pub(crate) fn next_dirty_stamp(&mut self) -> u64 {
+        self.dirty_stamp = self.dirty_stamp.wrapping_add(1);
+        if self.dirty_stamp == 0 {
+            for source in self.sources.values_mut() {
+                source.dirty_stamp = 0;
+            }
+            self.dirty_stamp = 1;
+        }
+        self.dirty_stamp
+    }
+
+    /// Marks `handle` with `stamp` and returns `true` iff the source exists and was not already
+    /// marked with `stamp` in this batch.
+    #[inline]
+    pub(crate) fn mark_dirty_if_unseen(&mut self, handle: u64, stamp: u64) -> bool {
+        let Some(source) = self.sources.get_mut(&handle) else {
+            return false;
+        };
+        if source.dirty_stamp == stamp {
+            return false;
+        }
+        source.dirty_stamp = stamp;
+        true
     }
 
     #[inline]
@@ -208,7 +255,8 @@ impl Mixer {
     /// Snapshots only sources whose published state may have changed since the last publish into
     /// `out` under a lazy `clip_store` read, releasing `clip_store` before returning so callers
     /// never nest `PublishedState` and `ClipStore`. Returns `false` if `rt_nonblocking` is active
-    /// and `clip_store` is contended.
+    /// and either `clip_store` is contended or `out` reached its preallocated capacity (leaving
+    /// remaining sources flagged for the next quantum with zero allocation).
     pub(crate) fn snapshot_source_states_changed(
         &mut self,
         out: &mut Vec<PublishedSourceSnapshot>,
@@ -229,23 +277,32 @@ impl Mixer {
             }
             let store = store_guard.as_ref().unwrap();
             let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
-            source.state_may_have_changed = false;
-            if source
+            let changed = source
                 .last_published
                 .as_ref()
-                .is_none_or(|prev| !prev.same_as(&snap))
-            {
+                .is_none_or(|prev| !prev.same_as(&snap));
+            if changed {
+                if nonblocking && out.len() == out.capacity() {
+                    // Preserve `state_may_have_changed` / `last_published` so the next RT block
+                    // publishes the overflow without allocating here.
+                    return false;
+                }
+                source.state_may_have_changed = false;
                 source.last_published = Some(snap);
                 out.push(snap);
+            } else {
+                source.state_may_have_changed = false;
             }
         }
         true
     }
 
-    /// Snapshots only the listed `handles` into `out` under `clip_store` read. When `force_emit`
-    /// is true (e.g. after draining commands whose optimistic state was written on the control
-    /// thread), every live listed handle is emitted even if its state matches `last_published`.
-    /// Returns `false` if `rt_nonblocking` is active and `clip_store` is contended.
+    /// Snapshots only the listed `handles` into `out` under `clip_store` read, coalescing
+    /// repeated handles within the batch. When `force_emit` is true (e.g. after draining commands
+    /// whose optimistic state was written on the control thread), every live listed handle is
+    /// emitted once even if its state matches `last_published`. Returns `false` if `rt_nonblocking`
+    /// is active and either `clip_store` is contended or `out` reached its preallocated capacity
+    /// (marking remaining handles for republish on the next quantum with zero allocation).
     pub(crate) fn snapshot_source_states_for_handles(
         &mut self,
         handles: &[u64],
@@ -257,25 +314,43 @@ impl Mixer {
             return true;
         }
         let frames = self.frames;
-        let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking) else {
+        let nonblocking = self.rt_nonblocking;
+        let snap_stamp = self.next_dirty_stamp();
+        let Some(store) = read_clip_store_guard(&self.clip_store, nonblocking) else {
             return false;
         };
+        let mut overflow = false;
         for &handle in handles {
             let Some(source) = self.sources.get_mut(&handle) else {
                 continue;
             };
+            if source.dirty_stamp == snap_stamp {
+                continue;
+            }
+            source.dirty_stamp = snap_stamp;
+            if overflow {
+                source.force_republish();
+                continue;
+            }
             let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
-            source.state_may_have_changed = false;
             let changed = source
                 .last_published
                 .as_ref()
                 .is_none_or(|prev| !prev.same_as(&snap));
             if force_emit || changed {
+                if nonblocking && out.len() == out.capacity() {
+                    source.force_republish();
+                    overflow = true;
+                    continue;
+                }
+                source.state_may_have_changed = false;
                 source.last_published = Some(snap);
                 out.push(snap);
+            } else {
+                source.state_may_have_changed = false;
             }
         }
-        true
+        !overflow
     }
 
     /// Snapshots one live source handle under `clip_store.read()` and updates its cached
