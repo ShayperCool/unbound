@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-16";
+    const string FormatVersion = "unbound-compiler-17";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -143,7 +143,8 @@ public sealed partial class CompilerService
         public readonly string EngineIdentitiesBlock;
         public readonly string RuntimeEngineIdentitiesBlock;
         public readonly string RequestOptionsBlock;
-        public readonly string RequestAnalyzersBlock;
+        public readonly GeneratorSnapshot RequestAnalyzersSnapshot;
+        public readonly ConcurrentDictionary<string, CapturedAnalyzerFile?> AnalyzerFileMemo = new(StringComparer.Ordinal);
         public readonly bool RequestAnalyzersDefineIndependent;
 
         readonly ConcurrentDictionary<string, Lazy<MetadataReference>> _sharedRefs = new(StringComparer.Ordinal);
@@ -159,7 +160,6 @@ public sealed partial class CompilerService
         readonly Lazy<string> _sourcesStoreDir;
         public readonly bool HasPropertyBagGenerator;
         public readonly bool HasUxmlGenerator;
-        public readonly string[] ExistingRequestAnalyzers;
         public readonly bool IsWarmCache;
 
         public CompileBatch(CompileRequest request, FileHashCache hashCache)
@@ -185,26 +185,10 @@ public sealed partial class CompilerService
                 optSb.Append(option).Append('\n');
             RequestOptionsBlock = optSb.ToString();
 
-            var analyzerSb = new StringBuilder();
-            foreach (var analyzer in request.Analyzers)
-                analyzerSb.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
-            RequestAnalyzersBlock = analyzerSb.ToString();
-
+            RequestAnalyzersSnapshot = SourceGenerators.CaptureSnapshot(request.Analyzers, AnalyzerFileMemo);
             RequestAnalyzersDefineIndependent = DefineSensitivityCache.AreRequestAnalyzersEligible(request.Analyzers);
-            var existingAnalyzers = new List<string>(request.Analyzers.Count);
-            HashSet<string>? seenAnalyzers = request.Analyzers.Count > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
-            foreach (var analyzer in request.Analyzers)
-            {
-                if (seenAnalyzers != null && !seenAnalyzers.Add(analyzer)) continue;
-                if (!File.Exists(analyzer)) continue;
-                existingAnalyzers.Add(analyzer);
-                var fileName = Path.GetFileName(analyzer);
-                if (string.Equals(fileName, "Unity.Properties.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
-                    HasPropertyBagGenerator = true;
-                else if (string.Equals(fileName, "Unity.UIToolkit.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
-                    HasUxmlGenerator = true;
-            }
-            ExistingRequestAnalyzers = existingAnalyzers.Count == 0 ? Array.Empty<string>() : existingAnalyzers.ToArray();
+            HasPropertyBagGenerator = RequestAnalyzersSnapshot.HasPropertyBagGenerator;
+            HasUxmlGenerator = RequestAnalyzersSnapshot.HasUxmlGenerator;
 
             _bclRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
             _netStandardRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
@@ -224,12 +208,10 @@ public sealed partial class CompilerService
             foreach (var p in request.NetStandardReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
             foreach (var p in request.EngineReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
             foreach (var p in request.RuntimeEngineReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
-            foreach (var p in request.Analyzers) if (!string.IsNullOrEmpty(p)) unique.Add(p);
             foreach (var asm in request.Assemblies)
             {
                 foreach (var p in asm.Plugins) if (!string.IsNullOrEmpty(p)) unique.Add(p);
                 foreach (var a in asm.AliasedReferences) if (!string.IsNullOrEmpty(a.Path)) unique.Add(a.Path);
-                foreach (var p in asm.Analyzers) if (!string.IsNullOrEmpty(p)) unique.Add(p);
             }
             if (unique.Count == 0) return;
             if (unique.Count >= ParallelSourceFileThreshold)
@@ -741,7 +723,11 @@ public sealed partial class CompilerService
                 ? initialCmd
                 : CommandLine(spec, request, batch.CliCache, concurrentBuild: concurrentBuild);
 
-            var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.RuleSet, batch);
+            var generatorSnapshot = spec.Analyzers.Count == 0
+                ? batch.RequestAnalyzersSnapshot
+                : SourceGenerators.CaptureSnapshot(AnalyzerPaths(spec, request), batch.AnalyzerFileMemo);
+
+            var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.RuleSet, generatorSnapshot, batch);
             if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
                 && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
             {
@@ -905,7 +891,10 @@ public sealed partial class CompilerService
                 }
 
                 var generatorDiagnostics = new List<Diagnostic>();
-                compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics, allowPropBag, allowUxml, batch.ExistingRequestAnalyzers);
+                var (generatedCompilation, executedGeneratorSnapshot) = WithGenerators(
+                    state, spec, request, compilation, generatorDiagnostics,
+                    generatorSnapshot, allowPropBag, allowUxml, hashCache);
+                compilation = generatedCompilation;
                 if (request.PinPinvokeCallbacks)
                     compilation = PInvokeCallbackPinner.Apply(compilation, parseOptions);
                 using var peStream = new MemoryStream(32 * 1024);
@@ -1001,6 +990,11 @@ public sealed partial class CompilerService
                     state.Result = null;
                     result.Dll = result.Pdb = null;
                     return Done(result, "failed", watch);
+                }
+                if (!executedGeneratorSnapshot.IsConsistentWith(generatorSnapshot))
+                {
+                    throw new InvalidOperationException(
+                        $"Executed source generator snapshot ({executedGeneratorSnapshot.SnapshotHash}) does not match planned cache key snapshot ({generatorSnapshot.SnapshotHash}); refusing to write disk cache.");
                 }
                 Directory.CreateDirectory(dir);
                 StoreSources(batch.EnsureSourcesStoreDir(), sources);
@@ -1444,6 +1438,7 @@ public sealed partial class CompilerService
         List<(string Path, SourceFile File)> sources,
         AssemblyResult[] dependencies,
         string? ruleSet,
+        GeneratorSnapshot generatorSnapshot,
         CompileBatch batch)
     {
         var hashCache = batch.HashCache;
@@ -1470,16 +1465,7 @@ public sealed partial class CompilerService
             builder.Append(hashCache.GetFileIdentity(aliased.Path)).Append(":alias=").Append(aliased.Alias).Append('\n');
         foreach (var dependency in dependencies)
             builder.Append(dependency.Name).Append(':').Append(dependency.InterfaceHash).Append('\n');
-        builder.Append(batch.RequestAnalyzersBlock);
-        if (spec.Analyzers.Count > 0)
-        {
-            HashSet<string>? seen = request.Analyzers.Count > 0 ? new HashSet<string>(request.Analyzers, StringComparer.Ordinal) : null;
-            foreach (var analyzer in spec.Analyzers)
-            {
-                if (seen == null || seen.Add(analyzer))
-                    builder.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
-            }
-        }
+        builder.Append(generatorSnapshot.CacheKeyBlock);
         foreach (var file in spec.AdditionalFiles)
             builder.Append("additionalfile ").Append(hashCache.GetFileIdentity(file)).Append('\n');
         builder.Append(request.ProjectPath).Append('\n');
@@ -1564,7 +1550,8 @@ public sealed partial class CompilerService
         });
         if (missing) return null;
         var compilation = CSharpCompilation.Create(spec.Name, trees, references, commandLine.Compilation);
-        return WithGenerators(null, spec, request, compilation, new List<Diagnostic>());
+        var snapshot = SourceGenerators.CaptureSnapshot(AnalyzerPaths(spec, request));
+        return WithGenerators(null, spec, request, compilation, new List<Diagnostic>(), snapshot).Compilation;
     }
 
     /// <summary>A generator that could not load or threw: what it should have added is missing, so
@@ -1576,49 +1563,56 @@ public sealed partial class CompilerService
 
     /// <summary>The compilation with the source generators' output, as the Editor compiles it.
     /// <paramref name="state"/> keeps the driver warm; without one a fresh driver runs.</summary>
-    static CSharpCompilation WithGenerators(AssemblyState? state, AssemblySpec spec, CompileRequest request,
-        CSharpCompilation compilation, List<Diagnostic> diagnostics,
-        bool allowPropBag = true, bool allowUxml = true, string[]? existingRequestAnalyzers = null)
+    static (CSharpCompilation Compilation, GeneratorSnapshot ExecutedSnapshot) WithGenerators(
+        AssemblyState? state,
+        AssemblySpec spec,
+        CompileRequest request,
+        CSharpCompilation compilation,
+        List<Diagnostic> diagnostics,
+        GeneratorSnapshot plannedSnapshot,
+        bool allowPropBag = true,
+        bool allowUxml = true,
+        FileHashCache? hashCache = null)
     {
-        var paths = new List<string>();
-        bool canFilterBuiltins = spec.Analyzers.Count == 0 && (!allowPropBag || !allowUxml);
-        IEnumerable<string> candidatePaths;
-        if (existingRequestAnalyzers != null && spec.Analyzers.Count == 0)
-            candidatePaths = existingRequestAnalyzers;
-        else if (existingRequestAnalyzers != null)
-            candidatePaths = existingRequestAnalyzers.Concat(spec.Analyzers.Where(File.Exists)).Distinct();
-        else
-            candidatePaths = AnalyzerPaths(spec, request).Where(File.Exists);
+        if (!plannedSnapshot.HasExistingPrimary)
+            return (compilation, GeneratorSnapshot.Empty);
 
-        foreach (var path in candidatePaths)
+        var executedSnapshot = plannedSnapshot;
+        bool canFilterBuiltins = spec.Analyzers.Count == 0 && (!allowPropBag || !allowUxml);
+        if (canFilterBuiltins)
         {
-            if (canFilterBuiltins)
+            executedSnapshot = plannedSnapshot.FilterPrimary(entry =>
             {
-                var fileName = Path.GetFileName(path);
+                var fileName = Path.GetFileName(entry.FullPath);
                 if (!allowPropBag && string.Equals(fileName, "Unity.Properties.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                    return false;
                 if (!allowUxml && string.Equals(fileName, "Unity.UIToolkit.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
-                    continue;
-            }
-            paths.Add(path);
+                    return false;
+                return true;
+            });
         }
-        if (paths.Count == 0) return compilation;
+        if (!executedSnapshot.HasExistingPrimary)
+            return (compilation, GeneratorSnapshot.Empty);
+
         var options = (CSharpParseOptions?)compilation.SyntaxTrees.FirstOrDefault()?.Options
             ?? CommandLine(spec, request).Parse;
-        var key = string.Join("\n", paths) + "\n" + request.ProjectPath + SourceGenerators.AdditionalFilesKey(spec.AdditionalFiles);
+        var key = executedSnapshot.SnapshotHash + "\n" + request.ProjectPath
+            + SourceGenerators.AdditionalFilesKey(spec.AdditionalFiles, hashCache);
+
+        using var lease = SourceGenerators.Acquire(executedSnapshot);
         GeneratorDriver driver;
         if (state != null && state.Generators != null && state.GeneratorsKey == key)
             driver = state.Generators;
         else
-            driver = SourceGenerators.Driver(paths, spec.Name, request.ProjectPath, spec.AdditionalFiles, options);
-        var result = SourceGenerators.Run(ref driver, compilation, diagnostics);
+            driver = SourceGenerators.Driver(lease, spec.Name, request.ProjectPath, spec.AdditionalFiles, options);
+        var result = SourceGenerators.Run(lease, ref driver, compilation, diagnostics);
         if (state != null)
         {
             state.Generators = driver;
             state.GeneratorsKey = key;
             state.Generated = result;
         }
-        return result;
+        return (result, lease.Snapshot);
     }
 
     /// <summary>The current compilation of an assembly and the references it compiles against,
@@ -1645,7 +1639,8 @@ public sealed partial class CompilerService
             try
             {
                 var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
-                return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>()), references);
+                var snapshot = SourceGenerators.CaptureSnapshot(AnalyzerPaths(spec, request));
+                return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>(), snapshot).Compilation, references);
             }
             finally
             {

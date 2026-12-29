@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Unbound.Compiler;
 using Xunit;
 
@@ -414,6 +419,258 @@ public class CompilerRetentionTests
             nextCompile.SaveIfDirty();
             var settled = FileHashCache.Load(cacheDir);
             Assert.Equal(h2, settled.GetHash(src));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    static List<string> TrustedPlatformAssemblies() =>
+        ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
+            .Split(Path.PathSeparator)
+            .ToList();
+
+    static string EmitAssembly(string assemblyName, string source, string outputPath, IEnumerable<string>? extraRefs = null)
+    {
+        var refPaths = TrustedPlatformAssemblies()
+            .Append(typeof(Compilation).Assembly.Location)
+            .Append(typeof(CSharpCompilation).Assembly.Location);
+        if (extraRefs != null)
+            refPaths = refPaths.Concat(extraRefs);
+        var refs = refPaths.Distinct(StringComparer.Ordinal).Select(p => MetadataReference.CreateFromFile(p));
+        var compilation = CSharpCompilation.Create(
+            assemblyName,
+            new[] { CSharpSyntaxTree.ParseText(source) },
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var tmp = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var emit = compilation.Emit(tmp);
+        Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+        File.Move(tmp, outputPath, overwrite: true);
+        return outputPath;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int InvokeIntMethod(string dllPath, string typeName, string methodName)
+    {
+        var alc = new AssemblyLoadContext("CompilerRetentionTestEval", isCollectible: true);
+        try
+        {
+            using var fs = File.OpenRead(dllPath);
+            var asm = alc.LoadFromStream(fs);
+            var type = asm.GetType(typeName, throwOnError: true)!;
+            return (int)type.GetMethod(methodName)!.Invoke(null, null)!;
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
+
+    static string ConstantGeneratorSource(int value) => $$"""
+        using Microsoft.CodeAnalysis;
+
+        [Generator]
+        public sealed class ConstantValueGenerator : IIncrementalGenerator
+        {
+            public void Initialize(IncrementalGeneratorInitializationContext context)
+            {
+                context.RegisterPostInitializationOutput(ctx =>
+                    ctx.AddSource("GeneratedConstant.g.cs", "public static class GeneratedConstant { public const int Value = {{value}}; }"));
+            }
+        }
+        """;
+
+    static CompileRequest MakeGeneratorCompileRequest(string root, string cacheDir, string sourcePath, params string[] analyzers)
+    {
+        var req = new CompileRequest
+        {
+            CacheDir = cacheDir,
+            LanguageVersion = "latest",
+            ProjectPath = root,
+            BclReferences = TrustedPlatformAssemblies(),
+        };
+        var spec = new AssemblySpec
+        {
+            Name = "GenConsumer",
+            Sources = { sourcePath },
+            NoEngineReferences = true,
+        };
+        spec.Analyzers.AddRange(analyzers);
+        req.Assemblies.Add(spec);
+        return req;
+    }
+
+    [Fact]
+    public void SourceGeneratorReplacementAtSamePathDoesNotPoisonCacheAndUnloadsOldContext()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var genDll = Path.Combine(root, "Analyzers", "SamePathGen.dll");
+            var srcPath = Path.Combine(root, "Consumer.cs");
+            File.WriteAllText(srcPath, "public static class Consumer { public static int Read() => GeneratedConstant.Value; }");
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            WeakReference? RunStep1AndGetWeakContext(CompilerService svc)
+            {
+                EmitAssembly("SamePathGen", ConstantGeneratorSource(1), genDll);
+                var snap1 = SourceGenerators.CaptureSnapshot(new[] { genDll });
+                var r1 = svc.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+                Assert.Equal(0, r1.Failed);
+                Assert.Equal("compiled", r1.Assemblies[0].Status);
+                Assert.Equal(1, InvokeIntMethod(r1.Assemblies[0].Dll!, "Consumer", "Read"));
+                return SourceGenerators.TryGetContextWeakReference(snap1.SnapshotHash);
+            }
+
+            var service = new CompilerService();
+            var oldContextWeak = RunStep1AndGetWeakContext(service);
+            Assert.NotNull(oldContextWeak);
+            Assert.True(oldContextWeak!.IsAlive);
+
+            // Control: unchanged generator DLL with a source-only edit must NOT reload the generator ALC.
+            int loadsBeforeUnchanged = SourceGenerators.TotalContextLoads;
+            File.WriteAllText(srcPath, "public static class Consumer { public static int Read() => GeneratedConstant.Value + 0; }");
+            var rUnchangedGen = service.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+            Assert.Equal(0, rUnchangedGen.Failed);
+            Assert.Equal("compiled", rUnchangedGen.Assemblies[0].Status);
+            Assert.Equal(1, InvokeIntMethod(rUnchangedGen.Assemblies[0].Dll!, "Consumer", "Read"));
+            Assert.Equal(loadsBeforeUnchanged, SourceGenerators.TotalContextLoads);
+
+            // Replace the generator DLL at the exact same path to emit 2 instead of 1.
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            void RunStep2(CompilerService svc)
+            {
+                EmitAssembly("SamePathGen", ConstantGeneratorSource(2), genDll);
+                var r2 = svc.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+                Assert.Equal(0, r2.Failed);
+                Assert.Equal("compiled", r2.Assemblies[0].Status);
+                Assert.Equal(2, InvokeIntMethod(r2.Assemblies[0].Dll!, "Consumer", "Read"));
+            }
+
+            RunStep2(service);
+
+            // Fresh CompilerService simulating a second process sharing the same disk cache MUST
+            // observe 2 (disk cache key was NOT poisoned by stale generator v1).
+            var freshService = new CompilerService();
+            var rFresh = freshService.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+            Assert.Equal(0, rFresh.Failed);
+            Assert.Equal("cached", rFresh.Assemblies[0].Status);
+            Assert.Equal(2, InvokeIntMethod(rFresh.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            // The superseded v1 generator AssemblyLoadContext must be unloaded and reclaimed by GC.
+            for (int i = 0; i < 15 && oldContextWeak.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+            Assert.False(oldContextWeak.IsAlive, "Superseded generator AssemblyLoadContext must be reclaimed after replacement.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SourceGeneratorDependencyReplacementInvalidatesCacheAndReloadsFreshDependency()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var analyzerDir = Path.Combine(root, "Analyzers");
+            var depDll = Path.Combine(analyzerDir, "GenHelperDep.dll");
+            var genDll = Path.Combine(analyzerDir, "DepUsingGen.dll");
+            var srcPath = Path.Combine(root, "Consumer.cs");
+            File.WriteAllText(srcPath, "public static class Consumer { public static int Read() => GeneratedFromDep.Value; }");
+
+            EmitAssembly("GenHelperDep", "public static class GenHelper { public static int GetValue() => 11; }", depDll);
+            var genSrc = """
+                using Microsoft.CodeAnalysis;
+
+                [Generator]
+                public sealed class DepUsingGenerator : IIncrementalGenerator
+                {
+                    public void Initialize(IncrementalGeneratorInitializationContext context)
+                    {
+                        context.RegisterPostInitializationOutput(ctx =>
+                        {
+                            int v = GenHelper.GetValue();
+                            ctx.AddSource("GeneratedFromDep.g.cs", $"public static class GeneratedFromDep {{ public const int Value = {v}; }}");
+                        });
+                    }
+                }
+                """;
+            EmitAssembly("DepUsingGen", genSrc, genDll, new[] { depDll });
+
+            // Pass ONLY genDll (not depDll) to verify transitive local dependency discovery & hashing.
+            var service = new CompilerService();
+            var r1 = service.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+            Assert.Equal(0, r1.Failed);
+            Assert.Equal("compiled", r1.Assemblies[0].Status);
+            Assert.Equal(11, InvokeIntMethod(r1.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            // Replace ONLY the dependency DLL while leaving DepUsingGen.dll untouched on disk.
+            EmitAssembly("GenHelperDep", "public static class GenHelper { public static int GetValue() => 22; }", depDll);
+
+            var r2 = service.Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+            Assert.Equal(0, r2.Failed);
+            Assert.Equal("compiled", r2.Assemblies[0].Status);
+            Assert.Equal(22, InvokeIntMethod(r2.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            var fresh = new CompilerService().Compile(MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll));
+            Assert.Equal(0, fresh.Failed);
+            Assert.Equal("cached", fresh.Assemblies[0].Status);
+            Assert.Equal(22, InvokeIntMethod(fresh.Assemblies[0].Dll!, "Consumer", "Read"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SourceGeneratorsWithSameShortNameInDifferentProjectsStayIsolated()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var projA = Path.Combine(root, "ProjA");
+            var projB = Path.Combine(root, "ProjB");
+            var genA = Path.Combine(projA, "SharedShortNameGen.dll");
+            var genB = Path.Combine(projB, "SharedShortNameGen.dll");
+            var srcA = Path.Combine(projA, "Consumer.cs");
+            var srcB = Path.Combine(projB, "Consumer.cs");
+            Directory.CreateDirectory(projA);
+            Directory.CreateDirectory(projB);
+            File.WriteAllText(srcA, "public static class Consumer { public static int Read() => GeneratedConstant.Value; }");
+            File.WriteAllText(srcB, "public static class Consumer { public static int Read() => GeneratedConstant.Value; }");
+
+            EmitAssembly("SharedShortNameGen", ConstantGeneratorSource(101), genA);
+            EmitAssembly("SharedShortNameGen", ConstantGeneratorSource(202), genB);
+
+            var svcA = new CompilerService();
+            var svcB = new CompilerService();
+
+            var resA = svcA.Compile(MakeGeneratorCompileRequest(projA, Path.Combine(projA, "cache"), srcA, genA));
+            Assert.Equal(0, resA.Failed);
+            Assert.Equal(101, InvokeIntMethod(resA.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            var resB = svcB.Compile(MakeGeneratorCompileRequest(projB, Path.Combine(projB, "cache"), srcB, genB));
+            Assert.Equal(0, resB.Failed);
+            Assert.Equal(202, InvokeIntMethod(resB.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            // Recompile Project A after a source edit: must still execute Project A's generator (101).
+            File.WriteAllText(srcA, "public static class Consumer { public static int Read() => GeneratedConstant.Value + 1; }");
+            var resA2 = svcA.Compile(MakeGeneratorCompileRequest(projA, Path.Combine(projA, "cache"), srcA, genA));
+            Assert.Equal(0, resA2.Failed);
+            Assert.Equal("compiled", resA2.Assemblies[0].Status);
+            Assert.Equal(102, InvokeIntMethod(resA2.Assemblies[0].Dll!, "Consumer", "Read"));
         }
         finally
         {
