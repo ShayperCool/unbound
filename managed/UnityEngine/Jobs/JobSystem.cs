@@ -664,6 +664,7 @@ namespace Unbound.Runtime.Jobs
             return InitRentedRecord(record, name, reflection);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static JobRecord InitRentedRecord(JobRecord record, string name, JobReflection reflection)
         {
             record.Id = 0;

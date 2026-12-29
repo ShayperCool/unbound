@@ -1288,11 +1288,12 @@ namespace UnityEngine.Tests
                     for (int i = 0; i < 16; i++) handles[n + i] = handles[i % n];
 
                     long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     var combined = JobHandle.CombineDependencies(handles);
-                    sw.Stop();
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                     long allocAfter = GC.GetAllocatedBytesForCurrentThread();
                     long allocBytes = allocAfter - allocBefore;
+                    double elapsedMs = (t1 - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
                     var rec = Unbound.Runtime.Jobs.JobSystem.RecordOf(combined);
                     Assert.NotNull(rec);
@@ -1301,8 +1302,8 @@ namespace UnityEngine.Tests
                     combined.Complete();
 
                     Assert.Equal(0L, allocBytes);
-                    if (n == 256) t256Ms = sw.Elapsed.TotalMilliseconds;
-                    if (n == 8192) t8192Ms = sw.Elapsed.TotalMilliseconds;
+                    if (n == 256) t256Ms = elapsedMs;
+                    if (n == 8192) t8192Ms = elapsedMs;
                 }
                 finally
                 {
