@@ -462,9 +462,6 @@ mod app_loop {
                                 unbound_graphics::stage_profile::emit_first_frame_present(
                                     pres_us as f64 / 1000.0,
                                 );
-                                // Re-anchor frame clock after frame #1 finishes shader/pipeline
-                                // setup so frame #2 does not incur a 250ms FixedUpdate burst.
-                                self.last_frame = Instant::now();
                             } else {
                                 unbound_graphics::stage_profile::maybe_emit_burst();
                                 self.perf_window_frames += 1;

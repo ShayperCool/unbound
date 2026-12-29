@@ -576,7 +576,9 @@ namespace Unbound.IosHost
                     ApplyTouches(frame->Touches, frame->TouchCount);
                 }
 
-                double dt = deltaTime > 0.0 && deltaTime < 1.0 ? deltaTime : (1.0 / 60.0);
+                // Pass real wall-clock delta through unclamped; Time.BeginFrame clamps only
+                // Time.deltaTime to Time.maximumDeltaTime while preserving Time.unscaledDeltaTime.
+                double dt = deltaTime > 0.0 && double.IsFinite(deltaTime) ? deltaTime : (1.0 / 60.0);
                 PlayerLoopDriver.StepStandaloneFrame(dt);
 
                 SyncTargetFrameRate(Application.targetFrameRate);

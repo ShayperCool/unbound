@@ -1250,6 +1250,41 @@ public static class HashShimProbe
             }
         }
 
+        [Fact]
+        public void AndroidFrameDeltaTime_PreservesWallDeltaForUnscaledClockWhileClampingScaledClock()
+        {
+            Assert.Equal(1.5, AndroidEntry.NormalizeFrameDeltaTime(1.5f), 6);
+            Assert.Equal(4.8, AndroidEntry.NormalizeFrameDeltaTime(4.8f), 4);
+            Assert.Equal(1.0 / 60.0, AndroidEntry.NormalizeFrameDeltaTime(0f), 6);
+            Assert.Equal(1.0 / 60.0, AndroidEntry.NormalizeFrameDeltaTime(-0.5f), 6);
+            Assert.Equal(1.0 / 60.0, AndroidEntry.NormalizeFrameDeltaTime(float.NaN), 6);
+            Assert.Equal(1.0 / 60.0, AndroidEntry.NormalizeFrameDeltaTime(float.PositiveInfinity), 6);
+
+            float prevMaxDelta = Time.maximumDeltaTime;
+            float prevScale = Time.timeScale;
+            try
+            {
+                Time.ResetForPlayMode();
+                Time.maximumDeltaTime = 0.1f;
+                Time.timeScale = 1f;
+
+                // Frame 0 uses the play-start delta.
+                Time.BeginFrame(AndroidEntry.NormalizeFrameDeltaTime(1f / 60f));
+                // Frame 1 receives a long first-frame wall delta (e.g. shader compilation).
+                double realDt = AndroidEntry.NormalizeFrameDeltaTime(1.5f);
+                Time.BeginFrame(realDt);
+
+                Assert.Equal(1.5f, Time.unscaledDeltaTime, 5);
+                Assert.Equal(0.1f, Time.deltaTime, 5);
+            }
+            finally
+            {
+                Time.maximumDeltaTime = prevMaxDelta;
+                Time.timeScale = prevScale;
+                Time.ResetForPlayMode();
+            }
+        }
+
         sealed class OnValidateProbeSo : ScriptableObject
         {
             public int ValidateCount;

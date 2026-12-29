@@ -913,6 +913,9 @@ public static unsafe class AndroidEntry
         }
     }
 
+    internal static double NormalizeFrameDeltaTime(float deltaTime) =>
+        deltaTime > 0f && float.IsFinite(deltaTime) ? deltaTime : 1.0 / 60.0;
+
     [UnmanagedCallersOnly]
     public static int Tick(float deltaTime, int screenWidth, int screenHeight)
     {
@@ -924,7 +927,10 @@ public static unsafe class AndroidEntry
             int w = Math.Max(screenWidth, 1);
             int h = Math.Max(screenHeight, 1);
             SyncDisplayMetrics(w, h, force: false);
-            double dt = deltaTime > 0f && float.IsFinite(deltaTime) ? Math.Min(deltaTime, 0.25) : 1.0 / 60.0;
+            // Pass real wall-clock delta through unclamped; Time.BeginFrame clamps only the
+            // scaled game clock (Time.deltaTime) to Time.maximumDeltaTime while keeping
+            // Time.unscaledDeltaTime equal to real elapsed frame time, matching Unity 6000.0.71f1.
+            double dt = NormalizeFrameDeltaTime(deltaTime);
 
             PollAndApplyTouches(w, h, (float)dt, out float mouseX, out float mouseY, out uint mouseButtons, out int pointerKnown);
             int keyEventCount = PollKeyEvents();

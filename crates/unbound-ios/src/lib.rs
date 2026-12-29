@@ -248,7 +248,7 @@ pub extern "C" fn unbound_ios_render_frame() -> i32 {
             .last_frame_at
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .unwrap_or(1.0 / 60.0)
-            .clamp(1.0 / 240.0, 0.25);
+            .max(1.0 / 240.0);
         state.last_frame_at = Some(now);
         (state.paused, dt)
     };
@@ -281,9 +281,6 @@ pub extern "C" fn unbound_ios_render_frame() -> i32 {
                 start.elapsed().as_secs_f64() * 1000.0,
             );
         }
-        // Re-anchor the frame clock after frame #1 finishes so initial shader compilation or
-        // boot work does not hand frame #2 a 250ms delta and trigger a FixedUpdate catch-up burst.
-        state.last_frame_at = Some(Instant::now());
     } else {
         unbound_graphics::stage_profile::maybe_emit_burst();
     }
