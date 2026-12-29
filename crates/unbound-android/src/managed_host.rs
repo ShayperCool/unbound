@@ -28,22 +28,46 @@ pub struct NativeBuffer {
 }
 
 impl NativeBuffer {
-    pub fn from_vec(mut v: Vec<u8>) -> Self {
-        v.shrink_to_fit();
-        let len = v.len() as i64;
-        let ptr = v.as_mut_ptr();
-        std::mem::forget(v);
-        Self {
-            data: ptr,
-            length: len,
-        }
-    }
-
-    pub fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self {
             data: std::ptr::null_mut(),
             length: 0,
         }
+    }
+
+    /// Transfers ownership of a `Box<[u8]>` across the C ABI. Empty slices normalize to
+    /// [`Self::empty`] (`(null, 0)`), matching the iOS and Desktop FFI contract.
+    pub fn from_boxed_slice(boxed: Box<[u8]>) -> Self {
+        if boxed.is_empty() {
+            return Self::empty();
+        }
+        let length = i64::try_from(boxed.len()).expect("NativeBuffer length exceeds i64::MAX");
+        let data = Box::into_raw(boxed) as *mut u8;
+        Self { data, length }
+    }
+
+    /// Converts a `Vec<u8>` into an exact-capacity `Box<[u8]>` owned across the C ABI.
+    /// Using `Vec::into_boxed_slice` guarantees exact allocation layout (`cap == len`) on drop,
+    /// avoiding UB if `Vec::shrink_to_fit` leaves spare capacity.
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        if v.is_empty() {
+            return Self::empty();
+        }
+        Self::from_boxed_slice(v.into_boxed_slice())
+    }
+
+    /// Reconstructs the owned `Box<[u8]>` allocation if non-empty.
+    ///
+    /// # Safety
+    /// `self` must be empty (`data.is_null() || length <= 0`) or have been returned by
+    /// [`Self::from_vec`] / [`Self::from_boxed_slice`] and reclaimed at most once.
+    pub unsafe fn into_boxed_slice(self) -> Option<Box<[u8]>> {
+        if self.data.is_null() || self.length <= 0 {
+            return None;
+        }
+        let slice = std::ptr::slice_from_raw_parts_mut(self.data, self.length as usize);
+        // SAFETY: Caller guarantees `self` originated from `Box::<[u8]>::into_raw` with exact length.
+        Some(unsafe { Box::from_raw(slice) })
     }
 }
 
@@ -1281,12 +1305,14 @@ pub unsafe extern "C" fn unbound_android_log(level: i32, text: *const u8, length
     }
 }
 
+/// Frees a [`NativeBuffer`] previously returned by `unbound_android_*` FFI entry points.
+///
+/// # Safety
+/// `buf` must be empty or have been returned by this library and freed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
-    if !buf.data.is_null() && buf.length > 0 {
-        let len = buf.length as usize;
-        unsafe { drop(Vec::from_raw_parts(buf.data, len, len)) };
-    }
+    // SAFETY: Caller guarantees `buf` is empty or originated from `NativeBuffer::from_vec`/`from_boxed_slice`.
+    let _ = unsafe { buf.into_boxed_slice() };
 }
 
 pub(crate) fn resolve_packed_asset_file_by_guid(guid: &str) -> Option<PathBuf> {
@@ -8681,5 +8707,120 @@ no colon here
 
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_buffer_boxed_slice_handles_spare_capacity_empty_error_paths_and_layout() {
+        // C-ABI layout and alignment assertions matching `Unbound.Runtime.NativeBuffer`.
+        let expected_len_offset = std::mem::size_of::<*mut u8>().max(std::mem::align_of::<i64>());
+        assert_eq!(std::mem::offset_of!(NativeBuffer, data), 0);
+        assert_eq!(
+            std::mem::offset_of!(NativeBuffer, length),
+            expected_len_offset
+        );
+        assert_eq!(
+            std::mem::align_of::<NativeBuffer>(),
+            std::mem::align_of::<*mut u8>().max(std::mem::align_of::<i64>())
+        );
+        assert_eq!(
+            std::mem::size_of::<NativeBuffer>(),
+            expected_len_offset + std::mem::size_of::<i64>()
+        );
+
+        // Empty buffers (including a Vec with large spare capacity) normalize to `(null, 0)`.
+        let empty_default = NativeBuffer::empty();
+        assert!(empty_default.data.is_null());
+        assert_eq!(empty_default.length, 0);
+        unsafe { unbound_android_free_buffer(empty_default) };
+
+        let empty_spare = NativeBuffer::from_vec(Vec::with_capacity(4096));
+        assert!(empty_spare.data.is_null());
+        assert_eq!(empty_spare.length, 0);
+        unsafe { unbound_android_free_buffer(empty_spare) };
+
+        let empty_boxed = NativeBuffer::from_boxed_slice(Vec::<u8>::new().into_boxed_slice());
+        assert!(empty_boxed.data.is_null());
+        assert_eq!(empty_boxed.length, 0);
+        unsafe { unbound_android_free_buffer(empty_boxed) };
+
+        // Defensive no-ops for null / negative-length / zero-length inputs.
+        unsafe {
+            unbound_android_free_buffer(NativeBuffer {
+                data: std::ptr::null_mut(),
+                length: 64,
+            });
+            unbound_android_free_buffer(NativeBuffer {
+                data: std::ptr::dangling_mut(),
+                length: 0,
+            });
+            unbound_android_free_buffer(NativeBuffer {
+                data: std::ptr::dangling_mut(),
+                length: -1,
+            });
+        }
+
+        // Non-empty Vec with huge excess spare capacity must convert to exact `Box<[u8]>`.
+        let mut spare = Vec::with_capacity(4096);
+        spare.extend_from_slice(b"android-ffi-ok");
+        assert!(spare.capacity() >= 4096);
+        let buf = NativeBuffer::from_vec(spare);
+        assert!(!buf.data.is_null());
+        assert_eq!(buf.length, 14);
+        let recovered = unsafe { buf.into_boxed_slice() }.expect("non-empty boxed slice");
+        assert_eq!(&*recovered, b"android-ffi-ok");
+
+        // Repeated alloc/free cycles across varying payload lengths with excess spare capacity.
+        for cycle in 0..64usize {
+            for &len in &[0usize, 1, 7, 13, 64, 257, 1024, 4096] {
+                let mut v = Vec::with_capacity(len + 4096);
+                for i in 0..len {
+                    v.push(((i + cycle) & 0xFF) as u8);
+                }
+                let nb = NativeBuffer::from_vec(v);
+                if len == 0 {
+                    assert!(nb.data.is_null());
+                    assert_eq!(nb.length, 0);
+                } else {
+                    assert!(!nb.data.is_null());
+                    assert_eq!(nb.length as usize, len);
+                    let slice = unsafe { std::slice::from_raw_parts(nb.data, nb.length as usize) };
+                    assert_eq!(slice[0], (cycle & 0xFF) as u8);
+                    assert_eq!(slice[len - 1], ((len - 1 + cycle) & 0xFF) as u8);
+                }
+                unsafe { unbound_android_free_buffer(nb) };
+            }
+        }
+
+        // Error paths through FFI produce valid `NativeBuffer` payloads freed via `unbound_android_free_buffer`.
+        let mut err_buf = NativeBuffer::empty();
+        let rc_empty =
+            unsafe { unbound_android_call(std::ptr::null(), 0, std::ptr::null(), 0, &mut err_buf) };
+        assert_ne!(rc_empty, 0);
+        if !err_buf.data.is_null() && err_buf.length > 0 {
+            let msg = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(
+                    err_buf.data,
+                    err_buf.length as usize,
+                ))
+            };
+            assert!(msg.is_ok_and(|s| !s.is_empty()));
+            unsafe { unbound_android_free_buffer(err_buf) };
+        }
+
+        let unknown = b"nonexistent-method-xyz";
+        let mut unknown_buf = NativeBuffer::empty();
+        let rc_unknown = unsafe {
+            unbound_android_call(
+                unknown.as_ptr(),
+                unknown.len() as i32,
+                b"{}".as_ptr(),
+                2,
+                &mut unknown_buf,
+            )
+        };
+        assert_ne!(rc_unknown, 0);
+        assert!(!unknown_buf.data.is_null());
+        assert!(unknown_buf.length > 0);
+        unsafe { unbound_android_free_buffer(unknown_buf) };
     }
 }
