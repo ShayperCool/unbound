@@ -3350,11 +3350,11 @@ fn bake_desktop_yaml_documents_inner(
     let loader = build_umesh_document_loader(Arc::new(by_guid));
 
     enum UdocPayloadSource {
-        CacheHit {
-            cache_file: PathBuf,
-            payload_offset: u64,
-        },
-        Fresh(Vec<u8>),
+        /// Destination in `BundleSyncSession` is already up to date for `input_key`; retain it
+        /// without reading the cache payload bytes.
+        RetainExisting,
+        /// Freshly baked or integrity-verified cached `.udoc` payload bytes.
+        Bytes(Vec<u8>),
     }
 
     struct BakedSceneResult {
@@ -3439,6 +3439,7 @@ fn bake_desktop_yaml_documents_inner(
         .collect();
 
     // 1. Pre-flatten scenes while all `.prefab` YAML sources are still present.
+    let sync_ref = sync.as_deref();
     let mut scene_phase1: Vec<DesktopScenePhase1> = scene_sources
         .into_par_iter()
         .zip(scene_guids.into_par_iter())
@@ -3456,20 +3457,35 @@ fn bake_desktop_yaml_documents_inner(
                 && let Some(combined_key) =
                     validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes)
             {
-                cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                 if header.is_empty_skip || header.is_lighting_skip {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                     return DesktopScenePhase1::Done(None);
                 }
-                return DesktopScenePhase1::Done(Some(BakedSceneResult {
-                    idx,
-                    old_pack,
-                    new_pack,
-                    input_key: Some(combined_key),
-                    payload: UdocPayloadSource::CacheHit {
-                        cache_file: cache_file.clone(),
-                        payload_offset,
-                    },
-                }));
+                let new_file = data_dir.join(&new_pack);
+                if sync_ref.is_some_and(|s| {
+                    s.is_dest_up_to_date_for_input_key(&new_file, &combined_key, false)
+                }) {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                    return DesktopScenePhase1::Done(Some(BakedSceneResult {
+                        idx,
+                        old_pack,
+                        new_pack,
+                        input_key: Some(combined_key),
+                        payload: UdocPayloadSource::RetainExisting,
+                    }));
+                }
+                if let Some(verified_bytes) =
+                    read_udoc_cache_payload(cache_file, payload_offset, &header)
+                {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                    return DesktopScenePhase1::Done(Some(BakedSceneResult {
+                        idx,
+                        old_pack,
+                        new_pack,
+                        input_key: Some(combined_key),
+                        payload: UdocPayloadSource::Bytes(verified_bytes),
+                    }));
+                }
             }
 
             let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
@@ -3481,16 +3497,8 @@ fn bake_desktop_yaml_documents_inner(
                 } => (docs, dep_guids, deps_tracked),
                 DocumentLoadOutcome::EmptyTracked { dep_guids } => {
                     if let Some((_, ref cache_file)) = cache_info {
-                        let header = UdocCacheHeader {
-                            format_version: DESKTOP_UDOC_CACHE_VERSION,
-                            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                            is_lighting_skip: false,
-                            is_empty_skip: true,
-                            prefab_root_id: 0,
-                            prefab_root_name: None,
-                            deps: build_sorted_deps(&dep_guids),
-                        };
+                        let header =
+                            UdocCacheHeader::for_skip(false, true, build_sorted_deps(&dep_guids));
                         if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
                             let _ = write_bytes_atomic(cache_file, &entry);
                         }
@@ -3554,22 +3562,39 @@ fn bake_desktop_yaml_documents_inner(
                 && let Some(combined_key) =
                     validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes)
             {
-                cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                 if header.is_empty_skip || header.is_lighting_skip {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                     return DesktopAssetPhase1::Done(None);
                 }
-                return DesktopAssetPhase1::Done(Some(BakedAssetResult {
-                    idx,
-                    old_pack,
-                    new_pack,
-                    input_key: Some(combined_key),
-                    payload: UdocPayloadSource::CacheHit {
-                        cache_file: cache_file.clone(),
-                        payload_offset,
-                    },
-                    prefab_root_id: header.prefab_root_id,
-                    prefab_root_name: header.prefab_root_name,
-                }));
+                let new_file = data_dir.join(&new_pack);
+                if sync_ref.is_some_and(|s| {
+                    s.is_dest_up_to_date_for_input_key(&new_file, &combined_key, false)
+                }) {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                    return DesktopAssetPhase1::Done(Some(BakedAssetResult {
+                        idx,
+                        old_pack,
+                        new_pack,
+                        input_key: Some(combined_key),
+                        payload: UdocPayloadSource::RetainExisting,
+                        prefab_root_id: header.prefab_root_id,
+                        prefab_root_name: header.prefab_root_name,
+                    }));
+                }
+                if let Some(verified_bytes) =
+                    read_udoc_cache_payload(cache_file, payload_offset, &header)
+                {
+                    cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                    return DesktopAssetPhase1::Done(Some(BakedAssetResult {
+                        idx,
+                        old_pack,
+                        new_pack,
+                        input_key: Some(combined_key),
+                        payload: UdocPayloadSource::Bytes(verified_bytes),
+                        prefab_root_id: header.prefab_root_id,
+                        prefab_root_name: header.prefab_root_name,
+                    }));
+                }
             }
 
             // Fast-path binary SerializedFile or YAML lighting `.asset` files (e.g.
@@ -3589,16 +3614,7 @@ fn bake_desktop_yaml_documents_inner(
                 .is_some()
             {
                 if let Some((_, ref cache_file)) = cache_info {
-                    let header = UdocCacheHeader {
-                        format_version: DESKTOP_UDOC_CACHE_VERSION,
-                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                        is_lighting_skip: true,
-                        is_empty_skip: false,
-                        prefab_root_id: 0,
-                        prefab_root_name: None,
-                        deps: Vec::new(),
-                    };
+                    let header = UdocCacheHeader::for_skip(true, false, Vec::new());
                     if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
                         let _ = write_bytes_atomic(cache_file, &entry);
                     }
@@ -3615,16 +3631,8 @@ fn bake_desktop_yaml_documents_inner(
                 } => (docs, dep_guids, deps_tracked),
                 DocumentLoadOutcome::EmptyTracked { dep_guids } => {
                     if let Some((_, ref cache_file)) = cache_info {
-                        let header = UdocCacheHeader {
-                            format_version: DESKTOP_UDOC_CACHE_VERSION,
-                            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                            is_lighting_skip: false,
-                            is_empty_skip: true,
-                            prefab_root_id: 0,
-                            prefab_root_name: None,
-                            deps: build_sorted_deps(&dep_guids),
-                        };
+                        let header =
+                            UdocCacheHeader::for_skip(false, true, build_sorted_deps(&dep_guids));
                         if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
                             let _ = write_bytes_atomic(cache_file, &entry);
                         }
@@ -3638,16 +3646,8 @@ fn bake_desktop_yaml_documents_inner(
             // `lighting-data` native RPC parses them directly.
             if is_lighting_or_probes_doc(&docs) {
                 if deps_tracked && let Some((_, ref cache_file)) = cache_info {
-                    let header = UdocCacheHeader {
-                        format_version: DESKTOP_UDOC_CACHE_VERSION,
-                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                        is_lighting_skip: true,
-                        is_empty_skip: false,
-                        prefab_root_id: 0,
-                        prefab_root_name: None,
-                        deps: build_sorted_deps(&dep_guids),
-                    };
+                    let header =
+                        UdocCacheHeader::for_skip(true, false, build_sorted_deps(&dep_guids));
                     if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
                         let _ = write_bytes_atomic(cache_file, &entry);
                     }
@@ -3724,16 +3724,12 @@ fn bake_desktop_yaml_documents_inner(
                 let input_key = if p.deps_tracked
                     && let Some((ref src_key, ref cache_file)) = p.cache_info
                 {
-                    let header = UdocCacheHeader {
-                        format_version: DESKTOP_UDOC_CACHE_VERSION,
-                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                        is_lighting_skip: false,
-                        is_empty_skip: false,
-                        prefab_root_id: 0,
-                        prefab_root_name: None,
-                        deps: build_sorted_deps(&p.dep_guids),
-                    };
+                    let header = UdocCacheHeader::for_payload(
+                        0,
+                        None,
+                        build_sorted_deps(&p.dep_guids),
+                        &encoded,
+                    );
                     let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
                     if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
                         let _ = write_bytes_atomic(cache_file, &entry);
@@ -3747,7 +3743,7 @@ fn bake_desktop_yaml_documents_inner(
                     old_pack: p.old_pack,
                     new_pack: p.new_pack,
                     input_key,
-                    payload: UdocPayloadSource::Fresh(encoded),
+                    payload: UdocPayloadSource::Bytes(encoded),
                 })
             }
         })
@@ -3770,16 +3766,12 @@ fn bake_desktop_yaml_documents_inner(
                 let input_key = if p.deps_tracked
                     && let Some((ref src_key, ref cache_file)) = p.cache_info
                 {
-                    let header = UdocCacheHeader {
-                        format_version: DESKTOP_UDOC_CACHE_VERSION,
-                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                        is_lighting_skip: false,
-                        is_empty_skip: false,
+                    let header = UdocCacheHeader::for_payload(
                         prefab_root_id,
-                        prefab_root_name: prefab_root_name.clone(),
-                        deps: build_sorted_deps(&p.dep_guids),
-                    };
+                        prefab_root_name.clone(),
+                        build_sorted_deps(&p.dep_guids),
+                        &encoded,
+                    );
                     let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
                     if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
                         let _ = write_bytes_atomic(cache_file, &entry);
@@ -3793,7 +3785,7 @@ fn bake_desktop_yaml_documents_inner(
                     old_pack: p.old_pack,
                     new_pack: p.new_pack,
                     input_key,
-                    payload: UdocPayloadSource::Fresh(encoded),
+                    payload: UdocPayloadSource::Bytes(encoded),
                     prefab_root_id,
                     prefab_root_name,
                 })
@@ -3805,28 +3797,15 @@ fn bake_desktop_yaml_documents_inner(
     for item in scene_results.into_iter().flatten() {
         let new_file = data_dir.join(&item.new_pack);
         if let Some(ref mut s) = sync {
-            if let Some(ref key) = item.input_key
-                && s.is_dest_up_to_date_for_input_key(&new_file, key, false)
-            {
-                s.retain_unchanged(&new_file)?;
-            } else {
-                let bytes = match item.payload {
-                    UdocPayloadSource::Fresh(b) => b,
-                    UdocPayloadSource::CacheHit {
-                        cache_file,
-                        payload_offset,
-                    } => read_udoc_cache_payload(&cache_file, payload_offset)?,
-                };
-                s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+            match item.payload {
+                UdocPayloadSource::RetainExisting => {
+                    s.retain_unchanged(&new_file)?;
+                }
+                UdocPayloadSource::Bytes(bytes) => {
+                    s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+                }
             }
-        } else {
-            let bytes = match item.payload {
-                UdocPayloadSource::Fresh(b) => b,
-                UdocPayloadSource::CacheHit {
-                    cache_file,
-                    payload_offset,
-                } => read_udoc_cache_payload(&cache_file, payload_offset)?,
-            };
+        } else if let UdocPayloadSource::Bytes(bytes) = item.payload {
             if let Some(parent) = new_file.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -3841,28 +3820,15 @@ fn bake_desktop_yaml_documents_inner(
     for item in asset_results.into_iter().flatten() {
         let new_file = data_dir.join(&item.new_pack);
         if let Some(ref mut s) = sync {
-            if let Some(ref key) = item.input_key
-                && s.is_dest_up_to_date_for_input_key(&new_file, key, false)
-            {
-                s.retain_unchanged(&new_file)?;
-            } else {
-                let bytes = match item.payload {
-                    UdocPayloadSource::Fresh(b) => b,
-                    UdocPayloadSource::CacheHit {
-                        cache_file,
-                        payload_offset,
-                    } => read_udoc_cache_payload(&cache_file, payload_offset)?,
-                };
-                s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+            match item.payload {
+                UdocPayloadSource::RetainExisting => {
+                    s.retain_unchanged(&new_file)?;
+                }
+                UdocPayloadSource::Bytes(bytes) => {
+                    s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+                }
             }
-        } else {
-            let bytes = match item.payload {
-                UdocPayloadSource::Fresh(b) => b,
-                UdocPayloadSource::CacheHit {
-                    cache_file,
-                    payload_offset,
-                } => read_udoc_cache_payload(&cache_file, payload_offset)?,
-            };
+        } else if let UdocPayloadSource::Bytes(bytes) = item.payload {
             if let Some(parent) = new_file.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -9061,19 +9027,15 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
 
     #[test]
     fn udoc_cache_dep_validation_invalidates_on_change_addition_and_removal() {
-        let header = UdocCacheHeader {
-            format_version: DESKTOP_UDOC_CACHE_VERSION,
-            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-            is_lighting_skip: false,
-            is_empty_skip: false,
-            prefab_root_id: 100,
-            prefab_root_name: None,
-            deps: vec![
+        let header = UdocCacheHeader::for_payload(
+            100,
+            None,
+            vec![
                 ("aaaa".to_string(), Some("hash1".to_string())),
                 ("bbbb".to_string(), None),
             ],
-        };
+            b"UDOC\x01\x00\x00\x00payload",
+        );
         let mut current: HashMap<String, String> = HashMap::new();
         current.insert("aaaa".to_string(), "hash1".to_string());
         let k1 = validate_udoc_deps_and_key("src1", &header, &current);
@@ -9092,6 +9054,242 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         let mut added = current;
         added.insert("bbbb".to_string(), "now_present".to_string());
         assert!(validate_udoc_deps_and_key("src1", &header, &added).is_none());
+    }
+
+    #[test]
+    fn desktop_udoc_cache_rejects_truncation_and_bitflip_and_preserves_empty_skip_records() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-desktop-udoc-cache-integrity-{}",
+            unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_inc = base.join("OutInc");
+        let out_clean = base.join("OutClean");
+
+        write_rich_incremental_fixture(&proj_dir);
+        // Add an empty YAML asset under `Assets/Resources/` so it is packed, triggers
+        // `DocumentLoadOutcome::EmptyTracked`, and stores an explicit `is_empty_skip: true` cache
+        // record with a 0-byte body.
+        fs::create_dir_all(proj_dir.join("Assets/Resources")).unwrap();
+        fs::write(
+            proj_dir.join("Assets/Resources/EmptyYaml.asset"),
+            b"%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Resources/EmptyYaml.asset.meta"),
+            "fileFormatVersion: 2\nguid: dddddddddddddddddddddddddddddddd\n",
+        )
+        .unwrap();
+
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, false);
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        let make_args = |out: &Path, clean: bool| DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out.to_path_buf(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir.clone()),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+            clean,
+        };
+
+        // 1. Cold build populates both output bundle and `.udoccache` directory.
+        let r_inc = build_desktop(&make_args(&out_inc, false)).unwrap();
+        let bundle_inc = r_inc.artifact_path.clone();
+        let r_clean = build_desktop(&make_args(&out_clean, true)).unwrap();
+        let clean_tree = snapshot_bundle_tree_blake3(&r_clean.artifact_path);
+
+        let scene_out = bundle_inc.join("Inc-Demo_Data/scenes/0.unity.udoc");
+        let prefab_out = bundle_inc.join("Inc-Demo_Data/assets/Assets/Prefabs/Hero.prefab.udoc");
+        let mat_out = bundle_inc.join("Inc-Demo_Data/assets/Assets/Materials/HeroMat.mat.udoc");
+        let clean_scene_bytes = fs::read(
+            r_clean
+                .artifact_path
+                .join("Inc-Demo_Data/scenes/0.unity.udoc"),
+        )
+        .unwrap();
+        let clean_prefab_bytes = fs::read(
+            r_clean
+                .artifact_path
+                .join("Inc-Demo_Data/assets/Assets/Prefabs/Hero.prefab.udoc"),
+        )
+        .unwrap();
+        let clean_mat_bytes = fs::read(
+            r_clean
+                .artifact_path
+                .join("Inc-Demo_Data/assets/Assets/Materials/HeroMat.mat.udoc"),
+        )
+        .unwrap();
+
+        let udoc_cache_dir =
+            unbound_project::unbound_dir(&proj_dir).join("desktop-build/cache/windows/udoc");
+        let cache_files: Vec<PathBuf> = fs::read_dir(&udoc_cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("udoccache"))
+            .collect();
+        assert!(
+            !cache_files.is_empty(),
+            "expected populated .udoccache entries"
+        );
+
+        let mut payload_caches = Vec::new();
+        let mut empty_skip_caches = Vec::new();
+        for p in &cache_files {
+            let (hdr, offset) = read_udoc_cache_header(p)
+                .expect("every freshly written .udoccache entry must parse cleanly");
+            assert_eq!(&fs::read(p).unwrap()[..4], b"UDC2");
+            if hdr.is_empty_skip {
+                assert_eq!(hdr.payload_len, 0);
+                empty_skip_caches.push((p.clone(), hdr, offset));
+            } else if !hdr.is_lighting_skip {
+                assert!(hdr.payload_len >= 8);
+                assert!(read_udoc_cache_payload(p, offset, &hdr).is_some());
+                payload_caches.push((p.clone(), hdr, offset));
+            }
+        }
+        assert_eq!(
+            payload_caches.len(),
+            3,
+            "expected scene + prefab + material payload cache entries"
+        );
+        assert!(
+            !empty_skip_caches.is_empty(),
+            "expected explicit empty skip cache record for EmptyYaml.asset"
+        );
+
+        // 2. Delete output .udoc files while cache is intact -> restores cleanly from verified cache.
+        fs::remove_file(&scene_out).unwrap();
+        fs::remove_file(&prefab_out).unwrap();
+        fs::remove_file(&mat_out).unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        assert_eq!(fs::read(&scene_out).unwrap(), clean_scene_bytes);
+        assert_eq!(fs::read(&prefab_out).unwrap(), clean_prefab_bytes);
+        assert_eq!(fs::read(&mat_out).unwrap(), clean_mat_bytes);
+        assert_eq!(snapshot_bundle_tree_blake3(&bundle_inc), clean_tree);
+
+        // 3. Truncate every payload cache file by 1 byte + delete outputs -> must treat as cache
+        //    miss, re-bake cleanly, repair cache, and match clean build byte-for-byte.
+        for (p, _, _) in &payload_caches {
+            let mut bytes = fs::read(p).unwrap();
+            bytes.pop();
+            fs::write(p, &bytes).unwrap();
+            assert!(
+                read_udoc_cache_header(p).is_none(),
+                "1-byte truncated cache file must be rejected"
+            );
+        }
+        fs::remove_file(&scene_out).unwrap();
+        fs::remove_file(&prefab_out).unwrap();
+        fs::remove_file(&mat_out).unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        assert_eq!(fs::read(&scene_out).unwrap(), clean_scene_bytes);
+        assert_eq!(fs::read(&prefab_out).unwrap(), clean_prefab_bytes);
+        assert_eq!(fs::read(&mat_out).unwrap(), clean_mat_bytes);
+        assert_eq!(snapshot_bundle_tree_blake3(&bundle_inc), clean_tree);
+        for (p, _, _) in &payload_caches {
+            let (hdr, offset) =
+                read_udoc_cache_header(p).expect("re-baked cache entry must be repaired on disk");
+            assert!(read_udoc_cache_payload(p, offset, &hdr).is_some());
+        }
+
+        // 4. Truncate every payload cache body to 0 bytes (valid header, 0-byte body) and verify
+        //    a 7-byte body is also rejected -> must treat as cache miss, re-bake cleanly, and match
+        //    clean build.
+        for (p, _, offset) in &payload_caches {
+            let mut bytes = fs::read(p).unwrap();
+            let mut seven_byte_body = bytes.clone();
+            seven_byte_body.truncate((*offset as usize) + 7);
+            fs::write(p, &seven_byte_body).unwrap();
+            assert!(
+                read_udoc_cache_header(p).is_none(),
+                "7-byte-body non-skip cache file must be rejected"
+            );
+
+            bytes.truncate(*offset as usize);
+            fs::write(p, &bytes).unwrap();
+            assert!(
+                read_udoc_cache_header(p).is_none(),
+                "0-byte-body non-skip cache file must be rejected"
+            );
+        }
+        fs::remove_file(&scene_out).unwrap();
+        fs::remove_file(&prefab_out).unwrap();
+        fs::remove_file(&mat_out).unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        assert_eq!(fs::read(&scene_out).unwrap(), clean_scene_bytes);
+        assert_eq!(fs::read(&prefab_out).unwrap(), clean_prefab_bytes);
+        assert_eq!(fs::read(&mat_out).unwrap(), clean_mat_bytes);
+        assert_eq!(snapshot_bundle_tree_blake3(&bundle_inc), clean_tree);
+
+        // 5. Flip 1 byte inside every payload cache body (preserving exact file length & valid
+        //    header!) + delete outputs -> must detect BLAKE3 mismatch on restore, re-bake cleanly,
+        //    repair cache, and match clean build byte-for-byte.
+        for (p, _, offset) in &payload_caches {
+            let mut bytes = fs::read(p).unwrap();
+            let flip_idx = (*offset as usize) + 8.min(bytes.len() - (*offset as usize) - 1);
+            bytes[flip_idx] ^= 0x01;
+            fs::write(p, &bytes).unwrap();
+            let (hdr, off) = read_udoc_cache_header(p).unwrap();
+            assert!(
+                read_udoc_cache_payload(p, off, &hdr).is_none(),
+                "1-byte bit-flipped payload must fail BLAKE3 verification"
+            );
+        }
+        fs::remove_file(&scene_out).unwrap();
+        fs::remove_file(&prefab_out).unwrap();
+        fs::remove_file(&mat_out).unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        assert_eq!(fs::read(&scene_out).unwrap(), clean_scene_bytes);
+        assert_eq!(fs::read(&prefab_out).unwrap(), clean_prefab_bytes);
+        assert_eq!(fs::read(&mat_out).unwrap(), clean_mat_bytes);
+        assert_eq!(snapshot_bundle_tree_blake3(&bundle_inc), clean_tree);
+        for (p, _, _) in &payload_caches {
+            let (hdr, offset) = read_udoc_cache_header(p).unwrap();
+            assert!(
+                read_udoc_cache_payload(p, offset, &hdr).is_some(),
+                "re-baked cache entry must overwrite bit-flipped cache file"
+            );
+        }
+
+        // 6. Explicit empty skip record remains valid on rebuild, and appending stray bytes to it
+        //    invalidates it cleanly.
+        for (p, _, _) in &empty_skip_caches {
+            let (hdr, off) =
+                read_udoc_cache_header(p).expect("explicit empty skip record must stay valid");
+            assert!(hdr.is_empty_skip);
+            assert_eq!(read_udoc_cache_payload(p, off, &hdr), Some(Vec::new()));
+
+            let mut tampered = fs::read(p).unwrap();
+            tampered.push(0xAA);
+            fs::write(p, &tampered).unwrap();
+            assert!(
+                read_udoc_cache_header(p).is_none(),
+                "empty skip record with unexpected trailing bytes must be rejected"
+            );
+        }
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        for (p, _, _) in &empty_skip_caches {
+            let (hdr, _) = read_udoc_cache_header(p)
+                .expect("empty skip record must be cleanly rewritten after corruption");
+            assert!(hdr.is_empty_skip);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
