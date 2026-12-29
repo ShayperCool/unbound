@@ -5,6 +5,25 @@ use arrayvec::ArrayVec;
 
 use super::{conv, Command as C};
 
+const MAX_TRACKED_UBOS: usize = 32;
+const MAX_TRACKED_SSBOS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundBufferRange {
+    raw: glow::Buffer,
+    offset: i32,
+    size: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundTexture {
+    raw: glow::Texture,
+    target: super::BindTarget,
+    aspects: crate::FormatAspects,
+    mip_start: u32,
+    mip_end: u32,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TextureSlotDesc {
     tex_target: super::BindTarget,
@@ -14,6 +33,15 @@ struct TextureSlotDesc {
 pub(super) struct State {
     topology: u32,
     primitive: super::PrimitiveState,
+    program: Option<glow::Program>,
+    index_buffer: Option<glow::Buffer>,
+    depth: Option<super::DepthState>,
+    depth_stencil_aspects: Option<crate::FormatAspects>,
+    bound_ubos: [Option<BoundBufferRange>; MAX_TRACKED_UBOS],
+    bound_ssbos: [Option<BoundBufferRange>; MAX_TRACKED_SSBOS],
+    bound_textures: [Option<BoundTexture>; super::MAX_TEXTURE_SLOTS],
+    bound_texture_mask: u32,
+    bound_samplers: [Option<Option<glow::Sampler>>; super::MAX_TEXTURE_SLOTS],
     index_format: wgt::IndexFormat,
     index_offset: wgt::BufferAddress,
     vertex_buffers: [(
@@ -48,6 +76,15 @@ impl Default for State {
         Self {
             topology: Default::default(),
             primitive: Default::default(),
+            program: None,
+            index_buffer: None,
+            depth: None,
+            depth_stencil_aspects: None,
+            bound_ubos: [None; MAX_TRACKED_UBOS],
+            bound_ssbos: [None; MAX_TRACKED_SSBOS],
+            bound_textures: [None; super::MAX_TEXTURE_SLOTS],
+            bound_texture_mask: 0,
+            bound_samplers: [None; super::MAX_TEXTURE_SLOTS],
             index_format: Default::default(),
             index_offset: Default::default(),
             vertex_buffers: Default::default(),
@@ -192,6 +229,13 @@ impl super::CommandEncoder {
         }
     }
 
+    fn invalidate_bound_textures(&mut self) {
+        if self.state.bound_texture_mask != 0 {
+            self.state.bound_textures = [None; super::MAX_TEXTURE_SLOTS];
+            self.state.bound_texture_mask = 0;
+        }
+    }
+
     fn rebind_sampler_states(&mut self, dirty_textures: u32, dirty_samplers: u32) {
         for (texture_index, slot) in self.state.texture_slots.iter().enumerate() {
             if dirty_textures & (1 << texture_index) != 0
@@ -202,9 +246,12 @@ impl super::CommandEncoder {
                 let sampler = slot
                     .sampler_index
                     .and_then(|si| self.state.samplers[si as usize]);
-                self.cmd_buffer
-                    .commands
-                    .push(C::BindSampler(texture_index as u32, sampler));
+                if self.state.bound_samplers[texture_index] != Some(sampler) {
+                    self.state.bound_samplers[texture_index] = Some(sampler);
+                    self.cmd_buffer
+                        .commands
+                        .push(C::BindSampler(texture_index as u32, sampler));
+                }
             }
         }
     }
@@ -232,7 +279,10 @@ impl super::CommandEncoder {
     }
 
     fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
-        self.cmd_buffer.commands.push(C::SetProgram(inner.program));
+        if self.state.program != Some(inner.program) {
+            self.state.program = Some(inner.program);
+            self.cmd_buffer.commands.push(C::SetProgram(inner.program));
+        }
 
         self.state
             .first_instance_location
@@ -294,6 +344,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if !bar.usage.from.contains(wgt::BufferUses::STORAGE_READ_WRITE) {
                 continue;
             }
+            if bar.usage.to.contains(wgt::BufferUses::VERTEX) {
+                for vat in self.state.vertex_attributes.drain(..) {
+                    self.cmd_buffer
+                        .commands
+                        .push(C::UnsetVertexAttribute(vat.location));
+                }
+                for (i, (_, vb)) in self.state.vertex_buffers.iter().enumerate() {
+                    if vb.is_some() {
+                        self.state.dirty_vbuf_mask |= 1 << i;
+                    }
+                }
+            }
+            if bar.usage.to.contains(wgt::BufferUses::INDEX) {
+                self.state.index_buffer = None;
+            }
             self.cmd_buffer
                 .commands
                 .push(C::BufferBarrier(bar.buffer.raw.unwrap(), bar.usage.to));
@@ -333,6 +398,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
+        if buffer.target == glow::ELEMENT_ARRAY_BUFFER {
+            self.state.index_buffer = None;
+        }
         self.cmd_buffer.commands.push(C::ClearBuffer {
             dst: buffer.clone(),
             dst_target: buffer.target,
@@ -375,6 +443,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         T: Iterator<Item = crate::TextureCopy>,
     {
         let (dst_raw, dst_target) = dst.inner.as_native();
+        self.invalidate_bound_textures();
         for copy in regions {
             self.cmd_buffer
                 .commands
@@ -400,6 +469,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     {
         let (src_raw, src_target) = src.inner.as_native();
         let (dst_raw, dst_target) = dst.inner.as_native();
+        self.invalidate_bound_textures();
         for mut copy in regions {
             copy.clamp_size_to_virtual(&src.copy_size, &dst.copy_size);
             self.cmd_buffer.commands.push(C::CopyTextureToTexture {
@@ -421,6 +491,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         T: Iterator<Item = crate::BufferTextureCopy>,
     {
         let (dst_raw, dst_target) = dst.inner.as_native();
+        self.invalidate_bound_textures();
 
         for mut copy in regions {
             copy.clamp_size_to_virtual(&dst.copy_size);
@@ -482,6 +553,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         _stride: wgt::BufferSize,
     ) {
+        if buffer.target == glow::ELEMENT_ARRAY_BUFFER {
+            self.state.index_buffer = None;
+        }
         let start = self.cmd_buffer.queries.len();
         self.cmd_buffer
             .queries
@@ -515,6 +589,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.resolve_attachments.clear();
         self.state.invalidate_attachments.clear();
         self.state.primitive.conservative = false;
+        // `ResetFramebuffer` enables `depth_mask(true)` and disables `DEPTH_TEST` / `STENCIL_TEST`.
+        self.state.depth = None;
+        self.state.depth_stencil_aspects = Some(crate::FormatAspects::empty());
         if let Some(label) = desc.label {
             let range = self.cmd_buffer.add_marker(label);
             self.cmd_buffer.commands.push(C::PushDebugGroup(range));
@@ -659,11 +736,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 let c = &cat.clear_value;
                 self.cmd_buffer.commands.push(
                     match cat.target.view.format.sample_type(None, None).unwrap() {
-                        wgt::TextureSampleType::Float { .. } => C::ClearColorF {
-                            draw_buffer: i as u32,
-                            color: [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
-                            is_srgb: cat.target.view.format.is_srgb(),
-                        },
+                        wgt::TextureSampleType::Float { .. } => {
+                            let is_srgb = cat.target.view.format.is_srgb();
+                            if is_srgb {
+                                // `Workarounds::MESA_I915_SRGB_SHADER_CLEAR` binds a clear program
+                                // and disables depth/stencil test when clearing sRGB attachments.
+                                self.state.program = None;
+                                self.state.depth_stencil_aspects = None;
+                            }
+                            C::ClearColorF {
+                                draw_buffer: i as u32,
+                                color: [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
+                                is_srgb,
+                            }
+                        }
                         wgt::TextureSampleType::Uint => C::ClearColorU(
                             i as u32,
                             [c.r as u32, c.g as u32, c.b as u32, c.a as u32],
@@ -720,6 +806,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.instance_vbuf_mask = 0;
         self.state.dirty_vbuf_mask = 0;
         self.state.active_first_instance = 0;
+        for (_, vb) in self.state.vertex_buffers.iter_mut() {
+            *vb = None;
+        }
         self.state.color_targets.clear();
         for vat in &self.state.vertex_attributes {
             self.cmd_buffer
@@ -774,13 +863,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
                         }
                         _ => unreachable!(),
                     };
-                    self.cmd_buffer.commands.push(C::BindBuffer {
-                        target,
-                        slot,
-                        buffer: raw,
-                        offset,
-                        size,
-                    });
+                    let bound = BoundBufferRange { raw, offset, size };
+                    let redundant = match target {
+                        glow::UNIFORM_BUFFER if (slot as usize) < MAX_TRACKED_UBOS => {
+                            let entry = &mut self.state.bound_ubos[slot as usize];
+                            if *entry == Some(bound) {
+                                true
+                            } else {
+                                *entry = Some(bound);
+                                false
+                            }
+                        }
+                        glow::SHADER_STORAGE_BUFFER if (slot as usize) < MAX_TRACKED_SSBOS => {
+                            let entry = &mut self.state.bound_ssbos[slot as usize];
+                            if *entry == Some(bound) {
+                                true
+                            } else {
+                                *entry = Some(bound);
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !redundant {
+                        self.cmd_buffer.commands.push(C::BindBuffer {
+                            target,
+                            slot,
+                            buffer: raw,
+                            offset,
+                            size,
+                        });
+                    }
                 }
                 super::RawBinding::Sampler(sampler) => {
                     dirty_samplers |= 1 << slot;
@@ -794,13 +907,42 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 } => {
                     dirty_textures |= 1 << slot;
                     self.state.texture_slots[slot as usize].tex_target = target;
-                    self.cmd_buffer.commands.push(C::BindTexture {
-                        slot,
-                        texture: raw,
+                    let next = BoundTexture {
+                        raw,
                         target,
                         aspects,
-                        mip_levels: mip_levels.clone(),
-                    });
+                        mip_start: mip_levels.start,
+                        mip_end: mip_levels.end,
+                    };
+                    if self.state.bound_textures[slot as usize] != Some(next) {
+                        // `TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`, and `DEPTH_STENCIL_TEXTURE_MODE`
+                        // are per-texture-object state in GL/GLES: if another unit had the same
+                        // texture bound with different parameters, invalidate its cached entry.
+                        let mut mask = self.state.bound_texture_mask & !(1u32 << slot);
+                        while mask != 0 {
+                            let other = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if let Some(bt) = self.state.bound_textures[other] {
+                                if bt.raw == raw
+                                    && (bt.mip_start != next.mip_start
+                                        || bt.mip_end != next.mip_end
+                                        || bt.aspects != next.aspects)
+                                {
+                                    self.state.bound_textures[other] = None;
+                                    self.state.bound_texture_mask &= !(1u32 << other);
+                                }
+                            }
+                        }
+                        self.state.bound_textures[slot as usize] = Some(next);
+                        self.state.bound_texture_mask |= 1u32 << slot;
+                        self.cmd_buffer.commands.push(C::BindTexture {
+                            slot,
+                            texture: raw,
+                            target,
+                            aspects,
+                            mip_levels: mip_levels.clone(),
+                        });
+                    }
                 }
                 super::RawBinding::Image(ref binding) => {
                     self.cmd_buffer.commands.push(C::BindImage {
@@ -901,7 +1043,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     attribute_desc: vat.clone(),
                 });
             }
-        } else {
+        } else if self.state.vertex_attributes.as_slice() != &pipeline.vertex_attributes[..] {
             for vat in &self.state.vertex_attributes {
                 self.cmd_buffer
                     .commands
@@ -960,7 +1102,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
         if let Some(ref depth) = pipeline.depth {
             aspects |= crate::FormatAspects::DEPTH;
-            self.cmd_buffer.commands.push(C::SetDepth(depth.clone()));
+            if self.state.depth.as_ref() != Some(depth) {
+                self.state.depth = Some(depth.clone());
+                self.cmd_buffer.commands.push(C::SetDepth(depth.clone()));
+            }
         }
         if let Some(ref stencil) = pipeline.stencil {
             aspects |= crate::FormatAspects::STENCIL;
@@ -987,9 +1132,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 });
             }
         }
-        self.cmd_buffer
-            .commands
-            .push(C::ConfigureDepthStencil(aspects));
+        if self.state.depth_stencil_aspects != Some(aspects) {
+            self.state.depth_stencil_aspects = Some(aspects);
+            self.cmd_buffer
+                .commands
+                .push(C::ConfigureDepthStencil(aspects));
+        }
 
         // set multisampling state
         if pipeline.alpha_to_coverage_enabled != self.state.alpha_to_coverage_enabled {
@@ -1042,21 +1190,26 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) {
         self.state.index_offset = binding.offset;
         self.state.index_format = format;
-        self.cmd_buffer
-            .commands
-            .push(C::SetIndexBuffer(binding.buffer.raw.unwrap()));
+        let raw = binding.buffer.raw.unwrap();
+        if self.state.index_buffer != Some(raw) {
+            self.state.index_buffer = Some(raw);
+            self.cmd_buffer.commands.push(C::SetIndexBuffer(raw));
+        }
     }
     unsafe fn set_vertex_buffer<'a>(
         &mut self,
         index: u32,
         binding: crate::BufferBinding<'a, super::Buffer>,
     ) {
-        self.state.dirty_vbuf_mask |= 1 << index;
-        let (_, ref mut vb) = self.state.vertex_buffers[index as usize];
-        *vb = Some(super::BufferBinding {
+        let next = super::BufferBinding {
             raw: binding.buffer.raw.unwrap(),
             offset: binding.offset,
-        });
+        };
+        let (_, ref mut vb) = self.state.vertex_buffers[index as usize];
+        if vb.as_ref() != Some(&next) {
+            self.state.dirty_vbuf_mask |= 1 << index;
+            *vb = Some(next);
+        }
     }
     unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth: Range<f32>) {
         self.cmd_buffer.commands.push(C::SetViewport {
@@ -1355,5 +1508,345 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _intersection_group_data: crate::PipelineGroupData<super::Buffer>,
     ) {
         unimplemented!()
+    }
+}
+
+#[cfg(not(webgl))]
+#[doc(hidden)]
+pub mod dedup_self_test {
+    use alloc::{boxed::Box, sync::Arc, vec};
+    use core::num::NonZeroU32;
+
+    use crate::CommandEncoder as _;
+
+    use super::*;
+
+    fn test_encoder(
+        private_caps: super::super::PrivateCapabilities,
+    ) -> super::super::CommandEncoder {
+        let counters = Arc::new(wgt::HalCounters::default());
+        counters.command_encoders.add(1);
+        let mut enc = super::super::CommandEncoder {
+            cmd_buffer: super::super::CommandBuffer::default(),
+            state: State::default(),
+            private_caps,
+            counters,
+        };
+        unsafe { enc.begin_encoding(None) }.unwrap();
+        enc
+    }
+
+    fn make_buffer(id: u32, target: super::super::BindTarget) -> super::super::Buffer {
+        super::super::Buffer {
+            raw: Some(glow::NativeBuffer(NonZeroU32::new(id).unwrap())),
+            target,
+            size: 256,
+            map_flags: 0,
+            map_state: Arc::new(super::super::MaybeMutex::new(
+                super::super::BufferMapState {
+                    mapped: false,
+                    data: None,
+                    offset_of_current_mapping: 0,
+                },
+            )),
+            drop_guard: None,
+        }
+    }
+
+    fn make_pipeline(
+        program_id: u32,
+        stride: u32,
+        step: wgt::VertexStepMode,
+        attr_offset: u32,
+        attr_location: u32,
+        first_instance_loc: Option<glow::UniformLocation>,
+    ) -> super::super::RenderPipeline {
+        let mut vertex_buffers: Box<[Option<super::super::VertexBufferDesc>]> =
+            vec![None; crate::MAX_VERTEX_BUFFERS].into_boxed_slice();
+        vertex_buffers[0] = Some(super::super::VertexBufferDesc {
+            step,
+            stride,
+        });
+        super::super::RenderPipeline {
+            inner: Arc::new(super::super::PipelineInner {
+                program: glow::NativeProgram(NonZeroU32::new(program_id).unwrap()),
+                sampler_map: [None; super::super::MAX_TEXTURE_SLOTS],
+                first_instance_location: first_instance_loc,
+                immediates_descs: ArrayVec::new(),
+                clip_distance_count: 0,
+                cached: true,
+            }),
+            primitive: wgt::PrimitiveState::default(),
+            vertex_buffers,
+            vertex_attributes: vec![super::super::AttributeDesc {
+                location: attr_location,
+                offset: attr_offset,
+                buffer_index: 0,
+                format_desc: super::super::VertexFormatDesc {
+                    element_count: 3,
+                    element_format: glow::FLOAT,
+                    attrib_kind: super::super::VertexAttribKind::Float,
+                },
+            }]
+            .into_boxed_slice(),
+            color_targets: Box::new([]),
+            depth: None,
+            depth_bias: wgt::DepthBiasState::default(),
+            stencil: None,
+            alpha_to_coverage_enabled: false,
+            patch_control_points: 0,
+        }
+    }
+
+    pub fn cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state() {
+        let mut enc = test_encoder(super::super::PrivateCapabilities::empty());
+        let tex_raw = glow::NativeTexture(NonZeroU32::new(42).unwrap());
+
+        let tex_entry = |binding: u32| wgt::BindGroupLayoutEntry {
+            binding,
+            visibility: wgt::ShaderStages::FRAGMENT,
+            ty: wgt::BindingType::Texture {
+                sample_type: wgt::TextureSampleType::Float { filterable: true },
+                view_dimension: wgt::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = super::super::PipelineLayout {
+            group_infos: vec![Some(super::super::BindGroupLayoutInfo {
+                entries: Arc::from([tex_entry(0), tex_entry(1)]),
+                binding_to_slot: vec![0, 1].into_boxed_slice(),
+            })]
+            .into_boxed_slice(),
+            naga_options: Default::default(),
+        };
+
+        let bg_unit0_mip0 = super::super::BindGroup {
+            contents: vec![super::super::RawBinding::Texture {
+                raw: tex_raw,
+                target: glow::TEXTURE_2D,
+                aspects: crate::FormatAspects::COLOR,
+                mip_levels: 0..1,
+            }]
+            .into_boxed_slice(),
+        };
+        let bg_unit1_mip1 = super::super::BindGroup {
+            contents: vec![
+                super::super::RawBinding::Texture {
+                    raw: tex_raw,
+                    target: glow::TEXTURE_2D,
+                    aspects: crate::FormatAspects::COLOR,
+                    mip_levels: 0..1,
+                },
+                super::super::RawBinding::Texture {
+                    raw: tex_raw,
+                    target: glow::TEXTURE_2D,
+                    aspects: crate::FormatAspects::COLOR,
+                    mip_levels: 1..2,
+                },
+            ]
+            .into_boxed_slice(),
+        };
+        let bg_unit1_stencil = super::super::BindGroup {
+            contents: vec![
+                super::super::RawBinding::Texture {
+                    raw: tex_raw,
+                    target: glow::TEXTURE_2D,
+                    aspects: crate::FormatAspects::DEPTH,
+                    mip_levels: 0..1,
+                },
+                super::super::RawBinding::Texture {
+                    raw: tex_raw,
+                    target: glow::TEXTURE_2D,
+                    aspects: crate::FormatAspects::STENCIL,
+                    mip_levels: 0..1,
+                },
+            ]
+            .into_boxed_slice(),
+        };
+
+        let bind_tex_count = |enc: &super::super::CommandEncoder| {
+            enc.cmd_buffer
+                .commands
+                .iter()
+                .filter(|c| matches!(c, C::BindTexture { .. }))
+                .count()
+        };
+
+        // 1. Bind tex_raw mip 0..1 on unit 0 -> emits 1 BindTexture.
+        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
+        assert_eq!(bind_tex_count(&enc), 1);
+
+        // 2. Re-binding identical mip 0..1 on unit 0 is deduplicated (0 new BindTexture).
+        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
+        assert_eq!(bind_tex_count(&enc), 1);
+
+        // 3. Binding same tex_raw with mip 1..2 on unit 1 must invalidate unit 0's cache entry
+        // because GL TEXTURE_BASE_LEVEL/MAX_LEVEL are per-texture-object state.
+        unsafe { enc.set_bind_group(&layout, 0, &bg_unit1_mip1, &[]) };
+        assert_eq!(bind_tex_count(&enc), 2);
+        assert!(enc.state.bound_textures[0].is_none());
+        assert_eq!(enc.state.bound_texture_mask & 1, 0);
+
+        // 4. Re-binding unit 0 mip 0..1 must NOT be deduplicated; it re-emits BindTexture
+        // and invalidates unit 1.
+        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
+        assert_eq!(bind_tex_count(&enc), 3);
+        assert!(enc.state.bound_textures[1].is_none());
+
+        // 5. Same for DEPTH vs STENCIL aspects on the same handle across units 0 and 1.
+        let before_aspect = bind_tex_count(&enc);
+        unsafe { enc.set_bind_group(&layout, 0, &bg_unit1_stencil, &[]) };
+        assert_eq!(bind_tex_count(&enc), before_aspect + 2);
+        assert!(enc.state.bound_textures[0].is_none());
+    }
+
+    pub fn gles30_vertex_attribute_dedup_and_transition_dirty_mask() {
+        // Pure GLES 3.0 capabilities: no VERTEX_BUFFER_LAYOUT, with MEMORY_BARRIERS for barrier test.
+        let mut enc = test_encoder(super::super::PrivateCapabilities::MEMORY_BARRIERS);
+        let vb = make_buffer(7, glow::ARRAY_BUFFER);
+
+        let p_base = make_pipeline(1, 16, wgt::VertexStepMode::Vertex, 0, 0, None);
+        let p_same_layout = make_pipeline(2, 16, wgt::VertexStepMode::Vertex, 0, 0, None);
+        let p_diff_stride = make_pipeline(3, 32, wgt::VertexStepMode::Vertex, 0, 0, None);
+        let p_diff_attr = make_pipeline(4, 32, wgt::VertexStepMode::Vertex, 4, 0, None);
+        let p_instanced = make_pipeline(5, 32, wgt::VertexStepMode::Instance, 4, 0, None);
+
+        let count_attr_cmds = |enc: &super::super::CommandEncoder| {
+            let set = enc
+                .cmd_buffer
+                .commands
+                .iter()
+                .filter(|c| matches!(c, C::SetVertexAttribute { .. }))
+                .count();
+            let unset = enc
+                .cmd_buffer
+                .commands
+                .iter()
+                .filter(|c| matches!(c, C::UnsetVertexAttribute(_)))
+                .count();
+            (set, unset)
+        };
+
+        // Initial pipeline + vertex buffer + draw -> 1 SetVertexAttribute, 0 Unset.
+        unsafe {
+            enc.set_render_pipeline(&p_base);
+            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 0, None));
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (1, 0));
+
+        // Switch to another program with identical vertex attributes & stride -> zero churn!
+        unsafe {
+            enc.set_render_pipeline(&p_same_layout);
+            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 0, None));
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (1, 0));
+
+        // Same pipeline, different vertex buffer offset -> re-emits SetVertexAttribute.
+        unsafe {
+            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 16, None));
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (2, 0));
+
+        // Different stride with identical attributes -> re-emits SetVertexAttribute without Unset.
+        unsafe {
+            enc.set_render_pipeline(&p_diff_stride);
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (3, 0));
+
+        // Different attribute offset -> emits UnsetVertexAttribute + SetVertexAttribute.
+        unsafe {
+            enc.set_render_pipeline(&p_diff_attr);
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (4, 1));
+
+        // Instanced step mode + first_instance change -> re-emits SetVertexAttribute on both draws.
+        unsafe {
+            enc.set_render_pipeline(&p_instanced);
+            enc.draw(0, 3, 0, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (5, 1));
+        unsafe {
+            enc.draw(0, 3, 2, 1);
+        }
+        assert_eq!(count_attr_cmds(&enc), (6, 1));
+
+        // STORAGE_READ_WRITE -> VERTEX barrier must unset active attributes and only dirty
+        // slots that actually hold a vertex buffer (slot 0), never leaving unused slots stuck.
+        unsafe {
+            enc.transition_buffers(core::iter::once(crate::BufferBarrier {
+                buffer: &vb,
+                usage: crate::StateTransition {
+                    from: wgt::BufferUses::STORAGE_READ_WRITE,
+                    to: wgt::BufferUses::VERTEX,
+                },
+            }));
+        }
+        assert_eq!(enc.state.dirty_vbuf_mask, 1 << 0);
+        assert!(enc.state.vertex_attributes.is_empty());
+        assert_eq!(count_attr_cmds(&enc), (6, 2));
+    }
+
+    pub fn copy_query_results_invalidates_index_buffer_only_for_element_array_target() {
+        let mut enc = test_encoder(super::super::PrivateCapabilities::empty());
+        let ib_a = make_buffer(10, glow::ELEMENT_ARRAY_BUFFER);
+        let ib_b = make_buffer(11, glow::ELEMENT_ARRAY_BUFFER);
+        let copy_buf = make_buffer(12, glow::COPY_WRITE_BUFFER);
+        let qs = super::super::QuerySet {
+            queries: vec![glow::NativeQuery(NonZeroU32::new(1).unwrap())].into_boxed_slice(),
+            target: glow::ANY_SAMPLES_PASSED,
+        };
+
+        let set_ib_count = |enc: &super::super::CommandEncoder| {
+            enc.cmd_buffer
+                .commands
+                .iter()
+                .filter(|c| matches!(c, C::SetIndexBuffer(_)))
+                .count()
+        };
+
+        let binding_a = crate::BufferBinding::new_unchecked(&ib_a, 0, None);
+        unsafe { enc.set_index_buffer(binding_a.clone(), wgt::IndexFormat::Uint16) };
+        assert_eq!(set_ib_count(&enc), 1);
+
+        // Copying query results to a non-ELEMENT_ARRAY_BUFFER keeps index_buffer cache valid.
+        unsafe {
+            enc.copy_query_results(&qs, 0..1, &copy_buf, 0, wgt::BufferSize::new(8).unwrap())
+        };
+        unsafe { enc.set_index_buffer(binding_a.clone(), wgt::IndexFormat::Uint16) };
+        assert_eq!(set_ib_count(&enc), 1);
+
+        // Copying query results into an ELEMENT_ARRAY_BUFFER invalidates index_buffer cache
+        // so re-binding ib_a MUST emit C::SetIndexBuffer again.
+        unsafe { enc.copy_query_results(&qs, 0..1, &ib_b, 0, wgt::BufferSize::new(8).unwrap()) };
+        assert!(enc.state.index_buffer.is_none());
+        unsafe { enc.set_index_buffer(binding_a, wgt::IndexFormat::Uint16) };
+        assert_eq!(set_ib_count(&enc), 2);
+    }
+}
+
+#[cfg(all(test, not(webgl)))]
+mod tests {
+    use super::dedup_self_test;
+
+    #[test]
+    fn cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state() {
+        dedup_self_test::cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state();
+    }
+
+    #[test]
+    fn gles30_vertex_attribute_dedup_and_transition_dirty_mask() {
+        dedup_self_test::gles30_vertex_attribute_dedup_and_transition_dirty_mask();
+    }
+
+    #[test]
+    fn copy_query_results_invalidates_index_buffer_only_for_element_array_target() {
+        dedup_self_test::copy_query_results_invalidates_index_buffer_only_for_element_array_target(
+        );
     }
 }

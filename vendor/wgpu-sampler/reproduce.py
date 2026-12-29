@@ -81,5 +81,7 @@ PATCHES.append('native-metal-pso-flush-and-lib-optin.patch')
 PATCHES.append('gles-msaa-texture-fbo-probe.patch')
 # Allow arbitrary positive dimensions on ASTC textures and treat physical block-padded whole-mip copies as full init coverage.
 PATCHES.append('native-astc-non-block-multiple.patch')
+# Gate GLES present glFinish to desktop NVIDIA, invalidate swapchain RBO after blit, add direct GLES texture present, and deduplicate GLES HAL command state.
+PATCHES.append('gles-present-and-state-opt.patch')
 
 if __name__ == '__main__': main()

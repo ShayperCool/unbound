@@ -97,11 +97,17 @@ mod fence;
 mod queue;
 
 pub use fence::Fence;
+pub use glow;
+
+#[cfg(not(webgl))]
+#[doc(hidden)]
+pub use self::command::dedup_self_test;
 
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{
-    prefer_32bit_color_buffer, set_prefer_32bit_color_buffer, AdapterContext, AdapterContextLock,
-    AdapterContextPin, OwnedAdapterContext,
+    direct_present_srgb_compatible, needs_present_finish_for_vendor, prefer_32bit_color_buffer,
+    set_prefer_32bit_color_buffer, supports_invalidate_framebuffer, AdapterContext,
+    AdapterContextLock, AdapterContextPin, OwnedAdapterContext,
 };
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{Instance, Surface};
@@ -277,7 +283,7 @@ bitflags::bitflags! {
 
 type BindTarget = u32;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum VertexAttribKind {
     #[default]
     Float, // glVertexAttribPointer
@@ -752,14 +758,14 @@ pub struct ShaderModule {
 
 impl crate::DynShaderModule for ShaderModule {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct VertexFormatDesc {
     element_count: i32,
     element_format: u32,
     attrib_kind: VertexAttribKind,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AttributeDesc {
     location: u32,
     offset: u32,
@@ -767,7 +773,7 @@ struct AttributeDesc {
     format_desc: VertexFormatDesc,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BufferBinding {
     raw: glow::Buffer,
     offset: wgt::BufferAddress,
@@ -822,7 +828,7 @@ unsafe impl Sync for PipelineInner {}
 #[cfg(send_sync)]
 unsafe impl Send for PipelineInner {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DepthState {
     function: u32,
     mask: bool,

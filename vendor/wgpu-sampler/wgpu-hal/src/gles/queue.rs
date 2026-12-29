@@ -220,8 +220,10 @@ impl super::Queue {
                         )
                     }
                 } else {
-                    unsafe {
-                        gl.uniform_1_u32(first_instance_location.as_ref(), first_instance);
+                    if let Some(ref loc) = first_instance_location {
+                        unsafe {
+                            gl.uniform_1_u32(Some(loc), first_instance);
+                        }
                     }
 
                     // Don't use `gl.draw_arrays` for `instance_count == 1`.
@@ -265,7 +267,9 @@ impl super::Queue {
                         )
                     }
                 } else {
-                    unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), first_instance) };
+                    if let Some(ref loc) = first_instance_location {
+                        unsafe { gl.uniform_1_u32(Some(loc), first_instance) };
+                    }
 
                     if base_vertex == 0 {
                         unsafe {
@@ -301,7 +305,9 @@ impl super::Queue {
                 indirect_offset,
                 ref first_instance_location,
             } => {
-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
+                if let Some(ref loc) = first_instance_location {
+                    unsafe { gl.uniform_1_u32(Some(loc), 0) };
+                }
 
                 unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
                 unsafe { gl.draw_arrays_indirect_offset(topology, indirect_offset as i32) };
@@ -313,7 +319,9 @@ impl super::Queue {
                 indirect_offset,
                 ref first_instance_location,
             } => {
-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
+                if let Some(ref loc) = first_instance_location {
+                    unsafe { gl.uniform_1_u32(Some(loc), 0) };
+                }
 
                 unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
                 unsafe {

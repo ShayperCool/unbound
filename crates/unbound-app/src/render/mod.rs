@@ -404,6 +404,7 @@ pub struct Presenter {
     overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
     surface_dirty: bool,
+    is_gles: bool,
     /// Set by host `WindowEvent::RedrawRequested` / un-occlusion so the next `present` repaints
     /// even when the engine's `frame_id` has not advanced.
     redraw_requested: bool,
@@ -504,6 +505,7 @@ impl Presenter {
             overlay_format,
             present_mode,
             surface_dirty: false,
+            is_gles: resources.adapter.get_info().backend == wgpu::Backend::Gl,
             redraw_requested: false,
             needs_initial_present: true,
             last_presented_frame: None,
@@ -1405,6 +1407,54 @@ impl Presenter {
         window: &winit::window::Window,
         frame: Option<&Presented>,
     ) -> bool {
+        let mut pre_present_notified = false;
+        if self.is_gles
+            && let Some(frame) = frame
+            && !frame.fixed_game_view
+        {
+            if self.surface_dirty {
+                self.surface.configure(&self.device, &self.config);
+                self.surface_dirty = false;
+            }
+            window.pre_present_notify();
+            pre_present_notified = true;
+            let direct = self.device.present_gles_texture(
+                &self.surface,
+                frame.color.texture(),
+                frame.size,
+                frame.top_down,
+            );
+            self.last_present_attempt = Some(Instant::now());
+            match direct {
+                wgpu::DirectPresentResult::Presented => {
+                    self.last_presented_frame = Some(frame.frame);
+                    self.needs_initial_present = false;
+                    self.redraw_requested = false;
+                    return true;
+                }
+                wgpu::DirectPresentResult::Fallback => {}
+                wgpu::DirectPresentResult::Lost | wgpu::DirectPresentResult::Outdated => {
+                    self.surface.configure(&self.device, &self.config);
+                    self.last_presented_frame = None;
+                    if self.device.present_gles_texture(
+                        &self.surface,
+                        frame.color.texture(),
+                        frame.size,
+                        frame.top_down,
+                    ) == wgpu::DirectPresentResult::Presented
+                    {
+                        self.last_presented_frame = Some(frame.frame);
+                        self.needs_initial_present = false;
+                        self.redraw_requested = false;
+                        return true;
+                    }
+                }
+                wgpu::DirectPresentResult::Occluded => return false,
+                other => {
+                    tracing::debug!("direct GLES present fell back to shader blit: {other:?}");
+                }
+            }
+        }
         let surface_texture = self.acquire_surface_texture();
         // Stamp completion time after acquire returns so a blocking `SurfaceError::Timeout`
         // still gets the full `UNPRESENTED_WATCHDOG` backoff before retrying.
@@ -1455,6 +1505,10 @@ impl Presenter {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound present"),
             });
+        let load = unbound_render::surface::present_load_op(
+            frame.is_some(),
+            frame.is_some_and(|f| f.fixed_game_view),
+        );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("unbound present"),
@@ -1463,7 +1517,7 @@ impl Presenter {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1483,7 +1537,9 @@ impl Presenter {
             }
         }
         self.queue.submit([encoder.finish()]);
-        window.pre_present_notify();
+        if !pre_present_notified {
+            window.pre_present_notify();
+        }
         self.queue.present(surface_texture);
         self.last_presented_frame = frame.map(|f| f.frame);
         self.needs_initial_present = false;

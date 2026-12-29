@@ -175,6 +175,61 @@ impl SurfacePresenter {
         Ok(())
     }
 
+    /// Presents `frame` without requiring a swapchain `wgpu::Texture` callback.
+    ///
+    /// On EGL/GLES surfaces, when `frame` fills the entire window (`!frame.fixed_game_view`) and
+    /// its format is sRGB-compatible with the window surface, this blits `frame.color` directly
+    /// onto the default framebuffer and calls `eglSwapBuffers` in a single `eglMakeCurrent` scope,
+    /// avoiding the intermediate swapchain renderbuffer, full-screen blit shader pass, and extra
+    /// `pbuffer` context switch. Falls back seamlessly to [`Self::present_frame`] otherwise.
+    pub fn present_frame_direct(&mut self, frame: Option<&Presented>) -> bool {
+        if self.surface.is_none() {
+            return false;
+        }
+        if self.surface_dirty {
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
+            self.surface_dirty = false;
+        }
+        if self.is_gles
+            && let Some(frame) = frame
+            && !frame.fixed_game_view
+            && let Some(surface) = &self.surface
+        {
+            match self.device.present_gles_texture(
+                surface,
+                frame.color.texture(),
+                frame.size,
+                frame.top_down,
+            ) {
+                wgpu::DirectPresentResult::Presented => {
+                    self.last_presented_frame = Some(frame.frame);
+                    return true;
+                }
+                wgpu::DirectPresentResult::Fallback => {}
+                wgpu::DirectPresentResult::Lost | wgpu::DirectPresentResult::Outdated => {
+                    surface.configure(&self.device, &self.config);
+                    if self.device.present_gles_texture(
+                        surface,
+                        frame.color.texture(),
+                        frame.size,
+                        frame.top_down,
+                    ) == wgpu::DirectPresentResult::Presented
+                    {
+                        self.last_presented_frame = Some(frame.frame);
+                        return true;
+                    }
+                }
+                wgpu::DirectPresentResult::Occluded => return false,
+                other => {
+                    tracing::debug!("direct GLES present fell back to shader blit: {other:?}");
+                }
+            }
+        }
+        self.present_frame(frame, |_| {})
+    }
+
     /// Acquires the next swapchain texture, blits `frame` (or clears black if `None`), invokes
     /// `on_surface_texture` (for platform hooks such as `window.pre_present_notify()` or native
     /// plugin frame scopes), and presents. Returns `true` if a swapchain frame was presented.
@@ -247,6 +302,7 @@ impl SurfacePresenter {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("unbound present"),
                 });
+            let load = present_load_op(frame.is_some(), frame.is_some_and(|f| f.fixed_game_view));
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("unbound present"),
@@ -255,7 +311,7 @@ impl SurfacePresenter {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -414,6 +470,17 @@ pub fn present_params(device: &wgpu::Device) -> wgpu::Buffer {
     })
 }
 
+/// Selects the swapchain color load operation for the shader present pass: `DontCare` when a
+/// full-screen frame overwrites every pixel, or `Clear(BLACK)` when letterboxing or presenting an
+/// empty frame.
+pub fn present_load_op(has_frame: bool, fixed_game_view: bool) -> wgpu::LoadOp<wgpu::Color> {
+    if has_frame && !fixed_game_view {
+        wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+    } else {
+        wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+    }
+}
+
 /// Computes the 4-float uniform passed to the present blit shader.
 pub fn present_mode_uniform(frame: &Presented, srgb: bool) -> [f32; 4] {
     [
@@ -558,5 +625,22 @@ mod tests {
                 wgpu::TextureFormat::Rgba8Unorm
             )
         );
+    }
+
+    #[test]
+    fn present_load_op_skips_clear_only_on_fullscreen_frame() {
+        assert!(matches!(
+            present_load_op(true, false),
+            wgpu::LoadOp::DontCare(_)
+        ));
+        // Controls: letterboxed fixed Game view and empty frames must still clear black.
+        assert!(matches!(
+            present_load_op(true, true),
+            wgpu::LoadOp::Clear(_)
+        ));
+        assert!(matches!(
+            present_load_op(false, false),
+            wgpu::LoadOp::Clear(_)
+        ));
     }
 }

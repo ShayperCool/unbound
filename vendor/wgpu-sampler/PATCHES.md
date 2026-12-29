@@ -683,6 +683,42 @@ each HAL backend already clamps padded block copies to virtual mip extents.
     `has_copy_partial_init_tracker_coverage` so whole-mip physical block uploads do not trigger a
     redundant zero-fill clear pass before `write_texture`.
 
+## GLES/EGL presentation fast path and command-stream state deduplication (`gles-present-and-state-opt.patch`)
+
+On OpenGL ES 3.0 (especially mobile and translated/virtualized EGL drivers), standard `wgpu`
+presentation paid for an intermediate swapchain renderbuffer pass (`blit.wgsl` + two extra
+`eglMakeCurrent(pbuffer)` switches), a second full-screen `glBlitFramebuffer` copy, and an
+unconditional `glFinish()` pipeline stall before `eglSwapBuffers()`. Meanwhile, `wgpu-hal`'s
+GLES `CommandEncoder` re-emitted redundant UBO/SSBO, texture/tex-parameter, sampler, program,
+index/vertex-buffer, vertex-attribute, and depth-state GL calls across consecutive draws.
+
+- `wgpu-hal/src/gles/egl.rs` + `mod.rs`:
+  - Gates the `glFinish()` before `eglSwapBuffers()` (`needs_present_finish_for_vendor`, cached
+    on `Surface::present_finish`) to non-Android NVIDIA drivers (preserving the desktop NVIDIA 580
+    multi-thread render-texture fix in `tests/projects/lod`) while removing the full-pipeline GPU
+    drain on Android GLES3 and non-NVIDIA drivers.
+  - Invalidates the dead `sc.renderbuffer` via `glInvalidateFramebuffer` (`supports_invalidate_framebuffer`)
+    after `glBlitFramebuffer` in `Surface::present()` so mobile tile-based GPUs can skip storing
+    the temporary swapchain color buffer back to DRAM.
+  - Adds `AdapterContext::try_get_without_egl_lock`, `Swapchain::present_fbo`, `Surface::alpha_bits`,
+    `direct_present_srgb_compatible`, and `Surface::present_texture_raw` to blit a single-sampled
+    2D color texture directly onto `FBO 0` and swap in a single `eglMakeCurrent(surface)` scope
+    (preserving alpha-to-1.0 only when `alpha_bits > 0`, strict sRGB compatibility on GLES 3.0,
+    and releasing `wgpu-core` resource guards in `before_swap` prior to `eglSwapBuffers()`).
+- `wgpu/src/api/device.rs`:
+  - Exposes `DirectPresentResult` and `Device::present_gles_texture` as a safe fallback-capable
+    wrapper over `Surface::present_texture_raw`, validating bounds and `TEXTURE_2D` storage.
+- `wgpu-hal/src/gles/command.rs` + `queue.rs`:
+  - Deduplicates per-command-buffer `BindBuffer` (UBO/SSBO), `BindTexture` (including cross-unit
+    invalidation when the same texture handle is rebound with different mip/aspect parameters),
+    `BindSampler`, `SetProgram`, `SetIndexBuffer`, `set_vertex_buffer`, GLES 3.0 vertex-attribute
+    churn when `VertexBufferLayout` is unchanged, `SetDepth`, and `ConfigureDepthStencil`, with
+    state invalidation across `begin_encoding`, copies, buffer clears/barriers, and render-pass
+    boundaries.
+  - Skips the `glUniform1ui` call for `first_instance` when the program has no `first_instance_location`.
+  - Covered by real GL GPU pixel-readback and unit tests in `crates/unbound-render/src/gl_backend_tests.rs`.
+
+
 
 
 

@@ -1603,15 +1603,17 @@ impl UnityRenderer {
                         })
                     });
                     // Fullscreen `depth_compare: Always` overwrites every depth texel, so
-                    // `LoadOp::Clear(1.0)` avoids DRAM depth load; stencil is untouched (`None`
-                    // keeps stencil read-only and preserved without load/store).
+                    // `LoadOp::DontCare` avoids both DRAM depth load and redundant clear; stencil
+                    // is untouched (`None` keeps stencil read-only and preserved).
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound depth blit"),
                         color_attachments: &[],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &b.destination,
                             depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
+                                load: wgpu::LoadOp::DontCare(unsafe {
+                                    wgpu::LoadOpDontCare::enabled()
+                                }),
                                 store: wgpu::StoreOp::Store,
                             }),
                             stencil_ops: None,
@@ -1677,7 +1679,9 @@ impl UnityRenderer {
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                load: wgpu::LoadOp::DontCare(unsafe {
+                                    wgpu::LoadOpDontCare::enabled()
+                                }),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -1781,6 +1785,7 @@ impl UnityRenderer {
                         .shaders
                         .compute_bindings
                         .depth_copy_group(&device, &layout, &c.depth);
+                    // Fullscreen `blend: None` with `ColorWrites::ALL` overwrites every texel.
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound depth copy"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1788,7 +1793,9 @@ impl UnityRenderer {
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                load: wgpu::LoadOp::DontCare(unsafe {
+                                    wgpu::LoadOpDontCare::enabled()
+                                }),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],

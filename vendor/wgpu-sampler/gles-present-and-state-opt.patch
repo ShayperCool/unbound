@@ -1,0 +1,1435 @@
+diff --git a/wgpu-hal/src/gles/command.rs b/wgpu-hal/src/gles/command.rs
+index bd80f9540b..8474447669 100644
+--- a/wgpu-hal/src/gles/command.rs
++++ b/wgpu-hal/src/gles/command.rs
+@@ -5,6 +5,25 @@ use arrayvec::ArrayVec;
+ 
+ use super::{conv, Command as C};
+ 
++const MAX_TRACKED_UBOS: usize = 32;
++const MAX_TRACKED_SSBOS: usize = 16;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct BoundBufferRange {
++    raw: glow::Buffer,
++    offset: i32,
++    size: i32,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct BoundTexture {
++    raw: glow::Texture,
++    target: super::BindTarget,
++    aspects: crate::FormatAspects,
++    mip_start: u32,
++    mip_end: u32,
++}
++
+ #[derive(Clone, Copy, Debug, Default)]
+ struct TextureSlotDesc {
+     tex_target: super::BindTarget,
+@@ -14,6 +33,15 @@ struct TextureSlotDesc {
+ pub(super) struct State {
+     topology: u32,
+     primitive: super::PrimitiveState,
++    program: Option<glow::Program>,
++    index_buffer: Option<glow::Buffer>,
++    depth: Option<super::DepthState>,
++    depth_stencil_aspects: Option<crate::FormatAspects>,
++    bound_ubos: [Option<BoundBufferRange>; MAX_TRACKED_UBOS],
++    bound_ssbos: [Option<BoundBufferRange>; MAX_TRACKED_SSBOS],
++    bound_textures: [Option<BoundTexture>; super::MAX_TEXTURE_SLOTS],
++    bound_texture_mask: u32,
++    bound_samplers: [Option<Option<glow::Sampler>>; super::MAX_TEXTURE_SLOTS],
+     index_format: wgt::IndexFormat,
+     index_offset: wgt::BufferAddress,
+     vertex_buffers: [(
+@@ -48,6 +76,15 @@ impl Default for State {
+         Self {
+             topology: Default::default(),
+             primitive: Default::default(),
++            program: None,
++            index_buffer: None,
++            depth: None,
++            depth_stencil_aspects: None,
++            bound_ubos: [None; MAX_TRACKED_UBOS],
++            bound_ssbos: [None; MAX_TRACKED_SSBOS],
++            bound_textures: [None; super::MAX_TEXTURE_SLOTS],
++            bound_texture_mask: 0,
++            bound_samplers: [None; super::MAX_TEXTURE_SLOTS],
+             index_format: Default::default(),
+             index_offset: Default::default(),
+             vertex_buffers: Default::default(),
+@@ -192,6 +229,13 @@ impl super::CommandEncoder {
+         }
+     }
+ 
++    fn invalidate_bound_textures(&mut self) {
++        if self.state.bound_texture_mask != 0 {
++            self.state.bound_textures = [None; super::MAX_TEXTURE_SLOTS];
++            self.state.bound_texture_mask = 0;
++        }
++    }
++
+     fn rebind_sampler_states(&mut self, dirty_textures: u32, dirty_samplers: u32) {
+         for (texture_index, slot) in self.state.texture_slots.iter().enumerate() {
+             if dirty_textures & (1 << texture_index) != 0
+@@ -202,9 +246,12 @@ impl super::CommandEncoder {
+                 let sampler = slot
+                     .sampler_index
+                     .and_then(|si| self.state.samplers[si as usize]);
+-                self.cmd_buffer
+-                    .commands
+-                    .push(C::BindSampler(texture_index as u32, sampler));
++                if self.state.bound_samplers[texture_index] != Some(sampler) {
++                    self.state.bound_samplers[texture_index] = Some(sampler);
++                    self.cmd_buffer
++                        .commands
++                        .push(C::BindSampler(texture_index as u32, sampler));
++                }
+             }
+         }
+     }
+@@ -232,7 +279,10 @@ impl super::CommandEncoder {
+     }
+ 
+     fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
+-        self.cmd_buffer.commands.push(C::SetProgram(inner.program));
++        if self.state.program != Some(inner.program) {
++            self.state.program = Some(inner.program);
++            self.cmd_buffer.commands.push(C::SetProgram(inner.program));
++        }
+ 
+         self.state
+             .first_instance_location
+@@ -294,6 +344,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             if !bar.usage.from.contains(wgt::BufferUses::STORAGE_READ_WRITE) {
+                 continue;
+             }
++            if bar.usage.to.contains(wgt::BufferUses::VERTEX) {
++                for vat in self.state.vertex_attributes.drain(..) {
++                    self.cmd_buffer
++                        .commands
++                        .push(C::UnsetVertexAttribute(vat.location));
++                }
++                for (i, (_, vb)) in self.state.vertex_buffers.iter().enumerate() {
++                    if vb.is_some() {
++                        self.state.dirty_vbuf_mask |= 1 << i;
++                    }
++                }
++            }
++            if bar.usage.to.contains(wgt::BufferUses::INDEX) {
++                self.state.index_buffer = None;
++            }
+             self.cmd_buffer
+                 .commands
+                 .push(C::BufferBarrier(bar.buffer.raw.unwrap(), bar.usage.to));
+@@ -333,6 +398,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     }
+ 
+     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
++        if buffer.target == glow::ELEMENT_ARRAY_BUFFER {
++            self.state.index_buffer = None;
++        }
+         self.cmd_buffer.commands.push(C::ClearBuffer {
+             dst: buffer.clone(),
+             dst_target: buffer.target,
+@@ -375,6 +443,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         T: Iterator<Item = crate::TextureCopy>,
+     {
+         let (dst_raw, dst_target) = dst.inner.as_native();
++        self.invalidate_bound_textures();
+         for copy in regions {
+             self.cmd_buffer
+                 .commands
+@@ -400,6 +469,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     {
+         let (src_raw, src_target) = src.inner.as_native();
+         let (dst_raw, dst_target) = dst.inner.as_native();
++        self.invalidate_bound_textures();
+         for mut copy in regions {
+             copy.clamp_size_to_virtual(&src.copy_size, &dst.copy_size);
+             self.cmd_buffer.commands.push(C::CopyTextureToTexture {
+@@ -421,6 +491,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         T: Iterator<Item = crate::BufferTextureCopy>,
+     {
+         let (dst_raw, dst_target) = dst.inner.as_native();
++        self.invalidate_bound_textures();
+ 
+         for mut copy in regions {
+             copy.clamp_size_to_virtual(&dst.copy_size);
+@@ -482,6 +553,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         offset: wgt::BufferAddress,
+         _stride: wgt::BufferSize,
+     ) {
++        if buffer.target == glow::ELEMENT_ARRAY_BUFFER {
++            self.state.index_buffer = None;
++        }
+         let start = self.cmd_buffer.queries.len();
+         self.cmd_buffer
+             .queries
+@@ -515,6 +589,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         self.state.resolve_attachments.clear();
+         self.state.invalidate_attachments.clear();
+         self.state.primitive.conservative = false;
++        // `ResetFramebuffer` enables `depth_mask(true)` and disables `DEPTH_TEST` / `STENCIL_TEST`.
++        self.state.depth = None;
++        self.state.depth_stencil_aspects = Some(crate::FormatAspects::empty());
+         if let Some(label) = desc.label {
+             let range = self.cmd_buffer.add_marker(label);
+             self.cmd_buffer.commands.push(C::PushDebugGroup(range));
+@@ -659,11 +736,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 let c = &cat.clear_value;
+                 self.cmd_buffer.commands.push(
+                     match cat.target.view.format.sample_type(None, None).unwrap() {
+-                        wgt::TextureSampleType::Float { .. } => C::ClearColorF {
+-                            draw_buffer: i as u32,
+-                            color: [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
+-                            is_srgb: cat.target.view.format.is_srgb(),
+-                        },
++                        wgt::TextureSampleType::Float { .. } => {
++                            let is_srgb = cat.target.view.format.is_srgb();
++                            if is_srgb {
++                                // `Workarounds::MESA_I915_SRGB_SHADER_CLEAR` binds a clear program
++                                // and disables depth/stencil test when clearing sRGB attachments.
++                                self.state.program = None;
++                                self.state.depth_stencil_aspects = None;
++                            }
++                            C::ClearColorF {
++                                draw_buffer: i as u32,
++                                color: [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
++                                is_srgb,
++                            }
++                        }
+                         wgt::TextureSampleType::Uint => C::ClearColorU(
+                             i as u32,
+                             [c.r as u32, c.g as u32, c.b as u32, c.a as u32],
+@@ -720,6 +806,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         self.state.instance_vbuf_mask = 0;
+         self.state.dirty_vbuf_mask = 0;
+         self.state.active_first_instance = 0;
++        for (_, vb) in self.state.vertex_buffers.iter_mut() {
++            *vb = None;
++        }
+         self.state.color_targets.clear();
+         for vat in &self.state.vertex_attributes {
+             self.cmd_buffer
+@@ -774,13 +863,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                         }
+                         _ => unreachable!(),
+                     };
+-                    self.cmd_buffer.commands.push(C::BindBuffer {
+-                        target,
+-                        slot,
+-                        buffer: raw,
+-                        offset,
+-                        size,
+-                    });
++                    let bound = BoundBufferRange { raw, offset, size };
++                    let redundant = match target {
++                        glow::UNIFORM_BUFFER if (slot as usize) < MAX_TRACKED_UBOS => {
++                            let entry = &mut self.state.bound_ubos[slot as usize];
++                            if *entry == Some(bound) {
++                                true
++                            } else {
++                                *entry = Some(bound);
++                                false
++                            }
++                        }
++                        glow::SHADER_STORAGE_BUFFER if (slot as usize) < MAX_TRACKED_SSBOS => {
++                            let entry = &mut self.state.bound_ssbos[slot as usize];
++                            if *entry == Some(bound) {
++                                true
++                            } else {
++                                *entry = Some(bound);
++                                false
++                            }
++                        }
++                        _ => false,
++                    };
++                    if !redundant {
++                        self.cmd_buffer.commands.push(C::BindBuffer {
++                            target,
++                            slot,
++                            buffer: raw,
++                            offset,
++                            size,
++                        });
++                    }
+                 }
+                 super::RawBinding::Sampler(sampler) => {
+                     dirty_samplers |= 1 << slot;
+@@ -794,13 +907,42 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 } => {
+                     dirty_textures |= 1 << slot;
+                     self.state.texture_slots[slot as usize].tex_target = target;
+-                    self.cmd_buffer.commands.push(C::BindTexture {
+-                        slot,
+-                        texture: raw,
++                    let next = BoundTexture {
++                        raw,
+                         target,
+                         aspects,
+-                        mip_levels: mip_levels.clone(),
+-                    });
++                        mip_start: mip_levels.start,
++                        mip_end: mip_levels.end,
++                    };
++                    if self.state.bound_textures[slot as usize] != Some(next) {
++                        // `TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`, and `DEPTH_STENCIL_TEXTURE_MODE`
++                        // are per-texture-object state in GL/GLES: if another unit had the same
++                        // texture bound with different parameters, invalidate its cached entry.
++                        let mut mask = self.state.bound_texture_mask & !(1u32 << slot);
++                        while mask != 0 {
++                            let other = mask.trailing_zeros() as usize;
++                            mask &= mask - 1;
++                            if let Some(bt) = self.state.bound_textures[other] {
++                                if bt.raw == raw
++                                    && (bt.mip_start != next.mip_start
++                                        || bt.mip_end != next.mip_end
++                                        || bt.aspects != next.aspects)
++                                {
++                                    self.state.bound_textures[other] = None;
++                                    self.state.bound_texture_mask &= !(1u32 << other);
++                                }
++                            }
++                        }
++                        self.state.bound_textures[slot as usize] = Some(next);
++                        self.state.bound_texture_mask |= 1u32 << slot;
++                        self.cmd_buffer.commands.push(C::BindTexture {
++                            slot,
++                            texture: raw,
++                            target,
++                            aspects,
++                            mip_levels: mip_levels.clone(),
++                        });
++                    }
+                 }
+                 super::RawBinding::Image(ref binding) => {
+                     self.cmd_buffer.commands.push(C::BindImage {
+@@ -901,7 +1043,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                     attribute_desc: vat.clone(),
+                 });
+             }
+-        } else {
++        } else if self.state.vertex_attributes.as_slice() != &pipeline.vertex_attributes[..] {
+             for vat in &self.state.vertex_attributes {
+                 self.cmd_buffer
+                     .commands
+@@ -960,7 +1102,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         }
+         if let Some(ref depth) = pipeline.depth {
+             aspects |= crate::FormatAspects::DEPTH;
+-            self.cmd_buffer.commands.push(C::SetDepth(depth.clone()));
++            if self.state.depth.as_ref() != Some(depth) {
++                self.state.depth = Some(depth.clone());
++                self.cmd_buffer.commands.push(C::SetDepth(depth.clone()));
++            }
+         }
+         if let Some(ref stencil) = pipeline.stencil {
+             aspects |= crate::FormatAspects::STENCIL;
+@@ -987,9 +1132,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 });
+             }
+         }
+-        self.cmd_buffer
+-            .commands
+-            .push(C::ConfigureDepthStencil(aspects));
++        if self.state.depth_stencil_aspects != Some(aspects) {
++            self.state.depth_stencil_aspects = Some(aspects);
++            self.cmd_buffer
++                .commands
++                .push(C::ConfigureDepthStencil(aspects));
++        }
+ 
+         // set multisampling state
+         if pipeline.alpha_to_coverage_enabled != self.state.alpha_to_coverage_enabled {
+@@ -1042,21 +1190,26 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     ) {
+         self.state.index_offset = binding.offset;
+         self.state.index_format = format;
+-        self.cmd_buffer
+-            .commands
+-            .push(C::SetIndexBuffer(binding.buffer.raw.unwrap()));
++        let raw = binding.buffer.raw.unwrap();
++        if self.state.index_buffer != Some(raw) {
++            self.state.index_buffer = Some(raw);
++            self.cmd_buffer.commands.push(C::SetIndexBuffer(raw));
++        }
+     }
+     unsafe fn set_vertex_buffer<'a>(
+         &mut self,
+         index: u32,
+         binding: crate::BufferBinding<'a, super::Buffer>,
+     ) {
+-        self.state.dirty_vbuf_mask |= 1 << index;
+-        let (_, ref mut vb) = self.state.vertex_buffers[index as usize];
+-        *vb = Some(super::BufferBinding {
++        let next = super::BufferBinding {
+             raw: binding.buffer.raw.unwrap(),
+             offset: binding.offset,
+-        });
++        };
++        let (_, ref mut vb) = self.state.vertex_buffers[index as usize];
++        if vb.as_ref() != Some(&next) {
++            self.state.dirty_vbuf_mask |= 1 << index;
++            *vb = Some(next);
++        }
+     }
+     unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth: Range<f32>) {
+         self.cmd_buffer.commands.push(C::SetViewport {
+@@ -1357,3 +1510,343 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         unimplemented!()
+     }
+ }
++
++#[cfg(not(webgl))]
++#[doc(hidden)]
++pub mod dedup_self_test {
++    use alloc::{boxed::Box, sync::Arc, vec};
++    use core::num::NonZeroU32;
++
++    use crate::CommandEncoder as _;
++
++    use super::*;
++
++    fn test_encoder(
++        private_caps: super::super::PrivateCapabilities,
++    ) -> super::super::CommandEncoder {
++        let counters = Arc::new(wgt::HalCounters::default());
++        counters.command_encoders.add(1);
++        let mut enc = super::super::CommandEncoder {
++            cmd_buffer: super::super::CommandBuffer::default(),
++            state: State::default(),
++            private_caps,
++            counters,
++        };
++        unsafe { enc.begin_encoding(None) }.unwrap();
++        enc
++    }
++
++    fn make_buffer(id: u32, target: super::super::BindTarget) -> super::super::Buffer {
++        super::super::Buffer {
++            raw: Some(glow::NativeBuffer(NonZeroU32::new(id).unwrap())),
++            target,
++            size: 256,
++            map_flags: 0,
++            map_state: Arc::new(super::super::MaybeMutex::new(
++                super::super::BufferMapState {
++                    mapped: false,
++                    data: None,
++                    offset_of_current_mapping: 0,
++                },
++            )),
++            drop_guard: None,
++        }
++    }
++
++    fn make_pipeline(
++        program_id: u32,
++        stride: u32,
++        step: wgt::VertexStepMode,
++        attr_offset: u32,
++        attr_location: u32,
++        first_instance_loc: Option<glow::UniformLocation>,
++    ) -> super::super::RenderPipeline {
++        let mut vertex_buffers: Box<[Option<super::super::VertexBufferDesc>]> =
++            vec![None; crate::MAX_VERTEX_BUFFERS].into_boxed_slice();
++        vertex_buffers[0] = Some(super::super::VertexBufferDesc {
++            step,
++            stride,
++        });
++        super::super::RenderPipeline {
++            inner: Arc::new(super::super::PipelineInner {
++                program: glow::NativeProgram(NonZeroU32::new(program_id).unwrap()),
++                sampler_map: [None; super::super::MAX_TEXTURE_SLOTS],
++                first_instance_location: first_instance_loc,
++                immediates_descs: ArrayVec::new(),
++                clip_distance_count: 0,
++                cached: true,
++            }),
++            primitive: wgt::PrimitiveState::default(),
++            vertex_buffers,
++            vertex_attributes: vec![super::super::AttributeDesc {
++                location: attr_location,
++                offset: attr_offset,
++                buffer_index: 0,
++                format_desc: super::super::VertexFormatDesc {
++                    element_count: 3,
++                    element_format: glow::FLOAT,
++                    attrib_kind: super::super::VertexAttribKind::Float,
++                },
++            }]
++            .into_boxed_slice(),
++            color_targets: Box::new([]),
++            depth: None,
++            depth_bias: wgt::DepthBiasState::default(),
++            stencil: None,
++            alpha_to_coverage_enabled: false,
++            patch_control_points: 0,
++        }
++    }
++
++    pub fn cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state() {
++        let mut enc = test_encoder(super::super::PrivateCapabilities::empty());
++        let tex_raw = glow::NativeTexture(NonZeroU32::new(42).unwrap());
++
++        let tex_entry = |binding: u32| wgt::BindGroupLayoutEntry {
++            binding,
++            visibility: wgt::ShaderStages::FRAGMENT,
++            ty: wgt::BindingType::Texture {
++                sample_type: wgt::TextureSampleType::Float { filterable: true },
++                view_dimension: wgt::TextureViewDimension::D2,
++                multisampled: false,
++            },
++            count: None,
++        };
++        let layout = super::super::PipelineLayout {
++            group_infos: vec![Some(super::super::BindGroupLayoutInfo {
++                entries: Arc::from([tex_entry(0), tex_entry(1)]),
++                binding_to_slot: vec![0, 1].into_boxed_slice(),
++            })]
++            .into_boxed_slice(),
++            naga_options: Default::default(),
++        };
++
++        let bg_unit0_mip0 = super::super::BindGroup {
++            contents: vec![super::super::RawBinding::Texture {
++                raw: tex_raw,
++                target: glow::TEXTURE_2D,
++                aspects: crate::FormatAspects::COLOR,
++                mip_levels: 0..1,
++            }]
++            .into_boxed_slice(),
++        };
++        let bg_unit1_mip1 = super::super::BindGroup {
++            contents: vec![
++                super::super::RawBinding::Texture {
++                    raw: tex_raw,
++                    target: glow::TEXTURE_2D,
++                    aspects: crate::FormatAspects::COLOR,
++                    mip_levels: 0..1,
++                },
++                super::super::RawBinding::Texture {
++                    raw: tex_raw,
++                    target: glow::TEXTURE_2D,
++                    aspects: crate::FormatAspects::COLOR,
++                    mip_levels: 1..2,
++                },
++            ]
++            .into_boxed_slice(),
++        };
++        let bg_unit1_stencil = super::super::BindGroup {
++            contents: vec![
++                super::super::RawBinding::Texture {
++                    raw: tex_raw,
++                    target: glow::TEXTURE_2D,
++                    aspects: crate::FormatAspects::DEPTH,
++                    mip_levels: 0..1,
++                },
++                super::super::RawBinding::Texture {
++                    raw: tex_raw,
++                    target: glow::TEXTURE_2D,
++                    aspects: crate::FormatAspects::STENCIL,
++                    mip_levels: 0..1,
++                },
++            ]
++            .into_boxed_slice(),
++        };
++
++        let bind_tex_count = |enc: &super::super::CommandEncoder| {
++            enc.cmd_buffer
++                .commands
++                .iter()
++                .filter(|c| matches!(c, C::BindTexture { .. }))
++                .count()
++        };
++
++        // 1. Bind tex_raw mip 0..1 on unit 0 -> emits 1 BindTexture.
++        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
++        assert_eq!(bind_tex_count(&enc), 1);
++
++        // 2. Re-binding identical mip 0..1 on unit 0 is deduplicated (0 new BindTexture).
++        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
++        assert_eq!(bind_tex_count(&enc), 1);
++
++        // 3. Binding same tex_raw with mip 1..2 on unit 1 must invalidate unit 0's cache entry
++        // because GL TEXTURE_BASE_LEVEL/MAX_LEVEL are per-texture-object state.
++        unsafe { enc.set_bind_group(&layout, 0, &bg_unit1_mip1, &[]) };
++        assert_eq!(bind_tex_count(&enc), 2);
++        assert!(enc.state.bound_textures[0].is_none());
++        assert_eq!(enc.state.bound_texture_mask & 1, 0);
++
++        // 4. Re-binding unit 0 mip 0..1 must NOT be deduplicated; it re-emits BindTexture
++        // and invalidates unit 1.
++        unsafe { enc.set_bind_group(&layout, 0, &bg_unit0_mip0, &[]) };
++        assert_eq!(bind_tex_count(&enc), 3);
++        assert!(enc.state.bound_textures[1].is_none());
++
++        // 5. Same for DEPTH vs STENCIL aspects on the same handle across units 0 and 1.
++        let before_aspect = bind_tex_count(&enc);
++        unsafe { enc.set_bind_group(&layout, 0, &bg_unit1_stencil, &[]) };
++        assert_eq!(bind_tex_count(&enc), before_aspect + 2);
++        assert!(enc.state.bound_textures[0].is_none());
++    }
++
++    pub fn gles30_vertex_attribute_dedup_and_transition_dirty_mask() {
++        // Pure GLES 3.0 capabilities: no VERTEX_BUFFER_LAYOUT, with MEMORY_BARRIERS for barrier test.
++        let mut enc = test_encoder(super::super::PrivateCapabilities::MEMORY_BARRIERS);
++        let vb = make_buffer(7, glow::ARRAY_BUFFER);
++
++        let p_base = make_pipeline(1, 16, wgt::VertexStepMode::Vertex, 0, 0, None);
++        let p_same_layout = make_pipeline(2, 16, wgt::VertexStepMode::Vertex, 0, 0, None);
++        let p_diff_stride = make_pipeline(3, 32, wgt::VertexStepMode::Vertex, 0, 0, None);
++        let p_diff_attr = make_pipeline(4, 32, wgt::VertexStepMode::Vertex, 4, 0, None);
++        let p_instanced = make_pipeline(5, 32, wgt::VertexStepMode::Instance, 4, 0, None);
++
++        let count_attr_cmds = |enc: &super::super::CommandEncoder| {
++            let set = enc
++                .cmd_buffer
++                .commands
++                .iter()
++                .filter(|c| matches!(c, C::SetVertexAttribute { .. }))
++                .count();
++            let unset = enc
++                .cmd_buffer
++                .commands
++                .iter()
++                .filter(|c| matches!(c, C::UnsetVertexAttribute(_)))
++                .count();
++            (set, unset)
++        };
++
++        // Initial pipeline + vertex buffer + draw -> 1 SetVertexAttribute, 0 Unset.
++        unsafe {
++            enc.set_render_pipeline(&p_base);
++            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 0, None));
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (1, 0));
++
++        // Switch to another program with identical vertex attributes & stride -> zero churn!
++        unsafe {
++            enc.set_render_pipeline(&p_same_layout);
++            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 0, None));
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (1, 0));
++
++        // Same pipeline, different vertex buffer offset -> re-emits SetVertexAttribute.
++        unsafe {
++            enc.set_vertex_buffer(0, crate::BufferBinding::new_unchecked(&vb, 16, None));
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (2, 0));
++
++        // Different stride with identical attributes -> re-emits SetVertexAttribute without Unset.
++        unsafe {
++            enc.set_render_pipeline(&p_diff_stride);
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (3, 0));
++
++        // Different attribute offset -> emits UnsetVertexAttribute + SetVertexAttribute.
++        unsafe {
++            enc.set_render_pipeline(&p_diff_attr);
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (4, 1));
++
++        // Instanced step mode + first_instance change -> re-emits SetVertexAttribute on both draws.
++        unsafe {
++            enc.set_render_pipeline(&p_instanced);
++            enc.draw(0, 3, 0, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (5, 1));
++        unsafe {
++            enc.draw(0, 3, 2, 1);
++        }
++        assert_eq!(count_attr_cmds(&enc), (6, 1));
++
++        // STORAGE_READ_WRITE -> VERTEX barrier must unset active attributes and only dirty
++        // slots that actually hold a vertex buffer (slot 0), never leaving unused slots stuck.
++        unsafe {
++            enc.transition_buffers(core::iter::once(crate::BufferBarrier {
++                buffer: &vb,
++                usage: crate::StateTransition {
++                    from: wgt::BufferUses::STORAGE_READ_WRITE,
++                    to: wgt::BufferUses::VERTEX,
++                },
++            }));
++        }
++        assert_eq!(enc.state.dirty_vbuf_mask, 1 << 0);
++        assert!(enc.state.vertex_attributes.is_empty());
++        assert_eq!(count_attr_cmds(&enc), (6, 2));
++    }
++
++    pub fn copy_query_results_invalidates_index_buffer_only_for_element_array_target() {
++        let mut enc = test_encoder(super::super::PrivateCapabilities::empty());
++        let ib_a = make_buffer(10, glow::ELEMENT_ARRAY_BUFFER);
++        let ib_b = make_buffer(11, glow::ELEMENT_ARRAY_BUFFER);
++        let copy_buf = make_buffer(12, glow::COPY_WRITE_BUFFER);
++        let qs = super::super::QuerySet {
++            queries: vec![glow::NativeQuery(NonZeroU32::new(1).unwrap())].into_boxed_slice(),
++            target: glow::ANY_SAMPLES_PASSED,
++        };
++
++        let set_ib_count = |enc: &super::super::CommandEncoder| {
++            enc.cmd_buffer
++                .commands
++                .iter()
++                .filter(|c| matches!(c, C::SetIndexBuffer(_)))
++                .count()
++        };
++
++        let binding_a = crate::BufferBinding::new_unchecked(&ib_a, 0, None);
++        unsafe { enc.set_index_buffer(binding_a.clone(), wgt::IndexFormat::Uint16) };
++        assert_eq!(set_ib_count(&enc), 1);
++
++        // Copying query results to a non-ELEMENT_ARRAY_BUFFER keeps index_buffer cache valid.
++        unsafe {
++            enc.copy_query_results(&qs, 0..1, &copy_buf, 0, wgt::BufferSize::new(8).unwrap())
++        };
++        unsafe { enc.set_index_buffer(binding_a.clone(), wgt::IndexFormat::Uint16) };
++        assert_eq!(set_ib_count(&enc), 1);
++
++        // Copying query results into an ELEMENT_ARRAY_BUFFER invalidates index_buffer cache
++        // so re-binding ib_a MUST emit C::SetIndexBuffer again.
++        unsafe { enc.copy_query_results(&qs, 0..1, &ib_b, 0, wgt::BufferSize::new(8).unwrap()) };
++        assert!(enc.state.index_buffer.is_none());
++        unsafe { enc.set_index_buffer(binding_a, wgt::IndexFormat::Uint16) };
++        assert_eq!(set_ib_count(&enc), 2);
++    }
++}
++
++#[cfg(all(test, not(webgl)))]
++mod tests {
++    use super::dedup_self_test;
++
++    #[test]
++    fn cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state() {
++        dedup_self_test::cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state();
++    }
++
++    #[test]
++    fn gles30_vertex_attribute_dedup_and_transition_dirty_mask() {
++        dedup_self_test::gles30_vertex_attribute_dedup_and_transition_dirty_mask();
++    }
++
++    #[test]
++    fn copy_query_results_invalidates_index_buffer_only_for_element_array_target() {
++        dedup_self_test::copy_query_results_invalidates_index_buffer_only_for_element_array_target(
++        );
++    }
++}
+diff --git a/wgpu-hal/src/gles/egl.rs b/wgpu-hal/src/gles/egl.rs
+index bf6b07f437..1c962db93d 100644
+--- a/wgpu-hal/src/gles/egl.rs
++++ b/wgpu-hal/src/gles/egl.rs
+@@ -3,7 +3,7 @@ use core::{
+     ffi,
+     mem::ManuallyDrop,
+     ptr,
+-    sync::atomic::{AtomicUsize, Ordering},
++    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+     time::Duration,
+ };
+ use std::sync::LazyLock;
+@@ -477,6 +477,21 @@ impl AdapterContext {
+         ReentrantMutexGuard::map(guard, |glow| &**glow)
+     }
+ 
++    /// Unbound: locks the [`glow::Context`] mutex without making the pbuffer EGL surface current,
++    /// returning `None` if the context is currently pinned on this thread.
++    pub unsafe fn try_get_without_egl_lock(
++        &self,
++    ) -> Option<MappedReentrantMutexGuard<'_, glow::Context>> {
++        let guard = self
++            .glow
++            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
++            .expect("Could not lock adapter context. This is most-likely a deadlock.");
++        if self.pin_depth.load(Ordering::Relaxed) != 0 {
++            return None;
++        }
++        Some(ReentrantMutexGuard::map(guard, |glow| &**glow))
++    }
++
+     /// Unbound: pins the EGL context current on the calling thread until the returned guard drops.
+     #[track_caller]
+     pub fn pin(&self) -> AdapterContextPin<'_> {
+@@ -1225,6 +1240,12 @@ impl crate::Instance for Instance {
+ 
+         inner.egl.unmake_current();
+ 
++        let alpha_bits = inner
++            .egl
++            .instance
++            .get_config_attrib(inner.egl.display, inner.config, khronos_egl::ALPHA_SIZE)
++            .unwrap_or(0);
++
+         Ok(Surface {
+             egl: inner.egl.clone(),
+             wsi: self.wsi.clone(),
+@@ -1233,6 +1254,8 @@ impl crate::Instance for Instance {
+             raw_window_handle: window_handle,
+             swapchain: RwLock::new(None),
+             srgb_kind: inner.srgb_kind,
++            alpha_bits,
++            present_finish: AtomicU8::new(if cfg!(target_os = "android") { 1 } else { 0 }),
+         })
+     }
+ 
+@@ -1349,6 +1372,9 @@ pub struct Swapchain {
+     wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
+     framebuffer: glow::Framebuffer,
+     renderbuffer: glow::Renderbuffer,
++    /// Unbound: read FBO used by `Surface::present_texture` to blit a rendered `TEXTURE_2D`
++    /// directly to the window's default framebuffer without an intermediate shader blit pass.
++    present_fbo: glow::Framebuffer,
+     /// Extent because the window lies
+     extent: wgt::Extent3d,
+     format: wgt::TextureFormat,
+@@ -1366,12 +1392,248 @@ pub struct Surface {
+     raw_window_handle: raw_window_handle::RawWindowHandle,
+     swapchain: RwLock<Option<Swapchain>>,
+     srgb_kind: SrgbFrameBufferKind,
++    alpha_bits: i32,
++    /// Unbound: cached decision for the desktop NVIDIA multi-threaded present wait
++    /// (`0` = unknown, `1` = skip `glFinish`, `2` = call `glFinish`).
++    present_finish: AtomicU8,
+ }
+ 
+ unsafe impl Send for Surface {}
+ unsafe impl Sync for Surface {}
+ 
++/// Unbound: returns whether `Surface::present` should wait with `glFinish()` before
++/// `eglSwapBuffers`. Only desktop non-Android NVIDIA drivers exhibited the multi-threaded
++/// render-texture corruption race (`tests/projects/lod`, NVIDIA 580); on Android and non-NVIDIA
++/// GL/GLES drivers `glFinish()` synchronously drains the GPU pipeline every frame.
++pub fn needs_present_finish_for_vendor(is_android: bool, vendor: &str) -> bool {
++    if is_android {
++        return false;
++    }
++    vendor
++        .as_bytes()
++        .windows(6)
++        .any(|w| w.eq_ignore_ascii_case(b"nvidia"))
++}
++
++/// Unbound: returns whether `glBlitFramebuffer` from a single-sampled `TEXTURE_2D` of `src_format`
++/// into an EGL window swapchain of `dst_format` preserves the exact encoded display bytes without
++/// unwanted sRGB conversion.
++pub fn direct_present_srgb_compatible(
++    is_embedded: bool,
++    src_format: wgt::TextureFormat,
++    dst_format: wgt::TextureFormat,
++    dst_has_srgb_framebuffer: bool,
++) -> bool {
++    if !matches!(
++        src_format,
++        wgt::TextureFormat::Rgba8Unorm
++            | wgt::TextureFormat::Rgba8UnormSrgb
++            | wgt::TextureFormat::Bgra8Unorm
++            | wgt::TextureFormat::Bgra8UnormSrgb
++    ) {
++        return false;
++    }
++    let dst_is_srgb = dst_format.is_srgb() && dst_has_srgb_framebuffer;
++    let src_is_srgb = src_format.is_srgb();
++    if is_embedded {
++        // GLES 3.0 core has no `GL_FRAMEBUFFER_SRGB` disable toggle, so `glBlitFramebuffer`
++        // converts whenever source and destination sRGB-ness differ. Require an exact match.
++        src_is_srgb == dst_is_srgb
++    } else {
++        // Desktop GL disables `GL_FRAMEBUFFER_SRGB` around the blit; require matching sRGB-ness
++        // or a non-sRGB source so linear filtering never triggers an unwanted sRGB decode.
++        src_is_srgb == dst_is_srgb || (!src_is_srgb && dst_has_srgb_framebuffer)
++    }
++}
++
++pub fn supports_invalidate_framebuffer(version: &glow::Version) -> bool {
++    if version.is_embedded {
++        version.major >= 3
++    } else {
++        version.major > 4 || (version.major == 4 && version.minor >= 3)
++    }
++}
++
+ impl Surface {
++    fn needs_present_finish(&self, gl: &glow::Context) -> bool {
++        let cached = self.present_finish.load(Ordering::Relaxed);
++        if cached != 0 {
++            return cached == 2;
++        }
++        let vendor = unsafe { gl.get_parameter_string(glow::VENDOR) };
++        let needed = needs_present_finish_for_vendor(cfg!(target_os = "android"), &vendor);
++        self.present_finish
++            .store(if needed { 2 } else { 1 }, Ordering::Relaxed);
++        needed
++    }
++
++    /// Unbound: blits a single-sampled `TEXTURE_2D` directly onto the window's default
++    /// framebuffer and swaps buffers in a single `eglMakeCurrent(surface)` scope, bypassing the
++    /// intermediate swapchain renderbuffer, shader blit pass, and extra `pbuffer` context switch.
++    ///
++    /// Calls `before_swap` right after detaching `raw_tex` (and optional `glFinish`) and right
++    /// before `eglSwapBuffers`, so callers can release `wgpu-core` resource locks before a
++    /// potentially VSync-blocking swap.
++    ///
++    /// Returns `Ok(true)` if the frame was presented directly, or `Ok(false)` when the caller
++    /// should fall back to the shader present pass (e.g., unsupported texture kind, sRGB mismatch
++    /// on GLES 3.0, or an already-pinned EGL context on this thread).
++    pub unsafe fn present_texture_raw(
++        &self,
++        raw_tex: glow::Texture,
++        tex_format: wgt::TextureFormat,
++        src_size: (u32, u32),
++        flip_y: bool,
++        context: &AdapterContext,
++        before_swap: impl FnOnce(),
++    ) -> Result<bool, crate::SurfaceError> {
++        let (src_w, src_h) = src_size;
++        if src_w == 0 || src_h == 0 {
++            return Ok(false);
++        }
++        let Some(gl) = (unsafe { context.try_get_without_egl_lock() }) else {
++            return Ok(false);
++        };
++        let swapchain = self.swapchain.read();
++        let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
++            "Surface has no swap-chain configured",
++        ))?;
++        let dst_w = sc.extent.width;
++        let dst_h = sc.extent.height;
++        if dst_w == 0 || dst_h == 0 {
++            return Ok(false);
++        }
++        if !direct_present_srgb_compatible(
++            gl.version().is_embedded,
++            tex_format,
++            sc.format,
++            !matches!(self.srgb_kind, SrgbFrameBufferKind::None),
++        ) {
++            return Ok(false);
++        }
++
++        self.egl
++            .instance
++            .make_current(
++                self.egl.display,
++                Some(sc.surface),
++                Some(sc.surface),
++                Some(self.egl.raw),
++            )
++            .map_err(|e| {
++                log::error!("make_current(surface) failed: {e}");
++                crate::SurfaceError::Lost
++            })?;
++
++        struct UnmakeCurrent<'a>(&'a EglContext);
++        impl Drop for UnmakeCurrent<'_> {
++            fn drop(&mut self) {
++                if let Err(e) =
++                    self.0
++                        .instance
++                        .make_current(self.0.display, None, None, None)
++                {
++                    log::error!("make_current(null) failed: {e}");
++                }
++            }
++        }
++        let unmake = UnmakeCurrent(&self.egl);
++
++        unsafe { gl.disable(glow::SCISSOR_TEST) };
++        unsafe { gl.color_mask(true, true, true, true) };
++        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
++        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.present_fbo)) };
++        unsafe {
++            gl.framebuffer_texture_2d(
++                glow::READ_FRAMEBUFFER,
++                glow::COLOR_ATTACHMENT0,
++                glow::TEXTURE_2D,
++                Some(raw_tex),
++                0,
++            )
++        };
++
++        if !gl.version().is_embedded && !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
++            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
++        }
++
++        let (src_y0, src_y1) = if flip_y {
++            (src_h as i32, 0)
++        } else {
++            (0, src_h as i32)
++        };
++        let filter = if src_w == dst_w && src_h == dst_h {
++            glow::NEAREST
++        } else {
++            glow::LINEAR
++        };
++        unsafe {
++            gl.blit_framebuffer(
++                0,
++                src_y0,
++                src_w as i32,
++                src_y1,
++                0,
++                0,
++                dst_w as i32,
++                dst_h as i32,
++                glow::COLOR_BUFFER_BIT,
++                filter,
++            )
++        };
++
++        // Match `blit.wgsl` (`vec4(rgb, 1.0)`) on window configs with an alpha channel so
++        // transparent clear/draw alpha never makes the OS window translucent.
++        if self.alpha_bits > 0 {
++            unsafe {
++                gl.color_mask(false, false, false, true);
++                gl.clear_color(0.0, 0.0, 0.0, 1.0);
++                gl.clear(glow::COLOR_BUFFER_BIT);
++                gl.color_mask(true, true, true, true);
++            }
++        }
++
++        if !gl.version().is_embedded && !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
++            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
++        }
++
++        unsafe {
++            gl.framebuffer_texture_2d(
++                glow::READ_FRAMEBUFFER,
++                glow::COLOR_ATTACHMENT0,
++                glow::TEXTURE_2D,
++                None,
++                0,
++            )
++        };
++        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
++
++        if self.needs_present_finish(&gl) {
++            unsafe { gl.finish() };
++        }
++
++        before_swap();
++
++        self.egl
++            .instance
++            .swap_buffers(self.egl.display, sc.surface)
++            .map_err(|e| {
++                log::error!("swap_buffers failed: {e}");
++                crate::SurfaceError::Lost
++            })?;
++
++        core::mem::forget(unmake);
++        self.egl
++            .instance
++            .make_current(self.egl.display, None, None, None)
++            .map_err(|e| {
++                log::error!("make_current(null) failed: {e}");
++                crate::SurfaceError::Lost
++            })?;
++
++        Ok(true)
++    }
++
+     pub(super) unsafe fn present(
+         &self,
+         _suf_texture: super::Texture,
+@@ -1426,17 +1688,26 @@ impl Surface {
+             )
+         };
+ 
++        // Unbound: `sc.renderbuffer` is never read again after presentation; invalidating it lets
++        // mobile tile-based GPUs skip storing it back to DRAM.
++        if supports_invalidate_framebuffer(gl.version()) {
++            unsafe {
++                gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0])
++            };
++        }
++
+         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+             unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+         }
+ 
+         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+         // Unbound: the presenting thread lets the window's copy finish before it gives the
+-        // context up. Another thread makes the same context current next and draws into render
+-        // textures; while the copy was still running, a render texture drawn then could keep a
+-        // quadrant of other data (measured on the NVIDIA 580 driver: tests/projects/lod, one to
+-        // three of 15,600 reads per run under load, none with this wait).
+-        unsafe { gl.finish() };
++        // context up on desktop NVIDIA drivers where another thread making the same context
++        // current could corrupt render-texture reads (NVIDIA 580, tests/projects/lod). Skipped on
++        // Android and non-NVIDIA GL/GLES drivers where `glFinish()` drains the pipeline every frame.
++        if self.needs_present_finish(&gl) {
++            unsafe { gl.finish() };
++        }
+ 
+         self.egl
+             .instance
+@@ -1469,6 +1740,7 @@ impl Surface {
+             Some(sc) => {
+                 unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
+                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
++                unsafe { gl.delete_framebuffer(sc.present_fbo) };
+                 Some((sc.surface, sc.wl_window))
+             }
+             None => None,
+@@ -1675,12 +1947,20 @@ impl crate::Surface for Surface {
+         unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
+         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+ 
++        let present_fbo = unsafe { gl.create_framebuffer() }.map_err(|error| {
++            unsafe { gl.delete_framebuffer(framebuffer) };
++            unsafe { gl.delete_renderbuffer(renderbuffer) };
++            log::error!("Internal direct-present framebuffer creation failed: {error}");
++            crate::DeviceError::OutOfMemory
++        })?;
++
+         let mut swapchain = self.swapchain.write();
+         *swapchain = Some(Swapchain {
+             surface,
+             wl_window,
+             renderbuffer,
+             framebuffer,
++            present_fbo,
+             extent: config.extent,
+             format: config.format,
+             format_desc,
+@@ -1801,4 +2081,105 @@ mod tests {
+             ]
+         );
+     }
++
++    #[test]
++    fn present_finish_gate_applies_only_to_non_android_nvidia() {
++        assert!(needs_present_finish_for_vendor(false, "NVIDIA Corporation"));
++        assert!(needs_present_finish_for_vendor(false, "nvidia"));
++        // Controls: Android (including NVIDIA Tegra/Shield or emulator) and non-NVIDIA desktop
++        // drivers must never stall the pipeline with `glFinish()`.
++        assert!(!needs_present_finish_for_vendor(true, "NVIDIA Corporation"));
++        assert!(!needs_present_finish_for_vendor(
++            true,
++            "Google (Apple)"
++        ));
++        assert!(!needs_present_finish_for_vendor(true, "Qualcomm"));
++        assert!(!needs_present_finish_for_vendor(true, "ARM"));
++        assert!(!needs_present_finish_for_vendor(false, "Mesa"));
++        assert!(!needs_present_finish_for_vendor(false, "Intel"));
++        assert!(!needs_present_finish_for_vendor(false, "AMD"));
++        assert!(!needs_present_finish_for_vendor(false, ""));
++    }
++
++    #[test]
++    fn direct_present_srgb_compatibility_guards_gles_and_desktop() {
++        use wgt::TextureFormat as Tf;
++        // GLES 3.0 (embedded): exact sRGB match required because GL_FRAMEBUFFER_SRGB is absent.
++        assert!(direct_present_srgb_compatible(
++            true,
++            Tf::Rgba8Unorm,
++            Tf::Rgba8Unorm,
++            false
++        ));
++        assert!(direct_present_srgb_compatible(
++            true,
++            Tf::Rgba8UnormSrgb,
++            Tf::Rgba8UnormSrgb,
++            true
++        ));
++        assert!(direct_present_srgb_compatible(
++            true,
++            Tf::Rgba8Unorm,
++            Tf::Rgba8UnormSrgb,
++            false
++        ));
++        // Negative controls on GLES: mismatched sRGB-ness and non-8-bit HDR formats must fall back.
++        assert!(!direct_present_srgb_compatible(
++            true,
++            Tf::Rgba8Unorm,
++            Tf::Rgba8UnormSrgb,
++            true
++        ));
++        assert!(!direct_present_srgb_compatible(
++            true,
++            Tf::Rgba8UnormSrgb,
++            Tf::Rgba8Unorm,
++            false
++        ));
++        assert!(!direct_present_srgb_compatible(
++            true,
++            Tf::Rgba16Float,
++            Tf::Rgba8Unorm,
++            false
++        ));
++
++        // Desktop GL: GL_FRAMEBUFFER_SRGB can be disabled for non-sRGB sources onto sRGB surfaces,
++        // while sRGB source onto non-sRGB surface falls back cleanly.
++        assert!(direct_present_srgb_compatible(
++            false,
++            Tf::Rgba8Unorm,
++            Tf::Rgba8UnormSrgb,
++            true
++        ));
++        assert!(!direct_present_srgb_compatible(
++            false,
++            Tf::Rgba8UnormSrgb,
++            Tf::Rgba8Unorm,
++            false
++        ));
++        assert!(!direct_present_srgb_compatible(
++            false,
++            Tf::Rgba16Float,
++            Tf::Rgba8UnormSrgb,
++            true
++        ));
++    }
++
++    #[test]
++    fn invalidate_framebuffer_version_gate() {
++        let ver = |is_embedded, major, minor| glow::Version {
++            major,
++            minor,
++            is_embedded,
++            revision: None,
++            vendor_info: String::new(),
++        };
++        assert!(supports_invalidate_framebuffer(&ver(true, 3, 0)));
++        assert!(supports_invalidate_framebuffer(&ver(true, 3, 2)));
++        assert!(!supports_invalidate_framebuffer(&ver(true, 2, 0)));
++        assert!(supports_invalidate_framebuffer(&ver(false, 4, 3)));
++        assert!(supports_invalidate_framebuffer(&ver(false, 4, 5)));
++        assert!(!supports_invalidate_framebuffer(&ver(false, 4, 2)));
++        assert!(!supports_invalidate_framebuffer(&ver(false, 3, 3)));
++    }
+ }
+diff --git a/wgpu-hal/src/gles/mod.rs b/wgpu-hal/src/gles/mod.rs
+index d91b8648b7..3bdc1ead1e 100644
+--- a/wgpu-hal/src/gles/mod.rs
++++ b/wgpu-hal/src/gles/mod.rs
+@@ -97,11 +97,17 @@ mod fence;
+ mod queue;
+ 
+ pub use fence::Fence;
++pub use glow;
++
++#[cfg(not(webgl))]
++#[doc(hidden)]
++pub use self::command::dedup_self_test;
+ 
+ #[cfg(not(any(windows, webgl)))]
+ pub use self::egl::{
+-    prefer_32bit_color_buffer, set_prefer_32bit_color_buffer, AdapterContext, AdapterContextLock,
+-    AdapterContextPin, OwnedAdapterContext,
++    direct_present_srgb_compatible, needs_present_finish_for_vendor, prefer_32bit_color_buffer,
++    set_prefer_32bit_color_buffer, supports_invalidate_framebuffer, AdapterContext,
++    AdapterContextLock, AdapterContextPin, OwnedAdapterContext,
+ };
+ #[cfg(not(any(windows, webgl)))]
+ pub use self::egl::{Instance, Surface};
+@@ -277,7 +283,7 @@ bitflags::bitflags! {
+ 
+ type BindTarget = u32;
+ 
+-#[derive(Debug, Default, Clone, Copy)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ enum VertexAttribKind {
+     #[default]
+     Float, // glVertexAttribPointer
+@@ -752,14 +758,14 @@ pub struct ShaderModule {
+ 
+ impl crate::DynShaderModule for ShaderModule {}
+ 
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
+ struct VertexFormatDesc {
+     element_count: i32,
+     element_format: u32,
+     attrib_kind: VertexAttribKind,
+ }
+ 
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
+ struct AttributeDesc {
+     location: u32,
+     offset: u32,
+@@ -767,7 +773,7 @@ struct AttributeDesc {
+     format_desc: VertexFormatDesc,
+ }
+ 
+-#[derive(Clone, Debug)]
++#[derive(Clone, Debug, PartialEq, Eq)]
+ struct BufferBinding {
+     raw: glow::Buffer,
+     offset: wgt::BufferAddress,
+@@ -822,7 +828,7 @@ unsafe impl Sync for PipelineInner {}
+ #[cfg(send_sync)]
+ unsafe impl Send for PipelineInner {}
+ 
+-#[derive(Clone, Debug)]
++#[derive(Clone, Debug, PartialEq, Eq)]
+ struct DepthState {
+     function: u32,
+     mask: bool,
+diff --git a/wgpu-hal/src/gles/queue.rs b/wgpu-hal/src/gles/queue.rs
+index 71ea3fb024..166ff270f9 100644
+--- a/wgpu-hal/src/gles/queue.rs
++++ b/wgpu-hal/src/gles/queue.rs
+@@ -220,8 +220,10 @@ impl super::Queue {
+                         )
+                     }
+                 } else {
+-                    unsafe {
+-                        gl.uniform_1_u32(first_instance_location.as_ref(), first_instance);
++                    if let Some(ref loc) = first_instance_location {
++                        unsafe {
++                            gl.uniform_1_u32(Some(loc), first_instance);
++                        }
+                     }
+ 
+                     // Don't use `gl.draw_arrays` for `instance_count == 1`.
+@@ -265,7 +267,9 @@ impl super::Queue {
+                         )
+                     }
+                 } else {
+-                    unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), first_instance) };
++                    if let Some(ref loc) = first_instance_location {
++                        unsafe { gl.uniform_1_u32(Some(loc), first_instance) };
++                    }
+ 
+                     if base_vertex == 0 {
+                         unsafe {
+@@ -301,7 +305,9 @@ impl super::Queue {
+                 indirect_offset,
+                 ref first_instance_location,
+             } => {
+-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
++                if let Some(ref loc) = first_instance_location {
++                    unsafe { gl.uniform_1_u32(Some(loc), 0) };
++                }
+ 
+                 unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
+                 unsafe { gl.draw_arrays_indirect_offset(topology, indirect_offset as i32) };
+@@ -313,7 +319,9 @@ impl super::Queue {
+                 indirect_offset,
+                 ref first_instance_location,
+             } => {
+-                unsafe { gl.uniform_1_u32(first_instance_location.as_ref(), 0) };
++                if let Some(ref loc) = first_instance_location {
++                    unsafe { gl.uniform_1_u32(Some(loc), 0) };
++                }
+ 
+                 unsafe { gl.bind_buffer(glow::DRAW_INDIRECT_BUFFER, Some(indirect_buf)) };
+                 unsafe {
+diff --git a/wgpu/src/api/device.rs b/wgpu/src/api/device.rs
+index 25f343e5f4..fb1656ab3f 100644
+--- a/wgpu/src/api/device.rs
++++ b/wgpu/src/api/device.rs
+@@ -939,6 +939,77 @@ impl Device {
+         work()
+     }
+ 
++    /// Unbound: directly blits a single-sampled 2D GLES/EGL texture onto `surface`'s default
++    /// framebuffer and swaps buffers without allocating/blitting through the intermediate
++    /// swapchain renderbuffer or taking an extra `pbuffer` `eglMakeCurrent` round-trip.
++    pub fn present_gles_texture(
++        &self,
++        surface: &crate::Surface<'_>,
++        texture: &crate::Texture,
++        src_size: (u32, u32),
++        flip_y: bool,
++    ) -> DirectPresentResult {
++        #[cfg(all(
++            wgpu_core,
++            gles,
++            any(feature = "parking_lot", std),
++            not(any(windows, webgl))
++        ))]
++        {
++            if src_size.0 == 0
++                || src_size.1 == 0
++                || src_size.0 > texture.width()
++                || src_size.1 > texture.height()
++            {
++                return DirectPresentResult::Fallback;
++            }
++            let hal_dev = unsafe { self.as_hal::<hal::api::Gles>() };
++            let hal_surface = unsafe { surface.as_hal::<hal::api::Gles>() };
++            let hal_tex = unsafe { texture.as_hal::<hal::api::Gles>() };
++            if let (Some(dev), Some(surf), Some(tex)) = (hal_dev, hal_surface, hal_tex) {
++                let raw_tex = match tex.inner {
++                    hal::gles::TextureInner::Texture {
++                        raw,
++                        target: hal::gles::glow::TEXTURE_2D,
++                    } => raw,
++                    _ => return DirectPresentResult::Fallback,
++                };
++                let tex_format = tex.format;
++                return match unsafe {
++                    surf.present_texture_raw(
++                        raw_tex,
++                        tex_format,
++                        src_size,
++                        flip_y,
++                        dev.context(),
++                        || drop(tex),
++                    )
++                } {
++                    Ok(true) => DirectPresentResult::Presented,
++                    Ok(false) => DirectPresentResult::Fallback,
++                    Err(hal::SurfaceError::Lost) => DirectPresentResult::Lost,
++                    Err(hal::SurfaceError::Outdated) => DirectPresentResult::Outdated,
++                    Err(hal::SurfaceError::Timeout) => DirectPresentResult::Timeout,
++                    Err(hal::SurfaceError::Occluded) => DirectPresentResult::Occluded,
++                    Err(hal::SurfaceError::Device(hal::DeviceError::OutOfMemory)) => {
++                        DirectPresentResult::OutOfMemory
++                    }
++                    Err(hal::SurfaceError::Device(_) | hal::SurfaceError::Other(_)) => {
++                        DirectPresentResult::Other
++                    }
++                };
++            }
++        }
++        #[cfg(not(all(
++            wgpu_core,
++            gles,
++            any(feature = "parking_lot", std),
++            not(any(windows, webgl))
++        )))]
++        let _ = (surface, texture, src_size, flip_y);
++        DirectPresentResult::Fallback
++    }
++
+     /// Destroy this device.
+     pub fn destroy(&self) {
+         self.inner.destroy()
+@@ -1252,6 +1323,27 @@ impl Drop for ErrorScopeGuard {
+     }
+ }
+ 
++/// Unbound: outcome of [`Device::present_gles_texture`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DirectPresentResult {
++    /// Blitted directly to the window framebuffer and swapped.
++    Presented,
++    /// Not eligible for direct blit; caller should run the standard shader present pass.
++    Fallback,
++    /// Surface lost; caller should reconfigure before retrying or falling back.
++    Lost,
++    /// Surface outdated; caller should reconfigure before retrying or falling back.
++    Outdated,
++    /// Surface occluded.
++    Occluded,
++    /// Presentation timed out.
++    Timeout,
++    /// Out of GPU memory.
++    OutOfMemory,
++    /// Other surface error.
++    Other,
++}
++
+ impl fmt::Debug for ErrorScopeGuard {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let ErrorScopeGuard {

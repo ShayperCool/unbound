@@ -3,7 +3,7 @@ use core::{
     ffi,
     mem::ManuallyDrop,
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 use std::sync::LazyLock;
@@ -475,6 +475,21 @@ impl AdapterContext {
             .expect("Could not lock adapter context. This is most-likely a deadlock.");
         debug_assert_eq!(self.pin_depth.load(Ordering::Relaxed), 0);
         ReentrantMutexGuard::map(guard, |glow| &**glow)
+    }
+
+    /// Unbound: locks the [`glow::Context`] mutex without making the pbuffer EGL surface current,
+    /// returning `None` if the context is currently pinned on this thread.
+    pub unsafe fn try_get_without_egl_lock(
+        &self,
+    ) -> Option<MappedReentrantMutexGuard<'_, glow::Context>> {
+        let guard = self
+            .glow
+            .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+            .expect("Could not lock adapter context. This is most-likely a deadlock.");
+        if self.pin_depth.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        Some(ReentrantMutexGuard::map(guard, |glow| &**glow))
     }
 
     /// Unbound: pins the EGL context current on the calling thread until the returned guard drops.
@@ -1225,6 +1240,12 @@ impl crate::Instance for Instance {
 
         inner.egl.unmake_current();
 
+        let alpha_bits = inner
+            .egl
+            .instance
+            .get_config_attrib(inner.egl.display, inner.config, khronos_egl::ALPHA_SIZE)
+            .unwrap_or(0);
+
         Ok(Surface {
             egl: inner.egl.clone(),
             wsi: self.wsi.clone(),
@@ -1233,6 +1254,8 @@ impl crate::Instance for Instance {
             raw_window_handle: window_handle,
             swapchain: RwLock::new(None),
             srgb_kind: inner.srgb_kind,
+            alpha_bits,
+            present_finish: AtomicU8::new(if cfg!(target_os = "android") { 1 } else { 0 }),
         })
     }
 
@@ -1349,6 +1372,9 @@ pub struct Swapchain {
     wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
     framebuffer: glow::Framebuffer,
     renderbuffer: glow::Renderbuffer,
+    /// Unbound: read FBO used by `Surface::present_texture` to blit a rendered `TEXTURE_2D`
+    /// directly to the window's default framebuffer without an intermediate shader blit pass.
+    present_fbo: glow::Framebuffer,
     /// Extent because the window lies
     extent: wgt::Extent3d,
     format: wgt::TextureFormat,
@@ -1366,12 +1392,248 @@ pub struct Surface {
     raw_window_handle: raw_window_handle::RawWindowHandle,
     swapchain: RwLock<Option<Swapchain>>,
     srgb_kind: SrgbFrameBufferKind,
+    alpha_bits: i32,
+    /// Unbound: cached decision for the desktop NVIDIA multi-threaded present wait
+    /// (`0` = unknown, `1` = skip `glFinish`, `2` = call `glFinish`).
+    present_finish: AtomicU8,
 }
 
 unsafe impl Send for Surface {}
 unsafe impl Sync for Surface {}
 
+/// Unbound: returns whether `Surface::present` should wait with `glFinish()` before
+/// `eglSwapBuffers`. Only desktop non-Android NVIDIA drivers exhibited the multi-threaded
+/// render-texture corruption race (`tests/projects/lod`, NVIDIA 580); on Android and non-NVIDIA
+/// GL/GLES drivers `glFinish()` synchronously drains the GPU pipeline every frame.
+pub fn needs_present_finish_for_vendor(is_android: bool, vendor: &str) -> bool {
+    if is_android {
+        return false;
+    }
+    vendor
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"nvidia"))
+}
+
+/// Unbound: returns whether `glBlitFramebuffer` from a single-sampled `TEXTURE_2D` of `src_format`
+/// into an EGL window swapchain of `dst_format` preserves the exact encoded display bytes without
+/// unwanted sRGB conversion.
+pub fn direct_present_srgb_compatible(
+    is_embedded: bool,
+    src_format: wgt::TextureFormat,
+    dst_format: wgt::TextureFormat,
+    dst_has_srgb_framebuffer: bool,
+) -> bool {
+    if !matches!(
+        src_format,
+        wgt::TextureFormat::Rgba8Unorm
+            | wgt::TextureFormat::Rgba8UnormSrgb
+            | wgt::TextureFormat::Bgra8Unorm
+            | wgt::TextureFormat::Bgra8UnormSrgb
+    ) {
+        return false;
+    }
+    let dst_is_srgb = dst_format.is_srgb() && dst_has_srgb_framebuffer;
+    let src_is_srgb = src_format.is_srgb();
+    if is_embedded {
+        // GLES 3.0 core has no `GL_FRAMEBUFFER_SRGB` disable toggle, so `glBlitFramebuffer`
+        // converts whenever source and destination sRGB-ness differ. Require an exact match.
+        src_is_srgb == dst_is_srgb
+    } else {
+        // Desktop GL disables `GL_FRAMEBUFFER_SRGB` around the blit; require matching sRGB-ness
+        // or a non-sRGB source so linear filtering never triggers an unwanted sRGB decode.
+        src_is_srgb == dst_is_srgb || (!src_is_srgb && dst_has_srgb_framebuffer)
+    }
+}
+
+pub fn supports_invalidate_framebuffer(version: &glow::Version) -> bool {
+    if version.is_embedded {
+        version.major >= 3
+    } else {
+        version.major > 4 || (version.major == 4 && version.minor >= 3)
+    }
+}
+
 impl Surface {
+    fn needs_present_finish(&self, gl: &glow::Context) -> bool {
+        let cached = self.present_finish.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached == 2;
+        }
+        let vendor = unsafe { gl.get_parameter_string(glow::VENDOR) };
+        let needed = needs_present_finish_for_vendor(cfg!(target_os = "android"), &vendor);
+        self.present_finish
+            .store(if needed { 2 } else { 1 }, Ordering::Relaxed);
+        needed
+    }
+
+    /// Unbound: blits a single-sampled `TEXTURE_2D` directly onto the window's default
+    /// framebuffer and swaps buffers in a single `eglMakeCurrent(surface)` scope, bypassing the
+    /// intermediate swapchain renderbuffer, shader blit pass, and extra `pbuffer` context switch.
+    ///
+    /// Calls `before_swap` right after detaching `raw_tex` (and optional `glFinish`) and right
+    /// before `eglSwapBuffers`, so callers can release `wgpu-core` resource locks before a
+    /// potentially VSync-blocking swap.
+    ///
+    /// Returns `Ok(true)` if the frame was presented directly, or `Ok(false)` when the caller
+    /// should fall back to the shader present pass (e.g., unsupported texture kind, sRGB mismatch
+    /// on GLES 3.0, or an already-pinned EGL context on this thread).
+    pub unsafe fn present_texture_raw(
+        &self,
+        raw_tex: glow::Texture,
+        tex_format: wgt::TextureFormat,
+        src_size: (u32, u32),
+        flip_y: bool,
+        context: &AdapterContext,
+        before_swap: impl FnOnce(),
+    ) -> Result<bool, crate::SurfaceError> {
+        let (src_w, src_h) = src_size;
+        if src_w == 0 || src_h == 0 {
+            return Ok(false);
+        }
+        let Some(gl) = (unsafe { context.try_get_without_egl_lock() }) else {
+            return Ok(false);
+        };
+        let swapchain = self.swapchain.read();
+        let sc = swapchain.as_ref().ok_or(crate::SurfaceError::Other(
+            "Surface has no swap-chain configured",
+        ))?;
+        let dst_w = sc.extent.width;
+        let dst_h = sc.extent.height;
+        if dst_w == 0 || dst_h == 0 {
+            return Ok(false);
+        }
+        if !direct_present_srgb_compatible(
+            gl.version().is_embedded,
+            tex_format,
+            sc.format,
+            !matches!(self.srgb_kind, SrgbFrameBufferKind::None),
+        ) {
+            return Ok(false);
+        }
+
+        self.egl
+            .instance
+            .make_current(
+                self.egl.display,
+                Some(sc.surface),
+                Some(sc.surface),
+                Some(self.egl.raw),
+            )
+            .map_err(|e| {
+                log::error!("make_current(surface) failed: {e}");
+                crate::SurfaceError::Lost
+            })?;
+
+        struct UnmakeCurrent<'a>(&'a EglContext);
+        impl Drop for UnmakeCurrent<'_> {
+            fn drop(&mut self) {
+                if let Err(e) =
+                    self.0
+                        .instance
+                        .make_current(self.0.display, None, None, None)
+                {
+                    log::error!("make_current(null) failed: {e}");
+                }
+            }
+        }
+        let unmake = UnmakeCurrent(&self.egl);
+
+        unsafe { gl.disable(glow::SCISSOR_TEST) };
+        unsafe { gl.color_mask(true, true, true, true) };
+        unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
+        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.present_fbo)) };
+        unsafe {
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(raw_tex),
+                0,
+            )
+        };
+
+        if !gl.version().is_embedded && !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+            unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
+        }
+
+        let (src_y0, src_y1) = if flip_y {
+            (src_h as i32, 0)
+        } else {
+            (0, src_h as i32)
+        };
+        let filter = if src_w == dst_w && src_h == dst_h {
+            glow::NEAREST
+        } else {
+            glow::LINEAR
+        };
+        unsafe {
+            gl.blit_framebuffer(
+                0,
+                src_y0,
+                src_w as i32,
+                src_y1,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                glow::COLOR_BUFFER_BIT,
+                filter,
+            )
+        };
+
+        // Match `blit.wgsl` (`vec4(rgb, 1.0)`) on window configs with an alpha channel so
+        // transparent clear/draw alpha never makes the OS window translucent.
+        if self.alpha_bits > 0 {
+            unsafe {
+                gl.color_mask(false, false, false, true);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.color_mask(true, true, true, true);
+            }
+        }
+
+        if !gl.version().is_embedded && !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+            unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
+        }
+
+        unsafe {
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            )
+        };
+        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+
+        if self.needs_present_finish(&gl) {
+            unsafe { gl.finish() };
+        }
+
+        before_swap();
+
+        self.egl
+            .instance
+            .swap_buffers(self.egl.display, sc.surface)
+            .map_err(|e| {
+                log::error!("swap_buffers failed: {e}");
+                crate::SurfaceError::Lost
+            })?;
+
+        core::mem::forget(unmake);
+        self.egl
+            .instance
+            .make_current(self.egl.display, None, None, None)
+            .map_err(|e| {
+                log::error!("make_current(null) failed: {e}");
+                crate::SurfaceError::Lost
+            })?;
+
+        Ok(true)
+    }
+
     pub(super) unsafe fn present(
         &self,
         _suf_texture: super::Texture,
@@ -1426,17 +1688,26 @@ impl Surface {
             )
         };
 
+        // Unbound: `sc.renderbuffer` is never read again after presentation; invalidating it lets
+        // mobile tile-based GPUs skip storing it back to DRAM.
+        if supports_invalidate_framebuffer(gl.version()) {
+            unsafe {
+                gl.invalidate_framebuffer(glow::READ_FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0])
+            };
+        }
+
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
             unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
         }
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
         // Unbound: the presenting thread lets the window's copy finish before it gives the
-        // context up. Another thread makes the same context current next and draws into render
-        // textures; while the copy was still running, a render texture drawn then could keep a
-        // quadrant of other data (measured on the NVIDIA 580 driver: tests/projects/lod, one to
-        // three of 15,600 reads per run under load, none with this wait).
-        unsafe { gl.finish() };
+        // context up on desktop NVIDIA drivers where another thread making the same context
+        // current could corrupt render-texture reads (NVIDIA 580, tests/projects/lod). Skipped on
+        // Android and non-NVIDIA GL/GLES drivers where `glFinish()` drains the pipeline every frame.
+        if self.needs_present_finish(&gl) {
+            unsafe { gl.finish() };
+        }
 
         self.egl
             .instance
@@ -1469,6 +1740,7 @@ impl Surface {
             Some(sc) => {
                 unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
+                unsafe { gl.delete_framebuffer(sc.present_fbo) };
                 Some((sc.surface, sc.wl_window))
             }
             None => None,
@@ -1675,12 +1947,20 @@ impl crate::Surface for Surface {
         unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
+        let present_fbo = unsafe { gl.create_framebuffer() }.map_err(|error| {
+            unsafe { gl.delete_framebuffer(framebuffer) };
+            unsafe { gl.delete_renderbuffer(renderbuffer) };
+            log::error!("Internal direct-present framebuffer creation failed: {error}");
+            crate::DeviceError::OutOfMemory
+        })?;
+
         let mut swapchain = self.swapchain.write();
         *swapchain = Some(Swapchain {
             surface,
             wl_window,
             renderbuffer,
             framebuffer,
+            present_fbo,
             extent: config.extent,
             format: config.format,
             format_desc,
@@ -1800,5 +2080,106 @@ mod tests {
                 5,
             ]
         );
+    }
+
+    #[test]
+    fn present_finish_gate_applies_only_to_non_android_nvidia() {
+        assert!(needs_present_finish_for_vendor(false, "NVIDIA Corporation"));
+        assert!(needs_present_finish_for_vendor(false, "nvidia"));
+        // Controls: Android (including NVIDIA Tegra/Shield or emulator) and non-NVIDIA desktop
+        // drivers must never stall the pipeline with `glFinish()`.
+        assert!(!needs_present_finish_for_vendor(true, "NVIDIA Corporation"));
+        assert!(!needs_present_finish_for_vendor(
+            true,
+            "Google (Apple)"
+        ));
+        assert!(!needs_present_finish_for_vendor(true, "Qualcomm"));
+        assert!(!needs_present_finish_for_vendor(true, "ARM"));
+        assert!(!needs_present_finish_for_vendor(false, "Mesa"));
+        assert!(!needs_present_finish_for_vendor(false, "Intel"));
+        assert!(!needs_present_finish_for_vendor(false, "AMD"));
+        assert!(!needs_present_finish_for_vendor(false, ""));
+    }
+
+    #[test]
+    fn direct_present_srgb_compatibility_guards_gles_and_desktop() {
+        use wgt::TextureFormat as Tf;
+        // GLES 3.0 (embedded): exact sRGB match required because GL_FRAMEBUFFER_SRGB is absent.
+        assert!(direct_present_srgb_compatible(
+            true,
+            Tf::Rgba8Unorm,
+            Tf::Rgba8Unorm,
+            false
+        ));
+        assert!(direct_present_srgb_compatible(
+            true,
+            Tf::Rgba8UnormSrgb,
+            Tf::Rgba8UnormSrgb,
+            true
+        ));
+        assert!(direct_present_srgb_compatible(
+            true,
+            Tf::Rgba8Unorm,
+            Tf::Rgba8UnormSrgb,
+            false
+        ));
+        // Negative controls on GLES: mismatched sRGB-ness and non-8-bit HDR formats must fall back.
+        assert!(!direct_present_srgb_compatible(
+            true,
+            Tf::Rgba8Unorm,
+            Tf::Rgba8UnormSrgb,
+            true
+        ));
+        assert!(!direct_present_srgb_compatible(
+            true,
+            Tf::Rgba8UnormSrgb,
+            Tf::Rgba8Unorm,
+            false
+        ));
+        assert!(!direct_present_srgb_compatible(
+            true,
+            Tf::Rgba16Float,
+            Tf::Rgba8Unorm,
+            false
+        ));
+
+        // Desktop GL: GL_FRAMEBUFFER_SRGB can be disabled for non-sRGB sources onto sRGB surfaces,
+        // while sRGB source onto non-sRGB surface falls back cleanly.
+        assert!(direct_present_srgb_compatible(
+            false,
+            Tf::Rgba8Unorm,
+            Tf::Rgba8UnormSrgb,
+            true
+        ));
+        assert!(!direct_present_srgb_compatible(
+            false,
+            Tf::Rgba8UnormSrgb,
+            Tf::Rgba8Unorm,
+            false
+        ));
+        assert!(!direct_present_srgb_compatible(
+            false,
+            Tf::Rgba16Float,
+            Tf::Rgba8UnormSrgb,
+            true
+        ));
+    }
+
+    #[test]
+    fn invalidate_framebuffer_version_gate() {
+        let ver = |is_embedded, major, minor| glow::Version {
+            major,
+            minor,
+            is_embedded,
+            revision: None,
+            vendor_info: String::new(),
+        };
+        assert!(supports_invalidate_framebuffer(&ver(true, 3, 0)));
+        assert!(supports_invalidate_framebuffer(&ver(true, 3, 2)));
+        assert!(!supports_invalidate_framebuffer(&ver(true, 2, 0)));
+        assert!(supports_invalidate_framebuffer(&ver(false, 4, 3)));
+        assert!(supports_invalidate_framebuffer(&ver(false, 4, 5)));
+        assert!(!supports_invalidate_framebuffer(&ver(false, 4, 2)));
+        assert!(!supports_invalidate_framebuffer(&ver(false, 3, 3)));
     }
 }

@@ -2685,3 +2685,755 @@ SubShader {
         "control far=3000 must draw unclipped to z=2800 (30 rows, y=0..29)"
     );
 }
+
+#[test]
+fn gles_state_dedup_preserves_dynamic_ubos_mip_views_copies_and_pipeline_switches() {
+    let _gpu_lock = crate::gpu_test_lock();
+    use wgpu::util::DeviceExt;
+
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+
+    // Exercise the GLES HAL command-stream state deduplicator on a real GL GPU across:
+    // 1) Dynamic UBO offset changes alongside unchanged static UBO + texture + sampler bindings.
+    // 2) Two views of the SAME 2-mip texture bound with different mip ranges (`0..1` vs `1..2`),
+    //    verifying per-texture-object `TEXTURE_BASE_LEVEL` invalidation when switching back.
+    // 3) `copy_texture_to_texture` between render passes (invalidating cached texture units).
+    // 4) Switching between two pipelines with identical vertex layout vs different depth compare,
+    //    plus repeated `set_vertex_buffer` / `set_index_buffer` within a pass and across passes.
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gles dedup test"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+struct StaticTint { tint: vec4<f32> };
+struct DynamicScale { scale: vec4<f32> };
+@group(0) @binding(0) var<uniform> u_static: StaticTint;
+@group(0) @binding(1) var<uniform> u_dyn: DynamicScale;
+@group(0) @binding(2) var t_tex: texture_2d<f32>;
+@group(0) @binding(3) var s_tex: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(i: VsIn) -> VsOut {
+    var o: VsOut;
+    o.pos = vec4<f32>(i.pos, 1.0);
+    o.uv = i.uv;
+    return o;
+}
+
+@fragment
+fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+    let texel = textureSampleLevel(t_tex, s_tex, i.uv, 0.0);
+    return vec4<f32>(texel.rgb * u_static.tint.rgb * u_dyn.scale.rgb, 1.0);
+}
+"#
+            .into(),
+        ),
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+
+    let vbuf_layout = wgpu::VertexBufferLayout {
+        array_stride: 20,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 12,
+                shader_location: 1,
+            },
+        ],
+    };
+
+    let make_pipe = |depth_compare: wgpu::CompareFunction, depth_write: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vbuf_layout.clone())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(depth_write),
+                depth_compare: Some(depth_compare),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipe_always = make_pipe(wgpu::CompareFunction::Always, true);
+    let pipe_less = make_pipe(wgpu::CompareFunction::Less, true);
+
+    // 4 quadrants stored in one shared vertex buffer + one shared index buffer (4 submeshes).
+    #[rustfmt::skip]
+    let verts: [f32; 4 * 4 * 5] = [
+        // Q0: bottom-left  (x in [-1, 0], y in [-1, 0]), z = 0.5
+        -1.0, -1.0, 0.5, 0.5, 0.5,   0.0, -1.0, 0.5, 0.5, 0.5,
+         0.0,  0.0, 0.5, 0.5, 0.5,  -1.0,  0.0, 0.5, 0.5, 0.5,
+        // Q1: bottom-right (x in [0, 1], y in [-1, 0]), z = 0.5
+         0.0, -1.0, 0.5, 0.5, 0.5,   1.0, -1.0, 0.5, 0.5, 0.5,
+         1.0,  0.0, 0.5, 0.5, 0.5,   0.0,  0.0, 0.5, 0.5, 0.5,
+        // Q2: top-left     (x in [-1, 0], y in [0, 1]), z = 0.5
+        -1.0,  0.0, 0.5, 0.5, 0.5,   0.0,  0.0, 0.5, 0.5, 0.5,
+         0.0,  1.0, 0.5, 0.5, 0.5,  -1.0,  1.0, 0.5, 0.5, 0.5,
+        // Q3: top-right    (x in [0, 1], y in [0, 1]), z = 0.8 (behind 0.5 for Less control)
+         0.0,  0.0, 0.8, 0.5, 0.5,   1.0,  0.0, 0.8, 0.5, 0.5,
+         1.0,  1.0, 0.8, 0.5, 0.5,   0.0,  1.0, 0.8, 0.5, 0.5,
+    ];
+    let indices: [u16; 24] = [
+        0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11, 12, 13, 14, 12, 14, 15,
+    ];
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    let u_static = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&[1.0f32, 1.0, 1.0, 1.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+    let mut dyn_bytes = vec![0u8; align * 2];
+    dyn_bytes[0..16].copy_from_slice(bytemuck::cast_slice(&[1.0f32, 0.5, 0.25, 1.0]));
+    dyn_bytes[align..align + 16].copy_from_slice(bytemuck::cast_slice(&[0.5f32, 1.0, 1.0, 1.0]));
+    let u_dyn = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &dyn_bytes,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+
+    // 2-mip texture: mip 0 = (200, 100, 40, 255), mip 1 = (40, 200, 100, 255).
+    let mip_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &mip_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[200, 100, 40, 255].repeat(4),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(2),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &mip_tex,
+            mip_level: 1,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[40, 200, 100, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view_mip0 = mip_tex.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let view_mip1 = mip_tex.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: 1,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+
+    // Separate copy destination texture updated between Pass 1 and Pass 2.
+    let copy_src = texture(
+        &device,
+        (2, 2, 1),
+        1,
+        1,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    queue.write_texture(
+        copy_src.as_image_copy(),
+        &[20, 40, 220, 255].repeat(4),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(2),
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let make_bg = |view: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: u_static.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &u_dyn,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(16),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        })
+    };
+    let bg_mip0 = make_bg(&view_mip0);
+    let bg_mip1 = make_bg(&view_mip1);
+
+    let target = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24Plus,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let depth_view = depth.create_view(&Default::default());
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.6),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        rp.set_pipeline(&pipe_always);
+        rp.set_vertex_buffer(0, vbuf.slice(..));
+        rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint16);
+
+        // Draw Q0: mip 0 * dyn[0] = (200*1, 100*0.5, 40*0.25) = (200, 50, 10).
+        rp.set_bind_group(0, &bg_mip0, &[0]);
+        rp.draw_indexed(0..6, 0, 0..1);
+
+        // Draw Q1: same VB/IB/pipeline/bg_mip0, ONLY dyn offset changes -> (200*0.5, 100*1, 40*1) = (100, 100, 40).
+        rp.set_vertex_buffer(0, vbuf.slice(..));
+        rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint16);
+        rp.set_bind_group(0, &bg_mip0, &[align as u32]);
+        rp.draw_indexed(6..12, 0, 0..1);
+
+        // Draw Q2: switch to mip 1 of the SAME texture -> (40*0.5, 200*1, 100*1) = (20, 200, 100).
+        rp.set_bind_group(0, &bg_mip1, &[align as u32]);
+        rp.draw_indexed(12..18, 0, 0..1);
+
+        // Draw Q3: switch to `pipe_less` (same vertex layout & program, different depth compare!).
+        // Depth buffer was cleared to 0.6 and Q3 is at z=0.8 -> must be rejected (stays black)!
+        rp.set_pipeline(&pipe_less);
+        rp.set_bind_group(0, &bg_mip0, &[0]);
+        rp.draw_indexed(18..24, 0, 0..1);
+    }
+
+    // Copy new color into mip 0 between passes (verifies `copy_texture_to_texture` invalidates
+    // cached texture bindings in the same command encoder).
+    enc.copy_texture_to_texture(
+        copy_src.as_image_copy(),
+        wgpu::TexelCopyTextureInfo {
+            texture: &mip_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    // Pass 2: re-bind `pipe_always` + `bg_mip0` (which now holds (20, 40, 220)) and draw Q3!
+    {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        // Control: draw Q3 with `pipe_less` first (still fails depth test 0.8 < 0.6 -> stays black),
+        // then switch to `pipe_always` and draw Q3 -> must see copied blue texels (20, 40, 220) * dyn[0] = (20, 20, 55)!
+        rp.set_pipeline(&pipe_less);
+        rp.set_vertex_buffer(0, vbuf.slice(..));
+        rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint16);
+        rp.set_bind_group(0, &bg_mip1, &[align as u32]);
+        rp.draw_indexed(18..24, 0, 0..1);
+
+        rp.set_pipeline(&pipe_always);
+        rp.set_bind_group(0, &bg_mip0, &[0]);
+        rp.draw_indexed(18..24, 0, 0..1);
+    }
+
+    queue.submit([enc.finish()]);
+    let px = read(&device, &queue, &target);
+    let at = |x: usize, y: usize| px[y * 4 + x];
+    let near = |a: [u8; 4], b: [u8; 4], label: &str| {
+        for c in 0..4 {
+            assert!(
+                a[c].abs_diff(b[c]) <= 2,
+                "{label}: expected {b:?}, got {a:?}"
+            );
+        }
+    };
+    // Row 0 is top (y > 0 in NDC), row 3 is bottom (y < 0 in NDC).
+    near(at(0, 3), [200, 50, 10, 255], "Q0 mip0 * dyn[0]");
+    near(at(3, 3), [100, 100, 40, 255], "Q1 mip0 * dyn[1]");
+    near(at(0, 0), [20, 200, 100, 255], "Q2 mip1 * dyn[1]");
+    near(
+        at(3, 0),
+        [20, 20, 55, 255],
+        "Q3 copied mip0 * dyn[0] in pass 2",
+    );
+}
+
+#[test]
+fn gles_direct_blit_matches_shader_present_for_top_down_bottom_up_and_alpha() {
+    let _gpu_lock = crate::gpu_test_lock();
+    use wgpu::hal::gles::glow::{self, HasContext};
+
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+
+    // Build a 4x4 RGBA8Unorm source texture with distinct colors in all 4 quadrants and alpha = 0
+    // in the bottom-right quadrant (testing alpha-to-1.0 parity with `blit.wgsl`).
+    let src = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        &[],
+    );
+    let mut pixels = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let color = match (x < 2, y < 2) {
+                (true, true) => [220, 40, 30, 255],  // row 0..1 left
+                (false, true) => [30, 210, 40, 128], // row 0..1 right (semi-transparent)
+                (true, false) => [40, 50, 230, 255], // row 2..3 left
+                (false, false) => [240, 200, 10, 0], // row 2..3 right (alpha = 0!)
+            };
+            let o = (y * 4 + x) * 4;
+            pixels[o..o + 4].copy_from_slice(&color);
+        }
+    }
+    queue.write_texture(
+        src.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let mut pipelines = crate::pipelines::Pipelines::new(&device, None);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let src_view = src.create_view(&Default::default());
+
+    for &top_down in &[true, false] {
+        // 1. Reference: shader `blit.wgsl` (`draw_present`) -> intermediate render target ->
+        //    Y-flipped `glBlitFramebuffer` (exact path of `SurfacePresenter` + `egl::Surface::present`).
+        let shader_dst = texture(
+            &device,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let params = crate::surface::present_params(&device);
+        let mode = [1.0f32, 0.0, if top_down { 1.0 } else { 0.0 }, 0.0];
+        queue.write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipelines.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let pipe = pipelines.blit(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &shader_dst.create_view(&Default::default()),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: crate::surface::present_load_op(true, false),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            crate::surface::draw_present(&mut rp, (&pipe, &bg), (4, 4), (4, 4), false);
+        }
+        queue.submit([enc.finish()]);
+        let shader_px = read(&device, &queue, &shader_dst);
+        // `egl::Surface::present` Y-flips `sc.renderbuffer` when blitting to FBO 0, so FBO 0's
+        // GL row `y` equals `shader_px` row `3 - y`.
+        let mut expected_fbo0 = vec![[0u8; 4]; 16];
+        for y in 0..4 {
+            for x in 0..4 {
+                expected_fbo0[y * 4 + x] = shader_px[(3 - y) * 4 + x];
+            }
+        }
+
+        // 2. Candidate: exact direct `glBlitFramebuffer` + alpha-clear sequence used by
+        //    `egl::Surface::present_texture` into a GL draw FBO acting as FBO 0.
+        let direct_fbo0 = device.with_gles_context_pinned(|| {
+            let hal_dev = unsafe { device.as_hal::<wgpu::hal::api::Gles>() }.unwrap();
+            let hal_src = unsafe { src.as_hal::<wgpu::hal::api::Gles>() }.unwrap();
+            let raw_src = match hal_src.inner {
+                wgpu::hal::gles::TextureInner::Texture { raw, .. } => raw,
+                _ => panic!("expected GL TEXTURE_2D"),
+            };
+            let gl = hal_dev.context().lock();
+            unsafe {
+                let read_fbo = gl.create_framebuffer().unwrap();
+                let draw_fbo = gl.create_framebuffer().unwrap();
+                let dst_rbo = gl.create_renderbuffer().unwrap();
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(dst_rbo));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, 4, 4);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw_fbo));
+                gl.framebuffer_renderbuffer(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(dst_rbo),
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read_fbo));
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(raw_src),
+                    0,
+                );
+                gl.disable(glow::SCISSOR_TEST);
+                gl.color_mask(true, true, true, true);
+                let (src_y0, src_y1) = if top_down { (4, 0) } else { (0, 4) };
+                gl.blit_framebuffer(
+                    0,
+                    src_y0,
+                    4,
+                    src_y1,
+                    0,
+                    0,
+                    4,
+                    4,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+                gl.color_mask(false, false, false, true);
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.color_mask(true, true, true, true);
+
+                let mut out = vec![0u8; 4 * 4 * 4];
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(draw_fbo));
+                gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                gl.read_pixels(
+                    0,
+                    0,
+                    4,
+                    4,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut out)),
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+                gl.delete_framebuffer(read_fbo);
+                gl.delete_framebuffer(draw_fbo);
+                gl.delete_renderbuffer(dst_rbo);
+                out.chunks_exact(4)
+                    .map(|c| [c[0], c[1], c[2], c[3]])
+                    .collect::<Vec<_>>()
+            }
+        });
+
+        assert_eq!(
+            direct_fbo0, expected_fbo0,
+            "direct GL blit + alpha-to-1 must match shader present bit-for-bit (top_down={top_down})"
+        );
+    }
+}
+
+#[test]
+fn gles_present_policy_helpers_and_pin_guard() {
+    use wgpu::hal::gles::{
+        direct_present_srgb_compatible, glow, needs_present_finish_for_vendor,
+        supports_invalidate_framebuffer,
+    };
+
+    // 1. glFinish present gate: desktop non-Android NVIDIA only.
+    assert!(needs_present_finish_for_vendor(false, "NVIDIA Corporation"));
+    assert!(needs_present_finish_for_vendor(false, "nvidia"));
+    assert!(!needs_present_finish_for_vendor(true, "NVIDIA Corporation"));
+    assert!(!needs_present_finish_for_vendor(
+        true,
+        "Google (Apple M2 Pro)"
+    ));
+    assert!(!needs_present_finish_for_vendor(false, "Mesa"));
+    assert!(!needs_present_finish_for_vendor(false, "AMD"));
+
+    // 2. Direct present sRGB & 8-bit format guard.
+    let tf = wgpu::TextureFormat::Rgba8Unorm;
+    let tf_srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let tf_hdr = wgpu::TextureFormat::Rgba16Float;
+    assert!(direct_present_srgb_compatible(true, tf, tf, false));
+    assert!(direct_present_srgb_compatible(true, tf_srgb, tf_srgb, true));
+    assert!(direct_present_srgb_compatible(true, tf, tf_srgb, false));
+    assert!(!direct_present_srgb_compatible(true, tf, tf_srgb, true));
+    assert!(!direct_present_srgb_compatible(true, tf_srgb, tf, false));
+    assert!(!direct_present_srgb_compatible(true, tf_hdr, tf, false));
+    assert!(direct_present_srgb_compatible(false, tf, tf_srgb, true));
+    assert!(!direct_present_srgb_compatible(false, tf_srgb, tf, false));
+    assert!(!direct_present_srgb_compatible(
+        false, tf_hdr, tf_srgb, true
+    ));
+
+    // 3. glInvalidateFramebuffer version gate (GLES 3.0+, Desktop GL 4.3+).
+    let ver = |is_embedded, major, minor| glow::Version {
+        major,
+        minor,
+        is_embedded,
+        revision: None,
+        vendor_info: String::new(),
+    };
+    assert!(supports_invalidate_framebuffer(&ver(true, 3, 0)));
+    assert!(supports_invalidate_framebuffer(&ver(true, 3, 2)));
+    assert!(!supports_invalidate_framebuffer(&ver(true, 2, 0)));
+    assert!(supports_invalidate_framebuffer(&ver(false, 4, 3)));
+    assert!(supports_invalidate_framebuffer(&ver(false, 4, 5)));
+    assert!(!supports_invalidate_framebuffer(&ver(false, 4, 2)));
+
+    // 4. Live EGL context pin guard: `try_get_without_egl_lock` succeeds unpinned without binding
+    //    any EGL context, and returns `None` while pinned so direct present never deadlocks.
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, _queue)) = gl_device() else {
+        return;
+    };
+    let egl = unsafe { khronos_egl::DynamicInstance::<khronos_egl::EGL1_4>::load_required() }
+        .expect("EGL dynamic instance");
+    let hal_dev = unsafe { device.as_hal::<wgpu::hal::api::Gles>() }.unwrap();
+    assert_eq!(egl.get_current_context(), None);
+    {
+        let guard = unsafe { hal_dev.context().try_get_without_egl_lock() };
+        assert!(
+            guard.is_some(),
+            "unpinned EGL context must allow direct-present lock acquisition"
+        );
+        assert_eq!(
+            egl.get_current_context(),
+            None,
+            "try_get_without_egl_lock must not make pbuffer current"
+        );
+    }
+    device.with_gles_context_pinned(|| {
+        let guard = unsafe { hal_dev.context().try_get_without_egl_lock() };
+        assert!(
+            guard.is_none(),
+            "pinned EGL context must reject direct-present lock to avoid deadlock"
+        );
+    });
+    assert_eq!(egl.get_current_context(), None);
+}
+
+#[test]
+fn gles_command_encoder_dedup_cross_unit_gles30_attrs_and_query_copy() {
+    use wgpu::hal::gles::dedup_self_test;
+
+    dedup_self_test::cross_unit_bind_texture_invalidates_conflicting_mip_and_aspect_state();
+    dedup_self_test::gles30_vertex_attribute_dedup_and_transition_dirty_mask();
+    dedup_self_test::copy_query_results_invalidates_index_buffer_only_for_element_array_target();
+}

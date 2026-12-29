@@ -939,6 +939,77 @@ impl Device {
         work()
     }
 
+    /// Unbound: directly blits a single-sampled 2D GLES/EGL texture onto `surface`'s default
+    /// framebuffer and swaps buffers without allocating/blitting through the intermediate
+    /// swapchain renderbuffer or taking an extra `pbuffer` `eglMakeCurrent` round-trip.
+    pub fn present_gles_texture(
+        &self,
+        surface: &crate::Surface<'_>,
+        texture: &crate::Texture,
+        src_size: (u32, u32),
+        flip_y: bool,
+    ) -> DirectPresentResult {
+        #[cfg(all(
+            wgpu_core,
+            gles,
+            any(feature = "parking_lot", std),
+            not(any(windows, webgl))
+        ))]
+        {
+            if src_size.0 == 0
+                || src_size.1 == 0
+                || src_size.0 > texture.width()
+                || src_size.1 > texture.height()
+            {
+                return DirectPresentResult::Fallback;
+            }
+            let hal_dev = unsafe { self.as_hal::<hal::api::Gles>() };
+            let hal_surface = unsafe { surface.as_hal::<hal::api::Gles>() };
+            let hal_tex = unsafe { texture.as_hal::<hal::api::Gles>() };
+            if let (Some(dev), Some(surf), Some(tex)) = (hal_dev, hal_surface, hal_tex) {
+                let raw_tex = match tex.inner {
+                    hal::gles::TextureInner::Texture {
+                        raw,
+                        target: hal::gles::glow::TEXTURE_2D,
+                    } => raw,
+                    _ => return DirectPresentResult::Fallback,
+                };
+                let tex_format = tex.format;
+                return match unsafe {
+                    surf.present_texture_raw(
+                        raw_tex,
+                        tex_format,
+                        src_size,
+                        flip_y,
+                        dev.context(),
+                        || drop(tex),
+                    )
+                } {
+                    Ok(true) => DirectPresentResult::Presented,
+                    Ok(false) => DirectPresentResult::Fallback,
+                    Err(hal::SurfaceError::Lost) => DirectPresentResult::Lost,
+                    Err(hal::SurfaceError::Outdated) => DirectPresentResult::Outdated,
+                    Err(hal::SurfaceError::Timeout) => DirectPresentResult::Timeout,
+                    Err(hal::SurfaceError::Occluded) => DirectPresentResult::Occluded,
+                    Err(hal::SurfaceError::Device(hal::DeviceError::OutOfMemory)) => {
+                        DirectPresentResult::OutOfMemory
+                    }
+                    Err(hal::SurfaceError::Device(_) | hal::SurfaceError::Other(_)) => {
+                        DirectPresentResult::Other
+                    }
+                };
+            }
+        }
+        #[cfg(not(all(
+            wgpu_core,
+            gles,
+            any(feature = "parking_lot", std),
+            not(any(windows, webgl))
+        )))]
+        let _ = (surface, texture, src_size, flip_y);
+        DirectPresentResult::Fallback
+    }
+
     /// Destroy this device.
     pub fn destroy(&self) {
         self.inner.destroy()
@@ -1250,6 +1321,27 @@ impl Drop for ErrorScopeGuard {
             drop(self.device.pop_error_scope(self.index));
         }
     }
+}
+
+/// Unbound: outcome of [`Device::present_gles_texture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPresentResult {
+    /// Blitted directly to the window framebuffer and swapped.
+    Presented,
+    /// Not eligible for direct blit; caller should run the standard shader present pass.
+    Fallback,
+    /// Surface lost; caller should reconfigure before retrying or falling back.
+    Lost,
+    /// Surface outdated; caller should reconfigure before retrying or falling back.
+    Outdated,
+    /// Surface occluded.
+    Occluded,
+    /// Presentation timed out.
+    Timeout,
+    /// Out of GPU memory.
+    OutOfMemory,
+    /// Other surface error.
+    Other,
 }
 
 impl fmt::Debug for ErrorScopeGuard {

@@ -747,7 +747,7 @@ impl AndroidUnifiedRenderer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let _ = self.presenter.present_frame(frame.as_ref(), |_| {});
+        let _ = self.presenter.present_frame_direct(frame.as_ref());
         Ok(())
     }
 }
