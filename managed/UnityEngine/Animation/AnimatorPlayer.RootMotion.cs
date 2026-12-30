@@ -49,12 +49,17 @@ namespace Unbound.Runtime
         /// <summary>OnStateMove of the states this update evaluated, layer by layer.</summary>
         void InvokeStateMoves(Animator animator)
         {
-            if (!m_HasBehaviours) return;
+            if (!m_HasBehaviours || !CanDispatchCallbacks()) return;
             for (int i = 0; i < Layers.Length; i++)
             {
+                if (!CanDispatchCallbacks()) return;
                 var layer = Layers[i];
                 var source = PlayedBy(layer);
-                for (int k = 0; UpdateRun(source, k) is { } run; k++) InvokeStateMove(animator, layer, run, i);
+                for (int k = 0; UpdateRun(source, k) is { } run; k++)
+                {
+                    if (!CanDispatchCallbacks()) return;
+                    InvokeStateMove(animator, layer, run, i);
+                }
             }
         }
 
@@ -62,19 +67,22 @@ namespace Unbound.Runtime
         /// OnAnimatorIK; 6000.0.71f1, tests/projects/animcallbacks).</summary>
         internal void InvokeStateIK(Animator animator, int layerIndex)
         {
-            if (!m_HasBehaviours || layerIndex < 0 || layerIndex >= Layers.Length) return;
+            if (!m_HasBehaviours || layerIndex < 0 || layerIndex >= Layers.Length || !CanDispatchCallbacks()) return;
             var layer = Layers[layerIndex];
             var source = PlayedBy(layer);
             for (int k = 0; UpdateRun(source, k) is { } run; k++)
             {
+                if (!CanDispatchCallbacks()) return;
                 foreach (var b in BehavioursOf(layer, run.Def))
                 {
-                    if (b == null) continue;
+                    if (ReferenceEquals(b, null) || b.m_Destroyed) continue;
+                    if (!CanDispatchCallbacks()) return;
                     try
                     {
                         var info = StateInfo(layer, run);
                         b.OnStateIK(animator, info, layerIndex);
-                        b.OnStateIK(animator, info, layerIndex, Playable);
+                        if (!b.m_Destroyed && CanDispatchCallbacks())
+                            b.OnStateIK(animator, info, layerIndex, Playable);
                     }
                     catch (Exception e) { Debug.LogException(e, animator); }
                 }
@@ -86,12 +94,14 @@ namespace Unbound.Runtime
             if (run == null) return;
             foreach (var b in BehavioursOf(layer, run.Def))
             {
-                if (b == null) continue;
+                if (ReferenceEquals(b, null) || b.m_Destroyed) continue;
+                if (!CanDispatchCallbacks()) return;
                 try
                 {
                     var info = StateInfo(layer, run);
                     b.OnStateMove(animator, info, layerIndex);
-                    b.OnStateMove(animator, info, layerIndex, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateMove(animator, info, layerIndex, Playable);
                 }
                 catch (Exception e) { Debug.LogException(e, animator); }
             }

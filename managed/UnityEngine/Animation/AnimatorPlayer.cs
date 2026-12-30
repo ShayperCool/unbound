@@ -585,6 +585,11 @@ namespace Unbound.Runtime
                 return;
             }
             FireEvents();
+            if (!CanDispatchCallbacks())
+            {
+                m_Callbacks.Clear();
+                return;
+            }
             OrderCallbacks();
             foreach (var layer in Layers)
             {
@@ -1331,6 +1336,7 @@ namespace Unbound.Runtime
             int count = BuildLayerPoses();
             ComputeRootMotion(count);
             AfterEvaluate();
+            if (Attached && !CanDispatchCallbacks()) return;
             if (DeferOutput)
             {
                 m_DeferredPose ??= new Unbound.Runtime.Playables.AnimStream();
@@ -1364,12 +1370,18 @@ namespace Unbound.Runtime
         internal void DeliverDeferredMovement()
         {
             if (!m_PendingWrite) return;
+            if (Attached && !CanDispatchCallbacks())
+            {
+                m_PendingWrite = false;
+                m_PendingComposed = false;
+                return;
+            }
             bool outer = EnterDeferred();
             try
             {
                 ProcessRootMotion();
                 // A movement callback may have evaluated again or disabled the Animator.
-                if (!m_PendingWrite || !m_Animator.isActiveAndEnabled) return;
+                if (!m_PendingWrite || !m_Animator.isActiveAndEnabled || (Attached && !CanDispatchCallbacks())) return;
                 m_PendingPose ??= new Unbound.Runtime.Playables.AnimStream();
                 m_PendingPose.PrepareForWriteLayers(Bindings);
                 WritePose(m_PendingCount, stream: m_PendingPose);
@@ -1388,6 +1400,7 @@ namespace Unbound.Runtime
             m_PendingWrite = false;
             bool composed = m_PendingComposed;
             m_PendingComposed = false;
+            if (Attached && !CanDispatchCallbacks()) return;
             bool outer = EnterDeferred();
             try
             {
@@ -2509,6 +2522,15 @@ namespace Unbound.Runtime
         void ExitRun(LayerRun layer, StateRun run)
         {
             if (run == null || !m_HasBehaviours || ReferenceEquals(m_Animator, null)) return;
+            if (Attached && !m_CallbacksStarted)
+            {
+                // Replaced before the first advancing evaluation (e.g. Play() + Update(0)):
+                // the state never entered, so drop its pending Enter and skip OnStateExit.
+                for (int i = m_Callbacks.Count - 1; i >= 0; i--)
+                    if (m_Callbacks[i].Run == run && m_Callbacks[i].Kind == StateCallbackKind.Enter)
+                        m_Callbacks.RemoveAt(i);
+                return;
+            }
             QueueStateCallback(layer, run, StateCallbackKind.Exit);
         }
 
@@ -2655,9 +2677,28 @@ namespace Unbound.Runtime
         // A callback can update this Animator again reentrantly: each run takes its own list.
         static readonly Stack<List<StateCallback>> s_CallbackLists = new Stack<List<StateCallback>>();
 
+        /// <summary>True while the target Animator and its GameObject are alive, active in the
+        /// hierarchy, and (for an attached controller player) still bound to this player. Guards
+        /// StateMachineBehaviour dispatch when an AnimationEvent or an earlier callback in the
+        /// same evaluation deactivates, destroys, rebinds, or swaps the Animator's controller.</summary>
+        bool CanDispatchCallbacks()
+        {
+            var anim = m_Animator;
+            if (ReferenceEquals(anim, null) || anim.m_Destroyed) return false;
+            var go = anim.m_GameObject;
+            if (ReferenceEquals(go, null) || go.m_Destroyed || !go.activeInHierarchy) return false;
+            if (Attached && !ReferenceEquals(anim.m_Player, this)) return false;
+            return true;
+        }
+
         void RunCallbacks()
         {
             if (m_Callbacks.Count == 0) return;
+            if (!CanDispatchCallbacks())
+            {
+                m_Callbacks.Clear();
+                return;
+            }
             var calls = m_Callbacks;
             m_Callbacks = s_CallbackLists.Count > 0 ? s_CallbackLists.Pop() : new List<StateCallback>();
             m_ActiveDispatchDepth++;
@@ -2665,6 +2706,7 @@ namespace Unbound.Runtime
             {
                 for (int i = 0; i < calls.Count; i++)
                 {
+                    if (!CanDispatchCallbacks()) break;
                     try { Invoke(calls[i]); }
                     catch (Exception e) { Debug.LogException(e, m_Animator); }
                 }
@@ -2680,27 +2722,33 @@ namespace Unbound.Runtime
         void Invoke(in StateCallback call)
         {
             var b = call.Behaviour;
+            if (ReferenceEquals(b, null) || b.m_Destroyed) return;
             switch (call.Kind)
             {
                 case StateCallbackKind.Enter:
                     b.OnStateEnter(m_Animator, call.Info, call.Argument);
-                    b.OnStateEnter(m_Animator, call.Info, call.Argument, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateEnter(m_Animator, call.Info, call.Argument, Playable);
                     break;
                 case StateCallbackKind.Update:
                     b.OnStateUpdate(m_Animator, call.Info, call.Argument);
-                    b.OnStateUpdate(m_Animator, call.Info, call.Argument, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateUpdate(m_Animator, call.Info, call.Argument, Playable);
                     break;
                 case StateCallbackKind.Exit:
                     b.OnStateExit(m_Animator, call.Info, call.Argument);
-                    b.OnStateExit(m_Animator, call.Info, call.Argument, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateExit(m_Animator, call.Info, call.Argument, Playable);
                     break;
                 case StateCallbackKind.MachineEnter:
                     b.OnStateMachineEnter(m_Animator, call.Argument);
-                    b.OnStateMachineEnter(m_Animator, call.Argument, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateMachineEnter(m_Animator, call.Argument, Playable);
                     break;
                 case StateCallbackKind.MachineExit:
                     b.OnStateMachineExit(m_Animator, call.Argument);
-                    b.OnStateMachineExit(m_Animator, call.Argument, Playable);
+                    if (!b.m_Destroyed && CanDispatchCallbacks())
+                        b.OnStateMachineExit(m_Animator, call.Argument, Playable);
                     break;
             }
         }
