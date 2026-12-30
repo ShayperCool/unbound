@@ -7249,6 +7249,117 @@ fn deflate_size_for_apk(raw: &[u8]) -> usize {
 ///
 /// Results (including negative `.skip` markers) are cached by content hash under
 /// `<project-data>/android-tex-cache/`.
+/// Collects Unity asset paths and folder prefixes (`"Assets/Dir/"`) whose sprites are packed into
+/// at least one build-included `SpriteAtlas` (V1 `.spriteatlas` or V2 `.spriteatlasv2`) whose
+/// resolved Android texture settings are uncompressed (`textureCompression: 0` or an explicit
+/// uncompressed Android format).
+///
+/// Unity applies the atlas's compression settings to the packed sprites in builds instead of the
+/// loose source texture `.meta`'s `textureCompression`. Keeping those sprites uncompressed during
+/// Android texture packing avoids introducing ETC2/ASTC block artefacts on UI atlases explicitly
+/// configured as uncompressed.
+fn collect_uncompressed_android_sprite_atlas_scope(
+    project: &Project,
+    oldest_measured: bool,
+) -> (BTreeSet<String>, Vec<String>) {
+    let mut exact_paths = BTreeSet::new();
+    let mut folder_prefixes = Vec::new();
+    if project
+        .settings
+        .build_mode_atlases(["_.spriteatlas", "_.spriteatlasv2"])
+        .is_none()
+    {
+        return (exact_paths, folder_prefixes);
+    }
+
+    let db = project.asset_db();
+    let Some(mode_atlases) = project
+        .settings
+        .build_mode_atlases(db.iter().filter(|a| !a.is_folder).map(|a| a.path.as_str()))
+    else {
+        return (exact_paths, folder_prefixes);
+    };
+
+    let mut defs_by_guid: BTreeMap<
+        unbound_yaml::Guid,
+        unbound_assets::sprite_atlas::definition::AtlasDefinition,
+    > = BTreeMap::new();
+    let mut ordered_guids = Vec::new();
+
+    for atlas_path in &mode_atlases.paths {
+        let Some(asset) = db.by_path(atlas_path) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&asset.file) else {
+            continue;
+        };
+        let is_v2 = atlas_path.len() > ".spriteatlasv2".len()
+            && atlas_path.is_char_boundary(atlas_path.len() - ".spriteatlasv2".len())
+            && atlas_path[atlas_path.len() - ".spriteatlasv2".len()..]
+                .eq_ignore_ascii_case(".spriteatlasv2");
+        let parsed = if is_v2 {
+            let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+            let Ok(meta_text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta_val) = unbound_yaml::parse_value(&meta_text) else {
+                continue;
+            };
+            let file_name = asset
+                .file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            unbound_assets::sprite_atlas::definition::read_v2(&text, &meta_val, file_name)
+        } else {
+            unbound_assets::sprite_atlas::definition::read_v1(&text)
+        };
+        if let Ok(def) = parsed {
+            ordered_guids.push(asset.guid);
+            defs_by_guid.insert(asset.guid, def);
+        }
+    }
+
+    for guid in &ordered_guids {
+        let Some(def) = defs_by_guid.get(guid) else {
+            continue;
+        };
+        if !def.include_in_build || def.variant_without_master {
+            continue;
+        }
+        let tex_settings = unbound_assets::texture::TextureSettings::read_measured(
+            &def.texture_meta,
+            "Android",
+            oldest_measured,
+        );
+        if !tex_settings.uncompressed {
+            continue;
+        }
+        let packables: &[(unbound_yaml::Guid, i64)] = match def.variant {
+            Some((master_guid, _)) => defs_by_guid
+                .get(&master_guid)
+                .map(|m| m.packables.as_slice())
+                .unwrap_or(&[]),
+            None => def.packables.as_slice(),
+        };
+        for &(p_guid, _) in packables {
+            let Some(packable) = db.by_guid(p_guid) else {
+                continue;
+            };
+            if packable.is_folder {
+                let mut prefix = packable.path.trim_end_matches('/').to_string();
+                prefix.push('/');
+                folder_prefixes.push(prefix);
+            } else {
+                exact_paths.insert(packable.path.clone());
+            }
+        }
+    }
+    folder_prefixes.sort();
+    folder_prefixes.dedup();
+    (exact_paths, folder_prefixes)
+}
+
 pub fn compress_android_textures_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
@@ -7273,6 +7384,8 @@ pub fn compress_android_textures_incremental(
         unbound_compat::TextureCompressionRules::for_version(project.version)
             .measured_import_encoders;
     let oldest_measured = unbound_compat::MeasuredFamily::of(project.version).is_some();
+    let (atlas_uncompressed_paths, atlas_uncompressed_prefixes) =
+        collect_uncompressed_android_sprite_atlas_scope(project, oldest_measured);
 
     fn has_psd_magic(path: &Path) -> bool {
         let Ok(mut f) = fs::File::open(path) else {
@@ -7290,6 +7403,7 @@ pub fn compress_android_textures_incremental(
         srgb: Option<bool>,
         is_cubemap: bool,
         ext_requires_host_decode: bool,
+        force_uncompressed: bool,
     }
 
     let mut candidates = Vec::new();
@@ -7319,6 +7433,10 @@ pub fn compress_android_textures_incremental(
         }
         let srgb = entry.texture.as_ref().map(|t| t.srgb);
         let is_cubemap = entry.texture.as_ref().is_some_and(|t| t.is_cubemap);
+        let force_uncompressed = atlas_uncompressed_paths.contains(&entry.unity_path)
+            || atlas_uncompressed_prefixes
+                .iter()
+                .any(|prefix| entry.unity_path.starts_with(prefix));
         candidates.push(TexCandidate {
             index: idx,
             old_pack_path: entry.pack_path.clone(),
@@ -7327,6 +7445,7 @@ pub fn compress_android_textures_incremental(
             srgb,
             is_cubemap,
             ext_requires_host_decode,
+            force_uncompressed,
         });
     }
     let mut checked_pack_paths: BTreeSet<String> =
@@ -7637,7 +7756,10 @@ pub fn compress_android_textures_incremental(
                 cand.source_path.display()
             )))
             .unwrap_or_default();
-            let meta = AndroidTextureMeta::from_meta_bytes(&meta_bytes, oldest_measured);
+            let mut meta = AndroidTextureMeta::from_meta_bytes(&meta_bytes, oldest_measured);
+            if cand.force_uncompressed {
+                meta.settings.uncompressed = true;
+            }
             let use_importer = cand.ext_requires_host_decode
                 || cand.is_cubemap
                 || meta.requires_host_import
@@ -19922,6 +20044,264 @@ LightingDataAsset:\n\
         assert_eq!(defaults.resolution_scaling_mode, 0);
         assert_eq!(defaults.target_pixel_density, 30.0);
         assert_eq!(defaults.resolution_scaling_fixed_dpi_factor, 1.0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_textures_honors_uncompressed_sprite_atlas_and_controls() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_atlas_uncompressed_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Sprites/UI")).unwrap();
+        fs::create_dir_all(root.join("Assets/Sprites/Late")).unwrap();
+        fs::create_dir_all(root.join("Assets/Sprites/Override")).unwrap();
+        fs::create_dir_all(root.join("Assets/Sprites/Other")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let write_folder_meta = |rel: &str, guid: &str| {
+            fs::write(
+                root.join(format!("{rel}.meta")),
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nfolderAsset: yes\nDefaultImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+                ),
+            )
+            .unwrap();
+        };
+        write_folder_meta("Assets/Sprites", "10000000000000000000000000000001");
+        write_folder_meta("Assets/Sprites/UI", "20000000000000000000000000000002");
+        write_folder_meta("Assets/Sprites/Late", "30000000000000000000000000000003");
+        write_folder_meta(
+            "Assets/Sprites/Override",
+            "40000000000000000000000000000004",
+        );
+        write_folder_meta("Assets/Sprites/Other", "50000000000000000000000000000005");
+
+        let make_sprite = |rel: &str, guid: &str| {
+            let mut img = image::RgbaImage::new(64, 64);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = if ((x as i32 - 32).pow(2) + (y as i32 - 32).pow(2)) < 400 {
+                    image::Rgba([255, 210, 40, 255])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                };
+            }
+            img.save(root.join(rel)).unwrap();
+            fs::write(
+                root.join(format!("{rel}.meta")),
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  mipmaps:\n    sRGBTexture: 1\n    enableMipMap: 0\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    overridden: 0\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        make_sprite(
+            "Assets/Sprites/UI/icon.png",
+            "a1000000000000000000000000000001",
+        );
+        make_sprite(
+            "Assets/Sprites/Late/late.png",
+            "a2000000000000000000000000000002",
+        );
+        make_sprite(
+            "Assets/Sprites/Override/over.png",
+            "a3000000000000000000000000000003",
+        );
+        make_sprite(
+            "Assets/Sprites/Other/other.png",
+            "a4000000000000000000000000000004",
+        );
+        make_sprite(
+            "Assets/Sprites/Other/direct.png",
+            "a5000000000000000000000000000005",
+        );
+
+        // V1 build-included uncompressed atlas packing folder UI + direct texture direct.png.
+        fs::write(
+            root.join("Assets/Sprites/UI_Atlas.spriteatlas"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &4343727234628468602\nSpriteAtlas:\n  m_Name: UI_Atlas\n  m_EditorData:\n    textureSettings:\n      sRGB: 1\n      textureCompression: 0\n    platformSettings: []\n    bindAsDefault: 1\n    isAtlasV2: 0\n    packables:\n    - {fileID: 102900000, guid: 20000000000000000000000000000002, type: 3}\n    - {fileID: 2800000, guid: a5000000000000000000000000000005, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Sprites/UI_Atlas.spriteatlas.meta"),
+            "fileFormatVersion: 2\nguid: b1000000000000000000000000000001\n",
+        )
+        .unwrap();
+
+        // Control 1: bindAsDefault: 0 (not included in build) -> Late/late.png still compresses.
+        fs::write(
+            root.join("Assets/Sprites/Late_Atlas.spriteatlas"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &4343727234628468602\nSpriteAtlas:\n  m_Name: Late_Atlas\n  m_EditorData:\n    textureSettings:\n      sRGB: 1\n      textureCompression: 0\n    platformSettings: []\n    bindAsDefault: 0\n    isAtlasV2: 0\n    packables:\n    - {fileID: 102900000, guid: 30000000000000000000000000000003, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Sprites/Late_Atlas.spriteatlas.meta"),
+            "fileFormatVersion: 2\nguid: b2000000000000000000000000000002\n",
+        )
+        .unwrap();
+
+        // Control 2: default uncompressed, but explicit Android override enables compression -> compresses.
+        fs::write(
+            root.join("Assets/Sprites/Override_Atlas.spriteatlas"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &4343727234628468602\nSpriteAtlas:\n  m_Name: Override_Atlas\n  m_EditorData:\n    textureSettings:\n      sRGB: 1\n      textureCompression: 0\n    platformSettings:\n    - m_BuildTarget: Android\n      m_MaxTextureSize: 2048\n      m_TextureFormat: -1\n      m_TextureCompression: 1\n      m_CompressionQuality: 50\n      m_Overridden: 1\n    bindAsDefault: 1\n    isAtlasV2: 0\n    packables:\n    - {fileID: 102900000, guid: 40000000000000000000000000000004, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Sprites/Override_Atlas.spriteatlas.meta"),
+            "fileFormatVersion: 2\nguid: b3000000000000000000000000000003\n",
+        )
+        .unwrap();
+
+        let run_with_packer_mode = |packer_mode: i64| -> Vec<PackedAssetEntry> {
+            fs::write(
+                root.join("ProjectSettings/EditorSettings.asset"),
+                format!(
+                    "%YAML 1.1\n--- !u!159 &1\nEditorSettings:\n  m_SpritePackerMode: {packer_mode}\n"
+                ),
+            )
+            .unwrap();
+            let project = Project::open_with_options(
+                &root,
+                &unbound_project::OpenOptions {
+                    allow_unreplaced_unity: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let items = [
+                (
+                    "a1000000000000000000000000000001",
+                    "Assets/Sprites/UI/icon.png",
+                ),
+                (
+                    "a2000000000000000000000000000002",
+                    "Assets/Sprites/Late/late.png",
+                ),
+                (
+                    "a3000000000000000000000000000003",
+                    "Assets/Sprites/Override/over.png",
+                ),
+                (
+                    "a4000000000000000000000000000004",
+                    "Assets/Sprites/Other/other.png",
+                ),
+                (
+                    "a5000000000000000000000000000005",
+                    "Assets/Sprites/Other/direct.png",
+                ),
+            ];
+            let mut packed_assets: Vec<String> =
+                items.iter().map(|(_, p)| format!("assets/{p}")).collect();
+            let mut asset_index: Vec<PackedAssetEntry> = items
+                .iter()
+                .map(|(g, p)| PackedAssetEntry {
+                    guid: (*g).into(),
+                    unity_path: (*p).into(),
+                    pack_path: format!("assets/{p}"),
+                    kind: "texture".into(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(PackedTextureMeta {
+                        srgb: true,
+                        filter_mode: 1,
+                        wrap_u: 1,
+                        wrap_v: 1,
+                        wrap_w: 1,
+                        aniso_level: 1,
+                        readable: false,
+                        alpha_is_transparency: true,
+                        is_cubemap: false,
+                        mipmaps: false,
+                        usage_mode: 0,
+                        ignore_mipmap_limit: false,
+                        sprites: Vec::new(),
+                        secondary_textures: Vec::new(),
+                    }),
+                    audio: None,
+                })
+                .collect();
+            let mut staged = BTreeMap::new();
+            compress_android_textures_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut staged,
+                AndroidTextureCompression::Etc2,
+            )
+            .unwrap();
+            asset_index
+        };
+
+        // Mode 3 (BuildTimeOnlyAtlas): UI/icon.png & Other/direct.png stay uncompressed (no .utex);
+        // Late/late.png (bindAsDefault=0), Override/over.png (Android override=1), and Other/other.png compress to ETC2 .utex.
+        let v1_index = run_with_packer_mode(3);
+        assert!(
+            !v1_index[0].pack_path.ends_with(".utex"),
+            "folder-packed uncompressed UI sprite must not be ETC2-compressed: {}",
+            v1_index[0].pack_path
+        );
+        assert!(
+            !v1_index[4].pack_path.ends_with(".utex"),
+            "directly packed uncompressed sprite must not be ETC2-compressed: {}",
+            v1_index[4].pack_path
+        );
+        assert!(
+            v1_index[1].pack_path.ends_with(".utex"),
+            "bindAsDefault: 0 atlas must not disable ETC2 compression"
+        );
+        assert!(
+            v1_index[2].pack_path.ends_with(".utex"),
+            "Android platform override with textureCompression: 1 must still compress"
+        );
+        assert!(
+            v1_index[3].pack_path.ends_with(".utex"),
+            "unpacked sprite must still compress to ETC2 .utex"
+        );
+
+        // Control 3: Mode 0 (Disabled) ignores all atlases -> UI/icon.png compresses to ETC2 .utex.
+        let disabled_index = run_with_packer_mode(0);
+        assert!(
+            disabled_index[0].pack_path.ends_with(".utex"),
+            "disabled sprite packer mode must ignore SpriteAtlas uncompressed setting"
+        );
+
+        // Control 4: Sprite Atlas V2 (.spriteatlasv2 + .meta) under mode 6 (SpriteAtlasV2Build).
+        fs::write(
+            root.join("Assets/Sprites/Other_V2.spriteatlasv2"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_IsVariant: 0\n  m_ImporterData:\n    packables:\n    - {fileID: 2800000, guid: a4000000000000000000000000000004, type: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Sprites/Other_V2.spriteatlasv2.meta"),
+            "fileFormatVersion: 2\nguid: b4000000000000000000000000000004\nSpriteAtlasImporter:\n  textureSettings:\n    sRGB: 1\n    textureCompression: 0\n  platformSettings: []\n  bindAsDefault: 1\n",
+        )
+        .unwrap();
+        let v2_index = run_with_packer_mode(6);
+        assert!(
+            !v2_index[3].pack_path.ends_with(".utex"),
+            "V2 build-included uncompressed atlas must keep packed sprite uncompressed: {}",
+            v2_index[3].pack_path
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
