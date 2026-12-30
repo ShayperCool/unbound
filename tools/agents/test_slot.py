@@ -93,6 +93,42 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(self.git('branch', '--show-current', cwd=path), 't3/task-a')
         self.assertTrue((path/'cache'/'warm.bin').exists())
 
+    def test_dispatch_uses_warm_targets_and_rejects_stale_assignments_before_any_edit(self):
+        self.run_slot('create', '--count', '2')
+        one, two = self.slot_path(1), self.slot_path(2)
+        (build.default_target(one, build.build_root())/'debug').mkdir(parents=True)
+        candidates = slot.available_slots(self.repo, set())
+        self.assertEqual([s['warm'] for s in candidates], [True, False])
+        self.assertEqual([s['name'] for s in slot.available_slots(self.repo, {'slot-01'})], ['slot-02'])
+        expected = candidates[0]['expect']
+        self.run_slot('prepare', 'slot-01', 't3/lighting', '--subsystem', 'render', '--expect', expected)
+        # A just-started worker may still have a clean checkout at the same commit.
+        with self.assertRaisesRegex(SystemExit, 'changed since'):
+            self.run_slot('prepare', 'slot-01', 't3/shaders', '--subsystem', 'render', '--expect', expected)
+        self.assertEqual(self.git('branch', '--show-current', cwd=one), 't3/lighting')
+        (two/'wip').write_text('untracked')
+        remaining = slot.available_slots(self.repo, set())
+        self.assertEqual([(s['name'], s['subsystem']) for s in remaining], [('slot-01', 'render')])
+        with self.assertRaisesRegex(SystemExit, 'holds work'):
+            self.run_slot('prepare', 'slot-02', 't3/sound', '--expect', candidates[1]['expect'])
+        self.assertEqual((two/'wip').read_text(), 'untracked')
+        self.run_slot('prepare', 'slot-01', 't3/new')
+        self.assertFalse(slot.available_slots(self.repo, set())[0]['subsystem'])
+
+    def test_dispatch_protects_locked_slots_and_existing_branches(self):
+        self.run_slot('create', '--count', '1')
+        path = self.slot_path(1)
+        expected = slot.available_slots(self.repo, set())[0]['expect']
+        self.git('worktree', 'lock', str(path))
+        self.assertEqual(slot.available_slots(self.repo, set()), [])
+        with self.assertRaisesRegex(SystemExit, 'locked'):
+            self.run_slot('prepare', path.name, 't3/next', '--expect', expected)
+        self.git('worktree', 'unlock', str(path))
+        self.git('branch', 't3/next')
+        with self.assertRaisesRegex(SystemExit, 'already exists'):
+            self.run_slot('prepare', path.name, 't3/next', '--expect', expected)
+        self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
+
     def test_prepare_from_a_remote_branch_or_over_a_tracking_branch_leaves_no_upstream(self):
         remote = Path(self.temp.name).resolve()/'remote.git'
         subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(remote)], check=True)

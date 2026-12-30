@@ -142,6 +142,33 @@ def cmd_create(args, repo):
     return 0
 
 
+def warm_target(path, cache):
+    target = build.default_target(path, cache)
+    return any((target/profile).is_dir() for profile in ('debug', 'release'))
+
+
+def last_subsystem(path):
+    # The prepare lock persists between tasks. Its contents are only a scheduling hint.
+    try:
+        return (path.parent/'.locks'/path.name).read_text().strip()
+    except FileNotFoundError:
+        return ''
+
+
+def available_slots(repo, active):
+    """Exclude assigned slots even before a new worker makes its first edit."""
+    root, cache = slot_root(), build.build_root()
+    locked = locked_worktrees(repo)
+    result = []
+    for path, head, branch in sorted(worktrees(repo)):
+        if (path.parent != root or path.name in active or path in locked or
+                not path.is_dir() or leftover_work(path, repo) or hidden_index_paths(path)):
+            continue
+        result.append(dict(name=path.name, expect=f'{head}:{branch or ""}',
+                           warm=warm_target(path, cache), subsystem=last_subsystem(path)))
+    return result
+
+
 def cmd_list(args, repo):
     root = slot_root()
     cache = build.build_root()
@@ -151,10 +178,9 @@ def cmd_list(args, repo):
     for path, branch in sorted(rows):
         work = leftover_work(path, repo)
         state = 'busy: ' + ', '.join(work) if work else 'free'
-        target = build.default_target(path, cache)
-        warm = 'warm' if (target/'release').is_dir() else 'cold'
+        warm = 'warm' if warm_target(path, cache) else 'cold'
         print(f'{path.name}  {branch or "(detached)"}  {state}  idle {idle_seconds(path)/3600:.1f} h  '
-              f'target {warm}  {path}')
+              f'target {warm}  {last_subsystem(path) or "-"}  {path}')
     return 0
 
 
@@ -165,11 +191,20 @@ def cmd_prepare(args, repo):
         raise SystemExit(f'{path} is not a slot in {root}; run `slot.py create` or pick from `slot.py list`')
     lock_dir = root/'.locks'
     lock_dir.mkdir(exist_ok=True)
-    with (lock_dir/path.name).open('w') as lock:
+    with (lock_dir/path.name).open('a+') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit(f'{path.name} is being prepared by another process')
+        if args.expect is not None:
+            if path in locked_worktrees(repo) or hidden_index_paths(path):
+                raise SystemExit(f'{path.name} is locked or has hidden changes')
+            head = git('rev-parse', 'HEAD', cwd=path)
+            branch = git('branch', '--show-current', cwd=path)
+            if args.expect != f'{head}:{branch}':
+                raise SystemExit(f'{path.name} changed since dispatch; request a fresh assignment')
+            if git('show-ref', '--verify', f'refs/heads/{args.branch}', cwd=path, check=False):
+                raise SystemExit(f'branch {args.branch} already exists')
         work = leftover_work(path, repo)
         if work and not args.discard:
             raise SystemExit(f'{path.name} still holds work ({", ".join(work)}); land it, '
@@ -181,10 +216,13 @@ def cmd_prepare(args, repo):
         finish_task(path, repo=repo)
         # A work branch has no upstream, whatever the base (origin/main sets one by default):
         # the post-commit hook pushes only a branch that tracks its own name (git_hooks.py).
-        git('switch', '--no-track', '-C', args.branch, args.base, cwd=path)
+        git('switch', '--no-track', '-c' if args.expect is not None else '-C',
+            args.branch, args.base, cwd=path)
         if git('config', '--get', f'branch.{args.branch}.merge', cwd=path, check=False):
             git('branch', '--unset-upstream', args.branch, cwd=path)
         git_hooks.install(repo)
+        lock.truncate(0)
+        lock.write(args.subsystem)
     print(f'{path.name} is on {args.branch} from {args.base}: cd {path}')
     print(f'build target: {build.default_target(path, build.build_root())}')
     return 0
@@ -523,7 +561,10 @@ def main(argv=None):
     prepare.add_argument('slot', help='slot name (slot-03) or path')
     prepare.add_argument('branch')
     prepare.add_argument('--base', default='main')
-    prepare.add_argument('--discard', action='store_true', help='drop leftover work that is landed or abandoned')
+    prepare.add_argument('--subsystem', default='', help='prefer this slot for the same subsystem next time')
+    safety = prepare.add_mutually_exclusive_group()
+    safety.add_argument('--expect', help='require the HEAD:branch from dispatch and a new branch name')
+    safety.add_argument('--discard', action='store_true', help='drop leftover work that is landed or abandoned')
     reap = sub.add_parser('reap', help='remove finished non-slot worktrees and orphaned targets')
     reap.add_argument('--idle-hours', type=float, default=6)
     reap.add_argument('--dry-run', action='store_true')
