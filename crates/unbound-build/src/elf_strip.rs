@@ -1,13 +1,13 @@
-//! Pure-Rust ELF shared-library (`ET_DYN`) debug & symbol-table stripper for Android release
+//! Pure-Rust ELF shared-library (`ET_DYN`) debug & `SHT_SYMTAB` stripper for Android release
 //! builds.
 //!
 //! Android Gradle Plugin's `stripReleaseDebugSymbols` strips `.debug_*` and `.symtab`/`.strtab`
 //! sections from native `.so` libraries when an Android NDK is installed, but silently skips
 //! stripping whenever builds run without a local NDK (for example with a precompiled Android
 //! PlaybackEngine). Third-party Android SDKs frequently ship unstripped `.so` files containing
-//! tens of megabytes of DWARF debug info and non-dynamic symbol tables.
+//! tens of megabytes of DWARF debug info and static `.symtab` tables.
 //!
-//! This module strips non-allocatable debug and static symbol-table sections from little-endian
+//! This module strips non-allocatable debug and static `SHT_SYMTAB` sections from little-endian
 //! ELF32/ELF64 `ET_DYN` shared libraries without requiring an NDK or external `llvm-strip` binary:
 //! - Preserves the ELF header, program headers, all `PT_LOAD`/`PT_DYNAMIC` segments, and every
 //!   `SHF_ALLOC` section (`.dynsym`, `.dynstr`, `.gnu.hash`, `.text`, `.rodata`, `.data`,
@@ -38,7 +38,6 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_DYN: u16 = 3;
 
-const SHT_NULL: u32 = 0;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
@@ -369,7 +368,7 @@ fn compute_drop_mask(bytes: &[u8], elf: &ParsedElf) -> Option<Vec<bool>> {
 }
 
 /// Fast check for whether an ELF shared library contains strippable non-`SHF_ALLOC` debug or
-/// static symbol-table sections.
+/// static `SHT_SYMTAB` sections.
 pub fn elf_has_strippable_sections(bytes: &[u8]) -> bool {
     let Some(elf) = parse_elf_shared(bytes) else {
         return false;
@@ -396,7 +395,7 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
     value.checked_add(mask).map(|v| v & !mask)
 }
 
-/// Strips non-`SHF_ALLOC` debug sections (`.debug_*`, `.zdebug_*`) and static symbol tables
+/// Strips non-`SHF_ALLOC` debug sections (`.debug_*`, `.zdebug_*`) and static `SHT_SYMTAB` tables
 /// (`.symtab`, unreferenced `.strtab`, `SHT_SYMTAB_SHNDX`) from a little-endian ELF32/ELF64
 /// `ET_DYN` shared library.
 ///
@@ -616,7 +615,7 @@ pub struct StrippedElfFile {
     pub stripped_bytes: u64,
 }
 
-/// Strips debug & static symbol-table sections from `source_path` into a versioned BLAKE3 cache
+/// Strips debug & static `SHT_SYMTAB` sections from `source_path` into a versioned BLAKE3 cache
 /// under `cache_dir`.
 ///
 /// Returns `None` when `source_path` is already stripped, non-ELF, or cannot be stripped cleanly.
@@ -699,7 +698,7 @@ fn is_apk_v1_signature_entry(name: &str) -> bool {
 }
 
 /// Inspects `lib/*/*.so` entries inside `src_apk` and, if any contain strippable debug or static
-/// symbol-table sections, rewrites an unsigned APK to `dst_unsigned_apk` with those `.so` entries
+/// `SHT_SYMTAB` sections, rewrites an unsigned APK to `dst_unsigned_apk` with those `.so` entries
 /// stripped and all other non-signature entries raw-copied without recompression.
 ///
 /// When every `.so` in `src_apk` is already stripped (for example when Gradle ran with an NDK),
@@ -786,6 +785,8 @@ pub fn strip_unstripped_so_in_apk_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SHT_NULL: u32 = 0;
 
     fn build_synthetic_elf64(
         e_type: u16,

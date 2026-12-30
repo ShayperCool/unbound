@@ -1503,3 +1503,239 @@ fn android_npot_sprites_and_splash_compress_to_utex_with_exact_sprite_meta_and_5
         "NPOT Sprite + Splash ETC2 packing must cut ZIP payload by >50%: {compressed_npot_zip_bytes} vs {compressed_npot_src_bytes} (total {total_packed_zip_bytes} vs {total_src_png_bytes})"
     );
 }
+
+#[test]
+fn readable_android_textures_compress_when_enabled_and_respect_uncompressed_control() {
+    let tmp = TempDirGuard::new("unbound_apk_budget_readable_tex");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("Assets")).unwrap();
+    fs::create_dir_all(root.join("Packages")).unwrap();
+    fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+    fs::write(
+        root.join("Packages/manifest.json"),
+        "{\"dependencies\":{}}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.71f1\n",
+    )
+    .unwrap();
+
+    let comp_png = root.join("Assets/CharacterBodyReadable.png");
+    let uncomp_png = root.join("Assets/CharacterBodyUncompressed.png");
+    let pixel_fn = |x: u32, y: u32| -> [u8; 4] {
+        let h = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519)).wrapping_mul(0x9e3779b1);
+        [
+            (((x / 2) + (h & 0x1f)) & 0xff) as u8,
+            (((y / 2) + ((h >> 8) & 0x1f)) & 0xff) as u8,
+            ((((x + y) / 4) + ((h >> 16) & 0x1f)) & 0xff) as u8,
+            255,
+        ]
+    };
+    write_png(&comp_png, 512, 512, pixel_fn);
+    write_png(&uncomp_png, 512, 512, pixel_fn);
+
+    fs::write(
+        root.join("Assets/CharacterBodyReadable.png.meta"),
+        "fileFormatVersion: 2\nguid: c1000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/CharacterBodyUncompressed.png.meta"),
+        "fileFormatVersion: 2\nguid: c1000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 0\n",
+    )
+    .unwrap();
+
+    let project = Project::open_with_options(
+        root,
+        &unbound_project::OpenOptions {
+            allow_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lighting = project.settings.lighting_encodings("Android");
+
+    let mut packed_assets = vec![
+        "assets/Assets/CharacterBodyReadable.png".to_string(),
+        "assets/Assets/CharacterBodyUncompressed.png".to_string(),
+    ];
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "assets/Assets/CharacterBodyReadable.png".into(),
+        comp_png.clone(),
+    );
+    sources.insert(
+        "assets/Assets/CharacterBodyUncompressed.png".into(),
+        uncomp_png.clone(),
+    );
+    let mut asset_index = vec![
+        PackedAssetEntry {
+            guid: "c1000000000000000000000000000001".into(),
+            unity_path: "Assets/CharacterBodyReadable.png".into(),
+            pack_path: "assets/Assets/CharacterBodyReadable.png".into(),
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: parse_packed_texture_meta(&comp_png, lighting),
+            audio: None,
+        },
+        PackedAssetEntry {
+            guid: "c1000000000000000000000000000002".into(),
+            unity_path: "Assets/CharacterBodyUncompressed.png".into(),
+            pack_path: "assets/Assets/CharacterBodyUncompressed.png".into(),
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: parse_packed_texture_meta(&uncomp_png, lighting),
+            audio: None,
+        },
+    ];
+
+    compress_android_textures_incremental(
+        &project,
+        &mut packed_assets,
+        &mut asset_index,
+        &mut sources,
+        AndroidTextureCompression::Etc2,
+    )
+    .unwrap();
+
+    // 1) isReadable: 1 + textureCompression: 2 -> compressed Etc2Rgb8 .utex with CPU readback decode.
+    assert_eq!(
+        asset_index[0].pack_path,
+        "assets/Assets/CharacterBodyReadable.png.utex"
+    );
+    let comp_bytes = fs::read(&sources[&asset_index[0].pack_path]).unwrap();
+    let comp_dec = unbound_bundle::utex::decode(&comp_bytes).unwrap();
+    assert_eq!(comp_dec.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
+    let decoded_rgba = unbound_bundle::utex::decode_to_rgba8(
+        comp_dec.format,
+        comp_dec.width,
+        comp_dec.height,
+        comp_dec.blocks(),
+    )
+    .unwrap();
+    assert_eq!(decoded_rgba.len(), 512 * 512 * 4);
+    assert!(
+        zip_deflate_len(&asset_index[0].pack_path, &comp_bytes) < 200 * 1024,
+        "compressed 512x512 readable ETC2 texture should stay compact in APK"
+    );
+
+    // 2) Control: isReadable: 1 + textureCompression: 0 stays uncompressed (never block-compressed).
+    if asset_index[1].pack_path.ends_with(".utex") {
+        let dec =
+            unbound_bundle::utex::decode(&fs::read(&sources[&asset_index[1].pack_path]).unwrap())
+                .unwrap();
+        assert_eq!(dec.format, unbound_bundle::utex::UtexFormat::Rgba8);
+    }
+}
+
+#[test]
+fn android_release_elf_strip_shrinks_bloated_so_in_stage_sync_and_apk_zip() {
+    use unbound_build::build_android::android_incremental::SurgicalSync;
+    use unbound_build::elf_strip::{elf_has_strippable_sections, strip_unstripped_so_in_apk_zip};
+
+    fn make_bloated_elf64() -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+
+        let text_off = buf.len() as u64;
+        buf.extend_from_slice(&[0xd6u8; 256]);
+        let pt_end = buf.len() as u64;
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        buf[64 + 32..64 + 40].copy_from_slice(&pt_end.to_le_bytes());
+        buf[64 + 40..64 + 48].copy_from_slice(&pt_end.to_le_bytes());
+        buf[64 + 48..64 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let dbg_off = buf.len() as u64;
+        buf.extend_from_slice(&vec![0xabu8; 64 * 1024]);
+        let sym_off = buf.len() as u64;
+        buf.extend_from_slice(&vec![0x55u8; 16 * 1024]);
+        let shstr = b"\0.text\0.debug_info\0.symtab\0.shstrtab\0";
+        let shstr_off = buf.len() as u64;
+        buf.extend_from_slice(shstr);
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+        let shoff = buf.len() as u64;
+        let emit_sh = |out: &mut Vec<u8>, name: u32, ty: u32, flags: u64, off: u64, sz: u64| {
+            let mut e = [0u8; 64];
+            e[0..4].copy_from_slice(&name.to_le_bytes());
+            e[4..8].copy_from_slice(&ty.to_le_bytes());
+            e[8..16].copy_from_slice(&flags.to_le_bytes());
+            e[24..32].copy_from_slice(&off.to_le_bytes());
+            e[32..40].copy_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&e);
+        };
+        emit_sh(&mut buf, 0, 0, 0, 0, 0);
+        emit_sh(&mut buf, 1, 1, 6, text_off, 256);
+        emit_sh(&mut buf, 7, 1, 0, dbg_off, 64 * 1024);
+        emit_sh(&mut buf, 19, 2, 0, sym_off, 16 * 1024);
+        emit_sh(&mut buf, 27, 3, 0, shstr_off, shstr.len() as u64);
+
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+        buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        buf[62..64].copy_from_slice(&4u16.to_le_bytes());
+        buf
+    }
+
+    let tmp = TempDirGuard::new("unbound_apk_budget_elf_strip");
+    let root = tmp.path();
+    let bloated = make_bloated_elf64();
+    assert!(elf_has_strippable_sections(&bloated));
+
+    let src_so = root.join("libplugin.so");
+    fs::write(&src_so, &bloated).unwrap();
+
+    // 1) Direct stage_sync path strips staged plugin .so libraries.
+    let stage = root.join("stage");
+    let cache = root.join("so-cache");
+    let mut sync = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+    sync.add_file("lib/arm64-v8a/libplugin.so", &src_so)
+        .unwrap();
+    let (count, before, after) = sync.strip_planned_release_elfs(&cache).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(before, bloated.len() as u64);
+    assert!(after < 4096, "expected stripped .so < 4 KiB, got {after}");
+    sync.commit(&[]).unwrap();
+    let staged_bytes = fs::read(stage.join("lib/arm64-v8a/libplugin.so")).unwrap();
+    assert!(!elf_has_strippable_sections(&staged_bytes));
+
+    // 2) Post-Gradle APK zip path strips AAR-merged .so libraries cleanly.
+    let in_apk = root.join("in.apk");
+    let out_apk = root.join("out.apk");
+    {
+        let mut zw = ZipWriter::new(fs::File::create(&in_apk).unwrap());
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("lib/arm64-v8a/libaar.so", opts).unwrap();
+        zw.write_all(&bloated).unwrap();
+        zw.finish().unwrap();
+    }
+    let stats = strip_unstripped_so_in_apk_zip(&in_apk, &out_apk).unwrap();
+    assert_eq!(stats.stripped_count, 1);
+    assert!(stats.bytes_after < 4096);
+    let mut za = ZipArchive::new(fs::File::open(&out_apk).unwrap()).unwrap();
+    let mut out_so = Vec::new();
+    std::io::Read::read_to_end(
+        &mut za.by_name("lib/arm64-v8a/libaar.so").unwrap(),
+        &mut out_so,
+    )
+    .unwrap();
+    assert!(!elf_has_strippable_sections(&out_so));
+}

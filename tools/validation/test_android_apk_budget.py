@@ -26,6 +26,56 @@ def _make_png_header(width: int, height: int, extra_bytes: int = 0) -> bytes:
     return header + (b"\x00" * extra_bytes)
 
 
+def _make_minimal_elf64_dyn(*, with_debug: bool = False, with_symtab: bool = False) -> bytes:
+    """Build a minimal valid little-endian ELF64 ET_DYN shared library for tests."""
+    buf = bytearray(64)
+    buf[0:4] = b"\x7fELF"
+    buf[4] = 2  # ELFCLASS64
+    buf[5] = 1  # ELFDATA2LSB
+    buf[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHI", buf, 16, 3, 183, 1)  # ET_DYN, EM_AARCH64, EV_CURRENT
+    struct.pack_into("<H", buf, 52, 64)  # e_ehsize
+    struct.pack_into("<H", buf, 58, 64)  # e_shentsize
+
+    shstr = bytearray(b"\x00")
+
+    def add_name(name: str) -> int:
+        off = len(shstr)
+        shstr.extend(name.encode("ascii") + b"\x00")
+        return off
+
+    # (sh_name, sh_type, sh_flags, sh_offset, sh_size)
+    sections: list[tuple[int, int, int, int, int]] = [(0, 0, 0, 0, 0)]
+    text_off = len(buf)
+    buf.extend(b"\xd6" * 64)
+    sections.append((add_name(".text"), 1, 0x6, text_off, 64))
+    if with_debug:
+        dbg_off = len(buf)
+        buf.extend(b"\xaa" * 256)
+        sections.append((add_name(".debug_info"), 1, 0, dbg_off, 256))
+    if with_symtab:
+        sym_off = len(buf)
+        buf.extend(b"\x55" * 128)
+        sections.append((add_name(".symtab"), 2, 0, sym_off, 128))
+
+    shstr_name = add_name(".shstrtab")
+    shstr_off = len(buf)
+    buf.extend(shstr)
+    shstr_idx = len(sections)
+    sections.append((shstr_name, 3, 0, shstr_off, len(shstr)))
+
+    while len(buf) % 8:
+        buf.append(0)
+    shoff = len(buf)
+    for sh_name, sh_type, sh_flags, sh_offset, sh_size in sections:
+        buf.extend(
+            struct.pack("<IIQQQQIIQQ", sh_name, sh_type, sh_flags, 0, sh_offset, sh_size, 0, 0, 1, 0)
+        )
+    struct.pack_into("<Q", buf, 40, shoff)
+    struct.pack_into("<HH", buf, 60, len(sections), shstr_idx)
+    return bytes(buf)
+
+
 def _write_apk(path: Path, entries: list[tuple[str, bytes, int]]) -> Path:
     """Write a synthetic APK zip archive from `(arcname, data, compress_type)` tuples."""
     with zipfile.ZipFile(path, "w") as zf:
@@ -289,6 +339,73 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         # Profile 'none' is report-only and passes even on bloated APK.
         none_eval = guard.evaluate_apk_budget(guard.inspect_apk(bloated_apk), profile="none")
         self.assertTrue(none_eval["passed"])
+
+    def test_unstripped_elf_so_fails_while_stripped_elf_passes(self) -> None:
+        bloated_so = _make_minimal_elf64_dyn(with_debug=True, with_symtab=True)
+        stripped_so = _make_minimal_elf64_dyn(with_debug=False, with_symtab=False)
+
+        apk_bad = _write_apk(
+            self.root / "unstripped_so.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libplugin.so", bloated_so, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp_bad = guard.inspect_apk(apk_bad)
+        self.assertEqual(insp_bad["unstripped_native_libs"]["count"], 1)
+        self.assertEqual(
+            insp_bad["unstripped_native_libs"]["entries"][0]["sections"],
+            [".debug_info", ".symtab"],
+        )
+        res_bad = guard.evaluate_apk_budget(insp_bad, profile="commercial")
+        self.assertFalse(res_bad["passed"])
+        self.assertIn("UNSTRIPPED_NATIVE_SO", {v["code"] for v in res_bad["violations"]})
+
+        apk_ok = _write_apk(
+            self.root / "stripped_so.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libplugin.so", stripped_so, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp_ok = guard.inspect_apk(apk_ok)
+        self.assertEqual(insp_ok["unstripped_native_libs"]["count"], 0)
+        res_ok = guard.evaluate_apk_budget(insp_ok, profile="commercial")
+        self.assertTrue(res_ok["passed"], res_ok["violations"])
+
+    def test_orphan_addressables_bundles_fail_while_catalog_referenced_pass(self) -> None:
+        catalog_bytes = b'{"m_InternalIds":["{RuntimePath}/Android/group_active_1111.bundle"]}'
+        apk_orphan = _write_apk(
+            self.root / "orphan_aa.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("assets/aa/catalog.json", catalog_bytes, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_active_1111.bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_stale_9999.bundle", b"S" * 8192, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp_orphan = guard.inspect_apk(apk_orphan)
+        self.assertEqual(insp_orphan["addressables_orphan_bundles"]["count"], 1)
+        self.assertEqual(
+            insp_orphan["addressables_orphan_bundles"]["entries"][0]["path"],
+            "assets/aa/Android/group_stale_9999.bundle",
+        )
+        res_orphan = guard.evaluate_apk_budget(insp_orphan, profile="commercial")
+        self.assertFalse(res_orphan["passed"])
+        self.assertIn("ORPHAN_ADDRESSABLES_BUNDLES", {v["code"] for v in res_orphan["violations"]})
+
+        apk_clean = _write_apk(
+            self.root / "clean_aa.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("assets/aa/catalog.json", catalog_bytes, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_active_1111.bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp_clean = guard.inspect_apk(apk_clean)
+        self.assertEqual(insp_clean["addressables_orphan_bundles"]["count"], 0)
+        res_clean = guard.evaluate_apk_budget(insp_clean, profile="commercial")
+        self.assertTrue(res_clean["passed"], res_clean["violations"])
 
     def test_commercial_exact_ratio_boundary_avoids_float_truncation(self) -> None:
         # 100_000_000 * 1.15 in IEEE-754 float is 114_999_999.99999999; exact Decimal must allow 115_000_000.

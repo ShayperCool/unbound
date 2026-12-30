@@ -110,6 +110,94 @@ _SOFTWARE_GPU_RE = re.compile(
 )
 _SIZE_STR_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
 _DEX_NAME_RE = re.compile(r"^(?:dex/)?classes\d*\.dex$", re.IGNORECASE)
+_BUNDLE_NAME_CHARS = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+)
+_DEBUG_SECTION_PREFIXES = (".debug_", ".zdebug_", ".gnu.debuglto_")
+
+
+def _elf_find_strippable_sections(data: bytes) -> list[str]:
+    """Return sorted strippable debug/symtab section names for a little-endian ET_DYN ELF."""
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[5] != 1:
+        return []
+    elf_class = data[4]
+    e_type = struct.unpack_from("<H", data, 16)[0]
+    if e_type != 3:  # ET_DYN
+        return []
+    if elf_class == 2:
+        if len(data) < 64:
+            return []
+        e_shoff = struct.unpack_from("<Q", data, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+        if e_shentsize != 64:
+            return []
+    elif elf_class == 1:
+        e_shoff = struct.unpack_from("<I", data, 32)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 46)
+        if e_shentsize != 40:
+            return []
+    else:
+        return []
+
+    if (
+        e_shoff == 0
+        or e_shnum == 0
+        or e_shnum >= 0xFF00
+        or e_shstrndx >= e_shnum
+        or e_shoff + e_shnum * e_shentsize > len(data)
+    ):
+        return []
+
+    def read_shdr(idx: int) -> tuple[int, int, int, int, int]:
+        off = e_shoff + idx * e_shentsize
+        if elf_class == 2:
+            sh_name, sh_type, sh_flags, _addr, sh_offset, sh_size = struct.unpack_from(
+                "<IIQQQQ", data, off
+            )
+        else:
+            sh_name, sh_type, sh_flags, _addr, sh_offset, sh_size = struct.unpack_from(
+                "<IIIIII", data, off
+            )
+        return sh_name, sh_type, sh_flags, sh_offset, sh_size
+
+    _, str_type, _, str_off, str_size = read_shdr(e_shstrndx)
+    if str_type != 3 or str_off + str_size > len(data):
+        return []
+    shstr = data[str_off : str_off + str_size]
+
+    found: set[str] = set()
+    for idx in range(1, e_shnum):
+        if idx == e_shstrndx:
+            continue
+        sh_name, sh_type, sh_flags, _, _ = read_shdr(idx)
+        if (sh_flags & 0x2) != 0:  # SHF_ALLOC
+            continue
+        nul = shstr.find(b"\x00", sh_name)
+        if nul < 0:
+            continue
+        name = shstr[sh_name:nul].decode("utf-8", errors="ignore")
+        if sh_type in (2, 18) or name.startswith(_DEBUG_SECTION_PREFIXES):
+            found.add(name or f"type_{sh_type}")
+    return sorted(found)
+
+
+def _extract_catalog_bundle_names(data: bytes) -> set[str]:
+    """Extract lowercase `.bundle` basenames referenced by an Addressables catalog in O(N)."""
+    out: set[str] = set()
+    needle = b".bundle"
+    nlen = len(needle)
+    pos = 0
+    while True:
+        idx = data.find(needle, pos)
+        if idx < 0:
+            break
+        start = idx
+        while start > 0 and data[start - 1] in _BUNDLE_NAME_CHARS:
+            start -= 1
+        if start < idx:
+            out.add(data[start : idx + nlen].decode("ascii", errors="ignore").lower())
+        pos = idx + nlen
+    return out
 
 
 def _mb(num_bytes: int) -> float:
@@ -263,6 +351,10 @@ def inspect_apk(
     streaming_assets = _new_bucket()
     addressables = _new_bucket()
     addressables_bundle_count = 0
+    addressables_bundle_entries: list[dict[str, Any]] = []
+    addressables_catalog_refs: set[str] = set()
+    unstripped_native_libs = _new_bucket()
+    unstripped_native_entries: list[dict[str, Any]] = []
 
     utex_assets = _new_bucket()
     umesh_assets = _new_bucket()
@@ -296,6 +388,21 @@ def inspect_apk(
                     _add_to_bucket(addressables, comp, raw)
                     if basename_lower.endswith(".bundle"):
                         addressables_bundle_count += 1
+                        addressables_bundle_entries.append({
+                            "path": norm,
+                            "name_lower": basename_lower,
+                            "compressed_bytes": comp,
+                            "raw_bytes": raw,
+                        })
+                    elif basename_lower.startswith("catalog") and basename_lower.endswith(
+                        (".bin", ".json")
+                    ):
+                        try:
+                            addressables_catalog_refs.update(
+                                _extract_catalog_bundle_names(zf.read(info))
+                            )
+                        except (OSError, zipfile.BadZipFile, RuntimeError):
+                            pass
 
             # DEX files.
             if _DEX_NAME_RE.match(norm) or (norm_lower.endswith(".dex") and "/" not in norm):
@@ -337,6 +444,19 @@ def inspect_apk(
                     _add_to_bucket(abi_entry["other_so"], comp, raw)
                     abi_entry["other_so"]["files"].append(basename)
                     _add_to_bucket(other_so_total, comp, raw)
+                if basename_lower.endswith(".so"):
+                    try:
+                        strippable = _elf_find_strippable_sections(zf.read(info))
+                    except (OSError, zipfile.BadZipFile, RuntimeError):
+                        strippable = []
+                    if strippable:
+                        _add_to_bucket(unstripped_native_libs, comp, raw)
+                        unstripped_native_entries.append({
+                            "path": norm,
+                            "compressed_bytes": comp,
+                            "raw_bytes": raw,
+                            "sections": strippable,
+                        })
                 continue
 
             # Managed DLLs (Unbound layout + Unity Mono layout).
@@ -460,6 +580,24 @@ def inspect_apk(
     dex_files.sort(key=lambda e: e["path"])
     raw_audio_entries.sort(key=lambda e: (-e["raw_bytes"], e["path"]))
     oversized_png_entries.sort(key=lambda e: (-e["raw_bytes"], e["path"]))
+    unstripped_native_entries.sort(key=lambda e: (-e["compressed_bytes"], e["path"]))
+
+    addressables_orphan_bundles = _new_bucket()
+    addressables_orphan_entries: list[dict[str, Any]] = []
+    if addressables_catalog_refs:
+        for b in addressables_bundle_entries:
+            if b["name_lower"] not in addressables_catalog_refs:
+                _add_to_bucket(
+                    addressables_orphan_bundles,
+                    b["compressed_bytes"],
+                    b["raw_bytes"],
+                )
+                addressables_orphan_entries.append({
+                    "path": b["path"],
+                    "compressed_bytes": b["compressed_bytes"],
+                    "raw_bytes": b["raw_bytes"],
+                })
+        addressables_orphan_entries.sort(key=lambda e: (-e["compressed_bytes"], e["path"]))
     for abi_data in native_by_abi.values():
         abi_data["coreclr_so"]["files"].sort()
         abi_data["other_so"]["files"].sort()
@@ -572,6 +710,18 @@ def inspect_apk(
             "compressed_mb": _mb(addressables["compressed_bytes"]),
             "raw_mb": _mb(addressables["raw_bytes"]),
             "bundle_count": addressables_bundle_count,
+        },
+        "addressables_orphan_bundles": {
+            **addressables_orphan_bundles,
+            "compressed_mb": _mb(addressables_orphan_bundles["compressed_bytes"]),
+            "raw_mb": _mb(addressables_orphan_bundles["raw_bytes"]),
+            "entries": addressables_orphan_entries,
+        },
+        "unstripped_native_libs": {
+            **unstripped_native_libs,
+            "compressed_mb": _mb(unstripped_native_libs["compressed_bytes"]),
+            "raw_mb": _mb(unstripped_native_libs["raw_bytes"]),
+            "entries": unstripped_native_entries,
         },
         "other_buckets": {
             "utex": utex_assets,
@@ -697,6 +847,24 @@ def _compute_bloat_buckets(
             f"{oversized_pngs['count']} oversized .png entry(ies) outside StreamingAssets/ (> {_mb(oversized_pngs['threshold_bytes']):.2f} MB raw)",
         )
 
+    unstripped_sos = inspection.get("unstripped_native_libs", {"count": 0})
+    if unstripped_sos["count"] > 0:
+        add_bloat(
+            "unstripped_native_libs",
+            unstripped_sos["compressed_bytes"],
+            unstripped_sos["raw_bytes"],
+            f"{unstripped_sos['count']} native .so library/libraries retain debug or static symtab sections",
+        )
+
+    orphan_aa = inspection.get("addressables_orphan_bundles", {"count": 0})
+    if orphan_aa["count"] > 0:
+        add_bloat(
+            "addressables_orphan_bundles",
+            orphan_aa["compressed_bytes"],
+            orphan_aa["raw_bytes"],
+            f"{orphan_aa['count']} unreferenced Addressables .bundle file(s) not listed in catalog",
+        )
+
     dex = inspection["dex"]
     dex_warn = limits.get("dex_bloat_warn_bytes")
     if dex_warn is not None and dex["compressed_bytes"] > dex_warn:
@@ -745,6 +913,8 @@ def evaluate_apk_budget(
             "max_dex_compressed_bytes": MINIMAL_DEFAULT_MAX_DEX_COMPRESSED_BYTES,
             "max_raw_audio_count": 0,
             "max_oversized_png_count": 0,
+            "max_unstripped_so_count": 0,
+            "max_orphan_addressables_bundles": 0,
             "max_stored_ushader_bytes": MINIMAL_DEFAULT_MAX_STORED_USHADER_BYTES,
             "max_unity_ratio": None,
             "dex_bloat_warn_bytes": MINIMAL_DEFAULT_MAX_DEX_COMPRESSED_BYTES,
@@ -757,6 +927,8 @@ def evaluate_apk_budget(
             "max_dex_compressed_bytes": None,
             "max_raw_audio_count": 0,
             "max_oversized_png_count": 0,
+            "max_unstripped_so_count": 0,
+            "max_orphan_addressables_bundles": 0,
             "max_stored_ushader_bytes": COMMERCIAL_DEFAULT_MAX_STORED_USHADER_BYTES,
             "max_unity_ratio": COMMERCIAL_DEFAULT_MAX_UNITY_RATIO,
             "dex_bloat_warn_bytes": COMMERCIAL_DEFAULT_DEX_BLOAT_WARN_BYTES,
@@ -769,6 +941,8 @@ def evaluate_apk_budget(
             "max_dex_compressed_bytes": None,
             "max_raw_audio_count": None,
             "max_oversized_png_count": None,
+            "max_unstripped_so_count": None,
+            "max_orphan_addressables_bundles": None,
             "max_stored_ushader_bytes": COMMERCIAL_DEFAULT_MAX_STORED_USHADER_BYTES,
             "max_unity_ratio": None,
             "dex_bloat_warn_bytes": COMMERCIAL_DEFAULT_DEX_BLOAT_WARN_BYTES,
@@ -905,6 +1079,30 @@ def evaluate_apk_budget(
                 f"Found {oversized_png_count} oversized .png entry(ies) outside StreamingAssets/ (limit {max_oversized_png}): {', '.join(sample)}",
                 oversized_png_count,
                 max_oversized_png,
+            )
+
+        max_unstripped_so = limits.get("max_unstripped_so_count")
+        unstripped_so = inspection.get("unstripped_native_libs", {"count": 0, "entries": []})
+        if max_unstripped_so is not None and unstripped_so["count"] > max_unstripped_so:
+            sample = [e["path"] for e in unstripped_so["entries"][:5]]
+            add_violation(
+                "UNSTRIPPED_NATIVE_SO",
+                "unstripped_native_libs",
+                f"Found {unstripped_so['count']} unstripped native .so library/libraries with debug/symtab sections (limit {max_unstripped_so}): {', '.join(sample)}",
+                unstripped_so["count"],
+                max_unstripped_so,
+            )
+
+        max_orphan_aa = limits.get("max_orphan_addressables_bundles")
+        orphan_aa = inspection.get("addressables_orphan_bundles", {"count": 0, "entries": []})
+        if max_orphan_aa is not None and orphan_aa["count"] > max_orphan_aa:
+            sample = [e["path"] for e in orphan_aa["entries"][:5]]
+            add_violation(
+                "ORPHAN_ADDRESSABLES_BUNDLES",
+                "addressables_orphan_bundles",
+                f"Found {orphan_aa['count']} unreferenced Addressables .bundle file(s) not listed in catalog (limit {max_orphan_aa}): {', '.join(sample)}",
+                orphan_aa["count"],
+                max_orphan_aa,
             )
 
         max_stored_ushader = limits.get("max_stored_ushader_bytes")

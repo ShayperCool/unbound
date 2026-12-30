@@ -195,7 +195,7 @@ impl SurgicalSync {
         before - self.planned.len()
     }
 
-    /// Strips non-allocatable debug and static symbol-table sections from all planned Android
+    /// Strips non-allocatable debug and static `SHT_SYMTAB` sections from all planned Android
     /// release `.so` files under `lib/` using a versioned BLAKE3 cache in `cache_dir`.
     /// Returns `(stripped_count, total_bytes_before, total_bytes_after)`.
     pub fn strip_planned_release_elfs(&mut self, cache_dir: &Path) -> Result<(usize, u64, u64)> {
