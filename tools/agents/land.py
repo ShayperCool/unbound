@@ -389,7 +389,8 @@ def automatic_probes(worktree, changed, explicit, environment=None, *, prelimina
     # their changes select it (gate_paths.py adds them).
     from gate_paths import undeclared
     edited = {path.split('/')[2] for path in changed if path.startswith('tests/projects/') and path.endswith('/gate.json')}
-    missing = undeclared(worktree, only={name for name, _, touched, _, _ in records if touched} | edited)
+    edited.update(name for name, _, touched, _, _ in records if touched)
+    missing = undeclared(worktree, only=edited) if edited else {}
     if missing:
         die(2, 'gate.json engine_paths lack parts of other probes the probes use (python3 tools/agents/gate_paths.py --write): '
             + '; '.join(f'{name}: {", ".join(entries)}' for name, entries in missing.items()))

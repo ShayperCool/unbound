@@ -1677,6 +1677,16 @@ class AutomaticProbeTests(unittest.TestCase):
     def select(self, changed, explicit=()):
         return land.automatic_probes(self.root, changed, explicit)
 
+    def test_engine_only_changes_skip_cross_probe_scan_but_still_select_recipes(self):
+        path = 'crates/example/src/lib.rs'
+        self.assertEqual(self.select([path]), [])
+        self.probe('example', {'commands': ['run'], 'engine_paths': [path]})
+        with mock.patch('gate_paths.undeclared', return_value={}) as scan:
+            self.assertEqual([row[0] for row in self.select([path])], ['example'])
+            scan.assert_not_called()
+            self.select(['tests/projects/example/run.py'])
+            scan.assert_called_once_with(self.root, only={'example'})
+
     def test_changed_files_and_declared_engine_paths_select_full_recipes(self):
         self.probe('own', {'commands': ['own-command']})
         self.probe('dependent', {'commands': ['dependent-command'], 'engine_paths': ['managed/Animation/', 'crates/*/src/model*.rs']})
