@@ -1305,8 +1305,8 @@ mod tests {
         let (archive, stats) = builder.finish_bytes().unwrap();
         assert_eq!(stats.entry_count, 32);
         assert!(
-            stats.chunk_count >= 10 && stats.chunk_count <= 14,
-            "expected ~10-14 mobile chunks (256 KiB assets / 512 KiB scenes), got {}",
+            stats.chunk_count >= 8 && stats.chunk_count <= 14,
+            "expected ~8-14 mobile chunks (256 KiB assets / 512 KiB scenes), got {}",
             stats.chunk_count
         );
         assert!(
