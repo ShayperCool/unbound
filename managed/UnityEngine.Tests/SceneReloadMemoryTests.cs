@@ -456,5 +456,196 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        sealed class ReloadTickerBehaviour : MonoBehaviour
+        {
+            public byte[] Payload;
+            public int UpdateCount;
+            public int LateUpdateCount;
+            public int FixedUpdateCount;
+
+            void Update() => UpdateCount++;
+            void LateUpdate() => LateUpdateCount++;
+            void FixedUpdate() => FixedUpdateCount++;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference<ReloadTickerBehaviour> Behaviour, WeakReference<byte[]> Payload) SpawnSceneTicker(
+            Scene scene,
+            string name)
+        {
+            var go = new GameObject(name);
+            SceneManager.MoveGameObjectToScene(go, scene);
+            var mb = go.AddComponent<ReloadTickerBehaviour>();
+            var payload = new byte[256 * 1024];
+            payload[0] = 42;
+            mb.Payload = payload;
+            go.SetActive(true);
+            return (new WeakReference<ReloadTickerBehaviour>(mb), new WeakReference<byte[]>(payload));
+        }
+
+        [Fact]
+        public void SceneUnload_CompactsLifecycleUpdateListsAndReleasesDestroyedBehavioursImmediately()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            GameObject persistentGo = null;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                // Control: a DontDestroyOnLoad behaviour with Update/LateUpdate/FixedUpdate keeps
+                // every UpdateList non-empty across scene reloads (preventing m_Items.Clear()).
+                var bootstrapScene = SceneManager.CreateScene("LifecycleCompactBootstrap");
+                persistentGo = new GameObject("PersistentTicker");
+                SceneManager.MoveGameObjectToScene(persistentGo, bootstrapScene);
+                var persistent = persistentGo.AddComponent<ReloadTickerBehaviour>();
+                persistentGo.SetActive(true);
+                Object.DontDestroyOnLoad(persistentGo);
+
+                int expectedPersistentTicks = 0;
+                var retired = new List<(WeakReference<ReloadTickerBehaviour> Behaviour, WeakReference<byte[]> Payload)>();
+
+                for (int reload = 0; reload < 4; reload++)
+                {
+                    var levelScene = SceneManager.CreateScene($"LifecycleCompactLevel_{reload}");
+                    var refs = SpawnSceneTicker(levelScene, $"SceneTicker_{reload}");
+                    retired.Add(refs);
+
+                    Lifecycle.RunPendingStarts();
+                    Lifecycle.RunFixedUpdate();
+                    Lifecycle.RunUpdate();
+                    Lifecycle.RunLateUpdate();
+                    expectedPersistentTicks++;
+
+                    Assert.Equal(expectedPersistentTicks, persistent.UpdateCount);
+                    Assert.Equal(expectedPersistentTicks, persistent.LateUpdateCount);
+                    Assert.Equal(expectedPersistentTicks, persistent.FixedUpdateCount);
+
+                    var unload = SceneManager.UnloadSceneAsync(levelScene);
+                    Assert.NotNull(unload);
+                    for (int step = 0; step < 4 && !unload.isDone; step++)
+                    {
+                        Time.BeginFrame(1.0 / 60.0);
+                        SceneManagerInternal.PreparePending();
+                        SceneManagerInternal.ProcessPending();
+                    }
+                    Assert.True(unload.isDone);
+
+                    ObjectRegistry.Compact();
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+                    // Destroyed behaviours and their referenced payloads must not stay pinned in
+                    // deferred-removal UpdateList backing arrays across even a single reload.
+                    Assert.False(refs.Behaviour.TryGetTarget(out _), $"Reload {reload}: destroyed MonoBehaviour stayed pinned in Lifecycle.UpdateList");
+                    Assert.False(refs.Payload.TryGetTarget(out _), $"Reload {reload}: destroyed MonoBehaviour payload stayed pinned");
+                }
+
+                // Control: the persistent behaviour still receives callbacks after compaction.
+                Lifecycle.RunFixedUpdate();
+                Lifecycle.RunUpdate();
+                Lifecycle.RunLateUpdate();
+                expectedPersistentTicks++;
+                Assert.Equal(expectedPersistentTicks, persistent.UpdateCount);
+                Assert.Equal(expectedPersistentTicks, persistent.LateUpdateCount);
+                Assert.Equal(expectedPersistentTicks, persistent.FixedUpdateCount);
+            }
+            finally
+            {
+                if (persistentGo is not null && !persistentGo.m_Destroyed) Object.DestroyImmediate(persistentGo);
+                Lifecycle.CompactRemoved();
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsInternal_CompactsTransformPendingDirtyAndReleasesIdleTemporaryRenderTextures()
+        {
+            var pendingIdsField = typeof(Transform).GetField(
+                "s_PendingDirtyIds",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(pendingIdsField);
+
+            var liveGo = new GameObject("LiveDirtyTransform");
+            var deadGo = new GameObject("DeadDirtyTransform");
+            var idleRt = RenderTexture.GetTemporary(32, 32, 0);
+            var activeRt = RenderTexture.GetTemporary(32, 32, 0);
+            try
+            {
+                liveGo.transform.position = new Vector3(1f, 2f, 3f);
+                deadGo.transform.position = new Vector3(4f, 5f, 6f);
+                int liveId = liveGo.transform.GetInstanceID();
+                int deadId = deadGo.transform.GetInstanceID();
+
+                Object.DestroyImmediate(deadGo);
+                RenderTexture.ReleaseTemporary(idleRt);
+
+                Resources.UnloadUnusedAssetsInternal();
+
+                var pendingIds = (List<int>)pendingIdsField.GetValue(null);
+                Assert.DoesNotContain(deadId, pendingIds);
+                Assert.True(idleRt.m_Destroyed, "Idle temporary RenderTexture must be released on UnloadUnusedAssetsInternal");
+                Assert.False(activeRt.m_Destroyed, "Control: in-use temporary RenderTexture must remain live");
+                // Control: live transform remains intact.
+                Assert.False(liveGo.m_Destroyed);
+                Assert.Equal(liveId, liveGo.transform.GetInstanceID());
+            }
+            finally
+            {
+                if (liveGo is not null && !liveGo.m_Destroyed) Object.DestroyImmediate(liveGo);
+                if (deadGo is not null && !deadGo.m_Destroyed) Object.DestroyImmediate(deadGo);
+                if (activeRt is not null && !activeRt.m_Destroyed) RenderTexture.ReleaseTemporary(activeRt);
+                RenderTexture.ReleaseIdleTemporaries();
+                Transform.CompactPendingDirty();
+            }
+        }
+
+        [Fact]
+        public void UnloadUnusedAssetsNow_TrimsNativeCachesOnMobileEvenWithoutOpenedBundles()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var prevOverride = Native.CallOverride;
+            var anyBundleField = typeof(BundleFiles).GetField(
+                "s_AnyBundleOpened",
+                BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(anyBundleField);
+            bool prevAnyBundle = (bool)anyBundleField.GetValue(null);
+            int trimCalls = 0;
+            try
+            {
+                anyBundleField.SetValue(null, false);
+                Native.CallOverride = (op, _) =>
+                {
+                    if (op == "bundle-trim-caches") trimCalls++;
+                    return "{}";
+                };
+
+                // Control: non-mobile runtime with zero opened bundles does not call bundle-trim-caches.
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Resources.UnloadUnusedAssetsNow(forceGc: false);
+                Assert.Equal(0, trimCalls);
+
+                // Mobile runtime evicts native decode/document caches even with zero opened bundles.
+                ProjectInfo.IsAndroidPlayer = true;
+                Resources.UnloadUnusedAssetsNow(forceGc: false);
+                Assert.Equal(1, trimCalls);
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+                anyBundleField.SetValue(null, prevAnyBundle);
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

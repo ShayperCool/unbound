@@ -29,6 +29,7 @@ namespace Unbound.Runtime
             int m_Removed;
             int m_RunningDepth;
             int m_ItemsVersion;
+            bool m_CompactPending;
 
             internal UpdateList(uint flag) => m_Flag = flag;
 
@@ -280,11 +281,12 @@ namespace Unbound.Runtime
                         m_ItemsVersion++;
                         m_Removed = 0;
                     }
-                    else if (m_Removed >= 64 && m_Removed * 2 >= m_Items.Count)
+                    else if (m_CompactPending || (m_Removed >= 64 && m_Removed * 2 >= m_Items.Count))
                     {
                         CompactRemoved();
                         m_Removed = 0;
                     }
+                    m_CompactPending = false;
                 }
                 if (m_PendingAdds == null || m_PendingAdds.Count == 0) return;
 
@@ -358,6 +360,27 @@ namespace Unbound.Runtime
                 m_ItemsVersion++;
             }
 
+            internal void CompactIfIdle()
+            {
+                if (m_Removed == 0) return;
+                if (m_RunningDepth > 0)
+                {
+                    m_CompactPending = true;
+                    return;
+                }
+                if (m_Members.Count == 0)
+                {
+                    m_Items.Clear();
+                    m_ItemsVersion++;
+                }
+                else
+                {
+                    CompactRemoved();
+                }
+                m_Removed = 0;
+                m_CompactPending = false;
+            }
+
             internal void Clear()
             {
                 uint clearMask = ~m_Flag;
@@ -368,6 +391,7 @@ namespace Unbound.Runtime
                 m_Members.Clear();
                 m_PendingAdds?.Clear();
                 m_Removed = 0;
+                m_CompactPending = false;
             }
 
             internal void RemoveDomain(System.Runtime.Loader.AssemblyLoadContext oldContext)
@@ -443,6 +467,37 @@ namespace Unbound.Runtime
 
         /// <summary>The enabled behaviours with OnRenderObject, in the order they were enabled.</summary>
         internal static IReadOnlyList<MonoBehaviour> RenderObjectBehaviours => s_OnRenderObject;
+
+        /// <summary>Compacts deferred-removal update lists and pending-start queues so destroyed
+        /// behaviours and the object graphs they reference are released immediately across scene
+        /// unloads and unused-asset collection passes even when persistent behaviours keep the
+        /// lists non-empty.</summary>
+        internal static void CompactRemoved()
+        {
+            s_Update.CompactIfIdle();
+            s_LateUpdate.CompactIfIdle();
+            s_FixedUpdate.CompactIfIdle();
+            if (s_PendingStartRemoved > 0)
+            {
+                if (s_PendingStartSet.Count == 0)
+                {
+                    s_PendingStart.Clear();
+                }
+                else
+                {
+                    int write = 0;
+                    for (int i = 0; i < s_PendingStart.Count; i++)
+                    {
+                        var item = s_PendingStart[i];
+                        if ((item.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0)
+                            s_PendingStart[write++] = item;
+                    }
+                    if (write < s_PendingStart.Count)
+                        s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
+                }
+                s_PendingStartRemoved = 0;
+            }
+        }
 
         // ------------------------------------------------------------------ entry points
 

@@ -1334,11 +1334,14 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Asks the native host (Android, iOS, or desktop) to evict open-bundle
-        /// serialized-file header indices and UnityFS decoded-block caches after an unused-asset
-        /// unload completes so repeated scene reloads do not retain transient native buffers.</summary>
-        internal static void TrimNativeCaches()
+        /// serialized-file header indices, UnityFS decoded-block caches, and mobile decode/document
+        /// caches after an unused-asset unload or boot/scene transition so transient native buffers
+        /// do not inflate Peak PSS.</summary>
+        internal static void TrimNativeCaches(bool force = false)
         {
-            if (!s_AnyBundleOpened && s_Files.Count == 0) return;
+            if (!force && !s_AnyBundleOpened && s_Files.Count == 0
+                && !UnityEngine.ProjectInfo.IsAndroidPlayer && !UnityEngine.ProjectInfo.IsIosPlayer)
+                return;
             if (!Native.HasCall && Native.CallOverride == null) return;
             try { Native.Call("bundle-trim-caches", "{}"); }
             catch (Exception) { }

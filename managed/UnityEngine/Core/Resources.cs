@@ -248,7 +248,9 @@ namespace UnityEngine
 
         internal static void RunUnloadGcCollect()
         {
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             System.Threading.Interlocked.Increment(ref s_UnloadGcCount);
         }
 
@@ -271,10 +273,16 @@ namespace UnityEngine
             int bundleUnloaded = detachedBundleAssets != null
                 ? BundleFiles.FinalizeDetached(detachedBundleAssets, compactRegistry: false)
                 : 0;
-            if (forceGc || assetUnloaded > 0 || bundleUnloaded > 0)
+            if (forceGc || hasDetached || assetUnloaded > 0 || bundleUnloaded > 0)
             {
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();
+                Unbound.Runtime.GfxStream.TrimOversizedBuffer();
+                if (Unbound.Runtime.Native.IsReady)
+                {
+                    GC.WaitForPendingFinalizers();
+                    Unbound.Runtime.GpuHandleLease.DrainPendingReleases(flushStream: true);
+                }
             }
             CookedMeshCache.PurgeDeadEntries();
             BundleFiles.TrimNativeCaches();
@@ -315,6 +323,9 @@ namespace UnityEngine
 
         internal static void UnloadUnusedAssetsInternal()
         {
+            Unbound.Runtime.Lifecycle.CompactRemoved();
+            Transform.CompactPendingDirty();
+            RenderTexture.ReleaseIdleTemporaries();
             Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
             Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();
             StaticBatchingUtility.PruneUnusedCombinedMeshes();

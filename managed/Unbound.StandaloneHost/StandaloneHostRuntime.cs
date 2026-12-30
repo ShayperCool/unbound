@@ -50,6 +50,8 @@ internal static class StandaloneHostRuntime
 {
     const long PostLoadCompactFragmentationThresholdBytes = 16L * 1024 * 1024;
     const long PostLoadCompactCommittedSlackThresholdBytes = 32L * 1024 * 1024;
+    const long MobilePostLoadCompactFragmentationThresholdBytes = 8L * 1024 * 1024;
+    const long MobilePostLoadCompactCommittedSlackThresholdBytes = 16L * 1024 * 1024;
 
     internal static void InstallUnhandledExceptionLogging(string hostTag, Action<string> logException)
     {
@@ -346,20 +348,102 @@ internal static class StandaloneHostRuntime
         bool gfxStreamTrimmed,
         long fragmentedBytes,
         long totalCommittedBytes,
-        long liveBytes)
+        long liveBytes) =>
+        ShouldCompactAfterLoad(
+            gfxStreamTrimmed,
+            fragmentedBytes,
+            totalCommittedBytes,
+            liveBytes,
+            mobileThresholds: false);
+
+    internal static bool ShouldCompactAfterLoad(
+        bool gfxStreamTrimmed,
+        long fragmentedBytes,
+        long totalCommittedBytes,
+        long liveBytes,
+        bool mobileThresholds)
     {
         if (gfxStreamTrimmed)
             return true;
-        if (fragmentedBytes >= PostLoadCompactFragmentationThresholdBytes)
+        long fragThreshold = mobileThresholds
+            ? MobilePostLoadCompactFragmentationThresholdBytes
+            : PostLoadCompactFragmentationThresholdBytes;
+        if (fragmentedBytes >= fragThreshold)
             return true;
+        long slackThreshold = mobileThresholds
+            ? MobilePostLoadCompactCommittedSlackThresholdBytes
+            : PostLoadCompactCommittedSlackThresholdBytes;
         long committedSlack = totalCommittedBytes - liveBytes;
-        return committedSlack >= PostLoadCompactCommittedSlackThresholdBytes;
+        return committedSlack >= slackThreshold;
     }
 
     internal static void CompactManagedHeap()
     {
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
+
+    internal static void DrainFinalizedGpuLeasesIfReady()
+    {
+        if (!Native.IsReady)
+            return;
+        GC.WaitForPendingFinalizers();
+        GpuHandleLease.DrainPendingReleases(flushStream: true);
+    }
+
+    /// <summary>Reclaims transient boot allocations (oversized GfxStream buffers, idle temporary
+    /// render targets, native decode/bundle caches, managed Gen2/LOH garbage, and finalized GPU
+    /// leases) right after initial scene boot before steady-state gameplay begins.</summary>
+    internal static void CompletePostBootCleanup(bool trimNativeCaches)
+    {
+        Lifecycle.CompactRemoved();
+        Transform.CompactPendingDirty();
+        RenderTexture.ReleaseIdleTemporaries();
+        GfxStream.TrimOversizedBuffer();
+        if (trimNativeCaches)
+            BundleFiles.TrimNativeCaches(force: true);
+        CompactManagedHeap();
+        DrainFinalizedGpuLeasesIfReady();
+    }
+
+    /// <summary>Reclaims transient allocations after Frame 1 or a scene load completes: trims
+    /// oversized GfxStream buffers, evicts transient native caches, and compacts the managed heap
+    /// when fragmentation, committed slack, or buffer growth exceeds thresholds.</summary>
+    internal static bool RunPostLoadCleanup(bool trimNativeCaches, bool mobileThresholds = false)
+    {
+        bool trimmed = GfxStream.TrimOversizedBuffer();
+        if (trimNativeCaches)
+            BundleFiles.TrimNativeCaches(force: true);
+        var gcInfo = GC.GetGCMemoryInfo();
+        long liveBytes = GC.GetTotalMemory(false);
+        if (!ShouldCompactAfterLoad(
+                trimmed,
+                gcInfo.FragmentedBytes,
+                gcInfo.TotalCommittedBytes,
+                liveBytes,
+                mobileThresholds))
+            return false;
+        CompactManagedHeap();
+        DrainFinalizedGpuLeasesIfReady();
+        return true;
+    }
+
+    /// <summary>Handles OS memory pressure (Android <c>onLowMemory</c>/<c>onTrimMemory</c>, iOS
+    /// memory warnings): releases idle temporary render targets, trims oversized GfxStream
+    /// buffers, optionally evicts native caches, compacts the managed heap, and drains finalized
+    /// GPU leases.</summary>
+    internal static void HandleLowMemoryPressure(bool invokeLowMemoryCallback, bool trimNativeCaches = false)
+    {
+        if (invokeLowMemoryCallback)
+            Application.Internal_LowMemory();
+        Lifecycle.CompactRemoved();
+        Transform.CompactPendingDirty();
+        RenderTexture.ReleaseIdleTemporaries();
+        GfxStream.TrimOversizedBuffer();
+        if (trimNativeCaches)
+            BundleFiles.TrimNativeCaches(force: true);
+        CompactManagedHeap();
+        DrainFinalizedGpuLeasesIfReady();
     }
 
     internal static void ShutdownEngine()

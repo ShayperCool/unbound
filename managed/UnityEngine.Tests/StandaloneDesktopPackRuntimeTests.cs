@@ -187,6 +187,81 @@ namespace UnityEngine.Tests
                 fragmentedBytes: 0,
                 totalCommittedBytes: 50 * mb,
                 liveBytes: 48 * mb));
+
+            // Android mobile host uses tighter thresholds (8 MB fragmentation / 16 MB slack)
+            // so startup spikes are reclaimed promptly, while desktop thresholds stay unchanged.
+            Assert.False(Unbound.PlayerHost.PlayerEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 10 * mb,
+                totalCommittedBytes: 120 * mb,
+                liveBytes: 100 * mb));
+            Assert.True(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 10 * mb,
+                totalCommittedBytes: 105 * mb,
+                liveBytes: 100 * mb));
+            Assert.True(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 2 * mb,
+                totalCommittedBytes: 120 * mb,
+                liveBytes: 100 * mb));
+            // Control: tight mobile heap does not trigger unnecessary compaction.
+            Assert.False(Unbound.AndroidHost.AndroidEntry.ShouldCompactAfterLoad(
+                gfxStreamTrimmed: false,
+                fragmentedBytes: 4 * mb,
+                totalCommittedBytes: 108 * mb,
+                liveBytes: 100 * mb));
+        }
+
+        [Fact]
+        public void StandaloneHostRuntime_HandleLowMemoryPressure_RespectsCallbackSemanticsAndTrimsBuffers()
+        {
+            int lowMemoryCalls = 0;
+            int nativeTrimCalls = 0;
+            var prevOverride = Native.CallOverride;
+            void OnLowMemory() => lowMemoryCalls++;
+            Application.lowMemory += OnLowMemory;
+            var idleRt = RenderTexture.GetTemporary(32, 32, 0);
+            var activeRt = RenderTexture.GetTemporary(32, 32, 0);
+            try
+            {
+                Native.CallOverride = (op, _) =>
+                {
+                    if (op == "bundle-trim-caches") nativeTrimCalls++;
+                    return "{}";
+                };
+                var bigPayload = new byte[2 * 1024 * 1024];
+                GfxStream.BufferData(1, 0, bigPayload);
+                GfxStream.Flush();
+                Assert.True(GfxStream.BufferCapacityForTests > 1 * 1024 * 1024);
+                RenderTexture.ReleaseTemporary(idleRt);
+
+                // Android TrimMemory path (invokeLowMemoryCallback: false): trims GfxStream and
+                // idle temporary RTs without firing Application.lowMemory or redundant native trim.
+                Unbound.StandaloneHost.StandaloneHostRuntime.HandleLowMemoryPressure(invokeLowMemoryCallback: false);
+                Assert.Equal(0, lowMemoryCalls);
+                Assert.Equal(0, nativeTrimCalls);
+                Assert.True(GfxStream.BufferCapacityForTests <= 1 * 1024 * 1024);
+                Assert.True(idleRt.m_Destroyed);
+                Assert.False(activeRt.m_Destroyed);
+
+                // iOS MemoryWarning path (invokeLowMemoryCallback: true, trimNativeCaches: true):
+                // fires Application.lowMemory and trims native mobile caches.
+                Unbound.StandaloneHost.StandaloneHostRuntime.HandleLowMemoryPressure(
+                    invokeLowMemoryCallback: true,
+                    trimNativeCaches: true);
+                Assert.Equal(1, lowMemoryCalls);
+                Assert.Equal(1, nativeTrimCalls);
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+                Application.lowMemory -= OnLowMemory;
+                if (activeRt is not null && !activeRt.m_Destroyed) RenderTexture.ReleaseTemporary(activeRt);
+                RenderTexture.ReleaseIdleTemporaries();
+                GfxStream.Flush();
+                GfxStream.TrimOversizedBuffer();
+            }
         }
 
         [Fact]

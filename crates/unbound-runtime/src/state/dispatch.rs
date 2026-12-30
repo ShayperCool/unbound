@@ -354,10 +354,19 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::bundles::close(r.id);
             Ok("{}".into())
         }
-        "bundle-trim-caches" => {
+        "bundle-trim-caches" | "trim-native-caches" => {
             let open_freed = crate::bundles::evict_all_caches();
             let global_freed = unbound_assets::bundle::evict_global_block_cache();
             let freed = open_freed.saturating_add(global_freed);
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+                }
+                unsafe {
+                    let _ = malloc_trim(0);
+                }
+            }
             Ok(serde_json::json!({ "freedBytes": freed }).to_string())
         }
         "content-build-inspect-asset" => crate::content_build::inspect_asset(s, request),

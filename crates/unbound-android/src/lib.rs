@@ -248,6 +248,7 @@ mod app_loop {
                             stats.cleared_subdoc_cache,
                             stats.cleared_editor_resources,
                         ));
+                        crate::managed_host::dispatch_lifecycle(5, level, None);
                     }
                     jni_bridge::AndroidLifecycleEvent::NewIntent { ref data_uri, .. }
                         if !data_uri.is_empty() =>

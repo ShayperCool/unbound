@@ -174,8 +174,7 @@ public static unsafe class PlayerEntry
 
             if (!PlayerLoopDriver.QuitRequested)
             {
-                GfxStream.TrimOversizedBuffer();
-                StandaloneHostRuntime.CompactManagedHeap();
+                StandaloneHostRuntime.CompletePostBootCleanup(trimNativeCaches: true);
                 s_PendingPostFirstFrameCleanup = true;
             }
             return 0;
@@ -199,11 +198,7 @@ public static unsafe class PlayerEntry
                 s_PendingPostSceneLoadCleanup = false;
                 if (!PlayerLoopDriver.QuitRequested)
                 {
-                    bool trimmed = GfxStream.TrimOversizedBuffer();
-                    var gcInfo = GC.GetGCMemoryInfo();
-                    long liveBytes = GC.GetTotalMemory(false);
-                    if (ShouldCompactAfterLoad(trimmed, gcInfo.FragmentedBytes, gcInfo.TotalCommittedBytes, liveBytes))
-                        StandaloneHostRuntime.CompactManagedHeap();
+                    StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: false);
                 }
             }
         }

@@ -15,10 +15,32 @@ use unbound_mobile_runtime::sprite_geometry::{
 static TRACED_SPRITE_TEXELS: OnceLock<Mutex<Option<(String, DecodedSpriteTexels)>>> =
     OnceLock::new();
 
-pub(crate) fn clear_sprite_texel_cache() {
-    if let Some(cache) = TRACED_SPRITE_TEXELS.get() {
-        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(crate) fn clear_sprite_texel_cache() -> usize {
+    if let Some(cache) = TRACED_SPRITE_TEXELS.get()
+        && let Some((_, texels)) = cache.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        return texels.rgba.as_ref().map_or(0, |b| b.len());
     }
+    0
+}
+
+pub fn trim_native_caches() -> String {
+    let sprite_bytes = clear_sprite_texel_cache();
+    let cleared_subdoc = crate::resources::clear_subdoc_index_cache();
+    let cleared_editor_resources = unbound_mobile_runtime::editor_resources::clear_cache();
+    let open_freed = unbound_mobile_runtime::bundles::evict_all_caches();
+    let global_freed = unbound_bundle::bundle::evict_global_block_cache();
+    let bundle_freed = open_freed.saturating_add(global_freed);
+    let freed = bundle_freed.saturating_add(sprite_bytes);
+    json!({
+        "freedBytes": freed,
+        "openBundleBytes": open_freed,
+        "blockCacheBytes": global_freed,
+        "spriteTexelBytes": sprite_bytes,
+        "clearedSubdocCache": cleared_subdoc,
+        "clearedEditorResources": cleared_editor_resources,
+    })
+    .to_string()
 }
 
 fn resolve_ios_sprite_texels(guid_lower: &str) -> Result<DecodedSpriteTexels> {
@@ -89,7 +111,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
         "ime-request" => handle_ime_request(request),
         "bundle-open" => unbound_mobile_runtime::bundles::open_request(request, Some(&data_dir)),
         "bundle-close" => unbound_mobile_runtime::bundles::close_request(request),
-        "bundle-trim-caches" => Ok(unbound_mobile_runtime::bundles::trim_caches_request()),
+        "bundle-trim-caches" | "trim-native-caches" => Ok(trim_native_caches()),
         "bundle-cache-form" => unbound_mobile_runtime::bundles::cache_form_request(request),
         "model-mesh" => {
             let models_dir = data_dir.join("unbound/assets/models");
@@ -494,6 +516,23 @@ mod tests {
         })
         .to_string();
         assert!(handle_native_call("sprite-geometry", &missing_req).is_err());
+
+        // 4. `bundle-trim-caches` evicts TRACED_SPRITE_TEXELS while keeping subsequent traces working.
+        let trim_resp: Value =
+            serde_json::from_str(&handle_native_call("bundle-trim-caches", "{}").unwrap()).unwrap();
+        assert_eq!(
+            trim_resp["spriteTexelBytes"].as_u64(),
+            Some((size * size * 4) as u64)
+        );
+        assert!(trim_resp["freedBytes"].as_u64().unwrap_or(0) >= (size * size * 4) as u64);
+        let second_trim: Value =
+            serde_json::from_str(&handle_native_call("trim-native-caches", "{}").unwrap()).unwrap();
+        assert_eq!(second_trim["spriteTexelBytes"].as_u64(), Some(0));
+        // Control: sprite-geometry still resolves after cache eviction.
+        let after_trim_resp: Value =
+            serde_json::from_str(&handle_native_call("sprite-geometry", &guid_req).unwrap())
+                .unwrap();
+        assert_eq!(after_trim_resp, guid_resp);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

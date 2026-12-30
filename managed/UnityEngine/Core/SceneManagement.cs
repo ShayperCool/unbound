@@ -1448,6 +1448,8 @@ namespace UnityEngine.SceneManagement
             // teardown ends; engine code sees it forgotten now, as before.
             if (activeThroughUnloaded) SceneRegistry.CloseForSingleLoad(data);
             else SceneRegistry.Forget(data);
+            Lifecycle.CompactRemoved();
+            Transform.CompactPendingDirty();
             BundleSceneDocumentCache.PruneUnloaded();
         }
     }

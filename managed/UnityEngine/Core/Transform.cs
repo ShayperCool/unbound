@@ -766,6 +766,16 @@ namespace UnityEngine
             s_HasPendingDirty = s_PendingDirtyIds.Count > 0;
         }
 
+        internal static void CompactPendingDirty()
+        {
+            if (!s_HasPendingDirty) return;
+            lock (s_PendingDirtyLock)
+            {
+                if (s_PendingDirtyIds.Count > 0)
+                    CompactPendingDirtyLocked();
+            }
+        }
+
         internal void FlushPendingDirty()
         {
             if (!m_PendingDirty) return;

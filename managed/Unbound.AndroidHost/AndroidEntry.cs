@@ -157,6 +157,9 @@ public static unsafe class AndroidEntry
     static bool s_Prepared;
     static bool s_Initialized;
     static bool s_LazyBclHooked;
+    static bool s_SceneLoadedHooked;
+    static bool s_PendingPostFirstFrameCleanup;
+    static bool s_PendingPostSceneLoadCleanup;
     static readonly object s_LazyBclLock = new();
     static AndroidBootConfig? s_PreparedConfig;
     static int s_PreparedAssemblyCount;
@@ -890,12 +893,31 @@ public static unsafe class AndroidEntry
             SyncDisplayMetrics(initW, initH, force: true);
             long msGpuJni = swStart.ElapsedMilliseconds;
 
+            string productName = cfg.ProductName;
+            string firstScene = cfg.FirstScene;
+            // Release parsed boot configuration before loading the initial scene so boot tables
+            // (assemblies, builtins, shaders, preloaded asset lists) are eligible for collection
+            // during and immediately after boot.
+            s_PreparedConfig = null;
+            cfg = null;
+
             GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
             long msPipelines = swStart.ElapsedMilliseconds;
             EditorSession.IsPlaying = false;
-            PlayerLoopDriver.Boot(cfg.FirstScene);
+            if (!s_SceneLoadedHooked)
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+                s_SceneLoadedHooked = true;
+            }
+            PlayerLoopDriver.Boot(firstScene);
             long msBoot = swStart.ElapsedMilliseconds;
             SyncTargetFrameRate(Application.targetFrameRate);
+
+            if (!PlayerLoopDriver.QuitRequested)
+            {
+                StandaloneHostRuntime.CompletePostBootCleanup(trimNativeCaches: true);
+                s_PendingPostFirstFrameCleanup = true;
+            }
 
             s_Initialized = true;
             LogInfo($"Unbound.AndroidHost: boot stages {s_PrepareTimingSummary} gpuJni={msGpuJni}ms pipelines={msPipelines - msGpuJni}ms playerLoopBoot={msBoot - msPipelines}ms startTotal={msBoot}ms");
@@ -903,7 +925,7 @@ public static unsafe class AndroidEntry
             string activeQualityName = activeQuality >= 0 && activeQuality < QualitySettings.names.Length
                 ? QualitySettings.names[activeQuality]
                 : "";
-            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={s_PreparedAssemblyCount}, sortingLayers={SortingLayer.s_Layers.Count}, quality={activeQuality}({activeQualityName}), shadows={QualitySettings.shadows}, ram={SystemInfo.systemMemorySize}MB, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{cfg.FirstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
+            LogInfo($"Unbound.AndroidHost: initialized ({productName}, assemblies={s_PreparedAssemblyCount}, sortingLayers={SortingLayer.s_Layers.Count}, quality={activeQuality}({activeQualityName}), shadows={QualitySettings.shadows}, ram={SystemInfo.systemMemorySize}MB, audio={Native.HasAudio}, physx={PhysicsWorld.IsNativeAvailable()}, scene='{firstScene}', gpu='{SystemInfo.graphicsDeviceName}', jni={AndroidBridge.IsActive})");
             return 0;
         }
         catch (Exception e)
@@ -964,6 +986,14 @@ public static unsafe class AndroidEntry
                     DisplayVersion = s_LastDisplayMetricsVersion,
                 };
                 PlayerLoopDriver.Tick(&input);
+            }
+
+            if (s_PendingPostFirstFrameCleanup || s_PendingPostSceneLoadCleanup)
+            {
+                s_PendingPostFirstFrameCleanup = false;
+                s_PendingPostSceneLoadCleanup = false;
+                if (!PlayerLoopDriver.QuitRequested)
+                    StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: true);
             }
 
             SyncTargetFrameRate(Application.targetFrameRate);
@@ -1171,13 +1201,15 @@ public static unsafe class AndroidEntry
                     }
                     break;
                 case 3: // onLowMemory
-                    Application.Internal_LowMemory();
-                    StandaloneHostRuntime.CompactManagedHeap();
+                    StandaloneHostRuntime.HandleLowMemoryPressure(invokeLowMemoryCallback: true);
                     break;
                 case 4: // onNewIntent deep link
                     string uri = payloadPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(payloadPtr) ?? "";
                     if (!string.IsNullOrEmpty(uri))
                         Application.Internal_DeepLink(uri);
+                    break;
+                case 5: // onTrimMemory
+                    StandaloneHostRuntime.HandleLowMemoryPressure(invokeLowMemoryCallback: false);
                     break;
             }
         }
@@ -1244,10 +1276,36 @@ public static unsafe class AndroidEntry
         }
     }
 
+    static void OnSceneLoaded(
+        UnityEngine.SceneManagement.Scene scene,
+        UnityEngine.SceneManagement.LoadSceneMode mode)
+    {
+        s_PendingPostSceneLoadCleanup = true;
+    }
+
+    internal static bool ShouldCompactAfterLoad(
+        bool gfxStreamTrimmed,
+        long fragmentedBytes,
+        long totalCommittedBytes,
+        long liveBytes) =>
+        StandaloneHostRuntime.ShouldCompactAfterLoad(
+            gfxStreamTrimmed,
+            fragmentedBytes,
+            totalCommittedBytes,
+            liveBytes,
+            mobileThresholds: true);
+
     [UnmanagedCallersOnly]
     public static void Shutdown()
     {
         if (!s_Initialized) return;
+        if (s_SceneLoadedHooked)
+        {
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+            s_SceneLoadedHooked = false;
+        }
+        s_PendingPostFirstFrameCleanup = false;
+        s_PendingPostSceneLoadCleanup = false;
         Application.TargetFrameRateChanged = null;
         Application.InternetReachabilityProvider = null;
         System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, long.MinValue);

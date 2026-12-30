@@ -246,6 +246,9 @@ namespace Unbound.IosHost
         static extern ulong unbound_ios_display_version();
 
         static bool s_Booted;
+        static bool s_SceneLoadedHooked;
+        static bool s_PendingPostFirstFrameCleanup;
+        static bool s_PendingPostSceneLoadCleanup;
         static string s_DataDir = "";
         static readonly Rect[] s_CutoutScratch = new Rect[4];
         static readonly Rect[] s_LastCutouts = new Rect[4];
@@ -493,6 +496,11 @@ namespace Unbound.IosHost
                     StageProfile.EmitPhase("runtime_init", StageProfile.ElapsedMsSince(runtimeInitStart));
 
                 long firstSceneStart = StageProfile.BeginTimestamp();
+                if (!s_SceneLoadedHooked)
+                {
+                    UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+                    s_SceneLoadedHooked = true;
+                }
                 LoadInitialScene();
 
                 Application.Internal_SetFocusState(true);
@@ -508,6 +516,11 @@ namespace Unbound.IosHost
                     StageProfile.EmitFirstSceneLoad(sceneName, StageProfile.ElapsedMsSince(firstSceneStart));
                 }
                 SyncTargetFrameRate(Application.targetFrameRate);
+                if (!PlayerLoopDriver.QuitRequested)
+                {
+                    StandaloneHostRuntime.CompletePostBootCleanup(trimNativeCaches: true);
+                    s_PendingPostFirstFrameCleanup = true;
+                }
                 s_Booted = true;
                 LogDirect(LogType.Log, $"Unbound.IosHost: booted (unityVersion={ProjectInfo.UnityVersion}, audio={Native.HasAudio}, world={TransformWorldNative.HasNative}, jobs={Unbound.Runtime.Jobs.JobSystem.HasNative}, isEditor={Application.isEditor}, isPlaying={Application.isPlaying}, editorSession={EditorSession.IsPlaying})");
                 return 0;
@@ -581,6 +594,14 @@ namespace Unbound.IosHost
                 double dt = deltaTime > 0.0 && double.IsFinite(deltaTime) ? deltaTime : (1.0 / 60.0);
                 PlayerLoopDriver.StepStandaloneFrame(dt);
 
+                if (s_PendingPostFirstFrameCleanup || s_PendingPostSceneLoadCleanup)
+                {
+                    s_PendingPostFirstFrameCleanup = false;
+                    s_PendingPostSceneLoadCleanup = false;
+                    if (!PlayerLoopDriver.QuitRequested)
+                        StandaloneHostRuntime.RunPostLoadCleanup(trimNativeCaches: true, mobileThresholds: true);
+                }
+
                 SyncTargetFrameRate(Application.targetFrameRate);
 
                 return PlayerLoopDriver.QuitRequested ? 1 : 0;
@@ -638,7 +659,9 @@ namespace Unbound.IosHost
                         Application.Internal_DeepLink(ReadUtf8(payloadUtf8));
                         break;
                     case LifecycleMemoryWarning:
-                        Application.Internal_LowMemory();
+                        StandaloneHostRuntime.HandleLowMemoryPressure(
+                            invokeLowMemoryCallback: true,
+                            trimNativeCaches: true);
                         break;
                     case LifecycleWillTerminate:
                         ShutdownCore();
@@ -663,10 +686,24 @@ namespace Unbound.IosHost
             }
         }
 
+        static void OnSceneLoaded(
+            UnityEngine.SceneManagement.Scene scene,
+            UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            s_PendingPostSceneLoadCleanup = true;
+        }
+
         static void ShutdownCore()
         {
             if (!s_Booted) return;
             s_Booted = false;
+            if (s_SceneLoadedHooked)
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+                s_SceneLoadedHooked = false;
+            }
+            s_PendingPostFirstFrameCleanup = false;
+            s_PendingPostSceneLoadCleanup = false;
             Application.TargetFrameRateChanged = null;
             try
             {

@@ -173,8 +173,8 @@ pub extern "C" fn unbound_android_register_lifecycle_callback(
     }
 }
 
-/// Dispatches an Android Activity lifecycle event (`1=Pause`, `2=Focus`, `3=LowMemory`, `4=DeepLink`)
-/// into the registered managed `AndroidEntry.OnLifecycle` callback.
+/// Dispatches an Android Activity lifecycle event (`1=Pause`, `2=Focus`, `3=LowMemory`,
+/// `4=DeepLink`, `5=TrimMemory`) into the registered managed `AndroidEntry.OnLifecycle` callback.
 pub fn dispatch_lifecycle(kind: i32, value: i32, payload: Option<&str>) {
     let cb = LIFECYCLE_CALLBACK.lock().ok().and_then(|g| *g);
     let Some(callback) = cb else {
@@ -659,7 +659,49 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
         loader.invalidate(None);
     }
     stats.cleared_editor_resources = unbound_mobile_runtime::editor_resources::clear_cache();
+    purge_native_allocator();
     stats
+}
+
+/// Asks the platform allocator to return freed pages promptly to the OS after bulk native cache
+/// eviction so Android Scudo / Linux glibc RSS/PSS drops immediately instead of retaining freed
+/// pages in thread/secondary caches.
+fn purge_native_allocator() {
+    #[cfg(target_os = "android")]
+    {
+        // Bionic `<malloc.h>`: `M_PURGE = -101` (supported on Android 9+ / Scudo & jemalloc).
+        const M_PURGE: std::ffi::c_int = -101;
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = mallopt(M_PURGE, 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+pub(crate) fn trim_caches_rpc_reply() -> String {
+    let stats = trim_native_caches();
+    serde_json::json!({
+        "freedBytes": stats.freed_bytes,
+        "openBundleBytes": stats.cleared_open_bundle_bytes,
+        "blockCacheBytes": stats.cleared_bundle_block_cache_bytes,
+        "udocpackBytes": stats.cleared_udocpack_bytes,
+        "umeshBytes": stats.cleared_umesh_bytes,
+        "spriteTexelBytes": stats.cleared_sprite_texel_bytes,
+        "clearedSubdocCache": stats.cleared_subdoc_cache,
+        "clearedEditorResources": stats.cleared_editor_resources,
+    })
+    .to_string()
 }
 
 fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<Vec<u8>> {
@@ -2246,8 +2288,8 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         },
-        "bundle-trim-caches" => {
-            let reply = crate::bundles::trim_caches_request();
+        "bundle-trim-caches" | "trim-native-caches" => {
+            let reply = trim_caches_rpc_reply();
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
             0
         }
@@ -8823,5 +8865,67 @@ no colon here
         assert!(!unknown_buf.data.is_null());
         assert!(unknown_buf.length > 0);
         unsafe { unbound_android_free_buffer(unknown_buf) };
+    }
+
+    #[test]
+    fn bundle_trim_caches_rpc_evicts_all_android_native_decode_caches() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        // Seed LAST_UMESH_BYTES directly to simulate a decoded model retained from boot/scene load.
+        let umesh_payload = vec![0xABu8; 256 * 1024];
+        *LAST_UMESH_BYTES
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            "test-trim-rpc.umesh".to_string(),
+            std::sync::Arc::new(umesh_payload),
+        ));
+
+        for method in ["bundle-trim-caches", "trim-native-caches"] {
+            if method == "trim-native-caches" {
+                *LAST_UMESH_BYTES
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((
+                    "test-trim-rpc-2.umesh".to_string(),
+                    std::sync::Arc::new(vec![0xCDu8; 128 * 1024]),
+                ));
+            }
+            let mut out = NativeBuffer::empty();
+            let req = b"{}";
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            assert_eq!(rc, 0, "{method} RPC must succeed");
+            let reply_str = std::str::from_utf8(unsafe {
+                std::slice::from_raw_parts(out.data, out.length as usize)
+            })
+            .unwrap()
+            .to_string();
+            unsafe { unbound_android_free_buffer(out) };
+
+            let json: serde_json::Value = serde_json::from_str(&reply_str).unwrap();
+            assert!(
+                json["umeshBytes"].as_u64().unwrap_or(0) >= 128 * 1024,
+                "{method} must evict native .umesh MRU cache: {reply_str}"
+            );
+            assert!(
+                json["freedBytes"].as_u64().unwrap_or(0) >= 128 * 1024,
+                "{method} must report freedBytes: {reply_str}"
+            );
+        }
+
+        // Control: second trim with empty caches reports 0 freed bytes.
+        let second: serde_json::Value = serde_json::from_str(&trim_caches_rpc_reply()).unwrap();
+        assert_eq!(second["freedBytes"].as_u64(), Some(0));
     }
 }

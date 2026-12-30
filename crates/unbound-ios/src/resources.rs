@@ -965,6 +965,16 @@ fn subdoc_index_cache() -> &'static Mutex<unbound_scene::Uyb2DocIndexCache> {
         .get_or_init(|| Mutex::new(unbound_scene::Uyb2DocIndexCache::new(8, 8 * 1024 * 1024)))
 }
 
+pub(crate) fn clear_subdoc_index_cache() -> bool {
+    if let Some(cache) = SUBDOC_INDEX_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.clear();
+        return true;
+    }
+    false
+}
+
 /// Loads `YBinary` documents for `bundle:*`, `umesh:*`, `subdoc:*`, `raw:*`, packed asset GUIDs,
 /// scene paths, or direct `.udoc` relative paths.
 pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {

@@ -1081,9 +1081,9 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>Releases pooled temporary render textures on domain reload so buffers from
-        /// the previous Edit/Play session are not pinned across <see cref="Time.ResetForPlayMode"/>.</summary>
-        internal static void ReleaseTemporariesForDomainReload()
+        /// <summary>Releases idle pooled temporary render textures immediately so transient GPU
+        /// targets are not retained across scene unloads, memory pressure, or domain reloads.</summary>
+        internal static void ReleaseIdleTemporaries()
         {
             for (int i = s_Temporaries.Count - 1; i >= 0; i--)
             {
@@ -1096,6 +1096,10 @@ namespace UnityEngine
                 }
             }
         }
+
+        /// <summary>Releases pooled temporary render textures on domain reload so buffers from
+        /// the previous Edit/Play session are not pinned across <see cref="Time.ResetForPlayMode"/>.</summary>
+        internal static void ReleaseTemporariesForDomainReload() => ReleaseIdleTemporaries();
 
         public static bool SupportsStencil(RenderTexture rt) =>
             rt == null || GraphicsFormatUtility.IsStencilFormat(rt.m_Descriptor.depthStencilFormat);
