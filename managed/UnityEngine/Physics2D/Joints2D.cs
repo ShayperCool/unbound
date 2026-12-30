@@ -163,7 +163,6 @@ namespace UnityEngine
             var other = m_ConnectedBody != null ? m_ConnectedBody.Body : null;
             float ownAngle = 0f;
             if (own != null) ownAngle = own.GetAngle();
-            else if (ownRb != null) W.PoseOf(ownRb.transform, out _, out ownAngle);
             else W.PoseOf(m_GameObject.transform, out _, out ownAngle);
             float otherAngle = 0f;
             if (other != null) otherAngle = other.GetAngle();

@@ -593,13 +593,14 @@ namespace Unbound.Runtime
         /// the body's physics scene has no pending structural or membership changes.</summary>
         internal static void FlushIfDirty(Rigidbody2D rb)
         {
+            if (s_Stepping) return;
             if (s_MembershipPending)
             {
                 Flush();
                 return;
             }
             var space = rb.m_Space ?? s_Default;
-            if (!space.StructureDirty || space.World == null || s_Stepping) return;
+            if (!space.StructureDirty || space.World == null) return;
             using (Enter(space)) FlushCurrent();
         }
 
