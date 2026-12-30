@@ -2,7 +2,7 @@
 //! plus the C-ABI runtime callbacks (`unbound_android_*`) bridging managed `UnityEngine` and
 //! `Unbound.AndroidHost` to Android `logcat`, `unbound-scene`/`unbound-yaml`, `unbound-jobs`,
 //! `unbound-world`, texture decoding/upload, touch input, and `wgpu` 2D/UI/3D rendering.
-use crate::asset_pack::{AndroidPackManifest, PackedTextureMeta};
+use crate::asset_pack::{AndroidPackManifest, PackedAudioMeta, PackedTextureMeta};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
@@ -686,6 +686,7 @@ struct IndexedAsset {
     main_file_id: i64,
     main_name: Option<String>,
     texture: Option<PackedTextureMeta>,
+    audio: Option<PackedAudioMeta>,
 }
 
 #[cfg(test)]
@@ -728,6 +729,12 @@ type AndroidPrefetchedTexture = (
     ImportedTextureInfo,
 );
 
+/// Routine scene-transition `Resources.UnloadUnusedAssets()` keeps a small warm `.udocpack` LRU
+/// cap so shared prefab/material/controller chunks stay hot across scenes instead of thrashing,
+/// while genuine memory-pressure callbacks (`LowMemory` / `TrimMemory`) clear the entire LRU.
+const ROUTINE_UDOCPACK_WARM_CHUNKS: usize = 4;
+const ROUTINE_UDOCPACK_WARM_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Default)]
 struct AndroidPrefetchState {
     next_generation: u64,
@@ -736,6 +743,9 @@ struct AndroidPrefetchState {
     texture_bytes: usize,
     docs: HashMap<String, (u64, Vec<u8>)>,
     doc_bytes: usize,
+    /// Per-generation count of dispatched `.udoc` tasks so 2-hop prefab/material discovery stays
+    /// bounded by `ANDROID_PREFETCH_MAX_DOCS`.
+    dispatched_docs: HashMap<u64, HashSet<String>>,
 }
 
 static ANDROID_PREFETCH: OnceLock<Mutex<AndroidPrefetchState>> = OnceLock::new();
@@ -750,11 +760,15 @@ enum AndroidPrefetchTask {
         generation: u64,
         asset: Arc<IndexedAsset>,
     },
+    Audio {
+        generation: u64,
+        asset: Arc<IndexedAsset>,
+    },
     Doc {
         generation: u64,
         pack_path: String,
         local_file: PathBuf,
-        follow_textures: bool,
+        follow_depth: u8,
     },
 }
 
@@ -846,11 +860,21 @@ fn android_prefetch_worker_loop(pool: Arc<AndroidPrefetchPool>) {
                     info,
                 );
             }
+            AndroidPrefetchTask::Audio { generation, asset } => {
+                if is_android_prefetch_cancelled(generation) {
+                    continue;
+                }
+                let _ = ensure_extracted_asset(&asset.pack_path, &asset.local_file);
+                if is_android_prefetch_cancelled(generation) {
+                    continue;
+                }
+                unbound_mobile_runtime::audio::prefetch_project_clip_by_guid(&asset.guid);
+            }
             AndroidPrefetchTask::Doc {
                 generation,
                 pack_path,
                 local_file,
-                follow_textures,
+                follow_depth,
             } => {
                 if is_android_prefetch_cancelled(generation) {
                     continue;
@@ -868,9 +892,15 @@ fn android_prefetch_worker_loop(pool: Arc<AndroidPrefetchPool>) {
                 if is_android_prefetch_cancelled(generation) {
                     continue;
                 }
-                if follow_textures && let Ok(guids) = unbound_scene::extract_uyb_guids(&decoded) {
-                    let follow_tex_tasks = collect_android_texture_tasks(generation, &guids);
-                    enqueue_android_prefetch_tasks(follow_tex_tasks);
+                if follow_depth > 0
+                    && let Ok(guids) = unbound_scene::extract_uyb_guids(&decoded)
+                {
+                    let follow_tasks = collect_android_follow_tasks(
+                        generation,
+                        &guids,
+                        follow_depth.saturating_sub(1),
+                    );
+                    enqueue_android_prefetch_tasks(follow_tasks);
                 }
                 insert_prefetched_android_doc(generation, pack_path, decoded);
             }
@@ -878,7 +908,11 @@ fn android_prefetch_worker_loop(pool: Arc<AndroidPrefetchPool>) {
     }
 }
 
-fn collect_android_texture_tasks(generation: u64, guids: &[[u8; 16]]) -> Vec<AndroidPrefetchTask> {
+fn collect_android_follow_tasks(
+    generation: u64,
+    guids: &[[u8; 16]],
+    next_follow_depth: u8,
+) -> Vec<AndroidPrefetchTask> {
     if guids.is_empty() || is_android_prefetch_cancelled(generation) {
         return Vec::new();
     }
@@ -886,27 +920,73 @@ fn collect_android_texture_tasks(generation: u64, guids: &[[u8; 16]]) -> Vec<And
         .iter()
         .map(unbound_scene::format_guid16_lower)
         .collect();
-    if let Ok(st) = android_prefetch().lock() {
-        candidate_hex.retain(|hex| !st.textures.contains_key(hex));
-    }
-    if candidate_hex.is_empty() {
-        return Vec::new();
-    }
+    candidate_hex.sort();
+    candidate_hex.dedup();
+
+    let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+
     let Ok(table) = extracted_assets().lock() else {
         return Vec::new();
     };
-    let mut tasks = Vec::new();
+    let mut st = android_prefetch().lock().ok();
     for hex in candidate_hex {
-        if let Some(asset) = table.by_guid.get(&hex)
-            && asset.kind.eq_ignore_ascii_case("texture")
-        {
-            tasks.push(AndroidPrefetchTask::Texture {
+        let Some(asset) = table.by_guid.get(&hex) else {
+            continue;
+        };
+        if asset.kind.eq_ignore_ascii_case("texture") {
+            if st
+                .as_ref()
+                .is_some_and(|s| s.textures.contains_key(&asset.guid))
+            {
+                continue;
+            }
+            tex_tasks.push(AndroidPrefetchTask::Texture {
                 generation,
                 asset: Arc::clone(asset),
             });
+        } else if asset.kind.eq_ignore_ascii_case("audio") {
+            audio_tasks.push(AndroidPrefetchTask::Audio {
+                generation,
+                asset: Arc::clone(asset),
+            });
+        } else if asset
+            .local_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
+        {
+            let should_queue = if let Some(s) = st.as_mut() {
+                if s.docs.contains_key(&asset.pack_path) {
+                    false
+                } else {
+                    let seen = s.dispatched_docs.entry(generation).or_default();
+                    seen.len() < ANDROID_PREFETCH_MAX_DOCS && seen.insert(asset.pack_path.clone())
+                }
+            } else {
+                false
+            };
+            if should_queue {
+                doc_tasks.push(AndroidPrefetchTask::Doc {
+                    generation,
+                    pack_path: asset.pack_path.clone(),
+                    local_file: asset.local_file.clone(),
+                    follow_depth: next_follow_depth,
+                });
+            }
         }
     }
-    tasks
+    drop(st);
+    drop(table);
+
+    // Queue `.udoc` docs first (warms `.udocpack` LRU & deferred prefabs immediately), followed by
+    // audio clip prefetch, then heavy texture decodes.
+    let mut all = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
+    all.extend(doc_tasks);
+    all.extend(audio_tasks);
+    all.extend(tex_tasks);
+    all
 }
 
 fn insert_prefetched_android_texture(
@@ -991,6 +1071,7 @@ fn clear_android_prefetch(generation: u64) -> usize {
         st.docs.clear();
         st.docs.shrink_to_fit();
         st.doc_bytes = 0;
+        st.dispatched_docs.clear();
         if let Some(pool) = ANDROID_PREFETCH_POOL.get()
             && let Ok(mut q) = pool.queue.lock()
         {
@@ -1002,6 +1083,7 @@ fn clear_android_prefetch(generation: u64) -> usize {
         st.cleared_through = generation;
         ANDROID_PREFETCH_CANCEL_GEN.store(generation, Ordering::Release);
     }
+    st.dispatched_docs.retain(|&g, _| g > generation);
     st.textures.retain(|_, (g, byte_len, _, _)| {
         if *g <= generation {
             freed = freed.saturating_add(*byte_len);
@@ -1025,6 +1107,7 @@ fn clear_android_prefetch(generation: u64) -> usize {
     {
         q.retain(|task| match task {
             AndroidPrefetchTask::Texture { generation: g, .. }
+            | AndroidPrefetchTask::Audio { generation: g, .. }
             | AndroidPrefetchTask::Doc { generation: g, .. } => *g > generation,
         });
     }
@@ -1065,9 +1148,11 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
     insert_prefetched_android_doc(generation, pack_path, root_decoded);
 
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut tex_guids: Vec<String> = Vec::new();
     let mut other_guids: Vec<String> = Vec::new();
+    let mut seen_doc_paths: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
         for raw in &raw_guids {
             let hex = unbound_scene::format_guid16_lower(raw);
@@ -1080,6 +1165,11 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
                     generation,
                     asset: Arc::clone(asset),
                 });
+            } else if asset.kind.eq_ignore_ascii_case("audio") {
+                audio_tasks.push(AndroidPrefetchTask::Audio {
+                    generation,
+                    asset: Arc::clone(asset),
+                });
             } else if asset
                 .local_file
                 .extension()
@@ -1087,16 +1177,23 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
             {
                 other_guids.push(hex);
-                if doc_tasks.len() < ANDROID_PREFETCH_MAX_DOCS {
+                if doc_tasks.len() < ANDROID_PREFETCH_MAX_DOCS
+                    && seen_doc_paths.insert(asset.pack_path.clone())
+                {
                     doc_tasks.push(AndroidPrefetchTask::Doc {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
-                        follow_textures: true,
+                        follow_depth: 1,
                     });
                 }
             }
         }
+    }
+    if !seen_doc_paths.is_empty()
+        && let Ok(mut st) = android_prefetch().lock()
+    {
+        st.dispatched_docs.insert(generation, seen_doc_paths);
     }
 
     // Leaf-first ordering: textures first so materials/prefabs find them already loaded.
@@ -1110,10 +1207,12 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
         reported.push(g);
     }
 
-    // Queue textures first (heaviest CPU/LZ4 work) followed by .udoc hops.
-    let mut all_tasks = Vec::with_capacity(tex_tasks.len() + doc_tasks.len());
-    all_tasks.extend(tex_tasks);
+    // Queue `.udoc` docs FIRST (warms `.udocpack` chunks & deferred prefabs immediately), followed
+    // by audio clip prefetch, then heavy texture decodes so prefabs are never starved behind textures.
+    let mut all_tasks = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
     all_tasks.extend(doc_tasks);
+    all_tasks.extend(audio_tasks);
+    all_tasks.extend(tex_tasks);
     enqueue_android_prefetch_tasks(all_tasks);
 
     Ok(serde_json::json!({
@@ -1135,8 +1234,10 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
     }
     let generation = next_android_prefetch_generation();
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut seen: HashSet<String> = HashSet::with_capacity(req.guids.len());
+    let mut seen_doc_paths: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
         for guid in &req.guids {
             let lower = guid.to_ascii_lowercase();
@@ -1151,25 +1252,37 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
                     generation,
                     asset: Arc::clone(asset),
                 });
+            } else if asset.kind.eq_ignore_ascii_case("audio") {
+                audio_tasks.push(AndroidPrefetchTask::Audio {
+                    generation,
+                    asset: Arc::clone(asset),
+                });
             } else if doc_tasks.len() < ANDROID_PREFETCH_MAX_DOCS
                 && asset
                     .local_file
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
+                && seen_doc_paths.insert(asset.pack_path.clone())
             {
                 doc_tasks.push(AndroidPrefetchTask::Doc {
                     generation,
                     pack_path: asset.pack_path.clone(),
                     local_file: asset.local_file.clone(),
-                    follow_textures: true,
+                    follow_depth: 1,
                 });
             }
         }
     }
-    let mut all_tasks = Vec::with_capacity(tex_tasks.len() + doc_tasks.len());
-    all_tasks.extend(tex_tasks);
+    if !seen_doc_paths.is_empty()
+        && let Ok(mut st) = android_prefetch().lock()
+    {
+        st.dispatched_docs.insert(generation, seen_doc_paths);
+    }
+    let mut all_tasks = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
     all_tasks.extend(doc_tasks);
+    all_tasks.extend(audio_tasks);
+    all_tasks.extend(tex_tasks);
     if all_tasks.is_empty() {
         return Ok(r#"{"generation":0}"#.to_string());
     }
@@ -1313,14 +1426,25 @@ pub struct NativeCacheTrimStats {
     pub cleared_editor_resources: bool,
 }
 
+pub(crate) fn current_udoc_pack_counters() -> unbound_bundle::udocpack::UdocPackCounters {
+    current_udoc_pack()
+        .map(|pack| pack.counters())
+        .unwrap_or_default()
+}
+
 /// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2/UYB3 sub-document
 /// index cache, `.udocpack` chunk LRU cache, traced sprite texel cache, scene/asset prefetch
 /// handoff cache, open AssetBundle serialized-file index & decoded-block caches, global UnityFS
 /// AssetBundle decoded-block LRU cache, `DocumentLoader` prefab cache, and baked editor resources
-/// cache) so Android `LowMemory`, `TrimMemory`, and scene transitions return RAM to the OS promptly.
+/// cache) so Android `LowMemory` and `TrimMemory` callbacks return RAM to the OS promptly.
 pub fn trim_native_caches() -> NativeCacheTrimStats {
+    trim_native_caches_inner(true)
+}
+
+fn trim_native_caches_inner(clear_udocpack_full: bool) -> NativeCacheTrimStats {
     let mut stats = NativeCacheTrimStats::default();
-    let cleared_prefetch = clear_android_prefetch(0);
+    let cleared_prefetch = clear_android_prefetch(0)
+        .saturating_add(unbound_mobile_runtime::audio::clear_prefetched_audio_cache());
     stats.cleared_prefetch_bytes = cleared_prefetch;
     stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_prefetch);
     if let Some(cache) = LAST_UMESH_BYTES.get()
@@ -1345,7 +1469,11 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
     stats.cleared_bundle_block_cache_bytes = cleared_bundle_blocks;
     stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_bundle_blocks);
     if let Some(pack) = current_udoc_pack() {
-        let cleared_pack = pack.clear_cache();
+        let cleared_pack = if clear_udocpack_full {
+            pack.clear_cache()
+        } else {
+            pack.trim_cache_to(ROUTINE_UDOCPACK_WARM_CHUNKS, ROUTINE_UDOCPACK_WARM_BYTES)
+        };
         stats.cleared_udocpack_bytes = cleared_pack;
         stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_pack);
     }
@@ -1401,7 +1529,7 @@ pub(crate) fn purge_native_allocator() {
 }
 
 pub(crate) fn trim_caches_rpc_reply() -> String {
-    let stats = trim_native_caches();
+    let stats = trim_native_caches_inner(false);
     let remaining_block_cache_bytes = stats
         .cleared_bundle_block_cache_bytes
         .saturating_sub(stats.cleared_open_bundle_bytes);
@@ -1733,6 +1861,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 main_file_id,
                 main_name: entry.main_name.clone(),
                 texture: entry.texture.clone(),
+                audio: entry.audio.clone(),
             });
             let lower_path = indexed.unity_path.to_ascii_lowercase();
             let first_for_path = !table.by_path.contains_key(&lower_path);
@@ -2080,6 +2209,14 @@ pub(crate) fn resolve_packed_asset_file_by_guid(guid: &str) -> Option<PathBuf> {
             .map(|e| (e.pack_path.clone(), e.local_file.clone()))
     })?;
     ensure_extracted_asset(&pack_path, &local_file)
+}
+
+pub(crate) fn resolve_packed_audio_meta_by_guid(guid: &str) -> Option<PackedAudioMeta> {
+    let key = guid.to_ascii_lowercase();
+    extracted_assets()
+        .lock()
+        .ok()
+        .and_then(|t| t.by_guid.get(&key).and_then(|e| e.audio.clone()))
 }
 
 /// Prepares the GPU upload packet and managed [`ImportedTextureInfo`] for a packed Android
@@ -6189,6 +6326,7 @@ mod tests {
                     main_file_id: 0,
                     main_name: None,
                     texture: None,
+                    audio: None,
                 }),
             );
         }
@@ -6851,6 +6989,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: "22222222222222222222222222222222".into(),
@@ -6861,6 +7000,7 @@ mod tests {
                     main_name: None,
                     shader_name: Some("Hidden/Universal Render Pipeline/Bloom".into()),
                     texture: None,
+                    audio: None,
                 },
             ],
             ..AndroidPackManifest::default()
@@ -7180,6 +7320,7 @@ mod tests {
                     main_file_id: 919132149155446097,
                     main_name: None,
                     texture: None,
+                    audio: None,
                 }),
             );
         }
@@ -7459,7 +7600,7 @@ InputManager:
             PackedRuntimeInitializer, PackedSceneEntry, PackedScriptEntry, PackedSortingLayer,
         };
         let mut manifest = AndroidPackManifest {
-            format_version: 4,
+            format_version: 5,
             build_id: "b1".into(),
             product_name: "TestApp".into(),
             company_name: "TestCo".into(),
@@ -7952,6 +8093,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: alias.clone(),
@@ -7962,6 +8104,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ],
             ..AndroidPackManifest::default()
@@ -8193,6 +8336,7 @@ no colon here
                     main_name: Some("diamond".to_string()),
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: utex_guid.clone(),
@@ -8203,6 +8347,7 @@ no colon here
                     main_name: Some("diamond_utex".to_string()),
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ],
             ..AndroidPackManifest::default()
@@ -8931,6 +9076,7 @@ no colon here
                         sprites: Vec::new(),
                         secondary_textures: Vec::new(),
                     }),
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: large_guid.into(),
@@ -8956,6 +9102,7 @@ no colon here
                         sprites: Vec::new(),
                         secondary_textures: Vec::new(),
                     }),
+                    audio: None,
                 },
             ],
             ..crate::asset_pack::AndroidPackManifest::default()
@@ -9141,6 +9288,7 @@ no colon here
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
         register_extracted_assets(tmp.clone(), &manifest);
 
@@ -9188,7 +9336,16 @@ no colon here
         assert_eq!(decoded_sub[0].file_id, 7400000);
         assert_eq!(decoded_sub[0].class_id, 74);
 
-        // Verify `trim_native_caches()` evicts the multi-entry `.udocpack` chunk LRU cache.
+        // Control: routine `trim_caches_rpc_reply()` (UnloadUnusedAssets) keeps hot `.udocpack`
+        // chunks warm within the warm cap instead of evicting everything between scenes.
+        let rpc_trim: serde_json::Value = serde_json::from_str(&trim_caches_rpc_reply()).unwrap();
+        assert_eq!(
+            rpc_trim["udocpackBytes"].as_u64(),
+            Some(0),
+            "routine UnloadUnusedAssets trim should keep small hot .udocpack chunks warm"
+        );
+
+        // Verify `trim_native_caches()` (LowMemory/TrimMemory) evicts the multi-entry `.udocpack` chunk LRU cache.
         let trim_stats = trim_native_caches();
         assert!(
             trim_stats.cleared_udocpack_bytes > 0,
@@ -9430,6 +9587,7 @@ no colon here
                 main_file_id: 2800000,
                 main_name: None,
                 texture: Some(make_meta(srgb, mipmaps)),
+                audio: None,
             };
 
         // Multi-mip ETC2 `.utex` preserves all 5 mips and exact block buffer length.
@@ -9531,6 +9689,7 @@ no colon here
             main_file_id: 2800000,
             main_name: None,
             texture: Some(alpha_meta.clone()),
+            audio: None,
         };
         let (gpu_alpha, info_alpha) =
             prepare_imported_android_texture(&alpha_indexed, alpha_png_bytes)
@@ -9555,6 +9714,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: Some(make_meta(true, true)),
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: png_guid.into(),
@@ -9565,6 +9725,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: Some(make_meta(true, true)),
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: legacy_guid.into(),
@@ -9575,6 +9736,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: Some(make_meta(true, true)),
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: alpha_guid.into(),
@@ -9585,6 +9747,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: Some(alpha_meta),
+                    audio: None,
                 },
             ],
             ..crate::asset_pack::AndroidPackManifest::default()
@@ -9947,6 +10110,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 crate::asset_pack::PackedAssetEntry {
                     guid: mat_guid.into(),
@@ -9957,6 +10121,7 @@ no colon here
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ],
             ..Default::default()

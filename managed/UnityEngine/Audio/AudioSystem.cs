@@ -646,9 +646,9 @@ namespace Unbound.Runtime
             for (int i = s_Loading.Count - 1; i >= 0; i--)
             {
                 var clip = s_Loading[i];
-                if (clip != null && clip.m_LoadState == AudioDataLoadState.Loading) clip.CompleteBackgroundLoad();
+                if (clip == null || clip.m_LoadState != AudioDataLoadState.Loading || clip.CompleteBackgroundLoad())
+                    s_Loading.RemoveAt(i);
             }
-            s_Loading.Clear();
             FlushPendingUnloads();
 
             var previousListenerPose = s_HearingPose;

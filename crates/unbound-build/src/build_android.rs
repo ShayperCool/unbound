@@ -788,6 +788,8 @@ fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
+pub use unbound_bundle::audio_meta::PackedAudioMeta;
+
 #[derive(Debug, Serialize)]
 pub struct PackedAssetEntry {
     pub guid: String,
@@ -802,6 +804,8 @@ pub struct PackedAssetEntry {
     pub shader_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub texture: Option<PackedTextureMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<PackedAudioMeta>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1747,7 +1751,7 @@ pub(crate) fn build_android_with_runtime(
 
     let graphics_apis = resolve_android_graphics_apis(settings);
     let mut manifest = PackManifest {
-        format_version: 4,
+        format_version: 5,
         build_id: String::new(),
         product_name: product_name.clone(),
         company_name: company_name.clone(),
@@ -4820,6 +4824,7 @@ fn discover_android_scenes_and_assets_with_reachable(
                         main_name: None,
                         shader_name,
                         texture,
+                        audio: None,
                     }
                 });
                 (item.pack_rel, item.asset_path.clone(), entry, local_headers)
@@ -5310,6 +5315,7 @@ fn append_compat_asset_index_aliases(
                 main_name: src.main_name.clone(),
                 shader_name: src.shader_name.clone(),
                 texture: src.texture.clone(),
+                audio: src.audio.clone(),
             });
             existing_guids.insert(alias_key);
         }
@@ -8200,9 +8206,10 @@ pub fn compress_android_audio_incremental(
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
+    use unbound_assets::audio::LoadType;
 
-    const ANDROID_AUDIO_CACHE_VERSION: u32 = 2;
-    const SKIP_MARKER: &[u8] = b"v2-skip";
+    const ANDROID_AUDIO_CACHE_VERSION: u32 = 3;
+    const SKIP_MARKER: &[u8] = b"v3-skip";
 
     struct AudioJob {
         index: usize,
@@ -8211,9 +8218,19 @@ pub fn compress_android_audio_incremental(
         source_path: PathBuf,
     }
 
+    struct AudioJobResult {
+        index: usize,
+        old_pack_path: String,
+        new_pack_path: Option<String>,
+        cache_file: Option<PathBuf>,
+        meta: PackedAudioMeta,
+    }
+
     let mut jobs = Vec::new();
     for (idx, entry) in asset_index.iter().enumerate() {
-        if entry.kind != "audio" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
+        if entry.kind != "audio"
+            || crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path)
+        {
             continue;
         }
         let ext = Path::new(&entry.unity_path)
@@ -8223,7 +8240,7 @@ pub fn compress_android_audio_incremental(
             .unwrap_or_default();
         if !matches!(
             ext.as_str(),
-            "wav" | "aif" | "aiff" | "mp3" | "flac" | "ogg"
+            "wav" | "aif" | "aiff" | "mp3" | "flac" | "ogg" | "mod" | "xm" | "s3m" | "it"
         ) {
             continue;
         }
@@ -8255,7 +8272,7 @@ pub fn compress_android_audio_incremental(
     let src_bytes_total = AtomicUsize::new(0);
     let out_bytes_total = AtomicUsize::new(0);
 
-    let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
+    let results: Vec<Option<AudioJobResult>> = jobs
         .into_par_iter()
         .map(|job| {
             let new_pack_path = if job.ext == "ogg" {
@@ -8277,22 +8294,41 @@ pub fn compress_android_audio_incremental(
 
             let ogg_file = cache_dir.join(format!("{key}.ogg"));
             let skip_file = cache_dir.join(format!("{key}.skip"));
-            if fs::read(&skip_file)
-                .map(|b| b.as_slice() == SKIP_MARKER)
-                .unwrap_or(false)
-            {
-                return None;
-            }
-            if let Ok(md) = fs::metadata(&ogg_file)
-                && md.is_file()
-                && md.len() > 0
-            {
-                cached_hits.fetch_add(1, Ordering::Relaxed);
-                if let Ok(src_md) = fs::metadata(&job.source_path) {
-                    src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
+            let cached_meta_file = cache_dir.join(format!("{key}.meta.json"));
+            let cached_meta = fs::read(&cached_meta_file)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<PackedAudioMeta>(&b).ok());
+
+            if let Some(meta) = cached_meta {
+                if fs::read(&skip_file)
+                    .map(|b| b.as_slice() == SKIP_MARKER)
+                    .unwrap_or(false)
+                {
+                    return Some(AudioJobResult {
+                        index: job.index,
+                        old_pack_path: job.old_pack_path,
+                        new_pack_path: None,
+                        cache_file: None,
+                        meta,
+                    });
                 }
-                out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
-                return Some((job.index, job.old_pack_path, new_pack_path, ogg_file));
+                if let Ok(md) = fs::metadata(&ogg_file)
+                    && md.is_file()
+                    && md.len() > 0
+                {
+                    cached_hits.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(src_md) = fs::metadata(&job.source_path) {
+                        src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
+                    }
+                    out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
+                    return Some(AudioJobResult {
+                        index: job.index,
+                        old_pack_path: job.old_pack_path,
+                        new_pack_path: Some(new_pack_path),
+                        cache_file: Some(ogg_file),
+                        meta,
+                    });
+                }
             }
 
             let meta_val = std::str::from_utf8(&meta_bytes)
@@ -8300,81 +8336,131 @@ pub fn compress_android_audio_incremental(
                 .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
                 .unwrap_or(unbound_yaml::Value::Null);
             let settings = unbound_assets::audio::AudioSettings::read(&meta_val, "Android");
-            if settings.sample.compression_format != 1 {
-                let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
-                return None;
-            }
-
             let source_bytes = fs::read(&job.source_path).ok()?;
             let imported = match importer.import(&job.source_path, &source_bytes, &meta_val) {
                 Ok(v) => v,
                 Err(err) => {
                     tracing::warn!(
-                        "Android audio Vorbis import failed for {}: {err:#}",
+                        "Android audio import failed for {}: {err:#}",
                         job.source_path.display()
                     );
                     let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
                     return None;
                 }
             };
-            if imported.is_tracker || imported.frames() == 0 || imported.sample_rate == 0 {
-                let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
-                return None;
+
+            let mut packed_meta = PackedAudioMeta {
+                frames: imported.frames().min(i32::MAX as usize) as i32,
+                channels: i32::from(imported.channels.max(1)),
+                frequency: imported.sample_rate.min(i32::MAX as u32) as i32,
+                load_type: match imported.settings.sample.load_type {
+                    LoadType::DecompressOnLoad => 0,
+                    LoadType::CompressedInMemory => 1,
+                    LoadType::Streaming => 2,
+                },
+                preload: i32::from(imported.settings.sample.preload_audio_data),
+                load_in_background: i32::from(imported.settings.load_in_background),
+                ambisonic: i32::from(imported.settings.ambisonic),
+                compression_format: imported.settings.sample.compression_format,
+                force_to_mono: imported.settings.force_to_mono,
+                normalize: imported.settings.normalize,
+                sample_rate_setting: imported.settings.sample.sample_rate_setting,
+                sample_rate_override: imported.settings.sample.sample_rate_override,
+                is_tracker: i32::from(imported.is_tracker),
+            };
+
+            let is_tracker_ext = matches!(job.ext.as_str(), "mod" | "xm" | "s3m" | "it");
+            let can_transcode = !imported.is_tracker
+                && !is_tracker_ext
+                && settings.sample.compression_format == 1
+                && imported.frames() > 0
+                && imported.sample_rate > 0;
+
+            if can_transcode {
+                let channels = usize::from(imported.channels.max(1));
+                let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
+                    imported.settings.sample.quality,
+                );
+                let requires_transform =
+                    settings.force_to_mono || settings.sample.sample_rate_setting == 2;
+                let accept_encoded = |ogg: &[u8]| -> bool {
+                    if ogg.is_empty() || ogg.len() >= source_bytes.len() {
+                        return false;
+                    }
+                    if job.ext == "ogg" {
+                        requires_transform
+                            || ogg.len().saturating_mul(100) < source_bytes.len().saturating_mul(85)
+                    } else {
+                        true
+                    }
+                };
+                match unbound_bundle::vorbis::encode_ogg(
+                    channels,
+                    imported.sample_rate,
+                    quality,
+                    &imported.samples,
+                ) {
+                    Ok(encoded) if accept_encoded(&encoded) => {
+                        // Transcoded Ogg already has mono downmix, normalization, and target
+                        // sample rate baked into its bitstream, so runtime can stream it directly.
+                        packed_meta.force_to_mono = false;
+                        packed_meta.normalize = false;
+                        packed_meta.sample_rate_setting = 0;
+                        packed_meta.sample_rate_override = 0;
+                        android_incremental::atomic_write_bytes(&ogg_file, &encoded).ok()?;
+                        if let Ok(meta_json) = serde_json::to_vec(&packed_meta) {
+                            let _ = android_incremental::atomic_write_bytes(
+                                &cached_meta_file,
+                                &meta_json,
+                            );
+                        }
+                        src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                        out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
+                        return Some(AudioJobResult {
+                            index: job.index,
+                            old_pack_path: job.old_pack_path,
+                            new_pack_path: Some(new_pack_path),
+                            cache_file: Some(ogg_file),
+                            meta: packed_meta,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "Android audio Vorbis encode failed for {}: {err:#}",
+                            job.source_path.display()
+                        );
+                    }
+                }
             }
-            let channels = usize::from(imported.channels.max(1));
-            let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
-                imported.settings.sample.quality,
-            );
-            let requires_transform =
-                settings.force_to_mono || settings.sample.sample_rate_setting == 2;
-            let accept_encoded = |ogg: &[u8]| -> bool {
-                if ogg.is_empty() || ogg.len() >= source_bytes.len() {
-                    return false;
-                }
-                if job.ext == "ogg" {
-                    requires_transform
-                        || ogg.len().saturating_mul(100) < source_bytes.len().saturating_mul(85)
-                } else {
-                    true
-                }
-            };
-            let encoded = match unbound_bundle::vorbis::encode_ogg(
-                channels,
-                imported.sample_rate,
-                quality,
-                &imported.samples,
-            ) {
-                Ok(ogg) if accept_encoded(&ogg) => ogg,
-                Ok(_) => {
-                    let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
-                    return None;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Android audio Vorbis encode failed for {}: {err:#}",
-                        job.source_path.display()
-                    );
-                    let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
-                    return None;
-                }
-            };
-            android_incremental::atomic_write_bytes(&ogg_file, &encoded).ok()?;
-            src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
-            out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
-            Some((job.index, job.old_pack_path, new_pack_path, ogg_file))
+
+            let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+            if let Ok(meta_json) = serde_json::to_vec(&packed_meta) {
+                let _ = android_incremental::atomic_write_bytes(&cached_meta_file, &meta_json);
+            }
+            Some(AudioJobResult {
+                index: job.index,
+                old_pack_path: job.old_pack_path,
+                new_pack_path: None,
+                cache_file: None,
+                meta: packed_meta,
+            })
         })
         .collect();
 
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     let mut encoded_count = 0usize;
-    for (idx, old_pack, new_pack, cache_file) in results.into_iter().flatten() {
-        staged_asset_sources.remove(&old_pack);
-        staged_asset_sources.insert(new_pack.clone(), cache_file);
-        asset_index[idx].pack_path = new_pack.clone();
-        if old_pack != new_pack {
-            replaced.insert(old_pack, new_pack);
+    for res in results.into_iter().flatten() {
+        asset_index[res.index].audio = Some(res.meta);
+        if let (Some(new_pack), Some(cache_file)) = (res.new_pack_path, res.cache_file) {
+            staged_asset_sources.remove(&res.old_pack_path);
+            staged_asset_sources.insert(new_pack.clone(), cache_file);
+            asset_index[res.index].pack_path = new_pack.clone();
+            if res.old_pack_path != new_pack {
+                replaced.insert(res.old_pack_path, new_pack);
+            }
+            encoded_count += 1;
         }
-        encoded_count += 1;
     }
     if !replaced.is_empty() {
         replace_packed_paths(packed_assets, &replaced);
@@ -9984,16 +10070,20 @@ pub fn pack_android_udoc_archive_cached(
         .collect::<Result<Vec<_>>>()?;
     hashed.sort_by(|a, b| a.0.cmp(b.0));
 
-    let pack_config = unbound_bundle::udocpack::UdocPackConfig::default();
+    let pack_config = unbound_bundle::udocpack::UdocPackConfig::mobile();
     let mut key_hasher = blake3::Hasher::new();
-    key_hasher.update(b"android-udocpack-v1\0");
+    key_hasher.update(b"android-udocpack-v2\0");
     key_hasher.update(&unbound_bundle::udocpack::UDOCPACK_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&UDOC_CACHE_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&unbound_bundle::udoc::UDOC_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&(pack_config.asset_chunk_target_bytes as u64).to_le_bytes());
     key_hasher.update(&(pack_config.scene_chunk_target_bytes as u64).to_le_bytes());
-    key_hasher.update(&[pack_config.asset_codec as u8, pack_config.scene_codec as u8]);
+    key_hasher.update(&[
+        pack_config.asset_codec as u8,
+        pack_config.scene_codec as u8,
+        u8::from(pack_config.lz4_hc),
+    ]);
     key_hasher.update(&pack_config.lzma_dict_bytes.to_le_bytes());
     key_hasher.update(&pack_config.lzma_preset.to_le_bytes());
     key_hasher.update(&pack_config.deflate_level.to_le_bytes());
@@ -10627,6 +10717,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: None,
+            audio: None,
         }];
 
         compress_android_textures(
@@ -10757,6 +10848,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "00000000000000000000000000000012".to_string(),
@@ -10767,6 +10859,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "00000000000000000000000000000013".to_string(),
@@ -10777,6 +10870,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
 
@@ -10865,6 +10959,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "00000000000000000000000000000014".to_string(),
@@ -10875,6 +10970,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "00000000000000000000000000000015".to_string(),
@@ -10900,6 +10996,7 @@ mod tests {
                     sprites: Vec::new(),
                     secondary_textures: Vec::new(),
                 }),
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "00000000000000000000000000000016".to_string(),
@@ -10925,6 +11022,7 @@ mod tests {
                     sprites: Vec::new(),
                     secondary_textures: Vec::new(),
                 }),
+                audio: None,
             },
         ];
         compress_android_textures(
@@ -11011,6 +11109,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: None,
+            audio: None,
         }];
         compress_android_textures(
             &project_gamma,
@@ -11257,6 +11356,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
@@ -11267,6 +11367,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "cccccccccccccccccccccccccccccccc".into(),
@@ -11277,6 +11378,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
 
@@ -11590,6 +11692,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: Some(meta_dldr),
+            audio: None,
         }];
         compress_android_textures(
             &project_dldr,
@@ -11639,6 +11742,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: Some(meta_hdr),
+            audio: None,
         }];
         compress_android_textures(
             &project_hdr,
@@ -11689,6 +11793,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: Some(meta_rgbm),
+            audio: None,
         }];
         compress_android_textures(
             &project_rgbm,
@@ -11898,6 +12003,7 @@ mod tests {
             main_name: None,
             shader_name: None,
             texture: None,
+            audio: None,
         };
 
         let sg_entry = make_entry(sg_guid, "Assets/Shaders/Effect.shadergraph", "shader");
@@ -12023,6 +12129,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: prefab_a_guid.into(),
@@ -12033,6 +12140,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: mat_guid.into(),
@@ -12043,6 +12151,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ];
             let mut sources = BTreeMap::new();
@@ -12071,6 +12180,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 });
                 sources.insert("assets/Assets/Prefabs/Late.prefab".into(), prefab_c_path);
             }
@@ -12272,6 +12382,7 @@ mod tests {
                         sprites: Vec::new(),
                         secondary_textures: Vec::new(),
                     }),
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: "22222222222222222222222222222222".into(),
@@ -12297,6 +12408,7 @@ mod tests {
                         sprites: Vec::new(),
                         secondary_textures: Vec::new(),
                     }),
+                    audio: None,
                 },
             ];
             let mut sources = BTreeMap::new();
@@ -12487,6 +12599,7 @@ mod tests {
                     sprites: Vec::new(),
                     secondary_textures: Vec::new(),
                 }),
+                audio: None,
             }
         };
 
@@ -12828,6 +12941,7 @@ mod tests {
                 sprites: Vec::new(),
                 secondary_textures: Vec::new(),
             }),
+            audio: None,
         };
 
         let mut packed_assets = vec![
@@ -13048,6 +13162,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             }];
             let mut sources = BTreeMap::new();
             sources.insert("assets/Assets/Models/Tri.obj".into(), obj_path.clone());
@@ -13185,6 +13300,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: variant_guid.into(),
@@ -13195,6 +13311,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ];
             let mut sources = BTreeMap::new();
@@ -13215,6 +13332,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 });
                 sources.insert(
                     "assets/Assets/Prefabs/LateParent.prefab".into(),
@@ -13770,6 +13888,7 @@ mod tests {
                     main_name: Some("sfx_vorbis".into()),
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
@@ -13780,6 +13899,7 @@ mod tests {
                     main_name: Some("sfx_pcm".into()),
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ];
             let mut sources = BTreeMap::new();
@@ -13814,12 +13934,32 @@ mod tests {
         // Control: Android PCM override stays untouched as .wav.
         assert_eq!(idx1[1].pack_path, "assets/Assets/Audio/sfx_pcm.wav");
         assert_eq!(src1["assets/Assets/Audio/sfx_pcm.wav"], pcm_wav);
+        // PackedAudioMeta must be populated for both Vorbis-transcoded and PCM-overridden clips.
+        let vorbis_meta = idx1[0]
+            .audio
+            .as_ref()
+            .expect("Vorbis clip must serialize PackedAudioMeta");
+        assert_eq!(vorbis_meta.channels, 1);
+        assert_eq!(vorbis_meta.frequency, 44_100);
+        assert_eq!(vorbis_meta.load_type, 0);
+        assert_eq!(vorbis_meta.compression_format, 1);
+        assert!(vorbis_meta.frames > 0);
+        let pcm_meta = idx1[1]
+            .audio
+            .as_ref()
+            .expect("PCM clip must serialize PackedAudioMeta");
+        assert_eq!(pcm_meta.channels, 1);
+        assert_eq!(pcm_meta.frequency, 44_100);
+        assert_eq!(pcm_meta.compression_format, 0);
+        assert_eq!(pcm_meta.frames, vorbis_meta.frames);
 
-        // Second run must hit cache and produce the exact same cached file.
+        // Second run must hit cache and produce the exact same cached file and PackedAudioMeta.
         let mtime1 = android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap());
         let (_packed2, idx2, src2) = run();
         assert_eq!(idx2[0].pack_path, "assets/Assets/Audio/sfx_vorbis.wav.ogg");
         assert_eq!(src2["assets/Assets/Audio/sfx_vorbis.wav.ogg"], *ogg_path);
+        assert_eq!(idx2[0].audio.as_ref(), Some(vorbis_meta));
+        assert_eq!(idx2[1].audio.as_ref(), Some(pcm_meta));
         assert_eq!(
             android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap()),
             mtime1
@@ -13911,6 +14051,7 @@ mod tests {
                 main_name: Some("bgm_high".into()),
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "22222222222222222222222222222222".into(),
@@ -13921,6 +14062,7 @@ mod tests {
                 main_name: Some("sfx_small".into()),
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "33333333333333333333333333333333".into(),
@@ -13931,6 +14073,7 @@ mod tests {
                 main_name: Some("bgm_pcm".into()),
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
         let mut sources = BTreeMap::new();
@@ -14189,6 +14332,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             }];
             let mut sources = BTreeMap::new();
             sources.insert("scenes/0.unity".into(), scene_path.clone());
@@ -14481,6 +14625,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: parse_packed_texture_meta(src, lighting),
+                audio: None,
             });
         }
 
@@ -15022,6 +15167,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "20202020202020202020202020202002".into(),
@@ -15032,6 +15178,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
         let mut sources = BTreeMap::new();
@@ -15419,6 +15566,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
         }
 
@@ -15666,6 +15814,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
         }
 
@@ -16059,6 +16208,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 });
             }
             let project = Project::open_with_options(
@@ -16456,6 +16606,7 @@ mod tests {
                 main_name: None,
                 shader_name: Some("Custom/Named".into()),
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "40404040404040404040404040404002".into(),
@@ -16466,6 +16617,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "40404040404040404040404040404003".into(),
@@ -16476,6 +16628,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
         let mut fallback_sources = BTreeMap::new();
@@ -16690,6 +16843,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "30303030303030303030303030303030".into(),
@@ -16700,6 +16854,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
         let mut staged_sources = BTreeMap::new();
@@ -17054,6 +17209,7 @@ mod tests {
                 sprites: Vec::new(),
                 secondary_textures: Vec::new(),
             }),
+            audio: None,
         };
 
         let run_once = || -> (Vec<PackedAssetEntry>, BTreeMap<String, PathBuf>) {
@@ -17672,6 +17828,7 @@ mod tests {
                 main_name: None,
                 shader_name: None,
                 texture: parse_packed_texture_meta(src, lighting),
+                audio: None,
             });
         }
 
@@ -17887,6 +18044,7 @@ LightingDataAsset:\n\
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: "22222222222222222222222222222222".into(),
@@ -17897,6 +18055,7 @@ LightingDataAsset:\n\
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
                 PackedAssetEntry {
                     guid: "33333333333333333333333333333333".into(),
@@ -17907,6 +18066,7 @@ LightingDataAsset:\n\
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 },
             ];
             let mut staged = BTreeMap::new();
@@ -18069,6 +18229,7 @@ LightingDataAsset:\n\
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
             PackedAssetEntry {
                 guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
@@ -18079,6 +18240,7 @@ LightingDataAsset:\n\
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             },
         ];
         let mut staged = BTreeMap::new();
@@ -18119,6 +18281,21 @@ LightingDataAsset:\n\
             pack_android_udoc_archive_cached(&cache_dir, &udoc_sources).unwrap();
         assert_eq!(stats.entry_count, 2);
         let pack_reader = unbound_bundle::udocpack::UdocPackReader::open_file(&pack_path).unwrap();
+        assert!(
+            pack_reader.chunk_count() > 0,
+            "mobile docs.udocpack should contain at least one chunk"
+        );
+        for chunk_idx in 0..pack_reader.chunk_count() {
+            let codec = pack_reader.chunk_codec(chunk_idx).unwrap();
+            assert!(
+                matches!(
+                    codec,
+                    unbound_bundle::udocpack::ChunkCodec::Lz4
+                        | unbound_bundle::udocpack::ChunkCodec::Raw
+                ),
+                "mobile docs.udocpack chunk {chunk_idx} must use LZ4 (or Raw for tiny chunks), got {codec:?}"
+            );
+        }
         let scene_bytes = pack_reader
             .read_entry("scenes/0.unity.udoc")
             .unwrap()
@@ -18135,6 +18312,9 @@ LightingDataAsset:\n\
             unbound_scene::decode_documents(&prefab_bytes).unwrap()[0].file_id,
             200
         );
+        let counters = pack_reader.counters();
+        assert_eq!(counters.reads, 2);
+        assert!(counters.bytes_decompressed > 0);
 
         let ulgd_bytes =
             fs::read(&loose_sources["assets/Assets/Scenes/RoomTurned/LightingData.asset"]).unwrap();
@@ -18454,6 +18634,7 @@ LightingDataAsset:\n\
                     main_name: None,
                     shader_name: None,
                     texture: parse_packed_texture_meta(path, lighting),
+                    audio: None,
                 });
             }
             compress_android_textures_incremental(

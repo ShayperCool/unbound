@@ -475,7 +475,20 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
         if request == "sync" {
             unbound_graphics::stage_profile::sync_burst_watermark();
         }
-        return Some(Ok(unbound_graphics::stage_profile::format_rpc_counters()));
+        let mut s = unbound_graphics::stage_profile::format_rpc_counters();
+        let uc = crate::managed_host::current_udoc_pack_counters();
+        use std::fmt::Write as _;
+        let _ = write!(
+            s,
+            " udoc_reads={} udoc_hits={} udoc_misses={} udoc_uncached={} udoc_decompress_us={} udoc_bytes={}",
+            uc.reads,
+            uc.cache_hits,
+            uc.cache_misses,
+            uc.uncached_range_reads,
+            uc.decompress_us,
+            uc.bytes_decompressed,
+        );
+        return Some(Ok(s));
     }
     if method == "shader-list" {
         let names = precompiled_shader_names();

@@ -392,6 +392,79 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void AudioClipLoadInBackgroundPollsReadinessWithoutBlockingMainThread()
+        {
+            var pcm = new float[2048];
+            Array.Fill(pcm, 0.25f);
+            m_Audio.Assets["bg-async"] = (new AudioClipInfo
+            {
+                Frames = 2048,
+                Channels = 1,
+                Frequency = 48_000,
+                LoadType = (int)AudioClipLoadType.DecompressOnLoad,
+                Preload = 0,
+                LoadInBackground = 1,
+            }, pcm);
+
+            bool ready = false;
+            m_Audio.IsClipDataReadyOverride = _ => ready;
+            try
+            {
+                var clip = AudioClip.FromImport("bg-async", "BgAsyncClip");
+                m_Objects.Add(clip);
+                int loadCallsBefore = m_Audio.LoadClipDataCalls;
+                int prefetchCallsBefore = m_Audio.PrefetchCalls;
+
+                Assert.True(clip.LoadAudioData());
+                Assert.Equal(AudioDataLoadState.Loading, clip.loadState);
+                Assert.Equal(prefetchCallsBefore + 1, m_Audio.PrefetchCalls);
+                Assert.Equal(loadCallsBefore, m_Audio.LoadClipDataCalls);
+
+                // While background decode is still in flight, AudioSystem.Update() must NOT
+                // block on LoadClipData or transition the clip to Loaded prematurely.
+                AudioSystem.Update();
+                AudioSystem.Update();
+                Assert.Equal(AudioDataLoadState.Loading, clip.loadState);
+                Assert.Equal(loadCallsBefore, m_Audio.LoadClipDataCalls);
+                Assert.Equal(0L, m_Audio.ClipSampleBytes(clip.m_Handle));
+
+                // Control: once native reports ready == true, the next Update() completes the load.
+                ready = true;
+                AudioSystem.Update();
+                Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
+                Assert.Equal(loadCallsBefore + 1, m_Audio.LoadClipDataCalls);
+                Assert.Equal((long)pcm.Length * sizeof(float), m_Audio.ClipSampleBytes(clip.m_Handle));
+            }
+            finally
+            {
+                m_Audio.IsClipDataReadyOverride = null;
+            }
+        }
+
+        [Fact]
+        public void NativeAudioBackendIsClipDataReadyParsesNativeRpcReply()
+        {
+            var prevOverride = Native.CallOverride;
+            try
+            {
+                var backend = new NativeAudioBackend();
+                Native.CallOverride = (method, _) => method == "audio-clip-ready" ? "{\"ready\":false}" : "{}";
+                Assert.False(backend.IsClipDataReady(42));
+
+                Native.CallOverride = (method, _) => method == "audio-clip-ready" ? "{\"ready\":true}" : "{}";
+                Assert.True(backend.IsClipDataReady(42));
+
+                // Backwards-compatibility control: empty or missing field defaults to ready.
+                Native.CallOverride = (_, _) => "";
+                Assert.True(backend.IsClipDataReady(42));
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+            }
+        }
+
+        [Fact]
         public void StreamCompletionQueuedBeforeAudioSystemUpdateStillUnloadsPcm()
         {
             var cfg = AudioSettings.GetConfiguration();

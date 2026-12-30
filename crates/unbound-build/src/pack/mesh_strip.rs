@@ -1595,6 +1595,7 @@ PrefabInstance:
                 main_name: None,
                 shader_name: None,
                 texture: None,
+                audio: None,
             });
             staged_sources.insert(
                 "assets/Assets/Prefabs/Prop.prefab".to_string(),
@@ -1612,6 +1613,7 @@ PrefabInstance:
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 });
                 staged_sources.insert(pack_path, root.join(rel));
             }

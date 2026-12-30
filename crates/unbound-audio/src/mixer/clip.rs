@@ -579,6 +579,51 @@ impl ClipStore {
         (true, None)
     }
 
+    pub fn is_clip_compressed(&self, handle: u64) -> bool {
+        self.clip_compressed.contains_key(&handle)
+    }
+
+    /// Replaces a compressed clip backing with full resident PCM (used when a long
+    /// `DecompressOnLoad` clip started fast compressed playback and managed code subsequently
+    /// invokes `GetData`/`SetData`). Returns `(installed_or_resident, displaced)` so displaced
+    /// buffers are dropped outside the `ClipStore` write lock.
+    pub fn replace_clip_compressed_with_pcm(
+        &mut self,
+        handle: u64,
+        pcm: PreparedClipPcm,
+    ) -> (bool, Option<UnloadedClipData>) {
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return (false, Some(UnloadedClipData::Pcm(pcm)));
+        };
+        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
+        if !clip.samples.is_empty() || has_pcm16 {
+            return (true, Some(UnloadedClipData::Pcm(pcm)));
+        }
+        let displaced = self
+            .clip_compressed
+            .remove(&handle)
+            .map(UnloadedClipData::Compressed);
+        let channels = clip.channels.max(1);
+        match pcm {
+            PreparedClipPcm::Empty => {
+                clip.frames = 0;
+                clip.samples = Vec::new();
+                self.clip_pcm16.remove(&handle);
+            }
+            PreparedClipPcm::F32(samples) => {
+                clip.frames = samples.len() / channels;
+                self.clip_pcm16.remove(&handle);
+                clip.samples = samples;
+            }
+            PreparedClipPcm::I16(samples) => {
+                clip.frames = samples.len() / channels;
+                clip.samples = Vec::new();
+                self.clip_pcm16.insert(handle, samples);
+            }
+        }
+        (true, displaced)
+    }
+
     pub fn unload_clip_samples_unchecked(
         &mut self,
         handle: u64,

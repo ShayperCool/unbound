@@ -2233,6 +2233,7 @@ impl StandalonePack {
             "texture-source" => Some(self.rpc_texture_source(request)),
             "texture-layers" => Some(self.rpc_texture_layers(request)),
             "audio-prefetch-clip" => Some(self.rpc_audio_prefetch_clip(state, request)),
+            "audio-clip-ready" => Some(self.rpc_audio_clip_ready(state, request)),
             "audio-unload-clip" => Some(self.rpc_audio_unload_clip(state, request)),
             "lighting-data" => Some(self.rpc_lighting_data(request)),
             "realtime-gi-load" => Some(Ok("null".to_string())),
@@ -2271,6 +2272,21 @@ impl StandalonePack {
             self.prefetch_audio_clip_data(r.handle, &guid, &state::state().audio, importer)
         };
         Ok(json!({ "ok": ok }).to_string())
+    }
+
+    fn rpc_audio_clip_ready(&self, state: &RuntimeState, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Req {
+            handle: u64,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let in_flight = self
+            .audio_prefetch_state
+            .lock()
+            .ok()
+            .is_some_and(|st| st.inflight.contains(&r.handle));
+        let ready = !in_flight || state.audio.clip_backing_if_unloaded(r.handle).is_none();
+        Ok(json!({ "ready": ready }).to_string())
     }
 
     fn rpc_audio_unload_clip(&self, state: &RuntimeState, request: &str) -> Result<String> {

@@ -141,6 +141,8 @@ fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
+pub use unbound_bundle::audio_meta::PackedAudioMeta;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackedAssetEntry {
     pub guid: String,
@@ -160,6 +162,10 @@ pub struct PackedAssetEntry {
     /// Optional pre-parsed `TextureImporter` metadata & sprites for `"texture"` assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<PackedTextureMeta>,
+    /// Optional build-time `AudioImporter` metadata for `"audio"` assets so runtime imports do not
+    /// open or probe audio files on the main thread and honor Unity load/compression settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<PackedAudioMeta>,
 }
 
 /// Compact `TextureImporter` settings packed into `manifest.json` so Android does not need to
@@ -272,7 +278,7 @@ pub struct PackedScriptEntry {
 impl Default for AndroidPackManifest {
     fn default() -> Self {
         Self {
-            format_version: 4,
+            format_version: 5,
             build_id: String::new(),
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
@@ -690,7 +696,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&fixed).unwrap();
         let parsed = AndroidPackManifest::from_json_bytes(&bytes).unwrap();
-        assert_eq!(parsed.format_version, 4);
+        assert_eq!(parsed.format_version, 5);
         assert_eq!(parsed.resolution_scaling_mode, 1);
         assert_eq!(parsed.target_pixel_density, 320.0);
         assert_eq!(parsed.resolution_scaling_fixed_dpi_factor, 0.85);
@@ -728,6 +734,7 @@ mod tests {
                     main_name: None,
                     shader_name: None,
                     texture: None,
+                    audio: None,
                 })
                 .collect(),
             shader_headers: BTreeMap::from([(

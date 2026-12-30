@@ -824,6 +824,7 @@ Transform:\n\
             main_name: None,
             shader_name: None,
             texture: None,
+            audio: None,
         },
         PackedAssetEntry {
             guid: "33333333333333333333333333333333".into(),
@@ -834,6 +835,7 @@ Transform:\n\
             main_name: None,
             shader_name: None,
             texture: None,
+            audio: None,
         },
     ];
     let mut staged_sources = BTreeMap::new();
@@ -1142,6 +1144,7 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
             } else {
                 None
             },
+            audio: None,
         });
     }
 
@@ -1375,6 +1378,7 @@ fn android_npot_sprites_and_splash_compress_to_utex_with_exact_sprite_meta_and_5
             main_name: None,
             shader_name: None,
             texture: parse_packed_texture_meta(src, lighting),
+            audio: None,
         });
     }
 

@@ -14,6 +14,7 @@ pub use unbound_mobile_runtime::audio::{
 pub fn register_platform_hooks() {
     shared_audio::set_platform_hooks(AudioPlatformHooks {
         resolve_project_clip: crate::managed_host::resolve_packed_asset_file_by_guid,
+        resolve_project_clip_meta: crate::managed_host::resolve_packed_audio_meta_by_guid,
         log_error: crate::android_log_error,
         platform_tag: "Android",
     });

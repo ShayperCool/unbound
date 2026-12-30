@@ -313,13 +313,16 @@ namespace UnityEngine
             return true;
         }
 
-        internal void CompleteBackgroundLoad()
+        internal bool CompleteBackgroundLoad()
         {
-            if (m_LoadState != AudioDataLoadState.Loading) return;
+            if (m_LoadState != AudioDataLoadState.Loading) return true;
+            if (m_PendingBackgroundHydrate && m_Handle != 0 && !AudioBackend.Current.IsClipDataReady(m_Handle))
+                return false;
             bool hydrate = m_PendingBackgroundHydrate;
             m_PendingBackgroundHydrate = false;
             SetLoadState(AudioDataLoadState.Loaded);
             if (hydrate) EnsureNativeSamplesLoaded();
+            return true;
         }
 
         public bool UnloadAudioData()

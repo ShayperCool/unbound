@@ -2,6 +2,7 @@
 //! asset containers shared between `unbound-assets` (desktop/host) and `unbound-android`.
 
 pub mod astc_hdr;
+pub mod audio_meta;
 pub mod bundle;
 pub mod font_features;
 pub mod font_wire;

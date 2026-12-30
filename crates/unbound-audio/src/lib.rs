@@ -1757,6 +1757,24 @@ impl Engine {
             .set_clip_compressed(handle, source)
     }
 
+    pub fn is_clip_compressed(&self, handle: u64) -> bool {
+        self.clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_clip_compressed(handle)
+    }
+
+    pub fn replace_clip_compressed_with_pcm(
+        &self,
+        handle: u64,
+        pcm: PreparedClipPcm,
+    ) -> (bool, Option<UnloadedClipData>) {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_clip_compressed_with_pcm(handle, pcm)
+    }
+
     pub fn unload_clip_samples(&self, handle: u64) -> (bool, Option<UnloadedClipData>) {
         if in_audio_callback() {
             return (false, None);

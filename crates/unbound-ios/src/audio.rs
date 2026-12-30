@@ -28,6 +28,7 @@ fn find_packed_audio_file(guid: &str) -> Option<PathBuf> {
 pub fn register_platform_hooks() {
     shared_audio::set_platform_hooks(AudioPlatformHooks {
         resolve_project_clip: find_packed_audio_file,
+        resolve_project_clip_meta: shared_audio::default_resolve_clip_meta,
         log_error: crate::ios_log_error,
         platform_tag: "iOS",
     });

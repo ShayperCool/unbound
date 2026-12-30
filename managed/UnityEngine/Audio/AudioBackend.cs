@@ -77,6 +77,8 @@ namespace Unbound.Runtime
         internal virtual bool LoadClipData(ulong handle) => true;
         /// <summary>Starts non-blocking background decoding for a <c>loadInBackground</c> clip.</summary>
         internal virtual void PrefetchClipData(ulong handle) { }
+        /// <summary>Returns false only while a background decode for <paramref name="handle"/> is still in flight.</summary>
+        internal virtual bool IsClipDataReady(ulong handle) => true;
         /// <summary>Releases PCM samples for an unused imported clip; returns true if unloaded.</summary>
         internal virtual bool UnloadClipData(ulong handle) => true;
         /// <summary>A downloaded file of the Unity <c>AudioType</c> decoded into the clip; with
@@ -298,6 +300,22 @@ namespace Unbound.Runtime
             catch
             {
                 // Non-fatal: CompleteBackgroundLoad will fall back to synchronous LoadClipData.
+            }
+        }
+
+        internal override bool IsClipDataReady(ulong handle)
+        {
+            if (handle == 0 || (!Native.IsReady && Native.CallOverride == null)) return true;
+            try
+            {
+                var json = Native.Call("audio-clip-ready", "{\"handle\":" + handle + "}");
+                if (string.IsNullOrEmpty(json)) return true;
+                using var doc = JsonDocument.Parse(json);
+                return !doc.RootElement.TryGetProperty("ready", out var ready) || ready.GetBoolean();
+            }
+            catch
+            {
+                return true;
             }
         }
 
@@ -882,8 +900,18 @@ namespace Unbound.Runtime
             return false;
         }
 
+        internal Func<ulong, bool> IsClipDataReadyOverride;
+        internal int PrefetchCalls;
+        internal int LoadClipDataCalls;
+
+        internal override void PrefetchClipData(ulong handle) => PrefetchCalls++;
+
+        internal override bool IsClipDataReady(ulong handle) =>
+            IsClipDataReadyOverride == null || IsClipDataReadyOverride(handle);
+
         internal override bool LoadClipData(ulong handle)
         {
+            LoadClipDataCalls++;
             if (!m_Clips.TryGetValue(handle, out var clip)) return false;
             if (clip.Stream || clip.SamplesLoaded || clip.Frames <= 0 || clip.BackingGuid == null) return true;
             if (!Assets.TryGetValue(clip.BackingGuid, out var asset)) return false;

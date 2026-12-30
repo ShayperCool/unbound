@@ -68,9 +68,11 @@ default = ["full"]
 bundle = []
 fsb5 = []
 sprite-mesh = []
+audio-stream = ["dep:symphonia"]
 full = [
     "fsb5",
     "sprite-mesh",
+    "audio-stream",
     "dep:blake3",
     "dep:unbound-source-identity",
     "dep:tracing",

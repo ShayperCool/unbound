@@ -17,6 +17,8 @@
 pub mod audio;
 #[cfg(feature = "full")]
 pub mod audio_download;
+#[cfg(any(feature = "full", feature = "audio-stream"))]
+pub mod audio_stream;
 #[cfg(feature = "full")]
 pub mod builtin_shaders;
 pub use unbound_bundle::bundle;

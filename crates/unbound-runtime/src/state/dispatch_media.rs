@@ -896,6 +896,7 @@ pub(super) fn dispatch_media(s: &RuntimeState, method: &str, request: &str) -> R
             Ok(json!({ "ok": ok }).to_string())
         }
         "audio-prefetch-clip" => Ok(json!({ "ok": true }).to_string()),
+        "audio-clip-ready" => Ok(json!({ "ready": true }).to_string()),
         "audio-unload-clip" => {
             #[derive(Deserialize)]
             struct Request {
