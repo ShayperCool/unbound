@@ -251,7 +251,6 @@ static class SourceGenerators
     static readonly object s_CacheLock = new();
     static readonly object s_EntryLock = new();
     static readonly Dictionary<string, CachedGeneratorContext> s_BySnapshotHash = new(StringComparer.Ordinal);
-    static readonly List<WeakReference> s_SupersededContexts = new();
     static int s_TotalContextLoads;
 
     /// <summary>Diagnostic counter of isolated collectible generator load contexts created in this process.</summary>
@@ -279,20 +278,6 @@ static class SourceGenerators
         }
     }
 
-    /// <summary>Returns weak references to contexts that have been superseded and scheduled for
-    /// unload since the last call to <see cref="ClearSupersededWeakReferences"/>.</summary>
-    internal static WeakReference[] SnapshotSupersededWeakReferences()
-    {
-        lock (s_CacheLock)
-            return s_SupersededContexts.ToArray();
-    }
-
-    internal static void ClearSupersededWeakReferences()
-    {
-        lock (s_CacheLock)
-            s_SupersededContexts.Clear();
-    }
-
     /// <summary>Evicts and initiates unload on every cached generator context (used in tests or
     /// shutdown to reclaim collectible generator contexts).</summary>
     internal static void UnloadAll()
@@ -304,7 +289,6 @@ static class SourceGenerators
             foreach (var entry in s_BySnapshotHash.Values)
             {
                 entry.PendingUnload = true;
-                s_SupersededContexts.Add(new WeakReference(entry.Context, trackResurrection: true));
                 if (entry.ActiveUsers == 0)
                     toUnload.Add(entry.Context);
             }
@@ -392,13 +376,17 @@ static class SourceGenerators
         IEnumerable<string> paths,
         ConcurrentDictionary<string, CapturedAnalyzerFile?>? batchMemo = null)
     {
-        var requested = new List<string>();
-        var seenRequested = new HashSet<string>(StringComparer.Ordinal);
+        var requested = new List<(string Raw, string FullPath)>();
+        var seenFullPaths = new HashSet<string>(
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         foreach (var raw in paths)
         {
-            if (string.IsNullOrEmpty(raw) || !seenRequested.Add(raw))
+            if (string.IsNullOrEmpty(raw))
                 continue;
-            requested.Add(raw);
+            var fullPath = Path.GetFullPath(raw);
+            if (!seenFullPaths.Add(fullPath))
+                continue;
+            requested.Add((raw, fullPath));
         }
         if (requested.Count == 0)
             return GeneratorSnapshot.Empty;
@@ -417,9 +405,8 @@ static class SourceGenerators
                 primaryDirs.Add(dir);
         }
 
-        foreach (var raw in requested)
+        foreach (var (raw, fullPath) in requested)
         {
-            var fullPath = Path.GetFullPath(raw);
             var captured = ReadAnalyzerFile(fullPath, batchMemo);
             if (captured == null)
             {
@@ -436,11 +423,8 @@ static class SourceGenerators
                 continue;
             }
 
-            if (entriesByFullPath.TryGetValue(captured.FullPath, out var already))
-            {
-                primaryEntries.Add(already);
+            if (entriesByFullPath.ContainsKey(captured.FullPath))
                 continue;
-            }
 
             var entry = new GeneratorSnapshotEntry
             {
@@ -585,7 +569,8 @@ static class SourceGenerators
         var fallbackName = Path.GetFileNameWithoutExtension(fullPath);
         try
         {
-            using var peReader = new PEReader(ImmutableArray.Create(bytes));
+            using var peStream = new MemoryStream(bytes, writable: false);
+            using var peReader = new PEReader(peStream);
             if (!peReader.HasMetadata)
                 return (fallbackName, ImmutableArray<string>.Empty);
             var reader = peReader.GetMetadataReader();
@@ -627,75 +612,81 @@ static class SourceGenerators
         {
             toUnload = EvictSupersededLocked(snapshot);
             if (s_BySnapshotHash.TryGetValue(snapshot.SnapshotHash, out existing))
-            {
                 existing.ActiveUsers++;
-                ReleaseUnloads(toUnload);
-                return new GeneratorLease(existing, snapshot);
-            }
         }
         ReleaseUnloads(toUnload);
+        if (existing != null)
+            return new GeneratorLease(existing, snapshot);
 
         // Load under s_EntryLock because Unity's source generators inspect Assembly.GetEntryAssembly()
         // once inside their static constructors, which is process-global state.
+        CachedGeneratorContext acquired;
         lock (s_EntryLock)
         {
             lock (s_CacheLock)
             {
                 toUnload = EvictSupersededLocked(snapshot);
                 if (s_BySnapshotHash.TryGetValue(snapshot.SnapshotHash, out existing))
-                {
                     existing.ActiveUsers++;
-                    ReleaseUnloads(toUnload);
-                    return new GeneratorLease(existing, snapshot);
+            }
+            if (existing != null)
+            {
+                acquired = existing;
+            }
+            else
+            {
+                ReleaseUnloads(toUnload);
+                toUnload = null;
+
+                var context = new GeneratorLoadContext(snapshot);
+                ImmutableArray<ISourceGenerator> generators;
+                try
+                {
+                    generators = LoadGeneratorsIntoContext(snapshot, context);
+                }
+                catch
+                {
+                    context.BeginUnload();
+                    throw;
+                }
+
+                var pathHashes = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
+                foreach (var entry in snapshot.Entries)
+                {
+                    if (entry.Exists)
+                        pathHashes[entry.FullPath] = entry.ContentHash;
+                }
+
+                var created = new CachedGeneratorContext
+                {
+                    SnapshotHash = snapshot.SnapshotHash,
+                    PathHashes = pathHashes.ToImmutable(),
+                    Context = context,
+                    Generators = generators,
+                    ActiveUsers = 1,
+                };
+
+                lock (s_CacheLock)
+                {
+                    toUnload = EvictSupersededLocked(snapshot);
+                    if (s_BySnapshotHash.TryGetValue(snapshot.SnapshotHash, out existing))
+                    {
+                        existing.ActiveUsers++;
+                        toUnload ??= new List<GeneratorLoadContext>();
+                        toUnload.Add(context);
+                        acquired = existing;
+                    }
+                    else
+                    {
+                        s_BySnapshotHash[snapshot.SnapshotHash] = created;
+                        Interlocked.Increment(ref s_TotalContextLoads);
+                        acquired = created;
+                    }
                 }
             }
-            ReleaseUnloads(toUnload);
-
-            var context = new GeneratorLoadContext(snapshot);
-            ImmutableArray<ISourceGenerator> generators;
-            try
-            {
-                generators = LoadGeneratorsIntoContext(snapshot, context);
-            }
-            catch
-            {
-                context.BeginUnload();
-                throw;
-            }
-
-            var pathHashes = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.Ordinal);
-            foreach (var entry in snapshot.Entries)
-            {
-                if (entry.Exists)
-                    pathHashes[entry.FullPath] = entry.ContentHash;
-            }
-
-            var created = new CachedGeneratorContext
-            {
-                SnapshotHash = snapshot.SnapshotHash,
-                PathHashes = pathHashes.ToImmutable(),
-                Context = context,
-                Generators = generators,
-                ActiveUsers = 1,
-            };
-
-            lock (s_CacheLock)
-            {
-                toUnload = EvictSupersededLocked(snapshot);
-                if (s_BySnapshotHash.TryGetValue(snapshot.SnapshotHash, out existing))
-                {
-                    existing.ActiveUsers++;
-                    toUnload ??= new List<GeneratorLoadContext>();
-                    toUnload.Add(context);
-                    ReleaseUnloads(toUnload);
-                    return new GeneratorLease(existing, snapshot);
-                }
-                s_BySnapshotHash[snapshot.SnapshotHash] = created;
-                Interlocked.Increment(ref s_TotalContextLoads);
-            }
-            ReleaseUnloads(toUnload);
-            return new GeneratorLease(created, snapshot);
         }
+        ReleaseUnloads(toUnload);
+        return new GeneratorLease(acquired, snapshot);
     }
 
     static List<GeneratorLoadContext>? EvictSupersededLocked(GeneratorSnapshot snapshot)
@@ -735,7 +726,6 @@ static class SourceGenerators
             if (s_BySnapshotHash.Remove(key, out var entry))
             {
                 entry.PendingUnload = true;
-                s_SupersededContexts.Add(new WeakReference(entry.Context, trackResurrection: true));
                 if (entry.ActiveUsers == 0)
                     toUnload.Add(entry.Context);
             }
@@ -863,6 +853,8 @@ static class SourceGenerators
 
         internal GeneratorSnapshot Snapshot { get; }
         internal string SnapshotHash => Snapshot.SnapshotHash;
+        internal int ContextId =>
+            (_entry ?? throw new ObjectDisposedException(nameof(GeneratorLease))).Context.ContextId;
         internal ImmutableArray<ISourceGenerator> Generators =>
             (_entry ?? throw new ObjectDisposedException(nameof(GeneratorLease))).Generators;
 
@@ -955,9 +947,17 @@ static class SourceGenerators
         readonly object _loadLock = new();
         volatile bool _unloading;
 
+        internal int ContextId { get; }
+
         internal GeneratorLoadContext(GeneratorSnapshot snapshot)
-            : base($"SourceGenerator context {Interlocked.Increment(ref s_NextId)}", isCollectible: true)
+            : this(snapshot, Interlocked.Increment(ref s_NextId))
         {
+        }
+
+        GeneratorLoadContext(GeneratorSnapshot snapshot, int contextId)
+            : base($"SourceGenerator context {contextId}", isCollectible: true)
+        {
+            ContextId = contextId;
             foreach (var entry in snapshot.Entries)
             {
                 if (!entry.Exists || entry.Bytes == null)

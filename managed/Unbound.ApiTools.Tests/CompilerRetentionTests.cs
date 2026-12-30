@@ -414,8 +414,7 @@ public class CompilerRetentionTests
             var h2 = nextCompile.GetHash(src);
             Assert.NotEqual(h1, h2);
 
-            // Control: once the file is aged > 2 seconds before the cache open time and re-saved,
-            // a subsequent load trusts the stamp without rehashing.
+            // Control: after the edit is saved, a fresh cache load reads the updated digest cleanly.
             nextCompile.SaveIfDirty();
             var settled = FileHashCache.Load(cacheDir);
             Assert.Equal(h2, settled.GetHash(src));
@@ -764,6 +763,49 @@ public class CompilerRetentionTests
             Assert.Equal("cached", rAfterInvalidate.Assemblies[0].Status);
             Assert.Equal(3, InvokeIntMethod(rAfterInvalidate.Assemblies[0].Dll!, "ValueHolder", "Get"));
             Assert.Equal(hBefore, FileHashCache.Load(cacheDir).GetHash(src));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SourceGeneratorNonCanonicalDuplicatePathsAndUnloadAllRefreshDriver()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var genDll = Path.Combine(root, "Analyzers", "DedupGen.dll");
+            var nonCanonicalGenDll = Path.Combine(root, "Analyzers", ".", "DedupGen.dll");
+            var srcPath = Path.Combine(root, "Consumer.cs");
+            File.WriteAllText(srcPath, "public static class Consumer { public static int Read() => GeneratedConstant.Value; }");
+            EmitAssembly("DedupGen", ConstantGeneratorSource(7), genDll);
+
+            // Listing the same generator twice under non-canonical equivalent paths must deduplicate
+            // cleanly rather than loading two instances and failing with CS8785.
+            var req = MakeGeneratorCompileRequest(root, cacheDir, srcPath, genDll);
+            req.Analyzers.Add(nonCanonicalGenDll);
+
+            var service = new CompilerService();
+            var r1 = service.Compile(req);
+            Assert.Equal(0, r1.Failed);
+            Assert.Equal(7, InvokeIntMethod(r1.Assemblies[0].Dll!, "Consumer", "Read"));
+
+            // Populate warm state.Generators via CurrentCompilation, then unload all generator
+            // contexts so the next compile/CurrentCompilation must NOT reuse a driver bound to an
+            // unloaded GeneratorLoadContext.
+            var (warmComp, _) = service.CurrentCompilation(req.Assemblies[0], req);
+            Assert.NotNull(warmComp);
+            SourceGenerators.UnloadAll();
+
+            // Edit source to force re-running WithGenerators on the same AssemblyState with a new
+            // GeneratorLoadContext for the same SnapshotHash.
+            File.WriteAllText(srcPath, "public static class Consumer { public static int Read() => GeneratedConstant.Value + 1; }");
+            var r2 = service.Compile(req);
+            Assert.Equal(0, r2.Failed);
+            Assert.Equal(8, InvokeIntMethod(r2.Assemblies[0].Dll!, "Consumer", "Read"));
         }
         finally
         {

@@ -35,7 +35,8 @@ internal sealed class FileHashCache
     long _recordedAtTicks;
     readonly ConcurrentDictionary<string, (long Ticks, long Length, string Hash)> _hashes =
         new(StringComparer.Ordinal);
-    readonly ConcurrentDictionary<(string Key, long Ticks, long Length), string> _sessionHashes = new();
+    readonly ConcurrentDictionary<string, (long Ticks, long Length, string Hash)> _sessionHashes =
+        new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, string> _identities = new(StringComparer.Ordinal);
     volatile bool _dirty;
 
@@ -218,15 +219,19 @@ internal sealed class FileHashCache
         readBytes = null;
         if (ticks != 0)
         {
-            if (_sessionHashes.TryGetValue((cacheKey, ticks, length), out var sessionHash))
-                return sessionHash;
+            if (_sessionHashes.TryGetValue(cacheKey, out var sessionEntry)
+                && sessionEntry.Ticks == ticks
+                && sessionEntry.Length == length)
+            {
+                return sessionEntry.Hash;
+            }
             if (IsImmutableArtifact(cacheKey)
                 && _hashes.TryGetValue(cacheKey, out var cached)
                 && cached.Ticks == ticks
                 && cached.Length == length
                 && IsStampSafe(cached.Ticks))
             {
-                _sessionHashes[(cacheKey, ticks, length)] = cached.Hash;
+                _sessionHashes[cacheKey] = (ticks, length, cached.Hash);
                 return cached.Hash;
             }
         }
@@ -235,7 +240,7 @@ internal sealed class FileHashCache
         string hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (ticks != 0)
         {
-            _sessionHashes[(cacheKey, ticks, length)] = hash;
+            _sessionHashes[cacheKey] = (ticks, length, hash);
             if (_hashes.TryGetValue(cacheKey, out var existing))
             {
                 bool sameEntry = existing.Ticks == ticks
@@ -263,6 +268,7 @@ internal sealed class FileHashCache
     {
         if (string.IsNullOrEmpty(path)) return;
         _identities.TryRemove(path, out _);
+        _sessionHashes.TryRemove(path, out _);
         string resolved;
         try
         {
@@ -272,14 +278,10 @@ internal sealed class FileHashCache
         {
             resolved = Path.GetFullPath(path);
         }
-        _identities.TryRemove(resolved, out _);
-        foreach (var key in _sessionHashes.Keys)
+        if (!string.Equals(resolved, path, StringComparison.Ordinal))
         {
-            if (string.Equals(key.Key, path, StringComparison.Ordinal)
-                || string.Equals(key.Key, resolved, StringComparison.Ordinal))
-            {
-                _sessionHashes.TryRemove(key, out _);
-            }
+            _identities.TryRemove(resolved, out _);
+            _sessionHashes.TryRemove(resolved, out _);
         }
         if (_hashes.TryRemove(path, out _))
             _dirty = true;
@@ -289,18 +291,26 @@ internal sealed class FileHashCache
 
     internal void RecordHash(string path, long ticks, long length, string hash)
     {
-        if (ticks == 0) return;
-        Invalidate(path);
-        _sessionHashes[(path, ticks, length)] = hash;
-        if (!_hashes.ContainsKey(path) && _hashes.Count >= MaxEntries) return;
-        if (_hashes.TryGetValue(path, out var existing)
-            && existing.Ticks == ticks
-            && existing.Length == length
-            && existing.Hash == hash
-            && (!IsImmutableArtifact(path) || IsStampSafe(existing.Ticks)))
-            return;
-        _hashes[path] = (ticks, length, hash);
-        _dirty = true;
+        if (ticks == 0 || string.IsNullOrEmpty(path)) return;
+        _identities.TryRemove(path, out _);
+        _sessionHashes[path] = (ticks, length, hash);
+        if (_hashes.TryGetValue(path, out var existing))
+        {
+            bool sameEntry = existing.Ticks == ticks
+                && existing.Length == length
+                && string.Equals(existing.Hash, hash, StringComparison.Ordinal);
+            bool needsStampCutoffRefresh = IsImmutableArtifact(path) && !IsStampSafe(existing.Ticks);
+            if (!sameEntry || needsStampCutoffRefresh)
+            {
+                _hashes[path] = (ticks, length, hash);
+                _dirty = true;
+            }
+        }
+        else if (_hashes.Count < MaxEntries)
+        {
+            _hashes[path] = (ticks, length, hash);
+            _dirty = true;
+        }
     }
 
     internal void SaveIfDirty()
