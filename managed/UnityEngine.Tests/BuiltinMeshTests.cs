@@ -50,5 +50,48 @@ namespace UnityEngine.Tests
             using (new BuiltinPathTable().Default(10202, "Cube.fbx", "Cube", 43))
                 Assert.NotNull(Resources.GetBuiltinResource<Mesh>("Cube.fbx"));
         }
+
+        [Fact]
+        public void CubeHasUnityNonOverlappingLightmapUv2AndPlaneQuadHaveNone()
+        {
+            var cube = BuiltinMeshes.Create("Cube");
+            Assert.Equal(24, cube.vertexCount);
+            Assert.Equal(36, cube.triangles.Length);
+            var uv2 = cube.uv2;
+            Assert.Equal(24, uv2.Length);
+
+            // Each of the 6 faces occupies its own non-overlapping lightmap chart in [0, 1]^2.
+            var t = cube.triangles;
+            var faceBounds = new (float MinU, float MaxU, float MinV, float MaxV)[6];
+            for (int f = 0; f < 6; f++)
+            {
+                float minU = float.PositiveInfinity, maxU = float.NegativeInfinity;
+                float minV = float.PositiveInfinity, maxV = float.NegativeInfinity;
+                for (int k = 0; k < 6; k++)
+                {
+                    var p = uv2[t[f * 6 + k]];
+                    Assert.InRange(p.x, 0f, 1f);
+                    Assert.InRange(p.y, 0f, 1f);
+                    if (p.x < minU) minU = p.x;
+                    if (p.x > maxU) maxU = p.x;
+                    if (p.y < minV) minV = p.y;
+                    if (p.y > maxV) maxV = p.y;
+                }
+                Assert.InRange(maxU - minU, 0.25f, 0.35f);
+                Assert.InRange(maxV - minV, 0.25f, 0.35f);
+                faceBounds[f] = (minU, maxU, minV, maxV);
+            }
+            for (int a = 0; a < 6; a++)
+            for (int b = a + 1; b < 6; b++)
+            {
+                bool separatedU = faceBounds[a].MaxU < faceBounds[b].MinU || faceBounds[b].MaxU < faceBounds[a].MinU;
+                bool separatedV = faceBounds[a].MaxV < faceBounds[b].MinV || faceBounds[b].MaxV < faceBounds[a].MinV;
+                Assert.True(separatedU || separatedV, $"Cube lightmap uv2 charts for faces {a} and {b} overlap");
+            }
+
+            // Unity 6000.0.71f1 Plane and Quad have no uv2 channel.
+            Assert.Empty(BuiltinMeshes.Create("Plane").uv2);
+            Assert.Empty(BuiltinMeshes.Create("Quad").uv2);
+        }
     }
 }

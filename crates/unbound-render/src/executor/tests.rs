@@ -4372,3 +4372,474 @@ Shader "Test/FixedDpiVertexColor" {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn builtin_cube_uv2_lightmap_samples_single_chart_without_smearing() {
+    let shader_src = r#"
+Shader "Test/LightmapUv2Sample" {
+    Properties {
+        _LightmapTex ("Lightmap", 2D) = "white" {}
+    }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _LightmapTex;
+            SamplerState sampler_LightmapTex;
+            struct appdata {
+                float4 vertex : POSITION;
+                float2 uv : TEXCOORD0;
+                float2 uv2 : TEXCOORD1;
+            };
+            struct v2f {
+                float4 pos : SV_POSITION;
+                float2 uv2 : TEXCOORD0;
+            };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv2 = v.uv2;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _LightmapTex.Sample(sampler_LightmapTex, i.uv2);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "builtin_cube_uv2_lightmap",
+        &[("LightmapUv2Sample.shader", shader_src)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    // Build a 60x60 lightmap atlas divided into a 3x2 grid of distinct solid colors.
+    // Unity's Cube +Y face uv2 occupies U in [0.0041..0.3097], V in [0.3472..0.6528]
+    // (column 0, row 1 -> pure green). Every other cell is a distinct non-green color.
+    let atlas_w = 60usize;
+    let atlas_h = 60usize;
+    let cell_colors: [[u8; 4]; 6] = [
+        [255, 0, 0, 255],   // col 0, row 0 (V < 0.333)
+        [0, 0, 255, 255],   // col 1, row 0
+        [255, 255, 0, 255], // col 2, row 0
+        [0, 255, 0, 255],   // col 0, row 1 (U in [0..0.333], V in [0.333..0.667]) -> +Y chart
+        [255, 0, 255, 255], // col 1, row 1
+        [0, 255, 255, 255], // col 2, row 1
+    ];
+    let mut atlas_rgba = vec![0u8; atlas_w * atlas_h * 4];
+    for y in 0..atlas_h {
+        let row = if y < 20 {
+            0
+        } else if y < 40 {
+            1
+        } else {
+            0
+        };
+        for x in 0..atlas_w {
+            let col = (x / 20).min(2);
+            let idx = (y * atlas_w + x) * 4;
+            atlas_rgba[idx..idx + 4].copy_from_slice(&cell_colors[row * 3 + col]);
+        }
+    }
+    renderer.apply(Upload::UploadTexture(
+        10,
+        owned::Texture {
+            width: atlas_w as i32,
+            height: atlas_h as i32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            filter_mode: 0,
+            data: atlas_rgba,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 64,
+            height: 64,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    let make_face_mesh = |uv2: Vec<crate::protocol::Vector4>| owned::Mesh {
+        positions: vec![
+            crate::protocol::Vector3 {
+                x: -1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: 1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: -1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+        normals: vec![],
+        tangents: vec![],
+        colors: vec![],
+        uv: [
+            vec![
+                crate::protocol::Vector4 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                crate::protocol::Vector4 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                crate::protocol::Vector4 {
+                    x: 1.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+                crate::protocol::Vector4 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                    w: 0.0,
+                },
+            ],
+            uv2,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![crate::protocol::SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            base_vertex: 0,
+            topology: 0,
+        }],
+    };
+
+    // Mesh 1: Unity Cube +Y face uv2 chart.
+    let cube_top_uv2 = vec![
+        crate::protocol::Vector4 {
+            x: 0.0040557664,
+            y: 0.34716424,
+            z: 0.0,
+            w: 0.0,
+        },
+        crate::protocol::Vector4 {
+            x: 0.3097273,
+            y: 0.34716424,
+            z: 0.0,
+            w: 0.0,
+        },
+        crate::protocol::Vector4 {
+            x: 0.3097273,
+            y: 0.65283585,
+            z: 0.0,
+            w: 0.0,
+        },
+        crate::protocol::Vector4 {
+            x: 0.0040557664,
+            y: 0.65283585,
+            z: 0.0,
+            w: 0.0,
+        },
+    ];
+    renderer.apply(Upload::UploadMesh(1, make_face_mesh(cube_top_uv2)));
+    // Mesh 2 (control): missing uv2 causes TEXCOORD1 to alias uv0 [0..1]^2 across all charts.
+    renderer.apply(Upload::UploadMesh(2, make_face_mesh(vec![])));
+
+    let mut mat = owned::Material {
+        shader: "Test/LightmapUv2Sample".into(),
+        ..Default::default()
+    };
+    mat.properties.push((
+        PropName::intern("_LightmapTex"),
+        owned::PropertyValue::Texture {
+            handle: 10,
+            st: [1.0, 1.0, 0.0, 0.0],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(1, mat));
+
+    let draw_and_read = |renderer: &mut UnityRenderer, mesh: u64| -> Vec<u8> {
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 64,
+                    screen_height: 64,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh,
+                    submesh: 0,
+                    material: 1,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        renderer
+            .read_texture(30, 0, 0, [0, 0, 64, 64], TextureReadOptions::default())
+            .expect("read lightmap target")
+    };
+
+    let with_uv2 = draw_and_read(&mut renderer, 1);
+    for p in with_uv2.chunks_exact(4) {
+        assert!(
+            p[0] < 10 && p[1] > 245 && p[2] < 10,
+            "Cube +Y face with Unity uv2 must sample only its green lightmap chart, got {p:?}"
+        );
+    }
+
+    let without_uv2 = draw_and_read(&mut renderer, 2);
+    let non_green = without_uv2
+        .chunks_exact(4)
+        .filter(|p| p[0] > 200 || p[2] > 200)
+        .count();
+    assert!(
+        non_green > 2000,
+        "Control without uv2 must smear across other atlas charts (got only {non_green} non-green pixels)"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn null_main_tex_binds_shader_default_white_with_gray_and_black_controls() {
+    let shader_src = r#"
+Shader "Test/NullTextureDefaults" {
+    Properties {
+        _MainTex ("Albedo", 2D) = "white" {}
+        _GrayTex ("Gray", 2D) = "gray" {}
+        _BlackTex ("Black", 2D) = "black" {}
+        _Which ("Which", Float) = 0
+    }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            Texture2D _GrayTex;
+            SamplerState sampler_GrayTex;
+            Texture2D _BlackTex;
+            SamplerState sampler_BlackTex;
+            float _Which;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                if (_Which < 0.5) return _MainTex.Sample(sampler_MainTex, i.uv);
+                if (_Which < 1.5) return _GrayTex.Sample(sampler_GrayTex, i.uv);
+                return _BlackTex.Sample(sampler_BlackTex, i.uv);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    // Also verify bundle stripping retains the Properties defaults for standalone bundles.
+    let stripped = unbound_shaders::bundle::strip_shaderlab_for_bundle(shader_src);
+    assert!(
+        stripped.contains("\"white\""),
+        "stripped shader must preserve white default: {stripped}"
+    );
+    assert!(
+        stripped.contains("\"gray\""),
+        "stripped shader must preserve gray default: {stripped}"
+    );
+    assert!(
+        stripped.contains("\"black\""),
+        "stripped shader must preserve black default: {stripped}"
+    );
+
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "null_main_tex_defaults",
+        &[("NullTextureDefaults.shader", shader_src)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 32,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    let sample_default = |renderer: &mut UnityRenderer, mat_id: u64, which: f32| -> [u8; 4] {
+        // Explicitly bind null handle 0 on _MainTex / _GrayTex / _BlackTex, matching a
+        // material whose serialized texture m_Texture has fileID: 0.
+        let mut mat = owned::Material {
+            shader: "Test/NullTextureDefaults".into(),
+            ..Default::default()
+        };
+        mat.properties.push((
+            PropName::intern("_MainTex"),
+            owned::PropertyValue::Texture {
+                handle: 0,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        mat.properties.push((
+            PropName::intern("_GrayTex"),
+            owned::PropertyValue::Texture {
+                handle: 0,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        mat.properties.push((
+            PropName::intern("_BlackTex"),
+            owned::PropertyValue::Texture {
+                handle: 0,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        mat.properties.push((
+            PropName::intern("_Which"),
+            owned::PropertyValue::Float(which),
+        ));
+        renderer.apply(Upload::UpdateMaterial(mat_id, mat));
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 32,
+                    screen_height: 32,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.5, 0.0, 0.5, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material: mat_id,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        let px = renderer
+            .read_texture(30, 0, 0, [0, 0, 32, 32], TextureReadOptions::default())
+            .expect("read default texture target");
+        let center = (16 * 32 + 16) * 4;
+        [px[center], px[center + 1], px[center + 2], px[center + 3]]
+    };
+
+    let white_px = sample_default(&mut renderer, 1, 0.0);
+    let gray_px = sample_default(&mut renderer, 2, 1.0);
+    let black_px = sample_default(&mut renderer, 3, 2.0);
+    assert_eq!(
+        [white_px[0], white_px[1], white_px[2]],
+        [255, 255, 255],
+        "null _MainTex with \"white\" default must sample solid white, got {white_px:?}"
+    );
+    assert!(
+        (124..=132).contains(&gray_px[0])
+            && (124..=132).contains(&gray_px[1])
+            && (124..=132).contains(&gray_px[2]),
+        "null _GrayTex with \"gray\" default must sample neutral gray, got {gray_px:?}"
+    );
+    assert_eq!(
+        [black_px[0], black_px[1], black_px[2]],
+        [0, 0, 0],
+        "null _BlackTex with \"black\" default must sample black, got {black_px:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

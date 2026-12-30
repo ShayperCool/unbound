@@ -41,6 +41,7 @@ namespace UnityEngine
             readonly List<Vector3> m_Vertices = new List<Vector3>();
             readonly List<Vector3> m_Normals = new List<Vector3>();
             readonly List<Vector2> m_Uvs = new List<Vector2>();
+            readonly List<Vector2> m_Uv2 = new List<Vector2>();
             readonly List<int> m_Triangles = new List<int>();
 
             int Vertex(Vector3 position, Vector3 normal, Vector2 uv)
@@ -48,6 +49,15 @@ namespace UnityEngine
                 m_Vertices.Add(position);
                 m_Normals.Add(normal);
                 m_Uvs.Add(uv);
+                return m_Vertices.Count - 1;
+            }
+
+            int Vertex(Vector3 position, Vector3 normal, Vector2 uv, Vector2 uv2)
+            {
+                m_Vertices.Add(position);
+                m_Normals.Add(normal);
+                m_Uvs.Add(uv);
+                m_Uv2.Add(uv2);
                 return m_Vertices.Count - 1;
             }
 
@@ -78,19 +88,42 @@ namespace UnityEngine
 
             internal void Cube()
             {
-                var normals = new[] { Vector3.forward, Vector3.back, Vector3.up, Vector3.down, Vector3.right, Vector3.left };
-                foreach (var n in normals)
+                // Exact Unity 6000.0.71f1 built-in Cube.fbx layout (24 vertices, 36 indices) with
+                // its 3x2 non-overlapping lightmap uv2 charts so standalone builds (which lack
+                // Editor SerializedMesh resources) match Unity's baked lightmap sampling.
+                Vertex(new Vector3(0.5f, -0.5f, 0.5f), new Vector3(0f, 0f, 1f), new Vector2(0f, 0f), new Vector2(0.6909865f, 0.3471644f));
+                Vertex(new Vector3(-0.5f, -0.5f, 0.5f), new Vector3(0f, 0f, 1f), new Vector2(1f, 0f), new Vector2(0.9966581f, 0.3471644f));
+                Vertex(new Vector3(0.5f, 0.5f, 0.5f), new Vector3(0f, 0f, 1f), new Vector2(0f, 1f), new Vector2(0.6909865f, 0.652835846f));
+                Vertex(new Vector3(-0.5f, 0.5f, 0.5f), new Vector3(0f, 0f, 1f), new Vector2(1f, 1f), new Vector2(0.9966581f, 0.652835846f));
+                Vertex(new Vector3(0.5f, 0.5f, -0.5f), new Vector3(0f, 1f, 0f), new Vector2(0f, 1f), new Vector2(0.3097273f, 0.347164243f));
+                Vertex(new Vector3(-0.5f, 0.5f, -0.5f), new Vector3(0f, 1f, 0f), new Vector2(1f, 1f), new Vector2(0.00405576639f, 0.347164243f));
+                Vertex(new Vector3(0.5f, -0.5f, -0.5f), new Vector3(0f, 0f, -1f), new Vector2(0f, 1f), new Vector2(0.347164243f, 0.652835846f));
+                Vertex(new Vector3(-0.5f, -0.5f, -0.5f), new Vector3(0f, 0f, -1f), new Vector2(1f, 1f), new Vector2(0.652835846f, 0.652835846f));
+                Vertex(new Vector3(0.5f, 0.5f, 0.5f), new Vector3(0f, 1f, 0f), new Vector2(0f, 0f), new Vector2(0.3097273f, 0.652835846f));
+                Vertex(new Vector3(-0.5f, 0.5f, 0.5f), new Vector3(0f, 1f, 0f), new Vector2(1f, 0f), new Vector2(0.00405576639f, 0.652835846f));
+                Vertex(new Vector3(0.5f, 0.5f, -0.5f), new Vector3(0f, 0f, -1f), new Vector2(0f, 0f), new Vector2(0.347164243f, 0.347164243f));
+                Vertex(new Vector3(-0.5f, 0.5f, -0.5f), new Vector3(0f, 0f, -1f), new Vector2(1f, 0f), new Vector2(0.652835846f, 0.347164243f));
+                Vertex(new Vector3(0.5f, -0.5f, -0.5f), new Vector3(0f, -1f, 0f), new Vector2(0f, 0f), new Vector2(0.347164243f, 0.00405576639f));
+                Vertex(new Vector3(0.5f, -0.5f, 0.5f), new Vector3(0f, -1f, 0f), new Vector2(0f, 1f), new Vector2(0.347164243f, 0.3097273f));
+                Vertex(new Vector3(-0.5f, -0.5f, 0.5f), new Vector3(0f, -1f, 0f), new Vector2(1f, 1f), new Vector2(0.652835846f, 0.3097273f));
+                Vertex(new Vector3(-0.5f, -0.5f, -0.5f), new Vector3(0f, -1f, 0f), new Vector2(1f, 0f), new Vector2(0.652835846f, 0.00405576639f));
+                Vertex(new Vector3(-0.5f, -0.5f, 0.5f), new Vector3(-1f, 0f, 0f), new Vector2(0f, 0f), new Vector2(0.6902728f, 0.3097273f));
+                Vertex(new Vector3(-0.5f, 0.5f, 0.5f), new Vector3(-1f, 0f, 0f), new Vector2(0f, 1f), new Vector2(0.995944262f, 0.3097273f));
+                Vertex(new Vector3(-0.5f, 0.5f, -0.5f), new Vector3(-1f, 0f, 0f), new Vector2(1f, 1f), new Vector2(0.995944262f, 0.00405576639f));
+                Vertex(new Vector3(-0.5f, -0.5f, -0.5f), new Vector3(-1f, 0f, 0f), new Vector2(1f, 0f), new Vector2(0.6902728f, 0.00405576639f));
+                Vertex(new Vector3(0.5f, -0.5f, -0.5f), new Vector3(1f, 0f, 0f), new Vector2(0f, 0f), new Vector2(0.3097273f, 0.00405576639f));
+                Vertex(new Vector3(0.5f, 0.5f, -0.5f), new Vector3(1f, 0f, 0f), new Vector2(0f, 1f), new Vector2(0.00405576639f, 0.00405576639f));
+                Vertex(new Vector3(0.5f, 0.5f, 0.5f), new Vector3(1f, 0f, 0f), new Vector2(1f, 1f), new Vector2(0.00405576639f, 0.3097273f));
+                Vertex(new Vector3(0.5f, -0.5f, 0.5f), new Vector3(1f, 0f, 0f), new Vector2(1f, 0f), new Vector2(0.3097273f, 0.3097273f));
+                m_Triangles.AddRange(new[]
                 {
-                    // The face's axes as seen from outside it.
-                    var up = Mathf.Abs(n.y) > 0.5f ? Vector3.forward : Vector3.up;
-                    var right = Vector3.Cross(up, -n);
-                    var center = n * 0.5f;
-                    int a = Vertex(center + (-right + up) * 0.5f, n, new Vector2(0f, 1f));
-                    int b = Vertex(center + (right + up) * 0.5f, n, new Vector2(1f, 1f));
-                    int c = Vertex(center + (right - up) * 0.5f, n, new Vector2(1f, 0f));
-                    int d = Vertex(center + (-right - up) * 0.5f, n, new Vector2(0f, 0f));
-                    QuadFace(a, b, c, d);
-                }
+                    0, 2, 3, 0, 3, 1,
+                    8, 4, 5, 8, 5, 9,
+                    10, 6, 7, 10, 7, 11,
+                    12, 13, 14, 12, 14, 15,
+                    16, 17, 18, 16, 18, 19,
+                    20, 21, 22, 20, 22, 23,
+                });
             }
 
             internal void Plane(float size, int cells)
@@ -244,6 +277,8 @@ namespace UnityEngine
                 mesh.vertices = m_Vertices.ToArray();
                 mesh.normals = m_Normals.ToArray();
                 mesh.uv = m_Uvs.ToArray();
+                if (m_Uv2.Count == m_Vertices.Count)
+                    mesh.uv2 = m_Uv2.ToArray();
                 mesh.triangles = m_Triangles.ToArray();
                 mesh.UpdateBounds();
                 mesh.RecalculateTangents();
