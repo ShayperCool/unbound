@@ -276,6 +276,8 @@ namespace UnityEngine
 
         public float GetFloat(string name) => GetFloat(Shader.PropertyToID(name));
 
+        internal bool TryGetStoredFloat(int nameID, out float value) => m_Floats.TryGetValue(nameID, out value);
+
         public float GetFloat(int nameID)
         {
             MainThreadCheck.Check("GetFloatImpl");

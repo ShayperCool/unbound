@@ -27,6 +27,9 @@ namespace Unbound.Runtime
 
         sealed class ShadowCameraState
         {
+            internal List<DrawItem> Items;
+            internal Matrix4x4 CameraView;
+            internal ForwardLights.CameraLightState ForwardLightsState;
             internal List<DrawItem> Casters;
             internal List<ResolvedCaster> ResolvedCasters;
             internal List<RenderTexture> ShadowTemporaries;
@@ -49,6 +52,9 @@ namespace Unbound.Runtime
 
             internal void ClearReferences()
             {
+                Items = null;
+                CameraView = Matrix4x4.identity;
+                ForwardLightsState = default;
                 Casters = null;
                 ResolvedCasters = null;
                 ShadowTemporaries = null;
@@ -124,6 +130,9 @@ namespace Unbound.Runtime
         {
             if (s_ShadowScopeDepth++ == 0) return null;
             var saved = s_ShadowStatePool.Count > 0 ? s_ShadowStatePool.Pop() : new ShadowCameraState();
+            saved.Items = s_Items;
+            saved.CameraView = s_CameraView;
+            saved.ForwardLightsState = ForwardLights.PushCameraState();
             saved.Casters = s_Casters;
             saved.ResolvedCasters = s_ResolvedCasters;
             saved.ShadowTemporaries = s_ShadowTemporaries;
@@ -148,6 +157,7 @@ namespace Unbound.Runtime
             saved.BuiltinCasterContext = s_BuiltinCasterContext;
             saved.BuiltinCastersMaterialized = s_BuiltinCastersMaterialized;
 
+            s_Items = s_DrawItemListPool.Count > 0 ? s_DrawItemListPool.Pop() : new List<DrawItem>();
             s_Casters = s_CasterListPool.Count > 0 ? s_CasterListPool.Pop() : new List<DrawItem>();
             s_ResolvedCasters = s_ResolvedCasterListPool.Count > 0 ? s_ResolvedCasterListPool.Pop() : new List<ResolvedCaster>();
             s_ShadowTemporaries = s_ShadowTempListPool.Count > 0 ? s_ShadowTempListPool.Pop() : new List<RenderTexture>();
@@ -174,6 +184,8 @@ namespace Unbound.Runtime
         {
             s_ShadowScopeDepth = Math.Max(0, s_ShadowScopeDepth - 1);
             if (saved == null) return;
+            s_Items.Clear();
+            if (s_DrawItemListPool.Count < 8) s_DrawItemListPool.Push(s_Items);
             s_Casters.Clear();
             if (s_CasterListPool.Count < 8) s_CasterListPool.Push(s_Casters);
             s_ResolvedCasters.Clear();
@@ -185,6 +197,9 @@ namespace Unbound.Runtime
             if (s_BuiltinCasterSlots != null && s_BuiltinCasterSlotsPool.Count < 8)
                 s_BuiltinCasterSlotsPool.Push(s_BuiltinCasterSlots);
 
+            s_Items = saved.Items;
+            s_CameraView = saved.CameraView;
+            ForwardLights.PopCameraState(in saved.ForwardLightsState);
             s_Casters = saved.Casters;
             s_ResolvedCasters = saved.ResolvedCasters;
             s_ShadowTemporaries = saved.ShadowTemporaries;
@@ -219,6 +234,16 @@ namespace Unbound.Runtime
                 GfxStream.GlobalTexture(s_CameraDepthNormalsTextureId, TextureHandles.Of(s_CameraDepthNormals));
             if (s_CameraMotionVectors != null)
                 GfxStream.GlobalTexture(s_CameraMotionVectorsTextureId, TextureHandles.Of(s_CameraMotionVectors));
+            if (s_GBuffer0 != null)
+                GfxStream.GlobalTexture(s_CameraGBufferTexture0Id, TextureHandles.Of(s_GBuffer0));
+            if (s_GBuffer1 != null)
+                GfxStream.GlobalTexture(s_CameraGBufferTexture1Id, TextureHandles.Of(s_GBuffer1));
+            if (s_GBuffer2 != null)
+                GfxStream.GlobalTexture(s_CameraGBufferTexture2Id, TextureHandles.Of(s_GBuffer2));
+            if (s_GBuffer4 != null)
+                GfxStream.GlobalTexture(s_CameraGBufferTexture4Id, TextureHandles.Of(s_GBuffer4));
+            if (s_CameraReflections != null)
+                GfxStream.GlobalTexture(s_CameraReflectionsTextureId, TextureHandles.Of(s_CameraReflections));
             if (s_ScreenShadows && s_ScreenShadowMask != null)
                 GfxStream.GlobalTexture(s_ShadowMapTextureId, TextureHandles.Of(s_ScreenShadowMask));
         }

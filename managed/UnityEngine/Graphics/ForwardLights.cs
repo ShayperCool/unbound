@@ -70,7 +70,14 @@ namespace Unbound.Runtime
         /// <summary>Keeps the fade's division finite for equal neighbours.</summary>
         const float FadeGapEpsilon = 0.001f;
 
-        static readonly List<Light> s_Lights = new List<Light>();
+        internal struct CameraLightState
+        {
+            internal Light Main;
+            internal List<Light> Lights;
+        }
+
+        static List<Light> s_Lights = new List<Light>();
+        static readonly Stack<List<Light>> s_LightListPool = new Stack<List<Light>>(4);
         static Light s_Main;
         static Texture2D s_Attenuation, s_SpotCookie;
         static bool s_SpotCookieFallback, s_SpotCookieNativeTried, s_SpotCookieFallbackWarned;
@@ -78,10 +85,27 @@ namespace Unbound.Runtime
         /// with their importance.</summary>
         static readonly List<LightImportance.Candidate> s_Candidates = new List<LightImportance.Candidate>();
 
+        internal static CameraLightState PushCameraState()
+        {
+            var saved = new CameraLightState { Main = s_Main, Lights = s_Lights };
+            s_Main = null;
+            s_Lights = s_LightListPool.Count > 0 ? s_LightListPool.Pop() : new List<Light>();
+            return saved;
+        }
+
+        internal static void PopCameraState(in CameraLightState saved)
+        {
+            s_Lights.Clear();
+            if (s_LightListPool.Count < 8) s_LightListPool.Push(s_Lights);
+            s_Lights = saved.Lights;
+            s_Main = saved.Main;
+        }
+
         internal static void ClearDomainState()
         {
             s_Main = null;
             s_Lights.Clear();
+            s_LightListPool.Clear();
             s_Candidates.Clear();
         }
 

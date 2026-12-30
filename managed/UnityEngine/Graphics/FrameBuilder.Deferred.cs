@@ -19,7 +19,40 @@ namespace Unbound.Runtime
     // FinalPass, no depth texture events (measured: tests/projects/builtinfx paths.events.*).
     internal static partial class FrameBuilder
     {
-        static readonly List<ulong> s_Cleared = new List<ulong>();
+        sealed class DeferredScratch
+        {
+            internal readonly List<(DrawItem Item, int Pass)> Deferred = new List<(DrawItem Item, int Pass)>();
+            internal readonly List<DrawItem> Forward = new List<DrawItem>();
+            internal readonly List<Light> Lights = new List<Light>();
+            internal readonly List<ReflectionProbe> Probes = new List<ReflectionProbe>();
+            internal readonly DrawPropertyBuffer LightProperties = new DrawPropertyBuffer(16);
+            internal readonly DrawPropertyBuffer ReflectionProperties = new DrawPropertyBuffer(8);
+
+            internal void Clear()
+            {
+                Deferred.Clear();
+                Forward.Clear();
+                Lights.Clear();
+                Probes.Clear();
+                LightProperties.Clear();
+                ReflectionProperties.Clear();
+            }
+        }
+
+        static readonly Comparison<ReflectionProbe> s_CompareReflectionProbes = CompareReflectionProbes;
+
+        static int CompareReflectionProbes(ReflectionProbe a, ReflectionProbe b)
+        {
+            var pa = a.Drawn;
+            var pb = b.Drawn;
+            int c = pa.Importance.CompareTo(pb.Importance);
+            if (c != 0) return c;
+            var sa = pa.Size;
+            var sb = pb.Size;
+            return (sb.x * sb.y * sb.z).CompareTo(sa.x * sa.y * sa.z);
+        }
+
+        static readonly Stack<DeferredScratch> s_DeferredScratchPool = new Stack<DeferredScratch>(4);
         static Material s_DeferredShading, s_DeferredReflections, s_DeferredReflectionsOver;
         /// <summary>The shading and reflection materials with the blend factors the camera's
         /// light buffer takes: added (HDR) or multiplied (LDR).</summary>
@@ -32,7 +65,24 @@ namespace Unbound.Runtime
         static readonly int s_LightDirId = Shader.PropertyToID("_LightDir");
         static readonly int s_LightColorId = Shader.PropertyToID("_LightColor");
         static readonly int s_LightTextureB0Id = Shader.PropertyToID("_LightTextureB0");
+        static readonly int s_CameraGBufferTexture0Id = Shader.PropertyToID("_CameraGBufferTexture0");
+        static readonly int s_CameraGBufferTexture1Id = Shader.PropertyToID("_CameraGBufferTexture1");
+        static readonly int s_CameraGBufferTexture2Id = Shader.PropertyToID("_CameraGBufferTexture2");
+        static readonly int s_CameraGBufferTexture4Id = Shader.PropertyToID("_CameraGBufferTexture4");
+        static readonly int s_CameraReflectionsTextureId = Shader.PropertyToID("_CameraReflectionsTexture");
+        static readonly int s_LightBufferId = Shader.PropertyToID("_LightBuffer");
         static readonly string[] s_DeferredLightKeywords = { "DIRECTIONAL", "DIRECTIONAL_COOKIE", "POINT", "POINT_COOKIE", "SPOT" };
+
+        static DeferredScratch RentDeferredScratch() =>
+            s_DeferredScratchPool.Count > 0 ? s_DeferredScratchPool.Pop() : new DeferredScratch();
+
+        static void ReturnDeferredScratch(DeferredScratch scratch)
+        {
+            scratch.Clear();
+            if (s_DeferredScratchPool.Count < 8) s_DeferredScratchPool.Push(scratch);
+        }
+
+        internal static void ClearDeferredPoolsForDomainReload() => s_DeferredScratchPool.Clear();
 
         /// <summary>The stencil bits the G-buffer pass sets on every pixel it draws, which the
         /// light passes test and the passes after the lighting see, and the bits of a Deferred
@@ -87,8 +137,8 @@ namespace Unbound.Runtime
                 if (copy != null) UnityEngine.Object.DestroyImmediate(copy);
                 copy = new Material(source, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave };
             }
-            if (copy.GetFloat(s_SrcBlend) != (float)src) copy.SetFloat(s_SrcBlend, (float)src);
-            if (copy.GetFloat(s_DstBlend) != (float)dst) copy.SetFloat(s_DstBlend, (float)dst);
+            if (!copy.TryGetStoredFloat(s_SrcBlend, out float curSrc) || curSrc != (float)src) copy.SetFloat(s_SrcBlend, (float)src);
+            if (!copy.TryGetStoredFloat(s_DstBlend, out float curDst) || curDst != (float)dst) copy.SetFloat(s_DstBlend, (float)dst);
             return copy;
         }
 
@@ -113,344 +163,374 @@ namespace Unbound.Runtime
         /// G-buffer, which the shadows and lights sample).</param>
         internal static int RenderDeferredOpaque(Camera camera, CameraContext context, RenderTexture light, RenderTexture depth, ulong depthAttachment, Rect viewport, int opaqueCount)
         {
-            int width = (int)viewport.width, height = (int)viewport.height;
-            // Draws with a Deferred pass first, in their order.
-            var deferred = new List<(DrawItem Item, int Pass)>();
-            var forward = new List<DrawItem>();
-            for (int i = 0; i < opaqueCount; i++)
-            {
-                var item = s_Items[i];
-                int pass = IsLit(item) ? DeferredPass(item.Material) : -1;
-                if (pass >= 0) deferred.Add((item, pass));
-                else forward.Add(item);
-            }
-            for (int i = 0; i < deferred.Count; i++) s_Items[i] = deferred[i].Item;
-            for (int i = 0; i < forward.Count; i++) s_Items[deferred.Count + i] = forward[i];
-
-            // HDR: the lights add into the camera's target; LDR: a light buffer of their own.
-            bool hdr = EffectiveAllowHDR(camera);
-            var gbuffer0 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
-            var gbuffer1 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
-            var gbuffer2 = Temporary(TenBit(width, height));
-            var lightBuffer = hdr ? light : Temporary(TenBit(width, height));
-            // A light mixed with a shadow mask: the Deferred passes write the mask into a fifth
-            // target (SV_Target4, _CameraGBufferTexture4) that its light pass reads (Unity's
-            // UnityStandardCore and UnityDeferredLibrary; tests/projects/shadowmaskmix deferred_*).
-            bool shadowmask = BakedLighting.MixesShadowmask(ForwardLights.Main);
-            foreach (var mixed in ForwardLights.Lights) shadowmask |= BakedLighting.MixesShadowmask(mixed);
-            var gbuffer4 = shadowmask ? Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false }) : null;
-            ulong g4 = shadowmask ? TextureHandles.Of(gbuffer4) : 0;
-            ulong g0 = TextureHandles.Of(gbuffer0), g1 = TextureHandles.Of(gbuffer1), g2 = TextureHandles.Of(gbuffer2);
-            ulong targetHandle = TextureHandles.Of(light), lightHandle = TextureHandles.Of(lightBuffer), depthHandle = depthAttachment;
-            ulong sampledHandle = TextureHandles.Of(depth);
-
-            // The G-buffer: cleared (an HDR camera's target to the background, an LDR camera's
-            // light buffer to black), then the Deferred passes.
-            var background = camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor ? camera.backgroundColor : Color.black;
-            if (QualitySettings.activeColorSpace == ColorSpace.Linear) background = background.linear;
-            s_Cleared.Clear();
-            s_Cleared.Add(g0);
-            s_Cleared.Add(g1);
-            s_Cleared.Add(g2);
-            if (!hdr) s_Cleared.Add(lightHandle);
-            if (shadowmask) s_Cleared.Add(g4);
-            foreach (var handle in s_Cleared)
-            {
-                GfxStream.SetTarget(handle, GfxStream.NoTexture);
-                GfxStream.Viewport(viewport);
-                GfxStream.Clear(GfxStream.ClearColor, Color.clear);
-            }
-            GfxStream.SetTarget(targetHandle, depthHandle);
-            GfxStream.Viewport(viewport);
-            byte clear = camera.clearFlags == CameraClearFlags.Nothing ? (byte)0 : (byte)(GfxStream.ClearDepth | GfxStream.ClearStencil);
-            if (hdr && camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor) clear |= GfxStream.ClearColor;
-            if (clear != 0) GfxStream.Clear(clear, background);
-            var gbufferTargets = shadowmask ? new[] { g0, g1, g2, lightHandle, g4 } : new[] { g0, g1, g2, lightHandle };
-            GfxStream.SetTargets(gbufferTargets, depthHandle);
-            GfxStream.Viewport(viewport);
-            GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
-                context.NearClip, context.FarClip, context.HasClipPlanes);
-            s_GBuffer0 = gbuffer0;
-            s_GBuffer1 = gbuffer1;
-            s_GBuffer2 = gbuffer2;
-            s_GBuffer3 = lightBuffer;
-            s_GBuffer4 = gbuffer4;
-            if (hdr) GfxStream.Keyword("UNITY_HDR_ON", true);
-            RunEvent(camera, CameraEvent.BeforeGBuffer, light);
-            GfxStream.SetTargets(gbufferTargets, depthHandle);
-            GfxStream.Viewport(viewport);
-            if (s_MaterialHandles.Length < s_Items.Count) Array.Resize(ref s_MaterialHandles, Math.Max(s_Items.Count, s_MaterialHandles.Length * 2));
-            GfxStream.StateOverride(s_GBufferStencil);
-            bool pinProbes = ReflectionProbe.HasEnabledProbes;
-            var probeSnapshot = pinProbes ? ReflectionProbe.PinSnapshot() : default;
+            var scratch = RentDeferredScratch();
             try
             {
-                for (int i = 0; i < deferred.Count; i++)
+                int width = (int)viewport.width, height = (int)viewport.height;
+                // Draws with a Deferred pass first, in their order.
+                var deferred = scratch.Deferred;
+                var forward = scratch.Forward;
+                deferred.Clear();
+                forward.Clear();
+                for (int i = 0; i < opaqueCount; i++)
                 {
-                    var (item, pass) = deferred[i];
-                    if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
-                    // A probe-lit renderer writes its probes' occlusion (unity_ProbesOcclusion, from
-                    // BakedLighting.Apply) as its mask.
-                    EmitDraw(in item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null, dispatch: RenderDispatchContext.NoSpriteMasking);
+                    var item = s_Items[i];
+                    int pass = IsLit(item) ? DeferredPass(item.Material) : -1;
+                    if (pass >= 0) deferred.Add((item, pass));
+                    else forward.Add(item);
                 }
-            }
-            finally
-            {
-                GfxStream.StateOverride(null);
-                if (pinProbes) probeSnapshot.Dispose();
-            }
-            RunEvent(camera, CameraEvent.AfterGBuffer, light);
-            // The sampled depth is a copy of the G-buffer's, made once here: the lights test the
-            // live depth while they read it, and forward-only opaque objects, drawn into the live
-            // depth later, never enter it (measured: tests/projects/builtinfx deferredDepth.*, LDR
-            // and HDR, from BeforeLighting to AfterEverything).
-            var sampledDepth = depth;
-            if (sampledHandle == depthHandle)
-            {
-                sampledDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
-                sampledHandle = TextureHandles.Of(sampledDepth);
-            }
-            GfxStream.CopyDepth(depthHandle, sampledHandle);
-            GfxStream.GlobalTexture("_CameraGBufferTexture0", g0);
-            GfxStream.GlobalTexture("_CameraGBufferTexture1", g1);
-            GfxStream.GlobalTexture("_CameraGBufferTexture2", g2);
-            if (shadowmask) GfxStream.GlobalTexture("_CameraGBufferTexture4", g4);
-            GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
+                for (int i = 0; i < deferred.Count; i++) s_Items[i] = deferred[i].Item;
+                for (int i = 0; i < forward.Count; i++) s_Items[deferred.Count + i] = forward[i];
 
-            // Shadows: collected against the G-buffer's depth. The camera's depth texture is the
-            // sampled copy from here on, also where the motion vectors rebind it
-            // (deferredDepth.motion.*); their moving objects keep testing against the G-buffer's
-            // depth as before (which depth Unity tests them against is unmeasured).
-            s_CameraDepth = sampledDepth;
-            s_CameraResolvedDepth = sampledDepth;
-            s_CameraDepthBuffer = TextureHandles.Of(depth);
-            RenderShadows(camera, context, width, height, deferred: true);
-            GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
+                // HDR: the lights add into the camera's target; LDR: a light buffer of their own.
+                bool hdr = EffectiveAllowHDR(camera);
+                var gbuffer0 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
+                var gbuffer1 = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = QualitySettings.activeColorSpace == ColorSpace.Linear });
+                var gbuffer2 = Temporary(TenBit(width, height));
+                var lightBuffer = hdr ? light : Temporary(TenBit(width, height));
+                // A light mixed with a shadow mask: the Deferred passes write the mask into a fifth
+                // target (SV_Target4, _CameraGBufferTexture4) that its light pass reads (Unity's
+                // UnityStandardCore and UnityDeferredLibrary; tests/projects/shadowmaskmix deferred_*).
+                bool shadowmask = BakedLighting.MixesShadowmask(ForwardLights.Main);
+                var forwardLights = ForwardLights.Lights;
+                for (int i = 0; i < forwardLights.Count; i++)
+                    shadowmask |= BakedLighting.MixesShadowmask(forwardLights[i]);
+                var gbuffer4 = shadowmask ? Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false }) : null;
+                ulong g4 = shadowmask ? TextureHandles.Of(gbuffer4) : 0;
+                ulong g0 = TextureHandles.Of(gbuffer0), g1 = TextureHandles.Of(gbuffer1), g2 = TextureHandles.Of(gbuffer2);
+                ulong targetHandle = TextureHandles.Of(light), lightHandle = TextureHandles.Of(lightBuffer), depthHandle = depthAttachment;
+                ulong sampledHandle = TextureHandles.Of(depth);
 
-            // The lights and reflections draw as quads over the view (Unity's global).
-            GfxStream.GlobalFloat("_LightAsQuad", 1f);
-            var quad = MotionQuad(context);
-            ulong quadMesh = quad.Sync();
-            var quadModel = (context.Projection * context.View).inverseDoublePrecision;
-            // The light buffer takes each light added (HDR) or multiplied (LDR, exp2(-light)).
-            var src = hdr ? BlendMode.One : BlendMode.DstColor;
-            var dst = hdr ? BlendMode.One : BlendMode.Zero;
-
-            // Reflections: the default reflection, then each probe over it, into a buffer added to
-            // the light buffer.
-            RunEvent(camera, CameraEvent.BeforeReflections, light);
-            // The project's reflections shader; none, or No Support, draws no reflections.
-            var reflectionsShading = GraphicsSettings.DeferredReflectionsDisabled ? null
-                : GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredReflections, ref s_DeferredReflections);
-            var reflections = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGBHalf, 0) { sRGB = false });
-            s_CameraReflections = reflections;
-            ulong reflectionsHandle = TextureHandles.Of(reflections);
-            SetupCamera(reflectionsHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
-            GfxStream.SetTarget(reflectionsHandle, GfxStream.NoTexture);
-            GfxStream.Viewport(viewport);
-            GfxStream.Clear(GfxStream.ClearColor, Color.clear);
-            if (reflectionsShading != null) DrawReflections(reflectionsShading, quadMesh, quadModel);
-            SetupCamera(lightHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
-            GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
-            GfxStream.Viewport(viewport);
-            GfxStream.GlobalTexture("_CameraReflectionsTexture", reflectionsHandle);
-            if (reflectionsShading != null)
-            {
-                var add = hdr ? BlendCopy(ref s_ReflectionsAddHdr, reflectionsShading, src, dst) : BlendCopy(ref s_ReflectionsAddLdr, reflectionsShading, src, dst);
-                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                GfxStream.Draw(quadMesh, 0, add.Sync(), 1, quadModel, Color.white);
-            }
-            RunEvent(camera, CameraEvent.AfterReflections, light);
-
-            // Lighting: each light over its volume or the view, on the scene's pixels, with the
-            // project's deferred shading shader (none: no light is drawn).
-            RunEvent(camera, CameraEvent.BeforeLighting, light);
-            GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
-            GfxStream.Viewport(viewport);
-            var shading = GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredShading, ref s_DeferredShading);
-            var lights = new List<Light>();
-            if (shading != null)
-            {
-                if (ForwardLights.Main != null) lights.Add(ForwardLights.Main);
-                lights.AddRange(ForwardLights.Lights);
-            }
-            ulong shadingMaterial = shading == null ? 0
-                : (hdr ? BlendCopy(ref s_ShadingHdr, shading, src, dst) : BlendCopy(ref s_ShadingLdr, shading, src, dst)).Sync();
-            if (lights.Count > 0)
-            {
-                // The lights test the G-buffer's stencil and depth, bound as their depth buffer,
-                // and read its depth from the sampled copy (a texture is not sampled while it is
-                // drawn into).
-                GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
-                GfxStream.SetTarget(lightHandle, depthHandle);
-                GfxStream.Viewport(viewport);
-            }
-            int mask = camera.cullingMask;
-            var properties = s_DeferredLightProperties;
-            try
-            {
-                foreach (var l in lights)
+                // The G-buffer: cleared (an HDR camera's target to the background, an LDR camera's
+                // light buffer to black), then the Deferred passes.
+                var background = camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor ? camera.backgroundColor : Color.black;
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear) background = background.linear;
+                Span<ulong> clearHandles = stackalloc ulong[5];
+                int clearCount = 0;
+                clearHandles[clearCount++] = g0;
+                clearHandles[clearCount++] = g1;
+                clearHandles[clearCount++] = g2;
+                if (!hdr) clearHandles[clearCount++] = lightHandle;
+                if (shadowmask) clearHandles[clearCount++] = g4;
+                for (int i = 0; i < clearCount; i++)
                 {
-                    if (l == null || (l.cullingMask & mask) == 0) continue;
-                    var kind = LightVolume(l, camera, context, out var volume, out var volumeModel);
-                    properties.Clear();
-                    properties.SetFloat(s_LightAsQuad, kind == VolumeKind.View ? 1f : 0f);
-                    string keyword = ForwardLights.AddPassProperties(l, 1f, properties);
-                    if (properties.TryGetVector(s_LightColor0Id, out var lightColor0))
-                        properties.SetVector(s_LightColorId, lightColor0);
-                    var t = l.transform;
-                    var position = t.position;
-                    float range = Mathf.Max(l.range, 1e-4f);
-                    properties.SetVector(s_LightPosId, new Vector4(position.x, position.y, position.z, 1f / (range * range)));
-                    var forwardDirection = t.forward;
-                    properties.SetVector(s_LightDirId, new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f));
-                    if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties.SetTexture(s_LightTextureB0Id, ForwardLights.Attenuation);
-                    string shadowKeyword = null, softKeyword = null;
-                    if (l == ForwardLights.Main)
-                    {
-                        if (s_ScreenShadows)
-                        {
-                            shadowKeyword = "SHADOWS_SCREEN";
-                            properties.SetTexture(s_ShadowMapTextureId, s_ScreenShadowMask);
-                        }
-                    }
-                    else AddPassShadow(l, true, properties, out shadowKeyword, out softKeyword);
-                    foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, k == keyword);
-                    if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, true);
-                    if (softKeyword != null) GfxStream.Keyword(softKeyword, true);
-                    // The light pass keywords of a light mixed with a shadow mask (UnityShadowLibrary.cginc's table).
-                    bool masked = shadowmask && BakedLighting.MixesShadowmask(l);
-                    bool mixing = masked && QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
-                    if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", true);
-                    if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", true);
-                    if (kind == VolumeKind.View)
-                    {
-                        GfxStream.StateOverride(s_LightStencil);
-                        Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                        GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
-                    }
-                    else
-                    {
-                        ulong volumeMesh = volume.Sync();
-                        if (kind == VolumeKind.Marked)
-                        {
-                            GfxStream.StateOverride(s_VolumeMark);
-                            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
-                            GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
-                            GfxStream.StateOverride(s_VolumeMarked);
-                        }
-                        else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
-                        Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
-                        GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
-                    }
-                    if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
-                    if (softKeyword != null) GfxStream.Keyword(softKeyword, false);
-                    if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", false);
-                    if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", false);
+                    GfxStream.SetTarget(clearHandles[i], GfxStream.NoTexture);
+                    GfxStream.Viewport(viewport);
+                    GfxStream.Clear(GfxStream.ClearColor, Color.clear);
                 }
-            }
-            finally
-            {
-                properties.Clear();
-            }
-            if (lights.Count > 0) GfxStream.StateOverride(null);
-            foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, false);
-            GfxStream.GlobalFloat("_LightAsQuad", 0f);
-            RunEvent(camera, CameraEvent.AfterLighting, light);
-            if (hdr) GfxStream.Keyword("UNITY_HDR_ON", false);
-
-            // The final pass: an LDR camera's target is cleared (its color, as the camera clears
-            // it) and takes the light buffer decoded by the shading shader's second pass, which
-            // Unity's draws over the scene's pixels (_StencilNonBackground).
-            if (!hdr)
-            {
                 GfxStream.SetTarget(targetHandle, depthHandle);
                 GfxStream.Viewport(viewport);
-                GfxStream.GlobalFloat("_StencilNonBackground", LightMarkBit);
-                if (camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor) GfxStream.Clear(GfxStream.ClearColor, background);
-                GfxStream.GlobalTexture("_LightBuffer", lightHandle);
-            }
-            RunEvent(camera, CameraEvent.BeforeFinalPass, light);
-            if (!hdr && shading != null)
-            {
-                GfxStream.SetTarget(targetHandle, depthHandle);
+                byte clear = camera.clearFlags == CameraClearFlags.Nothing ? (byte)0 : (byte)(GfxStream.ClearDepth | GfxStream.ClearStencil);
+                if (hdr && camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor) clear |= GfxStream.ClearColor;
+                if (clear != 0) GfxStream.Clear(clear, background);
+                Span<ulong> gbufferTargetBuffer = stackalloc ulong[5];
+                gbufferTargetBuffer[0] = g0;
+                gbufferTargetBuffer[1] = g1;
+                gbufferTargetBuffer[2] = g2;
+                gbufferTargetBuffer[3] = lightHandle;
+                gbufferTargetBuffer[4] = g4;
+                ReadOnlySpan<ulong> gbufferTargets = gbufferTargetBuffer.Slice(0, shadowmask ? 5 : 4);
+                GfxStream.SetTargets(gbufferTargets, depthHandle);
                 GfxStream.Viewport(viewport);
-                GfxStream.Camera(Matrix4x4.identity, Immediate.Ortho);
-                // The pass's stencil reference names _StencilNonBackground, which the material
-                // answers (Unity's is a global).
-                var final = BlendCopy(ref s_ShadingLdr, shading, src, dst);
-                if (final.GetFloat(s_StencilNonBackground) != LightMarkBit) final.SetFloat(s_StencilNonBackground, LightMarkBit);
-                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, final.Sync(), 1, Matrix4x4.identity, Color.white);
-                // The event after it draws with the camera's matrices.
                 GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
                     context.NearClip, context.FarClip, context.HasClipPlanes);
-            }
-            RunEvent(camera, CameraEvent.AfterFinalPass, light);
+                s_GBuffer0 = gbuffer0;
+                s_GBuffer1 = gbuffer1;
+                s_GBuffer2 = gbuffer2;
+                s_GBuffer3 = lightBuffer;
+                s_GBuffer4 = gbuffer4;
+                if (hdr) GfxStream.Keyword("UNITY_HDR_ON", true);
+                RunEvent(camera, CameraEvent.BeforeGBuffer, light);
+                GfxStream.SetTargets(gbufferTargets, depthHandle);
+                GfxStream.Viewport(viewport);
+                if (s_MaterialHandles.Length < s_Items.Count) Array.Resize(ref s_MaterialHandles, Math.Max(s_Items.Count, s_MaterialHandles.Length * 2));
+                GfxStream.StateOverride(s_GBufferStencil);
+                bool pinProbes = ReflectionProbe.HasEnabledProbes;
+                var probeSnapshot = pinProbes ? ReflectionProbe.PinSnapshot() : default;
+                try
+                {
+                    for (int i = 0; i < deferred.Count; i++)
+                    {
+                        var (item, pass) = deferred[i];
+                        if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
+                        // A probe-lit renderer writes its probes' occlusion (unity_ProbesOcclusion, from
+                        // BakedLighting.Apply) as its mask.
+                        EmitDraw(in item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null, dispatch: RenderDispatchContext.NoSpriteMasking);
+                    }
+                }
+                finally
+                {
+                    GfxStream.StateOverride(null);
+                    if (pinProbes) probeSnapshot.Dispose();
+                }
+                RunEvent(camera, CameraEvent.AfterGBuffer, light);
+                // The sampled depth is a copy of the G-buffer's, made once here: the lights test the
+                // live depth while they read it, and forward-only opaque objects, drawn into the live
+                // depth later, never enter it (measured: tests/projects/builtinfx deferredDepth.*, LDR
+                // and HDR, from BeforeLighting to AfterEverything).
+                var sampledDepth = depth;
+                if (sampledHandle == depthHandle)
+                {
+                    sampledDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
+                    sampledHandle = TextureHandles.Of(sampledDepth);
+                }
+                GfxStream.CopyDepth(depthHandle, sampledHandle);
+                GfxStream.GlobalTexture(s_CameraGBufferTexture0Id, g0);
+                GfxStream.GlobalTexture(s_CameraGBufferTexture1Id, g1);
+                GfxStream.GlobalTexture(s_CameraGBufferTexture2Id, g2);
+                if (shadowmask) GfxStream.GlobalTexture(s_CameraGBufferTexture4Id, g4);
+                GfxStream.GlobalTexture(s_CameraDepthTextureId, sampledHandle);
 
-            // The forward part draws into the camera's target, tested against the G-buffer's depth.
-            SetupCamera(targetHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
-            GfxStream.SetTarget(targetHandle, depthHandle);
-            GfxStream.Viewport(viewport);
-            GfxStream.GlobalTexture("_CameraDepthTexture", sampledHandle);
-            return deferred.Count;
+                // Shadows: collected against the G-buffer's depth. The camera's depth texture is the
+                // sampled copy from here on, also where the motion vectors rebind it
+                // (deferredDepth.motion.*); their moving objects keep testing against the G-buffer's
+                // depth as before (which depth Unity tests them against is unmeasured).
+                s_CameraDepth = sampledDepth;
+                s_CameraResolvedDepth = sampledDepth;
+                s_CameraDepthBuffer = TextureHandles.Of(depth);
+                RenderShadows(camera, context, width, height, deferred: true);
+                GfxStream.GlobalTexture(s_CameraDepthTextureId, sampledHandle);
+
+                // The lights and reflections draw as quads over the view (Unity's global).
+                GfxStream.GlobalFloat(s_LightAsQuad, 1f);
+                var quad = MotionQuad(context);
+                ulong quadMesh = quad.Sync();
+                var quadModel = (context.Projection * context.View).inverseDoublePrecision;
+                // The light buffer takes each light added (HDR) or multiplied (LDR, exp2(-light)).
+                var src = hdr ? BlendMode.One : BlendMode.DstColor;
+                var dst = hdr ? BlendMode.One : BlendMode.Zero;
+
+                // Reflections: the default reflection, then each probe over it, into a buffer added to
+                // the light buffer.
+                RunEvent(camera, CameraEvent.BeforeReflections, light);
+                // The project's reflections shader; none, or No Support, draws no reflections.
+                var reflectionsShading = GraphicsSettings.DeferredReflectionsDisabled ? null
+                    : GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredReflections, ref s_DeferredReflections);
+                var reflections = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGBHalf, 0) { sRGB = false });
+                s_CameraReflections = reflections;
+                ulong reflectionsHandle = TextureHandles.Of(reflections);
+                SetupCamera(reflectionsHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
+                GfxStream.SetTarget(reflectionsHandle, GfxStream.NoTexture);
+                GfxStream.Viewport(viewport);
+                GfxStream.Clear(GfxStream.ClearColor, Color.clear);
+                if (reflectionsShading != null) DrawReflections(reflectionsShading, quadMesh, quadModel, scratch);
+                SetupCamera(lightHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
+                GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
+                GfxStream.Viewport(viewport);
+                GfxStream.GlobalTexture(s_CameraReflectionsTextureId, reflectionsHandle);
+                if (reflectionsShading != null)
+                {
+                    var add = hdr ? BlendCopy(ref s_ReflectionsAddHdr, reflectionsShading, src, dst) : BlendCopy(ref s_ReflectionsAddLdr, reflectionsShading, src, dst);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
+                    GfxStream.Draw(quadMesh, 0, add.Sync(), 1, quadModel, Color.white);
+                }
+                RunEvent(camera, CameraEvent.AfterReflections, light);
+
+                // Lighting: each light over its volume or the view, on the scene's pixels, with the
+                // project's deferred shading shader (none: no light is drawn).
+                RunEvent(camera, CameraEvent.BeforeLighting, light);
+                GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
+                GfxStream.Viewport(viewport);
+                var shading = GraphicsSettings.RendererMaterial(BuiltinShaderType.DeferredShading, ref s_DeferredShading);
+                var lights = scratch.Lights;
+                lights.Clear();
+                if (shading != null)
+                {
+                    if (ForwardLights.Main != null) lights.Add(ForwardLights.Main);
+                    for (int i = 0; i < forwardLights.Count; i++) lights.Add(forwardLights[i]);
+                }
+                ulong shadingMaterial = shading == null ? 0
+                    : (hdr ? BlendCopy(ref s_ShadingHdr, shading, src, dst) : BlendCopy(ref s_ShadingLdr, shading, src, dst)).Sync();
+                if (lights.Count > 0)
+                {
+                    // The lights test the G-buffer's stencil and depth, bound as their depth buffer,
+                    // and read its depth from the sampled copy (a texture is not sampled while it is
+                    // drawn into).
+                    GfxStream.GlobalTexture(s_CameraDepthTextureId, sampledHandle);
+                    GfxStream.SetTarget(lightHandle, depthHandle);
+                    GfxStream.Viewport(viewport);
+                }
+                int mask = camera.cullingMask;
+                var properties = scratch.LightProperties;
+                try
+                {
+                    for (int li = 0; li < lights.Count; li++)
+                    {
+                        var l = lights[li];
+                        if (l == null || (l.cullingMask & mask) == 0) continue;
+                        var kind = LightVolume(l, camera, context, out var volume, out var volumeModel);
+                        properties.Clear();
+                        properties.SetFloat(s_LightAsQuad, kind == VolumeKind.View ? 1f : 0f);
+                        string keyword = ForwardLights.AddPassProperties(l, 1f, properties);
+                        if (properties.TryGetVector(s_LightColor0Id, out var lightColor0))
+                            properties.SetVector(s_LightColorId, lightColor0);
+                        var t = l.transform;
+                        var position = t.position;
+                        float range = Mathf.Max(l.range, 1e-4f);
+                        properties.SetVector(s_LightPosId, new Vector4(position.x, position.y, position.z, 1f / (range * range)));
+                        var forwardDirection = t.forward;
+                        properties.SetVector(s_LightDirId, new Vector4(forwardDirection.x, forwardDirection.y, forwardDirection.z, 0f));
+                        if (keyword is "POINT" or "POINT_COOKIE" or "SPOT") properties.SetTexture(s_LightTextureB0Id, ForwardLights.Attenuation);
+                        string shadowKeyword = null, softKeyword = null;
+                        if (l == ForwardLights.Main)
+                        {
+                            if (s_ScreenShadows)
+                            {
+                                shadowKeyword = "SHADOWS_SCREEN";
+                                properties.SetTexture(s_ShadowMapTextureId, s_ScreenShadowMask);
+                            }
+                        }
+                        else AddPassShadow(l, true, properties, out shadowKeyword, out softKeyword);
+                        foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, k == keyword);
+                        if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, true);
+                        if (softKeyword != null) GfxStream.Keyword(softKeyword, true);
+                        // The light pass keywords of a light mixed with a shadow mask (UnityShadowLibrary.cginc's table).
+                        bool masked = shadowmask && BakedLighting.MixesShadowmask(l);
+                        bool mixing = masked && QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
+                        if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", true);
+                        if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", true);
+                        if (kind == VolumeKind.View)
+                        {
+                            GfxStream.StateOverride(s_LightStencil);
+                            Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
+                            GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
+                        }
+                        else
+                        {
+                            ulong volumeMesh = volume.Sync();
+                            if (kind == VolumeKind.Marked)
+                            {
+                                GfxStream.StateOverride(s_VolumeMark);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
+                                GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
+                                GfxStream.StateOverride(s_VolumeMarked);
+                            }
+                            else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
+                            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
+                            GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, extraProperties: properties);
+                        }
+                        if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
+                        if (softKeyword != null) GfxStream.Keyword(softKeyword, false);
+                        if (masked) GfxStream.Keyword("SHADOWS_SHADOWMASK", false);
+                        if (mixing) GfxStream.Keyword("LIGHTMAP_SHADOW_MIXING", false);
+                    }
+                }
+                finally
+                {
+                    properties.Clear();
+                }
+                if (lights.Count > 0) GfxStream.StateOverride(null);
+                foreach (var k in s_DeferredLightKeywords) GfxStream.Keyword(k, false);
+                GfxStream.GlobalFloat(s_LightAsQuad, 0f);
+                RunEvent(camera, CameraEvent.AfterLighting, light);
+                if (hdr) GfxStream.Keyword("UNITY_HDR_ON", false);
+
+                // The final pass: an LDR camera's target is cleared (its color, as the camera clears
+                // it) and takes the light buffer decoded by the shading shader's second pass, which
+                // Unity's draws over the scene's pixels (_StencilNonBackground).
+                if (!hdr)
+                {
+                    GfxStream.SetTarget(targetHandle, depthHandle);
+                    GfxStream.Viewport(viewport);
+                    GfxStream.GlobalFloat(s_StencilNonBackground, LightMarkBit);
+                    if (camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor) GfxStream.Clear(GfxStream.ClearColor, background);
+                    GfxStream.GlobalTexture(s_LightBufferId, lightHandle);
+                }
+                RunEvent(camera, CameraEvent.BeforeFinalPass, light);
+                if (!hdr && shading != null)
+                {
+                    GfxStream.SetTarget(targetHandle, depthHandle);
+                    GfxStream.Viewport(viewport);
+                    GfxStream.Camera(Matrix4x4.identity, Immediate.Ortho);
+                    // The pass's stencil reference names _StencilNonBackground, which the material
+                    // answers (Unity's is a global).
+                    var final = BlendCopy(ref s_ShadingLdr, shading, src, dst);
+                    if (!final.TryGetStoredFloat(s_StencilNonBackground, out float curStencil) || curStencil != LightMarkBit)
+                        final.SetFloat(s_StencilNonBackground, LightMarkBit);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
+                    GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, final.Sync(), 1, Matrix4x4.identity, Color.white);
+                    // The event after it draws with the camera's matrices.
+                    GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
+                        context.NearClip, context.FarClip, context.HasClipPlanes);
+                }
+                RunEvent(camera, CameraEvent.AfterFinalPass, light);
+
+                // The forward part draws into the camera's target, tested against the G-buffer's depth.
+                SetupCamera(targetHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
+                GfxStream.SetTarget(targetHandle, depthHandle);
+                GfxStream.Viewport(viewport);
+                GfxStream.GlobalTexture(s_CameraDepthTextureId, sampledHandle);
+                return deferred.Count;
+            }
+            finally
+            {
+                ReturnDeferredScratch(scratch);
+            }
         }
 
         /// <summary>The default reflection, then each probe over it, drawn with the reflections
         /// shader's first pass into the bound reflections buffer.</summary>
-        static void DrawReflections(Material shading, ulong quadMesh, Matrix4x4 quadModel)
+        static void DrawReflections(Material shading, ulong quadMesh, Matrix4x4 quadModel, DeferredScratch scratch)
         {
             ulong material = shading.Sync();
             // A probe blends over what is there by its falloff (the shader's blend factors).
             ulong overMaterial = BlendCopy(ref s_DeferredReflectionsOver, shading, BlendMode.SrcAlpha, BlendMode.OneMinusSrcAlpha).Sync();
+            var reflectionProperties = scratch.ReflectionProperties;
             // The default reflection first; a scene without one reflects black, which adds nothing.
             var defaultReflection = ReflectionProbe.defaultTexture;
             if (!ReferenceEquals(defaultReflection, ReflectionProbe.Black))
             {
                 var decode = ReflectionProbe.defaultTextureHDRDecodeValues;
                 DrawReflection(quadMesh, quadModel, material, defaultReflection, decode,
-                    new Vector3(-1e6f, -1e6f, -1e6f), new Vector3(1e6f, 1e6f, 1e6f), Vector3.zero, false, 1f);
+                    new Vector3(-1e6f, -1e6f, -1e6f), new Vector3(1e6f, 1e6f, 1e6f), Vector3.zero, false, 1f, reflectionProperties);
             }
-            var probes = new List<ReflectionProbe>();
-            foreach (var probe in ReflectionProbe.s_Enabled)
-                if (probe && probe.isActiveAndEnabled && (probe.texture != null || probe.mode == ReflectionProbeMode.Realtime)) probes.Add(probe);
+            var probes = scratch.Probes;
+            probes.Clear();
+            var enabledProbes = ReflectionProbe.s_Enabled;
+            for (int i = 0; i < enabledProbes.Count; i++)
+            {
+                var probe = enabledProbes[i];
+                if (probe && probe.isActiveAndEnabled && (probe.texture != null || probe.mode == ReflectionProbeMode.Realtime))
+                    probes.Add(probe);
+            }
             // Less important and larger probes first: smaller, more important ones blend over them.
             // The probes' placement as the frame began (ReflectionProbe.Drawn).
-            probes.Sort((a, b) =>
+            if (probes.Count > 1) probes.Sort(s_CompareReflectionProbes);
+            for (int i = 0; i < probes.Count; i++)
             {
-                var pa = a.Drawn;
-                var pb = b.Drawn;
-                int c = pa.Importance.CompareTo(pb.Importance);
-                if (c != 0) return c;
-                var sa = pa.Size;
-                var sb = pb.Size;
-                return (sb.x * sb.y * sb.z).CompareTo(sa.x * sa.y * sa.z);
-            });
-            foreach (var probe in probes)
-            {
+                var probe = probes[i];
                 var placement = probe.Drawn;
                 var box = placement.Bounds;
                 var tex = ReflectionProbe.TextureForDraw(probe);
                 DrawReflection(quadMesh, quadModel, overMaterial, tex, probe.textureHDRDecodeValues,
-                    box.min, box.max, placement.Position, placement.BoxProjection, Mathf.Max(placement.BlendDistance, 1e-4f));
+                    box.min, box.max, placement.Position, placement.BoxProjection, Mathf.Max(placement.BlendDistance, 1e-4f), reflectionProperties);
             }
+            probes.Clear();
         }
 
         static void DrawReflection(ulong mesh, Matrix4x4 model, ulong material, Texture cube, Vector4 decode, Vector3 min, Vector3 max,
-            Vector3 position, bool boxProjection, float blendDistance)
+            Vector3 position, bool boxProjection, float blendDistance, DrawPropertyBuffer reflectionProperties)
         {
             GfxStream.Keyword("UNITY_SPECCUBE_BOX_PROJECTION", boxProjection);
             Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-            GfxStream.Draw(mesh, 0, material, 0, model, Color.white, properties: new Dictionary<int, object>
+            reflectionProperties.Clear();
+            reflectionProperties.SetFloat(s_LightAsQuad, 1f);
+            reflectionProperties.SetTexture(s_SpecCube0Id, cube);
+            reflectionProperties.SetVector(s_SpecHdr0Id, decode);
+            reflectionProperties.SetVector(s_SpecMin0Id, new Vector4(min.x, min.y, min.z, 1f));
+            reflectionProperties.SetVector(s_SpecMax0Id, new Vector4(max.x, max.y, max.z, 0f));
+            reflectionProperties.SetVector(s_SpecPos0Id, new Vector4(position.x, position.y, position.z, boxProjection ? 1f : 0f));
+            reflectionProperties.SetVector(s_SpecPos1Id, new Vector4(0f, 0f, 0f, blendDistance));
+            try
             {
-                [s_LightAsQuad] = 1f,
-                [Shader.PropertyToID("unity_SpecCube0")] = cube,
-                [Shader.PropertyToID("unity_SpecCube0_HDR")] = decode,
-                [Shader.PropertyToID("unity_SpecCube0_BoxMin")] = new Vector4(min.x, min.y, min.z, 1f),
-                [Shader.PropertyToID("unity_SpecCube0_BoxMax")] = new Vector4(max.x, max.y, max.z, 0f),
-                [Shader.PropertyToID("unity_SpecCube0_ProbePosition")] = new Vector4(position.x, position.y, position.z, boxProjection ? 1f : 0f),
-                [Shader.PropertyToID("unity_SpecCube1_ProbePosition")] = new Vector4(0f, 0f, 0f, blendDistance),
-            });
+                // GfxStream.Draw resolves and serializes typedProperties immediately into the command
+                // stream before returning, so clearing and reusing reflectionProperties next draw is safe.
+                GfxStream.Draw(mesh, 0, material, 0, model, Color.white, typedProperties: reflectionProperties);
+            }
+            finally
+            {
+                reflectionProperties.Clear();
+            }
             GfxStream.Keyword("UNITY_SPECCUBE_BOX_PROJECTION", false);
         }
 

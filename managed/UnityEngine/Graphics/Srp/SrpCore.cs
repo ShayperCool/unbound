@@ -1092,6 +1092,9 @@ namespace UnityEngine.Rendering
         static readonly bool[] s_ShaderListed = new bool[8];
         /// <summary>The shader the built-in renderer last drew each setting's effect with.</summary>
         static readonly Shader[] s_RendererShaders = new Shader[8];
+        /// <summary>Registry version at which a missing built-in fallback lookup last returned null.</summary>
+        static readonly int[] s_RendererShaderMissingEpoch = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        static readonly bool[] s_RendererShaderMissingWarned = new bool[8];
         /// <summary>Unity's own shader of each setting.</summary>
         static readonly string[] s_BuiltinShaderNames =
         {
@@ -1116,6 +1119,8 @@ namespace UnityEngine.Rendering
                 s_CustomShaders[i] = null;
                 s_CustomShaderLoaded[i] = false;
                 s_RendererShaders[i] = null;
+                s_RendererShaderMissingEpoch[i] = -1;
+                s_RendererShaderMissingWarned[i] = false;
             }
             s_ScreenShadowsDisabledReported = false;
         }
@@ -1135,15 +1140,28 @@ namespace UnityEngine.Rendering
         {
             int slot = (int)type;
             var shader = GetCustomShader(type);
-            if (shader != null) s_RendererShaders[slot] = shader;
+            if (shader != null)
+            {
+                s_RendererShaders[slot] = shader;
+                s_RendererShaderMissingEpoch[slot] = -1;
+            }
             // Unlisted: Unity's own. Listed without a shader: none for depth-normals and motion
             // vectors (measured), Unity's own for the others (unmeasured).
             else if (s_RendererShaders[slot] == null && s_BuiltinShaderNames[slot] != null
                 && (!s_ShaderListed[slot] || (type != BuiltinShaderType.DepthNormals && type != BuiltinShaderType.MotionVectors)))
             {
-                s_RendererShaders[slot] = Shader.Find(s_BuiltinShaderNames[slot]);
-                if (s_ShaderListed[slot])
-                    Debug.LogWarning($"Unbound: the graphics settings give {s_ShaderModeSettings[slot]} no shader; it draws with Unity's own (what the Editor draws then is unmeasured)");
+                int regVer = Shader.s_RegistryVersion;
+                if (s_RendererShaderMissingEpoch[slot] != regVer)
+                {
+                    var found = Shader.Find(s_BuiltinShaderNames[slot]);
+                    s_RendererShaders[slot] = found;
+                    s_RendererShaderMissingEpoch[slot] = found == null ? regVer : -1;
+                    if (s_ShaderListed[slot] && !s_RendererShaderMissingWarned[slot])
+                    {
+                        s_RendererShaderMissingWarned[slot] = true;
+                        Debug.LogWarning($"Unbound: the graphics settings give {s_ShaderModeSettings[slot]} no shader; it draws with Unity's own (what the Editor draws then is unmeasured)");
+                    }
+                }
             }
             return s_RendererShaders[slot];
         }

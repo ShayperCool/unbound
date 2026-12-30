@@ -530,6 +530,8 @@ namespace Unbound.Runtime
             s_MotionDynamic.Clear();
             s_Casters.Clear();
             ClearShadowCachesForDomainReload();
+            ClearDeferredPoolsForDomainReload();
+            ClearLightVolumeCacheForDomainReload();
             s_Queued.Clear();
             s_CubeCamera.Clear();
             s_StackNeeds.Clear();

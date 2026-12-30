@@ -748,18 +748,26 @@ namespace UnityEngine
             return shader;
         }
 
+        internal static int s_RegistryVersion;
+
         internal static void Register(Shader shader)
         {
             if (shader is not null && !string.IsNullOrEmpty(shader.m_Name)
                 && !(s_ByName.TryGetValue(shader.m_Name, out var existing) && existing))
+            {
                 s_ByName[shader.m_Name] = shader;
+                s_RegistryVersion++;
+            }
         }
 
         internal static void ReplaceRegistered(Shader previous, Shader replacement)
         {
             if (replacement is null || string.IsNullOrEmpty(replacement.m_Name)) return;
             if (s_ByName.TryGetValue(replacement.m_Name, out var known) && ReferenceEquals(known, previous))
+            {
                 s_ByName[replacement.m_Name] = replacement;
+                s_RegistryVersion++;
+            }
         }
 
         /// <summary>Forgets a shader <see cref="Register"/> named (tests replace built-ins with stand-ins).</summary>
@@ -767,7 +775,10 @@ namespace UnityEngine
         {
             if (shader is not null && !string.IsNullOrEmpty(shader.m_Name)
                 && s_ByName.TryGetValue(shader.m_Name, out var known) && ReferenceEquals(known, shader))
+            {
                 s_ByName.Remove(shader.m_Name);
+                s_RegistryVersion++;
+            }
         }
 
         /// <summary>Drops cached project shader lookups (leaving built-in and non-persistent

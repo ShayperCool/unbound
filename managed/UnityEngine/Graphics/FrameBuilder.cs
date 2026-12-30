@@ -552,7 +552,7 @@ namespace Unbound.Runtime
         internal static readonly List<IDrawSource> Sources = new List<IDrawSource>();
         static long s_Sequence;
         static bool s_FlushingDeferredOffscreen;
-        static readonly List<DrawItem> s_Items = new List<DrawItem>();
+        static List<DrawItem> s_Items = new List<DrawItem>();
         /// <summary>The renderers the camera being rendered sees.</summary>
         static readonly List<Renderer> s_Visible = new List<Renderer>();
         static readonly List<string> s_DrawDescriptions = new List<string>();
@@ -863,7 +863,6 @@ namespace Unbound.Runtime
         static readonly DrawPropertyBuffer s_VertexLitProperties = new DrawPropertyBuffer(4);
         static readonly DrawPropertyBuffer s_ForwardBaseExtra = new DrawPropertyBuffer(16);
         static readonly DrawPropertyBuffer s_ForwardAddExtra = new DrawPropertyBuffer(16);
-        static readonly DrawPropertyBuffer s_DeferredLightProperties = new DrawPropertyBuffer(16);
         static readonly int s_SHArId = Shader.PropertyToID("unity_SHAr");
         static readonly int s_SHAgId = Shader.PropertyToID("unity_SHAg");
         static readonly int s_SHAbId = Shader.PropertyToID("unity_SHAb");

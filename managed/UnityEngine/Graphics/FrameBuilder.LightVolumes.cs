@@ -29,6 +29,7 @@ namespace Unbound.Runtime
         const byte LightMarkBit = 0x80, NonLightmappedBit = 0x40, VolumeMarkBit = 0x10;
 
         static Mesh s_Icosahedron, s_Icosphere, s_Pyramid;
+        static bool s_IcosahedronTried, s_IcosphereTried, s_PyramidTried;
         static bool s_VolumeMeshMissingReported;
 
         internal enum VolumeKind { View, Marked, Back, Front }
@@ -80,13 +81,13 @@ namespace Unbound.Runtime
             if (light.type == LightType.Point)
             {
                 bool fine = PointBoxHeight(position, range, context.Projection * view) > FinePointVolumeHeight;
-                mesh = fine ? BuiltinVolume(ref s_Icosphere, "icosphere.fbx") : BuiltinVolume(ref s_Icosahedron, "icosahedron.fbx");
+                mesh = fine ? BuiltinVolume(ref s_Icosphere, ref s_IcosphereTried, "icosphere.fbx") : BuiltinVolume(ref s_Icosahedron, ref s_IcosahedronTried, "icosahedron.fbx");
                 model = Matrix4x4.TRS(position, Quaternion.identity, new Vector3(range, range, range));
             }
             else
             {
                 float half = range * Mathf.Tan(light.spotAngle * 0.5f * Mathf.Deg2Rad);
-                mesh = BuiltinVolume(ref s_Pyramid, "pyramid.fbx");
+                mesh = BuiltinVolume(ref s_Pyramid, ref s_PyramidTried, "pyramid.fbx");
                 model = Matrix4x4.TRS(position, t.rotation, new Vector3(half, half, range));
             }
             if (mesh == null) return VolumeKind.View;
@@ -98,10 +99,11 @@ namespace Unbound.Runtime
             return VolumeKind.Marked;
         }
 
-        static Mesh BuiltinVolume(ref Mesh mesh, string name)
+        static Mesh BuiltinVolume(ref Mesh mesh, ref bool tried, string name)
         {
-            if (mesh == null)
+            if (mesh == null && !tried)
             {
+                tried = true;
                 mesh = BuiltinResources.Get(typeof(Mesh), name) as Mesh;
                 if (mesh == null && !s_VolumeMeshMissingReported)
                 {
@@ -110,6 +112,17 @@ namespace Unbound.Runtime
                 }
             }
             return mesh;
+        }
+
+        internal static void ClearLightVolumeCacheForDomainReload()
+        {
+            s_Icosahedron = null;
+            s_Icosphere = null;
+            s_Pyramid = null;
+            s_IcosahedronTried = false;
+            s_IcosphereTried = false;
+            s_PyramidTried = false;
+            s_VolumeMeshMissingReported = false;
         }
 
         /// <summary>A light's mode for the light passes: 0 for a realtime light, 1 for a mixed one
