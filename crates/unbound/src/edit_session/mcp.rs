@@ -15,6 +15,7 @@ impl EditSession {
             tool,
             arguments,
             reply,
+            ..
         } = cmd;
 
         match tool.as_str() {

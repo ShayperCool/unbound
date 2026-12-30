@@ -4,8 +4,8 @@ use super::{
     gui_parsers::convert_native_scene,
     resolve_edit_frame_limit,
     session::{
-        apply_atomic_play_state_transition, apply_prewarm_phase, phase_from_play_state_flags,
-        play_state_flags_from_managed_status,
+        apply_atomic_play_state_transition, apply_prewarm_phase, claim_queued_mcp_command,
+        phase_from_play_state_flags, play_state_flags_from_managed_status,
     },
 };
 use unbound_editor_ui::{NativeGuiCommand, state::SceneTree};
@@ -271,4 +271,72 @@ fn resolve_edit_frame_limit_defaults_to_five_for_screenshot_and_preserves_explic
     assert_eq!(resolve_edit_frame_limit(Some(20), Some(shot)), Some(20));
     assert_eq!(resolve_edit_frame_limit(Some(10), None), Some(10));
     assert_eq!(resolve_edit_frame_limit(Some(0), Some(shot)), Some(0));
+}
+
+#[test]
+fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry() {
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+    use unbound_mcp::{CommandState, Router, ToolOutput};
+
+    let shared = Arc::new(SharedState::new());
+    shared.set_phase(SessionPhase::Edit);
+    let (tx, rx) = mpsc::channel();
+    let router = Arc::new(Router::new(Arc::clone(&shared), tx));
+
+    // 1. Timed-out command stays in queue until resumed drain.
+    let timed_out_resp = router
+        .handle_message_for_session(
+            "edit-client",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"G","timeoutMs":25}}}"#,
+        )
+        .unwrap();
+    assert!(timed_out_resp.contains("\"timeout\""));
+
+    // 2. Cancelled command stays in queue until resumed drain.
+    let r_cancel = Arc::clone(&router);
+    let cancel_thread = thread::spawn(move || {
+        r_cancel
+            .handle_message_for_session(
+                "edit-client",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"G","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+    });
+    let expired_cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cancelled_cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        router
+            .handle_message_for_session(
+                "edit-client",
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            )
+            .is_none()
+    );
+    assert!(cancel_thread.join().unwrap().contains("\"cancelled\""));
+
+    // 3. Valid retry command.
+    let r_retry = Arc::clone(&router);
+    let retry_thread = thread::spawn(move || {
+        r_retry
+            .handle_message_for_session(
+                "edit-client",
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"G","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+    });
+    let retry_cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // EditSession claim gate skips expired & cancelled commands and claims ONLY the valid retry.
+    assert!(!claim_queued_mcp_command(&expired_cmd));
+    assert_eq!(expired_cmd.state(), CommandState::Expired);
+
+    assert!(!claim_queued_mcp_command(&cancelled_cmd));
+    assert_eq!(cancelled_cmd.state(), CommandState::Cancelled);
+
+    assert!(claim_queued_mcp_command(&retry_cmd));
+    assert_eq!(retry_cmd.state(), CommandState::Claimed);
+    retry_cmd.send_result(ToolOutput::Json(serde_json::json!({ "name": "G" })));
+    assert!(retry_thread.join().unwrap().contains("\"isError\":false"));
 }

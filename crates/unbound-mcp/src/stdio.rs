@@ -5,10 +5,12 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
+
+static NEXT_STDIO_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct StdioTransport {
     stop: Arc<AtomicBool>,
@@ -164,6 +166,10 @@ impl StdioTransport {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let session_id = format!(
+            "stdio-{}",
+            NEXT_STDIO_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+        );
 
         let handle = thread::Builder::new()
             .name("unbound-mcp-stdio".to_string())
@@ -201,7 +207,8 @@ impl StdioTransport {
                         trimmed.to_string()
                     };
 
-                    if let Some(response) = router.handle_message(&payload) {
+                    if let Some(response) = router.handle_message_for_session(&session_id, &payload)
+                    {
                         if let Err(err) = writeln!(writer, "{response}") {
                             tracing::debug!("MCP stdio write error: {err}");
                             break;
@@ -212,6 +219,7 @@ impl StdioTransport {
                         }
                     }
                 }
+                router.close_session(&session_id);
                 on_eof();
             })?;
 

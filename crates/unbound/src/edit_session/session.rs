@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 use unbound_editor_ui::{EditorBridge, NativeGuiResponse};
-use unbound_mcp::{McpServer, SessionPhase, ToolOutput};
+use unbound_mcp::{McpCommand, McpServer, SessionPhase, ToolOutput};
 use unbound_runtime::{
     FrameInput, Game, RenderMode,
     checkpoint::CheckpointStore,
@@ -298,7 +298,7 @@ impl EditSession {
                 } else {
                     // In idle Edit mode, block briefly for immediate <1 ms MCP response with near-zero CPU.
                     if let Some(cmd) = self.mcp.recv_timeout(Duration::from_millis(16)) {
-                        self.handle_command(cmd);
+                        self.dispatch_queued_mcp_command(cmd);
                         self.drain_commands();
                     }
                 }
@@ -418,17 +418,28 @@ impl EditSession {
         self.mcp.shutdown();
     }
 
+    /// Atomically claims a queued [`McpCommand`] (`Pending -> Claimed`) before closing GUI Undo
+    /// groups, invalidating editors, or invoking any handler. Already cancelled or expired
+    /// commands are skipped cleanly without mutating scene or Undo state.
+    fn dispatch_queued_mcp_command(&mut self, cmd: McpCommand) -> bool {
+        if !claim_queued_mcp_command(&cmd) {
+            return false;
+        }
+        if self.gui_undo_group_open {
+            self.close_gui_undo_group();
+        }
+        if let Some(bridge) = self.gui_bridge.as_ref() {
+            bridge.invalidate_editors(&cmd.tool);
+        }
+        self.track_mcp_undo_group(&cmd.tool);
+        self.handle_command(cmd);
+        true
+    }
+
     fn drain_commands(&mut self) {
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
-                if self.gui_undo_group_open {
-                    self.close_gui_undo_group();
-                }
-                if let Some(bridge) = self.gui_bridge.as_ref() {
-                    bridge.invalidate_editors(&cmd.tool);
-                }
-                self.track_mcp_undo_group(&cmd.tool);
-                self.handle_command(cmd);
+                self.dispatch_queued_mcp_command(cmd);
                 continue;
             }
             let Some(gui_cmd) = self
@@ -842,5 +853,21 @@ pub(super) fn apply_atomic_play_state_transition(
     }
     *last_flags = current_flags;
     shared.set_phase(phase_from_play_state_flags(current_flags, should_quit));
+    true
+}
+
+/// Shared atomic `Pending -> Claimed` gate invoked before ANY queued MCP command executes in
+/// both the idle headless loop (`recv_timeout`) and the main-loop `drain_commands` path.
+pub(super) fn claim_queued_mcp_command(cmd: &McpCommand) -> bool {
+    if let Err(state) = cmd.try_claim() {
+        tracing::debug!(
+            tool = %cmd.tool,
+            session_id = %cmd.session_id(),
+            request_id = ?cmd.request_id(),
+            state = state.as_str(),
+            "skipping already cancelled or expired queued MCP command"
+        );
+        return false;
+    }
     true
 }

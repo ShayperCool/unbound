@@ -14,7 +14,10 @@ pub use facade::{
 };
 pub use http::HttpServer;
 pub use nunit::{TestCaseResult, TestRunReport, parse_nunit_xml};
-pub use protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCommand, Router, ToolOutput};
+pub use protocol::{
+    CancelResult, CommandControl, CommandState, DEFAULT_SESSION_ID, JsonRpcError, JsonRpcRequest,
+    JsonRpcResponse, McpCommand, Router, ToolOutput,
+};
 pub use state::{
     CompileDiagnostic, CompileState, ConsoleBuffer, ConsoleCounts, ConsoleEntry, ConsoleLevel,
     ConsoleQueryResult, RenderMode, SessionPhase, SharedState, StageBreadcrumb, StatusSnapshot,
@@ -207,6 +210,7 @@ impl McpServer {
 
     pub fn shutdown(&mut self) {
         self.shared.request_shutdown();
+        self.router.cancel_all_pending("MCP server shutting down");
         if let Some(stdio) = self.stdio_transport.take() {
             stdio.request_stop();
         }
