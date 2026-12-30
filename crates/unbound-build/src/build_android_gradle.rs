@@ -4787,6 +4787,7 @@ pub fn invoke_gradle_build_incremental(
     tree_hash: &str,
     external_local_maven_repos: &[PathBuf],
     keystore_path: &Path,
+    signing: Option<&GradleSigningConfig<'_>>,
     can_cache: bool,
     clean: bool,
 ) -> Result<bool> {
@@ -4859,7 +4860,7 @@ pub fn invoke_gradle_build_incremental(
         return Ok(true);
     }
 
-    invoke_gradle_build(gradle_dir, toolchain, release, build_aab, out_path)?;
+    invoke_gradle_build(gradle_dir, toolchain, release, build_aab, signing, out_path)?;
 
     if let Some(ref key) = input_hash {
         let _ = android_incremental::store_cached_artifact(
@@ -4945,6 +4946,7 @@ pub fn invoke_gradle_build(
     toolchain: &AndroidToolchain,
     release: bool,
     build_aab: bool,
+    signing: Option<&GradleSigningConfig<'_>>,
     out_path: &Path,
 ) -> Result<()> {
     let gradle_bin = toolchain
@@ -5019,8 +5021,84 @@ pub fn invoke_gradle_build(
     {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(&built, out_path)
-        .with_context(|| format!("copying {} -> {}", built.display(), out_path.display()))?;
+
+    // In no-NDK release builds (e.g. precompiled PlaybackEngine), AGP's `stripReleaseDebugSymbols`
+    // silently skips stripping `.so` libraries merged from `.aar`/Maven plugins. Strip any
+    // remaining debug/symtab sections from `lib/*/*.so` in pure Rust, then zipalign and re-sign.
+    let mut stripped_and_resigned = false;
+    if release
+        && !build_aab
+        && let Some(sign_cfg) = signing
+    {
+        let suffix = crate::incremental::unique_tmp_suffix();
+        let tmp_unsigned = gradle_dir.join(format!("unbound-poststrip-unsigned-{suffix}.apk"));
+        let tmp_aligned = gradle_dir.join(format!("unbound-poststrip-aligned-{suffix}.apk"));
+        let strip_res = (|| -> Result<bool> {
+            let stats = crate::elf_strip::strip_unstripped_so_in_apk_zip(&built, &tmp_unsigned)?;
+            if stats.stripped_count == 0 {
+                return Ok(false);
+            }
+            println!(
+                "Stripped {} unstripped APK .so library/libraries: {:.2} MiB -> {:.2} MiB",
+                stats.stripped_count,
+                stats.bytes_before as f64 / (1024.0 * 1024.0),
+                stats.bytes_after as f64 / (1024.0 * 1024.0),
+            );
+            let mut align = Command::new(&toolchain.zipalign);
+            align
+                .args(["-f", "-p", "4"])
+                .arg(&tmp_unsigned)
+                .arg(&tmp_aligned);
+            let aout = align
+                .output()
+                .context("invoking zipalign after ELF strip")?;
+            if !aout.status.success() {
+                let stdout = String::from_utf8_lossy(&aout.stdout);
+                let stderr = String::from_utf8_lossy(&aout.stderr);
+                bail!(
+                    "zipalign failed after post-Gradle ELF strip (exit {:?}):\n{stdout}{stderr}",
+                    aout.status.code()
+                );
+            }
+            let mut sign = Command::new(&toolchain.apksigner);
+            sign.args(["sign", "--ks"])
+                .arg(sign_cfg.keystore)
+                .args([
+                    "--ks-pass",
+                    &format!("pass:{}", sign_cfg.keystore_pass),
+                    "--ks-key-alias",
+                    sign_cfg.key_alias,
+                    "--key-pass",
+                    &format!("pass:{}", sign_cfg.key_pass),
+                    "--out",
+                ])
+                .arg(out_path)
+                .arg(&tmp_aligned);
+            if let Some(ref java_home) = java_home {
+                sign.env("JAVA_HOME", java_home);
+            }
+            let sout = sign
+                .output()
+                .context("invoking apksigner sign after ELF strip")?;
+            if !sout.status.success() {
+                let stdout = String::from_utf8_lossy(&sout.stdout);
+                let stderr = String::from_utf8_lossy(&sout.stderr);
+                bail!(
+                    "apksigner sign failed after post-Gradle ELF strip (exit {:?}):\n{stdout}{stderr}",
+                    sout.status.code()
+                );
+            }
+            Ok(true)
+        })();
+        let _ = fs::remove_file(&tmp_unsigned);
+        let _ = fs::remove_file(&tmp_aligned);
+        stripped_and_resigned = strip_res?;
+    }
+
+    if !stripped_and_resigned {
+        fs::copy(&built, out_path)
+            .with_context(|| format!("copying {} -> {}", built.display(), out_path.display()))?;
+    }
 
     // Verify signed APK with `apksigner verify`.
     if !build_aab {

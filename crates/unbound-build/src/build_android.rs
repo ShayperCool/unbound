@@ -1432,6 +1432,17 @@ pub(crate) fn build_android_with_runtime(
         &mut stage_sync,
         &plugins,
     )?;
+    if args.release {
+        let (stripped_count, before_bytes, after_bytes) =
+            stage_sync.strip_planned_release_elfs(&cache_dir.join("android-so-strip"))?;
+        if stripped_count > 0 {
+            println!(
+                "Stripped {stripped_count} staged Android .so library/libraries: {:.2} MiB -> {:.2} MiB",
+                before_bytes as f64 / (1024.0 * 1024.0),
+                after_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
 
     // 4. Discover reachable build scenes + assets without copying raw files that will be baked.
     let asset_db = project.asset_db();
@@ -2075,6 +2086,12 @@ pub(crate) fn build_android_with_runtime(
                 }
             }
             let can_cache_gradle = !callbacks_state.has_post_generate_gradle();
+            let gradle_signing = GradleSigningConfig {
+                keystore: &keystore,
+                keystore_pass: &ks_pass,
+                key_alias: &key_alias,
+                key_pass: &key_pass,
+            };
             build_android_gradle::invoke_gradle_build_incremental(
                 &gradle_work_dir,
                 &toolchain,
@@ -2085,6 +2102,7 @@ pub(crate) fn build_android_with_runtime(
                 &gradle_sync.tree_hash,
                 &gradle_sync.external_local_maven_repos,
                 &keystore,
+                Some(&gradle_signing),
                 can_cache_gradle,
                 args.clean,
             )?;

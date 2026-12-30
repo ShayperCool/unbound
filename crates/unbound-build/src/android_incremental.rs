@@ -50,9 +50,9 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 5;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 6;
 /// Bump whenever Gradle no-op output cache layout changes.
-pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 8;
+pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 9;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
 pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.
@@ -177,6 +177,71 @@ impl SurgicalSync {
         normalize_rel_path(rel_path)
             .ok()
             .is_some_and(|rel| self.planned.contains_key(&rel))
+    }
+
+    /// Removes every planned entry equal to `rel_prefix` or nested under `rel_prefix/`.
+    /// Returns the number of planned entries removed.
+    pub fn remove_prefix(&mut self, rel_prefix: &str) -> usize {
+        let Ok(prefix) = normalize_rel_path(rel_prefix) else {
+            return 0;
+        };
+        if prefix.is_empty() {
+            return 0;
+        }
+        let dir_prefix = format!("{prefix}/");
+        let before = self.planned.len();
+        self.planned
+            .retain(|k, _| k != &prefix && !k.starts_with(&dir_prefix));
+        before - self.planned.len()
+    }
+
+    /// Strips non-allocatable debug and static symbol-table sections from all planned Android
+    /// release `.so` files under `lib/` using a versioned BLAKE3 cache in `cache_dir`.
+    /// Returns `(stripped_count, total_bytes_before, total_bytes_after)`.
+    pub fn strip_planned_release_elfs(&mut self, cache_dir: &Path) -> Result<(usize, u64, u64)> {
+        let so_targets: Vec<(String, PathBuf)> = self
+            .planned
+            .iter()
+            .filter_map(|(rel, src)| {
+                if !rel.starts_with("lib/") || !rel.ends_with(".so") {
+                    return None;
+                }
+                match src {
+                    PlannedSource::File { path, .. } => Some((rel.clone(), path.clone())),
+                    PlannedSource::Bytes { .. } => None,
+                }
+            })
+            .collect();
+        if so_targets.is_empty() {
+            return Ok((0, 0, 0));
+        }
+
+        let results: Vec<(String, Option<crate::elf_strip::StrippedElfFile>)> = so_targets
+            .into_par_iter()
+            .map(|(rel, path)| {
+                let stripped = crate::elf_strip::strip_elf_file_cached(&path, cache_dir);
+                (rel, stripped)
+            })
+            .collect();
+
+        let mut count = 0usize;
+        let mut before = 0u64;
+        let mut after = 0u64;
+        for (rel, stripped) in results {
+            if let Some(info) = stripped {
+                count += 1;
+                before += info.original_bytes;
+                after += info.stripped_bytes;
+                self.planned.insert(
+                    rel,
+                    PlannedSource::File {
+                        path: info.path,
+                        known_hash: None,
+                    },
+                );
+            }
+        }
+        Ok((count, before, after))
     }
 
     /// Recursively schedules all files under `src_dir` into `rel_prefix` (skipping any file whose

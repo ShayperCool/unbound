@@ -12,6 +12,7 @@ pub mod desktop_icns;
 pub(crate) mod desktop_pack_helpers;
 pub mod desktop_pe;
 pub mod desktop_templates;
+pub mod elf_strip;
 pub mod execute_method;
 pub mod il_passes;
 pub mod incremental;
