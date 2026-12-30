@@ -7619,4 +7619,169 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn write_serialized_applies_scene_validated_field_patches_and_preserves_control() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-content-build-scene-onvalidate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out_dir = dir.join("Out");
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let g_scene = "dddddddddddddddddddddddddddd0001";
+        let g_script_val = "dddddddddddddddddddddddddddd0002";
+        let g_script_ctrl = "dddddddddddddddddddddddddddd0003";
+        fs::write(
+            dir.join("Assets/Scripts/ValComp.cs"),
+            "public class ValComp : UnityEngine.MonoBehaviour {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/ValComp.cs.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {g_script_val}\nMonoImporter:\n  serializedVersion: 2\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/CtrlComp.cs"),
+            "public class CtrlComp : UnityEngine.MonoBehaviour {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/CtrlComp.cs.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {g_script_ctrl}\nMonoImporter:\n  serializedVersion: 2\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/ValidatedScene.unity"),
+            format!(
+                concat!(
+                    "%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!1 &1000\n",
+                    "GameObject:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_Component:\n",
+                    "  - component: {{fileID: 1001}}\n",
+                    "  - component: {{fileID: 1002}}\n",
+                    "  - component: {{fileID: 1003}}\n",
+                    "  - component: {{fileID: 1004}}\n",
+                    "  m_Layer: 0\n",
+                    "  m_Name: SceneRoot\n",
+                    "  m_IsActive: 1\n",
+                    "--- !u!4 &1001\n",
+                    "Transform:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n",
+                    "  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n",
+                    "  m_LocalScale: {{x: 1, y: 1, z: 1}}\n",
+                    "  m_Children: []\n",
+                    "  m_Father: {{fileID: 0}}\n",
+                    "--- !u!198 &1002\n",
+                    "ParticleSystem:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "--- !u!114 &1003\n",
+                    "MonoBehaviour:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_Enabled: 1\n",
+                    "  m_Script: {{fileID: 11500000, guid: {g_script_val}, type: 3}}\n",
+                    "  _particleSystems:\n",
+                    "  - {{fileID: 0}}\n",
+                    "  - {{fileID: 1002}}\n",
+                    "  - {{fileID: 999999}}\n",
+                    "  _keepMe: 42\n",
+                    "--- !u!114 &1004\n",
+                    "MonoBehaviour:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_Enabled: 1\n",
+                    "  m_Script: {{fileID: 11500000, guid: {g_script_ctrl}, type: 3}}\n",
+                    "  _rawValue: 77\n",
+                ),
+                g_script_val = g_script_val,
+                g_script_ctrl = g_script_ctrl,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/ValidatedScene.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_scene}\nDefaultImporter:\n"),
+        )
+        .unwrap();
+
+        let state = crate::state::test_runtime_state(&dir, false);
+        let req = serde_json::json!({
+            "fileName": "CAB-scene-onvalidate-test",
+            "internalName": "archive:/CAB-scene-onvalidate-test/CAB-scene-onvalidate-test",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "scenePath": "Assets/Scenes/ValidatedScene.unity",
+            "serializeObjects": [],
+            "scripts": {
+                g_script_val: { "name": "ValComp", "className": "ValComp", "namespace": "", "assemblyName": "Assembly-CSharp.dll" },
+                g_script_ctrl: { "name": "CtrlComp", "className": "CtrlComp", "namespace": "", "assemblyName": "Assembly-CSharp.dll" }
+            },
+            "sceneValidatedPatches": [
+                { "fileId": 1003, "fieldsYaml": "_particleSystems:\n- {fileID: 1002}\n" }
+            ]
+        });
+        write_serialized(&state, &req.to_string()).unwrap();
+
+        let bytes = fs::read(out_dir.join("CAB-scene-onvalidate-test")).unwrap();
+        let docs =
+            unbound_assets::serialized::documents_with(&bytes, |ext| ext.path.clone()).unwrap();
+        let val_doc = docs
+            .iter()
+            .find(|d| d.file_id == 1003)
+            .expect("validated scene MonoBehaviour");
+        let ps_seq = val_doc
+            .body
+            .get("_particleSystems")
+            .and_then(Value::as_seq)
+            .expect("_particleSystems array");
+        assert_eq!(
+            ps_seq.len(),
+            1,
+            "Scene OnValidate patch must replace stale 3-entry array with 1 valid ParticleSystem"
+        );
+        assert_eq!(
+            ps_seq[0].get("fileID").and_then(Value::as_i64),
+            Some(1002),
+            "Patched scene ParticleSystem ref must preserve scene fileID 1002"
+        );
+        assert_eq!(
+            val_doc.body.get("_keepMe").and_then(Value::as_i64),
+            Some(42),
+            "Untouched scene fields must be preserved"
+        );
+
+        let ctrl_doc = docs
+            .iter()
+            .find(|d| d.file_id == 1004)
+            .expect("control scene MonoBehaviour");
+        assert_eq!(
+            ctrl_doc.body.get("_rawValue").and_then(Value::as_i64),
+            Some(77),
+            "Control scene MonoBehaviour without patches must remain intact"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

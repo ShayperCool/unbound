@@ -796,5 +796,126 @@ MonoBehaviour:
                 if (System.IO.Directory.Exists(outDir)) System.IO.Directory.Delete(outDir, recursive: true);
             }
         }
+
+        [Fact]
+        public void ContentBuildInterface_WriteSceneSerializedFile_CollectsSceneOnValidatePatches_AndPreservesControl()
+        {
+            const string sceneGuid = "feed0000000000000000000000000003";
+            const string scenePath = "Assets/Scenes/ValidatedBundleScene.unity";
+
+            string sceneYaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  - component: {{fileID: 103}}
+  - component: {{fileID: 104}}
+  m_Layer: 0
+  m_Name: SceneRoot
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!198 &102
+ParticleSystem:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+--- !u!114 &103
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {ParticleCleanupOnValidateGuid}, type: 3}}
+  _particleSystems:
+  - {{fileID: 0}}
+  - {{fileID: 102}}
+  - {{fileID: 999999}}
+--- !u!114 &104
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {PlainScriptGuid}, type: 3}}
+  Value: 55
+";
+
+            using var _regVal = RegisterScript(ParticleCleanupOnValidateGuid, typeof(ParticleArrayCleanupBehaviour));
+            using var _regPlain = RegisterScript(PlainScriptGuid, typeof(PlainBehaviour));
+
+            var prevDocReader = SceneLoader.DocumentReader;
+            var prevNativeCall = Native.CallOverride;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            string outDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-cbi-scene-onval-" + Guid.NewGuid().ToString("N"));
+            string capturedWriteReq = null;
+
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+
+                SceneLoader.DocumentReader = path =>
+                    string.Equals(path, scenePath, StringComparison.OrdinalIgnoreCase)
+                        ? UnityYaml.Parse(sceneYaml)
+                        : null;
+                Native.CallOverride = (cmd, payload) =>
+                {
+                    if (cmd == "content-build-write-serialized")
+                    {
+                        capturedWriteReq = payload;
+                        return "{\"resourceFiles\":[],\"serializedObjects\":[],\"externalFileReferences\":[]}";
+                    }
+                    if (cmd == "asset-guid")
+                        return sceneGuid;
+                    return "{}";
+                };
+
+                var writeParams = new UnityEditor.Build.Content.WriteSceneParameters
+                {
+                    scenePath = scenePath,
+                    writeCommand = new UnityEditor.Build.Content.WriteCommand
+                    {
+                        fileName = "CAB-scene-onval-test.sharedAssets",
+                        internalName = "archive:/CAB-scene-onval-test/CAB-scene-onval-test.sharedAssets",
+                        serializeObjects = new List<UnityEditor.Build.Content.SerializationInfo>(),
+                    },
+                    settings = new UnityEditor.Build.Content.BuildSettings { target = BuildTarget.Android },
+                    referenceMap = new UnityEditor.Build.Content.BuildReferenceMap(),
+                };
+
+                UnityEditor.Build.Content.ContentBuildInterface.WriteSceneSerializedFile(outDir, writeParams);
+
+                Assert.NotNull(capturedWriteReq);
+                using var reqDoc = System.Text.Json.JsonDocument.Parse(capturedWriteReq!);
+                var svp = reqDoc.RootElement.GetProperty("sceneValidatedPatches");
+                Assert.Equal(1, svp.GetArrayLength());
+                Assert.Equal(103L, svp[0].GetProperty("fileId").GetInt64());
+                string fieldsYaml = svp[0].GetProperty("fieldsYaml").GetString() ?? "";
+                Assert.Contains("_particleSystems:", fieldsYaml);
+                Assert.Contains("{fileID: 102}", fieldsYaml);
+                Assert.DoesNotContain("{fileID: 0}", fieldsYaml);
+                Assert.DoesNotContain("{fileID: 999999}", fieldsYaml);
+            }
+            finally
+            {
+                SceneLoader.DocumentReader = prevDocReader;
+                Native.CallOverride = prevNativeCall;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                if (System.IO.Directory.Exists(outDir)) System.IO.Directory.Delete(outDir, recursive: true);
+            }
+        }
     }
 }
