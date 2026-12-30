@@ -678,9 +678,11 @@ class ProbePreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root/'script name.py').write_text('raise SystemExit(1)')
+            (root/'script#1.py').write_text('raise SystemExit(1)')
             (root/'probe.sh').write_text('#!/bin/sh\ntouch marker\n')
             (root/'probe.sh').chmod(0o755)
             land.validate_probes(root, [
+                'python3 script#1.py # optional comment',
                 'python3 -B "script name.py"', 'python3 -m unittest discover', 'python3 -c "print(1)"',
                 'true', './probe.sh', 'cd tests && python3 relative.py', '"$UNBOUND" doctor',
                 'python3 "$WORK/generated.py"', './target/release/unbound --version',

@@ -214,7 +214,12 @@ def simple_command(command):
     if any(c in command for c in '\n|&;()<>`'):
         return []
     try:
-        return shlex.split(command, comments=True)
+        # shlex's comment mode also truncates a hash inside an unquoted path.
+        argv = shlex.split(command)
+        for i, word in enumerate(argv):
+            if word.startswith('#'):
+                return argv[:i]
+        return argv
     except ValueError:
         return []
 
