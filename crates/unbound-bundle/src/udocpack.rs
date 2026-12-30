@@ -1129,4 +1129,42 @@ mod tests {
         bad_dir[20..24].copy_from_slice(&32u32.to_le_bytes());
         assert!(UdocPackReader::from_bytes(bad_dir).is_err());
     }
+
+    #[test]
+    fn default_config_uses_tuned_chunk_targets_and_deduplicates_scenes() {
+        let cfg = UdocPackConfig::default();
+        assert_eq!(cfg.asset_chunk_target_bytes, 1024 * 1024);
+        assert_eq!(cfg.scene_chunk_target_bytes, 8 * 1024 * 1024);
+        assert_eq!(cfg.lzma_dict_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.lzma_preset, 6);
+
+        let mut builder = UdocPackBuilder::new(cfg);
+        let mut expected = Vec::new();
+        for i in 0..8 {
+            let path = format!("scenes/Stage{i:02}.unity.udoc");
+            let raw = fake_uyb3_doc(i, 400);
+            builder.add_entry(path.clone(), raw.clone()).unwrap();
+            expected.push((path, raw));
+        }
+        let (archive, stats) = builder.finish_bytes().unwrap();
+        assert_eq!(stats.entry_count, 8);
+        assert_eq!(
+            stats.chunk_count, 1,
+            "8 small scenes fit in one 8 MiB solid scene chunk for cross-scene deduplication"
+        );
+        assert!(
+            stats.total_archive_bytes * 10 < stats.total_uncompressed_bytes,
+            "expected >10x solid compression across repeated scenes: {} vs {}",
+            stats.total_archive_bytes,
+            stats.total_uncompressed_bytes
+        );
+
+        let reader = UdocPackReader::from_bytes(archive).unwrap();
+        for (path, raw) in &expected {
+            assert_eq!(
+                reader.read_entry(path).unwrap().as_deref(),
+                Some(raw.as_slice())
+            );
+        }
+    }
 }
