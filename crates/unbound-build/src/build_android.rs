@@ -5013,6 +5013,157 @@ fn android_tex_cache_key(
     hasher.finalize().to_hex().to_string()
 }
 
+/// Collects model GUIDs that must be pinned as `GuidFileIdUsage::Unbounded` because they are
+/// registered in Unity Addressables authoring groups (`Assets/AddressableAssetsData/**/*.asset`,
+/// including folder-GUID entries) or prebuilt Addressables catalogs
+/// (`StreamingAssets/aa/catalog*.json` / `Library/com.unity.addressables/aa/**/catalog*.json`).
+/// On any read/parse failure of an Addressables group or catalog file, conservatively pins all
+/// `model_guids`.
+fn collect_addressables_pinned_model_guids(
+    project: &Project,
+    db: &unbound_project::AssetDb,
+    model_guids: &std::collections::HashSet<Guid>,
+) -> std::collections::HashSet<Guid> {
+    let mut pinned = std::collections::HashSet::new();
+    if model_guids.is_empty() {
+        return pinned;
+    }
+
+    let mut path_to_model: std::collections::HashMap<String, Guid> =
+        std::collections::HashMap::new();
+    for asset in db.iter() {
+        if !asset.is_folder && model_guids.contains(&asset.guid) {
+            path_to_model.insert(asset.path.to_ascii_lowercase(), asset.guid);
+        }
+    }
+    let pin_folder_prefix =
+        |folder_unity_path: &str,
+         path_to_model: &std::collections::HashMap<String, Guid>,
+         pinned: &mut std::collections::HashSet<Guid>| {
+            let prefix = format!(
+                "{}/",
+                folder_unity_path.trim_end_matches('/').to_ascii_lowercase()
+            );
+            for (model_path_lower, &mguid) in path_to_model {
+                if model_path_lower.starts_with(&prefix) {
+                    pinned.insert(mguid);
+                }
+            }
+        };
+
+    let pin_guid = |guid: Guid, pinned: &mut std::collections::HashSet<Guid>| {
+        if model_guids.contains(&guid) {
+            pinned.insert(guid);
+        }
+        if let Some(asset) = db.by_guid(guid) {
+            if model_guids.contains(&asset.guid) {
+                pinned.insert(asset.guid);
+            }
+            if asset.is_folder {
+                pin_folder_prefix(&asset.path, &path_to_model, pinned);
+            }
+        }
+    };
+
+    // 1. Authoring Addressables groups/settings under `Assets/AddressableAssetsData/`.
+    let aa_data_dir = project.assets.join("AddressableAssetsData");
+    if aa_data_dir.is_dir() {
+        let mut guid_buf = Vec::new();
+        for entry in walkdir::WalkDir::new(&aa_data_dir)
+            .into_iter()
+            .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return model_guids.clone();
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let candidate = trimmed
+                    .strip_prefix("- m_GUID:")
+                    .or_else(|| trimmed.strip_prefix("m_GUID:"))
+                    .or_else(|| trimmed.strip_prefix("m_AssetGUID:"));
+                if let Some(raw) = candidate {
+                    let g = raw.trim().trim_matches('"').trim_matches('\'');
+                    if let Some(guid) = Guid::parse(g) {
+                        pin_guid(guid, &mut pinned);
+                    }
+                }
+            }
+            guid_buf.clear();
+            crate::asset_discovery::scan_guid_references(&bytes, &mut guid_buf);
+            for &g in &guid_buf {
+                pin_guid(g, &mut pinned);
+            }
+        }
+    }
+
+    // 2. Prebuilt Addressables catalogs (`catalog*.json` `m_InternalIds`).
+    let prebuilt_aa_roots = [
+        project
+            .unbound_dir()
+            .join("Library/com.unity.addressables/aa"),
+        project.root.join("Library/com.unity.addressables/aa"),
+        project.assets.join("StreamingAssets/aa"),
+    ];
+    for aa_root in prebuilt_aa_roots {
+        if !aa_root.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&aa_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !(fname.starts_with("catalog") && fname.ends_with(".json")) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                return model_guids.clone();
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return model_guids.clone();
+            };
+            if let Some(ids) = val.get("m_InternalIds").and_then(|v| v.as_array()) {
+                for id_val in ids {
+                    let Some(id_str) = id_val.as_str() else {
+                        continue;
+                    };
+                    let norm = id_str.replace('\\', "/");
+                    let norm_lower = norm.to_ascii_lowercase();
+                    if let Some(&mguid) = path_to_model.get(&norm_lower) {
+                        pinned.insert(mguid);
+                    } else if norm.starts_with("Assets/") || norm.starts_with("Packages/") {
+                        pin_folder_prefix(&norm, &path_to_model, &mut pinned);
+                    }
+                }
+            }
+        }
+    }
+
+    pinned
+}
+
 /// Imports reachable `.fbx`/`.obj`/`.dae` models on the host into compact `.umesh` binary blobs
 /// (binary-encoded Unity documents + `UMB3`/`UMB4` mesh geometry with `CHUNK_CODEC_RAW` framing for
 /// single-pass APK ZIP DEFLATE) cached by content hash under
@@ -5160,6 +5311,9 @@ pub fn bake_android_models_incremental(
                     .and_modify(|e| e.merge_from(alias_usage.clone()))
                     .or_insert(alias_usage);
             }
+        }
+        for pinned_guid in collect_addressables_pinned_model_guids(project, db, &model_guids) {
+            usage.insert(pinned_guid, GuidFileIdUsage::Unbounded);
         }
         usage
     };
@@ -8515,6 +8669,15 @@ pub fn compress_android_audio_incremental(
                     if !encoded.is_empty() {
                         return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
                     }
+                }
+            } else if !imported.is_tracker && !is_tracker_ext && is_raw_pcm_ext {
+                // Degenerate 0-frame raw WAV/AIFF placeholder clip outside StreamingAssets: pack
+                // into a valid 0-frame FSB5 PCM16 container so no raw WAV/AIFF ever leaks into APK.
+                let channels = usize::from(imported.channels.max(1));
+                let rate = imported.sample_rate.max(8_000);
+                let encoded = unbound_bundle::fsb5::encode_pcm16(channels, rate, &[]);
+                if !encoded.is_empty() {
+                    return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
                 }
             }
 
@@ -14114,14 +14277,18 @@ mod tests {
         // Tiny 64-sample WAV (172 bytes): Ogg Vorbis headers are larger than 172 B, so Vorbis
         // encoding cannot shrink it and must fall back to FSB5 PCM16 instead of leaking raw .wav.
         let wav_tiny = make_wav(64);
+        // Degenerate 0-frame (44-byte) placeholder WAV: must also pack into a valid 0-frame FSB5.
+        let wav_empty = make_wav(0);
 
         let pcm_path = root.join("Assets/Audio/default_pcm.wav");
         let adpcm_path = root.join("Assets/Audio/adpcm_sfx.wav");
         let tiny_vorbis_path = root.join("Assets/Audio/tiny_click.wav");
+        let empty_wav_path = root.join("Assets/Audio/empty_placeholder.wav");
         let sa_wav_path = root.join("Assets/StreamingAssets/streamed_raw.wav");
         fs::write(&pcm_path, &wav_1s).unwrap();
         fs::write(&adpcm_path, &wav_1s).unwrap();
         fs::write(&tiny_vorbis_path, &wav_tiny).unwrap();
+        fs::write(&empty_wav_path, &wav_empty).unwrap();
         fs::write(&sa_wav_path, &wav_1s).unwrap();
 
         fs::write(
@@ -14139,12 +14306,18 @@ mod tests {
             "fileFormatVersion: 2\nguid: 10000000000000000000000000000003\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides: {}\n",
         )
         .unwrap();
+        fs::write(
+            root.join("Assets/Audio/empty_placeholder.wav.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000005\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
 
         let project = Project::open(&root).unwrap();
         let mut packed_assets = vec![
             "assets/Assets/Audio/default_pcm.wav".to_string(),
             "assets/Assets/Audio/adpcm_sfx.wav".to_string(),
             "assets/Assets/Audio/tiny_click.wav".to_string(),
+            "assets/Assets/Audio/empty_placeholder.wav".to_string(),
             "assets/Assets/StreamingAssets/streamed_raw.wav".to_string(),
         ];
         let mut asset_index = vec![
@@ -14182,6 +14355,17 @@ mod tests {
                 audio: None,
             },
             PackedAssetEntry {
+                guid: "10000000000000000000000000000005".into(),
+                unity_path: "Assets/Audio/empty_placeholder.wav".into(),
+                pack_path: "assets/Assets/Audio/empty_placeholder.wav".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("empty_placeholder".into()),
+                shader_name: None,
+                texture: None,
+                audio: None,
+            },
+            PackedAssetEntry {
                 guid: "10000000000000000000000000000004".into(),
                 unity_path: "Assets/StreamingAssets/streamed_raw.wav".into(),
                 pack_path: "assets/Assets/StreamingAssets/streamed_raw.wav".into(),
@@ -14199,6 +14383,10 @@ mod tests {
         sources.insert(
             "assets/Assets/Audio/tiny_click.wav".into(),
             tiny_vorbis_path,
+        );
+        sources.insert(
+            "assets/Assets/Audio/empty_placeholder.wav".into(),
+            empty_wav_path,
         );
         sources.insert(
             "assets/Assets/StreamingAssets/streamed_raw.wav".into(),
@@ -14263,14 +14451,226 @@ mod tests {
             64
         );
 
-        // 4. Control: StreamingAssets WAV stays completely untouched raw .wav.
+        // 4. Degenerate 0-frame placeholder WAV -> valid 0-frame FSB5 PCM16 (no raw .wav leak).
         assert_eq!(
             asset_index[3].pack_path,
+            "assets/Assets/Audio/empty_placeholder.wav.fsb"
+        );
+        let empty_fsb =
+            fs::read(&sources["assets/Assets/Audio/empty_placeholder.wav.fsb"]).unwrap();
+        assert!(empty_fsb.starts_with(b"FSB5"));
+        assert_eq!(
+            unbound_bundle::fsb5::decode(&empty_fsb, 0)
+                .unwrap()
+                .samples
+                .len(),
+            0
+        );
+
+        // 5. Control: StreamingAssets WAV stays completely untouched raw .wav.
+        assert_eq!(
+            asset_index[4].pack_path,
             "assets/Assets/StreamingAssets/streamed_raw.wav"
         );
         assert_eq!(
             sources["assets/Assets/StreamingAssets/streamed_raw.wav"],
             sa_wav_path
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bake_android_models_incremental_prunes_submeshes_respects_controls_and_invalidates_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-android-model-prune-e2e-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Models/AaFolder")).unwrap();
+        fs::create_dir_all(root.join("Assets/Resources")).unwrap();
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/AddressableAssetsData/AssetGroups")).unwrap();
+        fs::create_dir_all(root.join("Assets/StreamingAssets/aa")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/EditorBuildSettings.asset"),
+            "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n",
+        )
+        .unwrap();
+
+        // Build a 3-group OBJ yielding 3 distinct Mesh sub-assets.
+        let mut obj = String::new();
+        let mut v_base = 1usize;
+        for (idx, name) in ["ShardA", "ShardB", "ShardC"].iter().enumerate() {
+            obj.push_str(&format!("g {name}\n"));
+            let tris = 80usize;
+            for t in 0..tris {
+                let x = (idx as f32) * 10.0 + (t as f32) * 0.05;
+                obj.push_str(&format!("v {x} 0 0\nv {x} 1 0\nv {x} 0 1\n"));
+            }
+            for t in 0..tris {
+                let a = v_base + t * 3;
+                obj.push_str(&format!("f {a} {} {}\n", a + 1, a + 2));
+            }
+            v_base += tris * 3;
+        }
+
+        let g_pruned = "aa000000000000000000000000000001";
+        let g_resources = "aa000000000000000000000000000002";
+        let g_aa_group = "aa000000000000000000000000000003";
+        let g_aa_folder = "aa000000000000000000000000000004";
+        let g_aa_folder_model = "aa000000000000000000000000000005";
+        let g_catalog = "aa000000000000000000000000000006";
+        let g_prefab = "aa000000000000000000000000000007";
+
+        fs::write(
+            root.join("Assets/Models/AaFolder.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_aa_folder}\nfolderAsset: yes\n"),
+        )
+        .unwrap();
+
+        let models = [
+            ("Assets/Models/Props.obj", g_pruned),
+            ("Assets/Resources/DynProps.obj", g_resources),
+            ("Assets/Models/AaGroupProps.obj", g_aa_group),
+            ("Assets/Models/AaFolder/FolderProps.obj", g_aa_folder_model),
+            ("Assets/Models/CatalogProps.obj", g_catalog),
+            ("Assets/Models/PrefabProps.obj", g_prefab),
+        ];
+        for (rel, guid) in models {
+            fs::write(root.join(rel), &obj).unwrap();
+            fs::write(
+                root.join(format!("{rel}.meta")),
+                format!(
+                    "fileFormatVersion: 2\nguid: {guid}\nModelImporter:\n  serializedVersion: 22200\n  isReadable: 1\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        // Addressables authoring group pins `g_aa_group` directly and `g_aa_folder` as a folder.
+        fs::write(
+            root.join("Assets/AddressableAssetsData/AssetGroups/Default.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_SerializeEntries:\n  - m_GUID: {g_aa_group}\n  - m_GUID: {g_aa_folder}\n"
+            ),
+        )
+        .unwrap();
+        // Prebuilt Addressables catalog pins `Assets/Models/CatalogProps.obj`.
+        fs::write(
+            root.join("Assets/StreamingAssets/aa/catalog.json"),
+            r#"{"m_InternalIds":["Assets/Models/CatalogProps.obj"]}"#,
+        )
+        .unwrap();
+
+        // Discover the exact Mesh sub-asset fileIDs produced by the importer for this OBJ.
+        let mtl = unbound_compat::MtlRules::of(&unbound_compat::UnityVersion::new(6000, 0, 71));
+        let imported = unbound_assets::model::import_model(
+            Path::new("Assets/Models/Props.obj"),
+            obj.as_bytes(),
+            &unbound_yaml::Value::Null,
+            mtl,
+        )
+        .unwrap();
+        assert_eq!(imported.meshes.len(), 3);
+        let fid0 = imported.meshes[0].file_id.id;
+        let fid1 = imported.meshes[1].file_id.id;
+
+        // Scene references ONLY sub-mesh `fid0` on all 5 mesh-referenced models, and uses a
+        // PrefabInstance (`100100000`) reference on `g_prefab`.
+        let scene_path = root.join("Assets/Scenes/Main.unity");
+        let write_scene = |extra_pruned_fid: Option<i64>| {
+            let mut s = format!(
+                "%YAML 1.1\n--- !u!33 &10\nMeshFilter:\n  m_Mesh: {{fileID: {fid0}, guid: {g_pruned}, type: 3}}\n\
+                 --- !u!33 &11\nMeshFilter:\n  m_Mesh: {{fileID: {fid0}, guid: {g_resources}, type: 3}}\n\
+                 --- !u!33 &12\nMeshFilter:\n  m_Mesh: {{fileID: {fid0}, guid: {g_aa_group}, type: 3}}\n\
+                 --- !u!33 &13\nMeshFilter:\n  m_Mesh: {{fileID: {fid0}, guid: {g_aa_folder_model}, type: 3}}\n\
+                 --- !u!33 &14\nMeshFilter:\n  m_Mesh: {{fileID: {fid0}, guid: {g_catalog}, type: 3}}\n\
+                 --- !u!1001 &15\nPrefabInstance:\n  m_SourcePrefab: {{fileID: 100100000, guid: {g_prefab}, type: 3}}\n"
+            );
+            if let Some(fid) = extra_pruned_fid {
+                s.push_str(&format!(
+                    "--- !u!33 &16\nMeshFilter:\n  m_Mesh: {{fileID: {fid}, guid: {g_pruned}, type: 3}}\n"
+                ));
+            }
+            fs::write(&scene_path, s).unwrap();
+        };
+        write_scene(None);
+
+        let project = Project::open(&root).unwrap();
+        let db = project.asset_db();
+        let run_bake = || {
+            let mut packed_assets: Vec<String> = models
+                .iter()
+                .map(|(rel, _)| format!("assets/{rel}"))
+                .collect();
+            let mut asset_index: Vec<PackedAssetEntry> = models
+                .iter()
+                .map(|(rel, guid)| PackedAssetEntry {
+                    guid: (*guid).into(),
+                    unity_path: (*rel).into(),
+                    pack_path: format!("assets/{rel}"),
+                    kind: "model".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                })
+                .collect();
+            let mut staged = BTreeMap::new();
+            for (rel, _) in models {
+                staged.insert(format!("assets/{rel}"), root.join(rel));
+            }
+            bake_android_models_incremental(
+                &project,
+                &db,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut staged,
+            )
+            .unwrap();
+            staged
+        };
+
+        let count_meshes = |staged: &BTreeMap<String, PathBuf>, rel: &str| -> usize {
+            let umesh = fs::read(staged.get(&format!("assets/{rel}.umesh")).unwrap()).unwrap();
+            let mut n = 0usize;
+            while unbound_bundle::umesh::read_mesh_payload(&umesh, n).is_ok() {
+                n += 1;
+            }
+            n
+        };
+
+        // Run 1: Props.obj pruned to 1 sub-mesh; all 5 negative controls retain all 3 sub-meshes.
+        let staged1 = run_bake();
+        assert_eq!(count_meshes(&staged1, "Assets/Models/Props.obj"), 1);
+        assert_eq!(count_meshes(&staged1, "Assets/Resources/DynProps.obj"), 3);
+        assert_eq!(count_meshes(&staged1, "Assets/Models/AaGroupProps.obj"), 3);
+        assert_eq!(
+            count_meshes(&staged1, "Assets/Models/AaFolder/FolderProps.obj"),
+            3
+        );
+        assert_eq!(count_meshes(&staged1, "Assets/Models/CatalogProps.obj"), 3);
+        assert_eq!(count_meshes(&staged1, "Assets/Models/PrefabProps.obj"), 3);
+
+        // Run 2 (cache invalidation control): add a second sub-mesh ref to Props.obj -> cache key
+        // changes and bake emits 2 sub-meshes instead of stale 1-mesh cache entry.
+        write_scene(Some(fid1));
+        let staged2 = run_bake();
+        assert_eq!(count_meshes(&staged2, "Assets/Models/Props.obj"), 2);
+        assert_ne!(
+            staged1.get("assets/Assets/Models/Props.obj.umesh"),
+            staged2.get("assets/Assets/Models/Props.obj.umesh"),
+            "changing model_ref_fids must produce a distinct .umesh cache key"
         );
 
         let _ = fs::remove_dir_all(&root);

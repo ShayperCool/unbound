@@ -2183,6 +2183,12 @@ fn unpack_meta_compact_bone_weights(
     let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
     let idx_fmt = payload[4];
     let weight_fmt = payload[5];
+    if idx_fmt > BONE_IDX_FMT_I32 {
+        bail!("unsupported COMPACT_BONE_WEIGHTS index format {idx_fmt}");
+    }
+    if weight_fmt > BONE_WEIGHT_FMT_UNORM8 {
+        bail!("unsupported COMPACT_BONE_WEIGHTS weight format {weight_fmt}");
+    }
     if weight_fmt == BONE_WEIGHT_FMT_UNORM16 && !allow_compact {
         bail!("UMB3 forbids lossy COMPACT_BONE_WEIGHTS UNORM16 format");
     }
@@ -2308,7 +2314,7 @@ fn unpack_meta_compact_bone_weights(
                 }
                 let mode = idx_stream[0];
                 let len = u32::from_le_bytes(idx_stream[1..5].try_into().unwrap()) as usize;
-                if idx_stream.len() != 5 + len {
+                if len.checked_add(5) != Some(idx_stream.len()) {
                     bail!("COMPACT_BONE_WEIGHTS i32 index stream length mismatch");
                 }
                 let mut raw_i32 = Vec::with_capacity(len);
@@ -2379,7 +2385,7 @@ fn unpack_meta_compact_bone_weights(
                 }
                 let mode = weight_stream[0];
                 let len = u32::from_le_bytes(weight_stream[1..5].try_into().unwrap()) as usize;
-                if weight_stream.len() != 5 + len {
+                if len.checked_add(5) != Some(weight_stream.len()) {
                     bail!("COMPACT_BONE_WEIGHTS f32 weight stream length mismatch");
                 }
                 let mut raw_f32 = Vec::with_capacity(len);
@@ -6728,6 +6734,13 @@ mod tests {
         // Odd vertex count with non-zero unused high nibble must error.
         bad_bw[5] = BONE_WEIGHT_FMT_F32;
         bad_bw[6] = 0x10;
+        assert!(unpack_meta_compact_bone_weights(&bad_bw, true, &mut out).is_err());
+        // Unknown idx_fmt / weight_fmt must error even when total_indices == total_weights == 0.
+        bad_bw[6] = 0x00;
+        bad_bw[4] = 99;
+        assert!(unpack_meta_compact_bone_weights(&bad_bw, true, &mut out).is_err());
+        bad_bw[4] = BONE_IDX_FMT_U8;
+        bad_bw[5] = 99;
         assert!(unpack_meta_compact_bone_weights(&bad_bw, true, &mut out).is_err());
 
         // 3. Backwards-compatibility: a v7 header must still parse and read payloads cleanly.
