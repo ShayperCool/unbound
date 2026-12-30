@@ -14,6 +14,9 @@ an integration worktree. On pass it fast-forwards main through every branch and 
 Conflicts reject only their branch. A failed train is bisected to land the passing prefix;
 each caller waits for its own result and receives its gate log. A single queued branch keeps
 its original worktree and warm build target.
+If another caller for this repository is already selecting checks, a ready caller allows
+up to five seconds for it to register before taking the land lock. A lone caller proceeds
+immediately.
 
 Before queueing and again on the candidate tree, --probe checks shell syntax, simple
 command names, literal Python/shell script paths and literal suite selections. Compound

@@ -697,6 +697,8 @@ land.STATE = Path(sys.argv[2])
 os.environ['UNBOUND_RUNTIME_CACHE'] = str(land.STATE/'runtimes')
 land.integration_root = lambda: land.STATE/'integration'
 land_train.POLL_SECONDS = .02
+if 'TRAIN_COLLECT_SECONDS' in os.environ:
+    land_train.COLLECT_SECONDS = float(os.environ['TRAIN_COLLECT_SECONDS'])
 events = Path(sys.argv[3])
 def event(value):
     with events.open('a') as stream:
@@ -731,6 +733,15 @@ def gate(root, base, probes, full, branch, **options):
     if values.get('bad.txt') == 'fail' or ('probe-b' in probes and values.get('bad-probe.txt') == 'fail') or ('probe-a' in probes and (values.get('a.txt') != 'ok' or values.get('break-a.txt') == 'yes')):
         raise SystemExit(5)
     return None
+if os.environ.get('TRAIN_PAUSE_SELECTION'):
+    original_selection = land.automatic_checks
+    def pause_selection(*args, **kwargs):
+        land.automatic_checks = original_selection
+        (land.STATE/'selecting').touch()
+        while (land.STATE/'pause-selection').exists():
+            time.sleep(.02)
+        return original_selection(*args, **kwargs)
+    land.automatic_checks = pause_selection
 if os.environ.get('TRAIN_LEGACY_REQUEST'):
     original_selection = land.automatic_checks
     def legacy_selection(*args, **kwargs):
@@ -922,6 +933,41 @@ class TrainIntegrationTests(unittest.TestCase):
         self.assertIn('tests/projects/lighting/run.py', log)
         self.assertFalse((self.state/'land-queue.json').exists())
         self.assertEqual(self.gates(), [])
+
+    def test_nearby_requests_share_a_gate_without_holding_the_land_lock_while_planning(self):
+        first = self.branch('first', {'a.txt': 'ok'})
+        second = self.branch('second', {'b.txt': 'ok'})
+        pause = self.state/'pause-selection'
+        pause.touch()
+        preparing = self.start(second, extra_env={'TRAIN_PAUSE_SELECTION': '1'})
+        self.wait_for((self.state/'selecting').exists, 'second caller did not start selecting')
+        ready = self.start(first)
+        self.wait_for(lambda: 'collecting' in ready[1].read_text() or (self.state/'gate-running').exists(),
+                      'first caller did not reach the train')
+        self.assertIn('collecting', ready[1].read_text())
+        with self.hold():
+            pause.unlink()
+            self.registered(2)
+        results = self.finish([ready, preparing])
+        self.assertEqual([code for code, _ in results], [0, 0], results)
+        self.assertEqual(len(self.gates()), 1)
+        self.assertEqual([row['branch'] for row in self.rows()], ['first', 'second'])
+
+    def test_slow_selection_does_not_stall_a_ready_train(self):
+        first = self.branch('first', {'a.txt': 'ok'})
+        second = self.branch('second', {'b.txt': 'ok'})
+        pause = self.state/'pause-selection'
+        pause.touch()
+        preparing = self.start(second, extra_env={'TRAIN_PAUSE_SELECTION': '1'})
+        self.wait_for((self.state/'selecting').exists, 'second caller did not start selecting')
+        ready = self.start(first, extra_env={'TRAIN_COLLECT_SECONDS': '.1'})
+        code, output = self.finish([ready])[0]
+        self.assertEqual(code, 0, output)
+        self.assertIn('collecting', output)
+        self.assertEqual([row['branch'] for row in self.rows()], ['first'])
+        pause.unlink()
+        self.assertEqual(self.finish([preparing])[0][0], 0)
+        self.assertEqual(len(self.gates()), 2)
 
     def test_affected_unit_checks_run_before_queue_and_remain_in_postland(self):
         checks = ['python3 -W ignore -m unittest discover -s tests/projects/control -p test_control.py',

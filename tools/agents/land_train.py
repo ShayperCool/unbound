@@ -13,6 +13,8 @@ import time
 import uuid
 
 POLL_SECONDS = 0.5
+# Let another caller already selecting checks finish, up to half the selection budget.
+COLLECT_SECONDS = 5
 BUILD_ENVIRONMENT = ('CARGO_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'UNBOUND_BUILD_ROOT')
 IDLE_REASON = 'land train integration worktree, idle'
 # A train interrupted inside one of these leaves a checkout that cannot switch commits.
@@ -73,6 +75,30 @@ class Queue:
         except FileNotFoundError:
             pass
         return False
+
+    @contextlib.contextmanager
+    def collect(self, repo):
+        """Hold a shared marker until registration. Never wait inside a queue or land lock."""
+        key = hashlib.sha256(os.fsencode(repo)).hexdigest()
+        with (self.root/f'land-selecting-{key}.lock').open('a') as marker:
+            fcntl.flock(marker, fcntl.LOCK_SH)
+            yield
+            fcntl.flock(marker, fcntl.LOCK_UN)
+            # A sole caller proceeds immediately. Peers that die release their markers.
+            deadline = time.monotonic()+COLLECT_SECONDS
+            announced = False
+            while True:
+                try:
+                    fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    remaining = deadline-time.monotonic()
+                    if remaining <= 0:
+                        return
+                    if not announced:
+                        print(f'land: collecting concurrent requests for up to {COLLECT_SECONDS}s', flush=True)
+                        announced = True
+                    time.sleep(min(POLL_SECONDS, remaining))
 
     @contextlib.contextmanager
     def register(self, entry):
@@ -732,14 +758,13 @@ class LandTrain:
               f"{result['new'][:10]} ({result['commits']} commits)", flush=True)
         return 0
 
-    def run(self, worktree, branch, probes, full):
-        self.worktree = Path(worktree)
+    def prepare(self, repo, branch, probes, full):
         self.api.validate_probes(self.worktree, probes)
         head = self.git('rev-parse', 'HEAD')
         if self.ancestor(head, 'main'):
             self.api.die(2, 'nothing to land: the branch has no commits beyond main')
         try:
-            releases = [self.api.probe_release(probe, worktree) for probe in probes]
+            releases = [self.api.probe_release(probe, self.worktree) for probe in probes]
         except ValueError as error:
             self.api.die(2, str(error))
         probe_environment = {self.api.RELEASE_VARIABLE: os.environ.get(self.api.RELEASE_VARIABLE, '')}
@@ -751,13 +776,19 @@ class LandTrain:
         self.api.require_clean(self.worktree, 'this worktree')
         if self.git('rev-parse', 'HEAD') != head:
             self.api.die(2, 'branch changed during probe selection; retry the landing')
-        request = {'id': uuid.uuid4().hex, 'branch': branch, 'worktree': str(worktree),
-                   'repo': self.git('rev-parse', '--path-format=absolute', '--git-common-dir'),
-                   'head': head, 'probes': probes, 'releases': releases, 'full': full,
-                   'probe_environment': probe_environment, 'automatic': automatic,
-                   'build_environment': {key: os.environ.get(key) for key in BUILD_ENVIRONMENT}}
-        self.request_id = request['id']
-        with self.queue.register(request):
+        return {'id': uuid.uuid4().hex, 'branch': branch, 'worktree': str(self.worktree),
+                'repo': repo, 'head': head, 'probes': probes, 'releases': releases, 'full': full,
+                'probe_environment': probe_environment, 'automatic': automatic,
+                'build_environment': {key: os.environ.get(key) for key in BUILD_ENVIRONMENT}}
+
+    def run(self, worktree, branch, probes, full):
+        self.worktree = Path(worktree)
+        repo = self.git('rev-parse', '--path-format=absolute', '--git-common-dir')
+        with contextlib.ExitStack() as registered:
+            with self.queue.collect(repo):
+                request = self.prepare(repo, branch, probes, full)
+                self.request_id = request['id']
+                registered.enter_context(self.queue.register(request))
             while True:
                 records = self.queue.entries()
                 current = next((item for item in records if item['id'] == request['id']), None)
