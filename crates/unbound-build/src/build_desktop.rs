@@ -9162,6 +9162,15 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
                 payload_caches.push((p.clone(), hdr, offset));
             }
         }
+        // Legacy `UDC1` magic must be rejected cleanly so pre-v7 cache files never bypass integrity.
+        let legacy_probe = base.join("legacy-udc1.udoccache");
+        let mut legacy_bytes = fs::read(&payload_caches[0].0).unwrap();
+        legacy_bytes[..4].copy_from_slice(b"UDC1");
+        fs::write(&legacy_probe, &legacy_bytes).unwrap();
+        assert!(
+            read_udoc_cache_header(&legacy_probe).is_none(),
+            "legacy UDC1 cache magic must be rejected"
+        );
         assert_eq!(
             payload_caches.len(),
             3,

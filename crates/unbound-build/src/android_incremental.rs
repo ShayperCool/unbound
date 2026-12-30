@@ -303,25 +303,25 @@ impl SurgicalSync {
         }
 
         let manifest_lower = self.manifest_rel.to_ascii_lowercase();
+        let preserve_lower: Vec<String> = preserve_norm
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
         let mut seen_lower: HashMap<String, &str> = HashMap::with_capacity(self.planned.len());
-        let mut ancestor_dirs_lower: HashMap<String, &str> = HashMap::new();
+        let mut ancestor_dirs_exact: HashMap<String, (&str, &str)> = HashMap::new();
         for rel in self.planned.keys() {
             let lower = rel.to_ascii_lowercase();
-            if lower == manifest_lower
-                || lower.starts_with(&format!("{manifest_lower}/"))
-                || manifest_lower.starts_with(&format!("{lower}/"))
-            {
+            if rel_paths_overlap_lower(&lower, &manifest_lower) {
                 anyhow::bail!(
                     "planned sync path '{}' conflicts with manifest path '{}'",
                     rel,
                     self.manifest_rel
                 );
             }
-            for preserved in &preserve_norm {
-                let p_lower = preserved.to_ascii_lowercase();
-                if lower == p_lower || p_lower.starts_with(&format!("{lower}/")) {
+            for (preserved, p_lower) in preserve_norm.iter().zip(preserve_lower.iter()) {
+                if rel_paths_overlap_lower(&lower, p_lower) {
                     anyhow::bail!(
-                        "planned sync file '{}' conflicts with preserved directory '{}'",
+                        "planned sync file '{}' conflicts with preserved path '{}'",
                         rel,
                         preserved
                     );
@@ -332,16 +332,32 @@ impl SurgicalSync {
                     "conflicting case-differing planned sync paths: '{other}' and '{rel}'"
                 );
             }
-            let mut cur = lower.as_str();
-            while let Some((parent, _)) = cur.rsplit_once('/') {
-                ancestor_dirs_lower
-                    .entry(parent.to_string())
-                    .or_insert(rel.as_str());
-                cur = parent;
+            let mut cur_exact = rel.as_str();
+            let mut cur_lower = lower.as_str();
+            while let Some((parent_exact, _)) = cur_exact.rsplit_once('/') {
+                let (parent_lower, _) = cur_lower
+                    .rsplit_once('/')
+                    .expect("ascii lowercase preserves slash offsets");
+                if let Some((prev_exact, prev_child)) = ancestor_dirs_exact.get(parent_lower) {
+                    if *prev_exact != parent_exact {
+                        anyhow::bail!(
+                            "conflicting case-differing directory paths in sync plan: '{}' (from '{}') and '{}' (from '{}')",
+                            prev_exact,
+                            prev_child,
+                            parent_exact,
+                            rel
+                        );
+                    }
+                } else {
+                    ancestor_dirs_exact
+                        .insert(parent_lower.to_string(), (parent_exact, rel.as_str()));
+                }
+                cur_exact = parent_exact;
+                cur_lower = parent_lower;
             }
         }
         for (lower, rel) in &seen_lower {
-            if let Some(child_rel) = ancestor_dirs_lower.get(lower) {
+            if let Some((_, child_rel)) = ancestor_dirs_exact.get(lower) {
                 anyhow::bail!(
                     "conflicting file/directory planned sync paths: '{rel}' and '{child_rel}'"
                 );
@@ -481,15 +497,28 @@ impl SurgicalSync {
             }
         }
 
-        // 4b. Prepare destination directories and clear any blocking file ancestors, blocking
-        //     directories, or case-mismatched files sequentially before parallel writes.
-        let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        // 4b. Prepare destination directories and clear any blocking file ancestors, case-mismatched
+        //     ancestor directories (on case-insensitive filesystems), blocking directories, or
+        //     case-mismatched files sequentially before parallel writes.
+        let mut parent_rel_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
         for (rel, _, _, _) in &to_write {
             let dest = self.root.join(rel);
             if let Some(parent) = dest.parent() {
                 clear_blocking_file_ancestors(&self.root, parent, &preserve_norm, &mut removed)?;
-                parent_dirs.insert(parent.to_path_buf());
             }
+            let mut cur = rel.as_str();
+            while let Some((parent_rel, _)) = cur.rsplit_once('/') {
+                parent_rel_dirs.insert((parent_rel.matches('/').count(), parent_rel.to_string()));
+                cur = parent_rel;
+            }
+        }
+        for (_, dir_rel) in &parent_rel_dirs {
+            let dir_path = self.root.join(dir_rel);
+            ensure_dir_exact_casing(canonical_root_ref, &dir_path, dir_rel)?;
+            fs::create_dir_all(&dir_path)?;
+        }
+        for (rel, _, _, _) in &to_write {
+            let dest = self.root.join(rel);
             if let Ok(meta) = fs::symlink_metadata(&dest) {
                 if meta.is_dir() && !is_under_preserved(rel, &preserve_norm) {
                     removed += count_files_under(&dest);
@@ -510,9 +539,6 @@ impl SurgicalSync {
                     removed += 1;
                 }
             }
-        }
-        for parent in parent_dirs {
-            fs::create_dir_all(&parent)?;
         }
 
         // 4c. Write changed files in parallel (plan validation in step 1 already proved there are
@@ -566,6 +592,18 @@ impl SurgicalSync {
     }
 }
 
+/// Zero-allocation bidirectional path-overlap check on normalized lowercased relative paths.
+/// Returns true if `a_lower == b_lower` or either is a directory ancestor of the other.
+fn rel_paths_overlap_lower(a_lower: &str, b_lower: &str) -> bool {
+    a_lower == b_lower
+        || (a_lower.len() > b_lower.len()
+            && a_lower.starts_with(b_lower)
+            && a_lower.as_bytes()[b_lower.len()] == b'/')
+        || (b_lower.len() > a_lower.len()
+            && b_lower.starts_with(a_lower)
+            && b_lower.as_bytes()[a_lower.len()] == b'/')
+}
+
 /// On case-insensitive filesystems (macOS/Windows), verifies that the actual on-disk relative path
 /// casing of `dest` under `canonical_root` matches `expected_rel` verbatim so a stray/renamed file
 /// differing only in case is never mistaken for an up-to-date destination and subsequently pruned.
@@ -585,6 +623,61 @@ fn dest_casing_matches(canonical_root: Option<&Path>, dest: &Path, expected_rel:
         let _ = (canonical_root, dest, expected_rel);
         true
     }
+}
+
+/// On case-insensitive filesystems (macOS/Windows), if an existing directory at `dir_path` differs
+/// only in case from `expected_rel` (e.g. `Assets` vs `assets`), renames it via a unique sibling
+/// temp path so subsequent file writes land in the exact planned directory casing and are not
+/// pruned by `prune_untracked_tree`.
+fn ensure_dir_exact_casing(
+    canonical_root: Option<&Path>,
+    dir_path: &Path,
+    expected_rel: &str,
+) -> Result<()> {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        let _ = (canonical_root, dir_path, expected_rel);
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(dir_path) else {
+        return Ok(());
+    };
+    if !meta.is_dir() || dest_casing_matches(canonical_root, dir_path, expected_rel) {
+        return Ok(());
+    }
+    let parent = dir_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("directory {} has no parent", dir_path.display()))?;
+    let name = dir_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid directory name {}", dir_path.display()))?;
+    let canon_existing = fs::canonicalize(dir_path)
+        .with_context(|| format!("canonicalizing case-mismatched dir {}", dir_path.display()))?;
+    let pid = std::process::id();
+    let mut tmp = parent.join(format!(".{name}.unbound-case-rename.{pid}"));
+    let mut seq = 0u32;
+    while tmp.exists() {
+        seq += 1;
+        tmp = parent.join(format!(".{name}.unbound-case-rename.{pid}.{seq}"));
+    }
+    fs::rename(&canon_existing, &tmp).with_context(|| {
+        format!(
+            "renaming case-mismatched directory {} -> {}",
+            canon_existing.display(),
+            tmp.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp, dir_path) {
+        let _ = fs::rename(&tmp, &canon_existing);
+        return Err(err).with_context(|| {
+            format!(
+                "renaming directory {} -> {}",
+                tmp.display(),
+                dir_path.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 impl StageManifest {
@@ -2184,19 +2277,38 @@ mod tests {
         assert_eq!(fs::read(stage.join("assets/Foo.txt")).unwrap(), b"case-v1");
         assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
 
-        // 3. Planned file conflicting with preserved directory ancestor must fail cleanly.
+        // 3. Planned files conflicting with a preserved path (ancestor, exact, or descendant)
+        //    must all fail cleanly before touching disk.
         let mut sync_preserved = SurgicalSync::open(&stage, ".manifest.json").unwrap();
         sync_preserved
             .add_bytes("keep", b"clobber".to_vec())
             .unwrap();
         assert!(sync_preserved.commit(&preserve).is_err());
+        let mut sync_preserved_child = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_preserved_child
+            .add_bytes("keep/sub/child.bin", b"clobber-child".to_vec())
+            .unwrap();
+        assert!(sync_preserved_child.commit(&preserve).is_err());
         assert_eq!(
             fs::read(stage.join("keep/sub/protected.bin")).unwrap(),
             b"keep-me"
         );
         assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
 
-        // 4. Case-only rename across commits with identical content succeeds cleanly without
+        // 3b. Case-differing ancestor directories in the same plan (`Assets/a.txt` + `assets/b.txt`)
+        //     must be rejected cleanly before touching disk.
+        let mut sync_dir_case = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_dir_case
+            .add_bytes("Assets/a.txt", b"a".to_vec())
+            .unwrap();
+        sync_dir_case
+            .add_bytes("assets/b.txt", b"b".to_vec())
+            .unwrap();
+        assert!(sync_dir_case.commit(&preserve).is_err());
+        assert_eq!(fs::read(stage.join("assets/Foo.txt")).unwrap(), b"case-v1");
+        assert_eq!(fs::read(stage.join(".manifest.json")).unwrap(), manifest_v1);
+
+        // 4. Case-only file rename across commits with identical content succeeds cleanly without
         //    pruning the renamed file on case-insensitive filesystems.
         let mut sync_rename = SurgicalSync::open(&stage, ".manifest.json").unwrap();
         sync_rename
@@ -2214,6 +2326,48 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(actual_names, vec!["foo.txt".to_string()]);
+
+        // 5. Case-only directory rename across commits (`assets/foo.txt` -> `Assets/Sub/foo.txt`,
+        //    then `Assets/Sub/foo.txt` -> `assets/sub/foo.txt` even with a stray file in `Assets`)
+        //    must update directory casing on disk so `prune_untracked_tree` never deletes the
+        //    newly written file.
+        let mut sync_dir_upper = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_dir_upper
+            .add_bytes("Assets/Sub/foo.txt", b"case-dir-v1".to_vec())
+            .unwrap();
+        let (s_up, _) = sync_dir_upper.commit(&preserve).unwrap();
+        assert_eq!(s_up.written, 1);
+        assert_eq!(
+            fs::read(stage.join("Assets/Sub/foo.txt")).unwrap(),
+            b"case-dir-v1"
+        );
+        fs::write(stage.join("Assets/stray.txt"), b"stray").unwrap();
+
+        let mut sync_dir_lower = SurgicalSync::open(&stage, ".manifest.json").unwrap();
+        sync_dir_lower
+            .add_bytes("assets/sub/foo.txt", b"case-dir-v1".to_vec())
+            .unwrap();
+        let (s_lo, m_lo) = sync_dir_lower.commit(&preserve).unwrap();
+        assert_eq!(s_lo.written, 1);
+        assert!(m_lo.files.contains_key("assets/sub/foo.txt"));
+        assert_eq!(
+            fs::read(stage.join("assets/sub/foo.txt")).unwrap(),
+            b"case-dir-v1"
+        );
+        assert!(!stage.join("assets/stray.txt").exists());
+        let top_entries: Vec<String> = fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            top_entries.contains(&"assets".to_string()),
+            "expected exact lowercase 'assets' directory on disk, got {top_entries:?}"
+        );
+        let sub_entries: Vec<String> = fs::read_dir(stage.join("assets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(sub_entries, vec!["sub".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
     }
