@@ -7613,3 +7613,291 @@ SubShader {
         "particle trail ribbon must not spill into outer vertical bands"
     );
 }
+
+#[test]
+fn in_place_texture2d_apply_preserves_bind_groups_and_updates_pixels() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("unbound-inplace-tex-apply-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shader_src = r#"
+Shader "Tests/InPlaceTexApply" {
+    Properties { _MainTex ("Tex", 2D) = "white" {} }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.uv = v.uv; return o; }
+            float4 frag(v2f i) : SV_Target { return _MainTex.Sample(sampler_MainTex, i.uv); }
+            ENDHLSL
+        }
+    }
+}"#;
+    std::fs::write(dir.join("InPlaceTexApply.shader"), shader_src).unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let rt_h = 9501u64;
+    let mesh_h = 9502u64;
+    let mat_h = 9503u64;
+    let tex_h = 9504u64;
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x, y| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: [
+                vec![v4(0.0, 0.0), v4(2.0, 0.0), v4(0.0, 2.0)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    let make_tex = |w: i32, h: i32, filter_mode: i32, rgba: [u8; 4]| owned::Texture {
+        width: w,
+        height: h,
+        format: 0,
+        mip_count: 1,
+        data: rgba
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect(),
+        filter_mode,
+        wrap_u: 1,
+        wrap_v: 1,
+        wrap_w: 1,
+        aniso_level: 1,
+        render_target: false,
+        random_write: false,
+        auto_generate_mips: false,
+        defer_mips: false,
+        retain_resolve: false,
+        bind_ms: false,
+        depth_compare: None,
+        samples: 1,
+        depth_bits: 0,
+        layers: 1,
+        dimension: 2,
+        logical: None,
+        screen_order: false,
+        blue_first: false,
+        packed: 0,
+    };
+    renderer.apply(Upload::UploadTexture(
+        tex_h,
+        make_tex(4, 4, 0, [255, 0, 0, 255]),
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/InPlaceTexApply".into(),
+            properties: vec![(
+                PropName::from("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: tex_h,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            )],
+            ..Default::default()
+        },
+    ));
+
+    let draw_and_read = |renderer: &mut UnityRenderer| -> [u8; 4] {
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: 4,
+            screen_height: 4,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: rt_h,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Draw(commands::Draw {
+            mesh: mesh_h,
+            submesh: 0,
+            material: mat_h,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        }));
+        batch.push(Command::EndFrame);
+        renderer.execute(batch);
+        let px = renderer.read_pixels(rt_h, [0, 0, 4, 4], false).unwrap();
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    // Frame 1: initial RED texture creates material bind group.
+    assert_eq!(draw_and_read(&mut renderer), [255, 0, 0, 255]);
+
+    // Frame 2: in-place Texture2D.Apply() with GREEN pixels (same size, format, sampler)
+    // must NOT bump resources.generation or recreate bind groups, yet renders GREEN.
+    let gen_before = renderer.resources.generation;
+    let tex_gen_before = renderer.resources.textures[&tex_h].generation;
+    renderer.frame.perf = RenderPerfAccum::default();
+    renderer.apply(Upload::UploadTexture(
+        tex_h,
+        make_tex(4, 4, 0, [0, 255, 0, 255]),
+    ));
+    assert_eq!(
+        renderer.resources.generation, gen_before,
+        "in-place Texture2D.Apply() must not bump resources.generation"
+    );
+    assert_eq!(
+        renderer.resources.textures[&tex_h].generation, tex_gen_before,
+        "in-place Texture2D.Apply() must preserve GpuTexture.generation"
+    );
+    assert_eq!(draw_and_read(&mut renderer), [0, 255, 0, 255]);
+    assert_eq!(
+        renderer.frame.perf.bg_creates, 0,
+        "in-place Texture2D.Apply() must preserve material bind groups (0 bg_creates)"
+    );
+
+    // Negative control 1: changing sampler (filter_mode 0 -> 1) MUST invalidate bind groups.
+    renderer.frame.perf = RenderPerfAccum::default();
+    renderer.apply(Upload::UploadTexture(
+        tex_h,
+        make_tex(4, 4, 1, [0, 0, 255, 255]),
+    ));
+    assert!(
+        renderer.resources.generation > gen_before,
+        "sampler change must bump resources.generation"
+    );
+    assert_eq!(draw_and_read(&mut renderer), [0, 0, 255, 255]);
+    assert!(
+        renderer.frame.perf.bg_creates > 0,
+        "sampler change must recreate material bind group"
+    );
+
+    // Negative control 2: resizing texture (4x4 -> 8x8) MUST invalidate bind groups.
+    let gen_before_resize = renderer.resources.generation;
+    renderer.frame.perf = RenderPerfAccum::default();
+    renderer.apply(Upload::UploadTexture(
+        tex_h,
+        make_tex(8, 8, 1, [255, 255, 0, 255]),
+    ));
+    assert!(
+        renderer.resources.generation > gen_before_resize,
+        "texture resize must bump resources.generation"
+    );
+    assert_eq!(draw_and_read(&mut renderer), [255, 255, 0, 255]);
+    assert!(
+        renderer.frame.perf.bg_creates > 0,
+        "texture resize must recreate material bind group"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

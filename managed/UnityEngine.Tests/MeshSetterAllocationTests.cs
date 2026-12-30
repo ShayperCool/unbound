@@ -389,5 +389,106 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(mesh); }
         }
+
+        [Fact]
+        public void DynamicMeshSetVerticesSetNormalsAndRecalculateNormalsKeepDeformedOnlyAndZeroAlloc()
+        {
+            var mesh = new Mesh();
+            try
+            {
+                var verts = new Vector3[]
+                {
+                    new(0f, 0f, 0f),
+                    new(1f, 0f, 0f),
+                    new(1f, 1f, 0f),
+                    new(0f, 1f, 0f),
+                };
+                var uvs = new Vector2[]
+                {
+                    new(0f, 0f),
+                    new(1f, 0f),
+                    new(1f, 1f),
+                    new(0f, 1f),
+                };
+                var cols = new Color32[]
+                {
+                    new(255, 0, 0, 255),
+                    new(0, 255, 0, 255),
+                    new(0, 0, 255, 255),
+                    new(255, 255, 255, 255),
+                };
+                var tris = new int[] { 0, 1, 2, 0, 2, 3 };
+                var customNormals = new Vector3[]
+                {
+                    Vector3.up, Vector3.up, Vector3.up, Vector3.up,
+                };
+
+                mesh.SetVertices(verts);
+                mesh.SetUVs(0, uvs);
+                mesh.SetColors(cols);
+                mesh.SetTriangles(tris, 0);
+                mesh.RecalculateNormals();
+
+                // Initial full upload establishes m_FullUploadedVertexCount = 4.
+                mesh.Sync();
+                Assert.False(mesh.m_DeformedOnlyDirty);
+
+                // Same-count vertex update preserves the UploadMeshDeformed fast path.
+                verts[2] = new Vector3(1f, 1f, 0f);
+                mesh.SetVertices(verts);
+                Assert.True(mesh.m_DeformedOnlyDirty);
+
+                // RecalculateNormals in the same frame preserves m_DeformedOnlyDirty and produces exact normals.
+                mesh.RecalculateNormals();
+                Assert.True(mesh.m_DeformedOnlyDirty);
+                var computed = mesh.normals;
+                Assert.Equal(4, computed.Length);
+                for (int i = 0; i < 4; i++)
+                {
+                    Assert.InRange(computed[i].x, -1e-5f, 1e-5f);
+                    Assert.InRange(computed[i].y, -1e-5f, 1e-5f);
+                    Assert.InRange(computed[i].z, 1f - 1e-5f, 1f + 1e-5f);
+                }
+
+                // SetNormals in the same frame also preserves m_DeformedOnlyDirty.
+                mesh.SetNormals(customNormals);
+                Assert.True(mesh.m_DeformedOnlyDirty);
+                Assert.Equal(Vector3.up, mesh.normals[0]);
+
+                // Sync consumes the deformed-only dirty flag without rebuilding static channels.
+                mesh.Sync();
+                Assert.False(mesh.m_DeformedOnlyDirty);
+
+                // Steady-state SetVertices + RecalculateNormals allocates zero bytes on the managed heap.
+                long alloc = MeasureAlloc(() =>
+                {
+                    mesh.SetVertices(verts);
+                    mesh.RecalculateNormals();
+                }, iterations: 8);
+                Assert.Equal(0L, alloc);
+                Assert.True(mesh.m_DeformedOnlyDirty);
+
+                // Negative control 1: mutating UVs invalidates deformed-only fast path, and a
+                // subsequent RecalculateNormals in the same frame must NOT re-enable it.
+                mesh.SetUVs(0, uvs);
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.RecalculateNormals();
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+
+                // Negative control 2: mutating colors invalidates deformed-only fast path.
+                mesh.SetColors(cols);
+                Assert.False(mesh.m_DeformedOnlyDirty);
+                mesh.Sync();
+
+                // Negative control 3: resizing vertex count invalidates deformed-only fast path.
+                var grown = new Vector3[5];
+                Array.Copy(verts, grown, 4);
+                grown[4] = new Vector3(2f, 2f, 0f);
+                mesh.SetVertices(grown);
+                Assert.False(mesh.m_DeformedOnlyDirty);
+            }
+            finally { Object.DestroyImmediate(mesh); }
+        }
     }
 }

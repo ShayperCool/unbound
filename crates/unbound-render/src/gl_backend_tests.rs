@@ -4186,3 +4186,485 @@ SubShader {
         "Unlit/Color (fileID 10755) must render flat [51, 204, 102, 255], got {unlit_center:?}"
     );
 }
+
+#[test]
+fn gles_queue_state_caches_fbo_texparam_vao_and_egl_swap_interval() {
+    use wgpu::hal::gles::{
+        direct_present_srgb_compatible, egl_swap_interval_for_present_mode, state_cache_self_test,
+    };
+
+    state_cache_self_test::draw_fbo_attachment_tracking_detaches_only_bound_slots_and_kinds();
+    state_cache_self_test::texture_param_cache_skips_identical_binds_and_invalidates_on_recreate();
+    state_cache_self_test::vertex_attrib_cache_dedups_binds_enables_and_divisors();
+
+    // Uncapped present modes map to eglSwapInterval(0); VSync modes map to 1.
+    assert_eq!(
+        egl_swap_interval_for_present_mode(wgpu::PresentMode::Immediate),
+        0
+    );
+    assert_eq!(
+        egl_swap_interval_for_present_mode(wgpu::PresentMode::AutoNoVsync),
+        0
+    );
+    assert_eq!(
+        egl_swap_interval_for_present_mode(wgpu::PresentMode::Fifo),
+        1
+    );
+
+    // Gamma on GLES: Rgba8Unorm source + non-sRGB Rgba8Unorm EGL surface is direct-present compatible.
+    assert!(direct_present_srgb_compatible(
+        true,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false
+    ));
+    // Negative control: Gamma Rgba8Unorm source into an sRGB EGL surface must fall back on GLES.
+    assert!(!direct_present_srgb_compatible(
+        true,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        true
+    ));
+}
+
+#[test]
+fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "unbound-gl-pretranslate-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let _ = crate::gles_program_cache::configure_device(&device, Some(&tmp_root));
+
+    let wgsl = r#"
+@vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.5019608, 0.2509804, 0.7490196, 1.0);
+}
+"#;
+
+    let render_with_modules = |vs_mod: &wgpu::ShaderModule,
+                               fs_mod: &wgpu::ShaderModule,
+                               vs_entry: &str,
+                               fs_entry: &str,
+                               layout: &wgpu::PipelineLayout|
+     -> Vec<[u8; 4]> {
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pretranslate parity"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: vs_mod,
+                entry_point: Some(vs_entry),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: fs_mod,
+                entry_point: Some(fs_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let target = texture(
+            &device,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        read(&device, &queue, &target)
+    };
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("empty"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+
+    // 1. Reference draw via Naga WGSL compilation.
+    let naga_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("naga ref"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let ref_pixels = render_with_modules(&naga_mod, &naga_mod, "vs", "fs", &layout);
+    assert_eq!(ref_pixels[0], [128, 64, 191, 255]);
+
+    // 2. Pre-translated GLSL passthrough bypasses Naga and produces bit-exact pixels.
+    let vs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
+        glsl: "#version 450 core\nvoid main() {\n    vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);\n    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n}\n".to_string(),
+        glsl_version: 450,
+        writer_flags: 0,
+        needs_binding_remap: false,
+        name_bindings: Vec::new(),
+        sampler_pairs: Vec::new(),
+        varyings: Vec::new(),
+        clip_distance_count: 0,
+    };
+    let fs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
+        glsl: "#version 450 core\nlayout(location = 0) out vec4 _fs2p_location0;\nvoid main() {\n    _fs2p_location0 = vec4(0.5019608, 0.2509804, 0.7490196, 1.0);\n}\n".to_string(),
+        glsl_version: 450,
+        writer_flags: 0,
+        needs_binding_remap: false,
+        name_bindings: Vec::new(),
+        sampler_pairs: Vec::new(),
+        varyings: Vec::new(),
+        clip_distance_count: 0,
+    };
+    let vs_encoded = unbound_shaders::gles_pretranslate::encode_passthrough_glsl(&vs_stage);
+    let fs_encoded = unbound_shaders::gles_pretranslate::encode_passthrough_glsl(&fs_stage);
+
+    let hits_before = unsafe {
+        device
+            .as_hal::<Gles>()
+            .map_or(0, |hal| hal.pretranslated_glsl_hits())
+    };
+    let vs_pre = unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some("pretranslated vs"),
+            entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                name: std::borrow::Cow::Borrowed("vs"),
+                workgroup_size: (0, 0, 0),
+            }]),
+            glsl: Some(std::borrow::Cow::Owned(vs_encoded)),
+            ..Default::default()
+        })
+    };
+    let fs_pre = unsafe {
+        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+            label: Some("pretranslated fs"),
+            entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                name: std::borrow::Cow::Borrowed("fs"),
+                workgroup_size: (0, 0, 0),
+            }]),
+            glsl: Some(std::borrow::Cow::Owned(fs_encoded)),
+            ..Default::default()
+        })
+    };
+    // Batch-precompile via the 2-phase pipelined GL link path first.
+    let precompiled = device.precompile_gles_programs(&[wgpu::GlesProgramPrecompile {
+        layout: &layout,
+        vertex: &vs_pre,
+        vertex_entry: "vs",
+        fragment: Some(&fs_pre),
+        fragment_entry: Some("fs"),
+        label: Some("pretranslate parity"),
+    }]);
+    assert_eq!(
+        precompiled, 1,
+        "pipelined precompile_gles_programs should link the pre-translated program"
+    );
+    let pre_pixels = render_with_modules(&vs_pre, &fs_pre, "vs", "fs", &layout);
+    let hits_after = unsafe {
+        device
+            .as_hal::<Gles>()
+            .map_or(0, |hal| hal.pretranslated_glsl_hits())
+    };
+    assert!(
+        hits_after >= hits_before + 2,
+        "pre-translated VS + FS must bypass Naga and increment pretranslated_glsl_hits (before={hits_before}, after={hits_after})"
+    );
+    assert_eq!(
+        pre_pixels, ref_pixels,
+        "pre-translated GLSL passthrough must produce bit-exact pixels matching Naga WGSL"
+    );
+
+    // 3. Verify the .ugsl translated-GLSL disk cache wrote entries for the cold Naga compile.
+    let cache_dir = tmp_root.join("gl-program-cache");
+    let ugsl_count = std::fs::read_dir(&cache_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ugsl"))
+        .count();
+    assert!(
+        ugsl_count >= 2,
+        "cold WGSL compile must persist translated GLSL .ugsl cache entries (found {ugsl_count})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn gl_gamma_direct_present_blit_preserves_exact_gamma_bytes() {
+    use wgpu::hal::gles::glow::HasContext as _;
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+
+    // Source Gamma Rgba8Unorm screen target filled with exact mid-tone bytes [128, 64, 191, 255].
+    // Any unwanted sRGB encode/decode shifts 128 -> ~188 or ~55 (>50 units error).
+    let expected = [128u8, 64, 191, 255];
+    let src_tex = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        &[],
+    );
+    let src_bytes: Vec<u8> = expected.iter().copied().cycle().take(4 * 4 * 4).collect();
+    queue.write_texture(
+        src_tex.as_image_copy(),
+        &src_bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    // 1. Reference shader present onto non-sRGB Rgba8Unorm (color_space=0 Gamma, srgb=false).
+    let shader_dst = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    let mut pipelines = crate::pipelines::Pipelines::new(&device, None);
+    let blit_pipe = pipelines.blit(&device, TARGET);
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let params = crate::surface::present_params(&device);
+    let frame = crate::executor::Presented {
+        color: src_tex.create_view(&Default::default()),
+        size: (4, 4),
+        frame: 1,
+        color_space: 0,
+        top_down: false,
+        fixed_game_view: false,
+        is_scene_view: false,
+        slot: 0,
+        stats: Default::default(),
+    };
+    let mode = crate::surface::present_mode_uniform(&frame, false);
+    queue.write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+    let bg = crate::surface::create_present_bind_group(
+        &device,
+        &pipelines.blit_layout,
+        &sampler,
+        &frame,
+        &params,
+    );
+    {
+        let dst_view = shader_dst.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gamma shader present ref"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            crate::surface::draw_present(&mut pass, (&blit_pipe, &bg), (4, 4), (4, 4), false);
+        }
+        queue.submit([enc.finish()]);
+    }
+    let shader_pixels = read(&device, &queue, &shader_dst);
+    assert_eq!(shader_pixels, vec![expected; 16]);
+
+    // 2. Direct glBlitFramebuffer onto non-sRGB Rgba8Unorm FBO (matching Gamma EGL surface).
+    let direct_dst = texture(
+        &device,
+        (4, 4, 1),
+        1,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        &[],
+    );
+    // Negative control target: sRGB FBO with GL_FRAMEBUFFER_SRGB enabled (the old bug).
+    let srgb_dst = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("srgb negative control"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    // Mark `direct_dst` and `srgb_dst` initialized in wgpu-core so `copy_texture_to_buffer` does
+    // not lazy-clear over our raw `glBlitFramebuffer` output.
+    let zeros = vec![0u8; 4 * 4 * 4];
+    for dst in [&direct_dst, &srgb_dst] {
+        queue.write_texture(
+            dst.as_image_copy(),
+            &zeros,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    queue.submit([]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    let raw_tex = |t: &wgpu::Texture| -> wgpu::hal::gles::glow::Texture {
+        unsafe {
+            match t.as_hal::<Gles>().expect("GL texture").inner {
+                wgpu::hal::gles::TextureInner::Texture { raw, .. } => raw,
+                _ => panic!("expected GL texture"),
+            }
+        }
+    };
+    let src_gl = raw_tex(&src_tex);
+    let dst_gl = raw_tex(&direct_dst);
+    let srgb_gl = raw_tex(&srgb_dst);
+
+    unsafe {
+        let hal_dev = device.as_hal::<Gles>().expect("GL device");
+        let gl = hal_dev.context().lock();
+        let read_fbo = gl.create_framebuffer().unwrap();
+        let draw_fbo = gl.create_framebuffer().unwrap();
+
+        gl.disable(wgpu::hal::gles::glow::SCISSOR_TEST);
+        gl.color_mask(true, true, true, true);
+        gl.bind_framebuffer(wgpu::hal::gles::glow::READ_FRAMEBUFFER, Some(read_fbo));
+        gl.framebuffer_texture_2d(
+            wgpu::hal::gles::glow::READ_FRAMEBUFFER,
+            wgpu::hal::gles::glow::COLOR_ATTACHMENT0,
+            wgpu::hal::gles::glow::TEXTURE_2D,
+            Some(src_gl),
+            0,
+        );
+        gl.bind_framebuffer(wgpu::hal::gles::glow::DRAW_FRAMEBUFFER, Some(draw_fbo));
+        gl.framebuffer_texture_2d(
+            wgpu::hal::gles::glow::DRAW_FRAMEBUFFER,
+            wgpu::hal::gles::glow::COLOR_ATTACHMENT0,
+            wgpu::hal::gles::glow::TEXTURE_2D,
+            Some(dst_gl),
+            0,
+        );
+        gl.disable(wgpu::hal::gles::glow::FRAMEBUFFER_SRGB);
+        gl.blit_framebuffer(
+            0,
+            0,
+            4,
+            4,
+            0,
+            0,
+            4,
+            4,
+            wgpu::hal::gles::glow::COLOR_BUFFER_BIT,
+            wgpu::hal::gles::glow::NEAREST,
+        );
+
+        // Negative control: blitting Gamma Rgba8Unorm onto sRGB target with FRAMEBUFFER_SRGB on.
+        gl.framebuffer_texture_2d(
+            wgpu::hal::gles::glow::DRAW_FRAMEBUFFER,
+            wgpu::hal::gles::glow::COLOR_ATTACHMENT0,
+            wgpu::hal::gles::glow::TEXTURE_2D,
+            Some(srgb_gl),
+            0,
+        );
+        gl.enable(wgpu::hal::gles::glow::FRAMEBUFFER_SRGB);
+        gl.blit_framebuffer(
+            0,
+            0,
+            4,
+            4,
+            0,
+            0,
+            4,
+            4,
+            wgpu::hal::gles::glow::COLOR_BUFFER_BIT,
+            wgpu::hal::gles::glow::NEAREST,
+        );
+        gl.bind_framebuffer(wgpu::hal::gles::glow::READ_FRAMEBUFFER, None);
+        gl.bind_framebuffer(wgpu::hal::gles::glow::DRAW_FRAMEBUFFER, None);
+        gl.delete_framebuffer(read_fbo);
+        gl.delete_framebuffer(draw_fbo);
+    }
+
+    let direct_pixels = read(&device, &queue, &direct_dst);
+    let srgb_pixels = read(&device, &queue, &srgb_dst);
+    assert_eq!(
+        direct_pixels, shader_pixels,
+        "Gamma direct present blit onto non-sRGB Rgba8Unorm must match shader present bit-for-bit"
+    );
+    assert!(
+        srgb_pixels[0][0].abs_diff(expected[0]) > 30,
+        "negative control: sRGB destination must shift Gamma mid-tone (got {:?})",
+        srgb_pixels[0]
+    );
+}
