@@ -704,5 +704,74 @@ namespace Unbound.Tests
                 if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             }
         }
+
+        [Fact]
+        public void BakeScriptedAssets_SkipsNonScriptedTextureImporterAsset()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "unbound-bake-scripted-guard-" + Guid.NewGuid().ToString("N"));
+            string outDir = Path.Combine(root, "out");
+            Directory.CreateDirectory(outDir);
+
+            const string psdGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f01";
+            const string missingGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f02";
+            string psdYamlOut = Path.Combine(outDir, "psd.yaml");
+            string psdSicoOut = Path.Combine(outDir, "psd.sico");
+            string missingYamlOut = Path.Combine(outDir, "missing.yaml");
+
+            var tex = new UnityEngine.Texture2D(4, 4, UnityEngine.TextureFormat.RGBA32, false) { name = "Buttons", hideFlags = UnityEngine.HideFlags.HideAndDontSave };
+            var fakeLoaded = new Unbound.Runtime.LoadedFile
+            {
+                Guid = psdGuid,
+                Path = "Assets/UI/Buttons.psd",
+                MainObject = tex,
+            };
+            fakeLoaded.Objects[2800000] = tex;
+
+            var prevInfo = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
+            try
+            {
+                // Pre-register a LoadedFile so that WITHOUT the TextureImporter guard, BakeScriptedAssets
+                // would load it and bake a broken Texture2D-only YAML/SICO (dropping Sprite sub-assets).
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fakeLoaded);
+                Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = guid =>
+                {
+                    if (string.Equals(guid, psdGuid, StringComparison.OrdinalIgnoreCase))
+                        return new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = psdGuid, Path = "Assets/UI/Buttons.psd", Kind = "texture", Importer = "TextureImporter" };
+                    return null;
+                };
+
+                var req = new Unbound.Host.BakeScriptedAssetsRequest
+                {
+                    Assets = new List<Unbound.Host.BakeScriptedAssetItem>
+                    {
+                        new Unbound.Host.BakeScriptedAssetItem
+                        {
+                            Guid = psdGuid,
+                            OutputPath = psdYamlOut,
+                            SicoOutputPath = psdSicoOut,
+                        },
+                        new Unbound.Host.BakeScriptedAssetItem
+                        {
+                            Guid = missingGuid,
+                            OutputPath = missingYamlOut,
+                        },
+                    },
+                };
+
+                var resp = Unbound.Host.BuildCallbacksHost.BakeScriptedAssets(req);
+                Assert.Empty(resp.BakedGuids);
+                Assert.Empty(resp.BakedSicoAssets);
+                Assert.False(File.Exists(psdYamlOut));
+                Assert.False(File.Exists(psdSicoOut));
+                Assert.False(File.Exists(missingYamlOut));
+            }
+            finally
+            {
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(psdGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevInfo;
+                UnityEngine.Object.DestroyImmediate(tex);
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+        }
     }
 }
