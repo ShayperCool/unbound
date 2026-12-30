@@ -1086,11 +1086,23 @@ fn is_always_text_field(field_name: &str) -> bool {
             | "guid"
             | "m_Tag"
             | "m_AtlasTags"
+            | "m_PackedSpriteNamesToIndex"
+            | "m_FontNames"
+            | "stringParameter"
+            | "functionName"
+            | "m_AtlasName"
+    )
+}
+
+fn is_always_text_seq_field(field_name: &str) -> bool {
+    matches!(
+        field_name,
+        "m_AtlasTags" | "m_PackedSpriteNamesToIndex" | "m_FontNames" | "m_StringTagMap"
     )
 }
 
 fn allows_int_to_float_widening(class_id: i32, field_name: &str) -> bool {
-    if is_always_text_field(field_name) {
+    if !is_builtin_numeric_class(class_id) || is_always_text_field(field_name) {
         return false;
     }
     matches!(
@@ -1196,10 +1208,11 @@ fn infer_scalar_schema(class_id: i32, field_name: &str, s: &str) -> FieldSchema 
             return FieldSchema::Float;
         }
         // Built-in engine classes (e.g. AnimationClip curves, ParticleSystem curves, Transform)
-        // store numeric properties in single-precision floats even when YAML formatted tiny values
+        // store floating-point properties as 32-bit floats even when YAML formatted tiny values
         // in fixed-decimal or scientific notation (e.g. `1.23e-05` or `0.00000000000000027755576`).
-        if (is_builtin_numeric_class(class_id)
-            || allows_int_to_float_widening(class_id, field_name))
+        // Never apply lossy float coercion to user-defined scripts (`MonoBehaviour` 114, etc.),
+        // which may hold `double` fields or formatted numeric strings such as `"1.00"`.
+        if is_builtin_numeric_class(class_id)
             && (s.contains('.') || s.contains('e') || s.contains('E'))
         {
             return FieldSchema::Float;
@@ -1266,13 +1279,30 @@ fn infer_schema(
     value: &Value,
     ref_schemas: &mut Vec<(RefTypeKey, FieldSchema)>,
 ) -> FieldSchema {
+    infer_schema_inner(class_id, field_name, value, false, ref_schemas)
+}
+
+fn infer_schema_inner(
+    class_id: i32,
+    field_name: &str,
+    value: &Value,
+    force_text: bool,
+    ref_schemas: &mut Vec<(RefTypeKey, FieldSchema)>,
+) -> FieldSchema {
     match value {
         Value::Null => FieldSchema::Null,
-        Value::Scalar(s) => infer_scalar_schema(class_id, field_name, s),
+        Value::Scalar(s) => {
+            if force_text {
+                FieldSchema::String
+            } else {
+                infer_scalar_schema(class_id, field_name, s)
+            }
+        }
         Value::Seq(items) => {
+            let elem_force_text = force_text || is_always_text_seq_field(field_name);
             let mut elem = FieldSchema::Null;
             for item in items {
-                let s = infer_schema(class_id, "data", item, ref_schemas);
+                let s = infer_schema_inner(class_id, "data", item, elem_force_text, ref_schemas);
                 elem = merge_schema(elem, s, class_id, "data");
             }
             if elem == FieldSchema::Null {
@@ -1293,7 +1323,7 @@ fn infer_schema(
                     if let Some(ref key) = ref_key
                         && !key.0.is_empty()
                     {
-                        let data_schema = infer_schema(-2, "Base", v, ref_schemas);
+                        let data_schema = infer_schema_inner(-2, "Base", v, false, ref_schemas);
                         if let Some((_, existing)) =
                             ref_schemas.iter_mut().find(|(rk, _)| rk == key)
                         {
@@ -1305,7 +1335,7 @@ fn infer_schema(
                     }
                     FieldSchema::RefData
                 } else {
-                    infer_schema(class_id, k, v, ref_schemas)
+                    infer_schema_inner(class_id, k, v, force_text, ref_schemas)
                 };
                 if let Some((_, existing)) = fields.iter_mut().find(|(ek, _)| ek == k) {
                     let prev = std::mem::replace(existing, FieldSchema::Null);
@@ -2663,6 +2693,142 @@ mod tests {
         assert_eq!(
             decoded[1].body.get("_typelessdata").and_then(Value::as_str),
             Some("deadbeef01020304")
+        );
+    }
+
+    #[test]
+    fn serialized_file_preserves_monobehaviour_doubles_and_text_collections() {
+        let mb1 = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400001,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("MB1".into())),
+                ("time".into(), Value::Scalar("0.1234567890123456".into())),
+                ("x".into(), Value::Scalar("1.00".into())),
+                ("y".into(), Value::Scalar("0".into())),
+            ])),
+        };
+        let mb2 = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400002,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("MB2".into())),
+                ("time".into(), Value::Scalar("0.9876543210987654".into())),
+                ("x".into(), Value::Scalar("2.50".into())),
+                ("y".into(), Value::Scalar("0.5".into())),
+            ])),
+        };
+        let sprite_doc = unbound_yaml::Document {
+            class_id: 213,
+            file_id: 21300000,
+            stripped: false,
+            type_name: "Sprite".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("1.00".into())),
+                (
+                    "m_AtlasTags".into(),
+                    Value::Seq(vec![
+                        Value::Scalar("1.00".into()),
+                        Value::Scalar("007".into()),
+                    ]),
+                ),
+            ])),
+        };
+        let mat_doc = unbound_yaml::Document {
+            class_id: 21,
+            file_id: 2100000,
+            stripped: false,
+            type_name: "Material".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("M".into())),
+                (
+                    "m_StringTagMap".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![
+                        ("first".into(), Value::Scalar("RenderType".into())),
+                        ("second".into(), Value::Scalar("1.00".into())),
+                    ]))]),
+                ),
+            ])),
+        };
+        let clip_doc = unbound_yaml::Document {
+            class_id: 74,
+            file_id: 7400000,
+            stripped: false,
+            type_name: "AnimationClip".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Clip".into())),
+                (
+                    "m_Events".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![
+                        ("time".into(), Value::Scalar("0.25".into())),
+                        ("functionName".into(), Value::Scalar("1.00".into())),
+                        ("stringParameter".into(), Value::Scalar("01.50".into())),
+                    ]))]),
+                ),
+            ])),
+        };
+
+        let written = write_serialized_file(
+            "6000.0.71f1",
+            13,
+            &[mb1, mb2, sprite_doc, mat_doc, clip_doc],
+            &[],
+        )
+        .expect("write_serialized_file");
+        let sf = SerializedFile::parse(&written.bytes).expect("parse");
+        let mb_nodes = &sf.types[0].1;
+        assert!(
+            mb_nodes
+                .iter()
+                .any(|n| n.name == "time" && n.type_name == "double"),
+            "MonoBehaviour double `time` must encode as double, not lossy float"
+        );
+        let decoded = documents_with(&written.bytes, |ext| ext.path.clone()).expect("decode");
+        assert_eq!(
+            decoded[0].body.get("time").and_then(Value::as_str),
+            Some("0.1234567890123456")
+        );
+        assert_eq!(
+            decoded[0].body.get("x").and_then(Value::as_str),
+            Some("1.00")
+        );
+        assert_eq!(decoded[0].body.get("y").and_then(Value::as_str), Some("0"));
+        assert_eq!(
+            decoded[1].body.get("y").and_then(Value::as_str),
+            Some("0.5")
+        );
+        let atlas_tags = decoded[2]
+            .body
+            .get("m_AtlasTags")
+            .and_then(Value::as_seq)
+            .expect("m_AtlasTags");
+        assert_eq!(atlas_tags[0].as_str(), Some("1.00"));
+        assert_eq!(atlas_tags[1].as_str(), Some("007"));
+        let tag_map = decoded[3]
+            .body
+            .get("m_StringTagMap")
+            .and_then(Value::as_seq)
+            .expect("m_StringTagMap");
+        assert_eq!(
+            tag_map[0].get("second").and_then(Value::as_str),
+            Some("1.00")
+        );
+        let events = decoded[4]
+            .body
+            .get("m_Events")
+            .and_then(Value::as_seq)
+            .expect("m_Events");
+        assert_eq!(
+            events[0].get("functionName").and_then(Value::as_str),
+            Some("1.00")
+        );
+        assert_eq!(
+            events[0].get("stringParameter").and_then(Value::as_str),
+            Some("01.50")
         );
     }
 }

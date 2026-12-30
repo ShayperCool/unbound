@@ -42,12 +42,12 @@ fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<Decoded> {
     }
     let image = match image::load_from_memory_with_format(bytes, format) {
         Ok(image) => image,
-        Err(_) if format == ImageFormat::Tga => {
+        Err(err) if format == ImageFormat::Tga => {
             if let Some(patched) = crate::texture::decoder::patch_tga_alpha_bits(bytes) {
                 image::load_from_memory_with_format(&patched, format)
                     .context("decoding the image")?
             } else {
-                image::load_from_memory_with_format(bytes, format).context("decoding the image")?
+                return Err(err).context("decoding the image");
             }
         }
         Err(err) => return Err(err).context("decoding the image"),

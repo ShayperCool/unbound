@@ -5074,7 +5074,7 @@ pub fn bake_android_models_incremental(
     // prefabs, YAML assets, `ProjectSettings/*.asset`, and packed `.meta` files so animation- or
     // avatar-only models (referenced exclusively by `AnimationClip` 74 / `Avatar` 90 `fileID`s)
     // can omit unreferenced `Mesh` binary payloads — matching Unity player builds.
-    let mut model_ref_usage = {
+    let model_ref_usage = {
         let mut scan_files: Vec<(PathBuf, Option<Guid>)> =
             Vec::with_capacity(yaml_files.len() + 32);
         let mut seen_scan_paths: std::collections::HashSet<PathBuf> =
@@ -5094,10 +5094,20 @@ pub fn bake_android_models_incremental(
             }
         }
         for entry in asset_index.iter() {
+            let sg = Guid::parse(&entry.guid);
+            if let Some(staged) = staged_asset_sources.get(&entry.pack_path)
+                && (matches!(entry.kind.as_str(), "prefab" | "scene" | "yaml")
+                    || entry.pack_path.ends_with(".udoc"))
+                && !entry.pack_path.ends_with(".umesh")
+                && staged.is_file()
+                && seen_scan_paths.insert(staged.clone())
+            {
+                scan_files.push((staged.clone(), sg));
+            }
             let src = resolve_unity_source_path(project, &entry.unity_path);
             let meta = PathBuf::from(format!("{}.meta", src.display()));
             if meta.is_file() && seen_scan_paths.insert(meta.clone()) {
-                scan_files.push((meta, Guid::parse(&entry.guid)));
+                scan_files.push((meta, sg));
             }
         }
         let mut model_scan_targets = model_guids.clone();
@@ -5583,17 +5593,27 @@ fn bake_android_yaml_documents_incremental_inner(
             }
         }
         for entry in asset_index.iter() {
-            if let Some(src) = staged_asset_sources.get(&entry.pack_path) {
-                let sg = Guid::parse(&entry.guid);
-                if matches!(entry.kind.as_str(), "yaml" | "prefab" | "scene")
-                    && src.is_file()
-                    && !entry.pack_path.ends_with(".udoc")
-                    && !entry.pack_path.ends_with(".umesh")
-                    && seen_scan_paths.insert(src.clone())
-                {
-                    scan_files.push((src.clone(), sg));
-                }
-                let meta = PathBuf::from(format!("{}.meta", src.display()));
+            let sg = Guid::parse(&entry.guid);
+            if let Some(src) = staged_asset_sources.get(&entry.pack_path)
+                && (matches!(entry.kind.as_str(), "yaml" | "prefab" | "scene")
+                    || entry.pack_path.ends_with(".udoc"))
+                && !entry.pack_path.ends_with(".umesh")
+                && src.is_file()
+                && seen_scan_paths.insert(src.clone())
+            {
+                scan_files.push((src.clone(), sg));
+            }
+            let real_src = asset_db
+                .by_path(&entry.unity_path)
+                .or_else(|| sg.and_then(|g| asset_db.by_guid(g)))
+                .map(|a| a.file.as_path())
+                .or_else(|| {
+                    staged_asset_sources
+                        .get(&entry.pack_path)
+                        .map(PathBuf::as_path)
+                });
+            if let Some(real_src) = real_src {
+                let meta = PathBuf::from(format!("{}.meta", real_src.display()));
                 if meta.is_file() && seen_scan_paths.insert(meta.clone()) {
                     scan_files.push((meta, sg));
                 }
@@ -8230,7 +8250,7 @@ pub fn compress_android_audio_incremental(
     let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
         .into_par_iter()
         .map(|job| {
-            let new_pack_path = if job.old_pack_path.ends_with(".ogg") {
+            let new_pack_path = if job.ext == "ogg" {
                 job.old_pack_path.clone()
             } else {
                 format!("{}.ogg", job.old_pack_path)

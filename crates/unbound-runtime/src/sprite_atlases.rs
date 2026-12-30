@@ -1091,6 +1091,9 @@ pub struct PackedSprite {
     pub name: String,
     pub page: u32,
     pub texture_rect: [f32; 4],
+    /// Offset of the sprite's trimmed texture rect from its full rect `(tx - rect.x, ty - rect.y)`.
+    #[serde(default)]
+    pub texture_rect_offset: [f32; 2],
     pub uv_transform: [f32; 4],
     pub rotation: u8,
     /// The shader properties of the sprite's secondary textures its page's secondary pages hold.
@@ -1497,7 +1500,8 @@ impl Importer for AtlasImporter<'_> {
     // 10: atlas entries store metadata and per-page blob keys; page textures load lazily on demand.
     // 11: atlas page blobs encode deferred mobile block format metadata for desktop rendering bypasses.
     // 12: unreadable member textures are warned and skipped instead of aborting the whole atlas.
-    const VERSION: u32 = 12;
+    // 13: packed sprites carry `texture_rect_offset` for trimmed/tight-packed atlas bundle serialization.
+    const VERSION: u32 = 13;
 
     fn is_cache_valid(&self, output: &PackedAtlas) -> bool {
         output.pages.iter().all(|page| {
@@ -1854,25 +1858,37 @@ impl Importer for AtlasImporter<'_> {
         // Precompute output sprite metadata in final `SpriteAtlas.GetSprites` order so `inputs`
         // and `meshes` can be dropped before decoding member mip-0 buffers (single name clone per
         // sprite).
-        let sprite_records: Vec<(usize, u128, i64, String, u32, [f32; 4], [f32; 4], u8)> =
-            sprite_atlas::texture_order(&inputs)
-                .into_iter()
-                .map(|i| {
-                    let (t, s) = chosen[i];
-                    let sprite = &textures[t].1.imported.sprites[s];
-                    let p = layout.placements[i];
-                    (
-                        i,
-                        textures[t].0.0,
-                        sprite.file_id,
-                        sprite.name.clone(),
-                        p.page,
-                        layout.texture_rect(i, inputs[i].rect),
-                        layout.uv_transform(i, inputs[i].uv_transform),
-                        p.rotation,
-                    )
-                })
-                .collect();
+        #[allow(clippy::type_complexity)]
+        let sprite_records: Vec<(
+            usize,
+            u128,
+            i64,
+            String,
+            u32,
+            [f32; 4],
+            [f32; 2],
+            [f32; 4],
+            u8,
+        )> = sprite_atlas::texture_order(&inputs)
+            .into_iter()
+            .map(|i| {
+                let (t, s) = chosen[i];
+                let sprite = &textures[t].1.imported.sprites[s];
+                let r = sprite.texture_rect;
+                let p = layout.placements[i];
+                (
+                    i,
+                    textures[t].0.0,
+                    sprite.file_id,
+                    sprite.name.clone(),
+                    p.page,
+                    layout.texture_rect(i, inputs[i].rect),
+                    [inputs[i].rect[0] - r.x, inputs[i].rect[1] - r.y],
+                    layout.uv_transform(i, inputs[i].uv_transform),
+                    p.rotation,
+                )
+            })
+            .collect();
         drop(inputs);
         drop(meshes);
 
@@ -2134,8 +2150,17 @@ impl Importer for AtlasImporter<'_> {
             .collect();
         packed.pages = main_pages;
         packed.sprites.reserve(sprite_records.len());
-        for (orig_i, texture_guid, file_id, name, page, texture_rect, uv_transform, rotation) in
-            sprite_records
+        for (
+            orig_i,
+            texture_guid,
+            file_id,
+            name,
+            page,
+            texture_rect,
+            texture_rect_offset,
+            uv_transform,
+            rotation,
+        ) in sprite_records
         {
             packed.sprites.push(PackedSprite {
                 texture: texture_guid,
@@ -2143,6 +2168,7 @@ impl Importer for AtlasImporter<'_> {
                 name,
                 page,
                 texture_rect,
+                texture_rect_offset,
                 uv_transform,
                 rotation,
                 secondary: std::mem::take(&mut secondary_props[orig_i]),
@@ -3175,6 +3201,7 @@ mod tests {
                         name: "A".into(),
                         page: 0,
                         texture_rect: [0.0, 0.0, 8.0, 8.0],
+                        texture_rect_offset: [0.0, 0.0],
                         uv_transform: [100.0, 4.0, 100.0, 4.0],
                         rotation: 0,
                         secondary: vec!["_NormalMap".into()],
@@ -3513,6 +3540,7 @@ mod tests {
                         name: format!("Sprite_{a}_{s}"),
                         page: 0,
                         texture_rect: [0.0, 0.0, 64.0, 64.0],
+                        texture_rect_offset: [0.0, 0.0],
                         uv_transform: [100.0, 32.0, 100.0, 32.0],
                         rotation: 0,
                         secondary: Vec::new(),
@@ -3616,6 +3644,7 @@ mod tests {
                         name: format!("Sp{a}"),
                         page: 0,
                         texture_rect: [0.0, 0.0, 32.0, 32.0],
+                        texture_rect_offset: [0.0, 0.0],
                         uv_transform: [100.0, 16.0, 100.0, 16.0],
                         rotation: 0,
                         secondary: vec!["_NormalMap".into()],

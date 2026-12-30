@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use unbound_yaml::Guid;
+use unbound_yaml::{Guid, Value};
 
 /// Observed external `fileID` usage for a target asset GUID across scanned YAML files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +88,8 @@ pub(crate) fn scan_files_guid_file_ids(
     merged
 }
 
-/// Scans a single YAML (or `.meta`) byte buffer for references targeting GUIDs in `targets`.
+/// Scans a single YAML, `.meta`, `.udoc` (`UYB2`/`UYB3`/`UDZ1`/`UDZ2`), or binary Unity
+/// `SerializedFile` byte buffer for references targeting GUIDs in `targets`.
 pub(crate) fn scan_yaml_bytes_guid_file_ids(
     bytes: &[u8],
     self_guid: Option<Guid>,
@@ -99,14 +100,47 @@ pub(crate) fn scan_yaml_bytes_guid_file_ids(
     if bytes.is_empty() || targets.is_empty() {
         return;
     }
-    // Skip binary files (e.g., binary SerializedFile `.asset`s).
+    if unbound_bundle::udoc::is_udoc(bytes) {
+        if let Ok(raw) = unbound_bundle::udoc::decode_cow(bytes)
+            && let Ok(docs) = unbound_scene::decode_documents(&raw)
+        {
+            for doc in &docs {
+                scan_value_guid_file_ids(
+                    &doc.body,
+                    doc.class_id,
+                    self_guid,
+                    targets,
+                    skip_prefab_bookkeeping,
+                    out,
+                );
+            }
+        }
+        return;
+    }
+    // Binary Unity SerializedFile (e.g. force-binary `.asset`/`.prefab`/`.unity`): inspect its
+    // external table and conservatively pin any referenced target GUID as `Unbounded`.
     let probe_len = bytes.len().min(512);
     if bytes[..probe_len].contains(&0) {
+        if let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(bytes) {
+            for ext in &sf.externals {
+                if ext.guid == [0u8; 16] {
+                    continue;
+                }
+                if let Some(guid) = Guid::parse(&ext.guid_hex())
+                    && Some(guid) != self_guid
+                    && targets.contains(&guid)
+                {
+                    out.insert(guid, GuidFileIdUsage::Unbounded);
+                }
+            }
+        }
         return;
     }
 
     const NEEDLE: &[u8] = b"guid:";
     let mut pos = 0usize;
+    let mut current_class_id: Option<i32> = None;
+    let mut header_scan_pos = 0usize;
     while pos + NEEDLE.len() < bytes.len() {
         let Some(rel) = find_subslice(&bytes[pos..], NEEDLE) else {
             break;
@@ -155,12 +189,18 @@ pub(crate) fn scan_yaml_bytes_guid_file_ids(
         let line_end = find_line_end(bytes, gpos + 32);
         let line = &bytes[line_start..line_end];
 
-        if skip_prefab_bookkeeping && is_prefab_bookkeeping_line(line) {
-            continue;
+        if skip_prefab_bookkeeping {
+            if let Some(cid) = last_yaml_doc_class_id(&bytes[header_scan_pos..line_start]) {
+                current_class_id = Some(cid);
+            }
+            header_scan_pos = line_start;
+            if is_prefab_bookkeeping_line(line, current_class_id) {
+                continue;
+            }
         }
 
-        // Extract `fileID:` from the enclosing `{...}` flow map on the same line, else same line,
-        // else immediately preceding or following non-empty line (block mapping).
+        // Extract `fileID:` from the enclosing `{...}` flow map on the same line, else same line
+        // (when not containing flow braces), else immediately preceding or following block line.
         let file_id = extract_file_id_near_guid(bytes, line_start, line_end, key_start);
         let entry = out
             .entry(guid)
@@ -170,6 +210,99 @@ pub(crate) fn scan_yaml_bytes_guid_file_ids(
             None => *entry = GuidFileIdUsage::Unbounded,
         }
     }
+}
+
+fn scan_value_guid_file_ids(
+    value: &Value,
+    class_id: i32,
+    self_guid: Option<Guid>,
+    targets: &HashSet<Guid>,
+    skip_prefab_bookkeeping: bool,
+    out: &mut HashMap<Guid, GuidFileIdUsage>,
+) {
+    match value {
+        Value::Map(map) => {
+            if let Some(guid_str) = map.get("guid").and_then(Value::as_str)
+                && let Some(guid) = Guid::parse(guid_str)
+                && Some(guid) != self_guid
+                && targets.contains(&guid)
+            {
+                let fid = map.get("fileID").and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                });
+                let entry = out
+                    .entry(guid)
+                    .or_insert_with(|| GuidFileIdUsage::Tracked(BTreeSet::new()));
+                match fid {
+                    Some(id) => entry.merge_id(id),
+                    None => *entry = GuidFileIdUsage::Unbounded,
+                }
+            }
+            for (k, v) in &map.0 {
+                if skip_prefab_bookkeeping
+                    && (k == "m_CorrespondingSourceObject"
+                        || k == "m_PrefabAsset"
+                        || (class_id == 1001 && k == "target"))
+                {
+                    continue;
+                }
+                scan_value_guid_file_ids(
+                    v,
+                    class_id,
+                    self_guid,
+                    targets,
+                    skip_prefab_bookkeeping,
+                    out,
+                );
+            }
+        }
+        Value::Seq(items) => {
+            for item in items {
+                scan_value_guid_file_ids(
+                    item,
+                    class_id,
+                    self_guid,
+                    targets,
+                    skip_prefab_bookkeeping,
+                    out,
+                );
+            }
+        }
+        Value::Null | Value::Scalar(_) => {}
+    }
+}
+
+fn last_yaml_doc_class_id(slice: &[u8]) -> Option<i32> {
+    const HDR: &[u8] = b"--- !u!";
+    let mut off = 0usize;
+    let mut found = None;
+    while off + HDR.len() < slice.len() {
+        let Some(rel) = find_subslice(&slice[off..], HDR) else {
+            break;
+        };
+        let pos = off + rel;
+        off = pos + HDR.len();
+        if pos > 0 && !matches!(slice[pos - 1], b'\n' | b'\r') {
+            continue;
+        }
+        let start = off;
+        let mut end = start;
+        if end < slice.len() && slice[end] == b'-' {
+            end += 1;
+        }
+        let digits_start = end;
+        while end < slice.len() && slice[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > digits_start
+            && let Ok(s) = std::str::from_utf8(&slice[start..end])
+            && let Ok(cid) = s.parse::<i32>()
+        {
+            found = Some(cid);
+        }
+    }
+    found
 }
 
 #[inline]
@@ -207,7 +340,7 @@ fn find_line_end(bytes: &[u8], pos: usize) -> usize {
     i
 }
 
-fn is_prefab_bookkeeping_line(line: &[u8]) -> bool {
+fn is_prefab_bookkeeping_line(line: &[u8], current_class_id: Option<i32>) -> bool {
     let mut trimmed = line;
     while let Some(&b) = trimmed.first() {
         if matches!(b, b' ' | b'\t' | b'-') {
@@ -218,7 +351,7 @@ fn is_prefab_bookkeeping_line(line: &[u8]) -> bool {
     }
     trimmed.starts_with(b"m_CorrespondingSourceObject:")
         || trimmed.starts_with(b"m_PrefabAsset:")
-        || trimmed.starts_with(b"target:")
+        || (current_class_id == Some(1001) && trimmed.starts_with(b"target:"))
 }
 
 fn extract_file_id_near_guid(
@@ -227,23 +360,29 @@ fn extract_file_id_near_guid(
     line_end: usize,
     guid_key_pos: usize,
 ) -> Option<i64> {
-    // 1. Prefer the enclosing `{ ... }` flow map on the same line (handles multiple refs on one line).
-    let flow_start = bytes[line_start..guid_key_pos]
+    // 1. If `guid:` sits directly inside an enclosing `{ ... }` flow map on the same line (no
+    //    intervening `}` before it and no intervening `{` after it), only that flow map may
+    //    supply its `fileID`. Never fall through to sibling flow maps on the same line.
+    let before = &bytes[line_start..guid_key_pos];
+    let after = &bytes[guid_key_pos..line_end];
+    let flow_start = before
         .iter()
-        .rposition(|&b| b == b'{')
-        .map(|off| line_start + off);
-    let flow_end = bytes[guid_key_pos..line_end]
+        .rposition(|&b| b == b'{' || b == b'}')
+        .and_then(|off| (before[off] == b'{').then_some(line_start + off));
+    let flow_end = after
         .iter()
-        .position(|&b| b == b'}')
-        .map(|off| guid_key_pos + off);
-    if let (Some(fs), Some(fe)) = (flow_start, flow_end)
-        && let Some(fid) = parse_file_id_in_slice(&bytes[fs..=fe])
-    {
-        return Some(fid);
+        .position(|&b| b == b'}' || b == b'{')
+        .and_then(|off| (after[off] == b'}').then_some(guid_key_pos + off));
+    if let (Some(fs), Some(fe)) = (flow_start, flow_end) {
+        return parse_file_id_in_slice(&bytes[fs..=fe]);
     }
 
-    // 2. Check the whole current line.
-    if let Some(fid) = parse_file_id_in_slice(&bytes[line_start..line_end]) {
+    // 2. Check the whole current line only when it contains no flow-map braces.
+    let line = &bytes[line_start..line_end];
+    if !line.contains(&b'{')
+        && !line.contains(&b'}')
+        && let Some(fid) = parse_file_id_in_slice(line)
+    {
         return Some(fid);
     }
 
@@ -436,9 +575,16 @@ MonoBehaviour:
         bin.clear();
 
         // Multiple flow maps on one line + prefab bookkeeping lines.
-        let yaml = br#"  m_Items: [{fileID: 101, guid: 66666666666666666666666666666666, type: 3}, {fileID: 202, guid: 77777777777777777777777777777777, type: 3}]
+        let yaml = br#"--- !u!1001 &100100000
+PrefabInstance:
   m_PrefabAsset: {fileID: 303, guid: 66666666666666666666666666666666, type: 3}
-  - target: {fileID: 404, guid: 77777777777777777777777777777777, type: 3}
+  m_Modification:
+    m_Modifications:
+    - target: {fileID: 404, guid: 77777777777777777777777777777777, type: 3}
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Items: [{fileID: 101, guid: 66666666666666666666666666666666, type: 3}, {fileID: 202, guid: 77777777777777777777777777777777, type: 3}]
+  target: {fileID: 505, guid: 77777777777777777777777777777777, type: 3}
 "#;
         let mut out = HashMap::new();
         scan_yaml_bytes_guid_file_ids(yaml, None, &targets, true, &mut out);
@@ -448,7 +594,91 @@ MonoBehaviour:
         );
         assert_eq!(
             out.get(&g2),
-            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([202])))
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([202, 505]))),
+            "target: must be skipped only inside PrefabInstance (1001), never inside MonoBehaviour (114)"
+        );
+    }
+
+    #[test]
+    fn flow_map_without_file_id_does_not_steal_sibling_flow_map_file_id() {
+        let g1 = Guid::parse("88888888888888888888888888888888").unwrap();
+        let g2 = Guid::parse("99999999999999999999999999999999").unwrap();
+        let targets: HashSet<Guid> = [g1, g2].into_iter().collect();
+
+        let yaml = b"  m_Items: [{fileID: 7400000, guid: 88888888888888888888888888888888, type: 3}, {guid: 99999999999999999999999999999999}]\n";
+        let mut out = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, None, &targets, false, &mut out);
+        assert_eq!(
+            out.get(&g1),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([7400000])))
+        );
+        assert_eq!(
+            out.get(&g2),
+            Some(&GuidFileIdUsage::Unbounded),
+            "sibling flow map without fileID must become Unbounded, never steal 7400000"
+        );
+    }
+
+    #[test]
+    fn scans_udoc_and_binary_serialized_file_references() {
+        let g_udoc_target = Guid::parse("abababababababababababababababab").unwrap();
+        let g_bin_target = Guid::parse("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd").unwrap();
+        let targets: HashSet<Guid> = [g_udoc_target, g_bin_target].into_iter().collect();
+
+        // 1. Baked `.udoc` (UDZ1/UYB3) payload with a PPtr reference.
+        let doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400000,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(unbound_yaml::Map::from(vec![(
+                "target".into(),
+                Value::Map(unbound_yaml::Map::from(vec![
+                    ("fileID".into(), Value::Scalar("4300000".into())),
+                    (
+                        "guid".into(),
+                        Value::Scalar("abababababababababababababababab".into()),
+                    ),
+                    ("type".into(), Value::Scalar("3".into())),
+                ])),
+            )])),
+        };
+        let uyb = unbound_scene::encode_documents(&[doc]);
+        let udoc = unbound_bundle::udoc::encode(&uyb).expect("encode udoc");
+        let mut out_udoc = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(&udoc, None, &targets, true, &mut out_udoc);
+        assert_eq!(
+            out_udoc.get(&g_udoc_target),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([4300000])))
+        );
+
+        // 2. Binary Unity `SerializedFile` referencing `g_bin_target` in its externals table.
+        let ext_guid_bytes = [0xdc; 16]; // nibble-swapped `cdcd...`
+        let written = unbound_bundle::serialized::write_serialized_file(
+            "6000.0.71f1",
+            13,
+            &[unbound_yaml::Document {
+                class_id: 114,
+                file_id: 11400000,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(unbound_yaml::Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("BinAsset".into()),
+                )])),
+            }],
+            &[unbound_bundle::serialized::External {
+                guid: ext_guid_bytes,
+                path: "Assets/Model.fbx".to_string(),
+            }],
+        )
+        .expect("write binary SerializedFile");
+        let mut out_bin = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(&written.bytes, None, &targets, true, &mut out_bin);
+        assert_eq!(
+            out_bin.get(&g_bin_target),
+            Some(&GuidFileIdUsage::Unbounded),
+            "binary SerializedFile externals must conservatively pin referenced target GUIDs"
         );
     }
 }

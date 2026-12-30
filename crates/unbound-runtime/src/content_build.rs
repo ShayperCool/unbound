@@ -345,15 +345,35 @@ impl BuildAtlasIndex {
 
 fn get_or_build_atlas_index(s: &RuntimeState) -> Option<Arc<BuildAtlasIndex>> {
     let mode_atlases = s.build_mode_atlases.as_ref()?;
-    if mode_atlases.paths.is_empty() {
-        return None;
-    }
     if let Ok(guard) = s.build_atlas_index.read()
         && let Some(ref existing) = *guard
     {
         return Some(Arc::clone(existing));
     }
-    let built = Arc::new(BuildAtlasIndex::build(&mode_atlases.paths, &s.db()));
+    let db = s.db();
+    let extensions: &[&str] = if mode_atlases.mode.starts_with("Sprite Atlas V2") {
+        &[".spriteatlasv2", ".spriteatlas"]
+    } else {
+        &[".spriteatlas"]
+    };
+    let mut paths: Vec<String> = db
+        .iter()
+        .filter(|asset| !asset.is_folder)
+        .map(|asset| asset.path.as_str())
+        .filter(|path| {
+            extensions.iter().any(|ext| {
+                path.len() > ext.len()
+                    && path.is_char_boundary(path.len() - ext.len())
+                    && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+            })
+        })
+        .map(String::from)
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return None;
+    }
+    let built = Arc::new(BuildAtlasIndex::build(&paths, &db));
     if let Ok(mut guard) = s.build_atlas_index.write() {
         let entry = guard.get_or_insert_with(|| Arc::clone(&built));
         return Some(Arc::clone(entry));
@@ -3665,7 +3685,8 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                         let packed_bit = 1i32;
                         let mode_bit = if packed.tight { 0 } else { 1 << 1 };
                         let rot_bits = ((sp.rotation as i32) & 0xF) << 2;
-                        let mesh_bit = if packed.tight { 0 } else { 1 << 6 };
+                        // Bit 6 is `SpriteMeshType`: 0 = FullRect, 1 = Tight.
+                        let mesh_bit = if packed.tight { 1 << 6 } else { 0 };
                         let settings_raw = packed_bit | mode_bit | rot_bits | mesh_bit;
                         let mut sec_vals = Vec::new();
                         if let Some(sec_list) = sec_page_path_ids.get(sp.page as usize) {
@@ -3701,8 +3722,8 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                                     (
                                         "textureRectOffset".to_string(),
                                         Value::Map(Map::from(vec![
-                                            ("x".to_string(), scalar(0.0)),
-                                            ("y".to_string(), scalar(0.0)),
+                                            ("x".to_string(), scalar(sp.texture_rect_offset[0])),
+                                            ("y".to_string(), scalar(sp.texture_rect_offset[1])),
                                         ])),
                                     ),
                                     (
@@ -7239,6 +7260,166 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(page_tex.file_id),
             "m_RenderDataMap entry must point to the packed atlas page Texture2D"
+        );
+        // Rect-packed atlas (`enableTightPacking: 0`) must set mode bit (1<<1) and leave mesh bit 6 = 0 (FullRect).
+        let rect_settings = rdm[0]
+            .get("second")
+            .and_then(|s| s.get("settingsRaw"))
+            .and_then(Value::as_i64)
+            .expect("settingsRaw");
+        assert_eq!(rect_settings & 1, 1, "packed bit 0 must be set");
+        assert_eq!(
+            rect_settings & (1 << 1),
+            1 << 1,
+            "rect-packed atlas must set SpritePackingMode.Rectangle bit 1"
+        );
+        assert_eq!(
+            rect_settings & (1 << 6),
+            0,
+            "rect-packed atlas must clear SpriteMeshType.Tight bit 6"
+        );
+
+        // 6. Tight-packed trimmed sprite preserves non-zero `textureRectOffset` and sets bit 6 (Tight).
+        //    (Unity traces Tight sprite meshes only for rects >= 32x32 pixels.)
+        let g_trimmed_tex = "55555555555555555555555555555555";
+        let g_tight_atlas = "66666666666666666666666666666666";
+        fs::create_dir_all(dir.join("Assets/UI/Sprites")).unwrap();
+        let mut tga = Vec::with_capacity(18 + 64 * 64 * 4);
+        tga.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 64, 0, 32, 0x28]);
+        for py in 0..64u32 {
+            for px in 0..64u32 {
+                if (20..44).contains(&px) && (20..44).contains(&py) {
+                    tga.extend_from_slice(&[100, 200, 255, 255]); // BGRA opaque
+                } else {
+                    tga.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        fs::write(dir.join("Assets/UI/Sprites/Trimmed.tga"), &tga).unwrap();
+        fs::write(
+            dir.join("Assets/UI/Sprites/Trimmed.tga.meta"),
+            format!(
+                concat!(
+                    "fileFormatVersion: 2\n",
+                    "guid: {guid}\n",
+                    "TextureImporter:\n",
+                    "  serializedVersion: 13\n",
+                    "  textureType: 8\n",
+                    "  textureShape: 1\n",
+                    "  spriteMode: 1\n",
+                    "  spriteMeshType: 1\n",
+                    "  spritePixelsToUnits: 100\n",
+                    "  mipmaps:\n",
+                    "    enableMipMap: 0\n",
+                    "    sRGBTexture: 1\n",
+                    "  nPOTScale: 0\n",
+                    "  isReadable: 0\n",
+                ),
+                guid = g_trimmed_tex
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Atlases/TightAtlas.spriteatlasv2"),
+            format!(
+                concat!(
+                    "%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!612988286 &1\n",
+                    "SpriteAtlasAsset:\n",
+                    "  m_Name: \n",
+                    "  serializedVersion: 2\n",
+                    "  m_ImporterData:\n",
+                    "    packables:\n",
+                    "    - {{fileID: 2800000, guid: {tex_guid}, type: 3}}\n",
+                    "  m_IsVariant: 0\n",
+                ),
+                tex_guid = g_trimmed_tex
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Atlases/TightAtlas.spriteatlasv2.meta"),
+            format!(
+                concat!(
+                    "fileFormatVersion: 2\n",
+                    "guid: {guid}\n",
+                    "SpriteAtlasImporter:\n",
+                    "  textureSettings:\n",
+                    "    serializedVersion: 2\n",
+                    "    maxTextureSize: 512\n",
+                    "    textureCompression: 1\n",
+                    "    filterMode: 1\n",
+                    "    generateMipMaps: 0\n",
+                    "    readable: 0\n",
+                    "    sRGB: 1\n",
+                    "  packingSettings:\n",
+                    "    padding: 4\n",
+                    "    enableRotation: 0\n",
+                    "    enableTightPacking: 1\n",
+                    "  bindAsDefault: 1\n",
+                ),
+                guid = g_tight_atlas
+            ),
+        )
+        .unwrap();
+        state.refresh_assets();
+        // Verify refresh_assets invalidated `build_atlas_index` and dynamically discovers the new atlas.
+        let tight_idx = get_or_build_atlas_index(&state).expect("rebuilt atlas index");
+        assert!(
+            tight_idx
+                .atlases
+                .contains_key(&Guid::parse(g_tight_atlas).unwrap()),
+            "refresh_assets must clear build_atlas_index so newly added atlases are indexed"
+        );
+        let tight_req = serde_json::json!({
+            "fileName": "CAB-tight-atlas",
+            "internalName": "archive:/CAB-tight-atlas/CAB-tight-atlas",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "serializeObjects": [
+                { "guid": g_tight_atlas, "localId": 1, "serializationIndex": 30 },
+                { "guid": g_trimmed_tex, "localId": 21300000, "serializationIndex": 31 }
+            ]
+        });
+        write_serialized(&state, &tight_req.to_string()).unwrap();
+        let tight_bytes = fs::read(out_dir.join("CAB-tight-atlas")).unwrap();
+        let tight_docs =
+            unbound_assets::serialized::documents_with(&tight_bytes, |ext| ext.path.clone())
+                .unwrap();
+        let tight_sa = tight_docs
+            .iter()
+            .find(|d| d.class_id == SPRITE_ATLAS_CLASS_ID)
+            .expect("tight SpriteAtlas");
+        let tight_rdm = tight_sa
+            .body
+            .get("m_RenderDataMap")
+            .and_then(Value::as_seq)
+            .expect("tight m_RenderDataMap");
+        let tight_sec = tight_rdm[0].get("second").expect("tight render data");
+        let tight_settings = tight_sec
+            .get("settingsRaw")
+            .and_then(Value::as_i64)
+            .expect("tight settingsRaw");
+        assert_eq!(
+            tight_settings & (1 << 1),
+            0,
+            "tight-packed atlas must clear SpritePackingMode.Rectangle bit 1"
+        );
+        assert_eq!(
+            tight_settings & (1 << 6),
+            1 << 6,
+            "tight-packed atlas must set SpriteMeshType.Tight bit 6"
+        );
+        let tro = tight_sec
+            .get("textureRectOffset")
+            .expect("textureRectOffset");
+        let tro_x = tro.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let tro_y = tro.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        assert!(
+            tro_x > 0.0 && tro_y > 0.0,
+            "trimmed tight-packed sprite must preserve non-zero textureRectOffset, got ({tro_x}, {tro_y})"
         );
 
         let _ = fs::remove_dir_all(&dir);

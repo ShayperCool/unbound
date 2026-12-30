@@ -377,6 +377,7 @@ pub(super) fn dispatch_media(s: &RuntimeState, method: &str, request: &str) -> R
                 .merge(&packed);
             drop(guard);
             *s.atlas_index.write_or_recover() = None;
+            *s.build_atlas_index.write_or_recover() = None;
             s.loaded_atlas_blobs.write_or_recover().clear();
             drop(_pack_guard);
             if packed.cancelled.is_none() {

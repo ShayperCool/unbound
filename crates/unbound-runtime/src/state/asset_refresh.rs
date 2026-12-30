@@ -136,6 +136,7 @@ impl RuntimeState {
             }
             self.scene_prefetch.lock_or_recover().clear(0);
             *self.atlas_index.write_or_recover() = None;
+            *self.build_atlas_index.write_or_recover() = None;
             self.loaded_atlas_blobs.write_or_recover().clear();
         }
         found
@@ -747,7 +748,7 @@ impl RuntimeState {
     /// asset's GUID getting a new one. Read-only packages do not change in a session and are not
     /// looked at. Returns each path that changed: what it is now, or for a gone asset its former
     /// GUID as `removed` (none when the GUID is listed again elsewhere: the asset moved).
-    pub(super) fn refresh_assets(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn refresh_assets(&self) -> Vec<serde_json::Value> {
         self.refresh_assets_impl(false)
     }
 
