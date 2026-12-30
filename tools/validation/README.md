@@ -234,6 +234,8 @@ Linux defaults `FORGE_STORE` to `builds/forge` on the build volume. Set
 `FORGE_STORE` to choose another location. Inspect the actual command selection
 with `python3 tools/build.py --print-env -- test --locked -p unbound-compat`.
 Without a Cargo command, Linux `--print-env` reports the LLVM environment.
+Linux limits inherited `UNBOUND_BUILD_CACHE=forge` to development iterations
+outside CI. A Linux landing gate also overrides explicit `--cache forge`.
 
 If Forge is absent or incompatible, auto uses kache, then sccache, then plain
 Cargo. Use `--cache forge` to request Forge explicitly or `--cache none` for an

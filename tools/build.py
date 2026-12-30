@@ -186,6 +186,8 @@ def environment(root, cache, backend, env, platform=None, cargo_args=()):
     pinned = home/'.cache/unbound/tools/kache-2.0.0/kache'
     kache = str(pinned) if pinned.is_file() else shutil.which('kache', path=env['PATH'])
     sccache = shutil.which('sccache', path=env['PATH'])
+    if backend == 'forge' and plat == 'linux' and env.get('UNBOUND_LAND_GATE'):
+        backend = 'auto'  # Integration must use LLVM even for explicit Forge requests.
     if backend == 'auto':
         backend = 'kache' if kache else 'sccache' if sccache else 'none'
         eligible = plat == 'darwin' or (plat == 'linux' and linux_dev_iteration(cargo_args, env))
@@ -306,9 +308,7 @@ def claim_target(target, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    default_cache = os.environ.get('UNBOUND_BUILD_CACHE') or 'auto'
-    parser.add_argument('--cache', choices=['auto', 'forge', 'kache', 'sccache', 'none'],
-                        default=default_cache)
+    parser.add_argument('--cache', choices=['auto', 'forge', 'kache', 'sccache', 'none'])
     parser.add_argument('--direct', action='store_true', help='caller already holds a build lease')
     parser.add_argument('--print-env', action='store_true', help='inspect the selected build environment')
     parser.add_argument('cargo_args', nargs=argparse.REMAINDER)
@@ -316,6 +316,12 @@ def main():
     cargo_args = args.cargo_args
     if cargo_args[:1] == ['--']:
         cargo_args = cargo_args[1:]
+    if args.cache is None:
+        args.cache = os.environ.get('UNBOUND_BUILD_CACHE') or 'auto'
+        # Standalone release checks and benchmarks have no landing priority marker.
+        if (sys.platform == 'linux' and args.cache == 'forge' and
+                (os.environ.get('CI') or not linux_dev_iteration(cargo_args, os.environ))):
+            args.cache = 'auto'
     root = Path.cwd().resolve()
     cache = build_root()
     try:

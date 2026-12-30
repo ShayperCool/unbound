@@ -293,6 +293,29 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.100.1'], platform='linux')
         self.assertEqual(self.linux_env(['test'])[1], 'none')
 
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_linux_inherited_forge_cannot_override_final_checks(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'], platform='linux')
+        for command, gate, expected in [
+                (['test', '--release'], False, 'cargo'), (['bench'], False, 'cargo'),
+                (['build', '--release'], True, 'cargo'), (['test'], True, 'cargo'),
+                (['test'], False, str(self.forge_home/'bin/forge'))]:
+            env = {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home),
+                   'UNBOUND_BUILD_CACHE': 'forge'}
+            if gate:
+                env['UNBOUND_LAND_GATE'] = '1'
+            with (self.subTest(command=command, gate=gate),
+                  patch.object(sys, 'argv', ['build.py', '--direct', '--', *command]),
+                  patch.object(sys, 'platform', 'linux'),
+                  patch.object(build, 'build_root', return_value=self.cache),
+                  patch.object(build.Path, 'cwd', return_value=self.root),
+                  patch.dict(build.os.environ, env, clear=True),
+                  patch.object(build.os, 'execvpe') as execute, patch.object(build.sys, 'stderr')):
+                build.main()
+                self.assertEqual(execute.call_args.args[0], expected)
+        self.assertEqual(self.linux_env(['test'], backend='forge', UNBOUND_LAND_GATE='1')[1], 'none')
+
     def test_linux_auto_invokes_forge_through_one_build_lease(self):
         self.write_toolchain('1.99.0')
         self.install_fake_forge(['1.99.1'], platform='linux')
