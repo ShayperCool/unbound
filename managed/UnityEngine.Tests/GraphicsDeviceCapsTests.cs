@@ -575,5 +575,29 @@ namespace Unbound.Tests
                 Native.GpuShaderCapsOverride = prev;
             }
         }
+
+        [Fact]
+        public void LiveGpuShaderCapsControlSupportsComputeShaders()
+        {
+            var prev = Native.GpuShaderCapsOverride;
+            try
+            {
+                // Headless / unready (bit 31 clear): defaults to true.
+                Native.GpuShaderCapsOverride = 0u;
+                Assert.True(SystemInfo.supportsComputeShaders);
+
+                // Live renderer without compute shaders (e.g. GLES 3.0): bit 3 clear -> false.
+                Native.GpuShaderCapsOverride = 0x80000000u | (4u << 16) | (1u << 20);
+                Assert.False(SystemInfo.supportsComputeShaders);
+
+                // Live renderer with compute shaders (GLES 3.1+, Vulkan, Metal): bit 3 set -> true.
+                Native.GpuShaderCapsOverride = 0x80000000u | (1u << 3) | (4u << 16) | (1u << 20);
+                Assert.True(SystemInfo.supportsComputeShaders);
+            }
+            finally
+            {
+                Native.GpuShaderCapsOverride = prev;
+            }
+        }
     }
 }

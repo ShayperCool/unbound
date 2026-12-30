@@ -170,6 +170,7 @@ pub fn install_renderer_with_precompiled(
         caps.geometry_shaders,
         caps.tessellation_shaders,
         caps.conservative_raster,
+        caps.compute_shaders,
         caps.max_color_targets,
         caps.msaa_sample_mask,
     );

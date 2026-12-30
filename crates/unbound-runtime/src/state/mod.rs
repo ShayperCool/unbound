@@ -77,9 +77,9 @@ pub use self::{
     },
     scripted_importers::{apply_scripted_importers_payload, set_player_import_context},
     shaders::{
-        GPU_CAP_CONSERVATIVE_RASTER, GPU_CAP_GEOMETRY, GPU_CAP_READY, GPU_CAP_TESSELLATION,
-        backend, configure_shader_declarations, gpu_bc7, gpu_shader_caps, set_backend, set_gpu_bc7,
-        set_gpu_shader_caps,
+        GPU_CAP_COMPUTE, GPU_CAP_CONSERVATIVE_RASTER, GPU_CAP_GEOMETRY, GPU_CAP_READY,
+        GPU_CAP_TESSELLATION, backend, configure_shader_declarations, gpu_bc7, gpu_shader_caps,
+        set_backend, set_gpu_bc7, set_gpu_shader_caps,
     },
 };
 

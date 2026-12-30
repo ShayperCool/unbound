@@ -430,8 +430,8 @@ namespace UnityEngine
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsCubemapArrayTextures => true;
         public static CopyTextureSupport copyTextureSupport => CopyTextureSupport.Basic | CopyTextureSupport.Copy3D | CopyTextureSupport.DifferentTypes | CopyTextureSupport.TextureToRT | CopyTextureSupport.RTToTexture;
-        [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe (the Editor's OpenGLCore device)")]
-        public static bool supportsComputeShaders => true;
+        [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe; queries live adapter compute shader support (e.g. false on GLES 3.0)")]
+        public static bool supportsComputeShaders => QueryGpuShaderCap(1u << 3, true);
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsInstancing => true;
         [Unbound.EditorFaithful("The renderer exposes no ray tracing device, matching the measured OpenGL Core device.")]

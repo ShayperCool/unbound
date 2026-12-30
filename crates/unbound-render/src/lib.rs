@@ -113,6 +113,7 @@ pub struct GpuCapabilities {
     pub geometry_shaders: bool,
     pub tessellation_shaders: bool,
     pub conservative_raster: bool,
+    pub compute_shaders: bool,
     pub astc: bool,
     pub etc2: bool,
     /// Effective simultaneous RGBA color render target count bounded by both
@@ -131,6 +132,7 @@ impl Default for GpuCapabilities {
             geometry_shaders: false,
             tessellation_shaders: false,
             conservative_raster: false,
+            compute_shaders: false,
             astc: false,
             etc2: false,
             max_color_targets: 8,
@@ -152,6 +154,7 @@ impl GpuCapabilities {
             geometry_shaders: device.supports_native_geometry_shaders(),
             tessellation_shaders: device.supports_native_tessellation_shaders(),
             conservative_raster: features.contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
+            compute_shaders: limits.max_compute_workgroups_per_dimension > 0,
             astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
             etc2: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
             max_color_targets,
@@ -164,6 +167,7 @@ impl GpuCapabilities {
     /// - bit 0: geometry shaders
     /// - bit 1: tessellation shaders
     /// - bit 2: conservative rasterization
+    /// - bit 3: compute shaders
     /// - bits 16..=19: effective simultaneous color render target count (`1..=8`)
     /// - bits 20..=23: supported MSAA sample count mask (`1 | 2 | 4 | 8`, `0` = unspecified)
     pub fn encode_shader_caps(self) -> u32 {
@@ -176,6 +180,9 @@ impl GpuCapabilities {
         }
         if self.conservative_raster {
             bits |= 1 << 2;
+        }
+        if self.compute_shaders {
+            bits |= 1 << 3;
         }
         bits |= (self.max_color_targets.clamp(1, 8) & 0xF) << 16;
         bits |= u32::from(self.msaa_sample_mask & 0xF) << 20;
@@ -341,6 +348,11 @@ fn install_unity_renderer_inner(
 ) -> GpuCapabilities {
     let resolver = backend.take_resolver(shader_roots);
     let mut caps = GpuCapabilities::from_device(&resources.device);
+    caps.compute_shaders &= resources
+        .adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
     let norm_caps = resources::NormFormatCaps::query_with_swizzle(
         &resources.adapter,
         resources.device.features(),
@@ -407,6 +419,7 @@ mod gpu_caps_tests {
             geometry_shaders: false,
             tessellation_shaders: true,
             conservative_raster: false,
+            compute_shaders: true,
             max_color_targets: 4,
             msaa_sample_mask: 1 | 4,
             ..Default::default()
@@ -416,8 +429,23 @@ mod gpu_caps_tests {
         assert_eq!(encoded & (1u32 << 0), 0);
         assert_ne!(encoded & (1u32 << 1), 0);
         assert_eq!(encoded & (1u32 << 2), 0);
+        assert_ne!(
+            encoded & (1u32 << 3),
+            0,
+            "compute bit must be set when supported"
+        );
         assert_eq!((encoded >> 16) & 0xF, 4);
         assert_eq!((encoded >> 20) & 0xF, 1 | 4);
+
+        let no_compute = GpuCapabilities {
+            compute_shaders: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            no_compute.encode_shader_caps() & (1u32 << 3),
+            0,
+            "compute bit must be clear when adapter lacks compute shaders"
+        );
 
         let no_msaa = GpuCapabilities {
             msaa_sample_mask: 1,
