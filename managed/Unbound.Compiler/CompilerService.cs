@@ -23,10 +23,10 @@ namespace Unbound.Compiler;
 /// Every assembly keeps its lightweight file stamps, content hashes, build key, output paths, and
 /// <c>.ref.dll</c> path across builds; transient Roslyn syntax trees, compilations, generator
 /// drivers, and metadata references are released once <see cref="Compile"/> finishes so idle heap
-/// stays small. A request re-reads only files whose stamp changed and re-emits only assemblies
-/// whose inputs changed. A dependent's inputs include the hash of its references' public surface
-/// (their reference assemblies), so a method body edit recompiles one assembly. Outputs are
-/// content-addressed on disk, so a new process reuses them without compiling.
+/// stays small. A request verifies mutable source bytes before reusing cached compilations and
+/// re-emits only assemblies whose inputs changed. A dependent's inputs include the hash of its
+/// references' public surface (their reference assemblies), so a method body edit recompiles one
+/// assembly. Outputs are content-addressed on disk, so a new process reuses them without compiling.
 /// </summary>
 public sealed partial class CompilerService
 {
@@ -1487,7 +1487,10 @@ public sealed partial class CompilerService
                     Reference = MetadataReference.CreateFromFile(p),
                 };
             });
-        return ($"{path}:{cached.ContentHash}", cached.Reference);
+        var identity = cached.ContentHash.Length > 0
+            ? $"{path}:{cached.ContentHash}"
+            : $"{path}:{cached.Stamp.Item1}:{cached.Stamp.Item2}";
+        return (identity, cached.Reference);
     }
 
     static (string BaseKey, string FullKey) Keys(
@@ -1654,10 +1657,10 @@ public sealed partial class CompilerService
 
         var options = (CSharpParseOptions?)compilation.SyntaxTrees.FirstOrDefault()?.Options
             ?? CommandLine(spec, request).Parse;
-        var key = executedSnapshot.SnapshotHash + "\n" + request.ProjectPath
-            + SourceGenerators.AdditionalFilesKey(spec.AdditionalFiles, hashCache);
 
         using var lease = SourceGenerators.Acquire(executedSnapshot);
+        var key = lease.ContextId + "\n" + executedSnapshot.SnapshotHash + "\n" + request.ProjectPath
+            + SourceGenerators.AdditionalFilesKey(spec.AdditionalFiles, hashCache);
         GeneratorDriver driver;
         if (state != null && state.Generators != null && state.GeneratorsKey == key)
             driver = state.Generators;
