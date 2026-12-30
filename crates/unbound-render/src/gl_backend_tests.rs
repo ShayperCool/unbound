@@ -3594,3 +3594,595 @@ fn gl_program_binary_cache_persists_reloads_and_recovers_from_corruption() {
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
+
+/// End-to-end headless GPU pixel-readback regression test on `wgpu::Backends::GL` with
+/// `GraphicsDevice::Vulkan` reversed-Z conventions covering:
+/// 1. Legacy short fallback ShadowCaster chain (`Fallback "Diffuse"` -> `"Legacy Shaders/Diffuse"`
+///    -> `Fallback "VertexLit"` -> `"Legacy Shaders/VertexLit"` ShadowCaster pass) vs `Fallback Off`
+///    control.
+/// 2. Direct forward directional shadow receiving under `HardOnly` (Point comparison sampler),
+///    `Soft` (Bilinear PCF comparison sampler with intermediate edge texels), and Mixed/Hard +
+///    `LIGHTMAP_SHADOW_MIXING`.
+/// 3. `Unlit/Color` (`unity_builtin_extra` `fileID 10755`) flat unlit color rendering.
+#[test]
+fn gl_backend_builtin_legacy_fallback_shadows_and_unlit_color_readback() {
+    use crate::commands::{self, ArenaRange, Command, CommandBatch, Draw, DrawTint};
+    use crate::device::DeviceConventions;
+    use crate::executor::{UnityRenderer, Upload};
+    use crate::materials::Resolver;
+    use crate::protocol::{PropName, Vector3, owned};
+    use crate::shaderlab::ShaderIndex;
+    use std::sync::{Arc, Mutex};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+        .into_iter()
+        .find(|a| a.get_info().backend == wgpu::Backend::Gl)
+    else {
+        return;
+    };
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gl legacy fallback shadows and unlit color test"),
+            required_features: adapter.features(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("gl device");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_gl_legacy_fb_shadows_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    let mobile_toon_body = r#"
+SubShader {
+    Pass {
+        Name "FORWARD"
+        Tags { "LightMode"="ForwardBase" }
+        Cull Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma target 3.5
+        #pragma multi_compile _ SHADOWS_SCREEN
+        #pragma multi_compile _ LIGHTMAP_SHADOW_MIXING
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4x4 unity_WorldToShadow[4];
+        float4 _LightShadowData;
+        Texture2D _ShadowMapTexture;
+        SamplerComparisonState sampler_ShadowMapTexture;
+
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f {
+            float4 pos : SV_POSITION;
+            float4 shadowCoord : TEXCOORD0;
+        };
+        v2f vert(appdata v) {
+            v2f o;
+            float4 wpos = mul(unity_ObjectToWorld, v.vertex);
+            o.pos = mul(unity_MatrixVP, wpos);
+            o.shadowCoord = mul(unity_WorldToShadow[0], wpos);
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float lit = 1.0;
+        #ifdef SHADOWS_SCREEN
+            float3 coord = i.shadowCoord.xyz / i.shadowCoord.w;
+            float raw = _ShadowMapTexture.SampleCmpLevelZero(
+                sampler_ShadowMapTexture, coord.xy, coord.z);
+            lit = lerp(_LightShadowData.x, 1.0, raw);
+        #endif
+        #ifdef LIGHTMAP_SHADOW_MIXING
+            float mixTag = 0.5;
+        #else
+            float mixTag = 1.0;
+        #endif
+            return float4(lit, mixTag, lit, 1.0);
+        }
+        ENDHLSL
+    }
+}
+"#;
+    std::fs::write(
+        tmp_dir.join("MobileToon.shader"),
+        format!("Shader \"Test/MobileToon\" {{{mobile_toon_body} Fallback \"Diffuse\" }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("MobileToonNoFallback.shader"),
+        format!("Shader \"Test/MobileToonNoFallback\" {{{mobile_toon_body} Fallback Off }}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("LegacyDiffuse.shader"),
+        r#"Shader "Legacy Shaders/Diffuse" {
+SubShader {
+    Pass {
+        Name "FORWARD"
+        Tags { "LightMode"="ForwardBase" }
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4 vert(float4 v : POSITION) : SV_POSITION {
+            return mul(unity_MatrixVP, mul(unity_ObjectToWorld, v));
+        }
+        float4 frag() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
+        ENDHLSL
+    }
+}
+Fallback "VertexLit"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("LegacyVertexLit.shader"),
+        r#"Shader "Legacy Shaders/VertexLit" {
+SubShader {
+    Pass {
+        Name "VERTEX"
+        Tags { "LightMode"="Vertex" }
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4 vert(float4 v : POSITION) : SV_POSITION {
+            return mul(unity_MatrixVP, mul(unity_ObjectToWorld, v));
+        }
+        float4 frag() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
+        ENDHLSL
+    }
+    Pass {
+        Name "ShadowCaster"
+        Tags { "LightMode"="ShadowCaster" }
+        Cull Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma target 3.5
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4 vert(float4 v : POSITION) : SV_POSITION {
+            return mul(unity_MatrixVP, mul(unity_ObjectToWorld, v));
+        }
+        float4 frag() : SV_Target { return float4(0.0, 0.0, 0.0, 1.0); }
+        ENDHLSL
+    }
+}
+Fallback Off
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("UnlitColor.shader"),
+        r#"Shader "Unlit/Color" {
+Properties { _Color ("Main Color", Color) = (1,1,1,1) }
+SubShader {
+    Pass {
+        Cull Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 unity_MatrixVP;
+        float4x4 unity_ObjectToWorld;
+        float4 _Color;
+        float4 vert(float4 v : POSITION) : SV_POSITION {
+            return mul(unity_MatrixVP, mul(unity_ObjectToWorld, v));
+        }
+        float4 frag() : SV_Target { return _Color; }
+        ENDHLSL
+    }
+}
+}
+"#,
+    )
+    .unwrap();
+
+    // Verify legacy short fallback chain resolves ShadowCaster to `Legacy Shaders/VertexLit` pass 1,
+    // while the `Fallback Off` control has no ShadowCaster pass.
+    let mut index = ShaderIndex::scan(&[tmp_dir.clone()]);
+    let resolve_shadow_caster = |idx: &mut ShaderIndex, start: &str| -> Option<(String, i32)> {
+        let mut current = start.to_string();
+        for _ in 0..8 {
+            let lab = idx.get(&current)?.clone();
+            if let Some(pass_idx) = lab.passes.iter().position(|p| {
+                p.states
+                    .tags
+                    .get("LightMode")
+                    .is_some_and(|lm| lm == "ShadowCaster")
+            }) {
+                return Some((lab.name, pass_idx as i32));
+            }
+            let fb = lab.fallback?;
+            if fb.eq_ignore_ascii_case("off") {
+                return None;
+            }
+            current = fb;
+        }
+        None
+    };
+    let (caster_shader, caster_pass) = resolve_shadow_caster(&mut index, "Test/MobileToon").expect(
+        "Test/MobileToon must inherit ShadowCaster through Fallback \"Diffuse\" -> \"VertexLit\"",
+    );
+    assert_eq!(caster_shader, "Legacy Shaders/VertexLit");
+    assert_eq!(caster_pass, 1);
+    assert!(
+        resolve_shadow_caster(&mut index, "Test/MobileToonNoFallback").is_none(),
+        "Fallback Off control must have no ShadowCaster pass"
+    );
+
+    let resolver = Resolver::new(index);
+    let compiled = crate::compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines: vec!["SHADER_API_MOBILE".into()],
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_graphics::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    let make_quad = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| owned::Mesh {
+        positions: vec![
+            Vector3 { x: x0, y: y0, z },
+            Vector3 { x: x1, y: y0, z },
+            Vector3 { x: x1, y: y1, z },
+            Vector3 { x: x0, y: y1, z },
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        ..Default::default()
+    };
+    // Full-screen receiver at z = -7.0 (z_shadow = 0.3) and center caster at z = -2.0 (z_shadow = 0.8),
+    // spanning u in [5/16, 11/16] on the 16x16 shadow map.
+    renderer.apply(Upload::UploadMesh(1, make_quad(-1.0, 1.0, -1.0, 1.0, -7.0)));
+    renderer.apply(Upload::UploadMesh(
+        2,
+        make_quad(-0.375, 0.375, -1.0, 1.0, -2.0),
+    ));
+
+    // Shadow maps: handle 10 = HardOnly (Point), handle 11 = Soft (Bilinear); color target = 12.
+    for (handle, filter_mode) in [(10u64, 0i32), (11u64, 1i32)] {
+        renderer.apply(Upload::UploadTexture(
+            handle,
+            owned::Texture {
+                width: 16,
+                height: 16,
+                layers: 1,
+                mip_count: 1,
+                dimension: 2,
+                format: 5,
+                filter_mode,
+                wrap_u: 1,
+                wrap_v: 1,
+                render_target: true,
+                depth_bits: 16,
+                samples: 1,
+                depth_compare: Some(true),
+                ..Default::default()
+            },
+        ));
+    }
+    renderer.apply(Upload::UploadTexture(
+        12,
+        owned::Texture {
+            width: 96,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            dimension: 2,
+            format: 0,
+            render_target: true,
+            depth_bits: 24,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        20,
+        owned::Material {
+            shader: "Test/MobileToon".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        21,
+        owned::Material {
+            shader: caster_shader,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        22,
+        owned::Material {
+            shader: "Unlit/Color".into(),
+            properties: vec![(
+                PropName::intern("_Color"),
+                owned::PropertyValue::Vector([0.2, 0.8, 0.4, 1.0]),
+            )],
+            ..Default::default()
+        },
+    ));
+
+    let ident = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let shadow_ortho = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.2, 0.0, 0.0, 0.0, -1.0, 1.0,
+    ];
+    let cam_ortho = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, -1.0, 1.0,
+    ];
+    let w2s0 = [
+        0.5f32, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.5, 0.5, 1.0, 1.0,
+    ];
+    let mut w2s = vec![0.0f32; 64];
+    w2s[0..16].copy_from_slice(&w2s0);
+
+    let mut render_shadow_case = |shadow_map: u64,
+                                  cast_shadow: bool,
+                                  darkness: f32,
+                                  lightmap_shadow_mixing: bool|
+     -> Vec<u8> {
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: 96,
+            screen_height: 32,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: shadow_map,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 16.0, 16.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::DEPTH,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Camera {
+            view: ident,
+            projection: shadow_ortho,
+            flags: 0,
+            clip_planes: None,
+        });
+        if cast_shadow {
+            batch.push(Command::Draw(Draw {
+                mesh: 2,
+                submesh: 0,
+                material: 21,
+                pass: caster_pass,
+                model: ident,
+                color: [1.0; 4],
+                tint: DrawTint::None,
+                main_texture: 0,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                properties: ArenaRange::EMPTY,
+            }));
+        }
+
+        batch.push(Command::Keyword(PropName::intern("SHADOWS_SCREEN"), true));
+        batch.push(Command::Keyword(
+            PropName::intern("LIGHTMAP_SHADOW_MIXING"),
+            lightmap_shadow_mixing,
+        ));
+        batch.push(Command::Global(
+            PropName::intern("unity_WorldToShadow"),
+            owned::PropertyValue::Array {
+                components: 16,
+                data: w2s.clone().into(),
+            },
+        ));
+        batch.push(Command::Global(
+            PropName::intern("_LightShadowData"),
+            owned::PropertyValue::Vector([darkness, 1.0, 0.0, 0.0]),
+        ));
+        batch.push(Command::Global(
+            PropName::intern("_ShadowMapTexture"),
+            owned::PropertyValue::Texture {
+                handle: shadow_map,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        batch.push(Command::SetTarget {
+            color: 12,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 96.0, 32.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR | commands::clear::DEPTH,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Camera {
+            view: ident,
+            projection: cam_ortho,
+            flags: 0,
+            clip_planes: None,
+        });
+        batch.push(Command::Draw(Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 20,
+            pass: 0,
+            model: ident,
+            color: [1.0; 4],
+            tint: DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            properties: ArenaRange::EMPTY,
+        }));
+        batch.push(Command::EndFrame);
+        renderer.execute(batch);
+        renderer
+            .read_pixels(12, [0, 0, 96, 32], false)
+            .expect("readback")
+    };
+
+    let px_at = |px: &[u8], x: usize, y: usize| {
+        let o = (y * 96 + x) * 4;
+        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+    };
+
+    // Case A: HardOnly (Point sampler, strength 0.327 -> darkness 0.673 -> ~172 inside shadow).
+    let hard_px = render_shadow_case(10, true, 0.673, false);
+    let hard_center = px_at(&hard_px, 48, 16);
+    let hard_outside = px_at(&hard_px, 8, 16);
+    assert!(
+        (165..=178).contains(&hard_center[0]),
+        "HardOnly shadowed center must be ~172, got {hard_center:?}"
+    );
+    assert_eq!(hard_outside[0], 255, "HardOnly exterior must be lit");
+    let hard_intermediate = (24..=36)
+        .filter(|&x| {
+            let r = px_at(&hard_px, x, 16)[0];
+            r > 180 && r < 245
+        })
+        .count();
+    assert_eq!(
+        hard_intermediate, 0,
+        "HardOnly Point comparison sampler must produce a crisp step without intermediate values"
+    );
+
+    // Case B: Soft (Bilinear comparison sampler, darkness 0.2 -> ~51 inside shadow, smooth edge).
+    let soft_px = render_shadow_case(11, true, 0.2, false);
+    let soft_center = px_at(&soft_px, 48, 16);
+    let soft_outside = px_at(&soft_px, 8, 16);
+    assert!(
+        (45..=58).contains(&soft_center[0]),
+        "Soft shadowed center must be ~51, got {soft_center:?}"
+    );
+    assert_eq!(soft_outside[0], 255, "Soft exterior must be lit");
+    let soft_intermediate = (24..=36)
+        .filter(|&x| {
+            let r = px_at(&soft_px, x, 16)[0];
+            r > 65 && r < 240
+        })
+        .count();
+    assert!(
+        soft_intermediate >= 2,
+        "Soft Bilinear comparison sampler must produce smooth intermediate PCF edge pixels (found {soft_intermediate})"
+    );
+
+    // Case C: Mixed/Hard + LIGHTMAP_SHADOW_MIXING (darkness 0.35 -> ~89, green tag ~128).
+    let mixed_px = render_shadow_case(10, true, 0.35, true);
+    let mixed_center = px_at(&mixed_px, 48, 16);
+    let mixed_outside = px_at(&mixed_px, 8, 16);
+    assert!(
+        (83..=96).contains(&mixed_center[0]) && (120..=135).contains(&mixed_center[1]),
+        "Mixed/Hard + LIGHTMAP_SHADOW_MIXING center must be darkened with mix tag ~128, got {mixed_center:?}"
+    );
+    assert!(
+        mixed_outside[0] == 255 && (120..=135).contains(&mixed_outside[1]),
+        "Mixed/Hard + LIGHTMAP_SHADOW_MIXING exterior must stay lit with mix tag ~128, got {mixed_outside:?}"
+    );
+
+    // Case D: Fallback Off control (no caster drawn) leaves center unshadowed.
+    let no_cast_px = render_shadow_case(10, false, 0.2, false);
+    assert_eq!(
+        px_at(&no_cast_px, 48, 16)[0],
+        255,
+        "Fallback Off control (no ShadowCaster pass) must not cast a shadow"
+    );
+
+    // Case E: `Unlit/Color` (`unity_builtin_extra` fileID 10755) renders flat unlit `_Color`.
+    let mut unlit_batch = CommandBatch::new();
+    unlit_batch.push(Command::BeginFrame {
+        screen_width: 96,
+        screen_height: 32,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    unlit_batch.push(Command::SetTarget {
+        color: 12,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: ArenaRange::EMPTY,
+    });
+    unlit_batch.push(Command::Viewport([0.0, 0.0, 96.0, 32.0]));
+    unlit_batch.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.0; 4],
+        depth: 1.0,
+        stencil: 0,
+    });
+    unlit_batch.push(Command::Camera {
+        view: ident,
+        projection: cam_ortho,
+        flags: 0,
+        clip_planes: None,
+    });
+    unlit_batch.push(Command::Draw(Draw {
+        mesh: 1,
+        submesh: 0,
+        material: 22,
+        pass: 0,
+        model: ident,
+        color: [1.0; 4],
+        tint: DrawTint::None,
+        main_texture: 0,
+        clip: None,
+        flip_winding: false,
+        raw_winding: false,
+        properties: ArenaRange::EMPTY,
+    }));
+    unlit_batch.push(Command::EndFrame);
+    renderer.execute(unlit_batch);
+    let unlit_px = renderer
+        .read_pixels(12, [0, 0, 96, 32], false)
+        .expect("unlit readback");
+    let unlit_center = px_at(&unlit_px, 48, 16);
+    assert!(
+        (49..=53).contains(&unlit_center[0])
+            && (202..=206).contains(&unlit_center[1])
+            && (100..=104).contains(&unlit_center[2])
+            && unlit_center[3] == 255,
+        "Unlit/Color (fileID 10755) must render flat [51, 204, 102, 255], got {unlit_center:?}"
+    );
+}
