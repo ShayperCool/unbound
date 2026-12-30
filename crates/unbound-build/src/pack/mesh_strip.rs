@@ -1765,9 +1765,16 @@ Material:
         write_mat("MobileDiffuse", g_mobile_diffuse, 10703, extra);
         write_mat("Default10755", g_default_10755, 10755, default);
 
-        let project = Project::open(root).unwrap();
-        let db = AssetDb::scan(&project);
-        let mut analyzer = MaterialShaderAnalyzer::new(&db);
+        let project = Project::open_with_options(
+            root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let mut analyzer = MaterialShaderAnalyzer::new(&project, &db);
 
         assert_eq!(
             analyzer.analyze_material_guid(Guid::parse(g_unlit_color).unwrap()),
