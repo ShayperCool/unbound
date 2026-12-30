@@ -222,7 +222,7 @@ namespace Unbound.Mcp
             "gameobject_delete" => HandleGameObjectDelete(args),
             "gameobject_modify" => HandleGameObjectModify(args),
             "transform_get" => HandleTransformGet(args),
-            "transform_set" => HandleTransformSet(args),
+            "transform_set" => DispatchSharedTransformSet(args),
             "component_add" => HandleComponentAdd(args),
             "component_remove" => HandleComponentRemove(args),
             "component_set_enabled" => HandleComponentSetEnabled(args),

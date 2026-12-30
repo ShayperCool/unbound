@@ -2317,6 +2317,19 @@ impl BinOpWriter {
         self
     }
 
+    pub fn write_opt_quat(&mut self, q: Option<[f32; 4]>) -> &mut Self {
+        match q {
+            Some(arr) => {
+                self.buf.push(1);
+                for c in arr {
+                    self.buf.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
     pub fn write_str_slice(&mut self, items: &[String]) -> &mut Self {
         self.buf
             .extend_from_slice(&(items.len() as u32).to_le_bytes());

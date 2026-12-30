@@ -729,5 +729,266 @@ namespace UnityEngine.Tests
             Assert.Equal(0, E011ExecuteAlwaysResetBehaviour.AwakeCalls);
             Assert.Equal(0, E011ExecuteAlwaysResetBehaviour.OnEnableCalls);
         }
+
+        static byte[] EncodeTransformSetOpBytes(
+            string id,
+            string space = "local",
+            Vector3? position = null,
+            Vector3? localPosition = null,
+            Vector3? eulerAngles = null,
+            Vector3? localEulerAngles = null,
+            Vector3? localScale = null,
+            string? undoName = null,
+            string[]? extraIds = null,
+            byte posMask = 7,
+            byte rotMask = 7,
+            byte scaleMask = 7,
+            Quaternion? rotation = null,
+            Quaternion? localRotation = null,
+            bool returnResult = false)
+        {
+            static void WriteOptVec3(BinaryWriter w, Vector3? v)
+            {
+                if (!v.HasValue) { w.Write((byte)0); return; }
+                w.Write((byte)1);
+                w.Write(v.Value.x);
+                w.Write(v.Value.y);
+                w.Write(v.Value.z);
+            }
+
+            static void WriteOptQuat(BinaryWriter w, Quaternion? q)
+            {
+                if (!q.HasValue) { w.Write((byte)0); return; }
+                w.Write((byte)1);
+                w.Write(q.Value.x);
+                w.Write(q.Value.y);
+                w.Write(q.Value.z);
+                w.Write(q.Value.w);
+            }
+
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                WriteUtf8(w, id);
+                WriteUtf8(w, space);
+                WriteOptVec3(w, position);
+                WriteOptVec3(w, localPosition);
+                WriteOptVec3(w, eulerAngles);
+                WriteOptVec3(w, localEulerAngles);
+                WriteOptVec3(w, localScale);
+                if (undoName == null) w.Write((byte)0);
+                else { w.Write((byte)1); WriteUtf8(w, undoName); }
+                WriteStrList(w, extraIds ?? Array.Empty<string>());
+                w.Write(posMask);
+                w.Write(rotMask);
+                w.Write(scaleMask);
+                WriteOptQuat(w, rotation);
+                WriteOptQuat(w, localRotation);
+                w.Write(returnResult ? (byte)1 : (byte)0);
+            }
+            return ms.ToArray();
+        }
+
+        static System.Text.Json.JsonDocument ExecMcp(string tool, object arguments)
+        {
+            string payload = System.Text.Json.JsonSerializer.Serialize(new { tool, arguments });
+            string raw = Unbound.Mcp.EditMcpBridge.Execute(Encoding.UTF8.GetBytes(payload));
+            return System.Text.Json.JsonDocument.Parse(raw);
+        }
+
+        [Fact]
+        public void OpTransformSet_MatchesMcpParity_ForTransformsUndoPrefabOverridesAndErrors()
+        {
+            Undo.ClearAll();
+
+            // 1. World/local space, quaternion precedence over eulerAngles, multi-target + axis masks.
+            var parentA = MakeGo("ParentA");
+            parentA.transform.position = new Vector3(10f, 0f, 0f);
+            var targetGui = MakeGo("TargetGui");
+            targetGui.transform.SetParent(parentA.transform, false);
+            targetGui.transform.localPosition = new Vector3(1f, 2f, 3f);
+            var targetGuiExtra = MakeGo("TargetGuiExtra");
+            targetGuiExtra.transform.SetParent(parentA.transform, false);
+            targetGuiExtra.transform.localPosition = new Vector3(4f, 5f, 6f);
+
+            var parentB = MakeGo("ParentB");
+            parentB.transform.position = new Vector3(10f, 0f, 0f);
+            var targetMcp = MakeGo("TargetMcp");
+            targetMcp.transform.SetParent(parentB.transform, false);
+            targetMcp.transform.localPosition = new Vector3(1f, 2f, 3f);
+            var targetMcpExtra = MakeGo("TargetMcpExtra");
+            targetMcpExtra.transform.SetParent(parentB.transform, false);
+            targetMcpExtra.transform.localPosition = new Vector3(4f, 5f, 6f);
+
+            Quaternion rot90Y = Quaternion.Euler(0f, 90f, 0f);
+
+            // Execute via binary FFI (returnResult = true, matching top-level MCP transform_set).
+            var ffiResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpTransformSet,
+                EncodeTransformSetOpBytes(
+                    id: GoHandle(targetGui),
+                    space: "world",
+                    position: new Vector3(15f, 99f, 99f),
+                    eulerAngles: new Vector3(45f, 0f, 0f), // ignored because rotation is also provided
+                    rotation: rot90Y,
+                    localScale: new Vector3(2f, 3f, 4f),
+                    extraIds: new[] { GoHandle(targetGuiExtra) },
+                    posMask: 1, // X only -> world X = 15, Y/Z preserved!
+                    returnResult: true)));
+            Assert.True(ffiResp.Ok, ffiResp.Err);
+            var ffiDict = Assert.IsType<Dictionary<string, object?>>(ffiResp.Val);
+            Assert.Equal(GoHandle(targetGui), ffiDict["id"]);
+            Assert.Equal(CompHandle(targetGui.transform), ffiDict["transformId"]);
+
+            // Execute identical edit via EditMcpBridge (batch_execute sub-op adapter).
+            using (var doc = ExecMcp("transform_set", new
+            {
+                id = GoHandle(targetMcp),
+                space = "world",
+                position = new[] { 15f, 99f, 99f },
+                eulerAngles = new[] { 45f, 0f, 0f },
+                rotation = new[] { rot90Y.x, rot90Y.y, rot90Y.z, rot90Y.w },
+                localScale = new[] { 2f, 3f, 4f },
+                extraIds = new[] { GoHandle(targetMcpExtra) },
+                posMask = 1,
+            }))
+            {
+                Assert.True(doc.RootElement.GetProperty("ok").GetBoolean(), doc.RootElement.GetRawText());
+            }
+
+            // Results across GUI/FFI and MCP paths must be bit-for-bit equivalent!
+            Assert.Equal(targetMcp.transform.position.x, targetGui.transform.position.x, 3);
+            Assert.Equal(targetMcp.transform.position.y, targetGui.transform.position.y, 3);
+            Assert.Equal(targetMcp.transform.position.z, targetGui.transform.position.z, 3);
+            Assert.Equal(15f, targetGui.transform.position.x, 3);
+            Assert.Equal(2f, targetGui.transform.position.y, 3);
+            Assert.Equal(3f, targetGui.transform.position.z, 3);
+            Assert.Equal(15f, targetGuiExtra.transform.position.x, 3);
+            Assert.Equal(5f, targetGuiExtra.transform.position.y, 3);
+            Assert.Equal(targetMcpExtra.transform.position.x, targetGuiExtra.transform.position.x, 3);
+            Assert.Equal(targetMcpExtra.transform.position.y, targetGuiExtra.transform.position.y, 3);
+            Assert.True(Quaternion.Angle(rot90Y, targetGui.transform.rotation) < 0.01f);
+            Assert.True(Quaternion.Angle(targetMcp.transform.rotation, targetGui.transform.rotation) < 0.01f);
+            Assert.Equal(new Vector3(2f, 3f, 4f), targetGui.transform.localScale);
+            Assert.Equal(targetMcp.transform.localScale, targetGui.transform.localScale);
+
+            // 2. Undo parity: explicit MCP undo_begin_group collapses multiple binary FFI OpTransformSet calls into ONE Undo step!
+            Undo.ClearAll();
+            var undoGo = MakeGo("UndoGroupGo");
+            undoGo.transform.localPosition = new Vector3(1f, 1f, 1f);
+            using (ExecMcp("undo_begin_group", new { name = "Grouped Move" })) { }
+            try
+            {
+                var step1 = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                    OpTransformSet,
+                    EncodeTransformSetOpBytes(id: GoHandle(undoGo), localPosition: new Vector3(5f, 1f, 1f), returnResult: true)));
+                Assert.True(step1.Ok, step1.Err);
+                var step2 = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                    OpTransformSet,
+                    EncodeTransformSetOpBytes(id: GoHandle(undoGo), localPosition: new Vector3(9f, 2f, 3f), returnResult: true)));
+                Assert.True(step2.Ok, step2.Err);
+            }
+            finally
+            {
+                using (ExecMcp("undo_end_group", new { collapse = true })) { }
+            }
+            Assert.Equal(new Vector3(9f, 2f, 3f), undoGo.transform.localPosition);
+            Undo.PerformUndo();
+            Assert.Equal(new Vector3(1f, 1f, 1f), undoGo.transform.localPosition);
+
+            // 3. Prefab instance override recording parity (immediate, before next FrameBoundary).
+            string prevProject = ProjectInfo.ProjectPath;
+            string tempProject = Path.Combine(Path.GetTempPath(), "unbound_transform_parity_" + Guid.NewGuid().ToString("N"));
+            string assetGuid = Guid.NewGuid().ToString("N");
+            GameObject? prefabAsset = null;
+            GameObject? instGui = null;
+            GameObject? instMcp = null;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempProject, "Assets"));
+                ProjectInfo.ProjectPath = tempProject;
+                var file = new LoadedFile { Path = "Assets/ParityProp.prefab", Guid = assetGuid };
+                using (ObjectRegistry.AsAssets())
+                {
+                    prefabAsset = new GameObject("ParityProp", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var pt = (Transform)ComponentFactory.Create(typeof(Transform), prefabAsset, deserializing: true);
+                    pt.IsPersistentAsset = true;
+                    prefabAsset.m_Transform = pt;
+                    prefabAsset.m_Components.Add(pt);
+                    file.Objects[100] = prefabAsset;
+                    file.Objects[101] = pt;
+                }
+                file.MainObject = prefabAsset;
+                file.Roots.Add(prefabAsset);
+                AssetDatabaseRuntime.AddLoaded(file);
+                Assert.True(PrefabAssets.Save(file));
+
+                instGui = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset);
+                instMcp = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset);
+                m_Objects.Add(instGui);
+                m_Objects.Add(instMcp);
+
+                // Mutate via GUI binary FFI (returnResult = false) and verify synchronous override recording.
+                var pfGuiResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                    OpTransformSet,
+                    EncodeTransformSetOpBytes(id: GoHandle(instGui), localPosition: new Vector3(12f, 0f, 0f), returnResult: false)));
+                Assert.True(pfGuiResp.Ok, pfGuiResp.Err);
+                Assert.Null(pfGuiResp.Val);
+                string? guiModX = Array.Find(
+                    PrefabUtility.GetPropertyModifications(instGui),
+                    m => m.propertyPath == "m_LocalPosition.x" && m.target is Transform)?.value;
+                Assert.Equal("12", guiModX);
+
+                // Mutate via MCP path and verify identical synchronous override recording.
+                using (var doc = ExecMcp("transform_set", new
+                {
+                    id = GoHandle(instMcp),
+                    localPosition = new[] { 12f, 0f, 0f },
+                }))
+                {
+                    Assert.True(doc.RootElement.GetProperty("ok").GetBoolean(), doc.RootElement.GetRawText());
+                }
+                string? mcpModX = Array.Find(
+                    PrefabUtility.GetPropertyModifications(instMcp),
+                    m => m.propertyPath == "m_LocalPosition.x" && m.target is Transform)?.value;
+                Assert.Equal("12", mcpModX);
+            }
+            finally
+            {
+                if (instGui != null) Object.DestroyImmediate(instGui, true);
+                if (instMcp != null) Object.DestroyImmediate(instMcp, true);
+                if (prefabAsset != null) Object.DestroyImmediate(prefabAsset, true);
+                AssetDatabaseRuntime.Invalidate(assetGuid);
+                ProjectInfo.ProjectPath = prevProject;
+                try { Directory.Delete(tempProject, true); } catch (IOException) { }
+            }
+
+            // 4. Error handling parity across GUI binary FFI and MCP paths.
+            var badSpaceFfi = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpTransformSet,
+                EncodeTransformSetOpBytes(id: GoHandle(targetGui), space: "screen", returnResult: true)));
+            Assert.False(badSpaceFfi.Ok);
+            Assert.StartsWith("invalid_argument:", badSpaceFfi.Err);
+
+            using (var badSpaceMcp = ExecMcp("transform_set", new { id = GoHandle(targetMcp), space = "screen" }))
+            {
+                Assert.False(badSpaceMcp.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", badSpaceMcp.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+
+            string staleHandle = $"go:{EditorSession.SessionGeneration + 999}:{targetGui.GetInstanceID()}";
+            var staleFfi = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpTransformSet,
+                EncodeTransformSetOpBytes(id: staleHandle, localPosition: Vector3.one, returnResult: true)));
+            Assert.False(staleFfi.Ok);
+            Assert.StartsWith("stale_object_handle:", staleFfi.Err);
+
+            using (var staleMcp = ExecMcp("transform_set", new { id = staleHandle, localPosition = new[] { 1f, 1f, 1f } }))
+            {
+                Assert.False(staleMcp.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("stale_object_handle", staleMcp.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+        }
     }
 }

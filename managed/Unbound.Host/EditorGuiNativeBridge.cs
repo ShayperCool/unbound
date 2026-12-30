@@ -1746,7 +1746,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (scene != null && !scene.IsPreview)
                 scene.IsDirty = true;
             if (ActivePreviewStage is PrefabStage ps && ps.scene.m_Handle == go.m_Scene.Value)
-                ps.MarkStageDirty(triggerAutoSave: !s_GuiUndoGroup.HasValue);
+                ps.MarkStageDirty(triggerAutoSave: !HasAnyExplicitUndoGroup);
         }
     }
 
@@ -3384,6 +3384,16 @@ public static unsafe partial class EditorGuiNativeBridge
         float y = ReadF32(s, ref pos);
         float z = ReadF32(s, ref pos);
         return new Vector3(x, y, z);
+    }
+
+    static Quaternion? ReadOptQuat(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (!ReadBool(s, ref pos)) return null;
+        float x = ReadF32(s, ref pos);
+        float y = ReadF32(s, ref pos);
+        float z = ReadF32(s, ref pos);
+        float w = ReadF32(s, ref pos);
+        return new Quaternion(x, y, z, w);
     }
 
     static List<string> ReadStrList(ReadOnlySpan<byte> s, ref int pos)
