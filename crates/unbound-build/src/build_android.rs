@@ -8882,22 +8882,31 @@ fn resolve_package_name(
     product: &str,
 ) -> String {
     if let Some(id) = cli.filter(|s| !s.trim().is_empty()) {
-        return sanitize_package_name(id);
+        return sanitize_package_name_preserving_case(id);
     }
     if let Some(id) = settings_id.filter(|s| !s.trim().is_empty()) {
-        return sanitize_package_name(id);
+        return sanitize_package_name_preserving_case(id);
     }
     sanitize_package_name(&format!("com.{company}.{product}"))
 }
 
 fn sanitize_package_name(raw: &str) -> String {
+    sanitize_package_name_impl(raw, true)
+}
+
+fn sanitize_package_name_preserving_case(raw: &str) -> String {
+    sanitize_package_name_impl(raw, false)
+}
+
+fn sanitize_package_name_impl(raw: &str, lowercase: bool) -> String {
     let mut segments: Vec<String> = raw
+        .trim()
         .split('.')
         .map(|seg| {
             let clean: String = seg
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .map(|c| c.to_ascii_lowercase())
+                .map(|c| if lowercase { c.to_ascii_lowercase() } else { c })
                 .collect();
             if clean.is_empty() {
                 "app".to_string()
@@ -9695,14 +9704,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn package_name_sanitizes_invalid_segments() {
+    fn package_name_preserves_explicit_case_and_sanitizes_invalid_segments() {
+        // Fallback generated from company + product lowercases and sanitizes invalid segments.
         assert_eq!(
             resolve_package_name(None, None, "My Company!", "123 Game"),
             "com.mycompany.p123game"
         );
+        // Explicit CLI override preserves mixed-case identifiers verbatim (Unity Android parity).
         assert_eq!(
-            resolve_package_name(Some("com.Studio.App"), None, "X", "Y"),
-            "com.studio.app"
+            resolve_package_name(Some("com.Studio.MyApp"), None, "X", "Y"),
+            "com.Studio.MyApp"
+        );
+        // PlayerSettings.applicationIdentifier preserves mixed-case identifiers verbatim.
+        assert_eq!(
+            resolve_package_name(None, Some("com.Example.Game3D"), "X", "Y"),
+            "com.Example.Game3D"
+        );
+        // Invalid characters and leading-digit segments are still sanitized while keeping valid case.
+        assert_eq!(
+            resolve_package_name(None, Some(" com.My-Studio.2DApp "), "X", "Y"),
+            "com.MyStudio.p2DApp"
+        );
+        // Single-segment explicit ID still gets a `com.` prefix while preserving case.
+        assert_eq!(
+            resolve_package_name(Some("SoloApp"), None, "X", "Y"),
+            "com.SoloApp"
         );
     }
 
