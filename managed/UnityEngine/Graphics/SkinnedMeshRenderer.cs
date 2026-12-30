@@ -1921,7 +1921,7 @@ namespace UnityEngine
                     hasTans ? source.m_Tangents : null, hasTans ? dstTans : null,
                     out var bounds))
                 {
-                    mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds);
+                    mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds, borrowed: false);
                     mesh.CopyUV0ForBake(m_Mesh);
                     mesh.CopyColorsForBake(m_Mesh);
                     mesh.CopyTriangleSubMeshesForBake(m_Mesh);
@@ -1936,7 +1936,7 @@ namespace UnityEngine
                     for (int i = 0; i < count; i++) dst[i] = MulPoint3x4(&fromSource, src[i]);
                 }
             }
-            mesh.AdoptVertices(dstVerts);
+            mesh.AdoptVertices(dstVerts, borrowed: false);
 
             // Normals and tangents as the matrices take them, not renormalized (as Unity's).
             if (hasNorms)
@@ -1946,7 +1946,7 @@ namespace UnityEngine
                 {
                     for (int i = 0; i < count; i++) dst[i] = MulVec(&fromSource, src[i]);
                 }
-                mesh.AdoptNormals(dstNorms);
+                mesh.AdoptNormals(dstNorms, borrowed: false);
             }
             if (hasTans)
             {
@@ -1960,7 +1960,7 @@ namespace UnityEngine
                         dst[i] = new Vector4(d.x, d.y, d.z, st.w);
                     }
                 }
-                mesh.AdoptTangents(dstTans);
+                mesh.AdoptTangents(dstTans, borrowed: false);
             }
             mesh.CopyUV0ForBake(m_Mesh);
             mesh.CopyColorsForBake(m_Mesh);
@@ -2004,7 +2004,7 @@ namespace UnityEngine
                 for (int s = 0; s < subCount; s++)
                     tris[s] = srcMesh.GetTopology(s) == MeshTopology.Triangles ? srcMesh.GetTriangles(s) : Array.Empty<int>();
                 mesh.Clear();
-                mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds);
+                mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds, borrowed: false);
                 mesh.uv = uv;
                 mesh.colors = colors;
                 mesh.subMeshCount = subCount;
@@ -2026,7 +2026,7 @@ namespace UnityEngine
                     srcPositions, bakedVerts, srcNormals, srcNormals != null ? bakedNorms : null,
                     srcTangents, srcTangents != null ? bakedTans : null)
                 : default;
-            mesh.AdoptDeformedGeometry(bakedVerts, bakedNorms, bakedTans, bakedBounds);
+            mesh.AdoptDeformedGeometry(bakedVerts, bakedNorms, bakedTans, bakedBounds, borrowed: false);
             mesh.CopyUV0ForBake(srcMesh);
             mesh.CopyColorsForBake(srcMesh);
             mesh.CopyTriangleSubMeshesForBake(srcMesh);

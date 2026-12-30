@@ -965,9 +965,9 @@ namespace UnityEngine
         /// verticesMoreCount, boundsAssignedVertices; a smaller count is unmeasured and handled the same),
         /// the sub-meshes' with them; the engine's own
         /// writes always make the mesh's again.</param>
-        internal void AdoptVertices(Vector3[] value, bool scriptSet = false)
+        internal void AdoptVertices(Vector3[] value, bool scriptSet = false, bool borrowed = true)
         {
-            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            if (borrowed && value != null && value.Length > 0) m_BorrowedChannels = true;
             AdoptVerticesCore(value, scriptSet);
         }
 
@@ -1037,13 +1037,14 @@ namespace UnityEngine
 
         /// <summary>Updates deformed positions, optional normals/tangents, and precomputed bounds in
         /// a single pass without repeating bounds computation or triggering multiple change notifications.</summary>
-        internal void AdoptDeformedGeometry(Vector3[] positions, Vector3[] normals, Vector4[] tangents, Bounds bounds)
+        internal void AdoptDeformedGeometry(Vector3[] positions, Vector3[] normals, Vector4[] tangents, Bounds bounds, bool borrowed = true)
         {
             EnsureModelLoaded();
             ClearReleasedCpuState();
-            if ((positions != null && positions.Length > 0)
-                || (normals != null && normals.Length > 0)
-                || (tangents != null && tangents.Length > 0))
+            if (borrowed
+                && ((positions != null && positions.Length > 0)
+                    || (normals != null && normals.Length > 0)
+                    || (tangents != null && tangents.Length > 0)))
                 m_BorrowedChannels = true;
             bool resized = m_Vertices.Length != positions.Length;
             bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == positions.Length && positions.Length > 0;
@@ -1060,7 +1061,7 @@ namespace UnityEngine
                 for (int channel = 0; channel < m_UVs.Length; channel++)
                 {
                     if (m_CachedUVs != null) ResizeVertexChannel(ref m_UVs[channel], count, ref m_CachedUVs[channel]);
-                    else ResizeVertexChannel(ref m_UVs[channel], count);
+                    else ResizeUnmanagedVertexChannel(ref m_UVs[channel], count);
                 }
                 ResizePackedChannels(count);
             }
@@ -1269,9 +1270,9 @@ namespace UnityEngine
         }
 
         /// <summary>Mesh.normals with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
-        internal void AdoptNormals(Vector3[] value)
+        internal void AdoptNormals(Vector3[] value, bool borrowed = true)
         {
-            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            if (borrowed && value != null && value.Length > 0) m_BorrowedChannels = true;
             AdoptNormalsCore(value);
         }
 
@@ -1309,9 +1310,9 @@ namespace UnityEngine
         }
 
         /// <summary>Mesh.tangents with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
-        internal void AdoptTangents(Vector4[] value)
+        internal void AdoptTangents(Vector4[] value, bool borrowed = true)
         {
-            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            if (borrowed && value != null && value.Length > 0) m_BorrowedChannels = true;
             AdoptTangentsCore(value);
         }
 
