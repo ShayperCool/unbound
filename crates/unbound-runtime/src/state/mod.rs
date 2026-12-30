@@ -267,6 +267,11 @@ pub struct RuntimeState {
     pub audio: crate::audio::Engine,
     /// The atlases the project's Sprite Packer mode packs for Play mode.
     pub play_mode_atlases: Option<unbound_project::PlayModeAtlases>,
+    /// The atlases the project's Sprite Packer mode packs for player/bundle builds (covering both
+    /// Always-Enabled and Enabled-For-Builds V1/V2 modes).
+    pub build_mode_atlases: Option<unbound_project::PlayModeAtlases>,
+    /// Lazy YAML-only SpriteAtlas index for ContentBuildInterface (`inspect_asset` / `write_serialized`).
+    pub(crate) build_atlas_index: RwLock<Option<Arc<crate::content_build::BuildAtlasIndex>>>,
     /// Lightweight YAML-only index of `play_mode_atlases` for on-demand packing and prefetch.
     atlas_index: RwLock<Option<crate::sprite_atlases::AtlasIndex>>,
     /// Serializes incremental Play-mode atlas packing across prefetch and main-thread callers.
@@ -441,6 +446,12 @@ impl RuntimeState {
 impl RuntimeState {
     pub(crate) fn current_texture_importer(&self) -> TextureImporter {
         texture_importer(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_texture_importer(&self, imp: TextureImporter) {
+        *self.texture_importer.write_or_recover() = imp;
+        self.texture_importer_rev.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn current_audio_importer(&self) -> AudioImporter {
@@ -632,6 +643,11 @@ pub(crate) fn initialize_with_db_and_watcher(
             .filter(|asset| !asset.is_folder)
             .map(|asset| asset.path.as_str()),
     );
+    let build_mode_atlases = project.settings.build_mode_atlases(
+        db.iter()
+            .filter(|asset| !asset.is_folder)
+            .map(|asset| asset.path.as_str()),
+    );
     // The textures SpeedTree 9 trees use import with the settings the trees give them.
     let tree_textures =
         std::sync::Arc::new(unbound_assets::speedtree9_textures::TreeTextures::read(
@@ -794,6 +810,8 @@ pub(crate) fn initialize_with_db_and_watcher(
         models_non_empty: AtomicBool::new(false),
         audio,
         play_mode_atlases,
+        build_mode_atlases,
+        build_atlas_index: RwLock::new(None),
         atlas_index: RwLock::new(None),
         atlas_pack_lock: Mutex::new(()),
         atlases: RwLock::new(None),
@@ -886,6 +904,8 @@ pub fn initialize_standalone(
         models_non_empty: AtomicBool::new(false),
         audio,
         play_mode_atlases: None,
+        build_mode_atlases: None,
+        build_atlas_index: RwLock::new(None),
         atlas_index: RwLock::new(None),
         atlas_pack_lock: Mutex::new(()),
         atlases: RwLock::new(None),

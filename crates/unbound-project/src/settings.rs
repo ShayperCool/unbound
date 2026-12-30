@@ -153,10 +153,14 @@ pub struct Settings {
     pub hdr_cubemap_encoding_quality: BTreeMap<String, i64>,
 }
 
+/// `SpritePackerMode.BuildTimeOnlyAtlas` ("Sprite Atlas V1 - Enabled For Builds").
+const BUILD_TIME_ONLY_ATLAS: i64 = 3;
 /// `SpritePackerMode.AlwaysOnAtlas` ("Sprite Atlas V1 - Always Enabled").
 const ALWAYS_ON_ATLAS: i64 = 4;
 /// `SpritePackerMode.SpriteAtlasV2` ("Sprite Atlas V2 - Enabled").
 const SPRITE_ATLAS_V2: i64 = 5;
+/// `SpritePackerMode.SpriteAtlasV2Build` ("Sprite Atlas V2 - Enabled For Builds").
+const SPRITE_ATLAS_V2_BUILD: i64 = 6;
 
 /// The sprite atlases the Editor packs before it enters Play mode, by the project's Sprite
 /// Packer mode: documented for "Sprite Atlas V1 - Always Enabled" (`.spriteatlas` assets) and
@@ -1070,6 +1074,41 @@ impl Settings {
         (!paths.is_empty()).then_some(PlayModeAtlases { mode, paths })
     }
 
+    /// The atlases among `asset_paths` (files, not folders) the Editor packs for player/bundle
+    /// builds under the project's Sprite Packer mode (covering both Always-Enabled and
+    /// Enabled-For-Builds V1/V2 modes), or `None` when the mode packs none.
+    pub fn build_mode_atlases<'a>(
+        &self,
+        asset_paths: impl IntoIterator<Item = &'a str>,
+    ) -> Option<PlayModeAtlases> {
+        let (mode, extensions): (_, &[&str]) = match self.sprite_packer_mode {
+            BUILD_TIME_ONLY_ATLAS => ("Sprite Atlas V1 - Enabled For Builds", &[".spriteatlas"]),
+            ALWAYS_ON_ATLAS => ("Sprite Atlas V1 - Always Enabled", &[".spriteatlas"]),
+            SPRITE_ATLAS_V2 => (
+                "Sprite Atlas V2 - Enabled",
+                &[".spriteatlasv2", ".spriteatlas"],
+            ),
+            SPRITE_ATLAS_V2_BUILD => (
+                "Sprite Atlas V2 - Enabled For Builds",
+                &[".spriteatlasv2", ".spriteatlas"],
+            ),
+            _ => return None,
+        };
+        let mut paths: Vec<String> = asset_paths
+            .into_iter()
+            .filter(|path| {
+                extensions.iter().any(|extension| {
+                    path.len() > extension.len()
+                        && path.is_char_boundary(path.len() - extension.len())
+                        && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension)
+                })
+            })
+            .map(String::from)
+            .collect();
+        paths.sort();
+        (!paths.is_empty()).then_some(PlayModeAtlases { mode, paths })
+    }
+
     /// API compatibility level of the group is .NET Standard 2.1 (6), not .NET Framework (3).
     pub fn uses_net_standard(&self, group: &str) -> bool {
         let key = defines_key(group);
@@ -1195,6 +1234,23 @@ mod tests {
         // Disabled, packing for builds only, and the legacy packer: nothing packed in Play mode.
         for mode in [0, 1, 2, 3, 6] {
             assert_eq!(with_mode(mode).play_mode_atlases(paths), None, "{mode}");
+        }
+        // Build mode packs both Play+Build (4, 5) and Build-only (3, 6) modes.
+        assert_eq!(
+            with_mode(3).build_mode_atlases(paths).unwrap().paths,
+            ["Assets/UI/a.spriteatlas", "Assets/UI/b.spriteatlas"]
+        );
+        assert_eq!(
+            with_mode(6).build_mode_atlases(paths).unwrap().paths,
+            [
+                "Assets/UI/C.SPRITEATLASV2",
+                "Assets/UI/a.spriteatlas",
+                "Assets/UI/b.spriteatlas",
+                "Assets/UI/c.spriteatlasv2"
+            ]
+        );
+        for mode in [0, 1, 2] {
+            assert_eq!(with_mode(mode).build_mode_atlases(paths), None, "{mode}");
         }
         // A packing mode without atlases warns about nothing.
         assert_eq!(with_mode(5).play_mode_atlases(["Assets/a.png"]), None);
