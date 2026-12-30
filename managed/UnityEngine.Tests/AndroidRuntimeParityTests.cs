@@ -670,6 +670,74 @@ public static class HashShimProbe
             }
         }
 
+        [Fact]
+        public void PreloadPlayerAssets_LoadsEditorBuildSettingsConfigObjectsInNonStandaloneWithoutPollutingPlayerSettings()
+        {
+            var prevRefs = new List<(string Guid, long FileId)>(PreloadedAssets.Refs);
+            var prevConfigRefs = new List<(string Guid, long FileId)>(PreloadedAssets.ConfigRefs);
+            var prevLoaded = PreloadedAssets.Loaded;
+            var prevConfigLoaded = PreloadedAssets.ConfigLoaded;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevPlayerRun = ProjectInfo.IsPlayerRunMode;
+
+            const string configGuid = "11223344556677889900aabbccddeeff";
+            const long fileId = 11400000;
+            var configAsset = ScriptableObject.CreateInstance<PreloadedSingletonFixture>();
+            configAsset.name = "ConfigObjectFixture";
+            configAsset.IsPersistentAsset = true;
+            var loadedFile = new LoadedFile
+            {
+                Guid = configGuid,
+                Path = "Assets/Settings/ConfigObjectFixture.asset",
+                MainObject = configAsset,
+            };
+            loadedFile.Objects[fileId] = configAsset;
+            try
+            {
+                AssetDatabaseRuntime.AddLoaded(loadedFile);
+                PreloadedAssets.ClearCache();
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.ConfigRefs.Clear();
+                PreloadedAssets.ConfigRefs.Add((configGuid, fileId));
+
+                // Control 1: standalone player ignores EditorBuildSettings ConfigRefs and relies on PlayerSettings.Refs.
+                ProjectInfo.IsDesktopPlayer = true;
+                ProjectInfo.IsPlayerRunMode = false;
+                PlayerLoopDriver.PreloadPlayerAssets();
+                Assert.Null(PreloadedAssets.ConfigLoaded);
+                Assert.Null(PreloadedAssets.Loaded);
+
+                // Non-standalone source run preloads EditorBuildSettings config objects into ConfigLoaded
+                // without polluting PlayerSettings.s_PreloadedRefs / GetPreloadedAssets().
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsPlayerRunMode = true;
+                PlayerLoopDriver.PreloadPlayerAssets();
+                Assert.NotNull(PreloadedAssets.ConfigLoaded);
+                Assert.Contains(configAsset, PreloadedAssets.ConfigLoaded);
+                Assert.Empty(UnityEditor.PlayerSettings.s_PreloadedRefs);
+                Assert.Null(PreloadedAssets.Loaded);
+                Assert.Same(configAsset, UnityEngine.Object.FindFirstObjectByType<PreloadedSingletonFixture>());
+
+                // Control 2: EditorBuildSettings.Reset() clears both ConfigRefs and ConfigLoaded.
+                UnityEditor.EditorBuildSettings.Reset();
+                Assert.Empty(PreloadedAssets.ConfigRefs);
+                Assert.Null(PreloadedAssets.ConfigLoaded);
+            }
+            finally
+            {
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsPlayerRunMode = prevPlayerRun;
+                AssetDatabaseRuntime.EvictForDomainReload(configGuid);
+                PreloadedAssets.Refs.Clear();
+                PreloadedAssets.Refs.AddRange(prevRefs);
+                PreloadedAssets.ConfigRefs.Clear();
+                PreloadedAssets.ConfigRefs.AddRange(prevConfigRefs);
+                PreloadedAssets.Loaded = prevLoaded;
+                PreloadedAssets.ConfigLoaded = prevConfigLoaded;
+                UnityEngine.Object.DestroyImmediate(configAsset);
+            }
+        }
+
         static string FindRepoRoot()
         {
             string dir = AppContext.BaseDirectory;

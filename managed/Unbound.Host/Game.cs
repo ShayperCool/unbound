@@ -607,6 +607,8 @@ public static unsafe class Game
         GameDomain.PreloadedNativePlugins = c.PreloadedNativePlugins;
         UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
         UnityEditor.PlayerSettings.s_PreloadedRefs.AddRange(c.PreloadedAssets.Select(p => (p.Guid, p.FileId)));
+        PreloadedAssets.ConfigRefs.Clear();
+        PreloadedAssets.ConfigRefs.AddRange(c.ConfigObjects.Values.Select(p => (p.Guid, p.FileId)));
         UnityEditor.EditorBuildSettings.Configure(
             c.EditorScenes.Select(s => new UnityEditor.EditorBuildSettingsScene(s.Path, s.Enabled) { guid = new UnityEditor.GUID(s.Guid) }),
             c.ConfigObjects.ToDictionary(p => p.Key, p => (p.Value.Guid, p.Value.FileId)));

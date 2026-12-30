@@ -14,7 +14,13 @@ namespace Unbound.Runtime
     {
         internal static readonly List<(string Guid, long FileId)> Refs = new List<(string, long)>();
         internal static Object[] Loaded;
+        internal static readonly List<(string Guid, long FileId)> ConfigRefs = new List<(string, long)>();
+        internal static Object[] ConfigLoaded;
 
-        internal static void ClearCache() => Loaded = null;
+        internal static void ClearCache()
+        {
+            Loaded = null;
+            ConfigLoaded = null;
+        }
     }
 }

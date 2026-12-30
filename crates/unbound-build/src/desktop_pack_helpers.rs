@@ -26,7 +26,6 @@ use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use unbound_project::settings::Settings as ProjectSettings;
 use unbound_project::{AssetDb, Project};
 use unbound_runtime::standalone_pack::{DesktopBootConfig, DesktopPackedAsset};
 use unbound_yaml::Guid;
@@ -728,22 +727,17 @@ pub(crate) fn stage_post_preprocess_preloaded_assets(
     extra_shader_files: &mut Vec<PathBuf>,
     sync: Option<&mut BundleSyncSession>,
 ) -> Result<Vec<(String, i64)>> {
-    let mut preloaded: Vec<(String, i64)> = Vec::new();
-    let mut seen_pairs: BTreeSet<(String, i64)> = BTreeSet::new();
-    for (g, fid) in callback_preloaded {
-        let lower = g.trim().to_ascii_lowercase();
-        if lower.len() == 32 && *fid != 0 && seen_pairs.insert((lower.clone(), *fid)) {
-            preloaded.push((lower, *fid));
-        }
-    }
-    if let Ok(fresh) = ProjectSettings::read(&project.root) {
-        for (g, fid) in &fresh.preloaded_assets {
-            let key = (g.to_string().to_ascii_lowercase(), *fid);
-            if seen_pairs.insert(key.clone()) {
-                preloaded.push(key);
-            }
-        }
-    }
+    let mut merged_guids = Vec::new();
+    crate::build_callbacks::merge_post_preprocess_preloaded_assets(
+        &mut merged_guids,
+        &project.root,
+        callback_preloaded.iter().map(|(g, fid)| (g.as_str(), *fid)),
+    );
+    let preloaded: Vec<(String, i64)> = merged_guids
+        .into_iter()
+        .filter(|&(_, fid)| fid != 0)
+        .map(|(guid, fid)| (guid.to_string().to_ascii_lowercase(), fid))
+        .collect();
     if preloaded.is_empty() {
         return Ok(preloaded);
     }

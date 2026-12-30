@@ -118,6 +118,8 @@ namespace UnityEditor
             s_ParallelAssetBundles = null;
             s_ConfigRefs.Clear();
             s_ConfigObjects.Clear();
+            Unbound.Runtime.PreloadedAssets.ConfigRefs.Clear();
+            Unbound.Runtime.PreloadedAssets.ConfigLoaded = null;
         }
 
         /// <summary>The list, each scene a copy (the Editor's getter makes new objects; matches the

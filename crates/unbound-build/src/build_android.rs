@@ -926,7 +926,7 @@ pub(crate) fn build_android_with_runtime(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
 
-    let project = Project::open_with_options(
+    let mut project = Project::open_with_options(
         &args.project,
         &unbound_project::OpenOptions {
             allow_unreplaced_unity: true,
@@ -1092,7 +1092,20 @@ pub(crate) fn build_android_with_runtime(
             println!("Preprocess build callbacks: {}", pre.invoked.join(", "));
         }
         additional_streaming_assets = pre.additional_streaming_assets;
+        let merged_preloaded = crate::build_callbacks::merge_post_preprocess_preloaded_assets(
+            &mut project.settings.preloaded_assets,
+            &project.root,
+            pre.preloaded_assets
+                .iter()
+                .map(|entry| (entry.guid.as_str(), entry.file_id)),
+        );
+        if merged_preloaded > 0 {
+            println!(
+                "Merged {merged_preloaded} post-preprocess preloaded asset(s) into Android build"
+            );
+        }
     }
+    let settings = &project.settings;
 
     // Stage all build intermediates under `<project-data>/android-build/` (never touching Assets/).
     // Preserve staging & incremental caches across builds unless `--clean` or format mismatch.

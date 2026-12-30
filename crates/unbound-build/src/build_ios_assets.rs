@@ -809,23 +809,19 @@ pub(crate) fn pack_ios_assets_incremental(
     // `IPreprocessBuildWithReport` callbacks such as `LocalizationBuildPlayer`) with the freshly
     // re-read `ProjectSettings/ProjectSettings.asset` so newly registered preloaded assets and
     // their transitive dependencies are packed into `Data/unbound/` and listed in `resources.json`.
-    let mut merged_preloaded: Vec<(String, i64)> = Vec::new();
-    let mut seen_preloaded: BTreeSet<(String, i64)> = BTreeSet::new();
-    for (g, fid) in post_preprocess_preloaded_assets {
-        let lower = g.trim().to_ascii_lowercase();
-        if lower.len() == 32 && *fid != 0 && seen_preloaded.insert((lower.clone(), *fid)) {
-            merged_preloaded.push((lower, *fid));
-        }
-    }
-    let settings_preloaded = unbound_project::settings::Settings::read(&project.root)
-        .map(|s| s.preloaded_assets)
-        .unwrap_or_else(|_| project.settings.preloaded_assets.clone());
-    for (guid, fid) in settings_preloaded {
-        let lower = guid.to_string().to_ascii_lowercase();
-        if lower.len() == 32 && fid != 0 && seen_preloaded.insert((lower.clone(), fid)) {
-            merged_preloaded.push((lower, fid));
-        }
-    }
+    let mut merged_guids = project.settings.preloaded_assets.clone();
+    crate::build_callbacks::merge_post_preprocess_preloaded_assets(
+        &mut merged_guids,
+        &project.root,
+        post_preprocess_preloaded_assets
+            .iter()
+            .map(|(g, fid)| (g.as_str(), *fid)),
+    );
+    let merged_preloaded: Vec<(String, i64)> = merged_guids
+        .into_iter()
+        .filter(|&(_, fid)| fid != 0)
+        .map(|(guid, fid)| (guid.to_string().to_ascii_lowercase(), fid))
+        .collect();
 
     // Collect candidate files in deterministic order: all reachable files (across Assets/ and
     // Packages/) or all non-Editor files under Assets/ plus their transitive package references

@@ -771,7 +771,7 @@ namespace Unbound.Runtime
                 && !string.IsNullOrEmpty(firstScene);
             try
             {
-                if (ProjectInfo.IsStandalonePlayer)
+                if (ProjectInfo.IsStandalonePlayer || ProjectInfo.IsPlayerRunMode)
                     PreloadPlayerAssets(prefetchFirstScene ? firstScene : null);
                 else if (prefetchFirstScene)
                     SceneLoader.BeginBootScenePrefetch(firstScene);
@@ -852,15 +852,30 @@ namespace Unbound.Runtime
         internal static void PreloadPlayerAssets(string overlapFirstScene = null)
         {
             var refs = PreloadedAssets.Refs;
+            var configRefs = !ProjectInfo.IsStandalonePlayer ? PreloadedAssets.ConfigRefs : null;
+            bool hasRefs = refs != null && refs.Count > 0;
+            bool hasConfigRefs = configRefs != null && configRefs.Count > 0;
             ulong preloadGen = 0;
-            if (refs != null && refs.Count > 0 && (Native.IsReady || Native.CallOverride != null))
+            if ((hasRefs || hasConfigRefs) && (Native.IsReady || Native.CallOverride != null))
             {
-                var guids = new List<string>(refs.Count);
+                int cap = (hasRefs ? refs.Count : 0) + (hasConfigRefs ? configRefs.Count : 0);
+                var guids = new List<string>(cap);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (guid, fileId) in refs)
+                if (hasRefs)
                 {
-                    if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
-                        guids.Add(guid);
+                    foreach (var (guid, fileId) in refs)
+                    {
+                        if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
+                            guids.Add(guid);
+                    }
+                }
+                if (hasConfigRefs)
+                {
+                    foreach (var (guid, fileId) in configRefs)
+                    {
+                        if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
+                            guids.Add(guid);
+                    }
                 }
                 if (guids.Count > 0)
                     preloadGen = Native.PrefetchAssets(guids);
@@ -869,24 +884,45 @@ namespace Unbound.Runtime
             // only evicts preloaded-asset entries while the first-scene batch stays warm.
             if (!string.IsNullOrEmpty(overlapFirstScene))
                 SceneLoader.BeginBootScenePrefetch(overlapFirstScene);
-            if (refs == null || refs.Count == 0) return;
+            if (!hasRefs && !hasConfigRefs) return;
             try
             {
-                var loaded = new List<UnityEngine.Object>(refs.Count);
-                foreach (var (guid, fileId) in refs)
+                if (hasRefs)
                 {
-                    if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
-                    try
+                    var loaded = new List<UnityEngine.Object>(refs.Count);
+                    foreach (var (guid, fileId) in refs)
                     {
-                        var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
-                        if (obj != null) loaded.Add(obj);
+                        if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
+                        try
+                        {
+                            var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
+                            if (obj != null) loaded.Add(obj);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
+                        }
                     }
-                    catch (Exception e)
-                    {
-                        Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
-                    }
+                    PreloadedAssets.Loaded = loaded.ToArray();
                 }
-                PreloadedAssets.Loaded = loaded.ToArray();
+                if (hasConfigRefs)
+                {
+                    var configLoaded = new List<UnityEngine.Object>(configRefs.Count);
+                    foreach (var (guid, fileId) in configRefs)
+                    {
+                        if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
+                        try
+                        {
+                            var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
+                            if (obj != null) configLoaded.Add(obj);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: failed preloading EditorBuildSettings config object {guid} ({fileId}): {e.Message}");
+                        }
+                    }
+                    PreloadedAssets.ConfigLoaded = configLoaded.ToArray();
+                }
             }
             finally
             {

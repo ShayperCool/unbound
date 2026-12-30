@@ -671,6 +671,44 @@ pub fn invoke_build_callbacks(
     .invoked)
 }
 
+/// Merges `PlayerSettings.GetPreloadedAssets()` captured in memory after
+/// `IPreprocessBuildWithReport` callbacks (e.g. localization build preprocessors registering
+/// settings without saving `ProjectSettings.asset` to disk) and freshly re-read
+/// `ProjectSettings/ProjectSettings.asset` entries into `preloaded_assets` while preserving order
+/// and deduplicating valid `(Guid, file_id)` pairs.
+pub(crate) fn merge_post_preprocess_preloaded_assets<'a>(
+    preloaded_assets: &mut Vec<(unbound_yaml::Guid, i64)>,
+    project_root: &Path,
+    callback_preloaded: impl IntoIterator<Item = (&'a str, i64)>,
+) -> usize {
+    let mut seen: std::collections::BTreeSet<(unbound_yaml::Guid, i64)> =
+        preloaded_assets.iter().copied().collect();
+    let mut added = 0usize;
+
+    if let Ok(fresh) = unbound_project::settings::Settings::read(project_root) {
+        for &(guid, fid) in &fresh.preloaded_assets {
+            if fid != 0 && seen.insert((guid, fid)) {
+                preloaded_assets.push((guid, fid));
+                added += 1;
+            }
+        }
+    }
+
+    for (raw_guid, file_id) in callback_preloaded {
+        if file_id == 0 {
+            continue;
+        }
+        if let Some(guid) = unbound_yaml::Guid::parse(raw_guid.trim())
+            && seen.insert((guid, file_id))
+        {
+            preloaded_assets.push((guid, file_id));
+            added += 1;
+        }
+    }
+
+    added
+}
+
 /// Copies all additional StreamingAssets registered by `BuildPlayerProcessor.PrepareForBuild`
 /// (`BuildPlayerContext.AddAdditionalPathToStreamingAssets`) into `streaming_assets_root`
 /// (skipping `.meta` files and `AddressablesLink/`). Returns the number of files copied.
@@ -695,6 +733,65 @@ pub fn stage_additional_streaming_assets(
 mod tests {
     use super::*;
     use unbound_project::assemblies::{Graph, ScriptAssembly, Source};
+
+    #[test]
+    fn merge_post_preprocess_preloaded_assets_unions_callbacks_and_disk_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_post_preprocess_preloaded_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ps = root.join("ProjectSettings");
+        fs::create_dir_all(&ps).unwrap();
+
+        let existing_guid = unbound_yaml::Guid::parse("11111111111111111111111111111111").unwrap();
+        let disk_guid = unbound_yaml::Guid::parse("22222222222222222222222222222222").unwrap();
+        let cb_guid = unbound_yaml::Guid::parse("33333333333333333333333333333333").unwrap();
+
+        fs::write(
+            ps.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  preloadedAssets:\n  - {fileID: 11400000, guid: 11111111111111111111111111111111, type: 2}\n  - {fileID: 11400000, guid: 22222222222222222222222222222222, type: 2}\n",
+        )
+        .unwrap();
+
+        let mut preloaded = vec![(existing_guid, 11400000)];
+        let callback_refs = [
+            ("33333333333333333333333333333333", 11400000i64),
+            ("11111111111111111111111111111111", 11400000i64),
+            ("not-a-guid", 11400000i64),
+            ("44444444444444444444444444444444", 0i64),
+        ];
+
+        let added = merge_post_preprocess_preloaded_assets(&mut preloaded, &root, callback_refs);
+        assert_eq!(added, 2);
+        assert_eq!(
+            preloaded,
+            vec![
+                (existing_guid, 11400000),
+                (disk_guid, 11400000),
+                (cb_guid, 11400000),
+            ]
+        );
+
+        // Control: re-running with the same inputs is idempotent and adds 0 entries.
+        let added_again =
+            merge_post_preprocess_preloaded_assets(&mut preloaded, &root, callback_refs);
+        assert_eq!(added_again, 0);
+        assert_eq!(preloaded.len(), 3);
+
+        // Control: empty callback list and missing ProjectSettings.asset preserve existing entries.
+        let empty_root = root.join("empty");
+        let mut only_existing = vec![(existing_guid, 11400000)];
+        let added_empty = merge_post_preprocess_preloaded_assets(
+            &mut only_existing,
+            &empty_root,
+            std::iter::empty(),
+        );
+        assert_eq!(added_empty, 0);
+        assert_eq!(only_existing, vec![(existing_guid, 11400000)]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn graph_with_sources(dir: &Path, files: &[(&str, &str)]) -> Graph {
         fs::create_dir_all(dir).unwrap();
