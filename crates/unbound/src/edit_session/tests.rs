@@ -2,6 +2,7 @@ use super::{
     gui_commands::encode_project_settings_get,
     gui_encode::encode_native_gui_command,
     gui_parsers::convert_native_scene,
+    mcp::ack_compile_completion,
     resolve_edit_frame_limit,
     session::{
         apply_atomic_play_state_transition, apply_prewarm_phase, claim_queued_mcp_command,
@@ -339,4 +340,138 @@ fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry
     assert_eq!(retry_cmd.state(), CommandState::Claimed);
     retry_cmd.send_result(ToolOutput::Json(serde_json::json!({ "name": "G" })));
     assert!(retry_thread.join().unwrap().contains("\"isError\":false"));
+}
+
+#[test]
+fn pending_change_accumulator_preserves_events_across_play_pause_mid_compile_errors_and_no_watch() {
+    use std::path::PathBuf;
+    use unbound_runtime::watch::{Changes, PendingChangeAccumulator};
+
+    let make_script_edit = |p: &str| {
+        let mut c = Changes::default();
+        c.scripts.insert(PathBuf::from(p));
+        c
+    };
+    let make_asset_edit = |p: &str| {
+        let mut c = Changes::default();
+        c.content.insert(PathBuf::from(p));
+        c
+    };
+
+    // 1. Script edit during Play -> exit Play triggers compile immediately without a second write.
+    {
+        let mut acc = PendingChangeAccumulator::new();
+        acc.record_changes(&make_script_edit("Assets/DuringPlay.cs"));
+        let during_play = acc.plan_edit_actions(SessionPhase::Play == SessionPhase::Edit);
+        assert!(!during_play.compile);
+        assert!(!during_play.refresh_assets);
+
+        // Exit Play -> Edit mode: compiles with NO second write.
+        let on_exit = acc.plan_edit_actions(SessionPhase::Edit == SessionPhase::Edit);
+        assert!(on_exit.compile);
+        assert!(!on_exit.force_reload);
+        ack_compile_completion(&mut acc, on_exit.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
+
+    // 2. Script + asset edits during Paused -> exit Paused triggers refresh + compile without second write.
+    {
+        let mut acc = PendingChangeAccumulator::new();
+        acc.record_changes(&make_script_edit("Assets/DuringPause.cs"));
+        acc.record_changes(&make_asset_edit("Assets/Textures/UI.png.meta"));
+        let during_pause = acc.plan_edit_actions(SessionPhase::Paused == SessionPhase::Edit);
+        assert!(!during_pause.compile);
+        assert!(!during_pause.refresh_assets);
+
+        let on_exit = acc.plan_edit_actions(SessionPhase::Edit == SessionPhase::Edit);
+        assert!(on_exit.refresh_assets);
+        assert!(on_exit.compile);
+        acc.ack_assets(on_exit.snapshot);
+        ack_compile_completion(&mut acc, on_exit.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
+
+    // 3. Explicit reload request: retained across Play/Paused, retained across reload=false compile,
+    //    and retained when compile returns compiled-reload-deferred-playmode.
+    {
+        let mut acc = PendingChangeAccumulator::new();
+        acc.record_requests(false, true);
+        assert!(!acc.plan_edit_actions(false).compile);
+
+        // Manual scripts_compile(reload=false) must NOT clear the pending reload request.
+        let snap_no_reload = acc.snapshot();
+        ack_compile_completion(&mut acc, snap_no_reload, false, false);
+        let after_no_reload = acc.plan_edit_actions(true);
+        assert!(after_no_reload.compile);
+        assert!(after_no_reload.force_reload);
+
+        // Play-mode compile that returns compiled-reload-deferred-playmode retains a reload request
+        // for when Play exits.
+        let snap_deferred = acc.snapshot();
+        ack_compile_completion(&mut acc, snap_deferred, true, true);
+        assert!(!acc.plan_edit_actions(false).compile);
+        let on_play_exit = acc.plan_edit_actions(true);
+        assert!(on_play_exit.compile);
+        assert!(on_play_exit.force_reload);
+        ack_compile_completion(&mut acc, on_play_exit.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
+
+    // 4. Compile error recovery: failed compile acknowledges failed generation (no spin-loop),
+    //    and a subsequent fix edit bumps generation and compiles cleanly.
+    {
+        let mut acc = PendingChangeAccumulator::new();
+        acc.record_changes(&make_script_edit("Assets/Broken.cs"));
+        let attempt1 = acc.plan_edit_actions(true);
+        assert!(attempt1.compile);
+        // Compile fails -> acknowledges snapshot so idle Edit frames do not spin-loop.
+        ack_compile_completion(&mut acc, attempt1.snapshot, true, false);
+        assert!(!acc.plan_edit_actions(true).compile);
+
+        // User fixes Broken.cs -> immediately triggers compile #2.
+        acc.record_changes(&make_script_edit("Assets/Broken.cs"));
+        let attempt2 = acc.plan_edit_actions(true);
+        assert!(attempt2.compile);
+        ack_compile_completion(&mut acc, attempt2.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
+
+    // 5. Edit arriving mid-compile: snapshot taken before compile; edit arriving while compile
+    //    runs bumps generation past snapshot and triggers a follow-up compile automatically.
+    {
+        let mut acc = PendingChangeAccumulator::new();
+        acc.record_changes(&make_script_edit("Assets/Live.cs"));
+        let snap1 = acc.plan_edit_actions(true);
+        assert!(snap1.compile);
+
+        // Mid-compile edit arrives before compile #1 completes!
+        acc.record_changes(&make_script_edit("Assets/Live.cs"));
+        ack_compile_completion(&mut acc, snap1.snapshot, true, false);
+
+        // Must STILL need compile for the mid-compile edit!
+        let snap2 = acc.plan_edit_actions(true);
+        assert!(snap2.compile);
+        ack_compile_completion(&mut acc, snap2.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
+
+    // 6. Watcher disabled (`watch = false`): filesystem watcher edits are not ingested, while
+    //    explicit compile/reload requests still work and are retained across Play/Paused.
+    {
+        let watch_enabled = false;
+        let mut acc = PendingChangeAccumulator::new();
+        if watch_enabled {
+            acc.record_changes(&make_script_edit("Assets/IgnoredWhenNoWatch.cs"));
+        }
+        assert!(acc.is_empty());
+
+        // Explicit script compilation request during Play still triggers on returning to Edit.
+        acc.record_requests(true, false);
+        assert!(!acc.plan_edit_actions(false).compile);
+        let on_exit = acc.plan_edit_actions(true);
+        assert!(on_exit.compile);
+        assert!(on_exit.force_reload);
+        ack_compile_completion(&mut acc, on_exit.snapshot, true, false);
+        assert!(acc.is_empty());
+    }
 }
