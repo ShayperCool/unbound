@@ -3802,12 +3802,17 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             .unwrap_or(&fallback_name)
             .to_string();
 
-        let shader_file_id = doc
+        let (shader_file_id, shader_is_default_builtin) = doc
             .body
             .get("m_Shader")
             .and_then(|v| v.as_ref())
-            .map(|r| r.file_id)
-            .unwrap_or(46);
+            .map(|r| {
+                (
+                    r.file_id,
+                    r.guid.to_string() == "0000000000000000e000000000000000",
+                )
+            })
+            .unwrap_or((46, false));
         let render_queue = doc
             .body
             .get("m_CustomRenderQueue")
@@ -3905,9 +3910,14 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             }
         }
 
-        let (shader_name, shader_kind) = match shader_file_id {
-            10753 | 10770 => ("Sprites/Default".to_string(), "sprite".to_string()),
-            10750..=10752 => ("Unlit/Texture".to_string(), "unlit".to_string()),
+        let (shader_name, shader_kind) = match (shader_is_default_builtin, shader_file_id) {
+            (false, 10753 | 10757 | 10770 | 10782 | 10783) => {
+                ("Sprites/Default".to_string(), "sprite".to_string())
+            }
+            (false, 10750) => ("Unlit/Transparent".to_string(), "unlit".to_string()),
+            (false, 10751) => ("Unlit/Transparent Cutout".to_string(), "unlit".to_string()),
+            (false, 10752) => ("Unlit/Texture".to_string(), "unlit".to_string()),
+            (false, 10755) => ("Unlit/Color".to_string(), "unlit".to_string()),
             _ => {
                 if name.to_ascii_lowercase().contains("unlit") {
                     ("Unlit/Texture".to_string(), "unlit".to_string())

@@ -33,8 +33,9 @@ namespace UnityEngine.Tests
             try
             {
                 BuiltinObjects.ExtraClasses[46] = 48;    // Standard (Shader)
-                BuiltinObjects.ExtraClasses[10752] = 48; // Unlit/Transparent Cutout (Shader)
+                BuiltinObjects.ExtraClasses[10752] = 48; // Unlit/Texture (Shader)
                 BuiltinObjects.ExtraClasses[10753] = 48; // Sprites/Default (Shader)
+                BuiltinObjects.ExtraClasses[10755] = 48; // Unlit/Color (Shader)
                 BuiltinObjects.ExtraClasses[10770] = 48; // UI/Default (Shader)
                 BuiltinObjects.ExtraClasses[10754] = 21; // Sprites-Default (Material)
                 BuiltinObjects.DefaultClasses[10202] = 43; // Cube (Mesh)
@@ -52,6 +53,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 46)));
                 Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10752)));
                 Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10753)));
+                Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10755)));
                 Assert.Equal(typeof(Shader), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10770)));
                 Assert.Equal(typeof(Material), ContentBuildInterface.GetTypeForObject(Id(extraGuid, 10754)));
                 Assert.Equal(typeof(Mesh), ContentBuildInterface.GetTypeForObject(Id(defaultGuid, 10202)));

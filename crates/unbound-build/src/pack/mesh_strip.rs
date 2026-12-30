@@ -735,20 +735,22 @@ impl<'a> MaterialShaderAnalyzer<'a> {
         let Some(shader_ref) = body.get("m_Shader").and_then(Value::as_ref) else {
             return REQ_ALL;
         };
-        let shader_req = if shader_ref.guid.is_zero()
-            || shader_ref.guid.to_string() == BUILTIN_EXTRA_GUID
-            || shader_ref.kind == 0
+        let guid_str = shader_ref.guid.to_string();
+        let shader_req = if guid_str != "0000000000000000e000000000000000"
+            && (shader_ref.guid.is_zero() || guid_str == BUILTIN_EXTRA_GUID || shader_ref.kind == 0)
         {
             match shader_ref.file_id {
                 // Standard / Standard (Specular setup): tangents only needed when normal/parallax
                 // map or keyword is active (`mat_req` above).
                 45 | 46 => REQ_UV1 | REQ_UV2,
-                // Unlit/Texture, Unlit/Transparent, Unlit/Transparent Cutout.
-                10750 | 10751 | 10752 => 0,
-                // Sprites/*, UI/*: read vertex Color, never Tangent.
-                10753 | 10755 | 10770 | 10771 | 10782 => REQ_COLOR,
-                // Legacy Shaders/Diffuse (7), Mobile/Diffuse (10500).
-                7 | 10500 => REQ_UV1,
+                // Unlit/Transparent (10750), Unlit/Transparent Cutout (10751),
+                // Unlit/Texture (10752), Unlit/Color (10755).
+                10750 | 10751 | 10752 | 10755 => 0,
+                // Sprites/Default (10753), Sprites/Mask (10757), UI/Default (10770),
+                // UI/Default Font (10782), UI/DefaultETC1 (10783): read vertex Color, never Tangent.
+                10753 | 10757 | 10770 | 10782 | 10783 => REQ_COLOR,
+                // Legacy Shaders/Diffuse (7), Mobile/Diffuse (10703).
+                7 | 10703 => REQ_UV1,
                 _ => return REQ_ALL,
             }
         } else {
@@ -1268,7 +1270,7 @@ PlayerSettings:
         );
 
         // Materials:
-        // 1. Unlit/Texture (fileID 10750)
+        // 1. Unlit/Texture (fileID 10752)
         let g_mat_unlit = "30000000000000000000000000000001";
         write_file(
             &root.join("Assets/Materials/Unlit.mat"),
@@ -1277,7 +1279,7 @@ PlayerSettings:
 --- !u!21 &2100000
 Material:
   m_Name: Unlit
-  m_Shader: {fileID: 10750, guid: 0000000000000000f000000000000000, type: 0}
+  m_Shader: {fileID: 10752, guid: 0000000000000000f000000000000000, type: 0}
   m_ValidKeywords: []
   m_SavedProperties:
     m_TexEnvs: []
@@ -1722,6 +1724,75 @@ Material:
         assert!(
             tan_unlit_off > 0,
             "StripUnusedMeshComponents: 0 must preserve tangents"
+        );
+
+        let _ = fs::remove_dir_all(&root_buf);
+    }
+
+    #[test]
+    fn builtin_shader_file_id_channel_requirements_match_unity_6000_ids() {
+        let root_buf = std::env::temp_dir().join(format!(
+            "unbound_mesh_strip_builtin_ids_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root_buf);
+        fs::create_dir_all(&root_buf).unwrap();
+        let root = root_buf.as_path();
+        write_base_project(root, 0, true);
+        let write_mat = |name: &str, guid: &str, fid: i64, sh_guid: &str| {
+            write_file(
+                &root.join(format!("Assets/Materials/{name}.mat")),
+                &format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: {name}\n  m_Shader: {{fileID: {fid}, guid: {sh_guid}, type: 0}}\n  m_ValidKeywords: []\n  m_SavedProperties:\n    m_TexEnvs: []\n"
+                ),
+            );
+            write_file(
+                &root.join(format!("Assets/Materials/{name}.mat.meta")),
+                &default_meta(guid),
+            );
+        };
+        let extra = "0000000000000000f000000000000000";
+        let default = "0000000000000000e000000000000000";
+        let g_unlit_color = "40000000000000000000000000000001";
+        let g_sprites_mask = "40000000000000000000000000000002";
+        let g_ui_etc1 = "40000000000000000000000000000003";
+        let g_mobile_diffuse = "40000000000000000000000000000004";
+        let g_default_10755 = "40000000000000000000000000000005";
+        write_mat("UnlitColor", g_unlit_color, 10755, extra);
+        write_mat("SpritesMask", g_sprites_mask, 10757, extra);
+        write_mat("UiEtc1", g_ui_etc1, 10783, extra);
+        write_mat("MobileDiffuse", g_mobile_diffuse, 10703, extra);
+        write_mat("Default10755", g_default_10755, 10755, default);
+
+        let project = Project::open(root).unwrap();
+        let db = AssetDb::scan(&project);
+        let mut analyzer = MaterialShaderAnalyzer::new(&db);
+
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_unlit_color).unwrap()),
+            0,
+            "extra fileID 10755 is Unlit/Color (needs no color/tangent channels)"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_sprites_mask).unwrap()),
+            REQ_COLOR,
+            "extra fileID 10757 is Sprites/Mask (reads vertex color)"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_ui_etc1).unwrap()),
+            REQ_COLOR,
+            "extra fileID 10783 is UI/DefaultETC1 (reads vertex color)"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_mobile_diffuse).unwrap()),
+            REQ_UV1,
+            "extra fileID 10703 is Mobile/Diffuse (needs UV1)"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_default_10755).unwrap()),
+            REQ_ALL,
+            "default fileID 10755 is Hidden/FrameDebuggerRenderTargetDisplay, not Unlit/Color"
         );
 
         let _ = fs::remove_dir_all(&root_buf);

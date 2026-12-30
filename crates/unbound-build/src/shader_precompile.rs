@@ -303,7 +303,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 39;
+const PRECOMPILE_CACHE_VERSION: u32 = 40;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -5708,38 +5708,64 @@ fn resolve_material_shader_name(
     let is_builtin_guid =
         guid.is_empty() || guid == BUILTIN_EXTRA_GUID || guid == BUILTIN_DEFAULT_GUID;
     if !is_builtin_guid {
-        if let Some(name) = guid_to_shader_name.get(&guid) {
-            return Some(name.clone());
-        }
-    } else {
-        let lookup_guid = if guid.is_empty() {
-            BUILTIN_EXTRA_GUID
-        } else {
-            guid.as_str()
-        };
-        if let Some(name) = builtin_file_ids.get(&(lookup_guid.to_string(), file_id)) {
-            return Some(name.clone());
-        }
+        return guid_to_shader_name.get(&guid).cloned();
     }
-    builtin_shader_name_for_file_id(file_id).map(String::from)
+    let lookup_guid = if guid.is_empty() {
+        BUILTIN_EXTRA_GUID
+    } else {
+        guid.as_str()
+    };
+    if let Some(name) = builtin_file_ids.get(&(lookup_guid.to_string(), file_id)) {
+        return Some(name.clone());
+    }
+    builtin_shader_name_for_file_id(lookup_guid, file_id).map(String::from)
 }
 
-fn builtin_shader_name_for_file_id(file_id: i64) -> Option<&'static str> {
+/// Fallback built-in shader `(guid, fileID) -> name` mapping for Unity 6000.0 (`values.jsonl`)
+/// used only when Unity's `Resources/unity_builtin_extra` / `Resources/unity default resources`
+/// serialized archives are unavailable.
+fn builtin_shader_name_for_file_id(guid: &str, file_id: i64) -> Option<&'static str> {
+    if guid == BUILTIN_DEFAULT_GUID {
+        return match file_id {
+            17 => Some("Hidden/InternalErrorShader"),
+            68 => Some("Hidden/InternalClear"),
+            69 => Some("Hidden/Internal-Colored"),
+            70 => Some("Hidden/Internal-Loading"),
+            10101 => Some("GUI/Text Shader"),
+            10755 => Some("Hidden/FrameDebuggerRenderTargetDisplay"),
+            _ => None,
+        };
+    }
     match file_id {
-        46 => Some("Standard"),
+        6 => Some("Legacy Shaders/VertexLit"),
+        7 => Some("Legacy Shaders/Diffuse"),
+        40 => Some("Legacy Shaders/Lightmapped/VertexLit"),
         45 => Some("Standard (Specular setup)"),
+        46 => Some("Standard"),
+        47 => Some("Autodesk Interactive"),
         103 => Some("Skybox/Cubemap"),
         104 => Some("Skybox/6 Sided"),
-        105 => Some("Skybox/Panoramic"),
+        105 => Some("Hidden/Internal-Halo"),
         106 => Some("Skybox/Procedural"),
-        10750 => Some("Unlit/Texture"),
-        10751 => Some("Unlit/Transparent"),
-        10752 => Some("Unlit/Transparent Cutout"),
+        108 => Some("Skybox/Panoramic"),
+        200 => Some("Legacy Shaders/Particles/Additive"),
+        201 => Some("Legacy Shaders/Particles/~Additive-Multiply"),
+        203 => Some("Legacy Shaders/Particles/Alpha Blended"),
+        210 => Some("Particles/Standard Surface"),
+        211 => Some("Particles/Standard Unlit"),
+        10500 => Some("Hidden/TerrainEngine/Details/Vertexlit"),
+        10703 => Some("Mobile/Diffuse"),
+        10704 => Some("Mobile/Bumped Diffuse"),
+        10750 => Some("Unlit/Transparent"),
+        10751 => Some("Unlit/Transparent Cutout"),
+        10752 => Some("Unlit/Texture"),
         10753 => Some("Sprites/Default"),
-        10755 => Some("Sprites/Mask"),
+        10755 => Some("Unlit/Color"),
+        10757 => Some("Sprites/Mask"),
         10770 => Some("UI/Default"),
-        10771 => Some("UI/DefaultETC1"),
         10782 => Some("UI/Default Font"),
+        10783 => Some("UI/DefaultETC1"),
+        10800 => Some("Sprites/Diffuse"),
         _ => None,
     }
 }
@@ -11392,5 +11418,104 @@ public class ShaderLoader : MonoBehaviour {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hardcoded_builtin_shader_file_id_table_matches_unity_6000_reference() {
+        let ref_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/builtinresources/Reference/unity-6000.0.71f1/values.jsonl");
+        let text = fs::read_to_string(&ref_path).expect("read builtinresources reference");
+        let mut ref_extra: HashMap<i64, String> = HashMap::new();
+        let mut ref_default: HashMap<i64, String> = HashMap::new();
+        for line in text.lines() {
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let Some(v) = obj.get("v").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(rest) = v.strip_prefix("Shader ") else {
+                continue;
+            };
+            let (table, after_kind) = if let Some(r) = rest.strip_prefix("extra ") {
+                (&mut ref_extra, r)
+            } else if let Some(r) = rest.strip_prefix("default ") {
+                (&mut ref_default, r)
+            } else {
+                continue;
+            };
+            let Some((id_str, tail)) = after_kind.split_once(" '") else {
+                continue;
+            };
+            let Ok(fid) = id_str.parse::<i64>() else {
+                continue;
+            };
+            let Some((name, _)) = tail.split_once('\'') else {
+                continue;
+            };
+            table.insert(fid, name.to_string());
+        }
+        assert!(
+            ref_extra.len() >= 100 && ref_default.len() >= 6,
+            "unexpected reference sizes: extra={} default={}",
+            ref_extra.len(),
+            ref_default.len()
+        );
+
+        let mut checked_extra = 0usize;
+        let mut checked_default = 0usize;
+        for fid in 0..=11000i64 {
+            if let Some(mapped) = builtin_shader_name_for_file_id(BUILTIN_EXTRA_GUID, fid) {
+                checked_extra += 1;
+                let expected = ref_extra.get(&fid).map(String::as_str);
+                assert_eq!(
+                    Some(mapped),
+                    expected,
+                    "unity_builtin_extra fileID {fid} mismatch against Unity 6000.0.71f1 reference"
+                );
+            }
+            if let Some(mapped) = builtin_shader_name_for_file_id(BUILTIN_DEFAULT_GUID, fid) {
+                checked_default += 1;
+                let expected = ref_default.get(&fid).map(String::as_str);
+                assert_eq!(
+                    Some(mapped),
+                    expected,
+                    "unity default resources fileID {fid} mismatch against Unity 6000.0.71f1 reference"
+                );
+            }
+        }
+        assert!(checked_extra >= 25);
+        assert_eq!(checked_default, ref_default.len());
+
+        // Regression checks: extra 10755 is Unlit/Color (NOT Sprites/Mask), while default 10755
+        // is Hidden/FrameDebuggerRenderTargetDisplay.
+        let empty_guids = HashMap::new();
+        let empty_builtins = HashMap::new();
+        let extra_10755 = unbound_yaml::parse_documents(
+            "--- !u!21 &1\nMaterial:\n  m_Shader: {fileID: 10755, guid: 0000000000000000f000000000000000, type: 0}\n",
+        )
+        .unwrap();
+        let default_10755 = unbound_yaml::parse_documents(
+            "--- !u!21 &1\nMaterial:\n  m_Shader: {fileID: 10755, guid: 0000000000000000e000000000000000, type: 0}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_material_shader_name(
+                extra_10755[0].body.get("m_Shader").unwrap(),
+                &empty_guids,
+                &empty_builtins,
+            )
+            .as_deref(),
+            Some("Unlit/Color")
+        );
+        assert_eq!(
+            resolve_material_shader_name(
+                default_10755[0].body.get("m_Shader").unwrap(),
+                &empty_guids,
+                &empty_builtins,
+            )
+            .as_deref(),
+            Some("Hidden/FrameDebuggerRenderTargetDisplay")
+        );
     }
 }
