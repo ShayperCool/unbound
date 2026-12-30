@@ -593,7 +593,7 @@ namespace Unbound.Runtime
         /// scripted/postprocessed source prefabs to warm before off-thread scene expansion.</summary>
         internal static ScenePrefetchResult PrefetchSceneAssets(string pathOrGuid, bool packAtlases = false)
         {
-            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid) || UnityEngine.ProjectInfo.IsStandalonePlayer) return default;
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid) || UnityEngine.ProjectInfo.IsIosPlayer) return default;
             try
             {
                 var payload = System.Text.Json.JsonSerializer.Serialize(new { key = pathOrGuid, packAtlases });
@@ -631,7 +631,7 @@ namespace Unbound.Runtime
         /// for one or more root asset GUIDs on the native worker pool.</summary>
         internal static ulong PrefetchAssets(System.Collections.Generic.IReadOnlyList<string> guids)
         {
-            if (!s_Ready || s_Api.Call == null || guids == null || guids.Count == 0 || UnityEngine.ProjectInfo.IsStandalonePlayer) return 0;
+            if (!s_Ready || s_Api.Call == null || guids == null || guids.Count == 0 || UnityEngine.ProjectInfo.IsIosPlayer) return 0;
             try
             {
                 var payload = System.Text.Json.JsonSerializer.Serialize(new { guids });
@@ -649,7 +649,7 @@ namespace Unbound.Runtime
         /// for a single root asset GUID on the native worker pool.</summary>
         internal static ulong PrefetchAsset(string guid)
         {
-            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(guid) || UnityEngine.ProjectInfo.IsStandalonePlayer) return 0;
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(guid) || UnityEngine.ProjectInfo.IsIosPlayer) return 0;
             try
             {
                 var payload = "{\"guids\":[" + System.Text.Json.JsonSerializer.Serialize(guid) + "]}";
@@ -668,7 +668,7 @@ namespace Unbound.Runtime
         /// entire handoff cache).</summary>
         internal static void ClearScenePrefetch(ulong generation = 0)
         {
-            if (!s_Ready || s_Api.Call == null || UnityEngine.ProjectInfo.IsStandalonePlayer) return;
+            if (!s_Ready || s_Api.Call == null || UnityEngine.ProjectInfo.IsIosPlayer) return;
             try
             {
                 Call("scene-prefetch-clear", generation == 0 ? "{}" : $"{{\"generation\":{generation}}}");

@@ -7,10 +7,11 @@ pub mod path;
 pub use encode::{
     BINARY_FORMAT_VERSION, BINARY_MAGIC, BINARY_MAGIC_V2, STANDALONE_MODEL_SUBASSET_CLASSES,
     Uyb2DocIndex, Uyb2DocIndexCache, decode_documents, empty_uyb2, encode_documents,
-    encode_documents_v2, encode_value, is_binary_magic, is_standalone_model_subasset_class,
-    is_standalone_model_subasset_doc, parse_subdoc_key, prefab_root_game_object,
-    prune_orphaned_controller_documents, prune_orphaned_controller_documents_with_guid,
-    strip_standalone_editor_fields, strip_standalone_editor_fields_with_guid,
+    encode_documents_v2, encode_value, extract_uyb_guids, format_guid16_lower, is_binary_magic,
+    is_standalone_model_subasset_class, is_standalone_model_subasset_doc, parse_subdoc_key,
+    prefab_root_game_object, prune_orphaned_controller_documents,
+    prune_orphaned_controller_documents_with_guid, strip_standalone_editor_fields,
+    strip_standalone_editor_fields_with_guid,
 };
 pub use flatten::{
     ADDED_COMPONENT_LAYERS, MISSING_PREFAB_NAME, MISSING_PREFAB_ROOT, MODIFICATION_LAYERS,

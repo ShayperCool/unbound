@@ -36,7 +36,7 @@
 //! Legacy `UYB2` payloads remain transparently decoded by [`decode_documents`] and indexed by
 //! [`Uyb2DocIndex`].
 use anyhow::{Context, Result, bail};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use unbound_yaml::{Document, Map, Value};
 
@@ -1644,6 +1644,407 @@ pub fn is_standalone_model_subasset_doc(doc: &Document, file_guid: Option<&str>)
         }
     }
     true
+}
+
+/// Formats a 16-byte GUID into its canonical 32-char lowercase hex string.
+#[inline]
+pub fn format_guid16_lower(bytes: &[u8; 16]) -> String {
+    encode_lower_hex(bytes)
+}
+
+#[inline]
+fn parse_hex_guid32(s: &str) -> Option<[u8; 16]> {
+    let raw = s.as_bytes();
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let hi = hex_nibble(raw[i * 2])?;
+        let lo = hex_nibble(raw[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Some(out)
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Extracts all unique 16-byte GUIDs referenced anywhere in a `UYB3` or `UYB2` binary document
+/// buffer without allocating a [`Document`] or [`Value`] AST, preserving first-seen discovery order.
+pub fn extract_uyb_guids(bytes: &[u8]) -> Result<Vec<[u8; 16]>> {
+    if bytes.len() < 4 {
+        bail!("truncated YBinary header ({} bytes)", bytes.len());
+    }
+    if &bytes[..4] == BINARY_MAGIC {
+        return extract_uyb3_guids(bytes);
+    }
+    if &bytes[..4] == BINARY_MAGIC_V2 {
+        return extract_uyb2_guids(bytes);
+    }
+    bail!("invalid YBinary magic");
+}
+
+fn extract_uyb3_guids(bytes: &[u8]) -> Result<Vec<[u8; 16]>> {
+    #[inline]
+    fn record(guid: [u8; 16], seen: &mut FxHashSet<[u8; 16]>, out: &mut Vec<[u8; 16]>) {
+        if seen.insert(guid) {
+            out.push(guid);
+        }
+    }
+
+    fn walk_v3_value(
+        bytes: &[u8],
+        pos: &mut usize,
+        table_guids: &[Option<[u8; 16]>],
+        shapes: &[usize],
+        seen: &mut FxHashSet<[u8; 16]>,
+        out: &mut Vec<[u8; 16]>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            bail!("UYB3 value nesting exceeds maximum depth ({MAX_DEPTH})");
+        }
+        let tag = read_u8_at(bytes, pos)?;
+        match tag {
+            TAG_NULL | TAG_EMPTY_MAP | TAG_NULL_REF | TAG_VEC3_ZERO | TAG_VEC3_ONE
+            | TAG_QUAT_IDENTITY | TAG_VEC2_ZERO => Ok(()),
+            0x40..=0x7F => {
+                let idx = (tag - TAG_HOT_SCALAR_BASE) as usize;
+                let g = *table_guids
+                    .get(idx)
+                    .with_context(|| format!("UYB3 hot scalar index {idx} out of range"))?;
+                if let Some(guid) = g {
+                    record(guid, seen, out);
+                }
+                Ok(())
+            }
+            TAG_INTERNED_SCALAR => {
+                let idx = read_uvarint_u32_at(bytes, pos)? as usize;
+                let g = *table_guids
+                    .get(idx)
+                    .with_context(|| format!("UYB3 string index {idx} out of range"))?;
+                if let Some(guid) = g {
+                    record(guid, seen, out);
+                }
+                Ok(())
+            }
+            TAG_INT64 => {
+                let _ = read_uvarint_at(bytes, pos)?;
+                Ok(())
+            }
+            TAG_FLOAT32 => {
+                let end = pos.checked_add(4).context("UYB3 offset overflow")?;
+                if end > bytes.len() {
+                    bail!("unexpected EOF in UYB3 float32");
+                }
+                *pos = end;
+                Ok(())
+            }
+            TAG_GUID16 => {
+                let end = pos.checked_add(16).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 guid16")?;
+                *pos = end;
+                let mut g = [0u8; 16];
+                g.copy_from_slice(raw);
+                record(g, seen, out);
+                Ok(())
+            }
+            TAG_SEQ => {
+                let count = read_uvarint_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining {
+                    bail!("UYB3 sequence count {count} exceeds remaining bytes {remaining}");
+                }
+                for _ in 0..count {
+                    walk_v3_value(bytes, pos, table_guids, shapes, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            0x10..=0x17 => {
+                let count = (tag - TAG_INLINE_SEQ_BASE) as usize;
+                for _ in 0..count {
+                    walk_v3_value(bytes, pos, table_guids, shapes, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            TAG_UNSHAPED_MAP => {
+                let count = read_uvarint_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining / 2 {
+                    bail!("UYB3 map count {count} exceeds remaining bytes {remaining}");
+                }
+                for _ in 0..count {
+                    let key_idx = read_uvarint_u32_at(bytes, pos)? as usize;
+                    if key_idx >= table_guids.len() {
+                        bail!("UYB3 map key index {key_idx} out of range");
+                    }
+                    walk_v3_value(bytes, pos, table_guids, shapes, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            TAG_INLINE_STRING => {
+                let len = read_uvarint_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB3 inline string")?;
+                *pos = end;
+                if len == 32
+                    && let Ok(s) = std::str::from_utf8(raw)
+                    && let Some(g) = parse_hex_guid32(s)
+                {
+                    record(g, seen, out);
+                }
+                Ok(())
+            }
+            TAG_RAW_BYTES => {
+                let len = read_uvarint_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                if end > bytes.len() {
+                    bail!("unexpected EOF in UYB3 raw bytes");
+                }
+                *pos = end;
+                Ok(())
+            }
+            0x20..=0x3F => {
+                let len = (tag - TAG_SHORT_STR_BASE) as usize;
+                let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+                if end > bytes.len() {
+                    bail!("unexpected EOF in UYB3 short string");
+                }
+                *pos = end;
+                Ok(())
+            }
+            TAG_SHAPED_MAP => {
+                let sid = read_uvarint_u32_at(bytes, pos)? as usize;
+                let field_count = *shapes
+                    .get(sid)
+                    .with_context(|| format!("UYB3 shape index {sid} out of range"))?;
+                for _ in 0..field_count {
+                    walk_v3_value(bytes, pos, table_guids, shapes, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            0x80..=0xFF => {
+                let sid = (tag - TAG_HOT_SHAPE_BASE) as usize;
+                let field_count = *shapes
+                    .get(sid)
+                    .with_context(|| format!("UYB3 hot shape index {sid} out of range"))?;
+                for _ in 0..field_count {
+                    walk_v3_value(bytes, pos, table_guids, shapes, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            other => bail!("unknown UYB3 value tag 0x{other:02x}"),
+        }
+    }
+
+    let mut pos = 4usize;
+    let string_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if string_count > remaining {
+        bail!("UYB3 string count {string_count} exceeds remaining bytes");
+    }
+    let mut table_guids: Vec<Option<[u8; 16]>> = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        let end = pos.checked_add(len).context("UYB3 offset overflow")?;
+        let raw = bytes
+            .get(pos..end)
+            .context("unexpected EOF in UYB3 string table")?;
+        pos = end;
+        let parsed = if len == 32 {
+            std::str::from_utf8(raw).ok().and_then(parse_hex_guid32)
+        } else {
+            None
+        };
+        table_guids.push(parsed);
+    }
+
+    let shape_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if shape_count > remaining {
+        bail!("UYB3 shape count {shape_count} exceeds remaining bytes");
+    }
+    let mut shapes: Vec<usize> = Vec::with_capacity(shape_count);
+    for _ in 0..shape_count {
+        let key_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        let remaining = bytes.len().saturating_sub(pos);
+        if key_count > remaining {
+            bail!("UYB3 shape key count {key_count} exceeds remaining bytes");
+        }
+        for _ in 0..key_count {
+            let key_idx = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+            if key_idx >= table_guids.len() {
+                bail!("UYB3 shape key index {key_idx} out of range");
+            }
+        }
+        shapes.push(key_count);
+    }
+
+    let doc_count = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if doc_count > remaining / 4 {
+        bail!("UYB3 document count {doc_count} exceeds remaining bytes");
+    }
+    let mut seen: FxHashSet<[u8; 16]> = FxHashSet::default();
+    let mut out: Vec<[u8; 16]> = Vec::new();
+    for _ in 0..doc_count {
+        let _class_and_flags = read_uvarint_at(bytes, &mut pos)?;
+        let _delta = read_uvarint_at(bytes, &mut pos)?;
+        let type_idx = read_uvarint_u32_at(bytes, &mut pos)? as usize;
+        if type_idx >= table_guids.len() {
+            bail!("UYB3 type name index {type_idx} out of range");
+        }
+        walk_v3_value(
+            bytes,
+            &mut pos,
+            &table_guids,
+            &shapes,
+            &mut seen,
+            &mut out,
+            0,
+        )?;
+    }
+    Ok(out)
+}
+
+fn extract_uyb2_guids(bytes: &[u8]) -> Result<Vec<[u8; 16]>> {
+    #[inline]
+    fn record(guid: [u8; 16], seen: &mut FxHashSet<[u8; 16]>, out: &mut Vec<[u8; 16]>) {
+        if seen.insert(guid) {
+            out.push(guid);
+        }
+    }
+
+    fn walk_v2_value(
+        bytes: &[u8],
+        pos: &mut usize,
+        table_guids: &[Option<[u8; 16]>],
+        seen: &mut FxHashSet<[u8; 16]>,
+        out: &mut Vec<[u8; 16]>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            bail!("UYB2 value nesting exceeds maximum depth ({MAX_DEPTH})");
+        }
+        match read_u8_at(bytes, pos)? {
+            0 => Ok(()),
+            1 => {
+                let idx = read_u32_at(bytes, pos)? as usize;
+                let g = *table_guids
+                    .get(idx)
+                    .with_context(|| format!("UYB2 string index {idx} out of range"))?;
+                if let Some(guid) = g {
+                    record(guid, seen, out);
+                }
+                Ok(())
+            }
+            2 => {
+                let count = read_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining {
+                    bail!("UYB2 sequence count {count} exceeds remaining bytes {remaining}");
+                }
+                for _ in 0..count {
+                    walk_v2_value(bytes, pos, table_guids, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            3 => {
+                let count = read_u32_at(bytes, pos)? as usize;
+                let remaining = bytes.len().saturating_sub(*pos);
+                if count > remaining / 5 {
+                    bail!("UYB2 map count {count} exceeds remaining bytes {remaining}");
+                }
+                for _ in 0..count {
+                    let key_idx = read_u32_at(bytes, pos)? as usize;
+                    if key_idx >= table_guids.len() {
+                        bail!("UYB2 map key index {key_idx} out of range");
+                    }
+                    walk_v2_value(bytes, pos, table_guids, seen, out, depth + 1)?;
+                }
+                Ok(())
+            }
+            4 => {
+                let len = read_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB2 offset overflow")?;
+                let raw = bytes
+                    .get(*pos..end)
+                    .context("unexpected EOF in UYB2 inline string")?;
+                *pos = end;
+                if len == 32
+                    && let Ok(s) = std::str::from_utf8(raw)
+                    && let Some(g) = parse_hex_guid32(s)
+                {
+                    record(g, seen, out);
+                }
+                Ok(())
+            }
+            5 => {
+                let len = read_u32_at(bytes, pos)? as usize;
+                let end = pos.checked_add(len).context("UYB2 offset overflow")?;
+                if end > bytes.len() {
+                    bail!("unexpected EOF in UYB2 raw bytes");
+                }
+                *pos = end;
+                Ok(())
+            }
+            tag => bail!("unknown UYB2 value tag {tag}"),
+        }
+    }
+
+    let mut pos = 4usize;
+    let string_count = read_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if string_count > remaining / 4 {
+        bail!("UYB2 string count {string_count} exceeds remaining bytes");
+    }
+    let mut table_guids: Vec<Option<[u8; 16]>> = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = read_u32_at(bytes, &mut pos)? as usize;
+        let end = pos.checked_add(len).context("UYB2 offset overflow")?;
+        let raw = bytes
+            .get(pos..end)
+            .context("unexpected EOF in UYB2 string table")?;
+        pos = end;
+        let parsed = if len == 32 {
+            std::str::from_utf8(raw).ok().and_then(parse_hex_guid32)
+        } else {
+            None
+        };
+        table_guids.push(parsed);
+    }
+    let doc_count = read_u32_at(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    if doc_count > remaining / 17 {
+        bail!("UYB2 document count {doc_count} exceeds remaining bytes");
+    }
+    let mut seen: FxHashSet<[u8; 16]> = FxHashSet::default();
+    let mut out: Vec<[u8; 16]> = Vec::new();
+    for _ in 0..doc_count {
+        let _class_id = read_i32_at(bytes, &mut pos)?;
+        let _file_id = read_i64_at(bytes, &mut pos)?;
+        let _stripped = read_u8_at(bytes, &mut pos)?;
+        let type_idx = read_u32_at(bytes, &mut pos)? as usize;
+        if type_idx >= table_guids.len() {
+            bail!("UYB2 type name index {type_idx} out of range");
+        }
+        walk_v2_value(bytes, &mut pos, &table_guids, &mut seen, &mut out, 0)?;
+    }
+    Ok(out)
 }
 
 /// Parses a selective single-document request key of the form `subdoc:<fileId>:<targetKey>`.
@@ -3876,5 +4277,75 @@ mod tests {
 
         let encoded = encode_documents(&docs);
         assert_eq!(decode_documents(&encoded).unwrap(), docs);
+    }
+
+    #[test]
+    fn extract_uyb_guids_reads_uyb3_and_uyb2_without_ast_and_deduplicates() {
+        let g1 = "0123456789abcdef0123456789abcdef";
+        let g2 = "fedcba9876543210fedcba9876543210";
+        let g3_upper = "AABBCCDDEEFF00112233445566778899";
+        let g3_lower = "aabbccddeeff00112233445566778899";
+        let not_a_guid = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"; // 32 non-hex chars
+        let short_hex = "0123456789abcdef"; // 16 hex chars
+
+        let docs = vec![
+            Document {
+                class_id: 21,
+                file_id: 2100000,
+                stripped: false,
+                type_name: "Material".into(),
+                body: Value::Map(Map::from(vec![
+                    (
+                        "m_Texture".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("2800000".into())),
+                            ("guid".into(), Value::Scalar(g1.into())),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    (
+                        "m_Second".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("2800000".into())),
+                            ("guid".into(), Value::Scalar(g2.into())),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    ("m_Repeated1".into(), Value::Scalar(g1.into())),
+                    ("m_Repeated2".into(), Value::Scalar(g1.into())),
+                    ("m_UpperGuid".into(), Value::Scalar(g3_upper.into())),
+                    ("m_NotGuid".into(), Value::Scalar(not_a_guid.into())),
+                    ("m_ShortHex".into(), Value::Scalar(short_hex.into())),
+                ])),
+            },
+            Document {
+                class_id: 114,
+                file_id: 11400000,
+                stripped: false,
+                type_name: "MonoBehaviour".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Refs".into(),
+                    Value::Seq(vec![
+                        Value::Scalar(g2.into()),
+                        Value::Scalar(g3_lower.into()),
+                    ]),
+                )])),
+            },
+        ];
+
+        for encoded in [encode_documents(&docs), encode_documents_v2(&docs)] {
+            let extracted: Vec<String> = extract_uyb_guids(&encoded)
+                .unwrap()
+                .iter()
+                .map(format_guid16_lower)
+                .collect();
+            assert_eq!(extracted, vec![g1, g2, g3_lower]);
+        }
+
+        // Empty docs return empty list; corrupt/truncated payloads error cleanly.
+        assert!(extract_uyb_guids(&empty_uyb2()).unwrap().is_empty());
+        assert!(extract_uyb_guids(b"BAD!").is_err());
+        assert!(extract_uyb_guids(b"UYB3").is_err());
+        assert!(extract_uyb_guids(b"UYB2").is_err());
     }
 }

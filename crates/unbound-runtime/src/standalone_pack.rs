@@ -19,12 +19,12 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -1005,8 +1005,14 @@ struct AudioPrefetchState {
 /// `import_texture` (at which point it is removed and moved straight to the GPU backend).
 type PrefetchedTexture = (u32, u32, ImportedTextureInfo, owned::Texture);
 
-/// Upper bound on total decoded texture bytes held in `StandalonePack`'s startup prefetch cache.
+/// Upper bound on total decoded texture bytes held in `StandalonePack`'s prefetch handoff cache.
 const STARTUP_PREFETCH_MAX_BYTES: usize = 192 * 1024 * 1024;
+/// Upper bound on total decoded `.udoc` bytes held in `StandalonePack`'s scene prefetch cache.
+const STANDALONE_PREFETCH_DOCS_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Cap on `.udoc` dependency hops prefetched per `scene-prefetch` / `assets-prefetch` call.
+const STANDALONE_PREFETCH_MAX_DOCS: usize = 256;
+/// Cap on leaf-first preload GUIDs returned by `scene-prefetch`.
+const STANDALONE_PREFETCH_MAX_REPORTED_GUIDS: usize = 512;
 
 /// Runtime standalone asset pack loaded from `<Data>/` by `unbound-player`.
 pub struct StandalonePack {
@@ -1022,8 +1028,12 @@ pub struct StandalonePack {
     texture_dimensions: Mutex<HashMap<String, (u32, u32)>>,
     audio_guids_by_handle: Mutex<HashMap<u64, String>>,
     audio_prefetch_state: Arc<Mutex<AudioPrefetchState>>,
-    prefetched_textures: Mutex<HashMap<String, PrefetchedTexture>>,
+    prefetched_textures: Mutex<HashMap<String, (u64, PrefetchedTexture)>>,
     prefetch_bytes: AtomicUsize,
+    prefetched_docs: Mutex<HashMap<String, (u64, Vec<u8>)>>,
+    prefetch_doc_bytes: AtomicUsize,
+    prefetch_gen: AtomicU64,
+    prefetch_cancel_gen: AtomicU64,
     prefetch_cancel: AtomicBool,
     traced_texels: Mutex<Option<(String, u32, u32, Option<Arc<[u8]>>)>>,
 }
@@ -1084,6 +1094,10 @@ impl StandalonePack {
             audio_prefetch_state: Arc::new(Mutex::new(AudioPrefetchState::default())),
             prefetched_textures: Mutex::new(HashMap::new()),
             prefetch_bytes: AtomicUsize::new(0),
+            prefetched_docs: Mutex::new(HashMap::new()),
+            prefetch_doc_bytes: AtomicUsize::new(0),
+            prefetch_gen: AtomicU64::new(0),
+            prefetch_cancel_gen: AtomicU64::new(0),
             prefetch_cancel: AtomicBool::new(false),
             traced_texels: Mutex::new(None),
         })
@@ -1242,8 +1256,8 @@ impl StandalonePack {
                                     Ordering::Acquire,
                                     |cur| Some(cur.saturating_sub(tex_bytes)),
                                 );
-                            } else if let Some(replaced) =
-                                map.insert(key, (width, height, info, owned_tex))
+                            } else if let Some((_, replaced)) =
+                                map.insert(key, (0, (width, height, info, owned_tex)))
                             {
                                 let replaced_bytes = replaced.3.data.len();
                                 let _ = pack_clone.prefetch_bytes.try_update(
@@ -1347,7 +1361,356 @@ impl StandalonePack {
         db
     }
 
+    fn take_prefetched_doc(&self, pack_path: &str) -> Option<Vec<u8>> {
+        let mut map = self.prefetched_docs.lock().ok()?;
+        let (_, bytes) = map.remove(pack_path)?;
+        let len = bytes.len();
+        let _ = self
+            .prefetch_doc_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(len))
+            });
+        Some(bytes)
+    }
+
+    fn insert_prefetched_doc(&self, generation: u64, pack_path: String, bytes: Vec<u8>) {
+        let len = bytes.len();
+        if len > STANDALONE_PREFETCH_DOCS_MAX_BYTES
+            || self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
+        {
+            return;
+        }
+        let prev = self.prefetch_doc_bytes.fetch_add(len, Ordering::AcqRel);
+        if prev.saturating_add(len) > STANDALONE_PREFETCH_DOCS_MAX_BYTES
+            || self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
+        {
+            let _ =
+                self.prefetch_doc_bytes
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(len))
+                    });
+            return;
+        }
+        if let Ok(mut map) = self.prefetched_docs.lock() {
+            if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                let _ = self.prefetch_doc_bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(len)),
+                );
+            } else if let Some((_, old)) = map.insert(pack_path, (generation, bytes)) {
+                let old_len = old.len();
+                let _ = self.prefetch_doc_bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(old_len)),
+                );
+            }
+        }
+    }
+
+    fn decode_and_cache_prefetched_texture(&self, generation: u64, asset_idx: usize) {
+        if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
+            || self.prefetch_bytes.load(Ordering::Acquire) >= STARTUP_PREFETCH_MAX_BYTES
+        {
+            return;
+        }
+        let Some(asset) = self.index.assets.get(asset_idx) else {
+            return;
+        };
+        let key = asset.guid.to_ascii_lowercase();
+        if self
+            .prefetched_textures
+            .lock()
+            .ok()
+            .is_some_and(|map| map.contains_key(&key))
+        {
+            return;
+        }
+        let file = self.data_dir.join(&asset.pack_path);
+        let Ok(bytes) = fs::read(&file) else {
+            return;
+        };
+        if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+            return;
+        }
+        if !unbound_bundle::utex::is_utex(&bytes) {
+            return;
+        }
+        let Ok(utex) = unbound_bundle::utex::decode(&bytes) else {
+            return;
+        };
+        let (width, height, info, owned_tex) =
+            build_owned_texture_from_utex(&utex, asset.texture.as_ref());
+        let tex_bytes = owned_tex.data.len();
+        let prev = self.prefetch_bytes.fetch_add(tex_bytes, Ordering::AcqRel);
+        if prev.saturating_add(tex_bytes) > STARTUP_PREFETCH_MAX_BYTES
+            || self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
+        {
+            let _ = self
+                .prefetch_bytes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(tex_bytes))
+                });
+            return;
+        }
+        if let Ok(mut map) = self.prefetched_textures.lock() {
+            if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                let _ =
+                    self.prefetch_bytes
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_sub(tex_bytes))
+                        });
+            } else if let Some((_, replaced)) =
+                map.insert(key, (generation, (width, height, info, owned_tex)))
+            {
+                let replaced_bytes = replaced.3.data.len();
+                let _ =
+                    self.prefetch_bytes
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            Some(cur.saturating_sub(replaced_bytes))
+                        });
+            }
+        }
+    }
+
+    fn resolve_pack_doc_path(&self, key: &str) -> Option<&str> {
+        let no_offmain = key.strip_prefix("offmain:").unwrap_or(key);
+        let clean = no_offmain.strip_prefix("raw:").unwrap_or(no_offmain);
+        let lower = clean.replace('\\', "/").to_ascii_lowercase();
+        if let Some(&idx) = self.by_guid.get(&lower) {
+            return Some(&self.index.assets[idx].pack_path);
+        }
+        if let Some(&idx) = self.scene_by_guid.get(&lower) {
+            return Some(&self.index.scenes[idx].pack_path);
+        }
+        if let Some(&idx) = self.scene_by_path.get(&lower) {
+            return Some(&self.index.scenes[idx].pack_path);
+        }
+        if let Some(&idx) = self.by_path.get(&lower) {
+            return Some(&self.index.assets[idx].pack_path);
+        }
+        None
+    }
+
+    fn spawn_prefetch_batch(
+        self: &Arc<Self>,
+        generation: u64,
+        tex_indices: Vec<usize>,
+        doc_indices: Vec<usize>,
+    ) {
+        if tex_indices.is_empty() && doc_indices.is_empty() {
+            return;
+        }
+        let pack = Arc::clone(self);
+        rayon::spawn(move || {
+            for idx in tex_indices {
+                if pack.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                    return;
+                }
+                let p = Arc::clone(&pack);
+                rayon::spawn(move || {
+                    p.decode_and_cache_prefetched_texture(generation, idx);
+                });
+            }
+            for idx in doc_indices {
+                if pack.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                    return;
+                }
+                let p = Arc::clone(&pack);
+                rayon::spawn(move || {
+                    if p.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                        return;
+                    }
+                    let Some(asset) = p.index.assets.get(idx) else {
+                        return;
+                    };
+                    if !asset.pack_path.ends_with(".udoc") {
+                        return;
+                    }
+                    if p.prefetched_docs
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&asset.pack_path))
+                    {
+                        return;
+                    }
+                    let file = p.data_dir.join(&asset.pack_path);
+                    let Ok(raw) = fs::read(&file) else {
+                        return;
+                    };
+                    let Ok(decoded) = unbound_bundle::udoc::decode_owned(raw) else {
+                        return;
+                    };
+                    if p.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                        return;
+                    }
+                    if let Ok(guids) = unbound_scene::extract_uyb_guids(&decoded) {
+                        for g in guids {
+                            if p.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
+                                break;
+                            }
+                            let hex = unbound_scene::format_guid16_lower(&g);
+                            if let Some(&tidx) = p.by_guid.get(&hex)
+                                && p.index.assets[tidx].kind == "texture"
+                            {
+                                p.decode_and_cache_prefetched_texture(generation, tidx);
+                            }
+                        }
+                    }
+                    p.insert_prefetched_doc(generation, asset.pack_path.clone(), decoded);
+                });
+            }
+        });
+    }
+
+    pub fn rpc_scene_prefetch(self: &Arc<Self>, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Req {
+            key: String,
+            #[serde(default)]
+            #[allow(dead_code)]
+            pack_atlases: bool,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        let Some(pack_path) = self.resolve_pack_doc_path(&r.key) else {
+            return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
+        };
+        if !pack_path.ends_with(".udoc") {
+            return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
+        }
+        let file = self.data_dir.join(pack_path);
+        let Ok(raw) = fs::read(&file) else {
+            return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
+        };
+        let Ok(decoded) = unbound_bundle::udoc::decode_owned(raw) else {
+            return Ok(r#"{"generation":0,"guids":[],"warmPrefabs":[]}"#.to_string());
+        };
+        let raw_guids = unbound_scene::extract_uyb_guids(&decoded).unwrap_or_default();
+        let generation = self.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.insert_prefetched_doc(generation, pack_path.to_string(), decoded);
+
+        let mut tex_indices = Vec::new();
+        let mut doc_indices = Vec::new();
+        let mut tex_guids = Vec::new();
+        let mut other_guids = Vec::new();
+        for g in &raw_guids {
+            let hex = unbound_scene::format_guid16_lower(g);
+            let Some(&idx) = self.by_guid.get(&hex) else {
+                continue;
+            };
+            let asset = &self.index.assets[idx];
+            if asset.kind == "texture" {
+                tex_guids.push(hex);
+                tex_indices.push(idx);
+            } else if asset.pack_path.ends_with(".udoc") {
+                other_guids.push(hex);
+                if doc_indices.len() < STANDALONE_PREFETCH_MAX_DOCS {
+                    doc_indices.push(idx);
+                }
+            }
+        }
+        let mut reported: Vec<String> = Vec::with_capacity(
+            (tex_guids.len() + other_guids.len()).min(STANDALONE_PREFETCH_MAX_REPORTED_GUIDS),
+        );
+        for g in tex_guids.into_iter().chain(other_guids) {
+            if reported.len() >= STANDALONE_PREFETCH_MAX_REPORTED_GUIDS {
+                break;
+            }
+            reported.push(g);
+        }
+        self.spawn_prefetch_batch(generation, tex_indices, doc_indices);
+        Ok(json!({
+            "generation": generation,
+            "guids": reported,
+            "warmPrefabs": Vec::<String>::new(),
+        })
+        .to_string())
+    }
+
+    pub fn rpc_assets_prefetch(self: &Arc<Self>, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Req {
+            guids: Vec<String>,
+        }
+        let r: Req = serde_json::from_str(request)?;
+        if r.guids.is_empty() {
+            return Ok(r#"{"generation":0}"#.to_string());
+        }
+        let mut tex_indices = Vec::new();
+        let mut doc_indices = Vec::new();
+        let mut seen = HashSet::with_capacity(r.guids.len());
+        for g in &r.guids {
+            let lower = g.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            let Some(&idx) = self.by_guid.get(&lower) else {
+                continue;
+            };
+            let asset = &self.index.assets[idx];
+            if asset.kind == "texture" {
+                tex_indices.push(idx);
+            } else if asset.pack_path.ends_with(".udoc")
+                && doc_indices.len() < STANDALONE_PREFETCH_MAX_DOCS
+            {
+                doc_indices.push(idx);
+            }
+        }
+        if tex_indices.is_empty() && doc_indices.is_empty() {
+            return Ok(r#"{"generation":0}"#.to_string());
+        }
+        let generation = self.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.spawn_prefetch_batch(generation, tex_indices, doc_indices);
+        Ok(json!({ "generation": generation }).to_string())
+    }
+
+    pub fn rpc_scene_prefetch_clear(&self, request: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Req {
+            #[serde(default)]
+            generation: u64,
+        }
+        let r: Req = if request.trim().is_empty() {
+            Req { generation: 0 }
+        } else {
+            serde_json::from_str(request)?
+        };
+        if r.generation == 0 {
+            let cur = self.prefetch_gen.load(Ordering::Acquire);
+            self.prefetch_cancel_gen.fetch_max(cur, Ordering::AcqRel);
+            if let Ok(mut map) = self.prefetched_textures.lock() {
+                map.retain(|_, (g, _)| *g == 0);
+                let remaining: usize = map.values().map(|(_, t)| t.3.data.len()).sum();
+                self.prefetch_bytes.store(remaining, Ordering::Release);
+            }
+            if let Ok(mut map) = self.prefetched_docs.lock() {
+                map.clear();
+                map.shrink_to_fit();
+            }
+            self.prefetch_doc_bytes.store(0, Ordering::Release);
+        } else {
+            self.prefetch_cancel_gen
+                .fetch_max(r.generation, Ordering::AcqRel);
+            if let Ok(mut map) = self.prefetched_textures.lock() {
+                map.retain(|_, (g, _)| *g == 0 || *g > r.generation);
+                let remaining: usize = map.values().map(|(_, t)| t.3.data.len()).sum();
+                self.prefetch_bytes.store(remaining, Ordering::Release);
+            }
+            if let Ok(mut map) = self.prefetched_docs.lock() {
+                map.retain(|_, (g, _)| *g > r.generation);
+                let remaining: usize = map.values().map(|(_, b)| b.len()).sum();
+                self.prefetch_doc_bytes.store(remaining, Ordering::Release);
+            }
+        }
+        Ok("true".to_string())
+    }
+
     fn read_packed_docs(&self, pack_path: &str) -> Result<Vec<u8>> {
+        if let Some(prefetched) = self.take_prefetched_doc(pack_path) {
+            return Ok(prefetched);
+        }
         let file = self.data_dir.join(pack_path);
         if pack_path.ends_with(".udoc") {
             let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -1462,7 +1825,8 @@ impl StandalonePack {
             .prefetched_textures
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&lower));
+            .and_then(|mut map| map.remove(&lower))
+            .map(|(_, entry)| entry);
         if let Some((width, height, info, owned_tex)) = prefetched {
             let len = owned_tex.data.len();
             let _ = self
@@ -1825,7 +2189,7 @@ impl StandalonePack {
     /// standard `state::dispatch` handlers (`cursor`, `vsync`, `screen-resolution`, `display-info`,
     /// `gamepads-poll`, `ime-*`, `clipboard-*`, `audio-*`, `bundle-*`, `video-*`, etc.).
     pub fn dispatch(
-        &self,
+        self: &Arc<Self>,
         state: &RuntimeState,
         method: &str,
         request: &str,
@@ -1861,10 +2225,9 @@ impl StandalonePack {
             "sprite-atlases-index" => Some(Ok(r#"{"atlases":[]}"#.to_string())),
             "asset-refresh" => Some(Ok(r#"{"assets":[]}"#.to_string())),
             "startup-new-metas" => Some(Ok("[]".to_string())),
-            "scene-prefetch" => Some(Ok(
-                r#"{"generation":0,"guids":[],"warmPrefabs":0}"#.to_string()
-            )),
-            "assets-prefetch" => Some(Ok(r#"{"generation":0}"#.to_string())),
+            "scene-prefetch" => Some(self.rpc_scene_prefetch(request)),
+            "assets-prefetch" => Some(self.rpc_assets_prefetch(request)),
+            "scene-prefetch-clear" => Some(self.rpc_scene_prefetch_clear(request)),
             _ => None,
         }
     }
@@ -3801,6 +4164,196 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_prefetch_warms_scene_udoc_and_textures_and_clears_by_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_standalone_prefetch_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("scenes")).unwrap();
+        fs::create_dir_all(dir.join("assets/Assets")).unwrap();
+
+        let tex_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mat_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let scene_pack = "scenes/Level.unity.udoc";
+        let mat_pack = "assets/Assets/Level.mat.udoc";
+        let tex_pack = "assets/Assets/Level.png.utex";
+
+        let rgba = [128u8, 200, 64, 255].repeat(4 * 4);
+        let utex = unbound_bundle::utex::encode(UtexFormat::Rgba8, true, 4, 4, &rgba).unwrap();
+        fs::write(dir.join(tex_pack), &utex).unwrap();
+
+        let mat_docs = vec![unbound_yaml::Document {
+            class_id: 21,
+            file_id: 2100000,
+            stripped: false,
+            type_name: "Material".into(),
+            body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                "m_MainTex".into(),
+                unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                    (
+                        "fileID".into(),
+                        unbound_yaml::Value::Scalar("2800000".into()),
+                    ),
+                    ("guid".into(), unbound_yaml::Value::Scalar(tex_guid.into())),
+                ])),
+            )])),
+        }];
+        let mat_uyb = unbound_scene::encode_documents(&mat_docs);
+        fs::write(
+            dir.join(mat_pack),
+            unbound_bundle::udoc::encode(&mat_uyb).unwrap(),
+        )
+        .unwrap();
+
+        let scene_docs = vec![unbound_yaml::Document {
+            class_id: 23,
+            file_id: 1001,
+            stripped: false,
+            type_name: "MeshRenderer".into(),
+            body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                "m_Mat".into(),
+                unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                    (
+                        "fileID".into(),
+                        unbound_yaml::Value::Scalar("2100000".into()),
+                    ),
+                    ("guid".into(), unbound_yaml::Value::Scalar(mat_guid.into())),
+                ])),
+            )])),
+        }];
+        let scene_uyb = unbound_scene::encode_documents(&scene_docs);
+        fs::write(
+            dir.join(scene_pack),
+            unbound_bundle::udoc::encode(&scene_uyb).unwrap(),
+        )
+        .unwrap();
+
+        let index = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".to_string(),
+            scenes: vec![DesktopPackedScene {
+                build_index: 0,
+                unity_path: "Assets/Scenes/Level.unity".to_string(),
+                pack_path: scene_pack.to_string(),
+                guid: "cccccccccccccccccccccccccccccccc".to_string(),
+            }],
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: tex_guid.to_string(),
+                    unity_path: "Assets/Level.png".to_string(),
+                    pack_path: tex_pack.to_string(),
+                    kind: "texture".to_string(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+                DesktopPackedAsset {
+                    guid: mat_guid.to_string(),
+                    unity_path: "Assets/Level.mat".to_string(),
+                    pack_path: mat_pack.to_string(),
+                    kind: "material".to_string(),
+                    main_file_id: 2100000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: Default::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_string_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let pack = Arc::new(StandalonePack::open(&dir, None).unwrap());
+        let resp_str = pack
+            .rpc_scene_prefetch(r#"{"key":"Assets/Scenes/Level.unity","packAtlases":true}"#)
+            .unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        let gen1 = resp["generation"].as_u64().unwrap();
+        assert!(gen1 > 0);
+        assert_eq!(resp["guids"], json!([mat_guid]));
+        assert_eq!(resp["warmPrefabs"], json!([]));
+
+        // Wait up to 2s for rayon workers to prefetch the material .udoc and follow texture hop.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut warmed = false;
+        while std::time::Instant::now() < deadline {
+            if pack
+                .prefetched_textures
+                .lock()
+                .unwrap()
+                .contains_key(tex_guid)
+            {
+                warmed = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            warmed,
+            "standalone scene-prefetch must warm referenced texture"
+        );
+
+        // load_documents consumes the cached scene .udoc and decrements prefetch_doc_bytes.
+        let loaded = pack
+            .load_documents("offmain:Assets/Scenes/Level.unity")
+            .unwrap();
+        assert_eq!(loaded, scene_uyb);
+
+        // assets-prefetch + scene-prefetch-clear generation eviction.
+        assert_eq!(
+            pack.rpc_scene_prefetch_clear(&format!(r#"{{"generation":{gen1}}}"#))
+                .unwrap(),
+            "true"
+        );
+        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
+        assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
+
+        let resp2 = pack
+            .rpc_assets_prefetch(&format!(r#"{{"guids":["{tex_guid}"]}}"#))
+            .unwrap();
+        let gen2 = serde_json::from_str::<serde_json::Value>(&resp2).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        assert!(gen2 > gen1);
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline2 {
+            if pack
+                .prefetched_textures
+                .lock()
+                .unwrap()
+                .contains_key(tex_guid)
+            {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            pack.prefetched_textures
+                .lock()
+                .unwrap()
+                .contains_key(tex_guid)
+        );
+
+        assert_eq!(pack.rpc_scene_prefetch_clear("{}").unwrap(), "true");
+        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
+        assert!(pack.prefetched_docs.lock().unwrap().is_empty());
+        assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(pack.prefetch_doc_bytes.load(Ordering::Acquire), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
