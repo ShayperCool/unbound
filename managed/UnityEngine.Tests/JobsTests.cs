@@ -1217,6 +1217,8 @@ namespace UnityEngine.Tests
                 handles[13] = done;
 
                 var combined = JobHandle.CombineDependencies(handles);
+                Assert.Equal((uint)released.jobGroup, (uint)reused.jobGroup);
+                Assert.NotEqual(released.jobGroup, reused.jobGroup);
                 var rec = Unbound.Runtime.Jobs.JobSystem.RecordOf(combined);
                 Assert.NotNull(rec);
                 Assert.Equal(4, rec.Dependencies.Count);
@@ -1225,14 +1227,19 @@ namespace UnityEngine.Tests
                 Assert.Equal(reused.jobGroup, rec.Dependencies[2].Id);
                 Assert.Equal(hB.jobGroup, rec.Dependencies[3].Id);
 
-                // Diamond DAG + deep chain + stamp wraparound through uint.MaxValue -> 0 -> 1.
-                Unbound.Runtime.Jobs.JobSystem.SetCombineVisitStampForTests(uint.MaxValue - 1);
+                // Diamond DAG + deep chain + wraparound-reset control:
+                // First stamp live records `left` and `right` with stamp `1`, then jump the counter
+                // to `uint.MaxValue` so the next combine wraps `uint.MaxValue -> 0 -> 1`. Without
+                // clearing live records' CombineVisitStamp on wraparound, `left` and `right` would
+                // be dropped from `finalHandle`.
                 var left = new AddJob { Data = arrA, Amount = 10 }.Schedule(combined);
                 var right = new AddJob { Data = arrB, Amount = 20 }.Schedule(combined);
+                Unbound.Runtime.Jobs.JobSystem.SetCombineVisitStampForTests(0);
                 var diamond = JobHandle.CombineDependencies(left, right);
                 var chain = diamond;
                 for (int i = 0; i < 64; i++)
                     chain = new EmptyJob().Schedule(chain);
+                Unbound.Runtime.Jobs.JobSystem.SetCombineVisitStampForTests(uint.MaxValue);
                 var wrappedHandles = new NativeArray<JobHandle>(4, Allocator.TempJob);
                 try
                 {
@@ -1241,6 +1248,12 @@ namespace UnityEngine.Tests
                     wrappedHandles[2] = chain;
                     wrappedHandles[3] = right;
                     var finalHandle = JobHandle.CombineDependencies(wrappedHandles);
+                    var finalRec = Unbound.Runtime.Jobs.JobSystem.RecordOf(finalHandle);
+                    Assert.NotNull(finalRec);
+                    Assert.Equal(3, finalRec.Dependencies.Count);
+                    Assert.Equal(chain.jobGroup, finalRec.Dependencies[0].Id);
+                    Assert.Equal(left.jobGroup, finalRec.Dependencies[1].Id);
+                    Assert.Equal(right.jobGroup, finalRec.Dependencies[2].Id);
                     finalHandle.Complete();
                 }
                 finally

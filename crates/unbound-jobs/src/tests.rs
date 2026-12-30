@@ -904,12 +904,21 @@ fn combine_handles_dep_stamp_wraparound_and_deep_chain() {
         let a = schedule(blocked.user(), 0);
         let b = schedule(blocked.user(), 0);
 
-        // Force `dep_stamp` right up to u32::MAX so the next two combines wrap through 0 -> 1.
+        // Control for wraparound reset: first stamp live slots `a` and `b` with stamp `1`,
+        // then jump the counter to `u32::MAX` so the next combine wraps `u32::MAX -> 0 -> 1`.
+        // Without clearing live slot stamps on wraparound, `a` and `b` would be spuriously skipped.
         {
             let mut g = graph();
-            g.dep_stamp = u32::MAX - 1;
+            g.dep_stamp = 0;
         }
         let c1 = combine(0, &[a, b, a]);
+        {
+            let mut g = graph();
+            assert_eq!(g.dep_stamp, 1);
+            assert_eq!(g.slots[Key::of(a).unwrap().slot as usize].dep_stamp, 1);
+            assert_eq!(g.slots[Key::of(b).unwrap().slot as usize].dep_stamp, 1);
+            g.dep_stamp = u32::MAX;
+        }
         let c2 = combine(0, &[b, a, b, a]);
         let c3 = combine(0, &[a, b, a, b]);
         {
