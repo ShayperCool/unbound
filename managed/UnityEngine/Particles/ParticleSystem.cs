@@ -2032,11 +2032,13 @@ namespace UnityEngine
             if (!m_Registered) return;
             m_Registered = false;
             ParticleSystemManager.Remove(this);
-            // Deactivating a system kills its particles and stops it (without its stop action).
+            // Deactivating a system kills its particles and stops it (without its stop action),
+            // latching stopped emission just like Stop(StopEmittingAndClear) so a later
+            // non-restarting Simulate after re-enabling does not emit bursts (6000.0.71f1).
             ClearParticles();
             m_IsPlaying = false;
             m_IsPaused = false;
-            m_StopEmitting = false;
+            m_StopEmitting = true;
             m_StopPending = false;
             m_CullingMissed = 0f;
             m_CachedNoJobMb = null;
