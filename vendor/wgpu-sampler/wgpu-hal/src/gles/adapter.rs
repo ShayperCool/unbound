@@ -1334,6 +1334,44 @@ impl super::Adapter {
             std::env::consts::ARCH
         );
 
+        #[cfg(not(any(windows, webgl)))]
+        let supports_parallel_shader_compile = {
+            let has_ext = extensions.contains("GL_KHR_parallel_shader_compile")
+                || extensions.contains("GL_ARB_parallel_shader_compile");
+            let max_threads_fn = has_ext
+                .then(|| {
+                    context
+                        .egl_instance()?
+                        .get_proc_address("glMaxShaderCompilerThreadsKHR")
+                        .or_else(|| {
+                            context
+                                .egl_instance()?
+                                .get_proc_address("glMaxShaderCompilerThreadsARB")
+                        })
+                })
+                .flatten()
+                .map(|f| unsafe {
+                    core::mem::transmute::<extern "system" fn(), super::MaxShaderCompilerThreadsFn>(
+                        f,
+                    )
+                });
+            if let Some(set_threads) = max_threads_fn {
+                let threads = std::thread::available_parallelism()
+                    .map(core::num::NonZeroUsize::get)
+                    .unwrap_or(4)
+                    .clamp(2, 4) as u32;
+                unsafe { set_threads(threads) };
+                log::info!(
+                    "Configured KHR/ARB parallel shader compile with {threads} driver threads"
+                );
+                true
+            } else {
+                has_ext
+            }
+        };
+        #[cfg(any(windows, webgl))]
+        let supports_parallel_shader_compile = false;
+
         // Drop the GL guard so we can move the context into AdapterShared
         // ( on Wasm the gl handle is just a ref so we tell clippy to allow
         // dropping the ref )
@@ -1371,6 +1409,9 @@ impl super::Adapter {
                     program_binary_driver_key,
                     #[cfg(native)]
                     program_binary_cache: Mutex::new(None),
+                    supports_parallel_shader_compile,
+                    pretranslated_glsl_hits: Default::default(),
+                    glsl_disk_cache_hits: Default::default(),
                 }),
             },
             info: Self::make_info(vendor, renderer, version),

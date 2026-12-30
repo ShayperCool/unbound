@@ -78,6 +78,7 @@ fn uniform_bindings_over_the_device_limits_are_refused_by_name() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let desktop = wgpu::Limits {
         max_uniform_buffer_binding_size: 65536,
@@ -340,6 +341,7 @@ fn a_draw_over_its_material_block_fills_what_it_did() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     fill_over_block_matches(&program, "Bound", &BOUND);
 }
@@ -402,6 +404,7 @@ fn a_draw_over_its_material_block_fills_what_it_did_across_bindings() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let tiles: Vec<u8> = (0..24)
         .flat_map(|i| (i as f32 + 0.5).to_le_bytes())
@@ -776,6 +779,7 @@ fn uniforms_are_filled_by_name() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let size = |name: PropName| (name == "_MainTex").then_some((64, 32));
     let globals_index = Default::default();
@@ -1079,6 +1083,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -1394,6 +1399,7 @@ fn a_cached_binding_follows_materials_textures_and_bound_buffers() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -1673,6 +1679,7 @@ fn shared_global_binding_and_camera_cache_reuse_and_invalidate() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
 
     let plan: Vec<Source> = program
@@ -2013,6 +2020,7 @@ fn constant_buffer_non_zero_offset_slices_and_separates_cache_entries() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -2204,6 +2212,7 @@ fn canonical_variant_fallback_does_not_leak_dangling_ptr_key_into_ids() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
 
     let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
@@ -2422,6 +2431,7 @@ fn try_push_dots_indirect_fast_matches_packed_visibility_and_invalidates_control
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
             fragment_without_depth: None,
+            gles_pretranslated: None,
         }
     };
 
@@ -2832,6 +2842,7 @@ fn write_dynamic_list_inline_builtins_match_reference_eval() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -3004,6 +3015,7 @@ fn test_precompiled_variant_compiled(rgba: [f32; 4], keywords: Vec<String>) -> C
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     }
 }
 
@@ -3361,6 +3373,7 @@ fn identity_draw_uniform_dedup_works_for_builtin_rp_and_isolates_rendering_layer
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms

@@ -2424,6 +2424,7 @@ pub(crate) fn fit_stages(
         native_fragment_outputs,
         native_fragment_output_kinds,
         fragment_without_depth: None,
+        gles_pretranslated: None,
     })
 }
 

@@ -563,6 +563,7 @@ pub(crate) fn fit(
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth,
+        gles_pretranslated: None,
     })
 }
 

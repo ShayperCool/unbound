@@ -36,8 +36,10 @@ pub fn resolve_cache_dir(base_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Configures the persistent GL / GLES program binary cache on `device` when running on the
-/// OpenGL / OpenGL ES backend and supported by the driver (`GL_NUM_PROGRAM_BINARY_FORMATS > 0`).
+/// Configures the persistent GL / GLES program binary (`.ugpb`) and translated GLSL (`.ugsl`)
+/// cache on `device` when running on the OpenGL / OpenGL ES backend. Activates even when
+/// `GL_NUM_PROGRAM_BINARY_FORMATS == 0` so warm runs skip Naga WGSL -> GLSL translation via the
+/// `.ugsl` disk cache.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn configure_device(device: &wgpu::Device, base_dir: Option<&Path>) -> bool {
     if !is_enabled() {
@@ -46,14 +48,19 @@ pub fn configure_device(device: &wgpu::Device, base_dir: Option<&Path>) -> bool 
     let Some(dir) = resolve_cache_dir(base_dir) else {
         return false;
     };
-    let configured = unsafe {
+    let (configured, supports_binary) = unsafe {
         device
             .as_hal::<wgpu::hal::api::Gles>()
-            .is_some_and(|hal| hal.set_program_binary_cache_dir(dir.clone()))
+            .map_or((false, false), |hal| {
+                (
+                    hal.set_program_binary_cache_dir(dir.clone()),
+                    hal.supports_program_binary(),
+                )
+            })
     };
     if configured {
         tracing::info!(
-            "configured persistent GL/GLES program binary cache at {}",
+            "configured persistent GL/GLES shader cache at {} (program_binary={supports_binary})",
             dir.display()
         );
     }

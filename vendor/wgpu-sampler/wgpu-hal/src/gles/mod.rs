@@ -105,6 +105,8 @@ pub use glow;
 #[doc(hidden)]
 pub use self::command::dedup_self_test;
 
+pub use self::device::GlesProgramPrecompileRequest;
+
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{
     direct_present_srgb_compatible, needs_present_finish_for_vendor, prefer_32bit_color_buffer,
@@ -349,9 +351,17 @@ struct AdapterShared {
     /// Unbound: driver identity string isolating cached GL program binaries on disk.
     #[cfg(native)]
     program_binary_driver_key: String,
-    /// Unbound: optional persistent on-disk GL program binary cache configured by the host.
+    /// Unbound: optional persistent on-disk GL program binary & translated GLSL cache configured by
+    /// the host.
     #[cfg(native)]
     program_binary_cache: Mutex<Option<Arc<program_cache::ProgramBinaryCache>>>,
+    /// Unbound: whether `GL_KHR_parallel_shader_compile` / `GL_ARB_parallel_shader_compile` was
+    /// detected and configured on this context.
+    supports_parallel_shader_compile: bool,
+    /// Unbound: number of shader stages served from pre-translated GLSL passthrough without Naga.
+    pretranslated_glsl_hits: core::sync::atomic::AtomicU64,
+    /// Unbound: number of shader stages served from the persistent `.ugsl` disk cache without Naga.
+    glsl_disk_cache_hits: core::sync::atomic::AtomicU64,
 }
 
 /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
@@ -365,6 +375,9 @@ type SpecializeShaderFn =
     unsafe extern "system" fn(u32, *const core::ffi::c_char, u32, *const u32, *const u32);
 /// Unbound: `glPatchParameteri(pname, value)`.
 type PatchParameterIFn = unsafe extern "system" fn(u32, i32);
+/// Unbound: `glMaxShaderCompilerThreadsKHR(count)` / `glMaxShaderCompilerThreadsARB(count)`.
+#[cfg(not(any(windows, webgl)))]
+type MaxShaderCompilerThreadsFn = unsafe extern "system" fn(u32);
 
 impl fmt::Debug for AdapterShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -395,6 +408,9 @@ impl fmt::Debug for AdapterShared {
                 program_binary_driver_key: _,
             #[cfg(native)]
                 program_binary_cache: _,
+            supports_parallel_shader_compile,
+            pretranslated_glsl_hits: _,
+            glsl_disk_cache_hits: _,
             max_msaa_samples,
             multisample_texture_mask,
         } = self;
@@ -408,7 +424,11 @@ impl fmt::Debug for AdapterShared {
             .field("next_shader_id", next_shader_id)
             .field("es", es)
             .field("max_msaa_samples", max_msaa_samples)
-            .field("multisample_texture_mask", multisample_texture_mask);
+            .field("multisample_texture_mask", multisample_texture_mask)
+            .field(
+                "supports_parallel_shader_compile",
+                supports_parallel_shader_compile,
+            );
         #[cfg(native)]
         dbg.field("supports_program_binary", supports_program_binary);
         dbg.finish_non_exhaustive()
@@ -728,12 +748,128 @@ impl PipelineLayout {
     }
 }
 
-#[derive(Debug)]
-enum BindingRegister {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingRegister {
     UniformBuffers,
     StorageBuffers,
     Textures,
     Images,
+}
+
+impl BindingRegister {
+    pub(super) fn to_tag(self) -> u8 {
+        match self {
+            Self::UniformBuffers => 0,
+            Self::StorageBuffers => 1,
+            Self::Textures => 2,
+            Self::Images => 3,
+        }
+    }
+
+    pub(super) fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::UniformBuffers),
+            1 => Some(Self::StorageBuffers),
+            2 => Some(Self::Textures),
+            3 => Some(Self::Images),
+            _ => None,
+        }
+    }
+}
+
+/// Unbound: reflection metadata for a pre-translated or disk-cached GLSL stage so
+/// `wgpu-hal::gles` can bind uniforms, textures, samplers, and varyings without invoking Naga.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PretranslatedGlslMeta {
+    pub glsl_version: u16,
+    pub writer_flags: u32,
+    pub needs_binding_remap: bool,
+    pub clip_distance_count: u32,
+    pub name_bindings: Vec<(String, BindingRegister, u8)>,
+    pub sampler_pairs: Vec<(u8, u8)>,
+    pub varyings: Vec<(u32, String)>,
+}
+
+const PRETRANSLATED_GLSL_PREFIX: &str = "// __UNBOUND_GLES_PRETRANSLATED_V1__:";
+
+/// Parses an encoded pre-translated GLSL payload (`// __UNBOUND_GLES_PRETRANSLATED_V1__:...`)
+/// produced by `unbound_shaders::gles_pretranslate::encode_passthrough_glsl`, returning the pure
+/// GLSL source (starting at `#version`) and its reflection metadata.
+pub(super) fn parse_pretranslated_glsl(raw: &str) -> Option<(String, PretranslatedGlslMeta)> {
+    let rest = raw.strip_prefix(PRETRANSLATED_GLSL_PREFIX)?;
+    let (header, glsl) = rest.split_once('\n')?;
+    let mut parts = header.split(';');
+    let glsl_version: u16 = parts.next()?.parse().ok()?;
+    let writer_flags: u32 = parts.next()?.parse().ok()?;
+    let needs_binding_remap = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let clip_distance_count: u32 = parts.next()?.parse().ok()?;
+    let bindings_str = parts.next()?;
+    let samplers_str = parts.next()?;
+    let varyings_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut name_bindings = Vec::new();
+    if !bindings_str.is_empty() {
+        for item in bindings_str.split(',') {
+            let mut f = item.splitn(3, ':');
+            let reg_tag: u8 = f.next()?.parse().ok()?;
+            let register = BindingRegister::from_tag(reg_tag)?;
+            let slot: u8 = f.next()?.parse().ok()?;
+            let name = f.next()?;
+            if name.is_empty() {
+                return None;
+            }
+            name_bindings.push((name.to_string(), register, slot));
+        }
+    }
+
+    let mut sampler_pairs = Vec::new();
+    if !samplers_str.is_empty() {
+        for item in samplers_str.split(',') {
+            let (tex_s, sam_s) = item.split_once(':')?;
+            let tex: u8 = tex_s.parse().ok()?;
+            let sam: u8 = sam_s.parse().ok()?;
+            if (tex as usize) >= MAX_TEXTURE_SLOTS {
+                return None;
+            }
+            sampler_pairs.push((tex, sam));
+        }
+    }
+
+    let mut varyings = Vec::new();
+    if !varyings_str.is_empty() {
+        for item in varyings_str.split(',') {
+            let (loc_s, name) = item.split_once(':')?;
+            let loc: u32 = loc_s.parse().ok()?;
+            if name.is_empty() {
+                return None;
+            }
+            varyings.push((loc, name.to_string()));
+        }
+    }
+
+    if glsl.is_empty() {
+        return None;
+    }
+
+    Some((
+        glsl.to_string(),
+        PretranslatedGlslMeta {
+            glsl_version,
+            writer_flags,
+            needs_binding_remap,
+            clip_distance_count,
+            name_bindings,
+            sampler_pairs,
+            varyings,
+        },
+    ))
 }
 
 #[derive(Debug)]
@@ -767,6 +903,10 @@ type ShaderId = u32;
 pub enum ShaderModuleSource {
     Naga(crate::NagaShader),
     Passthrough { source: String },
+    PretranslatedGlsl {
+        source: String,
+        meta: PretranslatedGlslMeta,
+    },
 }
 
 #[derive(Debug)]

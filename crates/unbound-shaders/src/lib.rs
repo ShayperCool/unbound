@@ -11,6 +11,7 @@
 pub mod bundle;
 pub mod compute;
 pub mod fixed;
+pub mod gles_pretranslate;
 pub mod keywords;
 mod material_props;
 pub mod materials;
@@ -71,7 +72,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 119;
+pub const FORMAT_VERSION: u32 = 120;
 
 /// Returns `true` for Unicode whitespace or UTF-8 BOM (`\u{FEFF}`).
 ///
@@ -308,6 +309,10 @@ pub struct Compiled {
     /// depth attachment, populated at compile time so mobile builds need no runtime WGSL rewrite.
     #[serde(default)]
     pub fragment_without_depth: Option<(String, String)>,
+    /// Optional host-pretranslated GLSL ES stages and `wgpu-hal::gles` binding reflection so
+    /// Android GLES3 skips Naga WGSL parsing, validation, and GLSL generation at runtime.
+    #[serde(default)]
+    pub gles_pretranslated: Option<gles_pretranslate::GlesPretranslatedProgram>,
 }
 
 /// A buffer a program reads (or, in the fragment program, writes) by name.

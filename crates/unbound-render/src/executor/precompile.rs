@@ -424,6 +424,7 @@ impl UnityRenderer {
         });
         all_outcomes.sort_unstable_by_key(|(idx, _)| *idx);
 
+        let mut gles_precompile_ids: Vec<u32> = Vec::new();
         for (_, outcome) in all_outcomes {
             match outcome {
                 PrecompileOutcome::Compute { key, result } => {
@@ -444,14 +445,17 @@ impl UnityRenderer {
                     shader,
                     result,
                 } => {
-                    self.shaders.compiled.install_precompiled_variant(
+                    if let Some(id) = self.shaders.compiled.install_precompiled_variant(
                         key,
                         pruned_key,
                         extra_aliases,
                         from_bundle,
                         &shader,
                         result,
-                    );
+                    ) && self.gpu.is_gles
+                    {
+                        gles_precompile_ids.push(id);
+                    }
                 }
                 PrecompileOutcome::Pipeline {
                     program_id,
@@ -462,6 +466,17 @@ impl UnityRenderer {
                         .compiled
                         .install_precompiled_pipeline(program_id, key, result);
                 }
+            }
+        }
+        if self.gpu.is_gles && !gles_precompile_ids.is_empty() {
+            gles_precompile_ids.sort_unstable();
+            gles_precompile_ids.dedup();
+            let requests: Vec<wgpu::GlesProgramPrecompile<'_>> = gles_precompile_ids
+                .iter()
+                .filter_map(|&id| self.shaders.compiled.gles_precompile_descriptor(id))
+                .collect();
+            if !requests.is_empty() {
+                self.gpu.device.precompile_gles_programs(&requests);
             }
         }
     }
@@ -2201,6 +2216,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             framebuffer_fetch: 0,
             keywords: Vec::new(),
             fragment_without_depth: None,
+            gles_pretranslated: None,
             native_fragment_outputs: 1,
             native_fragment_output_kinds: Vec::new(),
             native_stages: None,

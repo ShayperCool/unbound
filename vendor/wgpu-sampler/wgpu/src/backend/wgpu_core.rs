@@ -209,6 +209,20 @@ impl ContextWgpuCore {
         unsafe { self.0.device_as_hal::<A>(device.id) }
     }
 
+    pub unsafe fn pipeline_layout_as_hal<A: hal::Api>(
+        &self,
+        layout: &CorePipelineLayout,
+    ) -> Option<impl Deref<Target = A::PipelineLayout>> {
+        unsafe { self.0.pipeline_layout_as_hal::<A>(layout.id) }
+    }
+
+    pub unsafe fn shader_module_as_hal<A: hal::Api>(
+        &self,
+        module: &CoreShaderModule,
+    ) -> Option<impl Deref<Target = A::ShaderModule>> {
+        unsafe { self.0.shader_module_as_hal::<A>(module.id) }
+    }
+
     pub unsafe fn surface_as_hal<A: hal::Api>(
         &self,
         surface: &CoreSurface,
@@ -633,15 +647,12 @@ impl CoreDevice {
             cache: desc.cache.map(|cache| cache.inner.as_core().id),
         };
 
-        let (id, error) = self
-            .context
-            .0
-            .device_create_render_pipeline_metal_packed(
-                self.id,
-                &descriptor,
-                packed_targets,
-                None,
-            );
+        let (id, error) = self.context.0.device_create_render_pipeline_metal_packed(
+            self.id,
+            &descriptor,
+            packed_targets,
+            None,
+        );
         if let Some(cause) = error {
             if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
                 log::error!("Shader translation error for stage {stage:?}: {error}");
@@ -715,15 +726,12 @@ impl CoreDevice {
             cache: desc.cache.map(|cache| cache.inner.as_core().id),
         };
 
-        let (id, error) = self
-            .context
-            .0
-            .device_create_render_pipeline_native_stages(
-                self.id,
-                &descriptor,
-                native_stages,
-                None,
-            );
+        let (id, error) = self.context.0.device_create_render_pipeline_native_stages(
+            self.id,
+            &descriptor,
+            native_stages,
+            None,
+        );
         if let Some(cause) = error {
             self.context.handle_error(
                 &self.error_sink,
@@ -2601,10 +2609,10 @@ impl CoreTexture {
                 array_layer_count: desc.array_layer_count,
             },
         };
-        let (id, error) = self
-            .context
-            .0
-            .texture_create_view_swizzled(self.id, &descriptor, swizzle, None);
+        let (id, error) =
+            self.context
+                .0
+                .texture_create_view_swizzled(self.id, &descriptor, swizzle, None);
         if let Some(cause) = error {
             self.context.handle_error(
                 &self.error_sink,

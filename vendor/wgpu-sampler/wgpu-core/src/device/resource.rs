@@ -1757,8 +1757,7 @@ impl Device {
                         false,
                     ));
                 };
-                if desc.format != TextureFormat::Rg8Unorm
-                    || !metal.supports_packed_16bit_formats()
+                if desc.format != TextureFormat::Rg8Unorm || !metal.supports_packed_16bit_formats()
                 {
                     return Err(CreateTextureError::InvalidFormatUsages(
                         desc.usage,
@@ -2664,6 +2663,29 @@ impl Device {
                 None
             };
 
+        let source_hash = (!source.is_empty()).then(|| {
+            const OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+            const PRIME_A: u64 = 0x0000_0100_0000_01b3;
+            const OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
+            const PRIME_B: u64 = 0x0000_0100_0000_0163;
+            let mut a = OFFSET_A;
+            let mut b = OFFSET_B;
+            for &byte in (source.len() as u64)
+                .to_le_bytes()
+                .iter()
+                .chain(source.as_bytes())
+            {
+                a ^= byte as u64;
+                a = a.wrapping_mul(PRIME_A);
+                b = b.wrapping_mul(PRIME_B);
+                b ^= byte as u64;
+            }
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&a.to_le_bytes());
+            out[8..].copy_from_slice(&b.to_le_bytes());
+            out
+        });
+
         let info = create_validator(
             self.features,
             self.downlevel.flags,
@@ -2683,6 +2705,7 @@ impl Device {
             module,
             info,
             debug_source,
+            source_hash,
         });
         let hal_desc = hal::ShaderModuleDescriptor {
             label: desc.label.to_hal(self.instance_flags),
@@ -4929,8 +4952,10 @@ impl Device {
 
                     if native_stages.is_none() {
                         if let Some(interface) = vertex_shader_module.interface.interface() {
-                            immediate_slots_required |= interface
-                                .immediate_slots_required(stage.to_naga(), &_vertex_entry_point_name);
+                            immediate_slots_required |= interface.immediate_slots_required(
+                                stage.to_naga(),
+                                &_vertex_entry_point_name,
+                            );
                             io = interface
                                 .check_stage(
                                     &mut binding_layout_source,
@@ -5326,25 +5351,23 @@ impl Device {
             } else {
                 unsafe { self.raw().create_render_pipeline(&pipeline_desc) }
             };
-            create_result.map_err(
-                |err| match err {
-                    hal::PipelineError::Device(error) => {
-                        pipeline::CreateRenderPipelineError::Device(self.handle_hal_error(error))
+            create_result.map_err(|err| match err {
+                hal::PipelineError::Device(error) => {
+                    pipeline::CreateRenderPipelineError::Device(self.handle_hal_error(error))
+                }
+                hal::PipelineError::Linkage(stage, msg) => {
+                    pipeline::CreateRenderPipelineError::Internal { stage, error: msg }
+                }
+                hal::PipelineError::EntryPoint(stage) => {
+                    pipeline::CreateRenderPipelineError::Internal {
+                        stage: hal::auxil::map_naga_stage(stage),
+                        error: ENTRYPOINT_FAILURE_ERROR.to_string(),
                     }
-                    hal::PipelineError::Linkage(stage, msg) => {
-                        pipeline::CreateRenderPipelineError::Internal { stage, error: msg }
-                    }
-                    hal::PipelineError::EntryPoint(stage) => {
-                        pipeline::CreateRenderPipelineError::Internal {
-                            stage: hal::auxil::map_naga_stage(stage),
-                            error: ENTRYPOINT_FAILURE_ERROR.to_string(),
-                        }
-                    }
-                    hal::PipelineError::PipelineConstants(stage, error) => {
-                        pipeline::CreateRenderPipelineError::PipelineConstants { stage, error }
-                    }
-                },
-            )?
+                }
+                hal::PipelineError::PipelineConstants(stage, error) => {
+                    pipeline::CreateRenderPipelineError::PipelineConstants { stage, error }
+                }
+            })?
         };
 
         let pass_context = RenderPassContext {

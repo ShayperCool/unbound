@@ -139,6 +139,7 @@ pub(crate) fn cyan_placeholder_compiled(clip_depth_zero_to_one: bool) -> Compile
         native_fragment_outputs: 1,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     }
 }
 

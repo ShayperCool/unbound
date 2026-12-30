@@ -4,8 +4,11 @@
 
 use crate::{
     BlockRange, BufferSlot, Compiled, InlineSampler, Pragmas, Program, SampleKind, Scalar,
-    StorageTextureSlot, TextureDim, TextureSlot, Uniform, UniformBinding, compute, keywords,
-    preprocess, shaderlab, stages,
+    StorageTextureSlot, TextureDim, TextureSlot, Uniform, UniformBinding, compute,
+    gles_pretranslate::{
+        GlesBindingRef, GlesPretranslatedProgram, GlesPretranslatedStage, GlesVaryingRef,
+    },
+    keywords, preprocess, shaderlab, stages,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -32,21 +35,44 @@ pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
 ///   chunks) plus deduplicated variant/kernel metadata payloads (omitting redundant
 ///   `compiled.keywords` from payloads). Readers remain backward-compatible with v4 and v5.
 /// - Version 7: v6 pooled layout with the v5 per-block LZ4/XZ codec tag (`encode_compact`).
+/// - Version 8: v6 pooled layout plus optional pooled pre-translated GLSL ES stages and reflection
+///   metadata (`Compiled::gles_pretranslated`) so Android GLES3 skips Naga at runtime. Readers
+///   remain backward-compatible with v4, v5, v6, and v7.
+/// - Version 9: v8 layout with the per-block LZ4/XZ codec tag (`encode_compact`).
 const BUNDLE_FORMAT_VERSION_V4: u32 = 4;
 const BUNDLE_FORMAT_VERSION_V5_COMPACT: u32 = 5;
-pub const BUNDLE_FORMAT_VERSION: u32 = 6;
-const BUNDLE_FORMAT_VERSION_COMPACT: u32 = 7;
+const BUNDLE_FORMAT_VERSION_V6: u32 = 6;
+const BUNDLE_FORMAT_VERSION_V7_COMPACT: u32 = 7;
+pub const BUNDLE_FORMAT_VERSION: u32 = 8;
+const BUNDLE_FORMAT_VERSION_COMPACT: u32 = 9;
 const BLOCK_CODEC_LZ4: u8 = 0;
 const BLOCK_CODEC_XZ: u8 = 1;
+
+/// Maximum decompressed payload chunks kept in `VariantBacking::File`'s bounded LRU cache.
+const CHUNK_LRU_MAX_ENTRIES: usize = 16;
+/// Maximum total uncompressed bytes kept in `VariantBacking::File`'s bounded LRU cache (4 MiB).
+const CHUNK_LRU_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_compact_block_ver(bundle_ver: u32) -> bool {
     matches!(
         bundle_ver,
-        BUNDLE_FORMAT_VERSION_V5_COMPACT | BUNDLE_FORMAT_VERSION_COMPACT
+        BUNDLE_FORMAT_VERSION_V5_COMPACT
+            | BUNDLE_FORMAT_VERSION_V7_COMPACT
+            | BUNDLE_FORMAT_VERSION_COMPACT
     )
 }
 
 fn is_pooled_ver(bundle_ver: u32) -> bool {
+    matches!(
+        bundle_ver,
+        BUNDLE_FORMAT_VERSION_V6
+            | BUNDLE_FORMAT_VERSION_V7_COMPACT
+            | BUNDLE_FORMAT_VERSION
+            | BUNDLE_FORMAT_VERSION_COMPACT
+    )
+}
+
+fn has_gles_pretranslated_ver(bundle_ver: u32) -> bool {
     matches!(
         bundle_ver,
         BUNDLE_FORMAT_VERSION | BUNDLE_FORMAT_VERSION_COMPACT
@@ -294,6 +320,8 @@ fn validate_bundle_header(header: &[u8]) -> Result<(u32, usize)> {
         bundle_ver,
         BUNDLE_FORMAT_VERSION_V4
             | BUNDLE_FORMAT_VERSION_V5_COMPACT
+            | BUNDLE_FORMAT_VERSION_V6
+            | BUNDLE_FORMAT_VERSION_V7_COMPACT
             | BUNDLE_FORMAT_VERSION
             | BUNDLE_FORMAT_VERSION_COMPACT
     ) {
@@ -382,13 +410,27 @@ fn build_shader_index_from_entries(
 }
 
 impl PrecompiledShaderBundle {
-    /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v6 format
-    /// with content-addressed stage WGSL and payload deduplication.
+    /// Pre-translates all eligible graphics variants in this bundle from WGSL to GLSL ES 3.00/3.10
+    /// (with `wgpu-hal::gles` binding reflection) in parallel across CPU cores so Android GLES3
+    /// runtimes skip Naga WGSL parsing, validation, and GLSL codegen on cold scene loads.
+    #[cfg(feature = "compile")]
+    pub fn populate_gles_pretranslated(&mut self) {
+        use rayon::prelude::*;
+        self.variants.par_iter_mut().for_each(|v| {
+            if v.compiled.gles_pretranslated.is_none() {
+                v.compiled.gles_pretranslated =
+                    crate::gles_pretranslate::pretranslate_compiled_gles(&v.compiled);
+            }
+        });
+    }
+
+    /// Encodes this bundle into the versioned chunk-indexed LZ4 binary `shaders.ushader` v8 format
+    /// with content-addressed stage WGSL/GLSL and payload deduplication.
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_with_mode(false)
     }
 
-    /// Encodes this bundle into the compact chunk-indexed `shaders.ushader` v7 format using
+    /// Encodes this bundle into the compact chunk-indexed `shaders.ushader` v9 format using
     /// content-addressed stage/payload deduplication plus per-chunk XZ compression (when
     /// `native-lzma` is enabled) while preserving lazy ~256 KiB on-demand chunk reads.
     pub fn encode_compact(&self) -> Result<Vec<u8>> {
@@ -519,6 +561,54 @@ impl PrecompiledShaderBundle {
             )?);
         }
 
+        // Flush WGSL stage chunks before GLSL ES stages so non-GLES backends (Vulkan, Metal)
+        // never decompress GLSL chunks when reading WGSL stages on demand.
+        let has_any_gles = self
+            .variants
+            .iter()
+            .any(|v| v.compiled.gles_pretranslated.is_some());
+        let mut variant_gles_stage_ids: Vec<(u32, u32, u32)> = vec![(0, 0, 0); self.variants.len()];
+        if has_any_gles {
+            Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, compact)?;
+            for (idx, v) in self.variants.iter().enumerate() {
+                if let Some(ref gles) = v.compiled.gles_pretranslated {
+                    variant_gles_stage_ids[idx].0 = intern_stage(
+                        &gles.vertex.glsl,
+                        &mut stage_ids,
+                        &mut stage_locs,
+                        &mut chunk_buf,
+                        &mut chunks,
+                        &mut payload_section,
+                        compact,
+                    )?;
+                }
+            }
+            for (idx, v) in self.variants.iter().enumerate() {
+                if let Some(ref gles) = v.compiled.gles_pretranslated {
+                    variant_gles_stage_ids[idx].1 = intern_stage(
+                        &gles.fragment.glsl,
+                        &mut stage_ids,
+                        &mut stage_locs,
+                        &mut chunk_buf,
+                        &mut chunks,
+                        &mut payload_section,
+                        compact,
+                    )?;
+                    if let Some(ref nd) = gles.fragment_without_depth {
+                        variant_gles_stage_ids[idx].2 = intern_stage(
+                            &nd.glsl,
+                            &mut stage_ids,
+                            &mut stage_locs,
+                            &mut chunk_buf,
+                            &mut chunks,
+                            &mut payload_section,
+                            compact,
+                        )?;
+                    }
+                }
+            }
+        }
+
         // Flush stage pool before metadata payloads when nearly full so metadata stays tightly
         // clustered in dedicated chunks for fast sequential decode and compact lazy reads.
         if !chunk_buf.buf.is_empty() && chunk_buf.buf.len() >= PAYLOAD_CHUNK_TARGET_BYTES / 2 {
@@ -531,9 +621,14 @@ impl PrecompiledShaderBundle {
             HashMap::with_capacity(self.variants.len());
         let mut variant_locs = Vec::with_capacity(self.variants.len());
         let mut scratch = BinWriter::with_capacity(1024);
-        for (v, &sids) in self.variants.iter().zip(&variant_stage_ids) {
+        for ((v, &sids), &gsids) in self
+            .variants
+            .iter()
+            .zip(&variant_stage_ids)
+            .zip(&variant_gles_stage_ids)
+        {
             scratch.buf.clear();
-            scratch.write_compiled_inner(&v.compiled, Some(sids));
+            scratch.write_compiled_inner(&v.compiled, Some(sids), Some(gsids));
             if let Some(&existing) = variant_payload_dedup.get(&scratch.buf) {
                 variant_locs.push(existing);
                 continue;
@@ -648,7 +743,7 @@ impl PrecompiledShaderBundle {
             let chunk_index =
                 u32::try_from(chunks.len()).context("precompiled shader chunk count overflow")?;
             let start = chunk_buf.buf.len();
-            chunk_buf.write_compiled_inner(&v.compiled, None);
+            chunk_buf.write_compiled_inner(&v.compiled, None, None);
             let len = chunk_buf.buf.len() - start;
             variant_locs.push(ChunkLocation {
                 chunk_index,
@@ -699,11 +794,12 @@ impl PrecompiledShaderBundle {
         Ok(out)
     }
 
-    /// Decodes a `shaders.ushader` v4/v5/v6/v7 binary bundle in full, validating magic, format
+    /// Decodes a `shaders.ushader` v4..v9 binary bundle in full, validating magic, format
     /// versions, TOC integrity, every payload chunk, and every stage/variant/kernel entry.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (bundle_ver, toc_len) = validate_bundle_header(bytes)?;
         let pooled = is_pooled_ver(bundle_ver);
+        let has_gles = has_gles_pretranslated_ver(bundle_ver);
         let data_base = BUNDLE_HEADER_LEN
             .checked_add(toc_len)
             .ok_or_else(|| anyhow::anyhow!("precompiled shader bundle TOC length overflow"))?;
@@ -816,7 +912,7 @@ impl PrecompiledShaderBundle {
 
         let mut variants = Vec::with_capacity(toc.variants.len());
         for v in toc.variants {
-            let (mut compiled, (vs_id, fs_id, fs_nd_id)) = {
+            let (mut compiled, (vs_id, fs_id, fs_nd_id), (gvs_id, gfs_id, gfs_nd_id)) = {
                 let raw_chunk = load_decoded_chunk(
                     &mut cached_chunks,
                     bundle_ver,
@@ -837,7 +933,7 @@ impl PrecompiledShaderBundle {
                 }
                 let mut r = BinReader::new(&raw_chunk[start..end]);
                 let decoded = r
-                    .read_compiled_inner(pooled)
+                    .read_compiled_inner(pooled, has_gles)
                     .context("decoding precompiled shader variant")?;
                 if r.remaining() != 0 {
                     bail!(
@@ -873,6 +969,34 @@ impl PrecompiledShaderBundle {
                         payload_bytes,
                         fs_nd_id,
                     )?;
+                }
+                if let Some(ref mut gles) = compiled.gles_pretranslated {
+                    gles.vertex.glsl = load_stage_source(
+                        &mut cached_chunks,
+                        bundle_ver,
+                        &toc.chunks,
+                        &toc.stage_locs,
+                        payload_bytes,
+                        gvs_id,
+                    )?;
+                    gles.fragment.glsl = load_stage_source(
+                        &mut cached_chunks,
+                        bundle_ver,
+                        &toc.chunks,
+                        &toc.stage_locs,
+                        payload_bytes,
+                        gfs_id,
+                    )?;
+                    if let Some(ref mut nd) = gles.fragment_without_depth {
+                        nd.glsl = load_stage_source(
+                            &mut cached_chunks,
+                            bundle_ver,
+                            &toc.chunks,
+                            &toc.stage_locs,
+                            payload_bytes,
+                            gfs_nd_id,
+                        )?;
+                    }
                 }
                 compiled.keywords = v.compiled_keywords;
             }
@@ -1016,16 +1140,99 @@ struct IndexedCompute {
     compute_id: usize,
 }
 
+/// Runtime statistics for `VariantBacking::File`'s bounded decompressed-chunk LRU cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChunkCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub cached_chunks: usize,
+    pub cached_bytes: usize,
+}
+
+struct ChunkLruCache {
+    /// `(chunk_index, decompressed_bytes)` ordered least-recently-used at index 0 to
+    /// most-recently-used at the back.
+    entries: Vec<(u32, Arc<[u8]>)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl ChunkLruCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(32)),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn get(&mut self, chunk_index: u32) -> Option<Arc<[u8]>> {
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == chunk_index) {
+            self.hits += 1;
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                let out = Arc::clone(&entry.1);
+                self.entries.push(entry);
+                return Some(out);
+            }
+            return Some(Arc::clone(&self.entries[pos].1));
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn insert(&mut self, chunk_index: u32, data: Arc<[u8]>) {
+        let len = data.len();
+        if self.max_entries == 0 || len > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == chunk_index) {
+            let old = self.entries.remove(pos);
+            self.total_bytes = self.total_bytes.saturating_sub(old.1.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(len) > self.max_bytes)
+        {
+            let evicted = self.entries.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.1.len());
+            self.evictions += 1;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push((chunk_index, data));
+    }
+
+    fn stats(&self) -> ChunkCacheStats {
+        ChunkCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            cached_chunks: self.entries.len(),
+            cached_bytes: self.total_bytes,
+        }
+    }
+}
+
 enum VariantBacking {
     /// Eager in-memory storage (constructed via [`PrecompiledShaderIndex::from_bundle`]).
     Memory {
         variants: Vec<Arc<Compiled>>,
         computes: Vec<Arc<compute::CompiledKernel>>,
     },
-    /// Lazy on-demand storage backed by a `shaders.ushader` v4/v5/v6/v7 file on disk. Only the
-    /// lightweight metadata TOC (and stage location table for v6/v7) stays resident in RAM;
-    /// individual ~256 KiB payload chunks are read and decompressed on demand, with weak handles
-    /// deduplicating live active variants without retaining unused entries.
+    /// Lazy on-demand storage backed by a `shaders.ushader` v4..v9 file on disk. Only the
+    /// lightweight metadata TOC (and stage location table for v6..v9) stays resident in RAM;
+    /// individual ~256 KiB payload chunks are read and decompressed through a bounded LRU chunk
+    /// cache (16 chunks / 4 MiB cap), with weak handles deduplicating live active variants.
     File {
         file: File,
         #[cfg(not(unix))]
@@ -1038,6 +1245,7 @@ enum VariantBacking {
         variant_compiled_keywords: Vec<Vec<String>>,
         compute_locs: Vec<ChunkLocation>,
         compute_compiled_keywords: Vec<Vec<String>>,
+        chunk_cache: Mutex<ChunkLruCache>,
         live_variants: Mutex<HashMap<usize, Weak<Compiled>>>,
         live_computes: Mutex<HashMap<usize, Weak<compute::CompiledKernel>>>,
     },
@@ -1097,6 +1305,39 @@ impl VariantBacking {
         )
     }
 
+    fn read_chunk_cached(
+        file: &File,
+        #[cfg(not(unix))] io_lock: &Mutex<()>,
+        bundle_ver: u32,
+        data_base: u64,
+        chunks: &[(u64, u32)],
+        chunk_cache: &Mutex<ChunkLruCache>,
+        chunk_index: u32,
+    ) -> Result<Arc<[u8]>> {
+        if let Some(hit) = chunk_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chunk_index)
+        {
+            return Ok(hit);
+        }
+        let raw = Self::read_chunk(
+            file,
+            #[cfg(not(unix))]
+            io_lock,
+            bundle_ver,
+            data_base,
+            chunks,
+            chunk_index,
+        )?;
+        let shared: Arc<[u8]> = Arc::from(raw);
+        chunk_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chunk_index, Arc::clone(&shared));
+        Ok(shared)
+    }
+
     fn load_stage_from_file(
         file: &File,
         #[cfg(not(unix))] io_lock: &Mutex<()>,
@@ -1104,7 +1345,7 @@ impl VariantBacking {
         data_base: u64,
         chunks: &[(u64, u32)],
         stage_locs: &[ChunkLocation],
-        local_chunk: &mut Option<(u32, Vec<u8>)>,
+        chunk_cache: &Mutex<ChunkLruCache>,
         stage_id: u32,
     ) -> Result<String> {
         if stage_id == 0 {
@@ -1113,22 +1354,16 @@ impl VariantBacking {
         let loc = *stage_locs.get((stage_id - 1) as usize).ok_or_else(|| {
             anyhow::anyhow!("precompiled shader stage id {stage_id} out of range")
         })?;
-        if local_chunk
-            .as_ref()
-            .is_none_or(|(idx, _)| *idx != loc.chunk_index)
-        {
-            let raw = Self::read_chunk(
-                file,
-                #[cfg(not(unix))]
-                io_lock,
-                bundle_ver,
-                data_base,
-                chunks,
-                loc.chunk_index,
-            )?;
-            *local_chunk = Some((loc.chunk_index, raw));
-        }
-        let raw_chunk = &local_chunk.as_ref().unwrap().1;
+        let raw_chunk = Self::read_chunk_cached(
+            file,
+            #[cfg(not(unix))]
+            io_lock,
+            bundle_ver,
+            data_base,
+            chunks,
+            chunk_cache,
+            loc.chunk_index,
+        )?;
         let start = loc.offset as usize;
         let end = start
             .checked_add(loc.len as usize)
@@ -1157,6 +1392,7 @@ impl VariantBacking {
                 stage_locs,
                 variant_locs,
                 variant_compiled_keywords,
+                chunk_cache,
                 live_variants,
                 ..
             } => {
@@ -1170,13 +1406,15 @@ impl VariantBacking {
                 }
                 let loc = *variant_locs.get(id)?;
                 let pooled = is_pooled_ver(*bundle_ver);
-                let raw_chunk = match Self::read_chunk(
+                let has_gles = has_gles_pretranslated_ver(*bundle_ver);
+                let raw_chunk = match Self::read_chunk_cached(
                     file,
                     #[cfg(not(unix))]
                     io_lock,
                     *bundle_ver,
                     *data_base,
                     chunks,
+                    chunk_cache,
                     loc.chunk_index,
                 ) {
                     Ok(b) => b,
@@ -1198,27 +1436,26 @@ impl VariantBacking {
                     return None;
                 };
                 let mut reader = BinReader::new(slice);
-                let (mut compiled, (vs_id, fs_id, fs_nd_id)) = match reader
-                    .read_compiled_inner(pooled)
-                {
-                    Ok(decoded) if reader.remaining() == 0 => decoded,
-                    Ok(_) => {
-                        tracing::error!(
-                            "lazy precompiled shader variant #{id} has {} trailing byte(s)",
-                            reader.remaining()
-                        );
-                        return None;
-                    }
-                    Err(e) => {
-                        tracing::error!("failed decoding precompiled shader variant #{id}: {e}");
-                        return None;
-                    }
-                };
+                let (mut compiled, (vs_id, fs_id, fs_nd_id), (gvs_id, gfs_id, gfs_nd_id)) =
+                    match reader.read_compiled_inner(pooled, has_gles) {
+                        Ok(decoded) if reader.remaining() == 0 => decoded,
+                        Ok(_) => {
+                            tracing::error!(
+                                "lazy precompiled shader variant #{id} has {} trailing byte(s)",
+                                reader.remaining()
+                            );
+                            return None;
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "failed decoding precompiled shader variant #{id}: {e}"
+                            );
+                            return None;
+                        }
+                    };
+                drop(raw_chunk);
                 if pooled {
-                    // Reuse the already-decompressed chunk buffer for this single load when
-                    // stages share a chunk; dropped at function exit (0 retained RAM).
-                    let mut local_chunk = Some((loc.chunk_index, raw_chunk));
-                    let load_stage = |sid: u32, local_chunk: &mut Option<(u32, Vec<u8>)>| {
+                    let load_stage = |sid: u32| {
                         Self::load_stage_from_file(
                             file,
                             #[cfg(not(unix))]
@@ -1227,18 +1464,18 @@ impl VariantBacking {
                             *data_base,
                             chunks,
                             stage_locs,
-                            local_chunk,
+                            chunk_cache,
                             sid,
                         )
                     };
-                    compiled.vertex = match load_stage(vs_id, &mut local_chunk) {
+                    compiled.vertex = match load_stage(vs_id) {
                         Ok(s) => s,
                         Err(e) => {
                             tracing::error!("failed loading vertex stage for variant #{id}: {e}");
                             return None;
                         }
                     };
-                    compiled.fragment = match load_stage(fs_id, &mut local_chunk) {
+                    compiled.fragment = match load_stage(fs_id) {
                         Ok(s) => s,
                         Err(e) => {
                             tracing::error!("failed loading fragment stage for variant #{id}: {e}");
@@ -1246,7 +1483,7 @@ impl VariantBacking {
                         }
                     };
                     if let Some((ref mut nd_src, _)) = compiled.fragment_without_depth {
-                        *nd_src = match load_stage(fs_nd_id, &mut local_chunk) {
+                        *nd_src = match load_stage(fs_nd_id) {
                             Ok(s) => s,
                             Err(e) => {
                                 tracing::error!(
@@ -1255,6 +1492,37 @@ impl VariantBacking {
                                 return None;
                             }
                         };
+                    }
+                    if let Some(ref mut gles) = compiled.gles_pretranslated {
+                        gles.vertex.glsl = match load_stage(gvs_id) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(
+                                    "failed loading pre-translated GLSL vertex stage for variant #{id}: {e}"
+                                );
+                                return None;
+                            }
+                        };
+                        gles.fragment.glsl = match load_stage(gfs_id) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::error!(
+                                    "failed loading pre-translated GLSL fragment stage for variant #{id}: {e}"
+                                );
+                                return None;
+                            }
+                        };
+                        if let Some(ref mut nd) = gles.fragment_without_depth {
+                            nd.glsl = match load_stage(gfs_nd_id) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    tracing::error!(
+                                        "failed loading pre-translated GLSL depth-stripped fragment stage for variant #{id}: {e}"
+                                    );
+                                    return None;
+                                }
+                            };
+                        }
                     }
                     compiled.keywords = variant_compiled_keywords
                         .get(id)
@@ -1285,6 +1553,7 @@ impl VariantBacking {
                 stage_locs,
                 compute_locs,
                 compute_compiled_keywords,
+                chunk_cache,
                 live_computes,
                 ..
             } => {
@@ -1298,13 +1567,14 @@ impl VariantBacking {
                 }
                 let loc = *compute_locs.get(id)?;
                 let pooled = is_pooled_ver(*bundle_ver);
-                let raw_chunk = match Self::read_chunk(
+                let raw_chunk = match Self::read_chunk_cached(
                     file,
                     #[cfg(not(unix))]
                     io_lock,
                     *bundle_ver,
                     *data_base,
                     chunks,
+                    chunk_cache,
                     loc.chunk_index,
                 ) {
                     Ok(b) => b,
@@ -1340,8 +1610,8 @@ impl VariantBacking {
                         return None;
                     }
                 };
+                drop(raw_chunk);
                 if pooled {
-                    let mut local_chunk = Some((loc.chunk_index, raw_chunk));
                     compiled.wgsl = match Self::load_stage_from_file(
                         file,
                         #[cfg(not(unix))]
@@ -1350,7 +1620,7 @@ impl VariantBacking {
                         *data_base,
                         chunks,
                         stage_locs,
-                        &mut local_chunk,
+                        chunk_cache,
                         wgsl_id,
                     ) {
                         Ok(s) => s,
@@ -1372,6 +1642,16 @@ impl VariantBacking {
                 live.insert(id, Arc::downgrade(&arc));
                 Some(arc)
             }
+        }
+    }
+
+    fn chunk_cache_stats(&self) -> ChunkCacheStats {
+        match self {
+            VariantBacking::Memory { .. } => ChunkCacheStats::default(),
+            VariantBacking::File { chunk_cache, .. } => chunk_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stats(),
         }
     }
 
@@ -1550,12 +1830,21 @@ impl PrecompiledShaderIndex {
             variant_compiled_keywords,
             compute_locs,
             compute_compiled_keywords,
+            chunk_cache: Mutex::new(ChunkLruCache::new(
+                CHUNK_LRU_MAX_ENTRIES,
+                CHUNK_LRU_MAX_BYTES,
+            )),
             live_variants: Mutex::new(HashMap::new()),
             live_computes: Mutex::new(HashMap::new()),
         };
         let index =
             Self::from_toc_and_backing(toc.shaders, toc.variants, toc.compute_kernels, backing);
         Ok((index, shader_index))
+    }
+
+    /// Returns statistics for `VariantBacking::File`'s bounded decompressed-chunk LRU cache.
+    pub fn chunk_cache_stats(&self) -> ChunkCacheStats {
+        self.backing.chunk_cache_stats()
     }
 
     /// Indexes all precompiled variants and compute kernels in `bundle` for O(1) exact lookups.
@@ -2579,7 +2868,36 @@ impl BinWriter {
         }
     }
 
-    fn write_compiled_inner(&mut self, c: &Compiled, stage_ids: Option<(u32, u32, u32)>) {
+    fn write_gles_stage(&mut self, s: &GlesPretranslatedStage, stage_id: u32) {
+        self.write_u32(stage_id);
+        self.write_u32(u32::from(s.glsl_version));
+        self.write_u32(s.writer_flags);
+        self.write_bool(s.needs_binding_remap);
+        self.write_len(s.name_bindings.len());
+        for b in &s.name_bindings {
+            self.write_str(&b.name);
+            self.write_u8(b.register);
+            self.write_u8(b.slot);
+        }
+        self.write_len(s.sampler_pairs.len());
+        for &(tex, sam) in &s.sampler_pairs {
+            self.write_u8(tex);
+            self.write_u8(sam);
+        }
+        self.write_len(s.varyings.len());
+        for v in &s.varyings {
+            self.write_u32(v.location);
+            self.write_str(&v.name);
+        }
+        self.write_u32(s.clip_distance_count);
+    }
+
+    fn write_compiled_inner(
+        &mut self,
+        c: &Compiled,
+        stage_ids: Option<(u32, u32, u32)>,
+        gles_stage_ids: Option<(u32, u32, u32)>,
+    ) {
         let Compiled {
             vertex,
             fragment,
@@ -2608,6 +2926,7 @@ impl BinWriter {
             native_fragment_outputs,
             native_fragment_output_kinds,
             fragment_without_depth,
+            gles_pretranslated,
         } = c;
         if let Some((vs_id, fs_id, _)) = stage_ids {
             self.write_u32(vs_id);
@@ -2733,6 +3052,23 @@ impl BinWriter {
                 self.write_str(entry);
             }
             None => self.write_bool(false),
+        }
+        if let Some((gvs_id, gfs_id, gfs_nd_id)) = gles_stage_ids {
+            match gles_pretranslated {
+                Some(gles) => {
+                    self.write_bool(true);
+                    self.write_gles_stage(&gles.vertex, gvs_id);
+                    self.write_gles_stage(&gles.fragment, gfs_id);
+                    match &gles.fragment_without_depth {
+                        Some(nd) => {
+                            self.write_bool(true);
+                            self.write_gles_stage(nd, gfs_nd_id);
+                        }
+                        None => self.write_bool(false),
+                    }
+                }
+                None => self.write_bool(false),
+            }
         }
     }
 
@@ -3122,7 +3458,47 @@ impl<'a> BinReader<'a> {
         })
     }
 
-    fn read_compiled_inner(&mut self, pooled: bool) -> Result<(Compiled, (u32, u32, u32))> {
+    fn read_gles_stage(&mut self) -> Result<(GlesPretranslatedStage, u32)> {
+        let stage_id = self.read_u32()?;
+        let glsl_version = u16::try_from(self.read_u32()?)
+            .map_err(|_| anyhow::anyhow!("invalid GLSL ES version in shader bundle"))?;
+        let writer_flags = self.read_u32()?;
+        let needs_binding_remap = self.read_bool()?;
+        let name_bindings = self.read_vec(|r| {
+            Ok(GlesBindingRef {
+                name: r.read_str()?,
+                register: r.read_u8()?,
+                slot: r.read_u8()?,
+            })
+        })?;
+        let sampler_pairs = self.read_vec(|r| Ok((r.read_u8()?, r.read_u8()?)))?;
+        let varyings = self.read_vec(|r| {
+            Ok(GlesVaryingRef {
+                location: r.read_u32()?,
+                name: r.read_str()?,
+            })
+        })?;
+        let clip_distance_count = self.read_u32()?;
+        Ok((
+            GlesPretranslatedStage {
+                glsl: String::new(),
+                glsl_version,
+                writer_flags,
+                needs_binding_remap,
+                name_bindings,
+                sampler_pairs,
+                varyings,
+                clip_distance_count,
+            },
+            stage_id,
+        ))
+    }
+
+    fn read_compiled_inner(
+        &mut self,
+        pooled: bool,
+        has_gles: bool,
+    ) -> Result<(Compiled, (u32, u32, u32), (u32, u32, u32))> {
         let (vertex, fragment, vs_id, fs_id) = if pooled {
             (
                 String::new(),
@@ -3223,6 +3599,26 @@ impl<'a> BinReader<'a> {
         } else {
             (None, 0)
         };
+        let (gles_pretranslated, gles_stage_ids) = if has_gles && self.read_bool()? {
+            let (vertex, gvs_id) = self.read_gles_stage()?;
+            let (fragment, gfs_id) = self.read_gles_stage()?;
+            let (fragment_without_depth, gfs_nd_id) = if self.read_bool()? {
+                let (nd, id) = self.read_gles_stage()?;
+                (Some(nd), id)
+            } else {
+                (None, 0)
+            };
+            (
+                Some(GlesPretranslatedProgram {
+                    vertex,
+                    fragment,
+                    fragment_without_depth,
+                }),
+                (gvs_id, gfs_id, gfs_nd_id),
+            )
+        } else {
+            (None, (0, 0, 0))
+        };
         Ok((
             Compiled {
                 vertex,
@@ -3252,8 +3648,10 @@ impl<'a> BinReader<'a> {
                 native_fragment_outputs,
                 native_fragment_output_kinds,
                 fragment_without_depth,
+                gles_pretranslated,
             },
             (vs_id, fs_id, fs_nd_id),
+            gles_stage_ids,
         ))
     }
 
@@ -3450,6 +3848,7 @@ mod tests {
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
             fragment_without_depth: None,
+            gles_pretranslated: None,
         }
     }
 
@@ -5457,5 +5856,181 @@ mod tests {
             .expect("bundled procedural variant");
         assert_eq!(*got_proc, proc_v);
         assert!(proc_index.warned_fallbacks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn chunk_lru_cache_hits_evicts_lru_and_enforces_byte_cap() {
+        let mut cache = ChunkLruCache::new(3, 100);
+        assert!(cache.get(0).is_none());
+        assert_eq!(
+            cache.stats(),
+            ChunkCacheStats {
+                hits: 0,
+                misses: 1,
+                evictions: 0,
+                cached_chunks: 0,
+                cached_bytes: 0,
+            }
+        );
+
+        let c0: Arc<[u8]> = Arc::from(vec![0u8; 30]);
+        let c1: Arc<[u8]> = Arc::from(vec![1u8; 30]);
+        let c2: Arc<[u8]> = Arc::from(vec![2u8; 30]);
+        cache.insert(0, Arc::clone(&c0));
+        cache.insert(1, Arc::clone(&c1));
+        cache.insert(2, Arc::clone(&c2));
+        assert_eq!(cache.total_bytes, 90);
+
+        // Touch chunk 0 so chunk 1 becomes least recently used.
+        assert_eq!(cache.get(0).unwrap().as_ref(), c0.as_ref());
+        assert_eq!(cache.stats().hits, 1);
+
+        // Inserting chunk 3 exceeds max_entries (3) -> evicts LRU chunk 1, keeps 0 and 2.
+        let c3: Arc<[u8]> = Arc::from(vec![3u8; 30]);
+        cache.insert(3, Arc::clone(&c3));
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(0).is_some());
+        assert!(cache.get(2).is_some());
+        assert!(cache.get(3).is_some());
+        assert!(cache.stats().evictions >= 1);
+
+        // Inserting a chunk of 80 bytes exceeds max_bytes (100) -> evicts oldest entries until <= 100.
+        let big: Arc<[u8]> = Arc::from(vec![9u8; 80]);
+        cache.insert(9, Arc::clone(&big));
+        assert!(cache.total_bytes <= 100);
+        assert_eq!(cache.get(9).unwrap().as_ref(), big.as_ref());
+
+        // Oversized chunk (> max_bytes) is not cached and does not corrupt existing state.
+        let huge: Arc<[u8]> = Arc::from(vec![7u8; 150]);
+        cache.insert(10, huge);
+        assert!(cache.get(10).is_none());
+        assert!(cache.get(9).is_some());
+    }
+
+    #[test]
+    fn file_backed_bundle_chunk_lru_and_gles_pretranslated_roundtrip() {
+        let mut variants = Vec::new();
+        let src = r#"Shader "Test/GlesBundle" {
+            SubShader {
+                Pass {
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(src);
+        let parsed =
+            shaderlab::ShaderLab::parse_file(src, std::path::Path::new("GlesBundle.shader"))
+                .expect("parse");
+        let key = program_key(
+            parsed.passes[0].program.as_ref().unwrap().cg,
+            &parsed.passes[0].program.as_ref().unwrap().code,
+        );
+
+        let vs_wgsl = "@vertex fn vs(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(pos, 1.0); }";
+        let fs_wgsl_base = |i: usize| {
+            format!(
+                "@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>({:.3}, 0.25, 0.5, 1.0); }}",
+                (i as f32 + 1.0) / 16.0
+            )
+        };
+
+        for i in 0..8usize {
+            let mut compiled = dummy_compiled(&format!("v{i}"), &[&format!("KW_{i}")]);
+            compiled.vertex = vs_wgsl.to_string();
+            compiled.fragment = fs_wgsl_base(i);
+            compiled.vertex_entry = "vs".into();
+            compiled.fragment_entry = "fs".into();
+            compiled.vertex_inputs = true;
+            variants.push(PrecompiledVariant {
+                shader_name: "Test/GlesBundle".into(),
+                program_key: key.clone(),
+                keywords: vec![format!("KW_{i}")],
+                linear: false,
+                uav_formats: vec![],
+                compiled,
+            });
+        }
+
+        let mut bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/GlesBundle".into(),
+                guid: None,
+                virtual_path: "precompiled/GlesBundle.shader".into(),
+                stripped_shaderlab: stripped,
+            }],
+            variants,
+            compute_kernels: vec![],
+        };
+        #[cfg(feature = "compile")]
+        {
+            bundle.populate_gles_pretranslated();
+            for v in &bundle.variants {
+                let gles = v
+                    .compiled
+                    .gles_pretranslated
+                    .as_ref()
+                    .expect("gles_pretranslated must be populated");
+                assert_eq!(gles.vertex.glsl_version, 300);
+                assert!(gles.vertex.glsl.starts_with("#version 300 es"));
+                assert!(gles.fragment.glsl.starts_with("#version 300 es"));
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound-bundle-lru-gles-{}-{}.ushader",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let encoded = bundle.encode_compact().expect("encode v9 compact bundle");
+        std::fs::write(&tmp, &encoded).expect("write v9 compact bundle");
+
+        let (index, mut shader_idx) =
+            PrecompiledShaderIndex::open_file(&tmp, Some(shaderlab::SelectionRules::Unity6000_0))
+                .expect("load v9 bundle");
+        let loaded = shader_idx.get("Test/GlesBundle").expect("loaded shader");
+        let prog = Program {
+            file: PathBuf::from("precompiled/GlesBundle.shader"),
+            source: loaded.passes[0].program.as_ref().unwrap().code.clone(),
+            cg: loaded.passes[0].program.as_ref().unwrap().cg,
+            light_mode: None,
+        };
+
+        // Load all 8 variants from the same compressed chunk(s): after the first variant loads
+        // each chunk, subsequent variants in that chunk must hit the LRU chunk cache.
+        for i in 0..8usize {
+            let got = index
+                .lookup_graphics("Test/GlesBundle", &prog, &[format!("KW_{i}")], false, &[])
+                .expect("lookup variant");
+            assert_eq!(got.vertex, vs_wgsl);
+            assert_eq!(got.fragment, fs_wgsl_base(i));
+            #[cfg(feature = "compile")]
+            {
+                let gles = got
+                    .gles_pretranslated
+                    .as_ref()
+                    .expect("pre-translated GLSL ES must round-trip through v9 file bundle");
+                assert_eq!(gles.vertex.glsl_version, 300);
+                assert!(gles.vertex.glsl.starts_with("#version 300 es"));
+                assert!(gles.fragment.glsl.starts_with("#version 300 es"));
+                let encoded = crate::gles_pretranslate::encode_passthrough_glsl(&gles.fragment);
+                assert!(encoded.starts_with(crate::gles_pretranslate::GLES_PRETRANSLATED_PREFIX));
+            }
+        }
+        let stats = index.chunk_cache_stats();
+        assert!(
+            stats.hits > stats.misses,
+            "8 variants sharing chunks must produce more LRU cache hits than misses: {stats:?}"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

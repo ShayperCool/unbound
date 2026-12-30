@@ -2517,6 +2517,10 @@ pub struct NagaShader {
     pub info: naga::valid::ModuleInfo,
     /// Source codes for debug
     pub debug_source: Option<DebugSource>,
+    /// Unbound: deterministic 128-bit digest of the original WGSL source text when available,
+    /// used by backends (such as GLES when `GL_NUM_PROGRAM_BINARY_FORMATS == 0`) to cache
+    /// translated GLSL + reflection metadata on disk across runs.
+    pub source_hash: Option<[u8; 16]>,
 }
 
 // Custom implementation avoids the need to generate Debug impl code

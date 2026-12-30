@@ -6,8 +6,8 @@ use hal::DynResource;
 use crate::{
     global::Global,
     id::{
-        AdapterId, BlasId, BufferId, CommandEncoderId, DeviceId, QueueId, SurfaceId, TextureId,
-        TextureViewId, TlasId,
+        AdapterId, BlasId, BufferId, CommandEncoderId, DeviceId, PipelineLayoutId, QueueId,
+        ShaderModuleId, SurfaceId, TextureId, TextureViewId, TlasId,
     },
     lock::RankData,
     resource::RawResourceAccess,
@@ -325,6 +325,36 @@ impl Global {
         let blas = hub.blas_s.get(id).get().ok()?;
 
         SnatchableResourceGuard::new(blas)
+    }
+
+    /// # Safety
+    ///
+    /// - The raw pipeline layout handle must not be manually destroyed
+    pub unsafe fn pipeline_layout_as_hal<A: hal::Api>(
+        &self,
+        id: PipelineLayoutId,
+    ) -> Option<impl Deref<Target = A::PipelineLayout>> {
+        profiling::scope!("PipelineLayout::as_hal");
+
+        let layout = self.hub.pipeline_layouts.get(id);
+
+        SimpleResourceGuard::new(layout, move |layout| {
+            layout.raw().ok()?.as_any().downcast_ref()
+        })
+    }
+
+    /// # Safety
+    ///
+    /// - The raw shader module handle must not be manually destroyed
+    pub unsafe fn shader_module_as_hal<A: hal::Api>(
+        &self,
+        id: ShaderModuleId,
+    ) -> Option<impl Deref<Target = A::ShaderModule>> {
+        profiling::scope!("ShaderModule::as_hal");
+
+        let module = self.hub.shader_modules.get(id).get().ok()?;
+
+        SimpleResourceGuard::new(module, move |module| module.raw().as_any().downcast_ref())
     }
 
     /// # Safety

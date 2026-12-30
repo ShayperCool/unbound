@@ -1681,13 +1681,16 @@ pub fn precompile_project_shaders(
     let compiled_compute_kernels =
         compile_compute_files_parallel(&compute_files, &settings, &shared_cache);
 
-    let bundle = PrecompiledShaderBundle {
+    let mut bundle = PrecompiledShaderBundle {
         device: format!("{:?}", target.device),
         unity_version: project.version.to_string(),
         shaders: packed_entries,
         variants: compiled_variants,
         compute_kernels: compiled_compute_kernels,
     };
+    if target.target_name.eq_ignore_ascii_case("Android") {
+        bundle.populate_gles_pretranslated();
+    }
 
     let encoded = if target.target_name.eq_ignore_ascii_case("Standalone") {
         bundle.encode_compact()?

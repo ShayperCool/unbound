@@ -90,6 +90,7 @@ fn prepadded_material_block_and_single_pass_overrides_match_full_fill() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -440,6 +441,7 @@ fn override_dedup_and_instanced_sharing_and_templates_match_fill() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -672,6 +674,7 @@ fn huge_draw_batch_grows_uniform_slab_without_overflow_or_corruption() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -795,6 +798,7 @@ fn templated_binding_array_overrides_match_fill_for_shorter_and_non_array_overri
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -1042,6 +1046,7 @@ fn override_bits_prefilter_matches_fill_including_shadowing_buffer() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -1350,6 +1355,7 @@ fn gpu_instancing_layout_writes_matrices_lightmaps_terrain_and_custom_props() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
 
     let layout = GpuInstancingLayout::of(&program);
@@ -1546,6 +1552,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -1919,6 +1926,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms
@@ -2231,6 +2239,7 @@ fn gpu_instancing_layout_rejects_scalar_previous_matrix_and_accepts_instanced_ar
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
 
     let instanced = GpuInstancingLayout::of(&make(vec![o2w.clone(), prev_array]));
@@ -2283,6 +2292,7 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let plan: Vec<Source> = program
         .uniforms

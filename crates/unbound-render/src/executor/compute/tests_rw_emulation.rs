@@ -592,6 +592,7 @@ fn build_program_gpu_rejects_unsupported_rw_storage_texture_without_panic() {
         native_fragment_outputs: 1,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let mut placeholder = None;
     let err = crate::compiled::build_program_gpu(

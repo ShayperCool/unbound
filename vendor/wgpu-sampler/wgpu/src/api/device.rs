@@ -939,6 +939,103 @@ impl Device {
         work()
     }
 
+    /// Unbound: batch-precompiles and links a set of GLES/OpenGL graphics programs into the HAL
+    /// program cache, overlapping driver `glCompileShader` + `glLinkProgram` work across the
+    /// entire batch before synchronizing on `GL_LINK_STATUS`. No-op on non-GL backends.
+    pub fn precompile_gles_programs(&self, requests: &[GlesProgramPrecompile<'_>]) -> usize {
+        #[cfg(all(wgpu_core, gles))]
+        {
+            if requests.is_empty() {
+                return 0;
+            }
+            let Some(core_dev) = self.inner.as_core_opt() else {
+                return 0;
+            };
+            let Some(hal_dev) =
+                (unsafe { core_dev.context.device_as_hal::<hal::api::Gles>(core_dev) })
+            else {
+                return 0;
+            };
+
+            struct ResolvedEntry<'a> {
+                layout: Box<dyn Deref<Target = hal::gles::PipelineLayout> + 'a>,
+                vertex: Box<dyn Deref<Target = hal::gles::ShaderModule> + 'a>,
+                fragment: Option<Box<dyn Deref<Target = hal::gles::ShaderModule> + 'a>>,
+                vertex_entry: &'a str,
+                fragment_entry: Option<&'a str>,
+                label: Option<&'a str>,
+            }
+
+            let mut resolved = alloc::vec::Vec::with_capacity(requests.len());
+            for req in requests {
+                let Some(core_layout) = req.layout.inner.as_core_opt() else {
+                    continue;
+                };
+                let Some(core_vs) = req.vertex.inner.as_core_opt() else {
+                    continue;
+                };
+                let Some(hal_layout) = (unsafe {
+                    core_layout
+                        .context
+                        .pipeline_layout_as_hal::<hal::api::Gles>(core_layout)
+                }) else {
+                    continue;
+                };
+                let Some(hal_vs) = (unsafe {
+                    core_vs
+                        .context
+                        .shader_module_as_hal::<hal::api::Gles>(core_vs)
+                }) else {
+                    continue;
+                };
+                let hal_fs = if let Some(fs) = req.fragment {
+                    let Some(core_fs) = fs.inner.as_core_opt() else {
+                        continue;
+                    };
+                    let Some(guard) = (unsafe {
+                        core_fs
+                            .context
+                            .shader_module_as_hal::<hal::api::Gles>(core_fs)
+                    }) else {
+                        continue;
+                    };
+                    Some(Box::new(guard) as Box<dyn Deref<Target = hal::gles::ShaderModule> + '_>)
+                } else {
+                    None
+                };
+                resolved.push(ResolvedEntry {
+                    layout: Box::new(hal_layout),
+                    vertex: Box::new(hal_vs),
+                    fragment: hal_fs,
+                    vertex_entry: req.vertex_entry,
+                    fragment_entry: req.fragment_entry,
+                    label: req.label,
+                });
+            }
+
+            if resolved.is_empty() {
+                return 0;
+            }
+            let hal_reqs: alloc::vec::Vec<hal::gles::GlesProgramPrecompileRequest<'_>> = resolved
+                .iter()
+                .map(|e| hal::gles::GlesProgramPrecompileRequest {
+                    layout: e.layout.deref(),
+                    vertex_module: e.vertex.deref(),
+                    vertex_entry: e.vertex_entry,
+                    fragment_module: e.fragment.as_deref().map(Deref::deref),
+                    fragment_entry: e.fragment_entry,
+                    label: e.label,
+                })
+                .collect();
+            unsafe { hal_dev.precompile_graphics_programs(&hal_reqs) }
+        }
+        #[cfg(not(all(wgpu_core, gles)))]
+        {
+            let _ = requests;
+            0
+        }
+    }
+
     /// Unbound: directly blits a single-sampled 2D GLES/EGL texture onto `surface`'s default
     /// framebuffer and swaps buffers without allocating/blitting through the intermediate
     /// swapchain renderbuffer or taking an extra `pbuffer` `eglMakeCurrent` round-trip.
@@ -1321,6 +1418,23 @@ impl Drop for ErrorScopeGuard {
             drop(self.device.pop_error_scope(self.index));
         }
     }
+}
+
+/// Unbound: descriptor for one graphics program in [`Device::precompile_gles_programs`].
+#[derive(Clone, Copy, Debug)]
+pub struct GlesProgramPrecompile<'a> {
+    /// Pipeline layout describing all bind groups used by the program.
+    pub layout: &'a PipelineLayout,
+    /// Vertex shader module.
+    pub vertex: &'a ShaderModule,
+    /// Vertex stage entry-point name.
+    pub vertex_entry: &'a str,
+    /// Optional fragment shader module.
+    pub fragment: Option<&'a ShaderModule>,
+    /// Optional fragment stage entry-point name.
+    pub fragment_entry: Option<&'a str>,
+    /// Optional debug label attached to the linked GL program.
+    pub label: Option<&'a str>,
 }
 
 /// Unbound: outcome of [`Device::present_gles_texture`].

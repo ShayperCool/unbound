@@ -554,6 +554,7 @@ fn create_validation_module(
         module: alloc::borrow::Cow::Owned(module),
         info,
         debug_source: None,
+        source_hash: None,
     });
     let hal_desc = hal::ShaderModuleDescriptor {
         label: hal_label(

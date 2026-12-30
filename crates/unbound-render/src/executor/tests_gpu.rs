@@ -123,6 +123,7 @@ fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
         fragment_without_depth: None,
+        gles_pretranslated: None,
     };
     let pid = renderer
         .shaders
