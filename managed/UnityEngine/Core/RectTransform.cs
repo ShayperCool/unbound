@@ -24,6 +24,11 @@ namespace UnityEngine
         Rect m_LastRect;
         bool m_HasLastRect;
         bool m_SendChildDimensionsChange;
+        Rect m_CachedRect;
+        bool m_RectCacheValid;
+        RectTransform m_CachedRectParent;
+        int m_CachedRectParentVer;
+        internal int m_RectLayoutVer = 1;
 
         /// <summary>Set by a component that controls this rect (a root Canvas, a layout group).</summary>
         internal Object m_DrivenBy;
@@ -31,17 +36,65 @@ namespace UnityEngine
 
         public RectTransform() { }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void InvalidateRectCache()
+        {
+            m_RectCacheValid = false;
+            m_RectLayoutVer++;
+        }
+
         public Rect rect
         {
             get
             {
                 MainThreadCheck.Check("get_rect");
-                var anchorSpan = m_AnchorMax - m_AnchorMin;
-                var size = (anchorSpan.x == 0f && anchorSpan.y == 0f)
-                    ? m_SizeDelta
-                    : ParentSize() * anchorSpan + m_SizeDelta;
-                return new Rect(-m_Pivot.x * size.x, -m_Pivot.y * size.y, size.x, size.y);
+                return RectInternal();
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Rect RectInternal()
+        {
+            var parent = m_Parent as RectTransform;
+            if (m_RectCacheValid
+                && ReferenceEquals(m_CachedRectParent, parent)
+                && (ReferenceEquals(parent, null) || m_CachedRectParentVer == parent.m_RectLayoutVer))
+            {
+                return m_CachedRect;
+            }
+            return ComputeAndCacheRect(parent);
+        }
+
+        Rect ComputeAndCacheRect(RectTransform parent)
+        {
+            float spanX = m_AnchorMax.x - m_AnchorMin.x;
+            float spanY = m_AnchorMax.y - m_AnchorMin.y;
+            float sizeX, sizeY;
+            int parentVer = 0;
+            if (spanX == 0f && spanY == 0f)
+            {
+                sizeX = m_SizeDelta.x;
+                sizeY = m_SizeDelta.y;
+                if (!ReferenceEquals(parent, null)) parentVer = parent.m_RectLayoutVer;
+            }
+            else if (!ReferenceEquals(parent, null))
+            {
+                var pr = parent.RectInternal();
+                parentVer = parent.m_RectLayoutVer;
+                sizeX = pr.width * spanX + m_SizeDelta.x;
+                sizeY = pr.height * spanY + m_SizeDelta.y;
+            }
+            else
+            {
+                sizeX = m_SizeDelta.x;
+                sizeY = m_SizeDelta.y;
+            }
+            var r = new Rect(-m_Pivot.x * sizeX, -m_Pivot.y * sizeY, sizeX, sizeY);
+            m_CachedRect = r;
+            m_CachedRectParent = parent;
+            m_CachedRectParentVer = parentVer;
+            m_RectCacheValid = true;
+            return r;
         }
 
         public bool sendChildDimensionsChange
@@ -145,13 +198,13 @@ namespace UnityEngine
             set => m_DrivenProperties = value;
         }
 
-        Vector2 ParentSize() => m_Parent is RectTransform parentRect ? parentRect.rect.size : Vector2.zero;
+        Vector2 ParentSize() => m_Parent is RectTransform parentRect ? parentRect.RectInternal().size : Vector2.zero;
 
         /// <summary>Where anchoredPosition is measured from, in the parent's space.</summary>
         internal Vector2 AnchorReference()
         {
             if (!(m_Parent is RectTransform parentRect)) return Vector2.zero;
-            var r = parentRect.rect;
+            var r = parentRect.RectInternal();
             var anchor = new Vector2(
                 Mathf.LerpUnclamped(m_AnchorMin.x, m_AnchorMax.x, m_Pivot.x),
                 Mathf.LerpUnclamped(m_AnchorMin.y, m_AnchorMax.y, m_Pivot.y));
@@ -249,6 +302,7 @@ namespace UnityEngine
         /// <summary>The rect may have changed: move dependents and tell the scripts whose rect did.</summary>
         internal void DimensionsChanged(bool layoutChanged = true)
         {
+            InvalidateRectCache();
             SyncJobs();
             MarkChanged(layoutChanged, deferDirty: false);
         }
@@ -316,6 +370,7 @@ namespace UnityEngine
 
         internal override void OnHierarchyChanged()
         {
+            InvalidateRectCache();
             NotifyOwningCanvasRectChanged();
             CanvasSystem.NotifyTransformHierarchyChanged(this);
             NotifyIfRectChanged();
@@ -323,7 +378,7 @@ namespace UnityEngine
 
         void NotifyIfRectChanged()
         {
-            var r = rect;
+            var r = RectInternal();
             if (m_HasLastRect && r == m_LastRect) return;
             bool first = !m_HasLastRect;
             m_LastRect = r;
@@ -334,6 +389,7 @@ namespace UnityEngine
 
         internal override void KeepWorldPose(Vector3 worldPosition, Quaternion worldRotation, Vector3 worldScale, Transform newParent)
         {
+            InvalidateRectCache();
             if (m_HasLastRect)
             {
                 var nextSizeDelta = m_LastRect.size - ParentSize() * (m_AnchorMax - m_AnchorMin);
@@ -358,6 +414,7 @@ namespace UnityEngine
             m_SizeDelta = s.m_SizeDelta;
             m_Pivot = s.m_Pivot;
             m_LocalPosition = s.m_LocalPosition;
+            InvalidateRectCache();
             MarkAttachedRectHeaderDirty();
         }
 
@@ -369,6 +426,7 @@ namespace UnityEngine
             m_AnchoredPosition = body.Vector2("m_AnchoredPosition");
             m_SizeDelta = body.Vector2("m_SizeDelta");
             m_Pivot = body.Get("m_Pivot") != null ? body.Vector2("m_Pivot") : new Vector2(0.5f, 0.5f);
+            InvalidateRectCache();
             InitializePoseSnapshot();
             MarkAttachedRectHeaderDirty();
         }

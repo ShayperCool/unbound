@@ -20,6 +20,8 @@ namespace Unbound.Runtime
     {
         internal Action<MonoBehaviour> Awake, OnEnable, Update, LateUpdate, FixedUpdate, OnDisable, OnDestroy;
         internal Action<MonoBehaviour> OnApplicationQuit, OnGUI, OnValidate, Reset, OnPreCull, OnPreRender, OnPostRender, OnRenderObject;
+        internal Action<MonoBehaviour> OnRectTransformDimensionsChange, OnChildRectTransformDimensionsChange;
+        internal Action<MonoBehaviour> OnCanvasHierarchyChanged, OnBeforeTransformParentChanged, OnTransformParentChanged, OnTransformChildrenChanged, OnCanvasGroupChanged;
         internal Action<MonoBehaviour, RenderTexture, RenderTexture> OnRenderImage;
         /// <summary>OnRenderImage carries [ImageEffectOpaque]: it runs before transparent objects.</summary>
         internal bool OpaqueImageEffect;
@@ -32,6 +34,7 @@ namespace Unbound.Runtime
         internal bool RunsInEditMode;
 
         static readonly ConcurrentDictionary<Type, ScriptMessages> s_Cache = new ConcurrentDictionary<Type, ScriptMessages>();
+        internal static int s_CacheEpoch = 1;
 
         /// <summary>Execution orders from the project's script .meta files (MonoImporter executionOrder).</summary>
         internal static readonly ConcurrentDictionary<Type, int> ExecutionOrders = new ConcurrentDictionary<Type, int>();
@@ -42,6 +45,7 @@ namespace Unbound.Runtime
         {
             s_Cache.Clear();
             s_OnValidate.Clear();
+            s_CacheEpoch++;
         }
 
         static readonly ConcurrentDictionary<Type, System.Reflection.MethodInfo> s_OnValidate = new ConcurrentDictionary<Type, System.Reflection.MethodInfo>();
@@ -126,6 +130,8 @@ namespace Unbound.Runtime
             MethodInfo onPostRender = null, onRenderObject = null, onDrawGizmos = null;
             MethodInfo onDrawGizmosSelected = null, onBecameVisible = null, onBecameInvisible = null;
             MethodInfo onWillRenderObject = null, onApplicationPause = null, onApplicationFocus = null;
+            MethodInfo onRectDims = null, onChildRectDims = null, onCanvasHier = null;
+            MethodInfo onBeforeParent = null, onParent = null, onChildren = null, onCanvasGroup = null;
             MethodInfo image = null, start = null;
             bool hasParticleUpdateNoParams = false;
             bool hasParticleUpdateWithParams = false;
@@ -204,6 +210,27 @@ namespace Unbound.Runtime
                         case "Start":
                             if (start == null && method.GetParameters().Length == 0) start = method;
                             break;
+                        case "OnRectTransformDimensionsChange":
+                            if (onRectDims == null && method.GetParameters().Length == 0) onRectDims = method;
+                            break;
+                        case "OnChildRectTransformDimensionsChange":
+                            if (onChildRectDims == null && method.GetParameters().Length == 0) onChildRectDims = method;
+                            break;
+                        case "OnCanvasHierarchyChanged":
+                            if (onCanvasHier == null && method.GetParameters().Length == 0) onCanvasHier = method;
+                            break;
+                        case "OnBeforeTransformParentChanged":
+                            if (onBeforeParent == null && method.GetParameters().Length == 0) onBeforeParent = method;
+                            break;
+                        case "OnTransformParentChanged":
+                            if (onParent == null && method.GetParameters().Length == 0) onParent = method;
+                            break;
+                        case "OnTransformChildrenChanged":
+                            if (onChildren == null && method.GetParameters().Length == 0) onChildren = method;
+                            break;
+                        case "OnCanvasGroupChanged":
+                            if (onCanvasGroup == null && method.GetParameters().Length == 0) onCanvasGroup = method;
+                            break;
                         case "OnApplicationPause":
                             if (onApplicationPause == null)
                             {
@@ -254,6 +281,13 @@ namespace Unbound.Runtime
             if (onBecameVisible != null) m.OnBecameVisible = Compile<Action<MonoBehaviour>>(onBecameVisible, typeof(void));
             if (onBecameInvisible != null) m.OnBecameInvisible = Compile<Action<MonoBehaviour>>(onBecameInvisible, typeof(void));
             if (onWillRenderObject != null) m.OnWillRenderObject = Compile<Action<MonoBehaviour>>(onWillRenderObject, typeof(void));
+            if (onRectDims != null) m.OnRectTransformDimensionsChange = Compile<Action<MonoBehaviour>>(onRectDims, typeof(void));
+            if (onChildRectDims != null) m.OnChildRectTransformDimensionsChange = Compile<Action<MonoBehaviour>>(onChildRectDims, typeof(void));
+            if (onCanvasHier != null) m.OnCanvasHierarchyChanged = Compile<Action<MonoBehaviour>>(onCanvasHier, typeof(void));
+            if (onBeforeParent != null) m.OnBeforeTransformParentChanged = Compile<Action<MonoBehaviour>>(onBeforeParent, typeof(void));
+            if (onParent != null) m.OnTransformParentChanged = Compile<Action<MonoBehaviour>>(onParent, typeof(void));
+            if (onChildren != null) m.OnTransformChildrenChanged = Compile<Action<MonoBehaviour>>(onChildren, typeof(void));
+            if (onCanvasGroup != null) m.OnCanvasGroupChanged = Compile<Action<MonoBehaviour>>(onCanvasGroup, typeof(void));
             if (onApplicationPause != null) m.OnApplicationPause = Compile<Action<MonoBehaviour, bool>>(onApplicationPause, typeof(void), typeof(bool));
             if (image != null)
             {
@@ -612,30 +646,43 @@ namespace Unbound.Runtime
             for (int i = 0; i < components.Count; i++)
             {
                 if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
-                var call = s_Fast.GetOrAdd((mb.GetType(), methodName), key =>
+                Action<MonoBehaviour> call = methodName switch
                 {
-                    var method = ScriptMessages.Find(key.Item1, key.Item2, Type.EmptyTypes);
-                    if (method == null) return null;
-                    if (!RuntimeFeature.IsDynamicCodeSupported)
-                    {
-                        return b =>
-                        {
-                            try { method.Invoke(b, null); }
-                            catch (TargetInvocationException e) when (e.InnerException != null)
-                            {
-                                ExceptionDispatchInfo.Capture(e.InnerException).Throw();
-                            }
-                        };
-                    }
-                    var target = System.Linq.Expressions.Expression.Parameter(typeof(MonoBehaviour));
-                    var body = System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Convert(target, method.DeclaringType), method);
-                    return System.Linq.Expressions.Expression.Lambda<Action<MonoBehaviour>>(body, target).Compile();
-                });
+                    "OnRectTransformDimensionsChange" => mb.CachedMessages.OnRectTransformDimensionsChange,
+                    "OnChildRectTransformDimensionsChange" => mb.CachedMessages.OnChildRectTransformDimensionsChange,
+                    "OnCanvasHierarchyChanged" => mb.CachedMessages.OnCanvasHierarchyChanged,
+                    "OnBeforeTransformParentChanged" => mb.CachedMessages.OnBeforeTransformParentChanged,
+                    "OnTransformParentChanged" => mb.CachedMessages.OnTransformParentChanged,
+                    "OnTransformChildrenChanged" => mb.CachedMessages.OnTransformChildrenChanged,
+                    "OnCanvasGroupChanged" => mb.CachedMessages.OnCanvasGroupChanged,
+                    _ => ResolveFastFallback(mb.GetType(), methodName),
+                };
                 if (call == null) continue;
                 try { call(mb); }
                 catch (Exception e) { Debug.LogException(e, mb); }
             }
         }
+
+        static Action<MonoBehaviour> ResolveFastFallback(Type type, string methodName) =>
+            s_Fast.GetOrAdd((type, methodName), key =>
+            {
+                var method = ScriptMessages.Find(key.Item1, key.Item2, Type.EmptyTypes);
+                if (method == null) return null;
+                if (!RuntimeFeature.IsDynamicCodeSupported)
+                {
+                    return b =>
+                    {
+                        try { method.Invoke(b, null); }
+                        catch (TargetInvocationException e) when (e.InnerException != null)
+                        {
+                            ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+                        }
+                    };
+                }
+                var target = System.Linq.Expressions.Expression.Parameter(typeof(MonoBehaviour));
+                var body = System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Convert(target, method.DeclaringType), method);
+                return System.Linq.Expressions.Expression.Lambda<Action<MonoBehaviour>>(body, target).Compile();
+            });
 
         /// <summary>Sends a parameterless message to every component of a hierarchy.</summary>
         /// <summary>OnCanvasHierarchyChanged to a canvas's object and everything below it, as the

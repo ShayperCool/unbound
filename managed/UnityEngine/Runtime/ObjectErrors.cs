@@ -62,7 +62,7 @@ namespace Unbound.Runtime
         internal static Exception ComponentQueryType(Type type)
         {
             if (type == null) return new ArgumentException(TypeCannotBeNull);
-            if (typeof(Component).IsAssignableFrom(type) || type.IsInterface) return null;
+            if (type.IsInterface || typeof(Component).IsAssignableFrom(type)) return null;
             return new ArgumentException($"GetComponent requires that the requested component '{type.Name}' derives from MonoBehaviour or Component or is an interface.");
         }
 

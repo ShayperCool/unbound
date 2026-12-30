@@ -1051,6 +1051,22 @@ namespace UnityEngine
                 using (ObjectRegistry.AsAssets())
                     m_Own = new Mesh { name = "CanvasRenderer", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
             }
+            else if (m_Own.HasIdenticalCanvasGeometry(mesh))
+            {
+                bool wasNull = ReferenceEquals(m_Mesh, null);
+                m_Mesh = m_Own;
+                m_LastSourceInstanceId = mesh.m_InstanceID;
+                m_LastSourceContentVer = mesh.m_ContentVersion;
+                m_LastSourceBoundsVer = mesh.m_BoundsVersion;
+                m_LastOwnContentVer = m_Own.m_ContentVersion;
+                m_LastOwnBoundsVer = m_Own.m_BoundsVersion;
+                if (wasNull)
+                {
+                    m_MeshVersion++;
+                    MarkRendererVisualDirty();
+                }
+                return;
+            }
             // The renderer's own retained copy, refilled in place.
             m_Own.CopyGeometryFrom(mesh, reuseArrays: true);
             m_Mesh = m_Own;
@@ -1076,6 +1092,7 @@ namespace UnityEngine
             if (m_Own != null) DestroyImmediate(m_Own, true);
             if (m_PreparedMesh != null) DestroyImmediate(m_PreparedMesh, true);
             m_PreparedMesh = null;
+            m_PreparedSourceMesh = null;
             m_PreparedRootTransform = null;
             m_PreparedHasTransformKey = false;
             m_PreparedHasLocalToWorld = false;
@@ -1113,11 +1130,6 @@ namespace UnityEngine
                 m_AlphaTexture = null;
             }
             m_MaterialCount = 0;
-            m_PreparedRootTransform = null;
-            m_PreparedHasTransformKey = false;
-            m_PreparedHasLocalToWorld = false;
-            m_CachedCanvasMatSource = null;
-            m_CachedCanvasMatResult = null;
             ClearCachedAlphaTextures();
             MarkRendererVisualDirty();
             m_OwningCanvas = null;
@@ -1155,19 +1167,66 @@ namespace UnityEngine
 
         static void SplitUIVertexStreamsCore(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
         {
-            positions.Clear(); colors.Clear(); uv0S.Clear(); uv1S.Clear(); uv2S?.Clear(); uv3S?.Clear(); normals.Clear(); tangents.Clear(); indices?.Clear();
             int count = verts.Count;
-            for (int i = 0; i < count; i++)
+            CollectionsMarshal.SetCount(positions, count);
+            CollectionsMarshal.SetCount(colors, count);
+            CollectionsMarshal.SetCount(uv0S, count);
+            CollectionsMarshal.SetCount(uv1S, count);
+            if (uv2S != null) CollectionsMarshal.SetCount(uv2S, count);
+            if (uv3S != null) CollectionsMarshal.SetCount(uv3S, count);
+            CollectionsMarshal.SetCount(normals, count);
+            CollectionsMarshal.SetCount(tangents, count);
+
+            var vSpan = CollectionsMarshal.AsSpan(verts);
+            var pSpan = CollectionsMarshal.AsSpan(positions);
+            var cSpan = CollectionsMarshal.AsSpan(colors);
+            var u0Span = CollectionsMarshal.AsSpan(uv0S);
+            var u1Span = CollectionsMarshal.AsSpan(uv1S);
+            var nSpan = CollectionsMarshal.AsSpan(normals);
+            var tSpan = CollectionsMarshal.AsSpan(tangents);
+
+            if (uv2S != null && uv3S != null)
             {
-                var v = verts[i];
-                positions.Add(v.position); colors.Add(v.color); uv0S.Add(v.uv0); uv1S.Add(v.uv1);
-                uv2S?.Add(v.uv2); uv3S?.Add(v.uv3);
-                normals.Add(v.normal); tangents.Add(v.tangent);
+                var u2Span = CollectionsMarshal.AsSpan(uv2S);
+                var u3Span = CollectionsMarshal.AsSpan(uv3S);
+                for (int i = 0; i < count; i++)
+                {
+                    ref readonly var v = ref vSpan[i];
+                    pSpan[i] = v.position;
+                    cSpan[i] = v.color;
+                    u0Span[i] = v.uv0;
+                    u1Span[i] = v.uv1;
+                    u2Span[i] = v.uv2;
+                    u3Span[i] = v.uv3;
+                    nSpan[i] = v.normal;
+                    tSpan[i] = v.tangent;
+                }
+            }
+            else
+            {
+                var u2Span = uv2S != null ? CollectionsMarshal.AsSpan(uv2S) : default;
+                var u3Span = uv3S != null ? CollectionsMarshal.AsSpan(uv3S) : default;
+                for (int i = 0; i < count; i++)
+                {
+                    ref readonly var v = ref vSpan[i];
+                    pSpan[i] = v.position;
+                    cSpan[i] = v.color;
+                    u0Span[i] = v.uv0;
+                    u1Span[i] = v.uv1;
+                    if (!u2Span.IsEmpty) u2Span[i] = v.uv2;
+                    if (!u3Span.IsEmpty) u3Span[i] = v.uv3;
+                    nSpan[i] = v.normal;
+                    tSpan[i] = v.tangent;
+                }
             }
             // The stream is a triangle list: each vertex once, in order (measured, 6000.0). Text
             // with an Outline or Shadow comes back through here (VertexHelper.AddUIVertexTriangleStream).
             if (indices != null)
-                for (int i = 0; i < count; i++) indices.Add(i);
+            {
+                CollectionsMarshal.SetCount(indices, count);
+                var iSpan = CollectionsMarshal.AsSpan(indices);
+                for (int i = 0; i < count; i++) iSpan[i] = i;
+            }
         }
 
         public static void SplitUIVertexStreams(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
@@ -1178,17 +1237,57 @@ namespace UnityEngine
 
         static void CreateUIVertexStreamCore(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
         {
-            verts.Clear();
             int count = indices.Count;
-            for (int idx = 0; idx < count; idx++)
+            CollectionsMarshal.SetCount(verts, count);
+            if (count == 0) return;
+
+            var vSpan = CollectionsMarshal.AsSpan(verts);
+            var idxSpan = CollectionsMarshal.AsSpan(indices);
+            var pSpan = CollectionsMarshal.AsSpan(positions);
+            var cSpan = CollectionsMarshal.AsSpan(colors);
+            var u0Span = CollectionsMarshal.AsSpan(uv0S);
+            var u1Span = CollectionsMarshal.AsSpan(uv1S);
+            var u2Span = uv2S != null ? CollectionsMarshal.AsSpan(uv2S) : ReadOnlySpan<Vector4>.Empty;
+            var u3Span = uv3S != null ? CollectionsMarshal.AsSpan(uv3S) : ReadOnlySpan<Vector4>.Empty;
+            var nSpan = CollectionsMarshal.AsSpan(normals);
+            var tSpan = CollectionsMarshal.AsSpan(tangents);
+
+            int pLen = pSpan.Length;
+            bool allFull = u1Span.Length >= pLen && u2Span.Length >= pLen && u3Span.Length >= pLen
+                && nSpan.Length >= pLen && tSpan.Length >= pLen;
+            if (allFull)
             {
-                int i = indices[idx];
-                verts.Add(new UIVertex
+                for (int idx = 0; idx < count; idx++)
                 {
-                    position = positions[i], color = colors[i], uv0 = uv0S[i], uv1 = i < uv1S.Count ? uv1S[i] : default,
-                    uv2 = uv2S != null && i < uv2S.Count ? uv2S[i] : default, uv3 = uv3S != null && i < uv3S.Count ? uv3S[i] : default,
-                    normal = i < normals.Count ? normals[i] : Vector3.back, tangent = i < tangents.Count ? tangents[i] : new Vector4(1, 0, 0, -1),
-                });
+                    int i = idxSpan[idx];
+                    ref var dst = ref vSpan[idx];
+                    dst.position = pSpan[i];
+                    dst.color = cSpan[i];
+                    dst.uv0 = u0Span[i];
+                    dst.uv1 = u1Span[i];
+                    dst.uv2 = u2Span[i];
+                    dst.uv3 = u3Span[i];
+                    dst.normal = nSpan[i];
+                    dst.tangent = tSpan[i];
+                }
+            }
+            else
+            {
+                var defNormal = Vector3.back;
+                var defTangent = new Vector4(1, 0, 0, -1);
+                for (int idx = 0; idx < count; idx++)
+                {
+                    int i = idxSpan[idx];
+                    ref var dst = ref vSpan[idx];
+                    dst.position = pSpan[i];
+                    dst.color = cSpan[i];
+                    dst.uv0 = u0Span[i];
+                    dst.uv1 = (uint)i < (uint)u1Span.Length ? u1Span[i] : default;
+                    dst.uv2 = (uint)i < (uint)u2Span.Length ? u2Span[i] : default;
+                    dst.uv3 = (uint)i < (uint)u3Span.Length ? u3Span[i] : default;
+                    dst.normal = (uint)i < (uint)nSpan.Length ? nSpan[i] : defNormal;
+                    dst.tangent = (uint)i < (uint)tSpan.Length ? tSpan[i] : defTangent;
+                }
             }
         }
 

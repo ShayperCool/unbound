@@ -690,10 +690,12 @@ namespace UnityEngine
             return FindComponent<T>();
         }
 
-        static class ComponentLookupCache<T>
+        internal static class ComponentLookupCache<T>
         {
             internal static readonly bool CanMatchTransform =
                 typeof(T).IsInterface || typeof(T).IsAssignableFrom(typeof(RectTransform));
+            internal static readonly bool CanMatchCanvasRenderer =
+                typeof(T).IsAssignableFrom(typeof(CanvasRenderer));
         }
 
         /// <summary>The engine's own lookup: the first live component of the type, without the
@@ -702,6 +704,11 @@ namespace UnityEngine
         {
             if (type == null) return null;
             EnsurePrefabHydrated();
+            if (type == typeof(Canvas))
+            {
+                var canvas = m_Canvas;
+                return canvas != null && !canvas.m_Destroyed ? canvas : null;
+            }
             if (type == typeof(Transform))
             {
                 var tr = m_Transform;
@@ -713,6 +720,18 @@ namespace UnityEngine
                 return tr is RectTransform rt && !rt.m_Destroyed ? rt : null;
             }
             var comps = CollectionsMarshal.AsSpan(m_Components);
+            if (type.IsInterface)
+            {
+                bool skipTransform = type != typeof(System.Collections.IEnumerable);
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    var c = comps[i];
+                    if (c.m_Destroyed || c is CanvasRenderer || (skipTransform && c is Transform)) continue;
+                    if (type.IsInstanceOfType(c))
+                        return c;
+                }
+                return null;
+            }
             for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];

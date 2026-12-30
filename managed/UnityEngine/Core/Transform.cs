@@ -1195,6 +1195,7 @@ namespace UnityEngine
         void MarkParentChangedRectSubtreeCore(bool poseChanged, TransformHierarchyHeader* dirtyHeader)
         {
             var h = m_Header;
+            if (this is RectTransform selfRt) selfRt.InvalidateRectCache();
             if (h != null)
             {
                 if (this is RectTransform) SyncRectLocalPositionToHeader();
@@ -1225,6 +1226,7 @@ namespace UnityEngine
 
         void MarkParentChangedDetached(bool poseChanged)
         {
+            if (this is RectTransform selfRt) selfRt.InvalidateRectCache();
             if (poseChanged) m_DetachedPoseVersion++;
             m_DetachedHasChanged = true;
             m_DetachedVersion++;

@@ -424,24 +424,103 @@ namespace Unbound.Runtime
             return true;
         }
 
+        /// <summary>Returns the lowest transform on the ancestor chain of <paramref name="go"/>
+        /// whose ancestors are all active (so every non-destroyed node from the returned transform
+        /// up to the root passes <see cref="Counts"/>). Runs in a single O(depth) pass instead of
+        /// re-walking to the root at every ancestor.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Transform FirstActiveInParentChain(GameObject go)
+        {
+            var start = go.m_Transform;
+            if (start == null) return null;
+            Transform highestBlocked = null;
+            if (!go.m_IsPrefabAsset)
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    var g = t.m_GameObject;
+                    if (!g.m_IsActive || g.m_AwaitingSceneAwake)
+                        highestBlocked = t;
+                }
+            }
+            else
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    if (!t.m_GameObject.m_IsActive)
+                        highestBlocked = t;
+                }
+            }
+            return highestBlocked == null ? start : highestBlocked.m_Parent;
+        }
+
         internal static void OnSelf(GameObject go, Type type, List<Component> results)
         {
+            if (type == typeof(Canvas))
+            {
+                var canvas = go.m_Canvas;
+                if (canvas != null && !canvas.m_Destroyed) results.Add(canvas);
+                return;
+            }
+            if (type == typeof(Transform))
+            {
+                var tr = go.m_Transform;
+                if (tr != null && !tr.m_Destroyed) results.Add(tr);
+                return;
+            }
+            if (type == typeof(RectTransform))
+            {
+                if (go.m_Transform is RectTransform rt && !rt.m_Destroyed) results.Add(rt);
+                return;
+            }
             var comps = CollectionsMarshal.AsSpan(go.m_Components);
+            if (type.IsInterface)
+            {
+                bool skipTransform = type != typeof(System.Collections.IEnumerable);
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    var c = comps[i];
+                    if (c.m_Destroyed || c is CanvasRenderer || (skipTransform && c is Transform)) continue;
+                    if (type.IsInstanceOfType(c))
+                        results.Add(c);
+                }
+                return;
+            }
             for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
-                if (!c.m_Destroyed && type.IsInstanceOfType(c))
+                if (!c.m_Destroyed && (c.GetType() == type || type.IsInstanceOfType(c)))
                     results.Add(c);
             }
         }
 
         internal static void OnSelf<T>(GameObject go, List<T> results)
         {
+            if (typeof(T) == typeof(Canvas))
+            {
+                var canvas = go.m_Canvas;
+                if (canvas != null && !canvas.m_Destroyed) results.Add((T)(object)canvas);
+                return;
+            }
+            if (typeof(T) == typeof(Transform))
+            {
+                var tr = go.m_Transform;
+                if (tr != null && !tr.m_Destroyed) results.Add((T)(object)tr);
+                return;
+            }
+            if (typeof(T) == typeof(RectTransform))
+            {
+                if (go.m_Transform is RectTransform rt && !rt.m_Destroyed) results.Add((T)(object)rt);
+                return;
+            }
             var comps = CollectionsMarshal.AsSpan(go.m_Components);
-            for (int i = 0; i < comps.Length; i++)
+            int start = !GameObject.ComponentLookupCache<T>.CanMatchTransform && comps.Length > 0 && ReferenceEquals(comps[0], go.m_Transform) ? 1 : 0;
+            for (int i = start; i < comps.Length; i++)
             {
                 var c = comps[i];
-                if (!c.m_Destroyed && c is T typed)
+                if (c.m_Destroyed) continue;
+                if (!GameObject.ComponentLookupCache<T>.CanMatchCanvasRenderer && c is CanvasRenderer) continue;
+                if (c is T typed)
                     results.Add(typed);
             }
         }
@@ -515,15 +594,31 @@ namespace Unbound.Runtime
 
         internal static Component InParent(GameObject go, Type type, bool includeInactive)
         {
-            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            var start = includeInactive ? go.m_Transform : FirstActiveInParentChain(go);
+            if (type == typeof(Canvas))
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    var g = t.m_GameObject;
+                    if (!includeInactive && g.m_Destroyed) continue;
+                    var canvas = g.m_Canvas;
+                    if (canvas != null && !canvas.m_Destroyed) return canvas;
+                }
+                return null;
+            }
+            bool isInterface = type.IsInterface;
+            bool skipTransform = isInterface && type != typeof(System.Collections.IEnumerable);
+            for (var t = start; t != null; t = t.m_Parent)
             {
                 var g = t.m_GameObject;
-                if (!includeInactive && !Counts(g)) continue;
+                if (!includeInactive && g.m_Destroyed) continue;
                 var comps = CollectionsMarshal.AsSpan(g.m_Components);
                 for (int i = 0; i < comps.Length; i++)
                 {
                     var c = comps[i];
-                    if (!c.m_Destroyed && type.IsInstanceOfType(c))
+                    if (c.m_Destroyed) continue;
+                    if (isInterface && (c is CanvasRenderer || (skipTransform && c is Transform))) continue;
+                    if (type.IsInstanceOfType(c))
                         return c;
                 }
             }
@@ -532,10 +627,22 @@ namespace Unbound.Runtime
 
         internal static T InParent<T>(GameObject go, bool includeInactive)
         {
-            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            var start = includeInactive ? go.m_Transform : FirstActiveInParentChain(go);
+            if (typeof(T) == typeof(Canvas))
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    var g = t.m_GameObject;
+                    if (!includeInactive && g.m_Destroyed) continue;
+                    var canvas = g.m_Canvas;
+                    if (canvas != null && !canvas.m_Destroyed) return (T)(object)canvas;
+                }
+                return default;
+            }
+            for (var t = start; t != null; t = t.m_Parent)
             {
                 var g = t.m_GameObject;
-                if (!includeInactive && !Counts(g)) continue;
+                if (!includeInactive && g.m_Destroyed) continue;
                 var comps = CollectionsMarshal.AsSpan(g.m_Components);
                 for (int i = 0; i < comps.Length; i++)
                 {
@@ -549,20 +656,44 @@ namespace Unbound.Runtime
 
         internal static void AllInParent(GameObject go, Type type, bool includeInactive, List<Component> results)
         {
-            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            var start = includeInactive ? go.m_Transform : FirstActiveInParentChain(go);
+            if (type == typeof(Canvas))
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    var g = t.m_GameObject;
+                    if (!includeInactive && g.m_Destroyed) continue;
+                    var canvas = g.m_Canvas;
+                    if (canvas != null && !canvas.m_Destroyed) results.Add(canvas);
+                }
+                return;
+            }
+            for (var t = start; t != null; t = t.m_Parent)
             {
                 var g = t.m_GameObject;
-                if (!includeInactive && !Counts(g)) continue;
+                if (!includeInactive && g.m_Destroyed) continue;
                 OnSelf(g, type, results);
             }
         }
 
         internal static void AllInParent<T>(GameObject go, bool includeInactive, List<T> results)
         {
-            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            var start = includeInactive ? go.m_Transform : FirstActiveInParentChain(go);
+            if (typeof(T) == typeof(Canvas))
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    var g = t.m_GameObject;
+                    if (!includeInactive && g.m_Destroyed) continue;
+                    var canvas = g.m_Canvas;
+                    if (canvas != null && !canvas.m_Destroyed) results.Add((T)(object)canvas);
+                }
+                return;
+            }
+            for (var t = start; t != null; t = t.m_Parent)
             {
                 var g = t.m_GameObject;
-                if (!includeInactive && !Counts(g)) continue;
+                if (!includeInactive && g.m_Destroyed) continue;
                 OnSelf(g, results);
             }
         }

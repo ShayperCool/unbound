@@ -32,7 +32,24 @@ namespace UnityEngine
         internal long m_LifecycleSeq;
         internal CoroutineState m_CoroutinesHead;
         internal Invokes.Entry m_InvokesHead;
+        ScriptMessages m_CachedMessages;
+        int m_CachedMessagesEpoch;
         static ConditionalWeakTable<MonoBehaviour, CancellationTokenSource> s_DestroyTokens;
+
+        internal ScriptMessages CachedMessages
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                var cached = m_CachedMessages;
+                int epoch = ScriptMessages.s_CacheEpoch;
+                if (cached != null && m_CachedMessagesEpoch == epoch) return cached;
+                cached = ScriptMessages.For(GetType());
+                m_CachedMessages = cached;
+                m_CachedMessagesEpoch = epoch;
+                return cached;
+            }
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         bool GetMbFlag(uint mask) => (m_MbFlags & mask) != 0;

@@ -24,8 +24,9 @@ namespace UnityEngine
         }
 
         Mesh m_PreparedMesh;
+        Mesh m_PreparedSourceMesh;
         internal int m_MeshVersion;
-        int m_PreparedVersion = -1, m_TransparentVersion = -1;
+        int m_TransparentVersion = -1;
         int m_PreparedMeshContentVer = -1, m_TransparentMeshContentVer = -1;
         bool m_MeshAllTransparent;
         Color m_PreparedTint;
@@ -96,10 +97,11 @@ namespace UnityEngine
             long hierarchyRev,
             bool rootIsIdentity)
         {
-            int contentVer = m_Mesh.m_ContentVersion;
+            var srcMesh = m_Mesh;
+            int contentVer = srcMesh.m_ContentVersion;
             int selfVer = self.m_Version;
             bool sameTransformKey = m_PreparedMesh != null
-                && m_PreparedVersion == m_MeshVersion
+                && ReferenceEquals(m_PreparedSourceMesh, srcMesh)
                 && m_PreparedMeshContentVer == contentVer
                 && m_PreparedHasTransformKey
                 && ReferenceEquals(m_PreparedRootTransform, rootTransform)
@@ -139,10 +141,11 @@ namespace UnityEngine
             bool rootIsIdentity,
             out Matrix4x4 localToWorld)
         {
-            int contentVer = m_Mesh.m_ContentVersion;
+            var srcMesh = m_Mesh;
+            int contentVer = srcMesh.m_ContentVersion;
             int selfVer = self.m_Version;
             bool sameTransformKey = m_PreparedMesh != null
-                && m_PreparedVersion == m_MeshVersion
+                && ReferenceEquals(m_PreparedSourceMesh, srcMesh)
                 && m_PreparedMeshContentVer == contentVer
                 && m_PreparedHasTransformKey
                 && m_PreparedHasLocalToWorld
@@ -177,7 +180,7 @@ namespace UnityEngine
             if (srcMesh.m_DeferredModel) srcMesh.EnsureModelLoaded();
             int contentVer = srcMesh.m_ContentVersion;
             bool meshChanged = m_PreparedMesh == null
-                || m_PreparedVersion != m_MeshVersion
+                || !ReferenceEquals(m_PreparedSourceMesh, srcMesh)
                 || m_PreparedMeshContentVer != contentVer;
             bool transformChanged = meshChanged || (!transformGuaranteedSame && !m_PreparedCanvasFromRenderer.Equals(canvasFromRenderer));
             bool colorInputsChanged = meshChanged || !m_PreparedTint.Equals(tint) || m_PreparedLinear != convertToLinear;
@@ -192,15 +195,13 @@ namespace UnityEngine
             var srcVerts = srcMesh.m_Vertices;
             int count = srcVerts.Length;
 
-            // Preserve prepared.m_Colors across CopyGeometryFrom when the source mesh carries no
-            // color channel; otherwise CopyGeometryFrom overwrites m_Colors with null and forces a
-            // fresh Color32[count] allocation on every SetMesh.
+            // Preserve prepared.m_Colors across CopyGeometryForCanvasPrepare so the color pass
+            // reuses the existing Color32[] buffer when vertex count matches.
             Color32[] savedPreparedColors = null;
             if (meshChanged)
             {
-                if (srcMesh.m_Colors == null || srcMesh.m_Colors.Length == 0)
-                    savedPreparedColors = prepared.m_Colors;
-                prepared.CopyGeometryFrom(srcMesh, reuseArrays: true);
+                savedPreparedColors = prepared.m_Colors;
+                prepared.CopyGeometryForCanvasPrepare(srcMesh);
             }
 
             if (transformChanged)
@@ -250,7 +251,7 @@ namespace UnityEngine
                 m_PreparedCanvasFromRenderer = canvasFromRenderer;
             }
 
-            m_PreparedVersion = m_MeshVersion;
+            m_PreparedSourceMesh = srcMesh;
             m_PreparedMeshContentVer = contentVer;
             if (!colorInputsChanged)
                 return prepared;

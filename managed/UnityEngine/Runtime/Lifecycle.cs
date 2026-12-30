@@ -567,10 +567,17 @@ namespace Unbound.Runtime
             var go = t.m_GameObject;
             // The root is the object whose state changed; below it, inactive objects stay asleep.
             if (go.m_Destroyed || (!go.m_IsActive && !includeRoot)) return;
-            foreach (var c in go.m_Components)
+            var comps = go.m_Components;
+            int compCount = comps.Count;
+            for (int i = 0; i < compCount; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed) into.Add(c);
-            foreach (var child in t.m_Children)
-                CollectActive(child, into, includeRoot: false);
+            }
+            var children = t.m_Children;
+            int childCount = children.Count;
+            for (int i = 0; i < childCount; i++)
+                CollectActive(children[i], into, includeRoot: false);
         }
 
         /// <summary>The components <see cref="CollectActive"/> finds, in hierarchy post-order (also the
@@ -579,10 +586,17 @@ namespace Unbound.Runtime
         {
             var go = t.m_GameObject;
             if (go.m_Destroyed || (!go.m_IsActive && !includeRoot)) return;
-            foreach (var child in t.m_Children)
-                CollectActivePostOrder(child, into, includeRoot: false);
-            foreach (var c in go.m_Components)
+            var children = t.m_Children;
+            int childCount = children.Count;
+            for (int i = 0; i < childCount; i++)
+                CollectActivePostOrder(children[i], into, includeRoot: false);
+            var comps = go.m_Components;
+            int compCount = comps.Count;
+            for (int i = 0; i < compCount; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed) into.Add(c);
+            }
         }
 
         internal static void OnBehaviourEnabledChanged(Behaviour b, bool enabled)
@@ -667,7 +681,7 @@ namespace Unbound.Runtime
                 if (c.m_Destroyed) continue;
                 if (c is MonoBehaviour mb)
                 {
-                    var msg = ScriptMessages.For(mb.GetType());
+                    var msg = mb.CachedMessages;
                     Gizmos.Track(mb, msg);
                     if (scripts.Count == 0) firstOrder = msg.ExecutionOrder;
                     else if (msg.ExecutionOrder != firstOrder) sameOrder = false;
@@ -784,7 +798,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static void CallAwake(MonoBehaviour mb) => CallAwake(mb, ScriptMessages.For(mb.GetType()));
+        static void CallAwake(MonoBehaviour mb) => CallAwake(mb, mb.CachedMessages);
 
         static void CallAwake(MonoBehaviour mb, ScriptMessages m)
         {
@@ -811,7 +825,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The behaviour is enabled and active: OnEnable, and it joins the update lists.</summary>
-        static void Enable(MonoBehaviour mb) => Enable(mb, ScriptMessages.For(mb.GetType()));
+        static void Enable(MonoBehaviour mb) => Enable(mb, mb.CachedMessages);
 
         static void Enable(MonoBehaviour mb, ScriptMessages m)
         {
@@ -857,7 +871,7 @@ namespace Unbound.Runtime
             if (!mb.m_EnabledState && (!(includeAwakened && mb.m_DidAwake) || mb.m_DestroyDisableSent)) return;
             if (includeAwakened) mb.m_DestroyDisableSent = true;
             mb.m_EnabledState = false;
-            CallOnDisable(mb, ScriptMessages.For(mb.GetType()));
+            CallOnDisable(mb, mb.CachedMessages);
         }
 
         static void CallOnDisable(MonoBehaviour mb, ScriptMessages m)
@@ -963,7 +977,7 @@ namespace Unbound.Runtime
                 mb.CancelDestroyToken();
                 if (mb.m_DidAwake)
                 {
-                    var m = ScriptMessages.For(mb.GetType());
+                    var m = mb.CachedMessages;
                     if (m.OnDestroy != null)
                     {
                         try { m.OnDestroy(mb); }
@@ -995,7 +1009,7 @@ namespace Unbound.Runtime
                         mb.m_MbFlags &= ~MonoBehaviour.MbFlagInPendingStart;
                     if (s_PendingStartSet.Remove(mb))
                     {
-                        var msg = ScriptMessages.For(mb.GetType());
+                        var msg = mb.CachedMessages;
                         if (batch.Count == 0) firstOrder = msg.ExecutionOrder;
                         else if (msg.ExecutionOrder != firstOrder) sameOrder = false;
                         batch.Add((mb, msg));

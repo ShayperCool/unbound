@@ -117,6 +117,7 @@ namespace UnityEngine
         {
             EnsureModelLoaded();
             source.EnsureModelLoaded();
+            m_BorrowedChannels = true;
             uint mask = 0;
             int count = vertexCount;
             void Keep(VertexAttribute attribute) { mask |= 1u << (int)attribute; CopyPackedChannelFrom(source,attribute); }
@@ -148,6 +149,7 @@ namespace UnityEngine
             EnsureModelLoaded();
             source.EnsureModelLoaded();
             if (source.m_UVs[channel] == null || source.m_UVs[channel].Length != vertexCount) return 0;
+            m_BorrowedChannels = true;
             m_UVs[channel] = source.m_UVs[channel]; m_UVDimensions[channel] = source.m_UVDimensions[channel];
             CopyPackedChannelFrom(source, VertexAttribute.TexCoord0 + channel);
             return 1u << (int)(VertexAttribute.TexCoord0 + channel);

@@ -554,6 +554,7 @@ namespace Unbound.Runtime
             GfxStream.ClearDomainState();
             CommandBuffer.ClearDomainState();
             Material.ClearSyncPool();
+            Mesh.ClearDomainState();
             Shader.ClearGlobalArrayPool();
             ForwardLights.ClearDomainState();
             SpriteMasking.ClearDomainState();
