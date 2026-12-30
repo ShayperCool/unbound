@@ -371,9 +371,10 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void TheCameraSeesStretchedQuadsOfAScaledEmitterAndAcrossPivot(bool pivot)
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public void TheCameraSeesStretchedQuadsOfAScaledEmitterAndPivot(int mode)
         {
             var camera = MakeCamera(orthographic: false);
             var ps = Make(ParticleSystemCullingMode.Pause);
@@ -382,10 +383,18 @@ namespace UnityEngine.Tests
             renderer.lengthScale = 0f;
             var velocity = ps.velocityOverLifetime;
             velocity.enabled = true;
-            if (pivot)
+            if (mode == 1)
             {
-                // Moving along x above the view: the quad sits 2 × 4 = 8 sizes across, down into it.
+                // Moving along +x above the view: pivot.x = 8 shifts 8 sizes across (-y), down into view.
                 velocity.x = 1f; velocity.y = 0f; velocity.z = 0f;
+                renderer.lengthScale = 1f;
+                renderer.pivot = new Vector3(8f, 0f, 0f);
+                ps.transform.position = kFar + new Vector3(0f, 9f, 10f);
+            }
+            else if (mode == 2)
+            {
+                // Moving along -y above the view: pivot.y = 4 shifts 2 × 4 = 8 sizes along -y, down into view.
+                velocity.x = 0f; velocity.y = -1f; velocity.z = 0f;
                 renderer.lengthScale = 1f;
                 renderer.pivot = new Vector3(0f, 4f, 0f);
                 ps.transform.position = kFar + new Vector3(0f, 9f, 10f);

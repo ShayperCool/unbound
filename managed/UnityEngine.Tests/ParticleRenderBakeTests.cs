@@ -122,14 +122,15 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void ThePivotMovesAStretchedQuadAlongBySizesAndAcrossByTwoSizes()
+        public void ThePivotMovesAStretchedQuadAlongByTwoPivotYAndAcrossByPivotX()
         {
             var camera = FrontCamera();
-            var ps = MakeSystem(r => { Stretched(r); r.lengthScale = 1f; r.velocityScale = 0.3f; r.pivot = new Vector3(0.5f, 0.25f, 0f); });
+            var ps = MakeSystem(r => { Stretched(r); r.lengthScale = 1f; r.velocityScale = 0.3f; r.pivot = new Vector3(0.5f, 0.4f, 0f); });
             Emit(ps, new Vector3(-0.8f, 0.5f, 0f), new Vector3(2f, 0f, 0f), 0.3f);
             var v = Bake(ps, camera, out _, out _);
-            Near(new Vector3(-0.65f, 0.2f, 0f), v[0]);
-            Near(new Vector3(-1.55f, 0.2f, 0f), v[1]);
+            // Along +x by 2 * 0.4 * 0.3 = +0.24; across (-y) by 0.5 * 0.3 = -0.15; v[0] adds half (-0.15).
+            Near(new Vector3(-0.56f, 0.2f, 0f), v[0]);
+            Near(new Vector3(-1.46f, 0.2f, 0f), v[1]);
         }
 
         [Fact]

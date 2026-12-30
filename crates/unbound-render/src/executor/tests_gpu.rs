@@ -7147,7 +7147,7 @@ SubShader {
 /// Headless GPU pixel-readback regression test for StretchedBillboard pivot axis orientation
 /// and particle trail ribbon rendering.
 ///
-/// With upward velocity (0, 10, 0) and `pivot = (0, 2.8, 0)`, Unity shifts the stretched quad
+/// With upward velocity (0, 10, 0) and `pivot = (0, 2.0, 0)`, Unity shifts the stretched quad
 /// along +velocity (`+Y`) by `2 * pivot.y * size.y`, placing bright pixels in the upper-center
 /// region of the framebuffer with zero pixels in the right-sideways region where the pre-fix
 /// swapped-axis formula placed it. Also verifies a particle trail ribbon builds and rasterizes
