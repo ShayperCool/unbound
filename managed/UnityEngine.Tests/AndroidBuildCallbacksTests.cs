@@ -706,7 +706,7 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void BakeScriptedAssets_SkipsNonScriptedTextureImporterAsset()
+        public void BakeScriptedAssets_SkipsNonScriptedTextureImporterAsset_AndKeepsVfxAndScriptedControls()
         {
             string root = Path.Combine(Path.GetTempPath(), "unbound-bake-scripted-guard-" + Guid.NewGuid().ToString("N"));
             string outDir = Path.Combine(root, "out");
@@ -714,29 +714,61 @@ namespace Unbound.Tests
 
             const string psdGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f01";
             const string missingGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f02";
+            const string vfxGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f03";
+            const string scriptedGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f04";
             string psdYamlOut = Path.Combine(outDir, "psd.yaml");
             string psdSicoOut = Path.Combine(outDir, "psd.sico");
             string missingYamlOut = Path.Combine(outDir, "missing.yaml");
+            string vfxYamlOut = Path.Combine(outDir, "effect.vfx.yaml");
+            string vfxSicoOut = Path.Combine(outDir, "effect.vfx.sico");
+            string scriptedYamlOut = Path.Combine(outDir, "custom.yaml");
 
             var tex = new UnityEngine.Texture2D(4, 4, UnityEngine.TextureFormat.RGBA32, false) { name = "Buttons", hideFlags = UnityEngine.HideFlags.HideAndDontSave };
-            var fakeLoaded = new Unbound.Runtime.LoadedFile
+            var fakePsdLoaded = new Unbound.Runtime.LoadedFile
             {
                 Guid = psdGuid,
                 Path = "Assets/UI/Buttons.psd",
                 MainObject = tex,
             };
-            fakeLoaded.Objects[2800000] = tex;
+            fakePsdLoaded.Objects[2800000] = tex;
+
+            var vfxAsset = (UnityEngine.VFX.VisualEffectAsset)Unbound.Runtime.ObjectConstruction.CreateWithBacking(typeof(UnityEngine.VFX.VisualEffectAsset));
+            vfxAsset.name = "Spark";
+            vfxAsset.hideFlags = UnityEngine.HideFlags.HideAndDontSave;
+            vfxAsset.m_Data = new Unbound.Runtime.VisualEffectCompiledData { CompiledVersion = 1 };
+            var fakeVfxLoaded = new Unbound.Runtime.LoadedFile
+            {
+                Guid = vfxGuid,
+                Path = "Assets/VFX/Spark.vfx",
+                MainObject = vfxAsset,
+            };
+            fakeVfxLoaded.Objects[11400000] = vfxAsset;
+
+            var scriptedAsset = new UnityEngine.TextAsset("hello") { name = "CustomData", hideFlags = UnityEngine.HideFlags.HideAndDontSave };
+            var fakeScriptedLoaded = new Unbound.Runtime.LoadedFile
+            {
+                Guid = scriptedGuid,
+                Path = "Assets/Data/Custom.myext",
+                MainObject = scriptedAsset,
+            };
+            fakeScriptedLoaded.Objects[4900000] = scriptedAsset;
 
             var prevInfo = Unbound.Runtime.AssetDatabaseRuntime.InfoOverride;
             try
             {
-                // Pre-register a LoadedFile so that WITHOUT the TextureImporter guard, BakeScriptedAssets
-                // would load it and bake a broken Texture2D-only YAML/SICO (dropping Sprite sub-assets).
-                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fakeLoaded);
+                // Pre-register LoadedFiles so WITHOUT the guard, the TextureImporter PSD would bake a
+                // broken Texture2D-only YAML/SICO, while legitimate VFX and ScriptedImporter controls must bake.
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fakePsdLoaded);
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fakeVfxLoaded);
+                Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(fakeScriptedLoaded);
                 Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = guid =>
                 {
                     if (string.Equals(guid, psdGuid, StringComparison.OrdinalIgnoreCase))
                         return new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = psdGuid, Path = "Assets/UI/Buttons.psd", Kind = "texture", Importer = "TextureImporter" };
+                    if (string.Equals(guid, vfxGuid, StringComparison.OrdinalIgnoreCase))
+                        return new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = vfxGuid, Path = "Assets/VFX/Spark.vfx", Kind = "vfx", Importer = "VisualEffectImporter" };
+                    if (string.Equals(guid, scriptedGuid, StringComparison.OrdinalIgnoreCase))
+                        return new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo { Guid = scriptedGuid, Path = "Assets/Data/Custom.myext", Kind = "scripted", ImporterOverride = true };
                     return null;
                 };
 
@@ -755,21 +787,41 @@ namespace Unbound.Tests
                             Guid = missingGuid,
                             OutputPath = missingYamlOut,
                         },
+                        new Unbound.Host.BakeScriptedAssetItem
+                        {
+                            Guid = vfxGuid,
+                            OutputPath = vfxYamlOut,
+                            SicoOutputPath = vfxSicoOut,
+                        },
+                        new Unbound.Host.BakeScriptedAssetItem
+                        {
+                            Guid = scriptedGuid,
+                            OutputPath = scriptedYamlOut,
+                        },
                     },
                 };
 
                 var resp = Unbound.Host.BuildCallbacksHost.BakeScriptedAssets(req);
-                Assert.Empty(resp.BakedGuids);
-                Assert.Empty(resp.BakedSicoAssets);
+                Assert.DoesNotContain(psdGuid, resp.BakedGuids);
+                Assert.DoesNotContain(missingGuid, resp.BakedGuids);
+                Assert.Contains(scriptedGuid, resp.BakedGuids);
+                Assert.Contains(resp.BakedSicoAssets, a => string.Equals(a.Guid, vfxGuid, StringComparison.OrdinalIgnoreCase));
+                Assert.DoesNotContain(resp.BakedSicoAssets, a => string.Equals(a.Guid, psdGuid, StringComparison.OrdinalIgnoreCase));
                 Assert.False(File.Exists(psdYamlOut));
                 Assert.False(File.Exists(psdSicoOut));
                 Assert.False(File.Exists(missingYamlOut));
+                Assert.True(File.Exists(vfxSicoOut), "VisualEffectImporter (.vfx) asset must still bake into .sico");
+                Assert.True(File.Exists(scriptedYamlOut), "Valid ScriptedImporter asset must still be baked");
             }
             finally
             {
                 Unbound.Runtime.AssetDatabaseRuntime.Invalidate(psdGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(vfxGuid);
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(scriptedGuid);
                 Unbound.Runtime.AssetDatabaseRuntime.InfoOverride = prevInfo;
                 UnityEngine.Object.DestroyImmediate(tex);
+                UnityEngine.Object.DestroyImmediate(vfxAsset);
+                UnityEngine.Object.DestroyImmediate(scriptedAsset);
                 if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             }
         }

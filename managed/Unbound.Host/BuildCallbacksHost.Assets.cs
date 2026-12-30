@@ -73,9 +73,12 @@ public static partial class BuildCallbacksHost
             foreach (var item in orderedItems)
             {
                 if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
-                if (!AssetDatabaseRuntime.TryInfo(item.Guid, out var info) || info == null
-                    || info.Kind != "scripted"
-                    || !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+                if (!AssetDatabaseRuntime.TryInfo(item.Guid, out var info) || info == null)
+                    continue;
+                bool isVfx = string.Equals(info.Kind, "vfx", StringComparison.Ordinal);
+                bool isScripted = string.Equals(info.Kind, "scripted", StringComparison.Ordinal)
+                    && ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride);
+                if (!isVfx && !isScripted)
                     continue;
                 try
                 {
