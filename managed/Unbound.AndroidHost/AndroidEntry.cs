@@ -320,6 +320,9 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_set_target_frame_rate", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSetTargetFrameRate(int fps);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_set_presentation_pacing", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSetPresentationPacing(int vsyncCount, int targetFrameRate);
+
     [DllImport(Lib, EntryPoint = "unbound_android_submit_commands", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSubmitCommands(byte* bytes, long length);
 
@@ -523,6 +526,10 @@ public static unsafe class AndroidEntry
         NativeSpriteBatchEndFrame(releaseAll);
 
     [UnmanagedCallersOnly]
+    static void PresentationSetPacingTrampoline(int vsyncCount, int targetFrameRate) =>
+        NativeSetPresentationPacing(vsyncCount, targetFrameRate);
+
+    [UnmanagedCallersOnly]
     static uint GpuShaderCapsTrampoline() => NativeGpuShaderCaps();
 
     [UnmanagedCallersOnly]
@@ -721,6 +728,7 @@ public static unsafe class AndroidEntry
                 PluginLoad = &PluginLoadTrampoline,
                 JobsApi = &JobsApiTrampoline,
                 WorldApi = &WorldApiTrampoline,
+                PresentationSetPacing = &PresentationSetPacingTrampoline,
             };
             Native.Initialize(&api);
 
@@ -909,6 +917,7 @@ public static unsafe class AndroidEntry
                 UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
                 s_SceneLoadedHooked = true;
             }
+            PlayerLoopDriver.ResetPacingSyncCache();
             PlayerLoopDriver.Boot(firstScene);
             long msBoot = swStart.ElapsedMilliseconds;
             SyncTargetFrameRate(Application.targetFrameRate);

@@ -593,9 +593,24 @@ mod tests {
         assert_eq!(
             resolve_present_mode(
                 PresentMode::AutoNoVsync,
+                &[
+                    wgpu::PresentMode::Fifo,
+                    wgpu::PresentMode::Mailbox,
+                    wgpu::PresentMode::Immediate,
+                ]
+            ),
+            wgpu::PresentMode::Immediate
+        );
+        assert_eq!(
+            resolve_present_mode(
+                PresentMode::AutoNoVsync,
                 &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]
             ),
             wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoNoVsync, &[wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::Fifo
         );
         assert_eq!(
             resolve_present_mode(PresentMode::AutoNoVsync, &[]),

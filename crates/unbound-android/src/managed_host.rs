@@ -114,6 +114,8 @@ pub type AndroidLifecycleCallback =
     unsafe extern "C" fn(kind: i32, value: i32, payload: *const c_char);
 
 static LIFECYCLE_CALLBACK: Mutex<Option<AndroidLifecycleCallback>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) static PACING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_poll_touches(
@@ -130,6 +132,15 @@ pub unsafe extern "C" fn unbound_android_poll_touches(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_set_target_frame_rate(fps: i32) {
     unbound_mobile_runtime::input::set_target_frame_rate(fps);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_set_presentation_pacing(
+    vsync_count: i32,
+    target_frame_rate: i32,
+) {
+    unbound_mobile_runtime::rpc::set_vsync_count(vsync_count);
+    unbound_mobile_runtime::input::set_target_frame_rate(target_frame_rate);
 }
 
 #[unsafe(no_mangle)]
@@ -5101,6 +5112,9 @@ mod tests {
 
     #[test]
     fn touch_queue_and_target_fps_round_trip() {
+        let _pacing_guard = super::PACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _touch_guard = TOUCH_QUEUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -5127,7 +5141,22 @@ mod tests {
             assert_eq!(unbound_android_effective_target_frame_rate(), explicit);
         }
 
-        unbound_android_set_target_frame_rate(-1);
+        unbound_android_set_presentation_pacing(0, 120);
+        assert_eq!(unbound_mobile_runtime::rpc::vsync_count(), 0);
+        assert_eq!(target_frame_rate(), 120);
+        assert_eq!(unbound_android_effective_target_frame_rate(), 120);
+
+        unbound_android_set_presentation_pacing(2, 60);
+        assert_eq!(unbound_mobile_runtime::rpc::vsync_count(), 2);
+        assert_eq!(target_frame_rate(), 60);
+
+        unbound_android_set_presentation_pacing(-4, -1);
+        assert_eq!(unbound_mobile_runtime::rpc::vsync_count(), 0);
+        assert_eq!(target_frame_rate(), -1);
+        assert_eq!(unbound_android_effective_target_frame_rate(), 30);
+
+        unbound_android_set_presentation_pacing(1, -1);
+        assert_eq!(unbound_mobile_runtime::rpc::vsync_count(), 1);
         assert_eq!(target_frame_rate(), -1);
         assert_eq!(unbound_android_effective_target_frame_rate(), 30);
     }

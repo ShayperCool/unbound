@@ -36,6 +36,11 @@ pub fn clipboard_set(request: &str) -> Result<String> {
     Ok("{}".to_string())
 }
 
+/// Stores the requested vSync count (`0..=4`).
+pub fn set_vsync_count(count: i32) {
+    VSYNC_COUNT.store(count.clamp(0, 4), Ordering::Relaxed);
+}
+
 /// Stores the requested vSync count (`{"count": N}` or integer JSON) and returns `"{}"`.
 pub fn vsync_set(request: &str) -> Result<String> {
     let val: Value = serde_json::from_str(request).unwrap_or(Value::Null);
@@ -44,7 +49,7 @@ pub fn vsync_set(request: &str) -> Result<String> {
         .or_else(|| val.get("count").and_then(Value::as_i64))
         .or_else(|| val.get("vSyncCount").and_then(Value::as_i64))
     {
-        VSYNC_COUNT.store(count.clamp(0, 4) as i32, Ordering::Relaxed);
+        set_vsync_count(count.clamp(0, 4) as i32);
     }
     Ok("{}".to_string())
 }
@@ -444,6 +449,12 @@ mod tests {
         assert_eq!(vsync_count(), 2);
         vsync_set("0").unwrap();
         assert_eq!(vsync_count(), 0);
+        set_vsync_count(-3);
+        assert_eq!(vsync_count(), 0);
+        set_vsync_count(9);
+        assert_eq!(vsync_count(), 4);
+        set_vsync_count(1);
+        assert_eq!(vsync_count(), 1);
 
         let stats: Value = serde_json::from_str(&memory_stats_json(7, 3, 4096, 2, 8192)).unwrap();
         assert_eq!(stats["spriteTextures"], 7);

@@ -534,6 +534,36 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
     None
 }
 
+/// Host-testable Android swapchain presentation policy derived from `QualitySettings.vSyncCount`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AndroidPresentPolicy {
+    AutoVsync,
+    AutoNoVsync,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidPresentPolicy {
+    fn to_surface_mode(self) -> PresentMode {
+        match self {
+            Self::AutoVsync => PresentMode::AutoVsync,
+            Self::AutoNoVsync => PresentMode::AutoNoVsync,
+        }
+    }
+}
+
+/// Maps `QualitySettings.vSyncCount` (`0..=4`) to the Android surface presentation policy:
+/// `0` selects `AutoNoVsync` (`Immediate` -> `Mailbox` -> `Fifo` fallback in `SurfacePresenter`),
+/// and any positive count selects `AutoVsync`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn android_present_policy_for_vsync_count(vsync_count: i32) -> AndroidPresentPolicy {
+    if vsync_count <= 0 {
+        AndroidPresentPolicy::AutoNoVsync
+    } else {
+        AndroidPresentPolicy::AutoVsync
+    }
+}
+
 /// Unified Android surface + `unbound-render` host driven by `UnboundAndroidApp`.
 #[cfg(target_os = "android")]
 pub struct AndroidUnifiedRenderer {
@@ -617,7 +647,10 @@ impl AndroidUnifiedRenderer {
             expose_vulkan_handles(&resources.device, &resources.queue);
         }
 
-        let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
+        let initial_present_mode =
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
+                .to_surface_mode();
+        let presenter = SurfacePresenter::new(&resources, surface, (w, h), initial_present_mode)?;
         gpu_span.finish("gpu_device_init");
 
         if let Some(handle) = shader_load
@@ -732,9 +765,17 @@ impl AndroidUnifiedRenderer {
         self.presenter.suspend_surface();
     }
 
+    fn sync_present_mode(&mut self) {
+        let desired =
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
+                .to_surface_mode();
+        self.presenter.set_present_mode(desired);
+    }
+
     pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
         let size = window.inner_size();
         let surface = self.resources.instance.create_surface(window)?;
+        self.sync_present_mode();
         self.presenter
             .recreate_surface(surface, (size.width.max(1), size.height.max(1)))?;
         plugins::notify_after_reset();
@@ -742,6 +783,7 @@ impl AndroidUnifiedRenderer {
     }
 
     pub fn render_frame(&mut self) -> Result<()> {
+        self.sync_present_mode();
         let frame = self
             .latest
             .lock()
@@ -1497,9 +1539,10 @@ pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
 #[cfg(test)]
 mod selection_rules_tests {
     use super::{
-        AdapterDeviceKind, LazyShaderBundleOutcome, MobileBackend, SelectedAdapterMeta,
-        effective_backend_order, is_software_adapter, open_or_extract_lazy_shader_bundle,
-        select_mobile_backend, selection_rules_for_unity_version,
+        AdapterDeviceKind, AndroidPresentPolicy, LazyShaderBundleOutcome, MobileBackend,
+        SelectedAdapterMeta, android_present_policy_for_vsync_count, effective_backend_order,
+        is_software_adapter, open_or_extract_lazy_shader_bundle, select_mobile_backend,
+        selection_rules_for_unity_version,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1923,5 +1966,43 @@ mod selection_rules_tests {
         assert!(!dst.exists(), "failed lazy open must remove corrupt bundle");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn present_policy_tracks_vsync_count_and_runtime_toggles() {
+        assert_eq!(
+            android_present_policy_for_vsync_count(0),
+            AndroidPresentPolicy::AutoNoVsync
+        );
+        assert_eq!(
+            android_present_policy_for_vsync_count(-1),
+            AndroidPresentPolicy::AutoNoVsync
+        );
+        for count in [1, 2, 3, 4] {
+            assert_eq!(
+                android_present_policy_for_vsync_count(count),
+                AndroidPresentPolicy::AutoVsync
+            );
+        }
+
+        let _pacing_guard = crate::managed_host::PACING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::managed_host::unbound_android_set_presentation_pacing(0, 120);
+        assert_eq!(
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count()),
+            AndroidPresentPolicy::AutoNoVsync
+        );
+        crate::managed_host::unbound_android_set_presentation_pacing(1, 60);
+        assert_eq!(
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count()),
+            AndroidPresentPolicy::AutoVsync
+        );
+        crate::managed_host::unbound_android_set_presentation_pacing(0, 240);
+        assert_eq!(
+            android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count()),
+            AndroidPresentPolicy::AutoNoVsync
+        );
+        crate::managed_host::unbound_android_set_presentation_pacing(1, -1);
     }
 }
