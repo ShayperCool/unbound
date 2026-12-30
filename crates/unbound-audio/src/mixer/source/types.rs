@@ -316,6 +316,9 @@ pub struct Source {
     pub(in crate::mixer) state_may_have_changed: bool,
     /// Per-batch stamp for O(1) coalescing of repeated dirty source handles during RT drains.
     pub(in crate::mixer) dirty_stamp: u64,
+    /// Active round-robin publish sweep stamp so >256 simultaneously active sources never starve
+    /// when `snapshot_source_states_changed` bounds per-quantum snapshot output.
+    pub(in crate::mixer) published_sweep: u64,
 }
 
 impl Source {
@@ -323,6 +326,7 @@ impl Source {
     pub(crate) fn force_republish(&mut self) {
         self.last_published = None;
         self.state_may_have_changed = true;
+        self.published_sweep = 0;
     }
 
     #[inline]

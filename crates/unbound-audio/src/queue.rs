@@ -278,9 +278,9 @@ impl<T> NodePool<T> {
                     Ok(_) => {
                         // SAFETY: Exclusive slot ownership for cycle `pos + 1`.
                         let ptr = unsafe { *slot.ptr.get() };
+                        self.available.fetch_sub(1, Ordering::AcqRel);
                         slot.seq
                             .store(pos.wrapping_add(POOL_CAP), Ordering::Release);
-                        self.available.fetch_sub(1, Ordering::AcqRel);
                         return Some(ptr);
                     }
                     Err(next) => pos = next,
