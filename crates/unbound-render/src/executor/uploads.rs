@@ -2876,8 +2876,8 @@ impl UnityRenderer {
             Upload::UploadTexture(handle, mut texture) => {
                 // Stored in the screen's channel order only where the screen is blue first.
                 texture.screen_order &= self.gpu.conventions.screen_bgra;
-                self.resources.generation += 1;
                 let mut old = self.resources.textures.remove(&handle);
+                let prev_generation = old.as_ref().map(|g| g.generation);
                 let prev_depth = old.as_ref().and_then(|g| g.depth_texture.clone());
                 let prev_msaa = old
                     .as_ref()
@@ -2923,17 +2923,19 @@ impl UnityRenderer {
                         dropped_full_res_msaa = full.gpu.msaa.map(|(v, _)| v.texture().clone());
                     }
                 }
-                let gpu = resources::upload_texture_with_options(
+                let next_generation = self.resources.generation + 1;
+                let mut gpu = resources::upload_texture_with_options(
                     &device,
                     &self.gpu.queue,
                     old,
                     &texture,
-                    self.resources.generation,
+                    next_generation,
                     self.gpu.conventions.native_metal_packed,
                     self.gpu.view_formats_supported,
                     self.targets.color_space == 1,
                     &mut |desc| device.create_texture(desc),
                 );
+                let restored_kept = restored.is_some();
                 // What it had when it was scaled, if it is the one kept: its pending automatic
                 // mips and its retained resolve (a multisampled texture's published image).
                 if let Some((_, mips, resolve)) =
@@ -3011,7 +3013,28 @@ impl UnityRenderer {
                         self.resources.rt_srgb_packets.remove(&handle);
                     }
                 }
-                self.install_texture(handle, gpu, previous, &texture);
+                let preserved_in_place = !restored_kept
+                    && !stashed_full_resolution
+                    && !gpu.render_target
+                    && !texture.retain_resolve
+                    && gpu.native_depth.is_none()
+                    && prev_generation == Some(gpu.generation)
+                    && previous.as_ref().is_some_and(|(prev_tex, prev_sampler)| {
+                        *prev_tex == gpu.texture && *prev_sampler == gpu.sampler_key
+                    });
+                if preserved_in_place {
+                    let mip_changed = gpu.set_mip_base(self.mip_base(handle));
+                    if mip_changed {
+                        self.resources.generation += 1;
+                        gpu.generation = self.resources.generation;
+                        self.evict_texture_groups(handle);
+                    }
+                    self.resources.textures.insert(handle, gpu);
+                } else {
+                    self.resources.generation += 1;
+                    gpu.generation = self.resources.generation;
+                    self.install_texture(handle, gpu, previous, &texture);
+                }
             }
             Upload::ReleaseTexture(handle) => {
                 #[cfg(target_os = "linux")]

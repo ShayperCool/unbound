@@ -100,7 +100,10 @@ namespace UnityEngine
             return flat;
         }
         int m_FullUploadedVertexCount = -1;
-        bool m_DeformedOnlyDirty;
+        internal bool m_DeformedOnlyDirty;
+
+        bool CanPreserveDeformedOnly(int count) =>
+            (!m_Dirty || m_DeformedOnlyDirty) && m_FullUploadedVertexCount == count && count > 0;
 
         // Retained native skinning source handle (owned by this Mesh, synced lazily on m_DeformVersion).
         internal ulong m_NativeSkinSourceId;
@@ -976,6 +979,7 @@ namespace UnityEngine
             EnsureModelLoaded();
             ClearReleasedCpuState();
             bool resized = m_Vertices.Length != value.Length;
+            bool canPartial = !resized && CanPreserveDeformedOnly(value.Length);
             m_Vertices = value;
             if (resized) InvalidateBlendShapeBuffers();
             m_HasPositionChannel = true;
@@ -1033,6 +1037,7 @@ namespace UnityEngine
             InvalidatePackedChannel(VertexAttribute.Position);
             ResizePackedChannels(count);
             Changed(indices: false, positionsChanged: false);
+            if (canPartial) m_DeformedOnlyDirty = true;
         }
 
         /// <summary>Updates deformed positions, optional normals/tangents, and precomputed bounds in
@@ -1047,7 +1052,7 @@ namespace UnityEngine
                     || (tangents != null && tangents.Length > 0)))
                 m_BorrowedChannels = true;
             bool resized = m_Vertices.Length != positions.Length;
-            bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == positions.Length && positions.Length > 0;
+            bool canPartial = !resized && CanPreserveDeformedOnly(positions.Length);
             m_Vertices = positions;
             m_Normals = normals;
             m_Tangents = tangents;
@@ -1093,7 +1098,7 @@ namespace UnityEngine
             ClearReleasedCpuState();
             int prevCount = m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length;
             bool resized = prevCount != vertexCount;
-            bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == vertexCount && vertexCount > 0;
+            bool canPartial = !resized && CanPreserveDeformedOnly(vertexCount);
             if (resized)
             {
                 InvalidateBlendShapeBuffers();
@@ -1279,7 +1284,10 @@ namespace UnityEngine
         void AdoptNormalsCore(Vector3[] value)
         {
             EnsureModelLoaded();
+            bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length)
+                && (value == null || value.Length == m_Vertices.Length);
             m_Normals = value; m_PositionsVersion++; InvalidatePackedChannel(VertexAttribute.Normal); Changed(indices: false, positionsChanged: false);
+            if (canPartial) m_DeformedOnlyDirty = true;
         }
 
         public Vector4[] tangents
@@ -1319,7 +1327,10 @@ namespace UnityEngine
         void AdoptTangentsCore(Vector4[] value)
         {
             EnsureModelLoaded();
+            bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length)
+                && (value == null || value.Length == m_Vertices.Length);
             m_Tangents = value; InvalidatePackedChannel(VertexAttribute.Tangent); Changed(indices: false, positionsChanged: false);
+            if (canPartial) m_DeformedOnlyDirty = true;
         }
 
         public Color[] colors
@@ -2375,7 +2386,7 @@ namespace UnityEngine
             int count = m_Vertices != null ? m_Vertices.Length : 0;
             m_PositionsVersion++;
             m_ContentVersion++;
-            m_DeformedOnlyDirty = !m_Dirty && m_FullUploadedVertexCount == count && count > 0;
+            m_DeformedOnlyDirty = CanPreserveDeformedOnly(count);
             m_Dirty = true;
             m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty = true;
@@ -2426,23 +2437,45 @@ namespace UnityEngine
         {
             if (!CanCall(nameof(RecalculateNormals))) return;
             EnsureModelLoaded();
-            var normals = new Vector3[m_Vertices.Length];
-            foreach (var s in m_SubMeshes)
+            EnsureNativeSkinReadback();
+            int count = m_Vertices.Length;
+            bool canPartial = CanPreserveDeformedOnly(count);
+            Vector3[] normals;
+            if (count == 0)
             {
+                normals = Array.Empty<Vector3>();
+            }
+            else
+            {
+                // Reuse the existing normals array (or cached buffer) to avoid per-frame heap
+                // allocations on dynamic procedural meshes.
+                normals = ReuseOrAllocate(m_Normals, ref m_CachedNormals, count);
+                Array.Clear(normals, 0, count);
+            }
+            var verts = m_Vertices;
+            int subCount = m_SubMeshes.Count;
+            for (int sIdx = 0; sIdx < subCount; sIdx++)
+            {
+                var s = m_SubMeshes[sIdx];
                 if (s.Topology != MeshTopology.Triangles) continue;
-                for (int i = 0; i + 2 < s.Indices.Length; i += 3)
+                var indices = s.Indices;
+                int baseVertex = s.BaseVertex;
+                int idxLen = indices.Length;
+                for (int i = 0; i + 2 < idxLen; i += 3)
                 {
-                    int a = s.Indices[i] + s.BaseVertex, b = s.Indices[i + 1] + s.BaseVertex, c = s.Indices[i + 2] + s.BaseVertex;
-                    var n = Vector3.Cross(m_Vertices[b] - m_Vertices[a], m_Vertices[c] - m_Vertices[a]);
+                    int a = indices[i] + baseVertex, b = indices[i + 1] + baseVertex, c = indices[i + 2] + baseVertex;
+                    var n = Vector3.Cross(verts[b] - verts[a], verts[c] - verts[a]);
                     normals[a] += n;
                     normals[b] += n;
                     normals[c] += n;
                 }
             }
-            for (int i = 0; i < normals.Length; i++) normals[i] = normals[i].normalized;
+            for (int i = 0; i < count; i++) normals[i] = normals[i].normalized;
             m_Normals = normals;
+            m_PositionsVersion++;
             InvalidatePackedChannel(VertexAttribute.Normal);
             Changed(indices: false);
+            if (canPartial) m_DeformedOnlyDirty = true;
         }
 
         public void RecalculateTangents() => RecalculateTangents(MeshUpdateFlags.Default);
@@ -2451,8 +2484,10 @@ namespace UnityEngine
         {
             if (!CanCall(nameof(RecalculateTangents))) return;
             EnsureModelLoaded();
+            EnsureNativeSkinReadback();
             var uv = m_UVs[0];
             if (uv == null || m_Normals == null) return;
+            bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length);
             var tan1 = new Vector3[m_Vertices.Length];
             var tan2 = new Vector3[m_Vertices.Length];
             foreach (var s in m_SubMeshes)
@@ -2498,6 +2533,7 @@ namespace UnityEngine
             m_Tangents = tangents;
             InvalidatePackedChannel(VertexAttribute.Tangent);
             Changed(indices: false);
+            if (canPartial) m_DeformedOnlyDirty = true;
         }
 
         /// <summary>The UV distribution metrics of the first two UV sets (a mesh asset's

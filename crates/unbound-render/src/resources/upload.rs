@@ -233,13 +233,28 @@ pub fn upload_texture_with_options(
             && e.depth_format()
                 == (t.depth_bits != 0).then(|| depth_format_with_caps(device, t.depth_bits, &caps))
     });
+    let mut preserve_bind_groups = false;
     let mut gpu = match reuse {
         Some(mut e) => {
+            // In-place pixel updates (e.g. `Texture2D.Apply()`) write into the existing
+            // `wgpu::Texture` without creating new views or changing sampler/format metadata.
+            // Preserving `bind_groups` and `generation` avoids invalidating material bind groups
+            // that already point at this texture's views.
+            let same_bindings = e.sampler_key == sampler_key
+                && e.depth_compare == t.depth_compare
+                && e.logical == t.logical
+                && e.blue_first == t.blue_first
+                && !depth_only
+                && !e.render_target;
             e.sampler_key = sampler_key;
             e.depth_compare = t.depth_compare;
             e.logical = t.logical;
             e.blue_first = t.blue_first;
-            e.bind_groups = [None, None];
+            if same_bindings {
+                preserve_bind_groups = true;
+            } else {
+                e.bind_groups = [None, None];
+            }
             e
         }
         None => {
@@ -564,7 +579,9 @@ pub fn upload_texture_with_options(
             }
         }
     };
-    gpu.generation = generation;
+    if !preserve_bind_groups {
+        gpu.generation = generation;
+    }
     gpu.auto_generate_mips = t.auto_generate_mips;
     gpu.defer_mips = t.defer_mips;
 
