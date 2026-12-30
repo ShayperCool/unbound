@@ -40,7 +40,18 @@ fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<Decoded> {
             jpeg: false,
         });
     }
-    let image = image::load_from_memory_with_format(bytes, format).context("decoding the image")?;
+    let image = match image::load_from_memory_with_format(bytes, format) {
+        Ok(image) => image,
+        Err(_) if format == ImageFormat::Tga => {
+            if let Some(patched) = crate::texture::decoder::patch_tga_alpha_bits(bytes) {
+                image::load_from_memory_with_format(&patched, format)
+                    .context("decoding the image")?
+            } else {
+                image::load_from_memory_with_format(bytes, format).context("decoding the image")?
+            }
+        }
+        Err(err) => return Err(err).context("decoding the image"),
+    };
     let mut rgba = image.to_rgba8();
     image::imageops::flip_vertical_in_place(&mut rgba);
     Ok(Decoded {
@@ -294,5 +305,44 @@ mod tests {
                 10, 20, 30, 255, 50, 60, 70, 255, // top row
             ]
         );
+    }
+
+    #[test]
+    fn decode_handles_32bit_tga_with_partial_alpha_bits_and_24bit_with_nonzero_alpha_bits() {
+        // 2x1 uncompressed 32-bit BGRA TGA (image_type=2, bpp=32, descriptor=0x01: bottom-up,
+        // 1 alpha bit). `image` rejects Unknown(32) unless alpha_bits is normalized to 8.
+        let mut tga32 = vec![0u8; 18];
+        tga32[2] = 2; // uncompressed truecolor
+        tga32[12..14].copy_from_slice(&2u16.to_le_bytes()); // width=2
+        tga32[14..16].copy_from_slice(&1u16.to_le_bytes()); // height=1
+        tga32[16] = 32; // bpp=32
+        tga32[17] = 0x01; // 1 attribute bit (non-standard for 32-bit RGBA)
+        tga32.extend_from_slice(&[
+            30, 20, 10, 40, // BGRA -> RGBA (10, 20, 30, 40)
+            70, 60, 50, 80, // BGRA -> RGBA (50, 60, 70, 80)
+        ]);
+
+        let decoded32 =
+            decode_for_path(Path::new("Assets/Textures/spec.tga"), &tga32).expect("decode 32-bit");
+        assert_eq!((decoded32.width, decoded32.height), (2, 1));
+        assert_eq!(decoded32.rgba, [10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(
+            crate::texture::guid_only_image_size(Path::new("Assets/Textures/spec.tga"), &tga32),
+            Some((2, 1))
+        );
+
+        // 2x1 uncompressed 24-bit BGR TGA with spurious alpha_bits=8 (descriptor=0x08).
+        let mut tga24 = vec![0u8; 18];
+        tga24[2] = 2;
+        tga24[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga24[14..16].copy_from_slice(&1u16.to_le_bytes());
+        tga24[16] = 24;
+        tga24[17] = 0x08;
+        tga24.extend_from_slice(&[30, 20, 10, 70, 60, 50]);
+
+        let decoded24 = decode_for_path(Path::new("Assets/Textures/opaque.tga"), &tga24)
+            .expect("decode 24-bit");
+        assert_eq!((decoded24.width, decoded24.height), (2, 1));
+        assert_eq!(decoded24.rgba, [10, 20, 30, 255, 50, 60, 70, 255]);
     }
 }

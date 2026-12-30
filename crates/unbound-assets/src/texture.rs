@@ -21,7 +21,7 @@ mod bcn;
 mod compression;
 pub mod crunch;
 mod cubemap;
-mod decoder;
+pub(crate) mod decoder;
 mod encode;
 pub mod etc;
 pub mod ihv;

@@ -219,7 +219,7 @@ fn image_dimensions_for_format(bytes: &[u8], format: image::ImageFormat) -> Opti
     match image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions() {
         Ok(dims) => Some(dims),
         Err(_) if format == image::ImageFormat::Tga => {
-            let patched = patch_24bit_tga_alpha_bits(bytes)?;
+            let patched = patch_tga_alpha_bits(bytes)?;
             image::ImageReader::with_format(std::io::Cursor::new(&patched), format)
                 .into_dimensions()
                 .ok()
@@ -350,17 +350,29 @@ pub fn guid_only_image_size_from_file(path: &Path) -> Option<(u32, u32)> {
     image_dimensions_for_format(&buf, format)
 }
 
-/// Returns a copy of a 24-bit truecolor TGA with nonzero attribute bits in byte 17 cleared
-/// (SpeedTree Modeler writes `0x08` on opaque 24-bit TGAs; Unity ignores those bits when pixel
-/// depth is 24, whereas `image` rejects the header).
-fn patch_24bit_tga_alpha_bits(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() >= 18 && matches!(bytes[2], 2 | 10) && bytes[16] == 24 && (bytes[17] & 0x0f) != 0
-    {
-        let mut patched = bytes.to_vec();
-        patched[17] &= !0x0f;
-        Some(patched)
-    } else {
-        None
+/// Normalizes non-standard TGA attribute-bit headers accepted by Unity but rejected by `image`:
+/// - 24-bit truecolor TGAs with nonzero attribute bits (e.g. `0x08` on opaque RGB): clears the
+///   low 4 attribute bits to `0`.
+/// - 32-bit truecolor TGAs with partial attribute bits (`1..=7`, e.g. `0x01` written by some
+///   exporters for BGRA8 specular maps): normalizes the low 4 bits to `8` so the full 8-bit alpha
+///   channel is decoded as `Rgba8`.
+pub(crate) fn patch_tga_alpha_bits(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 18 || !matches!(bytes[2], 2 | 10) {
+        return None;
+    }
+    let alpha_bits = bytes[17] & 0x0f;
+    match bytes[16] {
+        24 if alpha_bits != 0 => {
+            let mut patched = bytes.to_vec();
+            patched[17] &= !0x0f;
+            Some(patched)
+        }
+        32 if (1..=7).contains(&alpha_bits) => {
+            let mut patched = bytes.to_vec();
+            patched[17] = (patched[17] & !0x0f) | 8;
+            Some(patched)
+        }
+        _ => None,
     }
 }
 
@@ -537,9 +549,9 @@ pub(super) fn decode(
         // The image crate reads only RGB(A) EXR layers; Unity also imports single-channel and
         // luminance ones.
         Err(_) if format == image::ImageFormat::OpenExr => return decode_exr_channels(bytes),
-        // Nor colour-mapped TGA, nor 24-bit truecolor TGA with nonzero attribute bits.
+        // Nor colour-mapped TGA, nor truecolor TGA with non-standard attribute bits.
         Err(e) if format == image::ImageFormat::Tga => {
-            if let Some(patched) = patch_24bit_tga_alpha_bits(bytes) {
+            if let Some(patched) = patch_tga_alpha_bits(bytes) {
                 image::load_from_memory_with_format(&patched, format)?
             } else {
                 return decode_color_mapped_tga(bytes).ok_or(e).map_err(Into::into);

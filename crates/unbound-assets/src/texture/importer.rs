@@ -409,7 +409,8 @@ impl Importer for TextureImporter {
     //     so guid-only PNGs/JPEGs with large metadata chunks resolve auto-cubemap layouts accurately.
     // 79: resolve Android TextureCompressionFormat.Unknown (m_Formats: 00000000) identically to
     //     ASTC (automatic ASTC_4x4/6x6/8x8 and NPOT-with-mips RGBA32 fallback), matching Unity 6000.0.
-    const VERSION: u32 = 79;
+    // 80: normalize 32-bit truecolor TGA headers with partial alpha attribute bits (1..=7) to 8.
+    const VERSION: u32 = 80;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
