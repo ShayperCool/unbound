@@ -218,15 +218,29 @@ namespace Unbound.Runtime
                 var key = (guid ?? "", fileId);
                 if (s_StandaloneMaterials.TryGetValue(key, out var cached) && cached != null)
                     return cached;
-                bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";
+                bool isExtraGuid = string.Equals(guid, BuiltinShaders.ExtraGuid, StringComparison.OrdinalIgnoreCase);
+                bool isDefaultParticle = name == "Default-Particle"
+                    || (fileId == 10301 && isExtraGuid);
+                bool isDefaultParticleSystem = name == "Default-ParticleSystem"
+                    || (fileId == 10308 && isExtraGuid);
+                bool isDefaultLine = name == "Default-Line"
+                    || (fileId == 10306 && isExtraGuid);
                 bool isDefaultSkybox = name == "Default-Skybox"
-                    || (fileId == 10304 && string.Equals(guid, BuiltinShaders.ExtraGuid, StringComparison.OrdinalIgnoreCase));
+                    || (fileId == 10304 && isExtraGuid);
                 string shaderName = name switch
                 {
                     "Default-Skybox" => "Skybox/Procedural",
-                    "Sprites-Default" or "Default-Line" => "Sprites/Default",
+                    "Sprites-Default" => "Sprites/Default",
                     "Sprites-Mask" => "Sprites/Mask",
-                    "Default-Particle" or "Default-ParticleSystem" => "Mobile/Particles/Alpha Blended",
+                    // Unity 6000.0.71f1 unity_builtin_extra (tests/projects/builtinresources):
+                    // Default-Line (10306) and Default-Particle (10301) both use
+                    // `Legacy Shaders/Particles/Alpha Blended Premultiply` (fileID 207, queue 3000),
+                    // where frag outputs `color * tex * color.a` with `Blend One OneMinusSrcAlpha`,
+                    // preserving `1 - a^2` of the destination instead of straight `1 - a`.
+                    // Default-ParticleSystem (10308) uses `Particles/Standard Unlit` (fileID 211,
+                    // queue 3000, `_ALPHABLEND_ON`).
+                    "Default-Line" or "Default-Particle" => "Legacy Shaders/Particles/Alpha Blended Premultiply",
+                    "Default-ParticleSystem" => "Particles/Standard Unlit",
                     "Default-Diffuse" => "Legacy Shaders/Diffuse",
                     "Default-UI-Material" or "UI-Default" => "UI/Default",
                     "Default-Terrain-Diffuse" => "Nature/Terrain/Diffuse",
@@ -234,14 +248,20 @@ namespace Unbound.Runtime
                     "Default-Terrain-Standard" => "Nature/Terrain/Standard",
                     _ => fileId switch
                     {
-                        10304 when string.Equals(guid, BuiltinShaders.ExtraGuid, StringComparison.OrdinalIgnoreCase) => "Skybox/Procedural",
+                        10301 when isExtraGuid => "Legacy Shaders/Particles/Alpha Blended Premultiply",
+                        10304 when isExtraGuid => "Skybox/Procedural",
+                        10306 when isExtraGuid => "Legacy Shaders/Particles/Alpha Blended Premultiply",
+                        10308 when isExtraGuid => "Particles/Standard Unlit",
                         10754 => "Sprites/Default",
                         10758 => "Sprites/Mask",
                         _ => "Standard",
                     },
                 };
                 var shader = Shader.Find(shaderName)
-                    ?? (isDefaultParticle ? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default") : null)
+                    ?? ((isDefaultParticle || isDefaultParticleSystem)
+                        ? Shader.Find("Mobile/Particles/Alpha Blended") ?? Shader.Find("Sprites/Default")
+                        : null)
+                    ?? (isDefaultLine ? Shader.Find("Sprites/Default") : null)
                     ?? Shader.Find("UI/Default")
                     ?? Shader.Find("Sprites/Default")
                     ?? Shader.Find("Standard");
@@ -264,6 +284,23 @@ namespace Unbound.Runtime
                     mat.DisableKeyword("_SUNDISK_NONE");
                     mat.DisableKeyword("_SUNDISK_HIGH_QUALITY");
                     mat.EnableKeyword("_SUNDISK_SIMPLE");
+                }
+                else if (isDefaultParticleSystem)
+                {
+                    // Matches Unity 6000.0.71f1's Default-ParticleSystem (fileID 10308):
+                    // Particles/Standard Unlit configured for Fade alpha blending in Transparent queue 3000.
+                    mat.SetColor("_Color", Color.white);
+                    mat.SetFloat("_Mode", 2f);
+                    mat.SetFloat("_SrcBlend", 5f); // BlendMode.SrcAlpha
+                    mat.SetFloat("_DstBlend", 10f); // BlendMode.OneMinusSrcAlpha
+                    mat.SetFloat("_ZWrite", 0f);
+                    mat.EnableKeyword("_ALPHABLEND_ON");
+                    mat.renderQueue = 3000;
+                    mat.mainTexture = StandaloneDefaultParticleTexture();
+                }
+                else if (isDefaultLine)
+                {
+                    // Default-Line leaves _MainTex unassigned (defaults to solid white in the shader).
                 }
                 else
                 {

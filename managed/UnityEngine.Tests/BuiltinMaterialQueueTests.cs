@@ -494,6 +494,91 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain(s_Calls, c => c.StartsWith("editor-resource", StringComparison.Ordinal));
         }
 
+        [Fact]
+        public void StandaloneBuiltinLineAndParticleMaterialsMatchUnityDefaults()
+        {
+            Register(Extra, 207, "Legacy Shaders/Particles/Alpha Blended Premultiply", 48);
+            Register(Extra, 211, "Particles/Standard Unlit", 48);
+            Register(Extra, 10753, "Sprites/Default", 48);
+            var premul = Shader.Create("Legacy Shaders/Particles/Alpha Blended Premultiply", 3000);
+            var stdUnlit = Shader.Create("Particles/Standard Unlit", 2000);
+            var spritesDefault = Shader.Create("Sprites/Default", 3000);
+            m_Owned.Add(premul);
+            m_Owned.Add(stdUnlit);
+            m_Owned.Add(spritesDefault);
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            ProjectInfo.IsAndroidPlayer = true;
+            BuiltinSpriteData.ClearStandaloneMaterialCache();
+            try
+            {
+                // Default-Line (10306) uses Legacy Shaders/Particles/Alpha Blended Premultiply
+                // and leaves _MainTex unassigned (defaults to solid white in the shader).
+                var line = BuiltinSpriteData.LoadMaterial(Extra, 10306, "Default-Line");
+                Assert.NotNull(line);
+                Assert.Equal("Default-Line", line.name);
+                Assert.Equal("Legacy Shaders/Particles/Alpha Blended Premultiply", line.shader.name);
+                Assert.Null(line.mainTexture);
+
+                // Default-Particle (10301) uses the same premultiply shader with the soft particle texture.
+                var particle = BuiltinSpriteData.LoadMaterial(Extra, 10301, "Default-Particle");
+                Assert.NotNull(particle);
+                Assert.Equal("Default-Particle", particle.name);
+                Assert.Equal("Legacy Shaders/Particles/Alpha Blended Premultiply", particle.shader.name);
+                Assert.NotNull(particle.mainTexture);
+
+                // Default-ParticleSystem (10308) uses Particles/Standard Unlit in Transparent Fade mode.
+                var particleSystem = BuiltinSpriteData.LoadMaterial(Extra, 10308, "Default-ParticleSystem");
+                Assert.NotNull(particleSystem);
+                Assert.Equal("Default-ParticleSystem", particleSystem.name);
+                Assert.Equal("Particles/Standard Unlit", particleSystem.shader.name);
+                Assert.Contains("_ALPHABLEND_ON", particleSystem.shaderKeywords);
+                Assert.Equal(3000, particleSystem.renderQueue);
+                Assert.Equal(2f, particleSystem.GetFloat("_Mode"));
+                Assert.Equal(5f, particleSystem.GetFloat("_SrcBlend"));
+                Assert.Equal(10f, particleSystem.GetFloat("_DstBlend"));
+                Assert.Equal(0f, particleSystem.GetFloat("_ZWrite"));
+                Assert.NotNull(particleSystem.mainTexture);
+
+                // Control: Sprites-Default still resolves to Sprites/Default.
+                var spriteMat = BuiltinSpriteData.LoadMaterial(Extra, 10754, "Sprites-Default");
+                Assert.NotNull(spriteMat);
+                Assert.Equal("Sprites/Default", spriteMat.shader.name);
+            }
+            finally
+            {
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
+        public void LegacyZeroGuidBuiltinShaderReferenceResolvesToBuiltinShader()
+        {
+            Register(Extra, 203, "Legacy Shaders/Particles/Alpha Blended", 48);
+            var alphaBlended = Shader.Create("Legacy Shaders/Particles/Alpha Blended", 3000);
+            m_Owned.Add(alphaBlended);
+
+            var material = new Material();
+            m_Owned.Add(material);
+            material.ReadSerialized(TestYaml.DocumentBody(@"Material:
+  m_Name: LegacyParticleMat
+  m_Shader: {fileID: 203, guid: 00000000000000000000000000000000, type: 0}
+"), new BuiltinReferences());
+            Assert.Equal("Legacy Shaders/Particles/Alpha Blended", material.shader.name);
+            Assert.Null(material.UnresolvedShaderReference);
+
+            // Control: an unknown zero-GUID fileID remains unresolved (falls back to ErrorShader).
+            var unknown = new Material();
+            m_Owned.Add(unknown);
+            unknown.ReadSerialized(TestYaml.DocumentBody(@"Material:
+  m_Name: UnknownZeroGuidMat
+  m_Shader: {fileID: 999999, guid: 00000000000000000000000000000000, type: 0}
+"), new BuiltinReferences());
+            Assert.NotNull(unknown.UnresolvedShaderReference);
+            Assert.Same(Shader.Find("Hidden/InternalErrorShader"), unknown.shader);
+        }
+
         sealed class BuiltinReferences : IReferenceResolver
         {
             public Object Resolve(ObjectRef reference, Type expected) =>

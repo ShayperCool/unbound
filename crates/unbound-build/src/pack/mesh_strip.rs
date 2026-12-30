@@ -746,9 +746,8 @@ impl<'a> MaterialShaderAnalyzer<'a> {
                 // Unlit/Transparent (10750), Unlit/Transparent Cutout (10751),
                 // Unlit/Texture (10752), Unlit/Color (10755).
                 10750 | 10751 | 10752 | 10755 => 0,
-                // Sprites/Default (10753), Sprites/Mask (10757), UI/Default (10770),
-                // UI/Default Font (10782), UI/DefaultETC1 (10783): read vertex Color, never Tangent.
-                10753 | 10757 | 10770 | 10782 | 10783 => REQ_COLOR,
+                // Sprites/*, UI/*, Particles/*: read vertex Color, never Tangent.
+                200..=211 | 10720..=10723 | 10753 | 10757 | 10770 | 10782 | 10783 => REQ_COLOR,
                 // Legacy Shaders/Diffuse (7), Mobile/Diffuse (10703).
                 7 | 10703 => REQ_UV1,
                 _ => return REQ_ALL,

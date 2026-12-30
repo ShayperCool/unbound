@@ -147,6 +147,14 @@ namespace UnityEngine
             StopMeasuringPropertyStorage();
             var shaderRef = body.Ref("m_Shader");
             var shader = shaderRef.IsNull ? null : resolver.Resolve(shaderRef, typeof(Shader)) as Shader;
+            if (shader == null && shaderRef.IsLocal && shaderRef.FileId > 0 && shaderRef.Type == 0)
+            {
+                // Older Unity materials serialize built-in shaders with an all-zero GUID
+                // (`{fileID: <id>, guid: 00000000000000000000000000000000, type: 0}`), which
+                // ObjectRef normalizes to Guid = null. Resolve those against built-in resources.
+                shader = BuiltinShaders.Resolve(BuiltinShaders.ExtraGuid, shaderRef.FileId) as Shader
+                    ?? BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, shaderRef.FileId) as Shader;
+            }
             m_State.m_UnresolvedShader = shader == null ? shaderRef : null;
             m_Shader = shader != null ? shader : ErrorShader;
             m_CustomRenderQueue = body.Int("m_CustomRenderQueue", -1);

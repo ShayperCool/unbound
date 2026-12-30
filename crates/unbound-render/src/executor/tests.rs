@@ -3627,3 +3627,282 @@ fn downlevel_no_view_formats_resolve_grab_copy_and_midframe_color_space() {
         wgpu::TextureFormat::Rgba8UnormSrgb
     );
 }
+
+#[cfg(feature = "runtime-shader-compile")]
+fn test_renderer_with_shaders(
+    prefix: &str,
+    shaders: &[(&str, &str)],
+    platform_defines: Vec<String>,
+) -> Option<(
+    UnityRenderer,
+    std::sync::MutexGuard<'static, ()>,
+    std::path::PathBuf,
+)> {
+    let guard = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let adapter = crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()?;
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_{prefix}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    for (filename, source) in shaders {
+        std::fs::write(tmp_dir.join(filename), source).unwrap();
+    }
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines,
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    Some((
+        UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            true,
+            None,
+        ),
+        guard,
+        tmp_dir,
+    ))
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
+fn default_line_premultiply_blend_matches_unity_vs_sprites_default_control() {
+    // Exact fragment math and blend state of Unity's `Legacy Shaders/Particles/Alpha Blended Premultiply`
+    // (used by `Default-Line` fileID 10306): `color * tex * color.a` with `Blend One OneMinusSrcAlpha`,
+    // yielding `src.rgb * a + dst.rgb * (1 - a * a)`.
+    const DEFAULT_LINE_PREMUL: &str = r#"
+Shader "Test/DefaultLinePremul" {
+Properties {
+    _MainTex ("Particle Texture", 2D) = "white" {}
+}
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Blend One OneMinusSrcAlpha
+    ColorMask RGB
+    Cull Off ZWrite Off ZTest Always
+    Pass {
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; float2 uv : TEXCOORD0; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = float4(v.vertex.xy, 0.5, 1.0);
+            o.color = v.color;
+            o.uv = v.uv;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return i.color * _MainTex.Sample(sampler_MainTex, i.uv) * i.color.a;
+        }
+        ENDHLSL
+    }
+}
+}
+"#;
+    // Control: `Sprites/Default` premultiplied straight alpha (`(color.rgb * a, a)` with
+    // `Blend One OneMinusSrcAlpha`, yielding `src.rgb * a + dst.rgb * (1 - a)`).
+    const SPRITES_DEFAULT_CONTROL: &str = r#"
+Shader "Test/SpritesDefaultControl" {
+Properties {
+    _MainTex ("Sprite Texture", 2D) = "white" {}
+}
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Blend One OneMinusSrcAlpha
+    Cull Off ZWrite Off ZTest Always
+    Pass {
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; float2 uv : TEXCOORD0; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = float4(v.vertex.xy, 0.5, 1.0);
+            o.color = v.color;
+            o.uv = v.uv;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float4 c = i.color * _MainTex.Sample(sampler_MainTex, i.uv);
+            c.rgb *= c.a;
+            return c;
+        }
+        ENDHLSL
+    }
+}
+}
+"#;
+
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "default_line_blend",
+        &[
+            ("DefaultLinePremul.shader", DEFAULT_LINE_PREMUL),
+            ("SpritesDefaultControl.shader", SPRITES_DEFAULT_CONTROL),
+        ],
+        vec!["SHADER_API_MOBILE".into()],
+    ) else {
+        return;
+    };
+
+    // Translucent red/rose line vertex color with alpha = 0.4 over a pale lilac background.
+    let mut quad = fullscreen_quad_mesh();
+    quad.colors = vec![
+        crate::protocol::Vector4 {
+            x: 0.55,
+            y: 0.15,
+            z: 0.25,
+            w: 0.4,
+        };
+        4
+    ];
+    renderer.apply(Upload::UploadMesh(1, quad));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 4,
+            height: 4,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        1,
+        owned::Material {
+            shader: "Test/DefaultLinePremul".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        2,
+        owned::Material {
+            shader: "Test/SpritesDefaultControl".into(),
+            ..Default::default()
+        },
+    ));
+
+    let bg = [0.85_f32, 0.82, 0.92, 1.0];
+    let run_pass = |renderer: &mut UnityRenderer, material: u64| -> Vec<u8> {
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 4,
+                    screen_height: 4,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: bg,
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        renderer
+            .read_texture(30, 0, 0, [1, 1, 1, 1], TextureReadOptions::default())
+            .expect("read blended pixel")
+    };
+
+    let premul_px = run_pass(&mut renderer, 1);
+    let sprite_px = run_pass(&mut renderer, 2);
+
+    // Expected Default-Line premultiply: c * a + bg * (1 - a^2) = c * 0.4 + bg * 0.84
+    // R: 0.55*0.4 + 0.85*0.84 = 0.934 -> 238, G: 0.15*0.4 + 0.82*0.84 = 0.7488 -> 191,
+    // B: 0.25*0.4 + 0.92*0.84 = 0.8728 -> 223.
+    // Expected Sprites/Default control: c * a + bg * (1 - a) = c * 0.4 + bg * 0.60
+    // R: 0.55*0.4 + 0.85*0.60 = 0.730 -> 186, G: 0.15*0.4 + 0.82*0.60 = 0.552 -> 141,
+    // B: 0.25*0.4 + 0.92*0.60 = 0.652 -> 166.
+    for (ch, (&got, &exp)) in premul_px[..3]
+        .iter()
+        .zip([238u8, 191, 223].iter())
+        .enumerate()
+    {
+        assert!(
+            got.abs_diff(exp) <= 2,
+            "Default-Line premultiply channel {ch}: got {got}, expected ~{exp} (px={premul_px:?})"
+        );
+    }
+    for (ch, (&got, &exp)) in sprite_px[..3]
+        .iter()
+        .zip([186u8, 141, 166].iter())
+        .enumerate()
+    {
+        assert!(
+            got.abs_diff(exp) <= 2,
+            "Sprites/Default control channel {ch}: got {got}, expected ~{exp} (px={sprite_px:?})"
+        );
+    }
+    // Premultiply must stay significantly brighter (+50 RGB) than straight alpha over a light bg.
+    assert!(
+        premul_px[1] >= sprite_px[1] + 45 && premul_px[2] >= sprite_px[2] + 50,
+        "Default-Line premultiply {premul_px:?} must preserve 1-a^2 background vs straight alpha {sprite_px:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -114,6 +114,7 @@ const ESSENTIAL_BUILTIN_ONLY_SHADERS: &[&str] = &[
     "Mobile/Particles/Alpha Blended",
     "Legacy Shaders/Particles/Additive",
     "Legacy Shaders/Particles/Alpha Blended",
+    "Legacy Shaders/Particles/Alpha Blended Premultiply",
     "Mobile/Diffuse",
     "Mobile/Bumped Diffuse",
     "Legacy Shaders/Diffuse",
@@ -5721,12 +5722,15 @@ fn resolve_material_shader_name(
         .get("fileID")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    let is_builtin_guid =
-        guid.is_empty() || guid == BUILTIN_EXTRA_GUID || guid == BUILTIN_DEFAULT_GUID;
+    const BUILTIN_ZERO_GUID: &str = "00000000000000000000000000000000";
+    let is_builtin_guid = guid.is_empty()
+        || guid == BUILTIN_ZERO_GUID
+        || guid == BUILTIN_EXTRA_GUID
+        || guid == BUILTIN_DEFAULT_GUID;
     if !is_builtin_guid {
         return guid_to_shader_name.get(&guid).cloned();
     }
-    let lookup_guid = if guid.is_empty() {
+    let lookup_guid = if guid.is_empty() || guid == BUILTIN_ZERO_GUID {
         BUILTIN_EXTRA_GUID
     } else {
         guid.as_str()
@@ -5753,12 +5757,53 @@ fn builtin_shader_name_for_file_id(guid: &str, file_id: i64) -> Option<&'static 
         };
     }
     match file_id {
+        1 => Some("Legacy Shaders/Diffuse Fast"),
+        2 => Some("Legacy Shaders/Bumped Diffuse"),
+        3 => Some("Legacy Shaders/Specular"),
+        4 => Some("Legacy Shaders/Bumped Specular"),
+        5 => Some("Legacy Shaders/Diffuse Detail"),
         6 => Some("Legacy Shaders/VertexLit"),
         7 => Some("Legacy Shaders/Diffuse"),
+        8 => Some("Legacy Shaders/Parallax Diffuse"),
+        9 => Some("Legacy Shaders/Parallax Specular"),
+        10 => Some("Legacy Shaders/Self-Illumin/Diffuse"),
+        11 => Some("Legacy Shaders/Self-Illumin/Bumped Diffuse"),
+        12 => Some("Legacy Shaders/Self-Illumin/Specular"),
+        13 => Some("Legacy Shaders/Self-Illumin/Bumped Specular"),
+        14 => Some("Legacy Shaders/Self-Illumin/VertexLit"),
+        15 => Some("Legacy Shaders/Self-Illumin/Parallax Diffuse"),
+        16 => Some("Legacy Shaders/Self-Illumin/Parallax Specular"),
+        20 => Some("Legacy Shaders/Reflective/Diffuse"),
+        21 => Some("Legacy Shaders/Reflective/Bumped Diffuse"),
+        22 => Some("Legacy Shaders/Reflective/Specular"),
+        23 => Some("Legacy Shaders/Reflective/Bumped Specular"),
+        24 => Some("Legacy Shaders/Reflective/VertexLit"),
+        25 => Some("Legacy Shaders/Reflective/Bumped Unlit"),
+        26 => Some("Legacy Shaders/Reflective/Bumped VertexLit"),
+        27 => Some("Legacy Shaders/Reflective/Parallax Diffuse"),
+        28 => Some("Legacy Shaders/Reflective/Parallax Specular"),
+        30 => Some("Legacy Shaders/Transparent/Diffuse"),
+        31 => Some("Legacy Shaders/Transparent/Bumped Diffuse"),
+        32 => Some("Legacy Shaders/Transparent/Specular"),
+        33 => Some("Legacy Shaders/Transparent/Bumped Specular"),
+        34 => Some("Legacy Shaders/Transparent/VertexLit"),
+        35 => Some("Legacy Shaders/Transparent/Parallax Diffuse"),
+        36 => Some("Legacy Shaders/Transparent/Parallax Specular"),
         40 => Some("Legacy Shaders/Lightmapped/VertexLit"),
+        41 => Some("Legacy Shaders/Lightmapped/Diffuse"),
+        42 => Some("Legacy Shaders/Lightmapped/Bumped Diffuse"),
+        43 => Some("Legacy Shaders/Lightmapped/Specular"),
+        44 => Some("Legacy Shaders/Lightmapped/Bumped Specular"),
         45 => Some("Standard (Specular setup)"),
         46 => Some("Standard"),
         47 => Some("Autodesk Interactive"),
+        50 => Some("Legacy Shaders/Transparent/Cutout/VertexLit"),
+        51 => Some("Legacy Shaders/Transparent/Cutout/Diffuse"),
+        52 => Some("Legacy Shaders/Transparent/Cutout/Bumped Diffuse"),
+        53 => Some("Legacy Shaders/Transparent/Cutout/Specular"),
+        54 => Some("Legacy Shaders/Transparent/Cutout/Bumped Specular"),
+        100 => Some("Legacy Shaders/Decal"),
+        101 => Some("FX/Flare"),
         103 => Some("Skybox/Cubemap"),
         104 => Some("Skybox/6 Sided"),
         105 => Some("Hidden/Internal-Halo"),
@@ -5766,18 +5811,43 @@ fn builtin_shader_name_for_file_id(guid: &str, file_id: i64) -> Option<&'static 
         108 => Some("Skybox/Panoramic"),
         200 => Some("Legacy Shaders/Particles/Additive"),
         201 => Some("Legacy Shaders/Particles/~Additive-Multiply"),
+        202 => Some("Legacy Shaders/Particles/Additive (Soft)"),
         203 => Some("Legacy Shaders/Particles/Alpha Blended"),
+        205 => Some("Legacy Shaders/Particles/Multiply"),
+        206 => Some("Legacy Shaders/Particles/Multiply (Double)"),
+        207 => Some("Legacy Shaders/Particles/Alpha Blended Premultiply"),
+        208 => Some("Legacy Shaders/Particles/VertexLit Blended"),
+        209 => Some("Legacy Shaders/Particles/Anim Alpha Blended"),
         210 => Some("Particles/Standard Surface"),
         211 => Some("Particles/Standard Unlit"),
         10500 => Some("Hidden/TerrainEngine/Details/Vertexlit"),
+        10700 => Some("Mobile/Skybox"),
+        10701 => Some("Mobile/VertexLit"),
         10703 => Some("Mobile/Diffuse"),
         10704 => Some("Mobile/Bumped Diffuse"),
+        10705 => Some("Mobile/Bumped Specular"),
+        10706 => Some("Mobile/Bumped Specular (1 Directional Realtime Light)"),
+        10707 => Some("Mobile/VertexLit (Only Directional Lights)"),
+        10708 => Some("Mobile/Unlit (Supports Lightmap)"),
+        10720 => Some("Mobile/Particles/Additive"),
+        10721 => Some("Mobile/Particles/Alpha Blended"),
+        10722 => Some("Mobile/Particles/VertexLit Blended"),
+        10723 => Some("Mobile/Particles/Multiply"),
         10750 => Some("Unlit/Transparent"),
         10751 => Some("Unlit/Transparent Cutout"),
         10752 => Some("Unlit/Texture"),
         10753 => Some("Sprites/Default"),
         10755 => Some("Unlit/Color"),
         10757 => Some("Sprites/Mask"),
+        10760 => Some("UI/Unlit/Transparent"),
+        10761 => Some("UI/Unlit/Detail"),
+        10762 => Some("UI/Unlit/Text"),
+        10763 => Some("UI/Unlit/Text Detail"),
+        10764 => Some("UI/Lit/Transparent"),
+        10765 => Some("UI/Lit/Bumped"),
+        10766 => Some("UI/Lit/Detail"),
+        10767 => Some("UI/Lit/Refraction"),
+        10768 => Some("UI/Lit/Refraction Detail"),
         10770 => Some("UI/Default"),
         10782 => Some("UI/Default Font"),
         10783 => Some("UI/DefaultETC1"),
@@ -11500,7 +11570,7 @@ public class ShaderLoader : MonoBehaviour {
                 );
             }
         }
-        assert!(checked_extra >= 25);
+        assert!(checked_extra >= 80);
         assert_eq!(checked_default, ref_default.len());
 
         // Regression checks: extra 10755 is Unlit/Color (NOT Sprites/Mask), while default 10755
@@ -11627,5 +11697,65 @@ public class ShaderLoader : MonoBehaviour {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_shader_file_id_table_and_zero_guid_resolution_match_unity() {
+        assert!(
+            ESSENTIAL_BUILTIN_ONLY_SHADERS
+                .contains(&"Legacy Shaders/Particles/Alpha Blended Premultiply"),
+            "Default-Line / Default-Particle shader must be included in Built-in RP essentials"
+        );
+        for (file_id, expected) in [
+            (7, "Legacy Shaders/Diffuse"),
+            (45, "Standard (Specular setup)"),
+            (46, "Standard"),
+            (105, "Hidden/Internal-Halo"),
+            (106, "Skybox/Procedural"),
+            (108, "Skybox/Panoramic"),
+            (200, "Legacy Shaders/Particles/Additive"),
+            (203, "Legacy Shaders/Particles/Alpha Blended"),
+            (207, "Legacy Shaders/Particles/Alpha Blended Premultiply"),
+            (211, "Particles/Standard Unlit"),
+            (10703, "Mobile/Diffuse"),
+            (10721, "Mobile/Particles/Alpha Blended"),
+            (10750, "Unlit/Transparent"),
+            (10751, "Unlit/Transparent Cutout"),
+            (10752, "Unlit/Texture"),
+            (10753, "Sprites/Default"),
+            (10755, "Unlit/Color"),
+            (10757, "Sprites/Mask"),
+            (10770, "UI/Default"),
+            (10782, "UI/Default Font"),
+            (10783, "UI/DefaultETC1"),
+        ] {
+            assert_eq!(
+                builtin_shader_name_for_file_id(BUILTIN_EXTRA_GUID, file_id),
+                Some(expected),
+                "unity_builtin_extra shader fileID {file_id} must map to {expected}"
+            );
+        }
+
+        // Legacy zero-GUID material reference (`guid: 00000000000000000000000000000000`) resolves
+        // via builtin_file_ids first and falls back to the canonical fileID table.
+        let docs = unbound_yaml::parse_documents(
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Shader: {fileID: 203, guid: 00000000000000000000000000000000, type: 0}\n",
+        )
+        .unwrap();
+        let shader_ref = docs[0].body.get("m_Shader").unwrap();
+        let empty_guids = HashMap::new();
+        let mut builtin_ids = HashMap::new();
+        assert_eq!(
+            resolve_material_shader_name(shader_ref, &empty_guids, &builtin_ids).as_deref(),
+            Some("Legacy Shaders/Particles/Alpha Blended")
+        );
+        builtin_ids.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 203),
+            "Legacy Shaders/Particles/Alpha Blended".to_string(),
+        );
+        assert_eq!(
+            resolve_material_shader_name(shader_ref, &empty_guids, &builtin_ids).as_deref(),
+            Some("Legacy Shaders/Particles/Alpha Blended")
+        );
     }
 }
