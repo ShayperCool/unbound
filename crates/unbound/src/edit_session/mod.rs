@@ -19,13 +19,9 @@ mod subprocesses;
 mod tests;
 
 use serde_json::Value;
-use std::{
-    path::PathBuf,
-    sync::{Arc, mpsc::SyncSender},
-    time::Instant,
-};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 use unbound_editor_ui::{EditorBridge, RefreshFlags};
-use unbound_mcp::{McpServer, ToolOutput};
+use unbound_mcp::{CommandReply, McpServer, ToolOutput};
 use unbound_runtime::{
     Game, RenderMode, checkpoint::CheckpointStore, watch::PendingChangeAccumulator,
 };
@@ -53,12 +49,12 @@ enum PendingOp {
     WaitFrames {
         remaining: u32,
         started_frame: u32,
-        reply: SyncSender<ToolOutput>,
+        reply: CommandReply,
     },
     InputFrames {
         remaining: u32,
         summary: Value,
-        reply: SyncSender<ToolOutput>,
+        reply: CommandReply,
     },
     NativePlayStep {
         remaining: u32,
@@ -72,7 +68,7 @@ enum PendingOp {
         deadline: Instant,
         max_frames: u32,
         frames_waited: u32,
-        reply: SyncSender<ToolOutput>,
+        reply: CommandReply,
     },
 }
 

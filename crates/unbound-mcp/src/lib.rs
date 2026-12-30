@@ -15,12 +15,13 @@ pub use facade::{
 pub use http::HttpServer;
 pub use nunit::{TestCaseResult, TestRunReport, parse_nunit_xml};
 pub use protocol::{
-    CancelResult, CommandControl, CommandState, DEFAULT_SESSION_ID, JsonRpcError, JsonRpcRequest,
-    JsonRpcResponse, McpCommand, Router, ToolOutput,
+    CancelResult, CommandControl, CommandReply, CommandState, DEFAULT_SESSION_ID, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse, McpCommand, Router, ToolOutput,
 };
 pub use state::{
     CompileDiagnostic, CompileState, ConsoleBuffer, ConsoleCounts, ConsoleEntry, ConsoleLevel,
     ConsoleQueryResult, RenderMode, SessionPhase, SharedState, StageBreadcrumb, StatusSnapshot,
+    WaitReadyOutcome,
 };
 pub use stdio::StdioTransport;
 pub use tools::{ToolDefinition, all_tools};

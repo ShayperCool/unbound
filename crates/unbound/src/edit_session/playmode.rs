@@ -1,7 +1,7 @@
 use super::EditSession;
 use serde_json::{Value, json};
-use std::{sync::mpsc::SyncSender, time::Instant};
-use unbound_mcp::{ConsoleLevel, SessionPhase, ToolOutput};
+use std::time::Instant;
+use unbound_mcp::{CommandReply, ConsoleLevel, SessionPhase, ToolOutput};
 use unbound_runtime::{FrameInput, RenderMode};
 
 impl EditSession {
@@ -112,7 +112,7 @@ impl EditSession {
         Ok(just_initialized)
     }
 
-    pub(super) fn handle_play_enter(&mut self, arguments: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn handle_play_enter(&mut self, arguments: Value, reply: CommandReply) {
         let just_initialized = match self.apply_optional_sim_config(&arguments) {
             Ok(init) => init,
             Err(err_out) => {
@@ -169,11 +169,7 @@ impl EditSession {
         let _ = reply.send(out);
     }
 
-    pub(super) fn handle_playmode_control(
-        &mut self,
-        arguments: Value,
-        reply: SyncSender<ToolOutput>,
-    ) {
+    pub(super) fn handle_playmode_control(&mut self, arguments: Value, reply: CommandReply) {
         let just_initialized = match self.apply_optional_sim_config(&arguments) {
             Ok(init) => init,
             Err(err_out) => {
@@ -197,7 +193,7 @@ impl EditSession {
         })));
     }
 
-    pub(super) fn handle_play_step(&mut self, arguments: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn handle_play_step(&mut self, arguments: Value, reply: CommandReply) {
         let phase = self.mcp.shared().phase();
         if !matches!(phase, SessionPhase::Play | SessionPhase::Paused) {
             let _ = reply.send(self.error_out("invalid_phase", "play_step requires Play mode."));
@@ -347,7 +343,7 @@ impl EditSession {
         })));
     }
 
-    pub(super) fn handle_screenshot(&mut self, arguments: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn handle_screenshot(&mut self, arguments: Value, reply: CommandReply) {
         let force_render = arguments
             .get("force_render")
             .or_else(|| arguments.get("forceRender"))

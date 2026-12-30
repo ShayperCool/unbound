@@ -4,13 +4,12 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::mpsc::SyncSender,
     time::{Duration, Instant},
 };
-use unbound_mcp::{ToolOutput, parse_nunit_xml};
+use unbound_mcp::{CommandReply, ToolOutput, parse_nunit_xml};
 
 impl EditSession {
-    pub(super) fn spawn_tests_run(&self, args: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn spawn_tests_run(&self, args: Value, reply: CommandReply) {
         let mode = args
             .get("mode")
             .and_then(|v| v.as_str())
@@ -66,7 +65,7 @@ impl EditSession {
         }
     }
 
-    pub(super) fn spawn_build_command(&self, args: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn spawn_build_command(&self, args: Value, reply: CommandReply) {
         let action = args
             .get("action")
             .and_then(|v| v.as_str())

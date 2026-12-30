@@ -977,6 +977,19 @@ namespace UnityEngine.Tests
                 Assert.Equal("invalid_argument", badSpaceMcp.RootElement.GetProperty("error").GetProperty("code").GetString());
             }
 
+            // Explicit empty string space must also return invalid_argument across both FFI and MCP paths.
+            var emptySpaceFfi = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpTransformSet,
+                EncodeTransformSetOpBytes(id: GoHandle(targetGui), space: "", returnResult: true)));
+            Assert.False(emptySpaceFfi.Ok);
+            Assert.StartsWith("invalid_argument:", emptySpaceFfi.Err);
+
+            using (var emptySpaceMcp = ExecMcp("transform_set", new { id = GoHandle(targetMcp), space = "" }))
+            {
+                Assert.False(emptySpaceMcp.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal("invalid_argument", emptySpaceMcp.RootElement.GetProperty("error").GetProperty("code").GetString());
+            }
+
             string staleHandle = $"go:{EditorSession.SessionGeneration + 999}:{targetGui.GetInstanceID()}";
             var staleFfi = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
                 OpTransformSet,

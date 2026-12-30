@@ -1,7 +1,7 @@
 use super::EditSession;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::mpsc::SyncSender, time::Instant};
-use unbound_mcp::{ConsoleLevel, SessionPhase, ToolOutput};
+use std::{path::PathBuf, time::Instant};
+use unbound_mcp::{CommandReply, ConsoleLevel, SessionPhase, ToolOutput};
 use unbound_runtime::{
     FrameInput,
     checkpoint::{
@@ -12,7 +12,7 @@ use unbound_runtime::{
 };
 
 impl EditSession {
-    pub(super) fn handle_checkpoint(&mut self, arguments: Value, reply: SyncSender<ToolOutput>) {
+    pub(super) fn handle_checkpoint(&mut self, arguments: Value, reply: CommandReply) {
         let Some(action) = arguments.get("action").and_then(Value::as_str) else {
             let _ = reply.send(self.error_out(
                 "invalid_argument",
