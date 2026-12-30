@@ -50,7 +50,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 27
+#define UA3_VERSION 28
 
 struct ua3_scene_def
 {
@@ -4286,17 +4286,14 @@ UA3_API uint64_t ua3_shape_box( uint64_t body, const ua3_shape_def* def, ua3_vec
 	return attach( body, def, PxBoxGeometry( h ), PxTransform( center, safe_normalized_quat( rotation ) ) );
 }
 
-// Convex points and their rigid local pose. The compatibility argument selects
-// collider-local cooking or the previous body-frame cooking; 0 when no hull is made.
-UA3_API uint64_t ua3_shape_hull( uint64_t body, const ua3_shape_def* def, const PxVec3* points, int count,
-	ua3_vec3 position, ua3_quat rotation, int localFrame )
+// Convex hull data cooked from collider-local (localFrame != 0) or body-frame (localFrame == 0)
+// points; released when the caller and every shape using it let go.
+UA3_API void* ua3_hull_create( const PxVec3* points, int count, int localFrame )
 {
-	if ( count < 4 || !ensure_sdk() )
+	if ( count < 4 || points == nullptr || !ensure_sdk() )
 	{
-		return 0;
+		return nullptr;
 	}
-	const PxTransform localPose{ PxVec3( position ), PxQuat( rotation ) };
-	if ( !localPose.isValid() ) return 0;
 	PxConvexMeshDesc desc;
 	desc.points.count = static_cast<PxU32>( count );
 	desc.points.stride = sizeof( PxVec3 );
@@ -4304,11 +4301,39 @@ UA3_API uint64_t ua3_shape_hull( uint64_t body, const ua3_shape_def* def, const 
 	desc.flags = PxConvexFlag::eCOMPUTE_CONVEX;
 	if ( !localFrame ) desc.flags |= PxConvexFlag::eSHIFT_VERTICES;
 	desc.vertexLimit = 255;
-	PxConvexMesh* mesh = nullptr;
+	std::lock_guard<std::mutex> cookLock( s_cookingMutex );
+	return s_cooking->createConvexMesh( desc, s_physics->getPhysicsInsertionCallback() );
+}
+
+UA3_API void ua3_hull_destroy( void* hull )
+{
+	if ( hull != nullptr )
 	{
-		std::lock_guard<std::mutex> cookLock( s_cookingMutex );
-		mesh = s_cooking->createConvexMesh( desc, s_physics->getPhysicsInsertionCallback() );
+		static_cast<PxConvexMesh*>( hull )->release();
 	}
+}
+
+UA3_API uint64_t ua3_shape_hull_cached( uint64_t body, const ua3_shape_def* def, const void* hull,
+	ua3_vec3 position, ua3_quat rotation )
+{
+	if ( hull == nullptr )
+	{
+		return 0;
+	}
+	const PxTransform localPose{ PxVec3( position ), PxQuat( rotation ) };
+	if ( !localPose.isValid() ) return 0;
+	PxConvexMesh* mesh = const_cast<PxConvexMesh*>( static_cast<const PxConvexMesh*>( hull ) );
+	return attach( body, def, PxConvexMeshGeometry( mesh ), localPose );
+}
+
+// Convex points and their rigid local pose. The compatibility argument selects
+// collider-local cooking or the previous body-frame cooking; 0 when no hull is made.
+UA3_API uint64_t ua3_shape_hull( uint64_t body, const ua3_shape_def* def, const PxVec3* points, int count,
+	ua3_vec3 position, ua3_quat rotation, int localFrame )
+{
+	const PxTransform localPose{ PxVec3( position ), PxQuat( rotation ) };
+	if ( !localPose.isValid() ) return 0;
+	PxConvexMesh* mesh = static_cast<PxConvexMesh*>( ua3_hull_create( points, count, localFrame ) );
 	if ( mesh == nullptr )
 	{
 		return 0;
@@ -4398,6 +4423,20 @@ UA3_API uint64_t ua3_shape_mesh( uint64_t body, const ua3_shape_def* def, const 
 	}
 	PxTriangleMesh* m = const_cast<PxTriangleMesh*>( static_cast<const PxTriangleMesh*>( mesh ) );
 	return attach( body, def, PxTriangleMeshGeometry( m, PxMeshScale( scale ) ), PxTransform( PxIdentity ) );
+}
+
+UA3_API uint64_t ua3_shape_mesh_posed( uint64_t body, const ua3_shape_def* def, const void* mesh,
+	ua3_vec3 scaleIn, ua3_vec3 position, ua3_quat rotation )
+{
+	PxVec3 scale = scaleIn;
+	if ( mesh == nullptr )
+	{
+		return 0;
+	}
+	const PxTransform localPose{ PxVec3( position ), safe_normalized_quat( PxQuat( rotation ) ) };
+	if ( !localPose.isValid() ) return 0;
+	PxTriangleMesh* m = const_cast<PxTriangleMesh*>( static_cast<const PxTriangleMesh*>( mesh ) );
+	return attach( body, def, PxTriangleMeshGeometry( m, PxMeshScale( scale ) ), localPose );
 }
 
 // A terrain's height field as Unity builds it: rows along x, columns along z, heights as Unity's

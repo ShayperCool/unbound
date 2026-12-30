@@ -15,7 +15,7 @@ namespace Unbound.Box3D
         const string Library = "unbound_physx";
 
         /// <summary>The shim version this binding was written for.</summary>
-        internal const int Version = 27;
+        internal const int Version = 28;
 
         // The per-body accessors acquire native state and scene RW locks, so they keep standard
         // GC transitions to stay safe if a concurrent step invokes managed contact callbacks.
@@ -305,10 +305,14 @@ namespace Unbound.Box3D
         [LibraryImport(Library)] internal static partial ulong ua3_shape_capsule(ulong body, in ShapeDef def, Vector3 center1, Vector3 center2, float radius);
         [LibraryImport(Library)] internal static partial ulong ua3_shape_box(ulong body, in ShapeDef def, Vector3 center, Quaternion rotation, Vector3 halfExtents);
         [LibraryImport(Library)] internal static partial void ua3_shape_update_box(ulong shape, in ShapeDef def, Vector3 center, Quaternion rotation, Vector3 halfExtents);
+        [LibraryImport(Library)] internal static partial IntPtr ua3_hull_create(Vector3* points, int count, int localFrame);
+        [LibraryImport(Library)] internal static partial void ua3_hull_destroy(IntPtr hull);
+        [LibraryImport(Library)] internal static partial ulong ua3_shape_hull_cached(ulong body, in ShapeDef def, IntPtr hull, Vector3 position, Quaternion rotation);
         [LibraryImport(Library)] internal static partial ulong ua3_shape_hull(ulong body, in ShapeDef def, Vector3* points, int count, Vector3 position, Quaternion rotation, int localFrame);
         [LibraryImport(Library)] internal static partial IntPtr ua3_mesh_create(Vector3* vertices, int vertexCount, int* indices, int triangleCount);
         [LibraryImport(Library)] internal static partial void ua3_mesh_destroy(IntPtr mesh);
         [LibraryImport(Library)] internal static partial ulong ua3_shape_mesh(ulong body, in ShapeDef def, IntPtr mesh, Vector3 scale);
+        [LibraryImport(Library)] internal static partial ulong ua3_shape_mesh_posed(ulong body, in ShapeDef def, IntPtr mesh, Vector3 scale, Vector3 position, Quaternion rotation);
         /// <summary>A height field: rows along x, columns along z, Unity's 16-bit heights, a hole
         /// flag per cell (rows - 1 by columns - 1).</summary>
         [LibraryImport(Library)] internal static partial IntPtr ua3_height_field_samples(short* heights, byte* holes, int rows, int columns, int tessellate);

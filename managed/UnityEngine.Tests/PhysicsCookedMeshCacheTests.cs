@@ -86,9 +86,10 @@ namespace UnityEngine.Tests
             mesh.RecalculateBounds();
         }
 
-        static MeshCollider AttachMeshCollider(GameObject go, Mesh mesh, MeshColliderCookingOptions? options = null)
+        static MeshCollider AttachMeshCollider(GameObject go, Mesh mesh, MeshColliderCookingOptions? options = null, bool convex = false)
         {
             var mc = go.AddComponent<MeshCollider>();
+            mc.convex = convex;
             if (options.HasValue) mc.cookingOptions = options.Value;
             mc.sharedMesh = mesh;
             Physics.SyncTransforms();
@@ -246,29 +247,222 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void NonPureScaleOffsetChildColliderBypassesCacheCleanly()
+        public void RigidOffsetRotatedChildConcaveColliderReusesCachedTriangleMesh()
         {
             var mesh = MakeCube(1f, "OffsetChildCube");
+            int cooks0 = CookedMeshCache.s_CookCount;
+            int hits0 = CookedMeshCache.s_HitCount;
+
+            // Seed cache with a static unrotated collider at scale (1, 1, 1).
+            var staticPos = Origin + new Vector3(-40f, 0f, 0f);
+            var staticGo = MakeGo("StaticSeed", staticPos);
+            AttachMeshCollider(staticGo, mesh);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+
             var parentPos = Origin + new Vector3(-60f, 0f, 0f);
             var parent = MakeGo("KinematicParent", parentPos);
             var rb = parent.AddComponent<Rigidbody>();
             rb.isKinematic = true;
 
-            var child = MakeGo("OffsetChild", parentPos);
+            var child1 = MakeGo("OffsetChild1", Vector3.zero);
+            child1.transform.SetParent(parent.transform, worldPositionStays: false);
+            child1.transform.localPosition = new Vector3(5f, 0f, 0f);
+            child1.transform.localRotation = Quaternion.Euler(0f, 35f, 0f);
+            AttachMeshCollider(child1, mesh);
+
+            // Rigid offset/rotated child hits the exact same cached triangle mesh as the unrotated static collider.
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_HitCount - hits0);
+            Assert.True(Physics.Raycast(parentPos + new Vector3(5f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.False(Physics.Raycast(parentPos + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            // Second offset/rotated child at a different pose also hits the same cached entry.
+            var child2 = MakeGo("OffsetChild2", Vector3.zero);
+            child2.transform.SetParent(parent.transform, worldPositionStays: false);
+            child2.transform.localPosition = new Vector3(-6f, 2f, 0f);
+            child2.transform.localRotation = Quaternion.Euler(15f, -50f, 20f);
+            AttachMeshCollider(child2, mesh);
+
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(2, CookedMeshCache.s_HitCount - hits0);
+            Assert.True(Physics.Raycast(parentPos + new Vector3(-6f, 2f, 5f), Vector3.back, out _, 10f));
+
+            // Mirrored (negative-determinant) rotated child caches cleanly under a signed-scale key and collides accurately.
+            var childMirrored = MakeGo("MirroredChild", Vector3.zero);
+            childMirrored.transform.SetParent(parent.transform, worldPositionStays: false);
+            childMirrored.transform.localPosition = new Vector3(0f, 6f, 0f);
+            childMirrored.transform.localRotation = Quaternion.Euler(0f, 45f, 0f);
+            childMirrored.transform.localScale = new Vector3(-1f, 1f, 1f);
+            AttachMeshCollider(childMirrored, mesh);
+
+            Assert.Equal(2, CookedMeshCache.s_CookCount - cooks0);
+            Physics.queriesHitBackfaces = true;
+            Assert.True(Physics.Raycast(parentPos + new Vector3(0f, 6f, 5f), Vector3.back, out _, 10f));
+
+            Object.DestroyImmediate(parent);
+            Physics.SyncTransforms();
+        }
+
+        [Fact]
+        public void ShearedChildConcaveColliderBypassesCacheCleanly()
+        {
+            var mesh = MakeCube(1f, "ShearedChildCube");
+            var parentPos = Origin + new Vector3(-90f, 0f, 0f);
+            var parent = MakeGo("NonUniformParent", parentPos, Quaternion.identity, new Vector3(2f, 1f, 1f));
+            var rb = parent.AddComponent<Rigidbody>();
+            rb.isKinematic = true;
+
+            var child = MakeGo("ShearedChild", Vector3.zero);
             child.transform.SetParent(parent.transform, worldPositionStays: false);
-            child.transform.localPosition = new Vector3(5f, 0f, 0f);
-            child.transform.localRotation = Quaternion.Euler(0f, 35f, 0f);
+            child.transform.localPosition = new Vector3(3f, 0f, 0f);
+            child.transform.localRotation = Quaternion.Euler(0f, 0f, 45f);
 
             int cacheBefore = CookedMeshCache.Count;
             AttachMeshCollider(child, mesh);
 
-            // Offset/rotated child collider has non-pure-scale toBody -> bypasses cache without polluting it.
+            // Non-uniform parent + rotated child produces shear (non-orthogonal basis) -> bypasses cache cleanly.
             Assert.Equal(cacheBefore, CookedMeshCache.Count);
-            Assert.True(Physics.Raycast(parentPos + new Vector3(5f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.True(Physics.Raycast(parentPos + new Vector3(6f, 0f, 5f), Vector3.back, out _, 10f));
             Assert.False(Physics.Raycast(parentPos + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
 
             Object.DestroyImmediate(parent);
             Physics.SyncTransforms();
+        }
+
+        [Fact]
+        public void ConvexMeshColliderReusesCookedHullAcrossInstancesAndChildOffsets()
+        {
+            var mesh = MakeCube(1f, "ConvexCube");
+            int cooks0 = CookedMeshCache.s_CookCount;
+            int hits0 = CookedMeshCache.s_HitCount;
+
+            var p1 = Origin + new Vector3(300f, 0f, 0f);
+            var go1 = MakeGo("Convex1", p1, Quaternion.Euler(10f, 20f, 30f), Vector3.one);
+            AttachMeshCollider(go1, mesh, convex: true);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(0, CookedMeshCache.s_HitCount - hits0);
+            Assert.True(Physics.Raycast(p1 + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            // Second convex instance at a different pose hits the cache.
+            var p2 = Origin + new Vector3(320f, 0f, 0f);
+            var go2 = MakeGo("Convex2", p2, Quaternion.Euler(0f, 60f, 0f), Vector3.one);
+            var rb2 = go2.AddComponent<Rigidbody>();
+            rb2.isKinematic = true;
+            AttachMeshCollider(go2, mesh, convex: true);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_HitCount - hits0);
+            Assert.True(Physics.Raycast(p2 + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            // Offset/rotated child convex collider on a Rigidbody also reuses the same cooked hull.
+            var child = MakeGo("ConvexChild", Vector3.zero);
+            child.transform.SetParent(go2.transform, worldPositionStays: false);
+            child.transform.localPosition = new Vector3(0f, 5f, 0f);
+            child.transform.localRotation = Quaternion.Euler(25f, 15f, 0f);
+            AttachMeshCollider(child, mesh, convex: true);
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(2, CookedMeshCache.s_HitCount - hits0);
+            Assert.True(Physics.Raycast(p2 + new Vector3(0f, 5f, 5f), Vector3.back, out _, 10f));
+
+            // Concave MeshCollider on the same mesh + scale must NOT collide with the convex cache entry.
+            var pConcave = Origin + new Vector3(340f, 0f, 0f);
+            var goConcave = MakeGo("ConcaveSameMesh", pConcave);
+            AttachMeshCollider(goConcave, mesh, convex: false);
+            Assert.Equal(2, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(2, CookedMeshCache.Count);
+            Assert.True(Physics.Raycast(pConcave + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            // Unmeasured release (localFrame == false) uses a distinct convex key.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var pUnmeasured = Origin + new Vector3(360f, 0f, 0f);
+                var goUnmeasured = MakeGo("ConvexUnmeasured", pUnmeasured);
+                AttachMeshCollider(goUnmeasured, mesh, convex: true);
+                Assert.Equal(3, CookedMeshCache.s_CookCount - cooks0);
+                Assert.Equal(3, CookedMeshCache.Count);
+                Assert.True(Physics.Raycast(pUnmeasured + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+            }
+        }
+
+        [Fact]
+        public void ConvexMeshMutationInvalidatesCacheAndRecooksUpdatedHull()
+        {
+            var mesh = MakeCube(1f, "MutableConvexCube");
+            var pos = Origin + new Vector3(400f, 0f, 0f);
+            var go = MakeGo("MutableConvexGo", pos);
+            var mc = AttachMeshCollider(go, mesh, convex: true);
+
+            Assert.True(Physics.Raycast(pos + new Vector3(0.5f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.False(Physics.Raycast(pos + new Vector3(3.0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            int cooksBefore = CookedMeshCache.s_CookCount;
+            int destroysBefore = CookedMeshCache.s_DestroyCount;
+
+            SetCubeGeometry(mesh, 4f);
+            mc.sharedMesh = null;
+            mc.sharedMesh = mesh;
+            Physics.SyncTransforms();
+
+            Assert.Equal(1, CookedMeshCache.s_CookCount - cooksBefore);
+            Assert.Equal(1, CookedMeshCache.s_DestroyCount - destroysBefore);
+            Assert.Equal(1, CookedMeshCache.Count);
+            Assert.True(Physics.Raycast(pos + new Vector3(3.0f, 0f, 10f), Vector3.back, out _, 20f));
+
+            mesh.Clear();
+            mc.sharedMesh = null;
+            mc.sharedMesh = mesh;
+            Physics.SyncTransforms();
+            Assert.False(Physics.Raycast(pos + new Vector3(0f, 0f, 10f), Vector3.back, out _, 20f));
+        }
+
+        [Fact]
+        public void ConvexHullLruEvictionDestroyAndDisabledCacheReleaseHandlesCleanly()
+        {
+            CookedMeshCache.s_MaxEntries = 2;
+            int cooks0 = CookedMeshCache.s_CookCount;
+            int destroys0 = CookedMeshCache.s_DestroyCount;
+
+            var m1 = MakeCube(1f, "ConvexLru1");
+            var m2 = MakeCube(1.5f, "ConvexLru2");
+            var m3 = MakeCube(2f, "ConvexLru3");
+
+            var p1 = Origin + new Vector3(440f, 0f, 0f);
+            var p2 = Origin + new Vector3(460f, 0f, 0f);
+            var p3 = Origin + new Vector3(480f, 0f, 0f);
+
+            var go1 = MakeGo("ConvexLruGo1", p1);
+            AttachMeshCollider(go1, m1, convex: true);
+            var go2 = MakeGo("ConvexLruGo2", p2);
+            AttachMeshCollider(go2, m2, convex: true);
+            Assert.Equal(2, CookedMeshCache.Count);
+
+            // Evict m1 via LRU.
+            var go3 = MakeGo("ConvexLruGo3", p3);
+            AttachMeshCollider(go3, m3, convex: true);
+            Assert.Equal(3, CookedMeshCache.s_CookCount - cooks0);
+            Assert.Equal(1, CookedMeshCache.s_DestroyCount - destroys0);
+            Assert.True(Physics.Raycast(p1 + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.True(Physics.Raycast(p2 + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+            Assert.True(Physics.Raycast(p3 + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
+
+            Object.DestroyImmediate(m2);
+            Assert.Equal(2, CookedMeshCache.s_DestroyCount - destroys0);
+
+            Object.DestroyImmediate(go1);
+            Object.DestroyImmediate(go2);
+            Object.DestroyImmediate(go3);
+            Physics.SyncTransforms();
+
+            Object.DestroyImmediate(m3);
+            Assert.Equal(0, CookedMeshCache.Count);
+            Assert.Equal(3, CookedMeshCache.s_DestroyCount - destroys0);
+
+            // Disabled cache (s_MaxEntries = 0) still attaches convex shape and releases its temporary hull ref.
+            CookedMeshCache.s_MaxEntries = 0;
+            var pDisabled = Origin + new Vector3(500f, 0f, 0f);
+            var goDisabled = MakeGo("ConvexDisabledCache", pDisabled);
+            AttachMeshCollider(goDisabled, m1, convex: true);
+            Assert.Equal(0, CookedMeshCache.Count);
+            Assert.True(Physics.Raycast(pDisabled + new Vector3(0f, 0f, 5f), Vector3.back, out _, 10f));
         }
 
         [Fact]

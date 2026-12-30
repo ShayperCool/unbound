@@ -7,17 +7,19 @@ using UnityEngine;
 namespace Unbound.Runtime
 {
     /// <summary>
-    /// Bounded LRU cache of cooked non-convex PhysX <c>PxTriangleMesh</c> handles keyed by
-    /// <c>(meshInstanceId, geometryVersion, cookingFlags, quantizedSignedScale)</c>.
+    /// Bounded LRU cache of cooked PhysX <c>PxTriangleMesh</c> and <c>PxConvexMesh</c> handles
+    /// keyed by <c>(meshInstanceId, geometryVersion, cookingFlags, isConvex, quantizedSignedScale)</c>.
     /// <para>
     /// Ownership contract: every non-zero <see cref="IntPtr"/> stored in this cache holds the
-    /// caller's reference returned by <see cref="B3.ua3_mesh_create"/>. Attached
-    /// <see cref="MeshCollider"/> shapes pass the handle to <see cref="B3.ua3_shape_mesh"/>
-    /// (which increments PhysX's internal <c>PxRefCountable</c> refcount inside
-    /// <c>PxTriangleMeshGeometry</c>) and leave <c>Collider.m_MeshData == IntPtr.Zero</c>.
-    /// The cache is therefore the sole owner of its ref and invokes
-    /// <see cref="B3.ua3_mesh_destroy"/> exactly once on eviction, mesh destruction, unload, or
-    /// reset — never double-freeing and never stranding active shapes.
+    /// caller's reference returned by <see cref="B3.ua3_mesh_create"/> (triangle mesh) or
+    /// <see cref="B3.ua3_hull_create"/> (convex mesh). Attached <see cref="MeshCollider"/> shapes
+    /// pass the handle to <see cref="B3.ua3_shape_mesh"/>, <see cref="B3.ua3_shape_mesh_posed"/>,
+    /// or <see cref="B3.ua3_shape_hull_cached"/> (which increment PhysX's internal
+    /// <c>PxRefCountable</c> refcount inside the shape geometry) and leave
+    /// <c>Collider.m_MeshData == IntPtr.Zero</c>. The cache is therefore the sole owner of its ref
+    /// and invokes <see cref="B3.ua3_mesh_destroy"/> or <see cref="B3.ua3_hull_destroy"/> exactly
+    /// once on eviction, mesh destruction, unload, or reset — never double-freeing and never
+    /// stranding active shapes.
     /// </para>
     /// <para>
     /// Entries hold only a <see cref="WeakReference{T}"/> to <see cref="Mesh"/> so cached physics
@@ -31,21 +33,24 @@ namespace Unbound.Runtime
         const double MaxQuantizableScale = 1e12;
         const float TranslationEpsilon = 1e-4f;
         const float OffDiagonalEpsilon = 1e-5f;
+        const float OrthoDeterminantEpsilon = 1e-4f;
 
         internal readonly struct CacheKey : IEquatable<CacheKey>
         {
             internal readonly int MeshInstanceId;
             internal readonly int GeometryVersion;
             internal readonly int CookingFlags;
+            internal readonly bool IsConvex;
             internal readonly long ScaleX;
             internal readonly long ScaleY;
             internal readonly long ScaleZ;
 
-            internal CacheKey(int meshInstanceId, int geometryVersion, int cookingFlags, long scaleX, long scaleY, long scaleZ)
+            internal CacheKey(int meshInstanceId, int geometryVersion, int cookingFlags, long scaleX, long scaleY, long scaleZ, bool isConvex = false)
             {
                 MeshInstanceId = meshInstanceId;
                 GeometryVersion = geometryVersion;
                 CookingFlags = cookingFlags;
+                IsConvex = isConvex;
                 ScaleX = scaleX;
                 ScaleY = scaleY;
                 ScaleZ = scaleZ;
@@ -55,6 +60,7 @@ namespace Unbound.Runtime
                 MeshInstanceId == other.MeshInstanceId
                 && GeometryVersion == other.GeometryVersion
                 && CookingFlags == other.CookingFlags
+                && IsConvex == other.IsConvex
                 && ScaleX == other.ScaleX
                 && ScaleY == other.ScaleY
                 && ScaleZ == other.ScaleZ;
@@ -62,7 +68,19 @@ namespace Unbound.Runtime
             public override bool Equals(object obj) => obj is CacheKey other && Equals(other);
 
             public override int GetHashCode() =>
-                HashCode.Combine(MeshInstanceId, GeometryVersion, CookingFlags, ScaleX, ScaleY, ScaleZ);
+                HashCode.Combine(MeshInstanceId, GeometryVersion, CookingFlags, IsConvex, ScaleX, ScaleY, ScaleZ);
+        }
+
+        readonly struct DestroyEntry
+        {
+            internal readonly IntPtr Handle;
+            internal readonly bool IsConvex;
+
+            internal DestroyEntry(IntPtr handle, bool isConvex)
+            {
+                Handle = handle;
+                IsConvex = isConvex;
+            }
         }
 
         sealed class CacheEntry
@@ -88,6 +106,22 @@ namespace Unbound.Runtime
         internal static int Count
         {
             get { lock (s_Lock) return s_Entries.Count; }
+        }
+
+        /// <summary>Quantizes a signed 3D scale vector for cache keying, rejecting non-finite,
+        /// extreme, or degenerate sub-quantization axes.</summary>
+        internal static bool TryQuantizeScale(Vector3 scale, out long qx, out long qy, out long qz)
+        {
+            qx = qy = qz = 0;
+            if (!float.IsFinite(scale.x) || !float.IsFinite(scale.y) || !float.IsFinite(scale.z)) return false;
+            if (Math.Abs((double)scale.x) > MaxQuantizableScale
+                || Math.Abs((double)scale.y) > MaxQuantizableScale
+                || Math.Abs((double)scale.z) > MaxQuantizableScale) return false;
+            qx = (long)Math.Round((double)scale.x * ScaleQuantizeFactor);
+            qy = (long)Math.Round((double)scale.y * ScaleQuantizeFactor);
+            qz = (long)Math.Round((double)scale.z * ScaleQuantizeFactor);
+            if (qx == 0 || qy == 0 || qz == 0) return false;
+            return true;
         }
 
         /// <summary>Extracts a pure diagonal signed scale from <paramref name="toBody"/> (no
@@ -125,6 +159,97 @@ namespace Unbound.Runtime
             return true;
         }
 
+        /// <summary>Decomposes an un-sheared <paramref name="toBody"/> affine transform into a
+        /// rigid local shape pose (<paramref name="localPos"/>, <paramref name="localRot"/>) plus
+        /// signed axis scale (<paramref name="scale"/>) so offset/rotated child concave
+        /// <see cref="MeshCollider"/> instances share cooked <c>PxTriangleMesh</c> data with
+        /// unrotated colliders of the same mesh and scale. Rejects sheared, non-finite, or
+        /// degenerate-scale transforms so those fall back cleanly to baking <paramref name="toBody"/>.</summary>
+        internal static bool TryDecomposeRigidScale(
+            in Matrix4x4 toBody,
+            bool isOwnStaticBody,
+            out Vector3 localPos,
+            out Quaternion localRot,
+            out Vector3 scale,
+            out long qx,
+            out long qy,
+            out long qz,
+            out bool isIdentityPose)
+        {
+            if (TryQuantizePureScale(toBody, isOwnStaticBody, out qx, out qy, out qz))
+            {
+                localPos = Vector3.zero;
+                localRot = Quaternion.identity;
+                scale = new Vector3(toBody.m00, toBody.m11, toBody.m22);
+                isIdentityPose = true;
+                return true;
+            }
+
+            localPos = isOwnStaticBody ? Vector3.zero : new Vector3(toBody.m03, toBody.m13, toBody.m23);
+            localRot = Quaternion.identity;
+            scale = Vector3.one;
+            isIdentityPose = false;
+            qx = qy = qz = 0;
+
+            if (!float.IsFinite(localPos.x) || !float.IsFinite(localPos.y) || !float.IsFinite(localPos.z))
+                return false;
+
+            var c0 = new Vector3(toBody.m00, toBody.m10, toBody.m20);
+            var c1 = new Vector3(toBody.m01, toBody.m11, toBody.m21);
+            var c2 = new Vector3(toBody.m02, toBody.m12, toBody.m22);
+            if (!float.IsFinite(c0.x) || !float.IsFinite(c0.y) || !float.IsFinite(c0.z)
+                || !float.IsFinite(c1.x) || !float.IsFinite(c1.y) || !float.IsFinite(c1.z)
+                || !float.IsFinite(c2.x) || !float.IsFinite(c2.y) || !float.IsFinite(c2.z))
+                return false;
+
+            float a0 = c0.magnitude;
+            float a1 = c1.magnitude;
+            float a2 = c2.magnitude;
+            if (!(a0 > 0f && a1 > 0f && a2 > 0f)
+                || !float.IsFinite(a0) || !float.IsFinite(a1) || !float.IsFinite(a2))
+                return false;
+
+            var u0 = c0 / a0;
+            var u1 = c1 / a1;
+            var u2 = c2 / a2;
+            // Columns of R * diag(sx, sy, sz) are mutually orthogonal; any shear breaks orthogonality.
+            if (MathF.Abs(Vector3.Dot(u0, u1)) > OffDiagonalEpsilon
+                || MathF.Abs(Vector3.Dot(u0, u2)) > OffDiagonalEpsilon
+                || MathF.Abs(Vector3.Dot(u1, u2)) > OffDiagonalEpsilon)
+                return false;
+
+            float det = Vector3.Dot(Vector3.Cross(u0, u1), u2);
+            if (MathF.Abs(MathF.Abs(det) - 1f) > OrthoDeterminantEpsilon)
+                return false;
+
+            float sx = a0, sy = a1, sz = a2;
+            if (det < 0f)
+            {
+                sx = -sx;
+                u0 = -u0;
+            }
+
+            scale = new Vector3(sx, sy, sz);
+            if (!TryQuantizeScale(scale, out qx, out qy, out qz))
+                return false;
+
+            Span<float> rotMat = stackalloc float[9]
+            {
+                u0.x, u0.y, u0.z,
+                u1.x, u1.y, u1.z,
+                u2.x, u2.y, u2.z,
+            };
+            var q = RotationMatrix.ToQuaternion(rotMat);
+            if (!float.IsFinite(q.x) || !float.IsFinite(q.y) || !float.IsFinite(q.z) || !float.IsFinite(q.w))
+                return false;
+            float qMagSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!(qMagSq > 1e-6f))
+                return false;
+            float invMag = 1f / MathF.Sqrt(qMagSq);
+            localRot = new Quaternion(q.x * invMag, q.y * invMag, q.z * invMag, q.w * invMag);
+            return true;
+        }
+
         internal static bool TryGet(in CacheKey key, out IntPtr handle)
         {
             lock (s_Lock)
@@ -151,7 +276,7 @@ namespace Unbound.Runtime
         {
             cached = IntPtr.Zero;
             if (handle == IntPtr.Zero) return false;
-            List<IntPtr> toDestroy = null;
+            List<DestroyEntry> toDestroy = null;
             bool stored = false;
             lock (s_Lock)
             {
@@ -160,7 +285,7 @@ namespace Unbound.Runtime
                     PromoteLocked(existing);
                     cached = existing.Handle;
                     stored = true;
-                    toDestroy = new List<IntPtr>(1) { handle };
+                    toDestroy = new List<DestroyEntry>(1) { new DestroyEntry(handle, key.IsConvex) };
                 }
                 else
                 {
@@ -182,8 +307,8 @@ namespace Unbound.Runtime
                         {
                             var evicted = s_Tail;
                             RemoveEntryLocked(evicted);
-                            toDestroy ??= new List<IntPtr>(2);
-                            toDestroy.Add(evicted.Handle);
+                            toDestroy ??= new List<DestroyEntry>(2);
+                            toDestroy.Add(new DestroyEntry(evicted.Handle, evicted.Key.IsConvex));
                         }
                         cached = handle;
                         stored = true;
@@ -212,7 +337,7 @@ namespace Unbound.Runtime
         internal static int InvalidateMesh(int meshInstanceId)
         {
             if (meshInstanceId == 0) return 0;
-            List<IntPtr> toDestroy = null;
+            List<DestroyEntry> toDestroy = null;
             lock (s_Lock)
             {
                 RemoveMatchingLocked(meshInstanceId, keepVersion: null, ref toDestroy);
@@ -225,7 +350,7 @@ namespace Unbound.Runtime
         /// has been collected, destroyed, or mutated to a newer geometry version.</summary>
         internal static int PurgeDeadEntries()
         {
-            List<IntPtr> toDestroy = null;
+            List<DestroyEntry> toDestroy = null;
             lock (s_Lock)
             {
                 var node = s_Head;
@@ -239,7 +364,7 @@ namespace Unbound.Runtime
                     if (!alive)
                     {
                         RemoveEntryLocked(node);
-                        (toDestroy ??= new List<IntPtr>()).Add(node.Handle);
+                        (toDestroy ??= new List<DestroyEntry>()).Add(new DestroyEntry(node.Handle, node.Key.IsConvex));
                     }
                     node = next;
                 }
@@ -252,13 +377,13 @@ namespace Unbound.Runtime
         /// and low-memory pressure).</summary>
         internal static int Clear()
         {
-            List<IntPtr> toDestroy = null;
+            List<DestroyEntry> toDestroy = null;
             lock (s_Lock)
             {
                 if (s_Entries.Count == 0) return 0;
-                toDestroy = new List<IntPtr>(s_Entries.Count);
+                toDestroy = new List<DestroyEntry>(s_Entries.Count);
                 for (var node = s_Head; node != null; node = node.Next)
-                    toDestroy.Add(node.Handle);
+                    toDestroy.Add(new DestroyEntry(node.Handle, node.Key.IsConvex));
                 s_Entries.Clear();
                 s_Head = null;
                 s_Tail = null;
@@ -267,7 +392,7 @@ namespace Unbound.Runtime
             return toDestroy.Count;
         }
 
-        static void RemoveMatchingLocked(int meshInstanceId, int? keepVersion, ref List<IntPtr> toDestroy)
+        static void RemoveMatchingLocked(int meshInstanceId, int? keepVersion, ref List<DestroyEntry> toDestroy)
         {
             var node = s_Head;
             while (node != null)
@@ -277,7 +402,7 @@ namespace Unbound.Runtime
                     && (!keepVersion.HasValue || node.Key.GeometryVersion != keepVersion.Value))
                 {
                     RemoveEntryLocked(node);
-                    (toDestroy ??= new List<IntPtr>()).Add(node.Handle);
+                    (toDestroy ??= new List<DestroyEntry>()).Add(new DestroyEntry(node.Handle, node.Key.IsConvex));
                 }
                 node = next;
             }
@@ -315,15 +440,16 @@ namespace Unbound.Runtime
             entry.Next = null;
         }
 
-        static void DestroyHandles(List<IntPtr> handles)
+        static void DestroyHandles(List<DestroyEntry> handles)
         {
             if (handles == null) return;
             for (int i = 0; i < handles.Count; i++)
             {
-                IntPtr h = handles[i];
-                if (h != IntPtr.Zero)
+                var item = handles[i];
+                if (item.Handle != IntPtr.Zero)
                 {
-                    B3.ua3_mesh_destroy(h);
+                    if (item.IsConvex) B3.ua3_hull_destroy(item.Handle);
+                    else B3.ua3_mesh_destroy(item.Handle);
                     Interlocked.Increment(ref s_DestroyCount);
                 }
             }
