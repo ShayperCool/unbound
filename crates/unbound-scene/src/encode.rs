@@ -37,6 +37,7 @@
 //! [`Uyb2DocIndex`].
 use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use unbound_yaml::{Document, Map, Value};
 
@@ -383,8 +384,10 @@ fn is_null_object_ref(val: &Value) -> bool {
 }
 
 const GAME_OBJECT_CLASS_ID: i32 = 1;
+const TRANSFORM_CLASS_ID: i32 = 4;
 const ANIMATOR_CONTROLLER_CLASS_ID: i32 = 91;
 const MONO_BEHAVIOUR_CLASS_ID: i32 = 114;
+const RECT_TRANSFORM_CLASS_ID: i32 = 224;
 const PREFAB_INSTANCE_CLASS_ID: i32 = 1001;
 
 #[inline]
@@ -542,12 +545,44 @@ pub fn strip_standalone_editor_fields(docs: &mut Vec<Document>) {
 
 /// Like [`strip_standalone_editor_fields`], passing the asset's own GUID so `.controller`
 /// pruning treats self-GUID PPtrs (`{fileID: X, guid: <self_guid>}`) as local references.
+///
+/// Preserves scene-only `PrefabInstance` creation-order and non-default
+/// `m_CorrespondingSourceObject` links (`Loading.ObjectGraph.cs`). For non-scene standalone assets
+/// (`.prefab`, `.asset`, `.controller`, etc.), prefer [`strip_standalone_asset_editor_fields`].
 pub fn strip_standalone_editor_fields_with_guid(docs: &mut Vec<Document>, self_guid: Option<&str>) {
+    strip_standalone_editor_fields_inner(docs, self_guid, true);
+}
+
+/// Like [`strip_standalone_editor_fields_with_guid`], tailored for non-scene standalone assets
+/// (`.prefab`, `.asset`, `.mat`, `.controller`, `.anim`, etc.) where Unity runtime never queries
+/// scene `PrefabInstance` creation ordering or `PrefabSourceObjects`:
+/// - Drops all `m_PrefabInstance` and `m_CorrespondingSourceObject` fields.
+/// - Drops non-missing `PrefabInstance` (`class_id == 1001` without `m_UnboundMissingPrefabName`)
+///   documents.
+/// - Drops Editor-only `Transform` / `RectTransform` fields (`m_LocalEulerAnglesHint`, and
+///   default-zero `m_ConstrainProportionsScale: 0`).
+pub fn strip_standalone_asset_editor_fields(docs: &mut Vec<Document>, self_guid: Option<&str>) {
+    strip_standalone_editor_fields_inner(docs, self_guid, false);
+}
+
+fn strip_standalone_editor_fields_inner(
+    docs: &mut Vec<Document>,
+    self_guid: Option<&str>,
+    is_scene: bool,
+) {
     prune_orphaned_controller_documents_with_guid(docs, self_guid);
+    if !is_scene {
+        docs.retain(|doc| {
+            doc.stripped
+                || doc.class_id != PREFAB_INSTANCE_CLASS_ID
+                || doc.body.get("m_UnboundMissingPrefabName").is_some()
+        });
+    }
     for doc in docs.iter_mut() {
         if doc.stripped {
             continue;
         }
+        let doc_file_id = doc.file_id;
         let Some(map) = doc.body.as_map_mut() else {
             continue;
         };
@@ -561,13 +596,159 @@ pub fn strip_standalone_editor_fields_with_guid(docs: &mut Vec<Document>, self_g
             continue;
         }
         let is_game_object = doc.class_id == GAME_OBJECT_CLASS_ID;
+        let is_transform =
+            doc.class_id == TRANSFORM_CLASS_ID || doc.class_id == RECT_TRANSFORM_CLASS_ID;
+        // On scenes, `Loading.ObjectGraph.cs` only reads `m_CorrespondingSourceObject` when
+        // `m_PrefabInstance.fileID != 0` and `doc.file_id != ((source_id ^ prefab_id) & i64::MAX)`
+        // (hash-collision disambiguation for `PrefabSourceObjects`).
+        let drop_scene_source_obj = if is_scene {
+            let prefab_id = map
+                .get("m_PrefabInstance")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if prefab_id == 0 {
+                true
+            } else {
+                let source_id = map
+                    .get("m_CorrespondingSourceObject")
+                    .and_then(|v| v.get("fileID"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                source_id == 0 || doc_file_id == ((source_id ^ prefab_id) & i64::MAX)
+            }
+        } else {
+            true
+        };
         map.0.retain(|(k, v)| match k.as_str() {
             "m_PrefabAsset" | "m_EditorHideFlags" | "m_EditorClassIdentifier" => false,
             "m_Icon" if is_game_object => false,
+            "m_LocalEulerAnglesHint" if is_transform => false,
+            "m_ConstrainProportionsScale" if is_transform => {
+                !matches!(v, Value::Scalar(s) if s == "0")
+            }
             "m_ObjectHideFlags" => !matches!(v, Value::Scalar(s) if s == "0"),
-            "m_PrefabInstance" | "m_CorrespondingSourceObject" => !is_null_object_ref(v),
+            "m_PrefabInstance" => is_scene && !is_null_object_ref(v),
+            "m_CorrespondingSourceObject" => {
+                is_scene && !drop_scene_source_obj && !is_null_object_ref(v)
+            }
             _ => true,
         });
+    }
+}
+
+/// Renumbers unpinned large internal `fileID`s in a standalone non-scene document set
+/// (`.prefab`, `.controller`, `.asset`, etc.) to compact sequential integers `1, 2, 3, ...` in
+/// document order and remaps all local `ObjectRef` maps (`{fileID: X}` or
+/// `{fileID: X, guid: <self_guid>, ...}`) within `docs`.
+///
+/// Any `fileID` in `pinned_file_ids`, already compact (`1..=16383`), `0`, or belonging to a
+/// stripped document is preserved untouched. If `docs` contains duplicate non-stripped `fileID`s,
+/// compaction is conservatively skipped.
+pub fn compact_standalone_local_file_ids(
+    docs: &mut [Document],
+    self_guid: Option<&str>,
+    pinned_file_ids: &BTreeSet<i64>,
+) {
+    if docs.len() <= 1 {
+        return;
+    }
+    const ALREADY_COMPACT_MAX: i64 = 16_383;
+
+    let mut seen_ids: FxHashSet<i64> =
+        FxHashSet::with_capacity_and_hasher(docs.len(), Default::default());
+    let mut occupied: FxHashSet<i64> =
+        FxHashSet::with_capacity_and_hasher(docs.len() + pinned_file_ids.len(), Default::default());
+    occupied.extend(pinned_file_ids.iter().copied());
+
+    for doc in docs.iter() {
+        if doc.stripped {
+            occupied.insert(doc.file_id);
+            continue;
+        }
+        if !seen_ids.insert(doc.file_id) {
+            return;
+        }
+        if doc.file_id == 0
+            || pinned_file_ids.contains(&doc.file_id)
+            || (1..=ALREADY_COMPACT_MAX).contains(&doc.file_id)
+        {
+            occupied.insert(doc.file_id);
+        }
+    }
+
+    let mut remap: FxHashMap<i64, i64> =
+        FxHashMap::with_capacity_and_hasher(docs.len(), Default::default());
+    let mut next_id: i64 = 1;
+    for doc in docs.iter() {
+        if doc.stripped
+            || doc.file_id == 0
+            || pinned_file_ids.contains(&doc.file_id)
+            || (1..=ALREADY_COMPACT_MAX).contains(&doc.file_id)
+        {
+            continue;
+        }
+        while occupied.contains(&next_id) {
+            next_id += 1;
+        }
+        occupied.insert(next_id);
+        remap.insert(doc.file_id, next_id);
+        next_id += 1;
+    }
+    if remap.is_empty() {
+        return;
+    }
+
+    for doc in docs.iter_mut() {
+        if !doc.stripped
+            && let Some(&new_id) = remap.get(&doc.file_id)
+        {
+            doc.file_id = new_id;
+        }
+        remap_local_object_refs(&mut doc.body, self_guid, &remap);
+    }
+}
+
+fn remap_local_object_refs(val: &mut Value, self_guid: Option<&str>, remap: &FxHashMap<i64, i64>) {
+    match val {
+        Value::Map(map) => {
+            if (1..=3).contains(&map.0.len())
+                && map
+                    .0
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "fileID" | "guid" | "type"))
+            {
+                let mut file_id_idx: Option<usize> = None;
+                let mut is_local = true;
+                for (i, (k, v)) in map.0.iter().enumerate() {
+                    if k == "fileID" {
+                        file_id_idx = Some(i);
+                    } else if k == "guid" {
+                        is_local = match v.as_str() {
+                            None | Some("") | Some("00000000000000000000000000000000") => true,
+                            Some(g) => self_guid.is_some_and(|sg| g.eq_ignore_ascii_case(sg)),
+                        };
+                    }
+                }
+                if is_local
+                    && let Some(idx) = file_id_idx
+                    && let Some(old_id) = map.0[idx].1.as_i64()
+                    && let Some(&new_id) = remap.get(&old_id)
+                {
+                    map.0[idx].1 = Value::Scalar(new_id.to_string());
+                    return;
+                }
+            }
+            for (_, v) in &mut map.0 {
+                remap_local_object_refs(v, self_guid, remap);
+            }
+        }
+        Value::Seq(items) => {
+            for item in items {
+                remap_local_object_refs(item, self_guid, remap);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -4347,5 +4528,305 @@ mod tests {
         assert!(extract_uyb_guids(b"BAD!").is_err());
         assert!(extract_uyb_guids(b"UYB3").is_err());
         assert!(extract_uyb_guids(b"UYB2").is_err());
+    }
+
+    #[test]
+    fn strip_standalone_scene_vs_asset_and_transform_editor_fields() {
+        let prefab_id = 500i64;
+        let source_id = 400_000i64;
+        let derived_file_id = (source_id ^ prefab_id) & i64::MAX;
+
+        let make_docs = || {
+            vec![
+                Document {
+                    class_id: 1001,
+                    file_id: prefab_id,
+                    stripped: false,
+                    type_name: "PrefabInstance".into(),
+                    body: Value::Map(Map::from(vec![(
+                        "m_SourcePrefab".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar("100100000".into())),
+                            (
+                                "guid".into(),
+                                Value::Scalar("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                            ),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    )])),
+                },
+                Document {
+                    class_id: 1001,
+                    file_id: 501,
+                    stripped: false,
+                    type_name: "PrefabInstance".into(),
+                    body: Value::Map(Map::from(vec![(
+                        "m_UnboundMissingPrefabName".into(),
+                        Value::Scalar("MissingAsset".into()),
+                    )])),
+                },
+                // Derived fileID == (source_id ^ prefab_id) & i64::MAX -> redundant on scene!
+                Document {
+                    class_id: 4,
+                    file_id: derived_file_id,
+                    stripped: false,
+                    type_name: "Transform".into(),
+                    body: Value::Map(Map::from(vec![
+                        (
+                            "m_PrefabInstance".into(),
+                            Value::Map(Map::from(vec![(
+                                "fileID".into(),
+                                Value::Scalar(prefab_id.to_string()),
+                            )])),
+                        ),
+                        (
+                            "m_CorrespondingSourceObject".into(),
+                            Value::Map(Map::from(vec![(
+                                "fileID".into(),
+                                Value::Scalar(source_id.to_string()),
+                            )])),
+                        ),
+                        (
+                            "m_LocalEulerAnglesHint".into(),
+                            Value::Map(Map::from(vec![
+                                ("x".into(), Value::Scalar("15".into())),
+                                ("y".into(), Value::Scalar("30".into())),
+                                ("z".into(), Value::Scalar("45".into())),
+                            ])),
+                        ),
+                        (
+                            "m_ConstrainProportionsScale".into(),
+                            Value::Scalar("0".into()),
+                        ),
+                    ])),
+                },
+                // Collided fileID != (source_id ^ prefab_id) & i64::MAX -> kept on scene, dropped on asset!
+                Document {
+                    class_id: 224,
+                    file_id: derived_file_id + 1,
+                    stripped: false,
+                    type_name: "RectTransform".into(),
+                    body: Value::Map(Map::from(vec![
+                        (
+                            "m_PrefabInstance".into(),
+                            Value::Map(Map::from(vec![(
+                                "fileID".into(),
+                                Value::Scalar(prefab_id.to_string()),
+                            )])),
+                        ),
+                        (
+                            "m_CorrespondingSourceObject".into(),
+                            Value::Map(Map::from(vec![(
+                                "fileID".into(),
+                                Value::Scalar(source_id.to_string()),
+                            )])),
+                        ),
+                        (
+                            "m_LocalEulerAnglesHint".into(),
+                            Value::Map(Map::from(vec![
+                                ("x".into(), Value::Scalar("0".into())),
+                                ("y".into(), Value::Scalar("0".into())),
+                                ("z".into(), Value::Scalar("0".into())),
+                            ])),
+                        ),
+                        (
+                            "m_ConstrainProportionsScale".into(),
+                            Value::Scalar("1".into()),
+                        ),
+                    ])),
+                },
+            ]
+        };
+
+        // Scene mode: keeps PrefabInstance docs, keeps m_PrefabInstance, drops redundant
+        // m_CorrespondingSourceObject while preserving collision-disambiguated one, drops
+        // m_LocalEulerAnglesHint and zero m_ConstrainProportionsScale.
+        let mut scene_docs = make_docs();
+        strip_standalone_editor_fields(&mut scene_docs);
+        assert_eq!(scene_docs.len(), 4);
+        assert!(scene_docs[2].body.get("m_PrefabInstance").is_some());
+        assert!(
+            scene_docs[2]
+                .body
+                .get("m_CorrespondingSourceObject")
+                .is_none(),
+            "redundant scene m_CorrespondingSourceObject should be stripped"
+        );
+        assert!(scene_docs[2].body.get("m_LocalEulerAnglesHint").is_none());
+        assert!(
+            scene_docs[2]
+                .body
+                .get("m_ConstrainProportionsScale")
+                .is_none()
+        );
+        assert!(
+            scene_docs[3]
+                .body
+                .get("m_CorrespondingSourceObject")
+                .is_some(),
+            "collision-disambiguated scene m_CorrespondingSourceObject must be kept"
+        );
+        assert!(scene_docs[3].body.get("m_LocalEulerAnglesHint").is_none());
+        assert_eq!(
+            scene_docs[3]
+                .body
+                .get("m_ConstrainProportionsScale")
+                .and_then(Value::as_str),
+            Some("1")
+        );
+
+        // Asset mode: drops non-missing PrefabInstance doc, keeps missing-prefab doc, drops all
+        // m_PrefabInstance and m_CorrespondingSourceObject links.
+        let mut asset_docs = make_docs();
+        strip_standalone_asset_editor_fields(&mut asset_docs, None);
+        assert_eq!(asset_docs.len(), 3);
+        assert_eq!(asset_docs[0].file_id, 501);
+        assert!(asset_docs[1].body.get("m_PrefabInstance").is_none());
+        assert!(
+            asset_docs[1]
+                .body
+                .get("m_CorrespondingSourceObject")
+                .is_none()
+        );
+        assert!(asset_docs[2].body.get("m_PrefabInstance").is_none());
+        assert!(
+            asset_docs[2]
+                .body
+                .get("m_CorrespondingSourceObject")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compact_standalone_local_file_ids_remaps_unpinned_and_preserves_pinned_and_external() {
+        let self_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let root_id = 7_111_111_111_111_111_111i64;
+        let child_go_id = 7_222_222_222_222_222_222i64;
+        let child_tr_id = -7_333_333_333_333_333_333i64;
+
+        let mut docs = vec![
+            Document {
+                class_id: 1,
+                file_id: root_id,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Component".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "component".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(child_tr_id.to_string()),
+                        )])),
+                    )]))]),
+                )])),
+            },
+            Document {
+                class_id: 1,
+                file_id: child_go_id,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    // Self-GUID ref to unpinned sibling -> remapped.
+                    (
+                        "m_SelfSibling".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar(child_tr_id.to_string())),
+                            ("guid".into(), Value::Scalar(self_guid.into())),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    // External-GUID ref with matching numeric fileID -> MUST NOT be remapped.
+                    (
+                        "m_ExternalRef".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar(child_tr_id.to_string())),
+                            ("guid".into(), Value::Scalar(other_guid.into())),
+                            ("type".into(), Value::Scalar("3".into())),
+                        ])),
+                    ),
+                    // Non-ObjectRef struct with extra key -> MUST NOT be remapped.
+                    (
+                        "m_UserStruct".into(),
+                        Value::Map(Map::from(vec![
+                            ("fileID".into(), Value::Scalar(child_tr_id.to_string())),
+                            ("extra".into(), Value::Scalar("keep".into())),
+                        ])),
+                    ),
+                ])),
+            },
+            Document {
+                class_id: 4,
+                file_id: child_tr_id,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![(
+                    "m_GameObject".into(),
+                    Value::Map(Map::from(vec![(
+                        "fileID".into(),
+                        Value::Scalar(child_go_id.to_string()),
+                    )])),
+                )])),
+            },
+        ];
+
+        let pinned = BTreeSet::from([root_id]);
+        compact_standalone_local_file_ids(&mut docs, Some(self_guid), &pinned);
+
+        assert_eq!(docs[0].file_id, root_id, "pinned root fileID must stay");
+        assert_eq!(docs[1].file_id, 1);
+        assert_eq!(docs[2].file_id, 2);
+
+        // Local ref from root -> child_tr remapped to 2.
+        assert_eq!(
+            docs[0]
+                .body
+                .get("m_Component")
+                .and_then(Value::as_seq)
+                .unwrap()[0]
+                .get("component")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(2)
+        );
+        // Self-GUID ref remapped to 2; external GUID ref & user struct untouched.
+        assert_eq!(
+            docs[1]
+                .body
+                .get("m_SelfSibling")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(2)
+        );
+        assert_eq!(
+            docs[1]
+                .body
+                .get("m_ExternalRef")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(child_tr_id)
+        );
+        assert_eq!(
+            docs[1]
+                .body
+                .get("m_UserStruct")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(child_tr_id)
+        );
+        // Local ref from child_tr -> child_go remapped to 1.
+        assert_eq!(
+            docs[2]
+                .body
+                .get("m_GameObject")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(1)
+        );
+
+        // Round-trip through UYB3 encode/decode.
+        let encoded = encode_documents(&docs);
+        assert_eq!(decode_documents(&encoded).unwrap(), docs);
     }
 }

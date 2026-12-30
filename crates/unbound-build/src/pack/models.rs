@@ -1,8 +1,9 @@
 //! Shared `.umesh` model-packing helpers used across Android, iOS, and Desktop builders.
 
 use anyhow::Result;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-use unbound_yaml::Guid;
+use unbound_yaml::{Guid, Value};
 
 use crate::pack::mesh_strip::{REQ_COLOR, REQ_TANGENT, req_uv_bit};
 
@@ -98,10 +99,94 @@ pub(crate) fn encode_imported_model_umesh_with_options(
     for_zip_archive: bool,
     options: ModelPackOptions,
 ) -> Result<Option<EncodedUmesh>> {
-    let (docs, clip_payloads) =
+    encode_imported_model_umesh_with_options_and_refs(
+        guid,
+        unity_path,
+        imported,
+        db,
+        skip_if_empty_docs,
+        for_zip_archive,
+        options,
+        None,
+    )
+}
+
+/// Returns `true` when `referenced_file_ids` is non-empty and every referenced sub-asset `fileID`
+/// resolves strictly to an `AnimationClip` (`74`) or `Avatar` (`90`) document in `docs`.
+fn is_animation_or_avatar_only_model(
+    docs: &[unbound_yaml::Document],
+    referenced_file_ids: Option<&BTreeSet<i64>>,
+) -> bool {
+    let Some(ref_fids) = referenced_file_ids else {
+        return false;
+    };
+    if ref_fids.is_empty() {
+        return false;
+    }
+    ref_fids.iter().all(|&fid| {
+        docs.iter()
+            .find(|d| !d.stripped && d.file_id == fid)
+            .is_some_and(|d| matches!(d.class_id, 74 | 90))
+    })
+}
+
+/// Drops unreferenced mesh/renderer/material documents (`Material` 21, `MeshRenderer` 23,
+/// `MeshFilter` 33, `Mesh` 43, `SkinnedMeshRenderer` 137) and prunes their entries from
+/// `GameObject.m_Component` while keeping `GameObject`/`Transform`/`Animator`/`Avatar`/`AnimationClip`
+/// intact so Humanoid clip avatar construction still sees the model's bone hierarchy.
+fn strip_mesh_and_renderer_docs(docs: &mut Vec<unbound_yaml::Document>) {
+    let removed_ids: HashSet<i64> = docs
+        .iter()
+        .filter(|d| !d.stripped && matches!(d.class_id, 21 | 23 | 33 | 43 | 137))
+        .map(|d| d.file_id)
+        .collect();
+    if removed_ids.is_empty() {
+        return;
+    }
+    docs.retain(|d| d.stripped || !matches!(d.class_id, 21 | 23 | 33 | 43 | 137));
+    for doc in docs.iter_mut() {
+        if doc.stripped || doc.class_id != 1 {
+            continue;
+        }
+        if let Some(map) = doc.body.as_map_mut()
+            && let Some(Value::Seq(components)) = map.get_mut("m_Component")
+        {
+            components.retain(|entry| {
+                let comp_fid = entry
+                    .get("component")
+                    .and_then(|v| v.get("fileID"))
+                    .and_then(Value::as_i64);
+                comp_fid.is_none_or(|fid| !removed_ids.contains(&fid))
+            });
+        }
+    }
+}
+
+/// Like [`encode_imported_model_umesh_with_options`], additionally accepting the complete set of
+/// external `fileID`s referencing this model across the build. When every reference targets only
+/// `AnimationClip` (`74`) or `Avatar` (`90`) sub-assets (and the model is not dynamically loaded),
+/// unreferenced `Mesh` binary payloads and mesh/renderer/material sub-documents are omitted while
+/// keeping `AnimationClip` (`UMC2`) payloads, `Avatar`, and the bone `GameObject`/`Transform`
+/// hierarchy intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_imported_model_umesh_with_options_and_refs(
+    guid: Guid,
+    unity_path: &str,
+    imported: &unbound_assets::model::ImportedModel,
+    db: &unbound_project::AssetDb,
+    skip_if_empty_docs: bool,
+    for_zip_archive: bool,
+    options: ModelPackOptions,
+    referenced_file_ids: Option<&BTreeSet<i64>>,
+) -> Result<Option<EncodedUmesh>> {
+    let (mut docs, clip_payloads) =
         unbound_runtime::models::documents_and_clips_for_umesh(guid, unity_path, imported, db);
     if skip_if_empty_docs && docs.is_empty() {
         return Ok(None);
+    }
+    let strip_all_meshes = is_animation_or_avatar_only_model(&docs, referenced_file_ids);
+    if strip_all_meshes {
+        strip_mesh_and_renderer_docs(&mut docs);
     }
     let main_file_id = docs
         .iter()
@@ -115,53 +200,60 @@ pub(crate) fn encode_imported_model_umesh_with_options(
     } else {
         options.required_channels
     };
-    let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
-    for mesh in &imported.meshes {
-        let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
-            mesh,
-            imported.settings.is_readable,
-        ))?;
-        let tangents: &[[f32; 4]] = match strip_req {
-            Some(req) if req & REQ_TANGENT == 0 => &[],
-            _ => &mesh.tangents,
-        };
-        let colors: &[[f32; 4]] = match strip_req {
-            Some(req) if req & REQ_COLOR == 0 => &[],
-            _ => &mesh.colors,
-        };
-        let filtered_uvs;
-        let uvs: &[Vec<[f32; 2]>] = if let Some(req) = strip_req {
-            let mut v: Vec<Vec<[f32; 2]>> = mesh
-                .uvs
-                .iter()
-                .enumerate()
-                .map(|(ch, ch_uvs)| {
-                    if ch == 0 || (req & req_uv_bit(ch)) != 0 {
-                        ch_uvs.clone()
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .collect();
-            while v.last().is_some_and(Vec::is_empty) {
-                v.pop();
-            }
-            filtered_uvs = v;
-            &filtered_uvs
-        } else {
-            &mesh.uvs
-        };
-        let payload =
-            unbound_bundle::umesh::encode_binary_mesh(&unbound_bundle::umesh::BinaryMeshInput {
-                positions: &mesh.positions,
-                normals: &mesh.normals,
-                tangents,
-                colors,
-                uvs,
-                submeshes: &mesh.submeshes,
-                meta_json: &meta_json,
-            })?;
-        mesh_payloads.push(payload);
+    let mut mesh_payloads = if strip_all_meshes {
+        Vec::new()
+    } else {
+        Vec::with_capacity(imported.meshes.len())
+    };
+    if !strip_all_meshes {
+        for mesh in &imported.meshes {
+            let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
+                mesh,
+                imported.settings.is_readable,
+            ))?;
+            let tangents: &[[f32; 4]] = match strip_req {
+                Some(req) if req & REQ_TANGENT == 0 => &[],
+                _ => &mesh.tangents,
+            };
+            let colors: &[[f32; 4]] = match strip_req {
+                Some(req) if req & REQ_COLOR == 0 => &[],
+                _ => &mesh.colors,
+            };
+            let filtered_uvs;
+            let uvs: &[Vec<[f32; 2]>] = if let Some(req) = strip_req {
+                let mut v: Vec<Vec<[f32; 2]>> = mesh
+                    .uvs
+                    .iter()
+                    .enumerate()
+                    .map(|(ch, ch_uvs)| {
+                        if ch == 0 || (req & req_uv_bit(ch)) != 0 {
+                            ch_uvs.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect();
+                while v.last().is_some_and(Vec::is_empty) {
+                    v.pop();
+                }
+                filtered_uvs = v;
+                &filtered_uvs
+            } else {
+                &mesh.uvs
+            };
+            let payload = unbound_bundle::umesh::encode_binary_mesh(
+                &unbound_bundle::umesh::BinaryMeshInput {
+                    positions: &mesh.positions,
+                    normals: &mesh.normals,
+                    tangents,
+                    colors,
+                    uvs,
+                    submeshes: &mesh.submeshes,
+                    meta_json: &meta_json,
+                },
+            )?;
+            mesh_payloads.push(payload);
+        }
     }
     let mesh_opts = if imported.settings.is_readable {
         unbound_bundle::umesh::MeshEncodeOptions::lossless()
@@ -562,6 +654,177 @@ mod tests {
         assert!(
             deflate_ratio > 3.0,
             "expected >3x ZIP DEFLATE compression (eager {eager_deflate_len} B -> v6 {v6_zip_deflate_len} B, ratio {deflate_ratio:.2}x)"
+        );
+    }
+
+    #[test]
+    fn animation_only_model_strips_unreferenced_meshes_and_preserves_clips_and_hierarchy() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, FileId, Key, ModelClip, NodeCurves,
+        };
+
+        // Start from a real imported OBJ mesh (gives us valid GameObject, Transform, MeshFilter,
+        // MeshRenderer, and Mesh documents + binary geometry payload) and attach an AnimationClip.
+        let mut obj = String::new();
+        for i in 0..200 {
+            let x = (i as f32) * 0.1;
+            obj.push_str(&format!("v {x} 0 0\nv {x} 1 0\nv {x} 0 1\n"));
+        }
+        for i in 0..200 {
+            let a = i * 3 + 1;
+            obj.push_str(&format!("f {a} {} {}\n", a + 1, a + 2));
+        }
+        let mtl = unbound_compat::MtlRules::of(&unbound_compat::UnityVersion::new(6000, 0, 71));
+        let mut imported = unbound_assets::model::import_model(
+            Path::new("Assets/AnimOnly.obj"),
+            obj.as_bytes(),
+            &unbound_yaml::Value::Null,
+            mtl,
+        )
+        .expect("import obj");
+        let clip_id = 7400000i64;
+        imported.clips.push(ModelClip {
+            name: "Run".into(),
+            file_id: FileId {
+                id: clip_id,
+                source: FileIdSource::Fixed,
+            },
+            legacy: false,
+            sample_rate: 30.0,
+            take_start: 0.0,
+            length: 0.5,
+            wrap_mode: 0,
+            loop_time: true,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            curves: vec![NodeCurves {
+                path: "Root".into(),
+                positions: vec![
+                    Key {
+                        time: 0.0,
+                        value: [0.0, 0.0, 0.0],
+                    },
+                    Key {
+                        time: 0.5,
+                        value: [0.0, 1.0, 0.0],
+                    },
+                ],
+                rotations: Vec::new(),
+                scales: Vec::new(),
+                position_slopes: Vec::new(),
+                rotation_slopes: Vec::new(),
+                scale_slopes: Vec::new(),
+            }],
+            floats: Vec::new(),
+            events: Vec::new(),
+            parameters: Vec::new(),
+            mask: ClipMask::None,
+            additive_reference: AdditiveReference {
+                enabled: false,
+                clip: None,
+                time: 0.0,
+            },
+            settings: ClipSettings::default(),
+            preview: false,
+            smooth: true,
+            human_key_reduction: None,
+            human_transforms: None,
+            human_transform_channels: Vec::new(),
+            human_parts_off: 0,
+            human_clip_range: None,
+        });
+
+        let guid = Guid::parse("fedcba9876543210fedcba9876543210").unwrap();
+        let db = unbound_project::AssetDb::default();
+
+        // Control: no ref restriction (None) keeps full mesh payloads & Mesh docs.
+        let full = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/AnimOnly.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mesh_file_id = full
+            .docs
+            .iter()
+            .find(|d| d.class_id == 43)
+            .expect("full model has Mesh doc")
+            .file_id;
+        assert!(
+            unbound_bundle::umesh::read_mesh_payload(&full.bytes, 0).is_ok(),
+            "full model must include mesh payload 0"
+        );
+
+        // Control: referencing both AnimationClip and Mesh keeps full mesh payloads.
+        let mixed_refs = BTreeSet::from([clip_id, mesh_file_id]);
+        let mixed = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/AnimOnly.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&mixed_refs),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mixed.bytes.len(), full.bytes.len());
+
+        // Animation-only refs: strips all mesh payloads and Mesh/MeshFilter/MeshRenderer docs,
+        // keeps AnimationClip doc + UMC2 clip payload + GameObject/Transform hierarchy.
+        let anim_only_refs = BTreeSet::from([clip_id]);
+        let stripped = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/AnimOnly.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&anim_only_refs),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            stripped.bytes.len() < full.bytes.len() / 2,
+            "expected >50% reduction when stripping unreferenced mesh payloads: {} vs {}",
+            stripped.bytes.len(),
+            full.bytes.len()
+        );
+        assert!(
+            unbound_bundle::umesh::read_mesh_payload(&stripped.bytes, 0).is_err(),
+            "stripped animation-only model must have 0 mesh payloads"
+        );
+        assert!(
+            stripped
+                .docs
+                .iter()
+                .all(|d| !matches!(d.class_id, 21 | 23 | 33 | 43 | 137)),
+            "Mesh/MeshFilter/MeshRenderer/Material docs must be pruned"
+        );
+        assert!(
+            stripped
+                .docs
+                .iter()
+                .any(|d| d.class_id == 74 && d.file_id == clip_id),
+            "AnimationClip doc must be preserved"
+        );
+        assert!(
+            stripped.docs.iter().any(|d| d.class_id == 1),
+            "GameObject hierarchy must remain intact for Avatar/Transform lookup"
+        );
+        assert_eq!(
+            unbound_bundle::umesh::read_clip_payload(&stripped.bytes, 0).unwrap(),
+            unbound_bundle::umesh::read_clip_payload(&full.bytes, 0).unwrap(),
+            "AnimationClip binary curves must remain bit-identical"
         );
     }
 }

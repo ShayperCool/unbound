@@ -21,8 +21,10 @@ use crate::pack::docs::{
 };
 use crate::pack::mesh_strip::MeshChannelStripPlan;
 use crate::pack::models::{
-    ModelPackOptions, collect_scoped_model_db_entries, encode_imported_model_umesh_with_options,
+    ModelPackOptions, collect_scoped_model_db_entries,
+    encode_imported_model_umesh_with_options_and_refs,
 };
+use crate::pack::ref_scan::{GuidFileIdUsage, scan_files_guid_file_ids};
 use crate::pack::shaders::{
     extract_compute_kernel_pragmas, extract_packed_shader_metadata,
     merge_precompiled_shader_headers,
@@ -4924,13 +4926,14 @@ fn compute_android_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 3
 }
 
 /// Computes the Android `.udoc` cache key, folding the `unbound-scene`/`unbound-yaml` producer
-/// identity and build-time `OnValidate` scripts fingerprint with length-framing so scene/YAML
-/// flattener or `OnValidate` script changes invalidate cached `.udoc`s.
+/// identity, build-time `OnValidate` scripts fingerprint, and optional pinned external `fileID`s
+/// (for standalone non-scene local `fileID` compaction) with length-framing.
 fn android_udoc_cache_key(
     kind: &str,
     unity_path: &str,
     source_hash: &str,
     validate_fp: Option<&str>,
+    pinned_file_ids: Option<&BTreeSet<i64>>,
 ) -> String {
     let mut h = blake3::Hasher::new();
     hash_len_prefixed(
@@ -4939,6 +4942,18 @@ fn android_udoc_cache_key(
     );
     hash_len_prefixed(&mut h, source_hash.as_bytes());
     hash_len_prefixed(&mut h, validate_fp.unwrap_or("").as_bytes());
+    match pinned_file_ids {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(pinned) => {
+            h.update(&[1u8]);
+            h.update(&(pinned.len() as u64).to_le_bytes());
+            for &fid in pinned {
+                h.update(&fid.to_le_bytes());
+            }
+        }
+    }
     let composite_source = h.finalize().to_hex().to_string();
     android_incremental::udoc_cache_key(kind, unity_path, &composite_source)
 }
@@ -4988,7 +5003,7 @@ pub fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 8;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 9;
 
     struct ModelJob {
         index: usize,
@@ -5033,25 +5048,84 @@ pub fn bake_android_models_incremental(
     }
 
     let vertex_channel_compression_mask = project.settings.vertex_channel_compression_mask;
+    let mut yaml_files: Vec<PathBuf> = staged_asset_sources
+        .iter()
+        .filter(|(k, _)| k.starts_with("scenes/"))
+        .map(|(_, p)| p.clone())
+        .collect();
+    for scene in &project.settings.build_scenes {
+        if scene.enabled && !scene.path.is_empty() {
+            yaml_files.push(resolve_unity_source_path(project, &scene.path));
+        }
+    }
+    for entry in asset_index.iter() {
+        if matches!(entry.kind.as_str(), "prefab" | "scene" | "yaml") {
+            yaml_files.push(resolve_unity_source_path(project, &entry.unity_path));
+        }
+    }
+
     let strip_plan = if project.settings.strip_unused_mesh_components {
-        let mut yaml_files: Vec<PathBuf> = staged_asset_sources
-            .iter()
-            .filter(|(k, _)| k.starts_with("scenes/"))
-            .map(|(_, p)| p.clone())
-            .collect();
-        for scene in &project.settings.build_scenes {
-            if scene.enabled && !scene.path.is_empty() {
-                yaml_files.push(resolve_unity_source_path(project, &scene.path));
-            }
-        }
-        for entry in asset_index.iter() {
-            if matches!(entry.kind.as_str(), "prefab" | "scene" | "yaml") {
-                yaml_files.push(resolve_unity_source_path(project, &entry.unity_path));
-            }
-        }
         MeshChannelStripPlan::analyze(project, db, &yaml_files, &model_guids)
     } else {
         MeshChannelStripPlan::disabled()
+    };
+
+    // Unconditionally collect external `(guid, fileID)` references to models across all scenes,
+    // prefabs, YAML assets, `ProjectSettings/*.asset`, and packed `.meta` files so animation- or
+    // avatar-only models (referenced exclusively by `AnimationClip` 74 / `Avatar` 90 `fileID`s)
+    // can omit unreferenced `Mesh` binary payloads — matching Unity player builds.
+    let mut model_ref_usage = {
+        let mut scan_files: Vec<(PathBuf, Option<Guid>)> =
+            Vec::with_capacity(yaml_files.len() + 32);
+        let mut seen_scan_paths: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::with_capacity(yaml_files.len() + 32);
+        for p in &yaml_files {
+            if seen_scan_paths.insert(p.clone()) && p.is_file() {
+                scan_files.push((p.clone(), None));
+            }
+        }
+        let ps_dir = project.root.join("ProjectSettings");
+        if let Ok(entries) = fs::read_dir(&ps_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() && seen_scan_paths.insert(p.clone()) {
+                    scan_files.push((p, None));
+                }
+            }
+        }
+        for entry in asset_index.iter() {
+            let src = resolve_unity_source_path(project, &entry.unity_path);
+            let meta = PathBuf::from(format!("{}.meta", src.display()));
+            if meta.is_file() && seen_scan_paths.insert(meta.clone()) {
+                scan_files.push((meta, Guid::parse(&entry.guid)));
+            }
+        }
+        let mut model_scan_targets = model_guids.clone();
+        for (alias_guid, target_asset) in db.guid_aliases() {
+            if model_guids.contains(&target_asset.guid) {
+                model_scan_targets.insert(alias_guid);
+            }
+        }
+        let mut usage = scan_files_guid_file_ids(&scan_files, &model_scan_targets, false);
+        for &(guid, fid) in &project.settings.preloaded_assets {
+            if model_scan_targets.contains(&guid) {
+                let entry = usage
+                    .entry(guid)
+                    .or_insert_with(|| GuidFileIdUsage::Tracked(BTreeSet::new()));
+                entry.merge_id(fid);
+            }
+        }
+        for (alias_guid, target_asset) in db.guid_aliases() {
+            if let Some(alias_usage) = usage.get(&alias_guid).cloned()
+                && model_guids.contains(&target_asset.guid)
+            {
+                usage
+                    .entry(target_asset.guid)
+                    .and_modify(|e| e.merge_from(alias_usage.clone()))
+                    .or_insert(alias_usage);
+            }
+        }
+        usage
     };
 
     let cache_dir = project.unbound_dir().join("android-model-cache");
@@ -5073,6 +5147,15 @@ pub fn bake_android_models_incremental(
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
             let strip_decision = strip_plan.decision_for(job.guid, &job.unity_path);
+            let model_ref_fids: Option<&BTreeSet<i64>> =
+                if crate::pack::mesh_strip::is_dynamic_load_path(&job.unity_path) {
+                    None
+                } else {
+                    match model_ref_usage.get(&job.guid) {
+                        Some(GuidFileIdUsage::Tracked(set)) if !set.is_empty() => Some(set),
+                        _ => None,
+                    }
+                };
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&ANDROID_UMESH_CACHE_VERSION.to_le_bytes());
@@ -5081,6 +5164,18 @@ pub fn bake_android_models_incremental(
             hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
             hasher.update(&vertex_channel_compression_mask.to_le_bytes());
             hasher.update(&strip_decision.cache_key_bytes());
+            match model_ref_fids {
+                None => {
+                    hasher.update(&[0u8]);
+                }
+                Some(set) => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&(set.len() as u64).to_le_bytes());
+                    for &fid in set {
+                        hasher.update(&fid.to_le_bytes());
+                    }
+                }
+            }
             hash_len_prefixed(
                 &mut hasher,
                 unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY.as_bytes(),
@@ -5111,7 +5206,7 @@ pub fn bake_android_models_incremental(
                         vertex_channel_compression_mask,
                         required_channels: strip_decision.resolve_for_imported(&imported),
                     };
-                    let encoded = encode_imported_model_umesh_with_options(
+                    let encoded = encode_imported_model_umesh_with_options_and_refs(
                         job.guid,
                         &job.unity_path,
                         &imported,
@@ -5119,6 +5214,7 @@ pub fn bake_android_models_incremental(
                         false,
                         true,
                         pack_options,
+                        model_ref_fids,
                     )?
                     .expect("skip_if_empty_docs=false always returns Some");
                     android_incremental::atomic_write_bytes(&cache_file, &encoded.bytes)?;
@@ -5381,7 +5477,8 @@ fn bake_android_yaml_documents_incremental_inner(
                     class_ids: scan_raw_yaml_file_class_ids(&src),
                 });
             };
-            let key = android_udoc_cache_key("scene", &unity_path, &source_hash, validate_fp_ref);
+            let key =
+                android_udoc_cache_key("scene", &unity_path, &source_hash, validate_fp_ref, None);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
                 &udoc_cache_dir,
@@ -5431,8 +5528,10 @@ fn bake_android_yaml_documents_incremental_inner(
 
     // 2. Pre-flatten YAML assets and prefabs in parallel, also scanning any raw
     //    StreamingAssets YAML files for serialized class IDs without baking them.
-    let mut asset_jobs: Vec<(usize, String, String, String, String, PathBuf)> = Vec::new();
+    let mut asset_jobs: Vec<(usize, String, String, String, String, PathBuf, i64)> = Vec::new();
     let mut unbaked_yaml_paths: Vec<PathBuf> = Vec::new();
+    let mut compactable_asset_guids: std::collections::HashSet<Guid> =
+        std::collections::HashSet::new();
     for (idx, entry) in asset_index.iter().enumerate() {
         if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
             continue;
@@ -5452,6 +5551,9 @@ fn bake_android_yaml_documents_incremental_inner(
             }
             continue;
         }
+        if let Some(g) = Guid::parse(&entry.guid) {
+            compactable_asset_guids.insert(g);
+        }
         asset_jobs.push((
             idx,
             entry.kind.clone(),
@@ -5459,8 +5561,102 @@ fn bake_android_yaml_documents_incremental_inner(
             entry.unity_path.clone(),
             entry.pack_path.clone(),
             src,
+            entry.main_file_id,
         ));
     }
+
+    // Collect externally referenced `(guid, fileID)` pairs targeting bakeable non-scene YAML/prefab
+    // assets across all scenes, prefabs, YAML assets, `ProjectSettings/*.asset`, and packed `.meta`
+    // files so local `fileID` compaction preserves every external reference while shrinking random
+    // 64-bit internal prefab `fileID`s to sequential `1, 2, 3, ...`.
+    let external_pin_usage = {
+        let mut scan_files: Vec<(PathBuf, Option<Guid>)> = Vec::new();
+        let mut seen_scan_paths: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+        for scene in packed_scenes.iter() {
+            if let Some(src) = staged_asset_sources.get(&scene.pack_path)
+                && src.is_file()
+                && seen_scan_paths.insert(src.clone())
+            {
+                let sg = asset_db.by_path(&scene.unity_path).map(|a| a.guid);
+                scan_files.push((src.clone(), sg));
+            }
+        }
+        for entry in asset_index.iter() {
+            if let Some(src) = staged_asset_sources.get(&entry.pack_path) {
+                let sg = Guid::parse(&entry.guid);
+                if matches!(entry.kind.as_str(), "yaml" | "prefab" | "scene")
+                    && src.is_file()
+                    && !entry.pack_path.ends_with(".udoc")
+                    && !entry.pack_path.ends_with(".umesh")
+                    && seen_scan_paths.insert(src.clone())
+                {
+                    scan_files.push((src.clone(), sg));
+                }
+                let meta = PathBuf::from(format!("{}.meta", src.display()));
+                if meta.is_file() && seen_scan_paths.insert(meta.clone()) {
+                    scan_files.push((meta, sg));
+                }
+            }
+        }
+        let ps_dir = validate_ctx
+            .as_deref()
+            .map(|ctx| ctx.project.root.join("ProjectSettings"))
+            .or_else(|| {
+                asset_db.iter().find_map(|a| {
+                    if a.path.starts_with("Assets/") {
+                        let rel_depth = a.path.matches('/').count();
+                        let mut p = a.file.as_path();
+                        for _ in 0..=rel_depth {
+                            p = p.parent()?;
+                        }
+                        let candidate = p.join("ProjectSettings");
+                        candidate.is_dir().then_some(candidate)
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(ps_dir) = ps_dir
+            && let Ok(entries) = fs::read_dir(&ps_dir)
+        {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_file() && seen_scan_paths.insert(p.clone()) {
+                    scan_files.push((p, None));
+                }
+            }
+        }
+        let mut scan_target_guids = compactable_asset_guids.clone();
+        for (alias_guid, target_asset) in asset_db.guid_aliases() {
+            if compactable_asset_guids.contains(&target_asset.guid) {
+                scan_target_guids.insert(alias_guid);
+            }
+        }
+        let mut usage = scan_files_guid_file_ids(&scan_files, &scan_target_guids, true);
+        if let Some(ctx) = validate_ctx.as_deref() {
+            for &(guid, fid) in &ctx.project.settings.preloaded_assets {
+                if scan_target_guids.contains(&guid) {
+                    let entry = usage
+                        .entry(guid)
+                        .or_insert_with(|| GuidFileIdUsage::Tracked(BTreeSet::new()));
+                    entry.merge_id(fid);
+                }
+            }
+        }
+        // Map any compat alias GUIDs onto their target primary GUID's pinned set.
+        for (alias_guid, target_asset) in asset_db.guid_aliases() {
+            if let Some(alias_usage) = usage.get(&alias_guid).cloned()
+                && compactable_asset_guids.contains(&target_asset.guid)
+            {
+                usage
+                    .entry(target_asset.guid)
+                    .and_modify(|e| e.merge_from(alias_usage.clone()))
+                    .or_insert(alias_usage);
+            }
+        }
+        usage
+    };
 
     struct BakedAssetResult {
         idx: usize,
@@ -5488,6 +5684,8 @@ fn bake_android_yaml_documents_incremental_inner(
         docs: Vec<unbound_yaml::Document>,
         deps: Vec<(String, Option<String>)>,
         cacheable: bool,
+        main_file_id: i64,
+        pinned_file_ids: Option<BTreeSet<i64>>,
     }
 
     enum AssetPhase1 {
@@ -5497,125 +5695,101 @@ fn bake_android_yaml_documents_incremental_inner(
 
     let mut asset_phase1: Vec<AssetPhase1> = asset_jobs
         .into_par_iter()
-        .map(|(idx, kind, guid, unity_path, old_pack, src)| {
-            let Some(source_hash) = path_hashes
-                .get(&src)
-                .cloned()
-                .or_else(|| android_incremental::hash_file_blake3(&src).ok())
-            else {
-                return AssetPhase1::Done(AssetBakeOutcome {
-                    baked: None,
-                    compacted: None,
-                    class_ids: scan_raw_yaml_file_class_ids(&src),
-                });
-            };
-            let is_asset_ext = Path::new(&unity_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("asset"));
-            let key = android_udoc_cache_key(&kind, &unity_path, &source_hash, validate_fp_ref);
-            let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
-            if let Some(hit) = android_incremental::load_udoc_cache_hit(
-                &udoc_cache_dir,
-                &key,
-                &current_guid_hashes,
-            ) {
-                cached_hits.fetch_add(1, Ordering::Relaxed);
-                let compacted = (!hit.meta.produced_udoc
-                    && is_asset_ext
-                    && hit.meta.class_ids.iter().any(|&c| {
-                        c == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                            || c == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-                    }))
-                .then(|| {
-                    compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
-                })
-                .flatten()
-                .map(|c| (old_pack.clone(), c.path, c.source_bytes, c.compacted_bytes));
-                let baked = hit.meta.produced_udoc.then(|| BakedAssetResult {
-                    idx,
-                    old_pack: old_pack.clone(),
-                    new_pack: format!("{old_pack}.udoc"),
-                    cache_path: udoc_path,
-                    prefab_root_id: hit.meta.prefab_root_id,
-                    prefab_root_name: hit.meta.prefab_root_name,
-                });
-                return AssetPhase1::Done(AssetBakeOutcome {
-                    baked,
-                    compacted,
-                    class_ids: hit.meta.class_ids,
-                });
-            }
-
-            // Fast-path binary SerializedFile or YAML `.asset` lighting assets (e.g.
-            // `LightingData.asset`) directly into compact `ULGD` without expanding multi-MB
-            // Enlighten blobs into YAML documents.
-            if is_asset_ext
-                && looks_like_lighting_or_probes_asset(&src)
-                && let Some(c) =
-                    compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
-            {
-                let meta = UdocCacheEntryMeta {
-                    format_version: UDOC_CACHE_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    deps: Vec::new(),
-                    produced_udoc: false,
-                    udoc_hash: None,
-                    prefab_root_id: 0,
-                    prefab_root_name: None,
-                    class_ids: c.class_ids.clone(),
+        .map(
+            |(idx, kind, guid, unity_path, old_pack, src, main_file_id)| {
+                let Some(source_hash) = path_hashes
+                    .get(&src)
+                    .cloned()
+                    .or_else(|| android_incremental::hash_file_blake3(&src).ok())
+                else {
+                    return AssetPhase1::Done(AssetBakeOutcome {
+                        baked: None,
+                        compacted: None,
+                        class_ids: scan_raw_yaml_file_class_ids(&src),
+                    });
                 };
-                let _ =
-                    android_incremental::store_udoc_cache_entry(&udoc_cache_dir, &key, &meta, None);
-                return AssetPhase1::Done(AssetBakeOutcome {
-                    baked: None,
-                    compacted: Some((old_pack, c.path, c.source_bytes, c.compacted_bytes)),
-                    class_ids: c.class_ids,
-                });
-            }
-
-            let DocumentLoadOutcome::Loaded {
-                docs,
-                dep_guids,
-                deps_tracked: cacheable,
-            } = load_documents_with_fallback(&loader, &src)
-            else {
-                return AssetPhase1::Done(AssetBakeOutcome {
-                    baked: None,
-                    compacted: None,
-                    class_ids: scan_raw_yaml_file_class_ids(&src),
-                });
-            };
-            let mut deps: Vec<(String, Option<String>)> = dep_guids
-                .into_iter()
-                .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
-                .collect();
-            deps.sort_by(|a, b| a.0.cmp(&b.0));
-            deps.dedup_by(|a, b| a.0 == b.0);
-
-            // Keep LightingDataAsset (1120) and LightProbes (258) at their original pack_path
-            // (compacting to lossless `ULGD` when smaller) so the `lighting-data` native RPC can
-            // decode them directly.
-            if is_lighting_or_probes_doc(&docs) {
-                let class_ids = collect_doc_class_ids(&docs);
-                let compacted = is_asset_ext
+                let is_asset_ext = Path::new(&unity_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"));
+                let pinned_file_ids: Option<BTreeSet<i64>> =
+                    Guid::parse(&guid).and_then(|g| match external_pin_usage.get(&g) {
+                        Some(GuidFileIdUsage::Unbounded) => None,
+                        Some(GuidFileIdUsage::Tracked(set)) => {
+                            let mut pins = set.clone();
+                            if main_file_id != 0 {
+                                pins.insert(main_file_id);
+                            }
+                            pins.insert(100_100_000);
+                            Some(pins)
+                        }
+                        None => {
+                            let mut pins = BTreeSet::new();
+                            if main_file_id != 0 {
+                                pins.insert(main_file_id);
+                            }
+                            pins.insert(100_100_000);
+                            Some(pins)
+                        }
+                    });
+                let key = android_udoc_cache_key(
+                    &kind,
+                    &unity_path,
+                    &source_hash,
+                    validate_fp_ref,
+                    pinned_file_ids.as_ref(),
+                );
+                let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
+                if let Some(hit) = android_incremental::load_udoc_cache_hit(
+                    &udoc_cache_dir,
+                    &key,
+                    &current_guid_hashes,
+                ) {
+                    cached_hits.fetch_add(1, Ordering::Relaxed);
+                    let compacted = (!hit.meta.produced_udoc
+                        && is_asset_ext
+                        && hit.meta.class_ids.iter().any(|&c| {
+                            c == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                                || c == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+                        }))
                     .then(|| {
                         compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
                     })
                     .flatten()
-                    .map(|c| (old_pack, c.path, c.source_bytes, c.compacted_bytes));
-                if cacheable {
+                    .map(|c| (old_pack.clone(), c.path, c.source_bytes, c.compacted_bytes));
+                    let baked = hit.meta.produced_udoc.then(|| BakedAssetResult {
+                        idx,
+                        old_pack: old_pack.clone(),
+                        new_pack: format!("{old_pack}.udoc"),
+                        cache_path: udoc_path,
+                        prefab_root_id: hit.meta.prefab_root_id,
+                        prefab_root_name: hit.meta.prefab_root_name,
+                    });
+                    return AssetPhase1::Done(AssetBakeOutcome {
+                        baked,
+                        compacted,
+                        class_ids: hit.meta.class_ids,
+                    });
+                }
+
+                // Fast-path binary SerializedFile or YAML `.asset` lighting assets (e.g.
+                // `LightingData.asset`) directly into compact `ULGD` without expanding multi-MB
+                // Enlighten blobs into YAML documents.
+                if is_asset_ext
+                    && looks_like_lighting_or_probes_asset(&src)
+                    && let Some(c) =
+                        compact_lighting_data_file_cached(&src, &udoc_cache_dir, Some(&source_hash))
+                {
                     let meta = UdocCacheEntryMeta {
                         format_version: UDOC_CACHE_FORMAT_VERSION,
                         udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
                         binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                        deps,
+                        deps: Vec::new(),
                         produced_udoc: false,
                         udoc_hash: None,
                         prefab_root_id: 0,
                         prefab_root_name: None,
-                        class_ids: class_ids.clone(),
+                        class_ids: c.class_ids.clone(),
                     };
                     let _ = android_incremental::store_udoc_cache_entry(
                         &udoc_cache_dir,
@@ -5623,27 +5797,89 @@ fn bake_android_yaml_documents_incremental_inner(
                         &meta,
                         None,
                     );
+                    return AssetPhase1::Done(AssetBakeOutcome {
+                        baked: None,
+                        compacted: Some((old_pack, c.path, c.source_bytes, c.compacted_bytes)),
+                        class_ids: c.class_ids,
+                    });
                 }
-                return AssetPhase1::Done(AssetBakeOutcome {
-                    baked: None,
-                    compacted,
-                    class_ids,
-                });
-            }
 
-            AssetPhase1::Pending(PendingAssetBake {
-                idx,
-                kind,
-                guid,
-                unity_path,
-                old_pack,
-                key,
-                udoc_path,
-                docs,
-                deps,
-                cacheable,
-            })
-        })
+                let DocumentLoadOutcome::Loaded {
+                    docs,
+                    dep_guids,
+                    deps_tracked: cacheable,
+                } = load_documents_with_fallback(&loader, &src)
+                else {
+                    return AssetPhase1::Done(AssetBakeOutcome {
+                        baked: None,
+                        compacted: None,
+                        class_ids: scan_raw_yaml_file_class_ids(&src),
+                    });
+                };
+                let mut deps: Vec<(String, Option<String>)> = dep_guids
+                    .into_iter()
+                    .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
+                    .collect();
+                deps.sort_by(|a, b| a.0.cmp(&b.0));
+                deps.dedup_by(|a, b| a.0 == b.0);
+
+                // Keep LightingDataAsset (1120) and LightProbes (258) at their original pack_path
+                // (compacting to lossless `ULGD` when smaller) so the `lighting-data` native RPC can
+                // decode them directly.
+                if is_lighting_or_probes_doc(&docs) {
+                    let class_ids = collect_doc_class_ids(&docs);
+                    let compacted = is_asset_ext
+                        .then(|| {
+                            compact_lighting_data_file_cached(
+                                &src,
+                                &udoc_cache_dir,
+                                Some(&source_hash),
+                            )
+                        })
+                        .flatten()
+                        .map(|c| (old_pack, c.path, c.source_bytes, c.compacted_bytes));
+                    if cacheable {
+                        let meta = UdocCacheEntryMeta {
+                            format_version: UDOC_CACHE_FORMAT_VERSION,
+                            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                            deps,
+                            produced_udoc: false,
+                            udoc_hash: None,
+                            prefab_root_id: 0,
+                            prefab_root_name: None,
+                            class_ids: class_ids.clone(),
+                        };
+                        let _ = android_incremental::store_udoc_cache_entry(
+                            &udoc_cache_dir,
+                            &key,
+                            &meta,
+                            None,
+                        );
+                    }
+                    return AssetPhase1::Done(AssetBakeOutcome {
+                        baked: None,
+                        compacted,
+                        class_ids,
+                    });
+                }
+
+                AssetPhase1::Pending(PendingAssetBake {
+                    idx,
+                    kind,
+                    guid,
+                    unity_path,
+                    old_pack,
+                    key,
+                    udoc_path,
+                    docs,
+                    deps,
+                    cacheable,
+                    main_file_id,
+                    pinned_file_ids,
+                })
+            },
+        )
         .collect();
 
     // 2b. Run batched Editor-domain OnValidate() across all cache-missed scenes, prefabs, and
@@ -5767,7 +6003,25 @@ fn bake_android_yaml_documents_incremental_inner(
                 } else {
                     (0, None)
                 };
-                unbound_scene::strip_standalone_editor_fields_with_guid(&mut p.docs, Some(&p.guid));
+                unbound_scene::strip_standalone_asset_editor_fields(&mut p.docs, Some(&p.guid));
+                if let Some(mut pinned) = p.pinned_file_ids {
+                    if prefab_root_id != 0 {
+                        pinned.insert(prefab_root_id);
+                    }
+                    if p.main_file_id != 0 {
+                        pinned.insert(p.main_file_id);
+                    }
+                    if let Some(first) = p.docs.first()
+                        && first.file_id != 0
+                    {
+                        pinned.insert(first.file_id);
+                    }
+                    unbound_scene::compact_standalone_local_file_ids(
+                        &mut p.docs,
+                        Some(&p.guid),
+                        &pinned,
+                    );
+                }
                 let class_ids = collect_doc_class_ids(&p.docs);
                 let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
                     unbound_scene::encode_documents(&p.docs),
@@ -7900,14 +8154,15 @@ pub fn compress_android_textures_incremental(
     Ok(())
 }
 
-/// Compresses uncompressed packed audio clips (`.wav`, `.aif`, `.aiff`) into Ogg Vorbis `.ogg`
-/// files on the host when the clip's Unity `AudioImporter` settings for `"Android"` select Vorbis
-/// compression (`compressionFormat == 1`, Unity's default).
+/// Compresses eligible packed audio clips (`.wav`, `.aif`, `.aiff`, `.mp3`, `.flac`, `.ogg`)
+/// into Ogg Vorbis `.ogg` files on the host when the clip's Unity `AudioImporter` settings for
+/// `"Android"` select Vorbis compression (`compressionFormat == 1`, Unity's default) and the
+/// encoded result shrinks the file (with a 15% savings / channel-or-rate-transform guard for
+/// already-Vorbis `.ogg` sources to avoid pointless lossy re-encoding).
 ///
 /// Results (and negative `.skip` markers) are cached by content hash under
-/// `<project-data>/android-audio-cache/`. Already-compressed formats (`.ogg`, `.mp3`, `.flac`),
-/// tracker modules, `StreamingAssets/`, and clips explicitly overridden to PCM/ADPCM are preserved
-/// unchanged.
+/// `<project-data>/android-audio-cache/`. Tracker modules, `StreamingAssets/`, and clips
+/// explicitly overridden to PCM/ADPCM are preserved unchanged.
 pub fn compress_android_audio_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
@@ -7918,11 +8173,12 @@ pub fn compress_android_audio_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_AUDIO_CACHE_VERSION: u32 = 1;
-    const SKIP_MARKER: &[u8] = b"v1-skip";
+    const ANDROID_AUDIO_CACHE_VERSION: u32 = 2;
+    const SKIP_MARKER: &[u8] = b"v2-skip";
 
     struct AudioJob {
         index: usize,
+        ext: String,
         old_pack_path: String,
         source_path: PathBuf,
     }
@@ -7937,7 +8193,10 @@ pub fn compress_android_audio_incremental(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "wav" | "aif" | "aiff") {
+        if !matches!(
+            ext.as_str(),
+            "wav" | "aif" | "aiff" | "mp3" | "flac" | "ogg"
+        ) {
             continue;
         }
         let source_path = resolve_unity_source_path(project, &entry.unity_path);
@@ -7946,6 +8205,7 @@ pub fn compress_android_audio_incremental(
         }
         jobs.push(AudioJob {
             index: idx,
+            ext,
             old_pack_path: entry.pack_path.clone(),
             source_path,
         });
@@ -7970,6 +8230,11 @@ pub fn compress_android_audio_incremental(
     let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
         .into_par_iter()
         .map(|job| {
+            let new_pack_path = if job.old_pack_path.ends_with(".ogg") {
+                job.old_pack_path.clone()
+            } else {
+                format!("{}.ogg", job.old_pack_path)
+            };
             let src_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
@@ -7999,7 +8264,6 @@ pub fn compress_android_audio_incremental(
                     src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
                 }
                 out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
-                let new_pack_path = format!("{}.ogg", job.old_pack_path);
                 return Some((job.index, job.old_pack_path, new_pack_path, ogg_file));
             }
 
@@ -8033,13 +8297,26 @@ pub fn compress_android_audio_incremental(
             let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
                 imported.settings.sample.quality,
             );
+            let requires_transform =
+                settings.force_to_mono || settings.sample.sample_rate_setting == 2;
+            let accept_encoded = |ogg: &[u8]| -> bool {
+                if ogg.is_empty() || ogg.len() >= source_bytes.len() {
+                    return false;
+                }
+                if job.ext == "ogg" {
+                    requires_transform
+                        || ogg.len().saturating_mul(100) < source_bytes.len().saturating_mul(85)
+                } else {
+                    true
+                }
+            };
             let encoded = match unbound_bundle::vorbis::encode_ogg(
                 channels,
                 imported.sample_rate,
                 quality,
                 &imported.samples,
             ) {
-                Ok(ogg) if !ogg.is_empty() && ogg.len() < source_bytes.len() => ogg,
+                Ok(ogg) if accept_encoded(&ogg) => ogg,
                 Ok(_) => {
                     let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
                     return None;
@@ -8056,7 +8333,6 @@ pub fn compress_android_audio_incremental(
             android_incremental::atomic_write_bytes(&ogg_file, &encoded).ok()?;
             src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
             out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
-            let new_pack_path = format!("{}.ogg", job.old_pack_path);
             Some((job.index, job.old_pack_path, new_pack_path, ogg_file))
         })
         .collect();
@@ -13484,6 +13760,183 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_audio_incremental_transcodes_high_bitrate_ogg_and_skips_compact_ogg() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-android-audio-ogg-transcode-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Audio")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        // Synthesize 2 seconds of stereo 44.1kHz multi-harmonic audio encoded at max Vorbis
+        // quality so downmixing to mono at quality 0.25 shrinks well past the 15% threshold.
+        let sample_rate = 44_100u32;
+        let frames = sample_rate as usize * 2;
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            let l = 0.5 * (2.0 * std::f32::consts::PI * 330.0 * t).sin()
+                + 0.3 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+            let r = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.3 * (2.0 * std::f32::consts::PI * 1320.0 * t).sin();
+            stereo.push(l);
+            stereo.push(r);
+        }
+        let high_ogg = unbound_bundle::vorbis::encode_ogg(2, sample_rate, 1.0, &stereo).unwrap();
+        let compact_ogg = unbound_bundle::vorbis::encode_ogg(
+            1,
+            sample_rate,
+            0.0,
+            &stereo.iter().step_by(2).copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let transcode_path = root.join("Assets/Audio/bgm_high.ogg");
+        let keep_path = root.join("Assets/Audio/sfx_small.ogg");
+        let pcm_path = root.join("Assets/Audio/bgm_pcm.ogg");
+        fs::write(&transcode_path, &high_ogg).unwrap();
+        fs::write(&keep_path, &compact_ogg).unwrap();
+        fs::write(&pcm_path, &high_ogg).unwrap();
+
+        fs::write(
+            root.join("Assets/Audio/bgm_high.ogg.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nAudioImporter:\n  serializedVersion: 6\n  forceToMono: 1\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.25\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Audio/sfx_small.ogg.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nAudioImporter:\n  serializedVersion: 6\n  forceToMono: 0\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 1.0\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Audio/bgm_pcm.ogg.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nAudioImporter:\n  serializedVersion: 6\n  forceToMono: 1\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 0\n    quality: 1.0\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&root).unwrap();
+        let mut packed_assets = vec![
+            "assets/Assets/Audio/bgm_high.ogg".to_string(),
+            "assets/Assets/Audio/sfx_small.ogg".to_string(),
+            "assets/Assets/Audio/bgm_pcm.ogg".to_string(),
+        ];
+        let mut asset_index = vec![
+            PackedAssetEntry {
+                guid: "11111111111111111111111111111111".into(),
+                unity_path: "Assets/Audio/bgm_high.ogg".into(),
+                pack_path: "assets/Assets/Audio/bgm_high.ogg".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("bgm_high".into()),
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "22222222222222222222222222222222".into(),
+                unity_path: "Assets/Audio/sfx_small.ogg".into(),
+                pack_path: "assets/Assets/Audio/sfx_small.ogg".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("sfx_small".into()),
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "33333333333333333333333333333333".into(),
+                unity_path: "Assets/Audio/bgm_pcm.ogg".into(),
+                pack_path: "assets/Assets/Audio/bgm_pcm.ogg".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("bgm_pcm".into()),
+                shader_name: None,
+                texture: None,
+            },
+        ];
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "assets/Assets/Audio/bgm_high.ogg".into(),
+            transcode_path.clone(),
+        );
+        sources.insert(
+            "assets/Assets/Audio/sfx_small.ogg".into(),
+            keep_path.clone(),
+        );
+        sources.insert("assets/Assets/Audio/bgm_pcm.ogg".into(), pcm_path.clone());
+
+        compress_android_audio_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+        )
+        .unwrap();
+
+        // High-bitrate stereo OGG with forceToMono+low quality is replaced in-place (no .ogg.ogg).
+        assert_eq!(asset_index[0].pack_path, "assets/Assets/Audio/bgm_high.ogg");
+        let cached_out = &sources["assets/Assets/Audio/bgm_high.ogg"];
+        assert_ne!(cached_out, &transcode_path);
+        let out_bytes = fs::read(cached_out).unwrap();
+        assert!(out_bytes.starts_with(b"OggS"));
+        assert!(
+            out_bytes.len() < high_ogg.len() / 2,
+            "expected >50% shrink from stereo high-Q to mono low-Q: {} vs {}",
+            out_bytes.len(),
+            high_ogg.len()
+        );
+        let (ch, sr, _) = unbound_assets::audio::decode(cached_out, &out_bytes).unwrap();
+        assert_eq!(ch, 1);
+        assert_eq!(sr, sample_rate);
+
+        // Control 1: already-compact OGG without transform is skipped untouched.
+        assert_eq!(sources["assets/Assets/Audio/sfx_small.ogg"], keep_path);
+        // Control 2: PCM-overridden OGG is skipped untouched.
+        assert_eq!(sources["assets/Assets/Audio/bgm_pcm.ogg"], pcm_path);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_udoc_cache_key_changes_when_pinned_file_ids_change() {
+        let k_none = android_udoc_cache_key("prefab", "Assets/Hero.prefab", "abc", None, None);
+        let k_empty = android_udoc_cache_key(
+            "prefab",
+            "Assets/Hero.prefab",
+            "abc",
+            None,
+            Some(&BTreeSet::new()),
+        );
+        let k_one = android_udoc_cache_key(
+            "prefab",
+            "Assets/Hero.prefab",
+            "abc",
+            None,
+            Some(&BTreeSet::from([100_100_000])),
+        );
+        let k_two = android_udoc_cache_key(
+            "prefab",
+            "Assets/Hero.prefab",
+            "abc",
+            None,
+            Some(&BTreeSet::from([100_100_000, 999_999_999])),
+        );
+        assert_ne!(k_none, k_empty);
+        assert_ne!(k_empty, k_one);
+        assert_ne!(k_one, k_two);
     }
 
     #[test]

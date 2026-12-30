@@ -8,6 +8,7 @@
 pub(crate) mod docs;
 pub(crate) mod mesh_strip;
 pub(crate) mod models;
+pub(crate) mod ref_scan;
 pub(crate) mod shaders;
 pub(crate) mod streaming;
 pub(crate) mod textures;

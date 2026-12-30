@@ -1,0 +1,454 @@
+//! Fast, conservative YAML external `(guid, fileID)` reference scanner shared by build-time
+//! optimizations:
+//! - Standalone `.udoc` local `fileID` compaction (pins every externally referenced `fileID`).
+//! - Animation/avatar-only `.umesh` model mesh stripping (proves when a model is referenced
+//!   exclusively by `AnimationClip` / `Avatar` sub-asset `fileID`s).
+
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use unbound_yaml::Guid;
+
+/// Observed external `fileID` usage for a target asset GUID across scanned YAML files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuidFileIdUsage {
+    /// Every observed reference to this GUID carried a concrete non-zero `fileID` in this set.
+    Tracked(BTreeSet<i64>),
+    /// At least one reference carried `fileID: 0`, lacked a parseable `fileID`, or came from a
+    /// dynamic/untracked context. Callers must conservatively treat all sub-assets/IDs as pinned.
+    Unbounded,
+}
+
+impl GuidFileIdUsage {
+    pub(crate) fn merge_id(&mut self, file_id: i64) {
+        if file_id == 0 {
+            *self = Self::Unbounded;
+            return;
+        }
+        if let Self::Tracked(set) = self {
+            set.insert(file_id);
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Unbounded, _) => {}
+            (_, Self::Unbounded) => *self = Self::Unbounded,
+            (Self::Tracked(dst), Self::Tracked(src)) => dst.extend(src),
+        }
+    }
+}
+
+/// Scans `files` in parallel for external `{fileID, guid}` references targeting any GUID in
+/// `targets`.
+///
+/// Each entry in `files` pairs a path with an optional `self_guid` (references to `self_guid` are
+/// ignored as self-references, and unindented top-level `guid:` lines in `.meta` headers are
+/// ignored).
+///
+/// When `skip_prefab_bookkeeping` is `true`, references on `m_CorrespondingSourceObject:`,
+/// `m_PrefabAsset:`, and `target:` (inside `PrefabInstance.m_Modification.m_Modifications`) lines
+/// are skipped because build-time `PrefabInstance` flattening resolves them before standalone
+/// `.udoc` runtime loading.
+pub(crate) fn scan_files_guid_file_ids(
+    files: &[(PathBuf, Option<Guid>)],
+    targets: &HashSet<Guid>,
+    skip_prefab_bookkeeping: bool,
+) -> HashMap<Guid, GuidFileIdUsage> {
+    if files.is_empty() || targets.is_empty() {
+        return HashMap::new();
+    }
+
+    let per_file: Vec<HashMap<Guid, GuidFileIdUsage>> = files
+        .par_iter()
+        .filter_map(|(path, self_guid)| {
+            let bytes = fs::read(path).ok()?;
+            let mut local = HashMap::new();
+            scan_yaml_bytes_guid_file_ids(
+                &bytes,
+                *self_guid,
+                targets,
+                skip_prefab_bookkeeping,
+                &mut local,
+            );
+            (!local.is_empty()).then_some(local)
+        })
+        .collect();
+
+    let mut merged: HashMap<Guid, GuidFileIdUsage> = HashMap::new();
+    for local in per_file {
+        for (guid, usage) in local {
+            merged
+                .entry(guid)
+                .and_modify(|e| e.merge_from(usage.clone()))
+                .or_insert(usage);
+        }
+    }
+    merged
+}
+
+/// Scans a single YAML (or `.meta`) byte buffer for references targeting GUIDs in `targets`.
+pub(crate) fn scan_yaml_bytes_guid_file_ids(
+    bytes: &[u8],
+    self_guid: Option<Guid>,
+    targets: &HashSet<Guid>,
+    skip_prefab_bookkeeping: bool,
+    out: &mut HashMap<Guid, GuidFileIdUsage>,
+) {
+    if bytes.is_empty() || targets.is_empty() {
+        return;
+    }
+    // Skip binary files (e.g., binary SerializedFile `.asset`s).
+    let probe_len = bytes.len().min(512);
+    if bytes[..probe_len].contains(&0) {
+        return;
+    }
+
+    const NEEDLE: &[u8] = b"guid:";
+    let mut pos = 0usize;
+    while pos + NEEDLE.len() < bytes.len() {
+        let Some(rel) = find_subslice(&bytes[pos..], NEEDLE) else {
+            break;
+        };
+        let key_start = pos + rel;
+        pos = key_start + NEEDLE.len();
+
+        // Require key boundary before `guid:` (avoid matching `my_guid:` etc.).
+        if key_start > 0 {
+            let prev = bytes[key_start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        // Skip unindented column-0 `guid:` header lines (`.meta` own-GUID declaration).
+        if key_start == 0 || bytes[key_start - 1] == b'\n' || bytes[key_start - 1] == b'\r' {
+            continue;
+        }
+
+        // Parse 32-hex GUID immediately following `guid:`.
+        let mut gpos = pos;
+        while gpos < bytes.len() && matches!(bytes[gpos], b' ' | b'\t') {
+            gpos += 1;
+        }
+        if gpos + 32 > bytes.len() {
+            continue;
+        }
+        let Ok(guid_str) = std::str::from_utf8(&bytes[gpos..gpos + 32]) else {
+            continue;
+        };
+        // Ensure the 32 hex chars aren't a prefix of a longer hex token/identifier.
+        if gpos + 32 < bytes.len() {
+            let next = bytes[gpos + 32];
+            if next.is_ascii_alphanumeric() || next == b'_' {
+                continue;
+            }
+        }
+        let Some(guid) = Guid::parse(guid_str) else {
+            continue;
+        };
+        if Some(guid) == self_guid || !targets.contains(&guid) {
+            continue;
+        }
+
+        let line_start = find_line_start(bytes, key_start);
+        let line_end = find_line_end(bytes, gpos + 32);
+        let line = &bytes[line_start..line_end];
+
+        if skip_prefab_bookkeeping && is_prefab_bookkeeping_line(line) {
+            continue;
+        }
+
+        // Extract `fileID:` from the enclosing `{...}` flow map on the same line, else same line,
+        // else immediately preceding or following non-empty line (block mapping).
+        let file_id = extract_file_id_near_guid(bytes, line_start, line_end, key_start);
+        let entry = out
+            .entry(guid)
+            .or_insert_with(|| GuidFileIdUsage::Tracked(BTreeSet::new()));
+        match file_id {
+            Some(fid) => entry.merge_id(fid),
+            None => *entry = GuidFileIdUsage::Unbounded,
+        }
+    }
+}
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0usize;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_line_start(bytes: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] != b'\n' {
+        i -= 1;
+    }
+    i
+}
+
+#[inline]
+fn find_line_end(bytes: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+        i += 1;
+    }
+    i
+}
+
+fn is_prefab_bookkeeping_line(line: &[u8]) -> bool {
+    let mut trimmed = line;
+    while let Some(&b) = trimmed.first() {
+        if matches!(b, b' ' | b'\t' | b'-') {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    trimmed.starts_with(b"m_CorrespondingSourceObject:")
+        || trimmed.starts_with(b"m_PrefabAsset:")
+        || trimmed.starts_with(b"target:")
+}
+
+fn extract_file_id_near_guid(
+    bytes: &[u8],
+    line_start: usize,
+    line_end: usize,
+    guid_key_pos: usize,
+) -> Option<i64> {
+    // 1. Prefer the enclosing `{ ... }` flow map on the same line (handles multiple refs on one line).
+    let flow_start = bytes[line_start..guid_key_pos]
+        .iter()
+        .rposition(|&b| b == b'{')
+        .map(|off| line_start + off);
+    let flow_end = bytes[guid_key_pos..line_end]
+        .iter()
+        .position(|&b| b == b'}')
+        .map(|off| guid_key_pos + off);
+    if let (Some(fs), Some(fe)) = (flow_start, flow_end)
+        && let Some(fid) = parse_file_id_in_slice(&bytes[fs..=fe])
+    {
+        return Some(fid);
+    }
+
+    // 2. Check the whole current line.
+    if let Some(fid) = parse_file_id_in_slice(&bytes[line_start..line_end]) {
+        return Some(fid);
+    }
+
+    // 3. Block-style YAML mapping: check immediately preceding line, then immediately following line,
+    //    only when that line is a standalone sibling `fileID:` mapping entry (never borrowing from
+    //    an unrelated flow map on an adjacent line).
+    if line_start > 0 {
+        let mut prev_end = line_start - 1;
+        if prev_end > 0 && bytes[prev_end] == b'\n' {
+            prev_end = prev_end.saturating_sub(1);
+        }
+        while prev_end > 0 && bytes[prev_end] == b'\r' {
+            prev_end -= 1;
+        }
+        let prev_start = find_line_start(bytes, prev_end);
+        let prev_slice = &bytes[prev_start..line_start];
+        if let Some(fid) = parse_block_file_id_line(prev_slice) {
+            return Some(fid);
+        }
+    }
+    if line_end < bytes.len() {
+        let mut next_start = line_end;
+        while next_start < bytes.len() && matches!(bytes[next_start], b'\r' | b'\n') {
+            next_start += 1;
+        }
+        if next_start < bytes.len() {
+            let next_end = find_line_end(bytes, next_start);
+            if let Some(fid) = parse_block_file_id_line(&bytes[next_start..next_end]) {
+                return Some(fid);
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_block_file_id_line(line: &[u8]) -> Option<i64> {
+    if line.contains(&b'{') || line.contains(&b'}') {
+        return None;
+    }
+    let mut trimmed = line;
+    while let Some(&b) = trimmed.first() {
+        if matches!(b, b' ' | b'\t') {
+            trimmed = &trimmed[1..];
+        } else {
+            break;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix(b"-")
+        && rest.first().is_some_and(|&b| matches!(b, b' ' | b'\t'))
+    {
+        trimmed = rest;
+        while let Some(&b) = trimmed.first() {
+            if matches!(b, b' ' | b'\t') {
+                trimmed = &trimmed[1..];
+            } else {
+                break;
+            }
+        }
+    }
+    if !trimmed.starts_with(b"fileID:") {
+        return None;
+    }
+    parse_file_id_in_slice(trimmed)
+}
+
+fn parse_file_id_in_slice(slice: &[u8]) -> Option<i64> {
+    const FID_KEY: &[u8] = b"fileID:";
+    let mut off = 0usize;
+    while off + FID_KEY.len() < slice.len() {
+        let rel = find_subslice(&slice[off..], FID_KEY)?;
+        let key_pos = off + rel;
+        off = key_pos + FID_KEY.len();
+        if key_pos > 0 {
+            let prev = slice[key_pos - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let mut vpos = off;
+        while vpos < slice.len() && matches!(slice[vpos], b' ' | b'\t') {
+            vpos += 1;
+        }
+        let start = vpos;
+        if vpos < slice.len() && slice[vpos] == b'-' {
+            vpos += 1;
+        }
+        let digits_start = vpos;
+        while vpos < slice.len() && slice[vpos].is_ascii_digit() {
+            vpos += 1;
+        }
+        if vpos == digits_start {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(&slice[start..vpos])
+            && let Ok(fid) = s.parse::<i64>()
+        {
+            return Some(fid);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_flow_block_negative_and_multi_refs_accurately() {
+        let g1 = Guid::parse("11111111111111111111111111111111").unwrap();
+        let g2 = Guid::parse("22222222222222222222222222222222").unwrap();
+        let g3 = Guid::parse("33333333333333333333333333333333").unwrap();
+        let self_g = Guid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let targets: HashSet<Guid> = [g1, g2, g3, self_g].into_iter().collect();
+
+        let yaml = br#"%YAML 1.1
+guid: 11111111111111111111111111111111
+--- !u!114 &11400000
+MonoBehaviour:
+  m_CorrespondingSourceObject: {fileID: 999999, guid: 11111111111111111111111111111111, type: 3}
+  m_Motion: {fileID: -203655887218126122, guid: 11111111111111111111111111111111, type: 3}
+  m_Avatar: {guid: 11111111111111111111111111111111, fileID: 9000000, type: 3}
+  m_SelfRef: {fileID: 12345, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+  m_BlockRef:
+    fileID: 7400000
+    guid: 22222222222222222222222222222222
+    type: 3
+  m_ZeroRef: {fileID: 0, guid: 33333333333333333333333333333333, type: 3}
+"#;
+
+        let mut with_skip = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, Some(self_g), &targets, true, &mut with_skip);
+        assert_eq!(
+            with_skip.get(&g1),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([
+                -203655887218126122,
+                9000000
+            ]))),
+            "skip_prefab_bookkeeping must ignore m_CorrespondingSourceObject and column-0 meta header"
+        );
+        assert_eq!(
+            with_skip.get(&g2),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([7400000])))
+        );
+        assert_eq!(with_skip.get(&g3), Some(&GuidFileIdUsage::Unbounded));
+        assert!(
+            !with_skip.contains_key(&self_g),
+            "self_guid references must be excluded"
+        );
+
+        let mut without_skip = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, Some(self_g), &targets, false, &mut without_skip);
+        assert_eq!(
+            without_skip.get(&g1),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([
+                -203655887218126122,
+                999999,
+                9000000
+            ])))
+        );
+    }
+
+    #[test]
+    fn unparseable_guid_without_file_id_becomes_unbounded() {
+        let g1 = Guid::parse("44444444444444444444444444444444").unwrap();
+        let g2 = Guid::parse("55555555555555555555555555555555").unwrap();
+        let targets: HashSet<Guid> = [g1, g2].into_iter().collect();
+        let yaml = b"  weirdRef: {guid: 44444444444444444444444444444444}\n  unrelated: {fileID: 999}\n  guid: 55555555555555555555555555555555\n";
+        let mut out = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, None, &targets, false, &mut out);
+        assert_eq!(out.get(&g1), Some(&GuidFileIdUsage::Unbounded));
+        assert_eq!(
+            out.get(&g2),
+            Some(&GuidFileIdUsage::Unbounded),
+            "must not borrow fileID from an unrelated flow map on the preceding line"
+        );
+    }
+
+    #[test]
+    fn skips_binary_files_and_handles_multiple_flow_refs_on_same_line() {
+        let g1 = Guid::parse("66666666666666666666666666666666").unwrap();
+        let g2 = Guid::parse("77777777777777777777777777777777").unwrap();
+        let targets: HashSet<Guid> = [g1, g2].into_iter().collect();
+
+        // Binary buffer containing NUL byte is ignored.
+        let mut bin = b"\x00\x01fileID: 123, guid: 66666666666666666666666666666666".to_vec();
+        let mut out_bin = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(&bin, None, &targets, false, &mut out_bin);
+        assert!(out_bin.is_empty());
+        bin.clear();
+
+        // Multiple flow maps on one line + prefab bookkeeping lines.
+        let yaml = br#"  m_Items: [{fileID: 101, guid: 66666666666666666666666666666666, type: 3}, {fileID: 202, guid: 77777777777777777777777777777777, type: 3}]
+  m_PrefabAsset: {fileID: 303, guid: 66666666666666666666666666666666, type: 3}
+  - target: {fileID: 404, guid: 77777777777777777777777777777777, type: 3}
+"#;
+        let mut out = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, None, &targets, true, &mut out);
+        assert_eq!(
+            out.get(&g1),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([101])))
+        );
+        assert_eq!(
+            out.get(&g2),
+            Some(&GuidFileIdUsage::Tracked(BTreeSet::from([202])))
+        );
+    }
+}

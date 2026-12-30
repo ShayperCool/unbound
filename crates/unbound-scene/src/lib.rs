@@ -6,11 +6,12 @@ pub mod path;
 
 pub use encode::{
     BINARY_FORMAT_VERSION, BINARY_MAGIC, BINARY_MAGIC_V2, STANDALONE_MODEL_SUBASSET_CLASSES,
-    Uyb2DocIndex, Uyb2DocIndexCache, decode_documents, empty_uyb2, encode_documents,
-    encode_documents_v2, encode_value, extract_uyb_guids, format_guid16_lower, is_binary_magic,
-    is_standalone_model_subasset_class, is_standalone_model_subasset_doc, parse_subdoc_key,
-    prefab_root_game_object, prune_orphaned_controller_documents,
-    prune_orphaned_controller_documents_with_guid, strip_standalone_editor_fields,
+    Uyb2DocIndex, Uyb2DocIndexCache, compact_standalone_local_file_ids, decode_documents,
+    empty_uyb2, encode_documents, encode_documents_v2, encode_value, extract_uyb_guids,
+    format_guid16_lower, is_binary_magic, is_standalone_model_subasset_class,
+    is_standalone_model_subasset_doc, parse_subdoc_key, prefab_root_game_object,
+    prune_orphaned_controller_documents, prune_orphaned_controller_documents_with_guid,
+    strip_standalone_asset_editor_fields, strip_standalone_editor_fields,
     strip_standalone_editor_fields_with_guid,
 };
 pub use flatten::{
