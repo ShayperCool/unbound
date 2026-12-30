@@ -1797,6 +1797,10 @@ namespace Unbound.Runtime
             return other;
         }
 
+        /// <summary>The serialized file GUID (`bundle:CAB-...` for AssetBundle clips) so bundle
+        /// MonoScript references resolve through <see cref="BundleFiles"/>.</summary>
+        internal string FileGuid;
+
         /// <summary>Whether this binding's cached <see cref="Type"/> belongs to
         /// <paramref name="oldContext"/> and can be re-resolved from its serialized script GUID
         /// after a domain reload.</summary>
@@ -1805,7 +1809,7 @@ namespace Unbound.Runtime
             && Type != null
             && GameDomain.BelongsTo(Type, oldContext)
             && ClassId == EngineTypes.MonoBehaviourId
-            && !string.IsNullOrEmpty(Script.Guid);
+            && (!string.IsNullOrEmpty(Script.Guid) || BundleFiles.IsBundleScript(Script, FileGuid));
 
         /// <summary>Clears the cached domain <see cref="Type"/> on a resolvable script binding so
         /// it re-resolves against the next domain without retaining the old context.</summary>
@@ -1822,12 +1826,19 @@ namespace Unbound.Runtime
         internal Type ResolveType()
         {
             if (Type != null || m_ScriptResolved) return Type;
-            m_ScriptResolved = true;
             if (ClassId == EngineTypes.MonoBehaviourId)
             {
+                if (BundleFiles.IsBundleScript(Script, FileGuid))
+                {
+                    Type = BundleFiles.Script(Script, FileGuid);
+                    if (Type != null) m_ScriptResolved = true;
+                    return Type;
+                }
+                m_ScriptResolved = true;
                 Type = Script.Guid == null ? null : GameDomain.ResolveScript(Script.Guid, Script.FileId);
                 return Type;
             }
+            m_ScriptResolved = true;
             Type = ClassIds.TypeOf(ClassId);
             return Type;
         }
@@ -2511,7 +2522,7 @@ namespace Unbound.Runtime
                     if (curveNode == null) continue;
                     clip.m_Curves.Add(new ClipCurve
                     {
-                        Binding = BindingOf(item, item.Str("attribute")),
+                        Binding = BindingOf(item, item.Str("attribute"), resolver),
                         Curve = BuiltinReaders.AnimationCurve(curveNode),
                         Flags = item.Int("flags"),
                     });
@@ -2525,7 +2536,7 @@ namespace Unbound.Runtime
                 if (curveNode == null) continue;
                 (editorCurves ??= new List<ClipCurve>()).Add(new ClipCurve
                 {
-                    Binding = BindingOf(item, item.Str("attribute")),
+                    Binding = BindingOf(item, item.Str("attribute"), resolver),
                     Curve = BuiltinReaders.AnimationCurve(curveNode),
                     Flags = item.Int("flags"),
                 });
@@ -2548,7 +2559,7 @@ namespace Unbound.Runtime
                 }
                 clip.m_ObjectCurves.Add(new ClipObjectCurve
                 {
-                    Binding = BindingOf(item, item.Str("attribute")),
+                    Binding = BindingOf(item, item.Str("attribute"), resolver),
                     Times = times.ToArray(),
                     Values = values.ToArray(),
                 });
@@ -2623,12 +2634,13 @@ namespace Unbound.Runtime
 
         static IEnumerable<YNode> Items(YNode body, string key) => body.Get(key)?.Seq() ?? Array.Empty<YNode>();
 
-        static CurveBinding BindingOf(YNode item, string attribute) => new CurveBinding
+        static CurveBinding BindingOf(YNode item, string attribute, IReferenceResolver resolver) => new CurveBinding
         {
             Path = item.Str("path"),
             Attribute = attribute,
             ClassId = item.Get("classID") != null ? item.Int("classID") : EngineTypes.TransformId,
             Script = item.Ref("script"),
+            FileGuid = resolver is LoadedFile file ? file.Guid : null,
         };
 
         /// <summary>A curve of Vector3 or Quaternion keys becomes one float curve per component.</summary>

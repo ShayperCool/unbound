@@ -46,6 +46,7 @@ namespace Unbound.Runtime
                 var reference = item.AsRef();
                 objects.Add(reference.IsNull ? null : resolver.Resolve(reference, typeof(Object)));
             }
+            string fileGuid = resolver is LoadedFile loadedFile ? loadedFile.Guid : null;
             int index = 0;
             foreach (var b in bindings?.Get("genericBindings")?.Seq() ?? Array.Empty<YNode>())
             {
@@ -62,6 +63,7 @@ namespace Unbound.Runtime
                     CustomType = b.Int("customType"),
                     AttributeHash = attribute,
                     Script = b.Ref("script"),
+                    FileGuid = fileGuid,
                 };
                 if (typeId == EngineTypes.TransformId && attribute >= 1 && attribute <= 4)
                 {
@@ -229,7 +231,9 @@ namespace Unbound.Runtime
         {
             component = null;
             if (binding.ClassId == 1) return Crc32("m_IsActive") == binding.AttributeHash ? "m_IsActive" : null;
-            var type = ClassIds.TypeOf(binding.ClassId);
+            var type = binding.ClassId == EngineTypes.MonoBehaviourId && !binding.Script.IsNull
+                ? binding.ResolveType()
+                : ClassIds.TypeOf(binding.ClassId);
             if (type == null) return null;
             if (type == typeof(Animator) && owner != null && ReferenceEquals(go, owner.m_GameObject))
             {
