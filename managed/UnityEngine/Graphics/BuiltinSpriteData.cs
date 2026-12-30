@@ -249,6 +249,7 @@ namespace Unbound.Runtime
                     _ => fileId switch
                     {
                         10301 when isExtraGuid => "Legacy Shaders/Particles/Alpha Blended Premultiply",
+                        10302 when isExtraGuid => "Legacy Shaders/Diffuse",
                         10304 when isExtraGuid => "Skybox/Procedural",
                         10306 when isExtraGuid => "Legacy Shaders/Particles/Alpha Blended Premultiply",
                         10308 when isExtraGuid => "Particles/Standard Unlit",

@@ -550,20 +550,17 @@ pub fn set_android_display_metrics(
     }
 }
 
-/// Handles the `display-info` native RPC for `Screen.currentResolution`, `Screen.resolutions`,
-/// `Screen.dpi`, and `Screen.mainWindowDisplayInfo` using live Android display metrics.
-pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
-    let raw = *display_metrics_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let width = raw.screen_width.max(1);
-    let height = raw.screen_height.max(1);
-    let (insets, scaled_cutouts, scaled_cutout_count) = if raw.resolution_scaling_mode == 1 {
+fn resolve_insets_and_cutouts_for_screen(
+    raw: &RawAndroidDisplayMetrics,
+    screen_w: i32,
+    screen_h: i32,
+) -> ([i32; 4], [[i32; 4]; MAX_ANDROID_CUTOUTS], usize) {
+    if raw.resolution_scaling_mode == 1 {
         scale_insets_and_cutouts_for_logical_screen(
             raw.physical_width,
             raw.physical_height,
-            width,
-            height,
+            screen_w,
+            screen_h,
             raw.inset_left,
             raw.inset_top,
             raw.inset_right,
@@ -583,7 +580,19 @@ pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
             copy,
             raw.cutout_count,
         )
-    };
+    }
+}
+
+/// Handles the `display-info` native RPC for `Screen.currentResolution`, `Screen.resolutions`,
+/// `Screen.dpi`, and `Screen.mainWindowDisplayInfo` using live Android display metrics.
+pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
+    let raw = *display_metrics_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let width = raw.screen_width.max(1);
+    let height = raw.screen_height.max(1);
+    let (insets, scaled_cutouts, scaled_cutout_count) =
+        resolve_insets_and_cutouts_for_screen(&raw, width, height);
     let (safe, _, _) = compute_android_safe_area_and_cutouts(
         width,
         height,
@@ -629,32 +638,8 @@ pub unsafe extern "C" fn unbound_android_get_display_metrics(
     };
     let raw = *slot;
     drop(slot);
-    let (insets, scaled_cutouts, scaled_cutout_count) = if raw.resolution_scaling_mode == 1 {
-        scale_insets_and_cutouts_for_logical_screen(
-            raw.physical_width,
-            raw.physical_height,
-            screen_w,
-            screen_h,
-            raw.inset_left,
-            raw.inset_top,
-            raw.inset_right,
-            raw.inset_bottom,
-            &raw.raw_cutouts_ltrb[..raw.cutout_count],
-        )
-    } else {
-        let mut copy = [[0i32; 4]; MAX_ANDROID_CUTOUTS];
-        copy[..raw.cutout_count].copy_from_slice(&raw.raw_cutouts_ltrb[..raw.cutout_count]);
-        (
-            [
-                raw.inset_left,
-                raw.inset_top,
-                raw.inset_right,
-                raw.inset_bottom,
-            ],
-            copy,
-            raw.cutout_count,
-        )
-    };
+    let (insets, scaled_cutouts, scaled_cutout_count) =
+        resolve_insets_and_cutouts_for_screen(&raw, screen_w, screen_h);
     let (safe, cutouts, cutout_count) = compute_android_safe_area_and_cutouts(
         screen_w,
         screen_h,

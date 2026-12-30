@@ -2539,6 +2539,7 @@ impl StandalonePack {
                     && rect[2] <= 1.0
                     && rect[3] <= 1.0
                     && dw > 1.0
+                    && dh > 1.0
                 {
                     rect = [0.0, 0.0, dw, dh];
                 }
@@ -4055,6 +4056,175 @@ mod tests {
         })
         .to_string();
         assert!(pack.rpc_sprite_geometry(&inline_req).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_pack_rpc_texture_sprites_emits_tight_mesh_and_omits_for_full_rect_control() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_standalone_pack_tight_sprite_rpc_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets/Assets/Sprites")).unwrap();
+
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 8..56u32 {
+            for x in 8..56u32 {
+                if x < 24 || y < 24 {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i..i + 4].copy_from_slice(&[240, 200, 120, 255]);
+                }
+            }
+        }
+        let utex = unbound_bundle::utex::encode(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            w,
+            h,
+            &rgba,
+        )
+        .unwrap();
+        fs::write(dir.join("assets/Assets/Sprites/TightShape.png.utex"), &utex).unwrap();
+        fs::write(
+            dir.join("assets/Assets/Sprites/FullRectShape.png.utex"),
+            &utex,
+        )
+        .unwrap();
+
+        let guid_tight = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let guid_full = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let make_asset = |guid: &str, path: &str, pack_path: &str, name: &str, mesh_type: i32| {
+            DesktopPackedAsset {
+                guid: guid.to_string(),
+                unity_path: path.to_string(),
+                pack_path: pack_path.to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 2800000,
+                main_name: None,
+                shader_name: None,
+                texture: Some(DesktopPackedTextureMeta {
+                    srgb: true,
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 1,
+                    aniso_level: 1,
+                    readable: false,
+                    alpha_is_transparency: true,
+                    is_cubemap: false,
+                    usage_mode: 0,
+                    ignore_mipmap_limit: false,
+                    sprites: vec![DesktopPackedSpriteMeta {
+                        file_id: 21300000,
+                        name: name.to_string(),
+                        sprite_id: String::new(),
+                        rect: [0.0, 0.0, 64.0, 64.0],
+                        pivot: [0.5, 0.5],
+                        border: [0.0; 4],
+                        pixels_per_unit: 100.0,
+                        mesh_type,
+                        polygon: false,
+                    }],
+                    secondary_textures: Vec::new(),
+                }),
+                audio: None,
+            }
+        };
+
+        let index = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".to_string(),
+            scenes: Vec::new(),
+            assets: vec![
+                make_asset(
+                    guid_tight,
+                    "Assets/Sprites/TightShape.png",
+                    "assets/Assets/Sprites/TightShape.png.utex",
+                    "TightShape",
+                    1,
+                ),
+                make_asset(
+                    guid_full,
+                    "Assets/Sprites/FullRectShape.png",
+                    "assets/Assets/Sprites/FullRectShape.png.utex",
+                    "FullRectShape",
+                    0,
+                ),
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: Default::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_string_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let pack = StandalonePack::open(&dir, None).unwrap();
+
+        // Tight sprite (mesh_type == 1, >= 32x32) emits traced mesh + textureRectBounds matching
+        // `sprite_geometry_default_packed`.
+        let tight_resp: serde_json::Value = serde_json::from_str(
+            &pack
+                .rpc_texture_sprites(&json!({ "guid": guid_tight }).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        let tight_sprite = &tight_resp["sprites"][0];
+        let expected = unbound_assets::sprite_mesh::sprite_geometry_default_packed(
+            w,
+            h,
+            Some(&rgba),
+            [0.0, 0.0, 64.0, 64.0],
+            [0.5, 0.5],
+            100.0,
+            1,
+            false,
+        )
+        .expect("64x64 Tight sprite must produce traced geometry");
+        let verts = tight_sprite["mesh"]["vertices"]
+            .as_array()
+            .expect("Tight sprite rpc_texture_sprites must emit mesh.vertices");
+        let tris = tight_sprite["mesh"]["triangles"]
+            .as_array()
+            .expect("Tight sprite rpc_texture_sprites must emit mesh.triangles");
+        assert!(
+            verts.len() >= 5,
+            "L-shaped Tight sprite must have >4 vertices, got {}",
+            verts.len()
+        );
+        assert_eq!(verts.len(), expected.mesh.as_ref().unwrap().vertices.len());
+        assert_eq!(tris.len(), expected.mesh.as_ref().unwrap().triangles.len());
+        let bounds = tight_sprite["textureRectBounds"]
+            .as_array()
+            .expect("Tight sprite rpc_texture_sprites must emit textureRectBounds");
+        for i in 0..4 {
+            assert!(
+                (bounds[i].as_f64().unwrap() - expected.texture_rect[i] as f64).abs() < 1e-4,
+                "textureRectBounds[{i}] mismatch"
+            );
+        }
+
+        // Control: FullRect sprite (mesh_type == 0) skips tracing and omits mesh + textureRectBounds.
+        let full_resp: serde_json::Value = serde_json::from_str(
+            &pack
+                .rpc_texture_sprites(&json!({ "guid": guid_full }).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        let full_sprite = &full_resp["sprites"][0];
+        assert!(
+            full_sprite.get("mesh").is_none(),
+            "FullRect control must not emit a Tight mesh"
+        );
+        assert!(
+            full_sprite.get("textureRectBounds").is_none(),
+            "FullRect control must not emit textureRectBounds"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

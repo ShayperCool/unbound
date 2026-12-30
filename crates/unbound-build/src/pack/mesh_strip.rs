@@ -1758,11 +1758,15 @@ Material:
         let g_ui_etc1 = "40000000000000000000000000000003";
         let g_mobile_diffuse = "40000000000000000000000000000004";
         let g_default_10755 = "40000000000000000000000000000005";
+        let g_particle_premult = "40000000000000000000000000000006";
+        let g_mobile_particle = "40000000000000000000000000000007";
         write_mat("UnlitColor", g_unlit_color, 10755, extra);
         write_mat("SpritesMask", g_sprites_mask, 10757, extra);
         write_mat("UiEtc1", g_ui_etc1, 10783, extra);
         write_mat("MobileDiffuse", g_mobile_diffuse, 10703, extra);
         write_mat("Default10755", g_default_10755, 10755, default);
+        write_mat("ParticlePremult", g_particle_premult, 207, extra);
+        write_mat("MobileParticle", g_mobile_particle, 10721, extra);
 
         let project = Project::open_with_options(
             root,
@@ -1799,6 +1803,16 @@ Material:
             analyzer.analyze_material_guid(Guid::parse(g_default_10755).unwrap()),
             REQ_ALL,
             "default fileID 10755 is Hidden/FrameDebuggerRenderTargetDisplay, not Unlit/Color"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_particle_premult).unwrap()),
+            REQ_COLOR,
+            "extra fileID 207 is Legacy Shaders/Particles/Alpha Blended Premultiply (reads vertex color)"
+        );
+        assert_eq!(
+            analyzer.analyze_material_guid(Guid::parse(g_mobile_particle).unwrap()),
+            REQ_COLOR,
+            "extra fileID 10721 is Mobile/Particles/Alpha Blended (reads vertex color)"
         );
 
         let _ = fs::remove_dir_all(&root_buf);

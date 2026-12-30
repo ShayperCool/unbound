@@ -3908,6 +3908,7 @@ SubShader {
 }
 
 #[test]
+#[cfg(all(feature = "runtime-shader-compile", feature = "desktop"))]
 fn tight_sprite_mesh_silhouette_leaves_transparent_corners_untouched_vs_full_rect_control() {
     const OPAQUE_SPRITE_SHADER: &str = r#"
 Shader "Test/OpaqueSprite" {
@@ -4158,6 +4159,7 @@ SubShader {
 }
 
 #[test]
+#[cfg(feature = "runtime-shader-compile")]
 fn fixed_dpi_scaled_begin_frame_allocates_scaled_screen_and_presents_to_physical_surface() {
     const VERTEX_COLOR_SHADER: &str = r#"
 Shader "Test/FixedDpiVertexColor" {
@@ -4374,6 +4376,7 @@ Shader "Test/FixedDpiVertexColor" {
 }
 
 #[test]
+#[cfg(feature = "runtime-shader-compile")]
 fn builtin_cube_uv2_lightmap_samples_single_chart_without_smearing() {
     let shader_src = r#"
 Shader "Test/LightmapUv2Sample" {
@@ -4660,6 +4663,7 @@ Shader "Test/LightmapUv2Sample" {
 }
 
 #[test]
+#[cfg(feature = "runtime-shader-compile")]
 fn null_main_tex_binds_shader_default_white_with_gray_and_black_controls() {
     let shader_src = r#"
 Shader "Test/NullTextureDefaults" {
@@ -4845,6 +4849,7 @@ Shader "Test/NullTextureDefaults" {
 }
 
 #[test]
+#[cfg(feature = "runtime-shader-compile")]
 fn gamma_legacy_diffuse_tint_and_sh_ambient_readback() {
     let shader_src = r#"
 Shader "Test/GammaDiffuseAndSH" {

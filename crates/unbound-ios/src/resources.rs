@@ -699,6 +699,7 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
                 && rect[2] <= 1.0
                 && rect[3] <= 1.0
                 && texels.width > 1
+                && texels.height > 1
             {
                 rect = [0.0, 0.0, texels.width as f32, texels.height as f32];
             }
