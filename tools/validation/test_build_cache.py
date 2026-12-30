@@ -236,7 +236,8 @@ class ForgeBackendTests(unittest.TestCase):
         self.install_fake_forge(['1.99.1'], platform='linux')
         llvm, _ = self.linux_env(['check'], CARGO_TARGET_DIR='local')
         for args in [['build'], ['test', '--locked', '-p', 'a'], ['test', '--profile=dev'],
-                     ['build', '--profile', 'dev'], ['run', '--', '--release', '--target', 'android']]:
+                     ['test', '--profile', 'test'], ['build', '--profile', 'dev'],
+                     ['run', '--', '--release', '--target', 'android']]:
             with self.subTest(args=args):
                 env, backend = self.linux_env(args, CARGO_TARGET_DIR='local', RUSTC_WRAPPER='old')
                 self.assertEqual(backend, 'forge')

@@ -223,7 +223,7 @@ cache and targets on the same CoW filesystem allow kache to reflink outputs.
 Existing targets and global Cargo/shell configuration are not migrated.
 
 On Linux `--cache auto` tries Forge for local `build`, `run`, and `test` commands
-with the default profile or `--profile dev`. Checks, release and custom profiles,
+with the default profile, `--profile dev` or `--profile test`. Checks, release and custom profiles,
 benchmarks, explicit targets, CI and landing builds use Cargo + LLVM. On macOS
 auto tries Forge outside CI as before. Install Prism Forge in `$FORGE_HOME`
 (default `~/.forge`) with a registered backend matching the Rust major and minor

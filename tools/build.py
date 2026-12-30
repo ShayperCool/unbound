@@ -144,7 +144,7 @@ def linux_dev_iteration(args, env):
             return args[0] != 'test' or '--bench' not in options
         key, equal, value = arg.partition('=')
         if key == '--profile':
-            if (value if equal else next(options, None)) != 'dev':
+            if (value if equal else next(options, None)) not in ('dev', 'test'):
                 return False
         elif key in ('--release', '--target', '--config', '--bench', '--benches', '--all-targets'):
             return False
