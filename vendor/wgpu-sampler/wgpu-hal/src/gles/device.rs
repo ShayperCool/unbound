@@ -327,6 +327,8 @@ impl super::Device {
         desc: &crate::TextureDescriptor,
         drop_callback: Option<crate::DropCallback>,
     ) -> super::Texture {
+        #[cfg(native)]
+        self.shared.invalidate_texture_params(name.get());
         super::Texture {
             inner: super::TextureInner::Texture {
                 raw: glow::NativeTexture(name),
@@ -1980,6 +1982,8 @@ impl crate::Device for super::Device {
             super::TextureInner::Renderbuffer { raw }
         } else {
             let raw = unsafe { gl.create_texture().unwrap() };
+            #[cfg(native)]
+            self.shared.invalidate_texture_params(raw.0.get());
             let target = super::Texture::get_info_from_desc(desc);
 
             unsafe { gl.bind_texture(target, Some(raw)) };
@@ -2172,6 +2176,8 @@ impl crate::Device for super::Device {
                 }
                 super::TextureInner::DefaultRenderbuffer => {}
                 super::TextureInner::Texture { raw, .. } => {
+                    #[cfg(native)]
+                    self.shared.invalidate_texture_params(raw.0.get());
                     unsafe { gl.delete_texture(raw) };
                 }
                 #[cfg(webgl)]
@@ -2237,6 +2243,8 @@ impl crate::Device for super::Device {
             if distinct && (*target != glow::TEXTURE_3D || view_target == glow::TEXTURE_3D) {
                 let gl = &self.shared.context.lock();
                 let view = unsafe { gl.create_texture() }.map_err(|_| crate::DeviceError::Lost)?;
+                #[cfg(native)]
+                self.shared.invalidate_texture_params(view.0.get());
                 unsafe {
                     texture_view(
                         view.0.get(),
@@ -2314,6 +2322,8 @@ impl crate::Device for super::Device {
 
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
         if let (true, super::TextureInner::Texture { raw, .. }) = (view.owned, view.inner) {
+            #[cfg(native)]
+            self.shared.invalidate_texture_params(raw.0.get());
             let gl = &self.shared.context.lock();
             unsafe { gl.delete_texture(raw) };
         }

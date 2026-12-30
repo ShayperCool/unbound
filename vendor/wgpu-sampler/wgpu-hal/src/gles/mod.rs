@@ -104,14 +104,18 @@ pub use glow;
 #[cfg(not(webgl))]
 #[doc(hidden)]
 pub use self::command::dedup_self_test;
+#[cfg(not(webgl))]
+#[doc(hidden)]
+pub use self::queue::state_cache_self_test;
 
 pub use self::device::GlesProgramPrecompileRequest;
 
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{
-    direct_present_srgb_compatible, needs_present_finish_for_vendor, prefer_32bit_color_buffer,
-    set_prefer_32bit_color_buffer, supports_invalidate_framebuffer, AdapterContext,
-    AdapterContextLock, AdapterContextPin, OwnedAdapterContext,
+    direct_present_srgb_compatible, egl_swap_interval_for_present_mode,
+    needs_present_finish_for_vendor, prefer_32bit_color_buffer, set_prefer_32bit_color_buffer,
+    supports_invalidate_framebuffer, AdapterContext, AdapterContextLock, AdapterContextPin,
+    OwnedAdapterContext,
 };
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{Instance, Surface};
@@ -362,6 +366,198 @@ struct AdapterShared {
     pretranslated_glsl_hits: core::sync::atomic::AtomicU64,
     /// Unbound: number of shader stages served from the persistent `.ugsl` disk cache without Naga.
     glsl_disk_cache_hits: core::sync::atomic::AtomicU64,
+    /// Unbound: per-GL-texture-object cache of `TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`, and
+    /// `DEPTH_STENCIL_TEXTURE_MODE` so `BindTexture` skips redundant `glTexParameteri` calls.
+    #[cfg(native)]
+    texture_param_cache: Mutex<TextureParamCache>,
+}
+
+/// Unbound: per-texture-object cached GL texture parameters set by `C::BindTexture`.
+#[cfg(native)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextureParamState {
+    pub base_level: i32,
+    pub max_level: i32,
+    pub ds_mode: Option<u32>,
+}
+
+#[cfg(native)]
+#[derive(Debug, Default)]
+pub(super) struct TextureParamCache {
+    entries: FastHashMap<u32, TextureParamState>,
+}
+
+#[cfg(native)]
+impl TextureParamCache {
+    /// Returns `(need_base_level, need_max_level, need_ds_mode)` for `tex_id` and records the new
+    /// state. First bind always sets base and max levels because GL defaults `MAX_LEVEL` to 1000.
+    pub(super) fn update(
+        &mut self,
+        tex_id: u32,
+        base_level: i32,
+        max_level: i32,
+        ds_mode: Option<u32>,
+    ) -> (bool, bool, Option<u32>) {
+        match self.entries.get_mut(&tex_id) {
+            Some(prev) => {
+                let need_base = prev.base_level != base_level;
+                let need_max = prev.max_level != max_level;
+                let need_ds = match ds_mode {
+                    Some(m) if prev.ds_mode != Some(m) => Some(m),
+                    _ => None,
+                };
+                prev.base_level = base_level;
+                prev.max_level = max_level;
+                if let Some(m) = ds_mode {
+                    prev.ds_mode = Some(m);
+                }
+                (need_base, need_max, need_ds)
+            }
+            None => {
+                self.entries.insert(
+                    tex_id,
+                    TextureParamState {
+                        base_level,
+                        max_level,
+                        ds_mode,
+                    },
+                );
+                (true, true, ds_mode)
+            }
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, tex_id: u32) {
+        self.entries.remove(&tex_id);
+    }
+}
+
+impl AdapterShared {
+    #[cfg(native)]
+    pub(super) fn invalidate_texture_params(&self, tex_id: u32) {
+        self.texture_param_cache.lock().invalidate(tex_id);
+    }
+}
+
+/// Unbound: tracks which color and depth/stencil slots are currently attached on `Queue::draw_fbo`
+/// (separated by renderbuffer vs texture attachment kind) so `ResetFramebuffer` detaches only
+/// actually bound attachments instead of issuing unconditional `glFramebuffer*` calls for all
+/// `max_color_attachments` slots every render pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DrawFboAttachments {
+    pub color_tex_mask: u32,
+    pub color_rbo_mask: u32,
+    pub depth_stencil_tex: bool,
+    pub depth_stencil_rbo: bool,
+}
+
+impl DrawFboAttachments {
+    pub(super) fn record(&mut self, attachment: u32, is_renderbuffer: bool) {
+        match attachment {
+            glow::DEPTH_ATTACHMENT | glow::STENCIL_ATTACHMENT | glow::DEPTH_STENCIL_ATTACHMENT => {
+                if is_renderbuffer {
+                    self.depth_stencil_rbo = true;
+                } else {
+                    self.depth_stencil_tex = true;
+                }
+            }
+            other if other >= glow::COLOR_ATTACHMENT0 => {
+                let idx = other - glow::COLOR_ATTACHMENT0;
+                if idx < 32 {
+                    let bit = 1u32 << idx;
+                    if is_renderbuffer {
+                        self.color_rbo_mask |= bit;
+                    } else {
+                        self.color_tex_mask |= bit;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Self {
+        let prev = *self;
+        *self = Self::default();
+        prev
+    }
+}
+
+/// Unbound: tracks `main_vao` vertex attribute enable mask, attribute/binding divisors, and
+/// `GL_ARRAY_BUFFER` binding to eliminate redundant GL state calls inside `Queue::process`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VertexAttribCache {
+    enabled_mask: u32,
+    attrib_divisors: [u32; 32],
+    binding_divisors: [u32; 32],
+    bound_array_buffer: Option<Option<glow::Buffer>>,
+}
+
+impl Default for VertexAttribCache {
+    fn default() -> Self {
+        Self {
+            enabled_mask: 0,
+            attrib_divisors: [0; 32],
+            binding_divisors: [0; 32],
+            bound_array_buffer: None,
+        }
+    }
+}
+
+impl VertexAttribCache {
+    pub(super) fn invalidate_array_buffer(&mut self) {
+        self.bound_array_buffer = None;
+    }
+
+    pub(super) fn need_bind_array_buffer(&mut self, buffer: Option<glow::Buffer>) -> bool {
+        if self.bound_array_buffer == Some(buffer) {
+            return false;
+        }
+        self.bound_array_buffer = Some(buffer);
+        true
+    }
+
+    pub(super) fn need_enable_attrib(&mut self, location: u32) -> bool {
+        if location < 32 {
+            let bit = 1u32 << location;
+            if (self.enabled_mask & bit) != 0 {
+                return false;
+            }
+            self.enabled_mask |= bit;
+        }
+        true
+    }
+
+    pub(super) fn need_disable_attrib(&mut self, location: u32) -> bool {
+        if location < 32 {
+            let bit = 1u32 << location;
+            if (self.enabled_mask & bit) == 0 {
+                return false;
+            }
+            self.enabled_mask &= !bit;
+        }
+        true
+    }
+
+    pub(super) fn need_attrib_divisor(&mut self, location: u32, divisor: u32) -> bool {
+        if (location as usize) < self.attrib_divisors.len() {
+            if self.attrib_divisors[location as usize] == divisor {
+                return false;
+            }
+            self.attrib_divisors[location as usize] = divisor;
+        }
+        true
+    }
+
+    pub(super) fn need_binding_divisor(&mut self, index: u32, divisor: u32) -> bool {
+        if (index as usize) < self.binding_divisors.len() {
+            if self.binding_divisors[index as usize] == divisor {
+                return false;
+            }
+            self.binding_divisors[index as usize] = divisor;
+        }
+        true
+    }
 }
 
 /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
@@ -411,6 +607,8 @@ impl fmt::Debug for AdapterShared {
             supports_parallel_shader_compile,
             pretranslated_glsl_hits: _,
             glsl_disk_cache_hits: _,
+            #[cfg(native)]
+                texture_param_cache: _,
             max_msaa_samples,
             multisample_texture_mask,
         } = self;
@@ -477,6 +675,10 @@ pub struct Queue {
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
     current_index_buffer: Mutex<Option<glow::Buffer>>,
+    /// Unbound: currently attached color and depth/stencil slots on `draw_fbo`.
+    draw_fbo_attachments: Mutex<DrawFboAttachments>,
+    /// Unbound: cached VAO enable mask, divisors, and `GL_ARRAY_BUFFER` binding.
+    vertex_attrib_cache: Mutex<VertexAttribCache>,
 }
 
 impl Drop for Queue {
@@ -902,7 +1104,9 @@ type ShaderId = u32;
 #[derive(Debug)]
 pub enum ShaderModuleSource {
     Naga(crate::NagaShader),
-    Passthrough { source: String },
+    Passthrough {
+        source: String,
+    },
     PretranslatedGlsl {
         source: String,
         meta: PretranslatedGlslMeta,

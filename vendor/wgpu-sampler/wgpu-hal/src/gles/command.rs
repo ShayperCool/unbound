@@ -1563,10 +1563,7 @@ pub mod dedup_self_test {
     ) -> super::super::RenderPipeline {
         let mut vertex_buffers: Box<[Option<super::super::VertexBufferDesc>]> =
             vec![None; crate::MAX_VERTEX_BUFFERS].into_boxed_slice();
-        vertex_buffers[0] = Some(super::super::VertexBufferDesc {
-            step,
-            stride,
-        });
+        vertex_buffers[0] = Some(super::super::VertexBufferDesc { step, stride });
         super::super::RenderPipeline {
             inner: Arc::new(super::super::PipelineInner {
                 program: glow::NativeProgram(NonZeroU32::new(program_id).unwrap()),

@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use arrayvec::ArrayVec;
 use glow::HasContext;
 
-use super::{Command as C, PrivateCapabilities, conv::is_layered_target, lock};
+use super::{conv::is_layered_target, lock, Command as C, PrivateCapabilities};
 
 const DEBUG_ID: u32 = 0;
 
@@ -18,7 +18,11 @@ fn to_debug_str(s: &str) -> &str {
     // the implementation will access the ptr and look for a null that terminates
     // the string but some implementations will try to access the ptr even if the
     // length is 0.
-    if s.is_empty() { "<empty>" } else { s }
+    if s.is_empty() {
+        "<empty>"
+    } else {
+        s
+    }
 }
 
 fn get_2d_target(target: u32, array_layer: u32) -> u32 {
@@ -99,6 +103,7 @@ impl super::Queue {
         unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None) };
         let mut current_index_buffer = self.current_index_buffer.lock();
         *current_index_buffer = None;
+        self.vertex_attrib_cache.lock().invalidate_array_buffer();
     }
 
     unsafe fn set_attachment(
@@ -358,6 +363,9 @@ impl super::Queue {
                         .contains(PrivateCapabilities::INDEX_BUFFER_ROLE_CHANGE)
                         || dst_target != glow::ELEMENT_ARRAY_BUFFER;
 
+                    if dst_target == glow::ARRAY_BUFFER {
+                        self.vertex_attrib_cache.lock().invalidate_array_buffer();
+                    }
                     if can_use_zero_buffer {
                         unsafe { gl.bind_buffer(glow::COPY_READ_BUFFER, Some(self.zero_buffer)) };
                         unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
@@ -1094,6 +1102,9 @@ impl super::Queue {
                                 query_size * i,
                             )
                         }
+                        if dst_target == glow::ARRAY_BUFFER {
+                            self.vertex_attrib_cache.lock().invalidate_array_buffer();
+                        }
                         gl.bind_buffer(dst_target, dst.raw);
                         gl.copy_buffer_sub_data(
                             glow::QUERY_BUFFER,
@@ -1135,6 +1146,9 @@ impl super::Queue {
                     let query_data = bytemuck::cast_slice(&temp_query_results);
                     match dst.raw {
                         Some(buffer) => {
+                            if dst_target == glow::ARRAY_BUFFER {
+                                self.vertex_attrib_cache.lock().invalidate_array_buffer();
+                            }
                             unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
                             unsafe {
                                 gl.buffer_sub_data_u8_slice(
@@ -1158,45 +1172,58 @@ impl super::Queue {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
                 } else {
                     unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo)) };
-                    // Unbound: detach both renderbuffer and texture attachments when resetting
-                    // `draw_fbo`. Some OpenGL ES implementations (including Android's gfxstream
-                    // guest encoder) track renderbuffer and texture attachments separately and
-                    // leave a prior renderbuffer (such as the EGL swapchain's 1-sample color
-                    // renderbuffer or a renderbuffer depth target) bound when only
-                    // `glFramebufferTexture2D(..., 0, 0)` is called, causing subsequent
-                    // multisampled passes to fail with `GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE`.
-                    unsafe {
-                        gl.framebuffer_renderbuffer(
-                            glow::DRAW_FRAMEBUFFER,
-                            glow::DEPTH_STENCIL_ATTACHMENT,
-                            glow::RENDERBUFFER,
-                            None,
-                        );
-                        gl.framebuffer_texture_2d(
-                            glow::DRAW_FRAMEBUFFER,
-                            glow::DEPTH_STENCIL_ATTACHMENT,
-                            glow::TEXTURE_2D,
-                            None,
-                            0,
-                        );
-                    };
-                    for i in 0..self.shared.limits.max_color_attachments {
-                        let target = glow::COLOR_ATTACHMENT0 + i;
+                    // Unbound: detach only the slots and attachment kinds (renderbuffer vs
+                    // texture) that were actually bound to `draw_fbo` since the previous reset.
+                    // Preserves the gfxstream dual-attachment detachment guarantee while avoiding
+                    // ~18 unconditional `glFramebuffer*` calls per render pass.
+                    let prev = self.draw_fbo_attachments.lock().take();
+                    if prev.depth_stencil_rbo {
                         unsafe {
                             gl.framebuffer_renderbuffer(
                                 glow::DRAW_FRAMEBUFFER,
-                                target,
+                                glow::DEPTH_STENCIL_ATTACHMENT,
                                 glow::RENDERBUFFER,
                                 None,
                             );
+                        }
+                    }
+                    if prev.depth_stencil_tex {
+                        unsafe {
                             gl.framebuffer_texture_2d(
                                 glow::DRAW_FRAMEBUFFER,
-                                target,
+                                glow::DEPTH_STENCIL_ATTACHMENT,
                                 glow::TEXTURE_2D,
                                 None,
                                 0,
                             );
-                        };
+                        }
+                    }
+                    let mut rbo_mask = prev.color_rbo_mask;
+                    while rbo_mask != 0 {
+                        let i = rbo_mask.trailing_zeros();
+                        rbo_mask &= rbo_mask - 1;
+                        unsafe {
+                            gl.framebuffer_renderbuffer(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0 + i,
+                                glow::RENDERBUFFER,
+                                None,
+                            );
+                        }
+                    }
+                    let mut tex_mask = prev.color_tex_mask;
+                    while tex_mask != 0 {
+                        let i = tex_mask.trailing_zeros();
+                        tex_mask &= tex_mask - 1;
+                        unsafe {
+                            gl.framebuffer_texture_2d(
+                                glow::DRAW_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0 + i,
+                                glow::TEXTURE_2D,
+                                None,
+                                0,
+                            );
+                        }
                     }
                 }
                 unsafe { gl.color_mask(true, true, true, true) };
@@ -1215,6 +1242,15 @@ impl super::Queue {
                 depth_slice,
                 sample_count,
             } => {
+                match view.inner {
+                    super::TextureInner::Renderbuffer { .. } => {
+                        self.draw_fbo_attachments.lock().record(attachment, true);
+                    }
+                    super::TextureInner::Texture { .. } => {
+                        self.draw_fbo_attachments.lock().record(attachment, false);
+                    }
+                    _ => {}
+                }
                 unsafe {
                     self.set_attachment(
                         gl,
@@ -1328,6 +1364,7 @@ impl super::Queue {
                 let mut flags = 0;
                 if usage.contains(wgt::BufferUses::VERTEX) {
                     flags |= glow::VERTEX_ATTRIB_ARRAY_BARRIER_BIT;
+                    self.vertex_attrib_cache.lock().invalidate_array_buffer();
                     unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, Some(raw)) };
                     unsafe { gl.vertex_attrib_pointer_f32(0, 1, glow::BYTE, true, 0, 0) };
                 }
@@ -1423,8 +1460,13 @@ impl super::Queue {
                 ref buffer_desc,
                 attribute_desc: ref vat,
             } => {
-                unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
-                unsafe { gl.enable_vertex_attrib_array(vat.location) };
+                let mut va_cache = self.vertex_attrib_cache.lock();
+                if va_cache.need_bind_array_buffer(buffer) {
+                    unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, buffer) };
+                }
+                if va_cache.need_enable_attrib(vat.location) {
+                    unsafe { gl.enable_vertex_attrib_array(vat.location) };
+                }
 
                 if buffer.is_none() {
                     match vat.format_desc.attrib_kind {
@@ -1472,18 +1514,32 @@ impl super::Queue {
                             )
                         },
                     }
-                    unsafe { gl.vertex_attrib_divisor(vat.location, buffer_desc.step as u32) };
+                    if va_cache.need_attrib_divisor(vat.location, buffer_desc.step as u32) {
+                        unsafe { gl.vertex_attrib_divisor(vat.location, buffer_desc.step as u32) };
+                    }
                 }
             }
             C::UnsetVertexAttribute(location) => {
-                unsafe { gl.disable_vertex_attrib_array(location) };
+                if self
+                    .vertex_attrib_cache
+                    .lock()
+                    .need_disable_attrib(location)
+                {
+                    unsafe { gl.disable_vertex_attrib_array(location) };
+                }
             }
             C::SetVertexBuffer {
                 index,
                 ref buffer,
                 ref buffer_desc,
             } => {
-                unsafe { gl.vertex_binding_divisor(index, buffer_desc.step as u32) };
+                if self
+                    .vertex_attrib_cache
+                    .lock()
+                    .need_binding_divisor(index, buffer_desc.step as u32)
+                {
+                    unsafe { gl.vertex_binding_divisor(index, buffer_desc.step as u32) };
+                }
                 unsafe {
                     gl.bind_vertex_buffer(
                         index,
@@ -1664,35 +1720,41 @@ impl super::Queue {
                 unsafe { gl.active_texture(glow::TEXTURE0 + slot) };
                 unsafe { gl.bind_texture(target, Some(texture)) };
 
-                unsafe {
-                    gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, mip_levels.start as i32)
-                };
-                unsafe {
-                    gl.tex_parameter_i32(
-                        target,
-                        glow::TEXTURE_MAX_LEVEL,
-                        (mip_levels.end - 1) as i32,
-                    )
-                };
-
+                let base_level = mip_levels.start as i32;
+                let max_level = (mip_levels.end - 1) as i32;
                 let version = gl.version();
                 let is_min_es_3_1 = version.is_embedded && (version.major, version.minor) >= (3, 1);
                 let is_min_4_3 = !version.is_embedded && (version.major, version.minor) >= (4, 3);
-                if is_min_es_3_1 || is_min_4_3 {
-                    let mode = match aspects {
+                let ds_mode = if is_min_es_3_1 || is_min_4_3 {
+                    match aspects {
                         crate::FormatAspects::DEPTH => Some(glow::DEPTH_COMPONENT),
                         crate::FormatAspects::STENCIL => Some(glow::STENCIL_INDEX),
                         _ => None,
-                    };
-                    if let Some(mode) = mode {
-                        unsafe {
-                            gl.tex_parameter_i32(
-                                target,
-                                glow::DEPTH_STENCIL_TEXTURE_MODE,
-                                mode as _,
-                            )
-                        };
                     }
+                } else {
+                    None
+                };
+
+                #[cfg(native)]
+                let (need_base, need_max, need_ds) = self.shared.texture_param_cache.lock().update(
+                    texture.0.get(),
+                    base_level,
+                    max_level,
+                    ds_mode,
+                );
+                #[cfg(not(native))]
+                let (need_base, need_max, need_ds) = (true, true, ds_mode);
+
+                if need_base {
+                    unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, base_level) };
+                }
+                if need_max {
+                    unsafe { gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, max_level) };
+                }
+                if let Some(mode) = need_ds {
+                    unsafe {
+                        gl.tex_parameter_i32(target, glow::DEPTH_STENCIL_TEXTURE_MODE, mode as _)
+                    };
                 }
             }
             C::BindImage { slot, ref binding } => {
@@ -2062,3 +2124,124 @@ impl crate::Queue for super::Queue {
 unsafe impl Sync for super::Queue {}
 #[cfg(send_sync)]
 unsafe impl Send for super::Queue {}
+
+/// Unbound: self-tests for GLES `Queue` state caches, callable both from `wgpu-hal` unit tests
+/// and from `unbound-render`'s `gl_backend_tests` suite.
+#[cfg(not(webgl))]
+#[doc(hidden)]
+pub mod state_cache_self_test {
+    use core::num::NonZeroU32;
+
+    #[cfg(native)]
+    use super::super::TextureParamCache;
+    use super::super::{DrawFboAttachments, VertexAttribCache};
+
+    pub fn draw_fbo_attachment_tracking_detaches_only_bound_slots_and_kinds() {
+        let mut fbo = DrawFboAttachments::default();
+        // Fresh FBO has zero bound attachments -> zero detach calls.
+        assert_eq!(fbo.take(), DrawFboAttachments::default());
+
+        // Single color texture + depth texture pass.
+        fbo.record(glow::COLOR_ATTACHMENT0, false);
+        fbo.record(glow::DEPTH_ATTACHMENT, false);
+        let snap = fbo.take();
+        assert_eq!(snap.color_tex_mask, 1 << 0);
+        assert_eq!(snap.color_rbo_mask, 0);
+        assert!(snap.depth_stencil_tex);
+        assert!(!snap.depth_stencil_rbo);
+        // Taking clears all tracked state.
+        assert_eq!(fbo.take(), DrawFboAttachments::default());
+
+        // Renderbuffer swapchain color + stencil attachment, plus MRT slot 3 texture.
+        fbo.record(glow::COLOR_ATTACHMENT0, true);
+        fbo.record(glow::COLOR_ATTACHMENT0 + 3, false);
+        fbo.record(glow::STENCIL_ATTACHMENT, true);
+        let snap = fbo.take();
+        assert_eq!(snap.color_rbo_mask, 1 << 0);
+        assert_eq!(snap.color_tex_mask, 1 << 3);
+        assert!(snap.depth_stencil_rbo);
+        assert!(!snap.depth_stencil_tex);
+    }
+
+    #[cfg(native)]
+    pub fn texture_param_cache_skips_identical_binds_and_invalidates_on_recreate() {
+        let mut cache = TextureParamCache::default();
+        // First bind must apply both base & max mip levels and depth mode.
+        assert_eq!(
+            cache.update(42, 0, 5, Some(glow::DEPTH_COMPONENT)),
+            (true, true, Some(glow::DEPTH_COMPONENT))
+        );
+        // Identical subsequent bind emits zero glTexParameteri calls.
+        assert_eq!(
+            cache.update(42, 0, 5, Some(glow::DEPTH_COMPONENT)),
+            (false, false, None)
+        );
+        // Changing only max_level emits only MAX_LEVEL.
+        assert_eq!(
+            cache.update(42, 0, 3, Some(glow::DEPTH_COMPONENT)),
+            (false, true, None)
+        );
+        // Switching depth->stencil emits only DEPTH_STENCIL_TEXTURE_MODE.
+        assert_eq!(
+            cache.update(42, 0, 3, Some(glow::STENCIL_INDEX)),
+            (false, false, Some(glow::STENCIL_INDEX))
+        );
+        // Invalidating on delete/create forces fresh parameter uploads on GL texture ID reuse.
+        cache.invalidate(42);
+        assert_eq!(cache.update(42, 0, 3, None), (true, true, None));
+    }
+
+    pub fn vertex_attrib_cache_dedups_binds_enables_and_divisors() {
+        let mut cache = VertexAttribCache::default();
+        let buf_a = Some(glow::NativeBuffer(NonZeroU32::new(7).unwrap()));
+        let buf_b = Some(glow::NativeBuffer(NonZeroU32::new(8).unwrap()));
+
+        // First bind of interleaved buffer across 3 attributes: 1 bind, 3 enables, 0 divisor
+        // updates (divisor defaults to 0 in fresh VAO).
+        assert!(cache.need_bind_array_buffer(buf_a));
+        assert!(!cache.need_bind_array_buffer(buf_a));
+        assert!(!cache.need_bind_array_buffer(buf_a));
+        assert!(cache.need_enable_attrib(0));
+        assert!(!cache.need_enable_attrib(0));
+        assert!(!cache.need_attrib_divisor(0, 0));
+        assert!(cache.need_attrib_divisor(0, 1));
+        assert!(!cache.need_attrib_divisor(0, 1));
+
+        // Disabling an already-disabled attribute is skipped; disabling an enabled one fires once.
+        assert!(!cache.need_disable_attrib(5));
+        assert!(cache.need_disable_attrib(0));
+        assert!(!cache.need_disable_attrib(0));
+        assert!(cache.need_enable_attrib(0));
+
+        // Switching buffer or invalidating (e.g. reset_state / BufferBarrier) forces rebind.
+        assert!(cache.need_bind_array_buffer(buf_b));
+        assert!(!cache.need_bind_array_buffer(buf_b));
+        cache.invalidate_array_buffer();
+        assert!(cache.need_bind_array_buffer(buf_b));
+
+        // Binding divisor cache for GLES 3.1 / GL 4.3 vertex_attrib_binding path.
+        assert!(!cache.need_binding_divisor(0, 0));
+        assert!(cache.need_binding_divisor(0, 1));
+        assert!(!cache.need_binding_divisor(0, 1));
+        assert!(cache.need_binding_divisor(0, 0));
+    }
+}
+
+#[cfg(all(test, not(webgl)))]
+mod tests {
+    #[test]
+    fn draw_fbo_attachment_tracking_detaches_only_bound_slots_and_kinds() {
+        super::state_cache_self_test::draw_fbo_attachment_tracking_detaches_only_bound_slots_and_kinds();
+    }
+
+    #[cfg(native)]
+    #[test]
+    fn texture_param_cache_skips_identical_binds_and_invalidates_on_recreate() {
+        super::state_cache_self_test::texture_param_cache_skips_identical_binds_and_invalidates_on_recreate();
+    }
+
+    #[test]
+    fn vertex_attrib_cache_dedups_binds_enables_and_divisors() {
+        super::state_cache_self_test::vertex_attrib_cache_dedups_binds_enables_and_divisors();
+    }
+}

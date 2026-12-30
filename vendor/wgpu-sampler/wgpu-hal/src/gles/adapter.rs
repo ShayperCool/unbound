@@ -987,7 +987,8 @@ impl super::Adapter {
         #[cfg(not(any(windows, webgl)))]
         let (shader_binary, specialize_shader, patch_parameter_i) = {
             let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
-                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
+                || (full_ver.is_some_and(|v| v >= (4, 1))
+                    && extensions.contains("GL_ARB_gl_spirv"));
             let shader_binary = has_spirv
                 .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
                 .flatten()
@@ -1012,7 +1013,11 @@ impl super::Adapter {
             let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
                 || extensions.contains("GL_ARB_tessellation_shader");
             let patch_parameter_i = has_tess
-                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
+                .then(|| {
+                    context
+                        .egl_instance()?
+                        .get_proc_address("glPatchParameteri")
+                })
                 .flatten()
                 .map(|f| unsafe {
                     core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
@@ -1412,6 +1417,8 @@ impl super::Adapter {
                     supports_parallel_shader_compile,
                     pretranslated_glsl_hits: Default::default(),
                     glsl_disk_cache_hits: Default::default(),
+                    #[cfg(native)]
+                    texture_param_cache: Default::default(),
                 }),
             },
             info: Self::make_info(vendor, renderer, version),
@@ -1586,6 +1593,8 @@ impl crate::Adapter for super::Adapter {
                 temp_query_results: Mutex::new(Vec::new()),
                 draw_buffer_count: AtomicU8::new(1),
                 current_index_buffer: Mutex::new(None),
+                draw_fbo_attachments: Default::default(),
+                vertex_attrib_cache: Default::default(),
             },
         })
     }
@@ -1855,10 +1864,10 @@ impl crate::Adapter for super::Adapter {
 
             Some(crate::SurfaceCapabilities {
                 formats,
-                present_modes: if cfg!(windows) {
+                present_modes: if cfg!(not(webgl)) {
                     vec![wgt::PresentMode::Fifo, wgt::PresentMode::Immediate]
                 } else {
-                    vec![wgt::PresentMode::Fifo] //TODO
+                    vec![wgt::PresentMode::Fifo]
                 },
                 composite_alpha_modes: vec![wgt::CompositeAlphaMode::Opaque], //TODO
                 maximum_frame_latency: 2..=2, //TODO, unused currently

@@ -1381,6 +1381,12 @@ pub struct Swapchain {
     format_desc: super::TextureFormatDesc,
     #[allow(unused)]
     sample_type: wgt::TextureSampleType,
+    /// Unbound: whether the underlying `EGLSurface` was created with `EGL_GL_COLORSPACE_SRGB`.
+    surface_is_srgb: bool,
+    /// Unbound: desired `eglSwapInterval` (`0` for uncapped/immediate, `1` for VSync).
+    swap_interval: i32,
+    /// Unbound: last `eglSwapInterval` applied on this surface (`-1` = not yet applied).
+    swap_interval_applied: core::sync::atomic::AtomicI32,
 }
 
 #[derive(Debug)]
@@ -1413,6 +1419,17 @@ pub fn needs_present_finish_for_vendor(is_android: bool, vendor: &str) -> bool {
         .as_bytes()
         .windows(6)
         .any(|w| w.eq_ignore_ascii_case(b"nvidia"))
+}
+
+/// Unbound: returns the `eglSwapInterval` value for a requested `wgpu` present mode (`0` for
+/// uncapped modes such as `Immediate`/`AutoNoVsync`/`Mailbox`, `1` for VSync modes).
+pub fn egl_swap_interval_for_present_mode(mode: wgt::PresentMode) -> i32 {
+    match mode {
+        wgt::PresentMode::Immediate | wgt::PresentMode::AutoNoVsync | wgt::PresentMode::Mailbox => {
+            0
+        }
+        wgt::PresentMode::Fifo | wgt::PresentMode::FifoRelaxed | wgt::PresentMode::AutoVsync => 1,
+    }
 }
 
 /// Unbound: returns whether `glBlitFramebuffer` from a single-sampled `TEXTURE_2D` of `src_format`
@@ -1507,7 +1524,7 @@ impl Surface {
             gl.version().is_embedded,
             tex_format,
             sc.format,
-            !matches!(self.srgb_kind, SrgbFrameBufferKind::None),
+            sc.surface_is_srgb,
         ) {
             return Ok(false);
         }
@@ -1525,13 +1542,25 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
+        if sc.swap_interval_applied.load(Ordering::Relaxed) != sc.swap_interval {
+            if let Err(e) = self
+                .egl
+                .instance
+                .swap_interval(self.egl.display, sc.swap_interval)
+            {
+                log::debug!("eglSwapInterval({}) failed: {e}", sc.swap_interval);
+            }
+            sc.swap_interval_applied
+                .store(sc.swap_interval, Ordering::Relaxed);
+        }
+
         struct UnmakeCurrent<'a>(&'a EglContext);
         impl Drop for UnmakeCurrent<'_> {
             fn drop(&mut self) {
-                if let Err(e) =
-                    self.0
-                        .instance
-                        .make_current(self.0.display, None, None, None)
+                if let Err(e) = self
+                    .0
+                    .instance
+                    .make_current(self.0.display, None, None, None)
                 {
                     log::error!("make_current(null) failed: {e}");
                 }
@@ -1658,6 +1687,18 @@ impl Surface {
                 crate::SurfaceError::Lost
             })?;
 
+        if sc.swap_interval_applied.load(Ordering::Relaxed) != sc.swap_interval {
+            if let Err(e) = self
+                .egl
+                .instance
+                .swap_interval(self.egl.display, sc.swap_interval)
+            {
+                log::debug!("eglSwapInterval({}) failed: {e}", sc.swap_interval);
+            }
+            sc.swap_interval_applied
+                .store(sc.swap_interval, Ordering::Relaxed);
+        }
+
         unsafe { gl.disable(glow::SCISSOR_TEST) };
         unsafe { gl.color_mask(true, true, true, true) };
 
@@ -1734,6 +1775,7 @@ impl Surface {
     ) -> Option<(
         khronos_egl::Surface,
         Option<*mut wayland_sys::egl::wl_egl_window>,
+        bool,
     )> {
         let gl = &device.shared.context.lock();
         match self.swapchain.write().take() {
@@ -1741,7 +1783,7 @@ impl Surface {
                 unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
                 unsafe { gl.delete_framebuffer(sc.present_fbo) };
-                Some((sc.surface, sc.wl_window))
+                Some((sc.surface, sc.wl_window, sc.surface_is_srgb))
             }
             None => None,
         }
@@ -1765,8 +1807,10 @@ impl crate::Surface for Surface {
     ) -> Result<(), crate::SurfaceError> {
         use raw_window_handle::RawWindowHandle as Rwh;
 
-        let (surface, wl_window) = match unsafe { self.unconfigure_impl(device) } {
-            Some((sc, wl_window)) => {
+        let want_srgb =
+            config.format.is_srgb() && !matches!(self.srgb_kind, SrgbFrameBufferKind::None);
+        let reusable_surface = match unsafe { self.unconfigure_impl(device) } {
+            Some((sc, wl_window, old_is_srgb)) if old_is_srgb == want_srgb => {
                 if let Some(window) = wl_window {
                     wayland_sys::ffi_dispatch!(
                         wayland_sys::egl::wayland_egl_handle(),
@@ -1778,9 +1822,27 @@ impl crate::Surface for Surface {
                         0,
                     );
                 }
-
-                (sc, wl_window)
+                Some((sc, wl_window))
             }
+            Some((sc, wl_window, _old_is_srgb)) => {
+                // Unbound: `EGL_GL_COLORSPACE` is fixed at `eglCreateWindowSurface` time, so
+                // switching between Gamma (`Rgba8Unorm`) and Linear (`Rgba8UnormSrgb`) must
+                // destroy and recreate the `EGLSurface`.
+                let _ = self.egl.instance.destroy_surface(self.egl.display, sc);
+                if let Some(window) = wl_window {
+                    wayland_sys::ffi_dispatch!(
+                        wayland_sys::egl::wayland_egl_handle(),
+                        wl_egl_window_destroy,
+                        window,
+                    );
+                }
+                None
+            }
+            None => None,
+        };
+
+        let (surface, wl_window) = match reusable_surface {
+            Some((sc, wl_window)) => (sc, wl_window),
             None => {
                 let mut wl_window = None;
                 let (mut temp_xlib_handle, mut temp_xcb_handle);
@@ -1954,6 +2016,7 @@ impl crate::Surface for Surface {
             crate::DeviceError::OutOfMemory
         })?;
 
+        let swap_interval = egl_swap_interval_for_present_mode(config.present_mode);
         let mut swapchain = self.swapchain.write();
         *swapchain = Some(Swapchain {
             surface,
@@ -1965,13 +2028,16 @@ impl crate::Surface for Surface {
             format: config.format,
             format_desc,
             sample_type: wgt::TextureSampleType::Float { filterable: false },
+            surface_is_srgb: want_srgb,
+            swap_interval,
+            swap_interval_applied: core::sync::atomic::AtomicI32::new(-1),
         });
 
         Ok(())
     }
 
     unsafe fn unconfigure(&self, device: &super::Device) {
-        if let Some((surface, wl_window)) = unsafe { self.unconfigure_impl(device) } {
+        if let Some((surface, wl_window, _)) = unsafe { self.unconfigure_impl(device) } {
             self.egl
                 .instance
                 .destroy_surface(self.egl.display, surface)
@@ -2089,10 +2155,7 @@ mod tests {
         // Controls: Android (including NVIDIA Tegra/Shield or emulator) and non-NVIDIA desktop
         // drivers must never stall the pipeline with `glFinish()`.
         assert!(!needs_present_finish_for_vendor(true, "NVIDIA Corporation"));
-        assert!(!needs_present_finish_for_vendor(
-            true,
-            "Google (Apple)"
-        ));
+        assert!(!needs_present_finish_for_vendor(true, "Google (Apple)"));
         assert!(!needs_present_finish_for_vendor(true, "Qualcomm"));
         assert!(!needs_present_finish_for_vendor(true, "ARM"));
         assert!(!needs_present_finish_for_vendor(false, "Mesa"));
@@ -2181,5 +2244,33 @@ mod tests {
         assert!(supports_invalidate_framebuffer(&ver(false, 4, 5)));
         assert!(!supports_invalidate_framebuffer(&ver(false, 4, 2)));
         assert!(!supports_invalidate_framebuffer(&ver(false, 3, 3)));
+    }
+
+    #[test]
+    fn egl_swap_interval_maps_uncapped_to_zero_and_vsync_to_one() {
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::Immediate),
+            0
+        );
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::AutoNoVsync),
+            0
+        );
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::Mailbox),
+            0
+        );
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::Fifo),
+            1
+        );
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::FifoRelaxed),
+            1
+        );
+        assert_eq!(
+            egl_swap_interval_for_present_mode(wgt::PresentMode::AutoVsync),
+            1
+        );
     }
 }

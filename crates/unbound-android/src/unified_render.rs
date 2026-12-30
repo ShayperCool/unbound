@@ -650,7 +650,14 @@ impl AndroidUnifiedRenderer {
         let initial_present_mode =
             android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
                 .to_surface_mode();
-        let presenter = SurfacePresenter::new(&resources, surface, (w, h), initial_present_mode)?;
+        let prefer_srgb = manifest.color_space == 1;
+        let presenter = SurfacePresenter::new_with_color_space(
+            &resources,
+            surface,
+            (w, h),
+            initial_present_mode,
+            prefer_srgb,
+        )?;
         gpu_span.finish("gpu_device_init");
 
         if let Some(handle) = shader_load

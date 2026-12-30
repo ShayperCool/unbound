@@ -29,6 +29,7 @@ pub struct SurfacePresenter {
     view_format: wgpu::TextureFormat,
     overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
+    prefer_srgb: bool,
     surface_dirty: bool,
     is_gles: bool,
     last_presented_frame: Option<u64>,
@@ -56,12 +57,25 @@ impl Drop for SurfacePresenter {
 
 impl SurfacePresenter {
     /// Creates a presenter bound to an already-created `wgpu::Surface<'static>` (from `winit`,
-    /// Android `ANativeWindow`, or iOS `CAMetalLayer`).
+    /// Android `ANativeWindow`, or iOS `CAMetalLayer`), preferring an sRGB swapchain format.
     pub fn new(
         resources: &RenderResources,
         surface: wgpu::Surface<'static>,
         physical_size: (u32, u32),
         present_mode: PresentMode,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_color_space(resources, surface, physical_size, present_mode, true)
+    }
+
+    /// Creates a presenter bound to an already-created `wgpu::Surface<'static>`, selecting an sRGB
+    /// swapchain format when `prefer_srgb` is true (Linear projects) or a non-sRGB 8-bit format
+    /// when `prefer_srgb` is false (Gamma projects, enabling zero-conversion GLES direct present).
+    pub fn new_with_color_space(
+        resources: &RenderResources,
+        surface: wgpu::Surface<'static>,
+        physical_size: (u32, u32),
+        present_mode: PresentMode,
+        prefer_srgb: bool,
     ) -> anyhow::Result<Self> {
         let (config, view_format, overlay_format) = configure_surface(
             &resources.adapter,
@@ -69,6 +83,7 @@ impl SurfacePresenter {
             &surface,
             physical_size,
             present_mode,
+            prefer_srgb,
         )?;
         let sampler = resources.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("unbound present"),
@@ -87,6 +102,7 @@ impl SurfacePresenter {
             view_format,
             overlay_format,
             present_mode,
+            prefer_srgb,
             surface_dirty: false,
             is_gles,
             last_presented_frame: None,
@@ -166,6 +182,7 @@ impl SurfacePresenter {
             &surface,
             physical_size,
             self.present_mode,
+            self.prefer_srgb,
         )?;
         self.surface = Some(surface);
         self.config = config;
@@ -198,6 +215,31 @@ impl SurfacePresenter {
             && !frame.fixed_game_view
             && let Some(surface) = &self.surface
         {
+            // Match the EGL swapchain format's sRGB-ness to the rendered screen target (Gamma =
+            // `Rgba8Unorm`, Linear = `Rgba8UnormSrgb`) so GLES 3.0 `glBlitFramebuffer` preserves
+            // exact display bytes without triggering `DirectPresentResult::Fallback`.
+            let frame_is_srgb = frame.color.texture().format().is_srgb();
+            if frame_is_srgb != self.config.format.is_srgb() {
+                let caps = surface.get_capabilities(&self.adapter);
+                if let Ok(matching) =
+                    select_surface_format_for_color_space(&caps.formats, frame_is_srgb)
+                    && matching.is_srgb() == frame_is_srgb
+                {
+                    let (view_format, overlay_format) =
+                        surface_views(matching, self.adapter.get_downlevel_capabilities().flags);
+                    let view_formats = [view_format, overlay_format]
+                        .into_iter()
+                        .filter(|f| *f != matching)
+                        .collect();
+                    self.prefer_srgb = frame_is_srgb;
+                    self.config.format = matching;
+                    self.config.view_formats = view_formats;
+                    self.view_format = view_format;
+                    self.overlay_format = overlay_format;
+                    self.present_groups = [None, None, None];
+                    surface.configure(&self.device, &self.config);
+                }
+            }
             match self.device.present_gles_texture(
                 surface,
                 frame.color.texture(),
@@ -382,13 +424,14 @@ fn configure_surface(
     surface: &wgpu::Surface<'static>,
     physical_size: (u32, u32),
     present_mode: PresentMode,
+    prefer_srgb: bool,
 ) -> anyhow::Result<(
     wgpu::SurfaceConfiguration,
     wgpu::TextureFormat,
     wgpu::TextureFormat,
 )> {
     let caps = surface.get_capabilities(adapter);
-    let format = select_surface_format(&caps.formats)?;
+    let format = select_surface_format_for_color_space(&caps.formats, prefer_srgb)?;
     let (view_format, overlay_format) =
         surface_views(format, adapter.get_downlevel_capabilities().flags);
     let view_formats = [view_format, overlay_format]
@@ -427,13 +470,27 @@ pub fn surface_views(
 pub fn select_surface_format(
     formats: &[wgpu::TextureFormat],
 ) -> anyhow::Result<wgpu::TextureFormat> {
+    select_surface_format_for_color_space(formats, true)
+}
+
+/// Selects the preferred 8-bit swapchain format for the requested color space (`prefer_srgb = true`
+/// for Linear projects using sRGB swapchains, `prefer_srgb = false` for Gamma projects using
+/// non-sRGB swapchains so GLES direct present blits exact Gamma bytes without sRGB conversion).
+pub fn select_surface_format_for_color_space(
+    formats: &[wgpu::TextureFormat],
+    prefer_srgb: bool,
+) -> anyhow::Result<wgpu::TextureFormat> {
     let first = *formats
         .first()
         .context("window surface reports no supported texture formats")?;
     for &format in formats {
-        if format == wgpu::TextureFormat::Rgba8UnormSrgb
-            || format == wgpu::TextureFormat::Bgra8UnormSrgb
-        {
+        let matches = if prefer_srgb {
+            format == wgpu::TextureFormat::Rgba8UnormSrgb
+                || format == wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            format == wgpu::TextureFormat::Rgba8Unorm || format == wgpu::TextureFormat::Bgra8Unorm
+        };
+        if matches {
             return Ok(format);
         }
     }
@@ -583,6 +640,35 @@ mod tests {
             wgpu::TextureFormat::Rgba16Float
         );
         assert!(select_surface_format(&[]).is_err());
+    }
+
+    #[test]
+    fn surface_format_for_color_space_selects_unorm_for_gamma_and_srgb_for_linear() {
+        let formats = [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ];
+        // Gamma (`prefer_srgb = false`) selects non-sRGB `Rgba8Unorm`.
+        assert_eq!(
+            select_surface_format_for_color_space(&formats, false).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        // Linear (`prefer_srgb = true`) selects sRGB `Rgba8UnormSrgb`.
+        assert_eq!(
+            select_surface_format_for_color_space(&formats, true).unwrap(),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        // Order-independence control: sRGB listed first still chooses non-sRGB for Gamma.
+        let srgb_first = [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ];
+        assert_eq!(
+            select_surface_format_for_color_space(&srgb_first, false).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
     }
 
     #[test]
