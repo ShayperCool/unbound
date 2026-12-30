@@ -276,6 +276,158 @@ fn builtin_rp_forward_base_add_and_shadow_caster_passes() {
 }
 
 #[test]
+fn builtin_forward_transparent_queue_does_not_enable_screen_shadows() {
+    let mut rw = RenderWorld::default();
+    rw.draw_string_ids = make_string_ids();
+    let s_opaque = rw.renderers.add(
+        RENDERER_FLAG_ALIVE,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 2.0],
+        [1.0; 3],
+    );
+    let s_transparent = rw.renderers.add(
+        RENDERER_FLAG_ALIVE,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 3.0],
+        [1.0; 3],
+    );
+    rw.builtin_lights.set(5, true, [[0.0; 4]; 7], &[]);
+
+    rw.draw_table_mut(5).reset(2);
+    let mut seq = 1i64;
+    let mut e_opaque = make_entry(
+        10,
+        0,
+        20,
+        1,
+        1,
+        0,
+        0,
+        ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_IS_LIT | ENTRY_FLAG_RECEIVES_SHADOWS,
+        1,
+    );
+    e_opaque.renderer_slot = s_opaque;
+    e_opaque.queue = 2000;
+    rw.draw_table_mut(5).set_slot(
+        s_opaque,
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e_opaque],
+        None,
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    let mut e_transparent = make_entry(
+        11,
+        0,
+        21,
+        1,
+        1,
+        0,
+        0,
+        ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_IS_LIT | ENTRY_FLAG_RECEIVES_SHADOWS,
+        1,
+    );
+    e_transparent.renderer_slot = s_transparent;
+    e_transparent.queue = 3001;
+    rw.draw_table_mut(5).set_slot(
+        s_transparent,
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e_transparent],
+        None,
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    let shadows_on = [GFX_OP_KEYWORD, 34, 0, 0, 0, 1];
+
+    // Control: opaque queue (2000 <= 2500) enables SHADOWS_SCREEN.
+    let p_opaque = NativeVisibleEmitParams {
+        stamp: 1,
+        layer_mask: 1,
+        rendering_layer_mask: 1,
+        range_low: 0,
+        range_high: 2500,
+        sorting_criteria: SORT_MODE_BUILTIN_CAMERA,
+        pass_mode: PASS_MODE_BUILTIN_FORWARD,
+        use_queue: 1,
+        can_direct_emit: 1,
+        all_sorting_layers: 1,
+        sequence_start: 1,
+        ..Default::default()
+    };
+    let res_opaque = unsafe { collect_and_emit_visible(&mut rw, 5, &[s_opaque], &p_opaque) };
+    assert_eq!(res_opaque.emitted_direct, 1);
+    assert!(
+        rw.draw_table_mut(5)
+            .stream_bytes
+            .windows(6)
+            .any(|w| w == shadows_on),
+        "opaque Built-in Forward receiver (queue 2000) must enable SHADOWS_SCREEN"
+    );
+
+    // Transparent queue (3001 > 2500) must NOT enable SHADOWS_SCREEN because Built-in RP
+    // transparent renderers do not write _CameraDepthTexture.
+    let p_transparent = NativeVisibleEmitParams {
+        range_low: 2501,
+        range_high: 5000,
+        ..p_opaque
+    };
+    let res_transparent =
+        unsafe { collect_and_emit_visible(&mut rw, 5, &[s_transparent], &p_transparent) };
+    assert_eq!(res_transparent.emitted_direct, 1);
+    assert!(
+        !rw.draw_table_mut(5)
+            .stream_bytes
+            .windows(6)
+            .any(|w| w == shadows_on),
+        "transparent-queue Built-in Forward receiver (queue 3001) must not enable SHADOWS_SCREEN"
+    );
+}
+
+#[test]
 fn builtin_spherical_sh_matches_unity_irradiance_and_probe_blending_invalidates_on_move() {
     // 1. Verify directional spherical harmonic light matches Unity's `SphericalHarmonicsL2`
     // (16/17 irradiance normalization + L2 zonal `(z^2 - 1/3)` offset).

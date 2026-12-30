@@ -550,6 +550,36 @@ namespace UnityEngine.Tests
                 Assert.False(FrameBuilder.HasScreenShadowsForTests);
                 Assert.Null(FrameBuilder.ScreenShadowMaskForTests);
                 FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // 6. Built-in Forward RP transparent render queues (> 2500) must NOT enable
+                //    SHADOWS_SCREEN even when receiveShadows is true (transparent geometry does
+                //    not write _CameraDepthTexture). Opaque queue (<= 2500) control MUST enable it.
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 50f;
+                cam.orthographic = false;
+                cam.nearClipPlane = 0.3f;
+                GraphicsSettings.SetPlatformShaderDefines(new[] { "UNITY_NO_SCREENSPACE_SHADOWS" });
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, FrameBuilder.ContextOf(cam), 256, 256, deferred: false);
+                Assert.True(FrameBuilder.HasScreenShadowsForTests);
+
+                var opaqueItem = drawItem;
+                opaqueItem.Queue = 2000;
+                GfxStream.Flush();
+                int startOpaque = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(opaqueItem, Matrix4x4.identity);
+                var kwsOpaque = ParseStreamKeywords(GfxStream.CopyForTests(startOpaque), nameTable);
+                Assert.Contains(("SHADOWS_SCREEN", true), kwsOpaque);
+
+                var transparentItem = drawItem;
+                transparentItem.Queue = 3001;
+                GfxStream.Flush();
+                int startTrans = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(transparentItem, Matrix4x4.identity);
+                var kwsTrans = ParseStreamKeywords(GfxStream.CopyForTests(startTrans), nameTable);
+                Assert.DoesNotContain(("SHADOWS_SCREEN", true), kwsTrans);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
             }
             finally
             {

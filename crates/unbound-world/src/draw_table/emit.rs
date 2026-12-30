@@ -388,6 +388,7 @@ pub(super) fn emit_sorted_segments(
         }
         if is_builtin_forward
             && builtin_lights.screen_shadows
+            && head.queue <= 2500
             && (head.flags & ENTRY_FLAG_IS_LIT) != 0
             && (head.flags & ENTRY_FLAG_RECEIVES_SHADOWS) != 0
         {
