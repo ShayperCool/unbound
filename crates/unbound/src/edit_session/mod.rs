@@ -26,7 +26,9 @@ use std::{
 };
 use unbound_editor_ui::{EditorBridge, RefreshFlags};
 use unbound_mcp::{McpServer, ToolOutput};
-use unbound_runtime::{Game, RenderMode, checkpoint::CheckpointStore};
+use unbound_runtime::{
+    Game, RenderMode, checkpoint::CheckpointStore, watch::PendingChangeAccumulator,
+};
 
 /// Deferred offscreen renderer configuration used by [`RenderMode::OnDemand`] and
 /// [`RenderMode::None`] so headless sessions start with zero GPU initialization and lazily
@@ -81,6 +83,7 @@ pub struct EditSession {
     unbound_dir: PathBuf,
     target: String,
     watch: bool,
+    pending_changes: PendingChangeAccumulator,
     width: i32,
     height: i32,
     pending: Option<PendingOp>,

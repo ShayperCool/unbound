@@ -533,20 +533,24 @@ impl EditSession {
             snap.compile.status = "compiling".into();
         });
 
-        // Drain any already-queued watcher notifications or script-requested compile flags so a
-        // manual scripts_compile is not immediately followed by a redundant cached watcher compile.
-        if self.watch {
-            let _ = self.game.poll_watcher_changes();
-        }
-        let _ = self.game.take_pending_compile_request();
+        // Ingest already-settled watcher events and script compile/reload requests BEFORE
+        // starting compilation, and capture a generation snapshot. On completion we acknowledge
+        // ONLY up to this snapshot — never discarding edits or requests that arrive mid-compile.
+        self.game
+            .ingest_pending_changes(self.watch, &mut self.pending_changes);
+        let compile_snapshot = self.pending_changes.snapshot();
 
         let result = self.game.edit_compile_and_reload(reload, force);
-        if self.watch {
-            let _ = self.game.poll_watcher_changes();
-        }
-        let _ = self.game.take_pending_compile_request();
         match result {
             Ok(val) => {
+                let reload_deferred_playmode = val.get("status").and_then(|v| v.as_str())
+                    == Some("compiled-reload-deferred-playmode");
+                ack_compile_completion(
+                    &mut self.pending_changes,
+                    compile_snapshot,
+                    reload,
+                    reload_deferred_playmode,
+                );
                 let error_count =
                     val.get("errorCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let warning_count = val
@@ -579,6 +583,7 @@ impl EditSession {
                 ToolOutput::Json(val)
             }
             Err(e) => {
+                ack_compile_completion(&mut self.pending_changes, compile_snapshot, reload, false);
                 self.mcp.shared().update_snapshot(|snap| {
                     snap.compile.status = "failed".into();
                 });
@@ -678,5 +683,22 @@ impl EditSession {
             phase: self.mcp.shared().phase().as_str().into(),
             details: None,
         }
+    }
+}
+
+/// Acknowledges only up to the pre-compile generation snapshot `compile_snapshot`.
+/// If domain reload was deferred because the session was in Play mode, records a pending reload
+/// request so exiting Play mode immediately triggers the deferred reload without another write.
+pub(super) fn ack_compile_completion(
+    pending_changes: &mut unbound_runtime::watch::PendingChangeAccumulator,
+    compile_snapshot: unbound_runtime::watch::ChangeGenerations,
+    reload: bool,
+    reload_deferred_playmode: bool,
+) {
+    if reload_deferred_playmode {
+        pending_changes.ack_compile(compile_snapshot, false);
+        pending_changes.record_requests(false, true);
+    } else {
+        pending_changes.ack_compile(compile_snapshot, reload);
     }
 }

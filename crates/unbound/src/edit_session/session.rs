@@ -12,6 +12,7 @@ use unbound_runtime::{
     FrameInput, Game, RenderMode,
     checkpoint::CheckpointStore,
     editor_gui_ffi::{BinOpWriter, GuiOpCode},
+    watch::PendingChangeAccumulator,
 };
 
 impl EditSession {
@@ -42,6 +43,7 @@ impl EditSession {
             unbound_dir,
             target,
             watch,
+            pending_changes: PendingChangeAccumulator::new(),
             width,
             height,
             pending: None,
@@ -485,33 +487,30 @@ impl EditSession {
         if self.pending.is_some() || self.should_quit {
             return;
         }
-        let is_playing = matches!(
-            self.mcp.shared().phase(),
-            SessionPhase::Play | SessionPhase::Paused
-        );
-        let (compile_req, reload_req) = self.game.take_pending_compile_request();
-        let watched = if self.watch {
-            self.game.poll_watcher_changes()
-        } else {
-            None
-        };
+        // Always ingest settled watcher events (when watch is enabled) and explicit script
+        // compile/reload requests into the generation-tracked accumulator — NEVER discard them
+        // while in Play or Paused mode.
+        self.game
+            .ingest_pending_changes(self.watch, &mut self.pending_changes);
 
-        let scripts_changed = watched
-            .as_ref()
-            .is_some_and(|c| !c.scripts.is_empty() || c.graph);
-        let content_changed = watched.as_ref().is_some_and(|c| !c.content.is_empty());
+        let can_apply = self.mcp.shared().phase() == SessionPhase::Edit;
+        let actions = self.pending_changes.plan_edit_actions(can_apply);
+        if !actions.refresh_assets && !actions.compile {
+            return;
+        }
 
-        if content_changed && !is_playing {
+        if actions.refresh_assets {
             if let Ok(ffi) = self.game.editor_gui_ffi() {
                 let _ = ffi.execute_op(GuiOpCode::AssetRefresh, &[]);
             }
             if let Some(bridge) = self.gui_bridge.as_ref() {
                 bridge.bump_asset_revision();
             }
+            self.pending_changes.ack_assets(actions.snapshot);
         }
 
-        if (scripts_changed || compile_req || reload_req) && !is_playing {
-            let _ = self.run_compile_and_reload(true, reload_req);
+        if actions.compile {
+            let _ = self.run_compile_and_reload(true, actions.force_reload);
         }
     }
 

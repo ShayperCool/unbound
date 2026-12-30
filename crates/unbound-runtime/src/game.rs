@@ -5,7 +5,7 @@ use crate::{
     render_protocol::RenderBackend,
     scripted::{self, ScriptedInput},
     state,
-    watch::{Changes, ProjectWatcher},
+    watch::{Changes, PendingChangeAccumulator, ProjectWatcher},
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -511,6 +511,7 @@ pub struct Game {
     project: Project,
     options: GameOptions,
     watcher: Option<ProjectWatcher>,
+    pending_changes: PendingChangeAccumulator,
     frame: FrameFn,
     shutdown: ShutdownFn,
     set_virtual_wall_clock: SetVirtualWallClockFn,
@@ -828,6 +829,7 @@ impl Game {
             options: options.clone(),
             project,
             watcher: None,
+            pending_changes: PendingChangeAccumulator::new(),
             frame,
             shutdown,
             set_virtual_wall_clock,
@@ -880,18 +882,38 @@ impl Game {
     /// Call between frames.
     /// Also runs a compilation or script reload scripts asked for (without watching too).
     pub fn apply_changes(&mut self) {
-        let requested = COMPILE_REQUESTED.swap(false, Ordering::SeqCst);
-        let reload_requested = SCRIPT_RELOAD_REQUESTED.swap(false, Ordering::SeqCst);
+        let (compile_req, reload_req) = self.take_pending_compile_request();
         let changes = match self.watcher.as_mut() {
             Some(watcher) => watcher.poll(),
             None => Changes::default(),
         };
-        if !changes.is_empty() || requested {
-            if let Err(error) = self.apply(&changes, requested) {
+        self.pending_changes
+            .record_requests(compile_req, reload_req);
+        if !changes.is_empty() {
+            self.pending_changes.record_changes(&changes);
+        }
+        let snapshot = self.pending_changes.snapshot();
+        let compile_needed = self.pending_changes.has_pending_graph()
+            || self.pending_changes.has_pending_scripts()
+            || self.pending_changes.has_pending_compile_request();
+        let assets_needed = self.pending_changes.has_pending_assets();
+        let explicit_compile = self.pending_changes.has_pending_compile_request();
+        let reload_needed = self.pending_changes.has_pending_reload_request();
+
+        if compile_needed || assets_needed {
+            let mut effective = changes;
+            if self.pending_changes.has_pending_graph()
+                || (self.pending_changes.has_pending_scripts() && effective.scripts.is_empty())
+            {
+                effective.graph = true;
+            }
+            if let Err(error) = self.apply(&effective, explicit_compile) {
                 tracing::error!("applying changes: {error:#}");
             }
+            self.pending_changes.ack_assets(snapshot);
+            self.pending_changes.ack_compile(snapshot, false);
         }
-        if reload_requested && !restart_requested() {
+        if reload_needed && !restart_requested() {
             match self
                 .runtime
                 .call::<_, Json>("process-script-reload", &serde_json::json!({}))
@@ -909,6 +931,7 @@ impl Game {
                 },
                 Err(error) => tracing::error!("processing script reload: {error:#}"),
             }
+            self.pending_changes.ack_reload_request(snapshot);
         }
     }
 
@@ -1344,6 +1367,20 @@ impl Game {
             COMPILE_REQUESTED.swap(false, Ordering::SeqCst),
             SCRIPT_RELOAD_REQUESTED.swap(false, Ordering::SeqCst),
         )
+    }
+
+    /// Ingests settled watcher changes (when `watch_enabled` is `true`) and script-requested
+    /// compile/reload flags into `accumulator` without discarding previously pending generations.
+    pub fn ingest_pending_changes(
+        &mut self,
+        watch_enabled: bool,
+        accumulator: &mut PendingChangeAccumulator,
+    ) {
+        let (compile_req, reload_req) = self.take_pending_compile_request();
+        accumulator.record_requests(compile_req, reload_req);
+        if watch_enabled && let Some(changes) = self.poll_watcher_changes() {
+            accumulator.record_changes(&changes);
+        }
     }
 
     /// Refreshes the native asset table, rescans the project's script graph, builds the
