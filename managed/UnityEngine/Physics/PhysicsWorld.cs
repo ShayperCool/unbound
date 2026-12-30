@@ -1971,31 +1971,27 @@ namespace Unbound.Runtime
                         (CollisionPairFlags)p.Flags, (CollisionPairEventFlags)p.Events, p.ImpulseSum);
                 }
                 var safety = Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Create();
+                bool prevStepping = s_Stepping;
                 try
                 {
                     var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headerCount, ref safety);
                     if (s_PairOrder.Count > 0)
                     {
                         var triggerSnapshot = CheckoutPairSnapshot();
-                        try { Dispatch(triggerSnapshot, triggers: true); }
+                        try { DispatchTriggers(triggerSnapshot); }
                         finally { ReturnPairSnapshot(triggerSnapshot); }
                     }
-                    var deliveries = PrepareCollisionMessages();
+                    var deliveries = PrepareCollisionMessages(bufferDeliveries: true);
                     s_Stepping = true;
                     Physics.SendContactEvent(SceneOf(s_Space), view);
-                    for (int i = 0; i < deliveries.Count; i++)
-                    {
-                        if (!Physics.s_InvokeCollisionCallbacks) continue;
-                        var delivery = deliveries[i];
-                        DeliverBufferedCollision(delivery.Receiver, delivery.Phase, delivery.BufferIndex);
-                    }
+                    DeliverPreparedCollisions(deliveries);
                 }
                 finally
                 {
                     s_ContactDeliveries.Clear();
                     s_BufferedCollisions.Clear();
                     s_BufferedContacts.Clear();
-                    s_Stepping = false;
+                    s_Stepping = prevStepping;
                     Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Release(safety);
                 }
             }
@@ -2266,59 +2262,16 @@ namespace Unbound.Runtime
             }
         }
 
-        static void DeliverCollision(GameObject receiver, Phase phase, Collision collision, bool sourceReusable)
+        static void DeliverPreparedCollisions(List<ContactDelivery> deliveries)
         {
-            int slot = (int)phase;
-            if (!CollectReceivers(receiver, slot, out var firstTarget, out var firstCall, out var batch))
-                return;
-            var name = s_CollisionMessages[slot];
-            if (batch == null)
+            for (int i = 0; i < deliveries.Count; i++)
             {
-                InvokeCollisionReceiver(firstTarget, firstCall, name, collision, sourceReusable);
-                return;
+                if (s_Space.Released || s_Space.Orphaned) break;
+                if (!Physics.s_InvokeCollisionCallbacks) continue;
+                var delivery = deliveries[i];
+                if (delivery.Receiver.m_Destroyed || !delivery.Receiver.activeInHierarchy) continue;
+                DeliverBufferedCollision(delivery.Receiver, delivery.Phase, delivery.BufferIndex);
             }
-            try
-            {
-                for (int i = 0; i < batch.Count; i++)
-                {
-                    var item = batch[i];
-                    if (item.Target.m_Destroyed) continue;
-                    InvokeCollisionReceiver(item.Target, item.Call, name, collision, sourceReusable);
-                }
-            }
-            finally
-            {
-                batch.Clear();
-                s_DeliverBatchPool.Push(batch);
-            }
-        }
-
-        static void InvokeCollisionReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, Collision collision, bool sourceReusable)
-        {
-            Collision arg;
-            bool passedShared = false;
-            if (Physics.s_ReuseCollisionCallbacks)
-            {
-                if (!ReferenceEquals(collision, s_ReusedCollision))
-                    s_ReusedCollision.CopyFrom(collision, copyContacts: true);
-                arg = s_ReusedCollision;
-                passedShared = true;
-            }
-            else if (sourceReusable || ReferenceEquals(collision, s_ReusedCollision))
-            {
-                var retained = new Collision();
-                retained.CopyFrom(collision, exactContactCopy: true);
-                arg = retained;
-            }
-            else
-            {
-                arg = collision;
-            }
-            InvokePhysicsReceiver(mb, call, name, arg);
-            // If the callback itself turned reuse off after receiving the shared instance, detach
-            // the singleton so subsequent callbacks cannot overwrite what this callback received.
-            if (passedShared && !Physics.s_ReuseCollisionCallbacks)
-                s_ReusedCollision = new Collision();
         }
 
         static void PopulateCollisionFromBuffer(Collision target, in BufferedCollision buffered, bool exactContactCopy)
@@ -2421,7 +2374,7 @@ namespace Unbound.Runtime
             return index;
         }
 
-        static List<ContactDelivery> PrepareCollisionMessages()
+        static List<ContactDelivery> PrepareCollisionMessages(bool bufferDeliveries)
         {
             var deliveries = s_ContactDeliveries;
             deliveries.Clear();
@@ -2429,14 +2382,17 @@ namespace Unbound.Runtime
             s_BufferedContacts.Clear();
             if (s_PairOrder.Count == 0) return deliveries;
             var pairs = CheckoutPairSnapshot();
-            int expectedCollisions = pairs.Count <= (1 << 28) ? pairs.Count * 2 : pairs.Count;
-            if (s_BufferedCollisions.Capacity < expectedCollisions)
-                s_BufferedCollisions.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
-            if (deliveries.Capacity < expectedCollisions)
-                deliveries.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
-            int expectedContacts = pairs.Count <= (1 << 27) ? pairs.Count * 4 : pairs.Count;
-            if (s_BufferedContacts.Capacity < expectedContacts)
-                s_BufferedContacts.EnsureCapacity(GrowContactEventCapacity(256, expectedContacts));
+            if (bufferDeliveries)
+            {
+                int expectedCollisions = pairs.Count <= (1 << 28) ? pairs.Count * 2 : pairs.Count;
+                if (s_BufferedCollisions.Capacity < expectedCollisions)
+                    s_BufferedCollisions.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
+                if (deliveries.Capacity < expectedCollisions)
+                    deliveries.EnsureCapacity(GrowContactEventCapacity(64, expectedCollisions));
+                int expectedContacts = pairs.Count <= (1 << 27) ? pairs.Count * 4 : pairs.Count;
+                if (s_BufferedContacts.Capacity < expectedContacts)
+                    s_BufferedContacts.EnsureCapacity(GrowContactEventCapacity(256, expectedContacts));
+            }
             bool anyRemoved = false;
             try
             {
@@ -2453,11 +2409,11 @@ namespace Unbound.Runtime
                     slot.ExitPending = false;
                     if (!enter && !stay && !exit) continue;
                     var pair = slot;
-                    if (enter) Prepare(in pair, Phase.Enter);
-                    if (stay) Prepare(in pair, Phase.Stay);
+                    if (enter && bufferDeliveries) Prepare(in pair, Phase.Enter);
+                    if (stay && bufferDeliveries) Prepare(in pair, Phase.Stay);
                     if (exit)
                     {
-                        Prepare(in pair, Phase.Exit);
+                        if (bufferDeliveries) Prepare(in pair, Phase.Exit);
                         ref var after = ref s_Space.PairSlots[idx];
                         if (after.Touching == 0 && !after.EnterPending)
                             anyRemoved |= RemoveExitedPair(idx);
@@ -2937,18 +2893,26 @@ namespace Unbound.Runtime
         static void Dispatch()
         {
             if (s_PairOrder.Count == 0) return;
-            var pairs = CheckoutPairSnapshot();
-            try
+            // Native reports trigger phases before collision phases. A flags conversion
+            // can end one kind and start the other for the same two colliders in one step.
+            var triggerSnapshot = CheckoutPairSnapshot();
+            try { DispatchTriggers(triggerSnapshot); }
+            finally { ReturnPairSnapshot(triggerSnapshot); }
+            if (s_Space.Released || s_Space.Orphaned || s_PairOrder.Count == 0) return;
+            // Snapshot collision contacts before invoking any collision callback so that a
+            // callback disabling/destroying/rebuilding a collider cannot wipe contacts for
+            // the opposite side or subsequent pairs in the same physics step.
+            var deliveries = PrepareCollisionMessages(bufferDeliveries: Physics.s_InvokeCollisionCallbacks);
+            try { DeliverPreparedCollisions(deliveries); }
+            finally
             {
-                // Native reports trigger phases before collision phases. A flags conversion
-                // can end one kind and start the other for the same two colliders in one step.
-                Dispatch(pairs, triggers: true);
-                Dispatch(pairs, triggers: false);
+                s_ContactDeliveries.Clear();
+                s_BufferedCollisions.Clear();
+                s_BufferedContacts.Clear();
             }
-            finally { ReturnPairSnapshot(pairs); }
         }
 
-        static void Dispatch(List<int> pairs, bool triggers)
+        static void DispatchTriggers(List<int> pairs)
         {
             bool anyRemoved = false;
             try
@@ -2958,23 +2922,21 @@ namespace Unbound.Runtime
                     if (s_Space.Released || s_Space.Orphaned) break;
                     int idx = pairs[i];
                     ref var slot = ref s_Space.PairSlots[idx];
-                    if (slot.IsTrigger != triggers) continue;
+                    if (!slot.IsTrigger) continue;
                     bool enter = slot.EnterPending, exit = slot.ExitPending;
                     // Unity sends trigger Stay for every overlapping simulation, including Enter
                     // and sleeping pairs. Snapshot before callbacks: disabling a collider during
                     // Enter does not retract this simulation's already recorded Stay.
-                    bool stay = !exit && slot.Touching > 0 && (slot.IsTrigger || (!enter &&
-                        (IsAwake(slot.A) || IsAwake(slot.B) ||
-                         (!IsDynamic(slot.A) && !IsDynamic(slot.B) && slot.ContactStayReported))));
+                    bool stay = !exit && slot.Touching > 0;
                     slot.EnterPending = false;
                     slot.ExitPending = false;
                     if (!enter && !stay && !exit) continue;
                     var pair = slot;
-                    if (enter) Send(in pair, Phase.Enter);
-                    if (stay && !s_Space.Released && !s_Space.Orphaned) Send(in pair, Phase.Stay);
+                    if (enter) SendTrigger(in pair, Phase.Enter);
+                    if (stay && !s_Space.Released && !s_Space.Orphaned) SendTrigger(in pair, Phase.Stay);
                     if (exit)
                     {
-                        if (!s_Space.Released && !s_Space.Orphaned) Send(in pair, Phase.Exit);
+                        if (!s_Space.Released && !s_Space.Orphaned) SendTrigger(in pair, Phase.Exit);
                         ref var after = ref s_Space.PairSlots[idx];
                         if (after.Touching == 0 && !after.EnterPending)
                             anyRemoved |= RemoveExitedPair(idx);
@@ -2987,52 +2949,38 @@ namespace Unbound.Runtime
             }
         }
 
-        static void Send(in Pair pair, Phase phase)
+        static void SendTrigger(in Pair pair, Phase phase)
         {
-            if (!pair.IsTrigger && !Physics.s_InvokeCollisionCallbacks) return;
-            SendSide(in pair, pair.A, pair.B, phase, flip: false);
-            SendSide(in pair, pair.B, pair.A, phase, flip: true);
+            SendTriggerSide(pair.A, pair.B, phase);
+            SendTriggerSide(pair.B, pair.A, phase);
         }
 
-        /// <summary>The messages <paramref name="self"/>'s objects get about <paramref name="other"/>:
+        /// <summary>The trigger messages <paramref name="self"/>'s objects get about <paramref name="other"/>:
         /// its own GameObject's scripts and its rigidbody's, when that is another GameObject.</summary>
-        static void SendSide(in Pair pair, Collider self, Collider other, Phase phase, bool flip)
+        static void SendTriggerSide(Collider self, Collider other, Phase phase)
         {
             if (self.m_Destroyed && phase != Phase.Exit) return;
             var go = self.m_GameObject;
             if (go == null || go.m_Destroyed || !go.activeInHierarchy) return;
             var body = self.AttachedBody;
             var bodyGo = body != null && !body.m_Destroyed ? body.m_GameObject : null;
-            if (pair.IsTrigger)
-            {
-                DeliverTrigger(go, phase, other);
-                if (bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy) DeliverTrigger(bodyGo, phase, other);
-            }
-            else
-            {
-                bool ownReceiver = ReceivesColliderMessages(self) && HasCollisionPhaseReceiver(go, phase);
-                bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && HasCollisionPhaseReceiver(bodyGo, phase);
-                if (!ownReceiver && !bodyReceiver) return;
-                bool reusable = Physics.s_ReuseCollisionCallbacks;
-                var collision = MakeCollision(in pair, self, other, phase, flip);
-                if (ownReceiver) DeliverCollision(go, phase, collision, reusable);
-                if (bodyReceiver && Physics.s_InvokeCollisionCallbacks && !bodyGo.m_Destroyed && bodyGo.activeInHierarchy)
-                    DeliverCollision(bodyGo, phase, collision, reusable);
-            }
+            DeliverTrigger(go, phase, other);
+            if (bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy) DeliverTrigger(bodyGo, phase, other);
         }
 
         static Collision MakeCollision(in Pair pair, Collider self, Collider other, Phase phase, bool flip)
         {
-            bool reuse = Physics.s_ReuseCollisionCallbacks;
-            Collision collision = reuse ? s_ReusedCollision : new Collision();
-            collision.m_Collider = other;
-            collision.m_Body = other.AttachedBody;
-            collision.m_Self = self;
-            collision.m_RelativeVelocity = phase == Phase.Enter
-                ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
-                : PreStepVelocity(other) - PreStepVelocity(self);
-            collision.m_Impulse = Vector3.zero;
-            collision.m_ContactCount = 0;
+            var collision = new Collision
+            {
+                m_Collider = other,
+                m_Body = other.AttachedBody,
+                m_Self = self,
+                m_RelativeVelocity = phase == Phase.Enter
+                    ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
+                    : PreStepVelocity(other) - PreStepVelocity(self),
+                m_Impulse = Vector3.zero,
+                m_ContactCount = 0,
+            };
             if (phase == Phase.Exit) return collision;
             var points = s_CollisionPoints;
             points.Clear();
@@ -3040,8 +2988,7 @@ namespace Unbound.Runtime
             int pointCount = points.Count;
             if (pointCount > 0)
             {
-                if (reuse) collision.EnsureContactCapacity(pointCount);
-                else collision.m_Contacts = new ContactPoint[pointCount];
+                collision.m_Contacts = new ContactPoint[pointCount];
                 points.CopyTo(collision.m_Contacts);
                 collision.m_ContactCount = pointCount;
                 for (int i = 0; i < pointCount; i++) collision.m_Impulse += points[i].m_Impulse;

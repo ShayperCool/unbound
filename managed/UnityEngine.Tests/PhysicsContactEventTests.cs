@@ -299,5 +299,171 @@ namespace UnityEngine.Tests
             Assert.True(Physics.CapsuleCast(a,a+Vector3.up*.8f,.25f,Vector3.right,out var hit,30));
             Assert.Same(c,hit.collider);Assert.InRange(hit.point.y,-.200001f,-.199999f);
         }
+
+        sealed class DisableOwnColliderOnEnter : MonoBehaviour
+        {
+            internal Collider OwnCollider;
+            internal bool DisableOnEnter;
+            internal int EnterCount;
+            internal int MinContacts = int.MaxValue;
+            internal float FirstNormalLength;
+
+            void OnCollisionEnter(Collision c)
+            {
+                EnterCount++;
+                MinContacts = Math.Min(MinContacts, c.contactCount);
+                // Indexing c.contacts[0] must never throw IndexOutOfRangeException on OnCollisionEnter.
+                FirstNormalLength = c.contacts[0].normal.magnitude;
+                if (DisableOnEnter && OwnCollider != null)
+                    OwnCollider.enabled = false;
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void OnCollisionEnter_SideDisablingOwnCollider_PreservesContactsForOppositeSideAndOtherPairs(bool reuseCallbacks)
+        {
+            bool prevReuse = Physics.reuseCollisionCallbacks;
+            Physics.reuseCollisionCallbacks = reuseCallbacks;
+            try
+            {
+                // Center dynamic box simultaneously contacts left and right static walls in one step.
+                // Whichever side fires first disables its own collider; the opposite side and the
+                // other wall must still receive buffered contacts (contactCount > 0, valid contacts[0]).
+                var center = Box("disableCenter", Vector3.zero, dynamic: true);
+                center.providesContacts = false;
+                var centerRec = center.gameObject.AddComponent<DisableOwnColliderOnEnter>();
+                centerRec.OwnCollider = center;
+                centerRec.DisableOnEnter = true;
+
+                var wallL = Box("disableWallL", Vector3.left * 0.8f, dynamic: false);
+                wallL.providesContacts = false;
+                var wallLRec = wallL.gameObject.AddComponent<DisableOwnColliderOnEnter>();
+                wallLRec.OwnCollider = wallL;
+                wallLRec.DisableOnEnter = true;
+
+                var wallR = Box("disableWallR", Vector3.right * 0.8f, dynamic: false);
+                wallR.providesContacts = false;
+                var wallRRec = wallR.gameObject.AddComponent<DisableOwnColliderOnEnter>();
+                wallRRec.OwnCollider = wallR;
+                wallRRec.DisableOnEnter = true;
+
+                Physics.Simulate(0.02f);
+
+                Assert.True(centerRec.EnterCount >= 1);
+                Assert.Equal(1, wallLRec.EnterCount);
+                Assert.Equal(1, wallRRec.EnterCount);
+                Assert.True(centerRec.MinContacts > 0, $"center received {centerRec.MinContacts} contacts");
+                Assert.True(wallLRec.MinContacts > 0, $"wallL received {wallLRec.MinContacts} contacts");
+                Assert.True(wallRRec.MinContacts > 0, $"wallR received {wallRRec.MinContacts} contacts");
+                Assert.InRange(centerRec.FirstNormalLength, 0.99f, 1.01f);
+                Assert.InRange(wallLRec.FirstNormalLength, 0.99f, 1.01f);
+                Assert.InRange(wallRRec.FirstNormalLength, 0.99f, 1.01f);
+            }
+            finally
+            {
+                Physics.reuseCollisionCallbacks = prevReuse;
+            }
+        }
+
+        sealed class MutateAndRecordOnEnter : MonoBehaviour
+        {
+            internal bool DestroySelfOnEnter;
+            internal bool DeactivateSelfOnEnter;
+            internal int EnterCount;
+            internal int ExitCount;
+            internal int MinEnterContacts = int.MaxValue;
+            internal int LastExitContacts = -1;
+            internal float FirstNormalLength;
+
+            void OnCollisionEnter(Collision c)
+            {
+                EnterCount++;
+                if (c.contactCount < MinEnterContacts) MinEnterContacts = c.contactCount;
+                if (c.contactCount > 0) FirstNormalLength = c.contacts[0].normal.magnitude;
+                if (DestroySelfOnEnter) Object.DestroyImmediate(gameObject);
+                else if (DeactivateSelfOnEnter) gameObject.SetActive(false);
+            }
+
+            void OnCollisionExit(Collision c)
+            {
+                ExitCount++;
+                LastExitContacts = c.contactCount;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OnCollisionEnter_SideDestroyingOrDeactivatingGameObject_PreservesOppositeContactsAndExitControl(bool reuseCallbacks)
+        {
+            bool prevReuse = Physics.reuseCollisionCallbacks;
+            Physics.reuseCollisionCallbacks = reuseCallbacks;
+            try
+            {
+                // Pair 1: dynamic body A destroys its own GameObject in OnCollisionEnter;
+                // opposite side B must still receive buffered contacts with valid normal.
+                var colA = Box("destroySelfA", Vector3.zero, dynamic: true);
+                colA.providesContacts = false;
+                var recA = colA.gameObject.AddComponent<MutateAndRecordOnEnter>();
+                recA.DestroySelfOnEnter = true;
+
+                var colB = Box("survivingB", new Vector3(0.5f, 0f, 0f), dynamic: false);
+                colB.providesContacts = false;
+                var recB = colB.gameObject.AddComponent<MutateAndRecordOnEnter>();
+
+                // Pair 2: dynamic body C deactivates its own GameObject in OnCollisionEnter;
+                // opposite side D must still receive buffered contacts.
+                var colC = Box("deactivateSelfC", new Vector3(10f, 0f, 0f), dynamic: true);
+                colC.providesContacts = false;
+                var recC = colC.gameObject.AddComponent<MutateAndRecordOnEnter>();
+                recC.DeactivateSelfOnEnter = true;
+
+                var colD = Box("survivingD", new Vector3(10.5f, 0f, 0f), dynamic: false);
+                colD.providesContacts = false;
+                var recD = colD.gameObject.AddComponent<MutateAndRecordOnEnter>();
+
+                // Pair 3 (control): normal pair enters on step 1, separates on step 2,
+                // verifying OnCollisionExit still delivers 0 contacts.
+                var colE = Box("controlE", new Vector3(20f, 0f, 0f), dynamic: true);
+                colE.providesContacts = false;
+                var recE = colE.gameObject.AddComponent<MutateAndRecordOnEnter>();
+
+                var colF = Box("controlF", new Vector3(20.5f, 0f, 0f), dynamic: false);
+                colF.providesContacts = false;
+                var recF = colF.gameObject.AddComponent<MutateAndRecordOnEnter>();
+
+                Physics.Simulate(0.02f);
+
+                Assert.Equal(1, recA.EnterCount);
+                Assert.Equal(1, recB.EnterCount);
+                Assert.True(recB.MinEnterContacts > 0, $"survivingB received {recB.MinEnterContacts} contacts");
+                Assert.InRange(recB.FirstNormalLength, 0.99f, 1.01f);
+
+                Assert.Equal(1, recC.EnterCount);
+                Assert.Equal(1, recD.EnterCount);
+                Assert.True(recD.MinEnterContacts > 0, $"survivingD received {recD.MinEnterContacts} contacts");
+                Assert.InRange(recD.FirstNormalLength, 0.99f, 1.01f);
+
+                Assert.Equal(1, recE.EnterCount);
+                Assert.Equal(1, recF.EnterCount);
+                Assert.True(recE.MinEnterContacts > 0);
+
+                // Separate control pair and confirm OnCollisionExit receives 0 contacts.
+                colE.transform.position = new Vector3(25f, 0f, 0f);
+                Physics.SyncTransforms();
+                Physics.Simulate(0.02f);
+
+                Assert.Equal(1, recE.ExitCount);
+                Assert.Equal(0, recE.LastExitContacts);
+                Assert.Equal(1, recF.ExitCount);
+                Assert.Equal(0, recF.LastExitContacts);
+            }
+            finally
+            {
+                Physics.reuseCollisionCallbacks = prevReuse;
+            }
+        }
     }
 }

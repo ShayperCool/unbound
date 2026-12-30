@@ -1347,15 +1347,6 @@ uint32_t find_contact_slot( const World* world, PxShape* first, PxShape* second 
 	return UINT32_MAX;
 }
 
-void erase_contact_slot( World* world, PxShape* first, PxShape* second )
-{
-	const uint32_t idx = find_contact_slot( world, first, second );
-	if ( idx != UINT32_MAX )
-	{
-		world->contactPairSlots[idx].dataCount = 0;
-	}
-}
-
 void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t dataStart, uint32_t dataCount )
 {
 	ShapeInfo* ia = info( first );
@@ -1468,22 +1459,17 @@ void Events::onContact( const PxContactPairHeader& header, const PxContactPair* 
 				world->lists[4].push_back( { packedA, packedB } );
 			}
 		}
-		PxShape* first = a < b ? a : b;
-		PxShape* second = a < b ? b : a;
-		if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST )
-		{
-			erase_contact_slot( world, first, second );
-			continue;
-		}
-		if ( pair.contactCount == 0 )
-		{
-			continue;
-		}
+		// Keep extracted contacts for the rest of this step even when TOUCH_LOST also arrives
+		// in the same step (e.g. high-speed bounce or brief touch). ua3_world_step clears
+		// contactPairSlots and contactPool at the start of every step and OnCollisionExit
+		// never reads contactPool, so retaining n > 0 contacts lets OnCollisionEnter receive
+		// its actual contact points rather than an empty contact array.
 		if ( n == 0 )
 		{
-			erase_contact_slot( world, first, second );
 			continue;
 		}
+		PxShape* first = a < b ? a : b;
+		PxShape* second = a < b ? b : a;
 		const uint32_t dataStart = static_cast<uint32_t>( world->contactPool.size() );
 		world->contactPool.resize( dataStart + n );
 		ua3_contact* dst = world->contactPool.data() + dataStart;
