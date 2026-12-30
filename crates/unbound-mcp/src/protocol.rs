@@ -10,9 +10,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashMap,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, Sender, SyncSender},
     },
     time::{Duration, Instant},
@@ -188,16 +189,213 @@ impl ToolOutput {
     }
 }
 
+pub const DEFAULT_SESSION_ID: &str = "default";
+
+/// Atomic lifecycle state of a queued main-thread [`McpCommand`].
+///
+/// Every command starts in [`CommandState::Pending`]. Exactly one transition out of `Pending`
+/// can ever succeed:
+/// - Main-thread consumer claims execution before the deadline: `Pending -> Claimed`
+/// - Client cancellation notification or session close: `Pending -> Cancelled`
+/// - Request timeout or consumer observing a passed deadline: `Pending -> Expired`
+///
+/// Once a command transitions to `Claimed`, execution is in-flight and is never retroactively
+/// rolled back or relabeled as cancelled/expired.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandState {
+    Pending = 0,
+    Claimed = 1,
+    Cancelled = 2,
+    Expired = 3,
+}
+
+impl CommandState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Pending,
+            1 => Self::Claimed,
+            2 => Self::Cancelled,
+            3 => Self::Expired,
+            _ => Self::Expired,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Claimed => "claimed",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// Shared atomic cancellation and deadline state for a queued [`McpCommand`].
+#[derive(Debug)]
+pub struct CommandControl {
+    session_id: String,
+    request_id: Value,
+    deadline: Instant,
+    state: AtomicU8,
+}
+
+impl CommandControl {
+    pub fn new(session_id: impl Into<String>, request_id: Value, deadline: Instant) -> Self {
+        Self {
+            session_id: session_id.into(),
+            request_id,
+            deadline,
+            state: AtomicU8::new(CommandState::Pending as u8),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn request_id(&self) -> &Value {
+        &self.request_id
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub fn state(&self) -> CommandState {
+        CommandState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Atomically claims this command for execution (`Pending -> Claimed`), failing with
+    /// `Err(CommandState::Expired)` if the deadline has already passed or `Err(actual)` if the
+    /// command was already cancelled, expired, or claimed.
+    pub fn try_claim(&self) -> Result<(), CommandState> {
+        self.try_claim_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::try_claim`] using an explicit timestamp.
+    pub fn try_claim_at(&self, now: Instant) -> Result<(), CommandState> {
+        if now >= self.deadline {
+            return match self.state.compare_exchange(
+                CommandState::Pending as u8,
+                CommandState::Expired as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => Err(CommandState::Expired),
+                Err(actual) => Err(CommandState::from_u8(actual)),
+            };
+        }
+        match self.state.compare_exchange(
+            CommandState::Pending as u8,
+            CommandState::Claimed as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(actual) => Err(CommandState::from_u8(actual)),
+        }
+    }
+
+    /// Atomically cancels this command (`Pending -> Cancelled`). Returns `Err(actual)` if it was
+    /// already claimed (in-flight), cancelled, or expired.
+    pub fn try_cancel(&self) -> Result<(), CommandState> {
+        match self.state.compare_exchange(
+            CommandState::Pending as u8,
+            CommandState::Cancelled as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(actual) => Err(CommandState::from_u8(actual)),
+        }
+    }
+
+    /// Atomically expires this command (`Pending -> Expired`). Returns `Err(actual)` if it was
+    /// already claimed (in-flight), cancelled, or expired.
+    pub fn try_expire(&self) -> Result<(), CommandState> {
+        match self.state.compare_exchange(
+            CommandState::Pending as u8,
+            CommandState::Expired as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(actual) => Err(CommandState::from_u8(actual)),
+        }
+    }
+}
+
+/// Outcome of a cancellation request or session close sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CancelResult {
+    /// Commands atomically transitioned `Pending -> Cancelled` before execution started.
+    pub cancelled: usize,
+    /// Matching commands that had already transitioned to `Claimed` (in-flight) and were NOT
+    /// retroactively rolled back.
+    pub already_claimed: usize,
+}
+
 pub struct McpCommand {
     pub tool: String,
     pub arguments: Value,
     pub reply: SyncSender<ToolOutput>,
+    pub control: Arc<CommandControl>,
 }
 
 impl McpCommand {
+    pub fn session_id(&self) -> &str {
+        self.control.session_id()
+    }
+
+    pub fn request_id(&self) -> &Value {
+        self.control.request_id()
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.control.deadline()
+    }
+
+    pub fn state(&self) -> CommandState {
+        self.control.state()
+    }
+
+    /// Atomically claims this command (`Pending -> Claimed`) before invoking any handler.
+    pub fn try_claim(&self) -> Result<(), CommandState> {
+        self.control.try_claim()
+    }
+
+    /// Deterministic variant of [`Self::try_claim`] using an explicit timestamp.
+    pub fn try_claim_at(&self, now: Instant) -> Result<(), CommandState> {
+        self.control.try_claim_at(now)
+    }
+
     pub fn send_result(self, output: ToolOutput) {
         let _ = self.reply.send(output);
     }
+}
+
+struct ActiveCommandEntry {
+    seq: u64,
+    tool: String,
+    control: Arc<CommandControl>,
+    reply: SyncSender<ToolOutput>,
+}
+
+struct ActiveCommandGuard<'a> {
+    router: &'a Router,
+    key: (String, String),
+    seq: u64,
+}
+
+impl Drop for ActiveCommandGuard<'_> {
+    fn drop(&mut self) {
+        self.router.unregister_active_command(&self.key, self.seq);
+    }
+}
+
+fn canonical_request_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
 }
 
 pub struct Router {
@@ -207,6 +405,8 @@ pub struct Router {
     initialize_seen: AtomicBool,
     initialized: AtomicBool,
     cancelled_notifications: AtomicU64,
+    next_command_seq: AtomicU64,
+    active_commands: Mutex<HashMap<(String, String), Vec<ActiveCommandEntry>>>,
 }
 
 impl Router {
@@ -226,7 +426,144 @@ impl Router {
             initialize_seen: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             cancelled_notifications: AtomicU64::new(0),
+            next_command_seq: AtomicU64::new(1),
+            active_commands: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn register_active_command(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        tool: &str,
+        control: Arc<CommandControl>,
+        reply: SyncSender<ToolOutput>,
+    ) -> ActiveCommandGuard<'_> {
+        let seq = self.next_command_seq.fetch_add(1, Ordering::Relaxed);
+        let key = (session_id.to_string(), canonical_request_id_key(request_id));
+        let mut active = self
+            .active_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active
+            .entry(key.clone())
+            .or_default()
+            .push(ActiveCommandEntry {
+                seq,
+                tool: tool.to_string(),
+                control,
+                reply,
+            });
+        ActiveCommandGuard {
+            router: self,
+            key,
+            seq,
+        }
+    }
+
+    fn unregister_active_command(&self, key: &(String, String), seq: u64) {
+        let mut active = self
+            .active_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = active.get_mut(key) {
+            entries.retain(|entry| entry.seq != seq);
+            if entries.is_empty() {
+                active.remove(key);
+            }
+        }
+    }
+
+    /// Attempts to cancel all pending commands matching `(session_id, request_id)`.
+    ///
+    /// Commands still `Pending` are atomically transitioned to `Cancelled` and their blocked
+    /// callers are immediately woken with a structured cancellation error. Commands already
+    /// `Claimed` (in-flight) are left undisturbed and counted in `already_claimed`.
+    pub fn cancel_request(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        reason: Option<&str>,
+    ) -> CancelResult {
+        let key = (session_id.to_string(), canonical_request_id_key(request_id));
+        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
+            let active = self
+                .active_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active
+                .get(&key)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.cancel_entries(candidates, reason)
+    }
+
+    /// Cancels every still-`Pending` command belonging to `session_id` (e.g. when an HTTP session
+    /// is closed via `DELETE /mcp` or a stdio transport reaches EOF).
+    pub fn close_session(&self, session_id: &str) -> CancelResult {
+        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
+            let active = self
+                .active_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active
+                .iter()
+                .filter(|((sid, _), _)| sid == session_id)
+                .flat_map(|(_, entries)| {
+                    entries
+                        .iter()
+                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                })
+                .collect()
+        };
+        self.cancel_entries(candidates, Some("MCP session closed"))
+    }
+
+    /// Cancels every still-`Pending` command across all sessions (used on server shutdown).
+    pub fn cancel_all_pending(&self, reason: &str) -> CancelResult {
+        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
+            let active = self
+                .active_commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active
+                .values()
+                .flat_map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                })
+                .collect()
+        };
+        self.cancel_entries(candidates, Some(reason))
+    }
+
+    fn cancel_entries(
+        &self,
+        candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)>,
+        reason: Option<&str>,
+    ) -> CancelResult {
+        let mut outcome = CancelResult::default();
+        let phase = self.shared.phase();
+        for (tool, control, reply) in candidates {
+            match control.try_cancel() {
+                Ok(()) => {
+                    outcome.cancelled += 1;
+                    let _ = reply.try_send(cancelled_tool_output(&tool, phase, reason));
+                }
+                Err(CommandState::Claimed) => {
+                    outcome.already_claimed += 1;
+                }
+                Err(CommandState::Cancelled | CommandState::Expired | CommandState::Pending) => {}
+            }
+        }
+        outcome
     }
 
     pub fn tools_mode(&self) -> McpToolsMode {
@@ -252,10 +589,17 @@ impl Router {
         self.cancelled_notifications.load(Ordering::Relaxed)
     }
 
-    /// Parses and dispatches a JSON-RPC 2.0 payload (single object or batch array).
+    /// Parses and dispatches a JSON-RPC 2.0 payload (single object or batch array) under the
+    /// default session ID.
     ///
     /// Returns `None` when every message in the payload is a notification.
     pub fn handle_message(&self, raw: &str) -> Option<String> {
+        self.handle_message_for_session(DEFAULT_SESSION_ID, raw)
+    }
+
+    /// Parses and dispatches a JSON-RPC 2.0 payload scoped to `session_id` so cancellation
+    /// notifications and session close only affect requests belonging to that session.
+    pub fn handle_message_for_session(&self, session_id: &str, raw: &str) -> Option<String> {
         let value = match serde_json::from_str::<Value>(raw) {
             Ok(v) => v,
             Err(err) => {
@@ -268,11 +612,15 @@ impl Router {
                 return serde_json::to_string(&resp).ok();
             }
         };
-        let response = self.handle_value(value)?;
+        let response = self.handle_value_for_session(session_id, value)?;
         serde_json::to_string(&response).ok()
     }
 
     pub fn handle_value(&self, value: Value) -> Option<Value> {
+        self.handle_value_for_session(DEFAULT_SESSION_ID, value)
+    }
+
+    pub fn handle_value_for_session(&self, session_id: &str, value: Value) -> Option<Value> {
         match value {
             Value::Array(items) => {
                 if items.is_empty() {
@@ -286,7 +634,7 @@ impl Router {
                 }
                 let mut responses = Vec::new();
                 for item in items {
-                    if let Some(resp) = self.handle_single_value(item)
+                    if let Some(resp) = self.handle_single_value_for_session(session_id, item)
                         && let Ok(val) = serde_json::to_value(resp)
                     {
                         responses.push(val);
@@ -299,12 +647,16 @@ impl Router {
                 }
             }
             other => self
-                .handle_single_value(other)
+                .handle_single_value_for_session(session_id, other)
                 .and_then(|resp| serde_json::to_value(resp).ok()),
         }
     }
 
-    fn handle_single_value(&self, value: Value) -> Option<JsonRpcResponse> {
+    fn handle_single_value_for_session(
+        &self,
+        session_id: &str,
+        value: Value,
+    ) -> Option<JsonRpcResponse> {
         let has_id_member = value.as_object().is_some_and(|obj| obj.contains_key("id"));
         let fallback_id = value.get("id").cloned().unwrap_or(Value::Null);
         let mut req = match serde_json::from_value::<JsonRpcRequest>(value) {
@@ -323,10 +675,18 @@ impl Router {
         if has_id_member && req.id.is_none() {
             req.id = Some(Value::Null);
         }
-        self.handle_request(req)
+        self.handle_request_for_session(session_id, req)
     }
 
     pub fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        self.handle_request_for_session(DEFAULT_SESSION_ID, req)
+    }
+
+    pub fn handle_request_for_session(
+        &self,
+        session_id: &str,
+        req: JsonRpcRequest,
+    ) -> Option<JsonRpcResponse> {
         if req.jsonrpc != "2.0" {
             return Some(JsonRpcResponse::err(
                 req.id.unwrap_or(Value::Null),
@@ -339,14 +699,14 @@ impl Router {
         // JSON-RPC 2.0 notifications omit `id`: dispatch their side effects before requiring
         // `id`, and return `None` so no JSON-RPC response body is emitted (HTTP returns 202).
         let Some(id) = req.id else {
-            self.handle_notification(&req.method, req.params);
+            self.handle_notification(session_id, &req.method, req.params);
             return None;
         };
 
         match req.method.as_str() {
             "initialize" => Some(self.handle_initialize(id, req.params)),
             "notifications/initialized" => {
-                self.handle_notification("notifications/initialized", req.params);
+                self.handle_notification(session_id, "notifications/initialized", req.params);
                 Some(JsonRpcResponse::ok(id, json!({})))
             }
             "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
@@ -354,9 +714,9 @@ impl Router {
                 id,
                 json!({ "tools": tools_for_mode(self.tools_mode) }),
             )),
-            "tools/call" => Some(self.handle_tools_call(id, req.params)),
+            "tools/call" => Some(self.handle_tools_call(session_id, id, req.params)),
             "resources/list" => Some(self.handle_resources_list(id)),
-            "resources/read" => Some(self.handle_resources_read(id, req.params)),
+            "resources/read" => Some(self.handle_resources_read(session_id, id, req.params)),
             other => Some(JsonRpcResponse::err(
                 id,
                 METHOD_NOT_FOUND,
@@ -366,7 +726,7 @@ impl Router {
         }
     }
 
-    fn handle_notification(&self, method: &str, params: Option<Value>) {
+    fn handle_notification(&self, session_id: &str, method: &str, params: Option<Value>) {
         match method {
             "notifications/initialized" => {
                 self.initialized.store(true, Ordering::Release);
@@ -379,11 +739,23 @@ impl Router {
                     .and_then(|p| p.get("reason"))
                     .and_then(Value::as_str);
                 self.cancelled_notifications.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    ?request_id,
-                    ?reason,
-                    "MCP client sent notifications/cancelled"
-                );
+                if let Some(req_id) = request_id {
+                    let outcome = self.cancel_request(session_id, req_id, reason);
+                    tracing::debug!(
+                        session_id,
+                        ?request_id,
+                        ?reason,
+                        cancelled = outcome.cancelled,
+                        already_claimed = outcome.already_claimed,
+                        "MCP client sent notifications/cancelled"
+                    );
+                } else {
+                    tracing::debug!(
+                        session_id,
+                        ?reason,
+                        "MCP client sent notifications/cancelled without requestId"
+                    );
+                }
             }
             other => {
                 tracing::trace!("Ignoring unhandled JSON-RPC notification '{other}'");
@@ -417,7 +789,12 @@ impl Router {
         )
     }
 
-    fn handle_tools_call(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+    fn handle_tools_call(
+        &self,
+        session_id: &str,
+        id: Value,
+        params: Option<Value>,
+    ) -> JsonRpcResponse {
         let Some(params_obj) = params.as_ref().and_then(Value::as_object) else {
             return JsonRpcResponse::err(
                 id,
@@ -445,12 +822,18 @@ impl Router {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        let output = self.dispatch_tool(name, arguments);
+        let output = self.dispatch_tool(session_id, &id, name, arguments);
 
         JsonRpcResponse::ok(id, output.to_mcp_result())
     }
 
-    fn dispatch_tool(&self, name: &str, arguments: Value) -> ToolOutput {
+    fn dispatch_tool(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        name: &str,
+        arguments: Value,
+    ) -> ToolOutput {
         if name == META_TOOL_SEARCH {
             return match search_tools(&arguments) {
                 Ok(v) => ToolOutput::Json(v),
@@ -458,12 +841,17 @@ impl Router {
             };
         }
         if name == META_TOOL_CALL {
-            return self.dispatch_meta_tool_call(arguments);
+            return self.dispatch_meta_tool_call(session_id, request_id, arguments);
         }
-        self.dispatch_resolved_tool(name, arguments)
+        self.dispatch_resolved_tool(session_id, request_id, name, arguments)
     }
 
-    fn dispatch_meta_tool_call(&self, arguments: Value) -> ToolOutput {
+    fn dispatch_meta_tool_call(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        arguments: Value,
+    ) -> ToolOutput {
         let phase = self.shared.phase();
         let Some(obj) = arguments.as_object() else {
             return ToolOutput::error(
@@ -538,10 +926,16 @@ impl Router {
             };
         }
 
-        self.dispatch_resolved_tool(target_name, target_args)
+        self.dispatch_resolved_tool(session_id, request_id, target_name, target_args)
     }
 
-    fn dispatch_resolved_tool(&self, name: &str, arguments: Value) -> ToolOutput {
+    fn dispatch_resolved_tool(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        name: &str,
+        arguments: Value,
+    ) -> ToolOutput {
         let (resolved_name, resolved_args) = if is_domain_tool(name) {
             match resolve_domain_call(name, arguments) {
                 Ok((target, forwarded)) => (target, forwarded),
@@ -566,13 +960,18 @@ impl Router {
                     };
                 }
             };
-            return self.dispatch_main_thread_tool("batch_execute", translated);
+            return self.dispatch_main_thread_tool(
+                session_id,
+                request_id,
+                "batch_execute",
+                translated,
+            );
         }
 
         if is_immediate_tool(resolved_name) {
             self.dispatch_immediate_tool(resolved_name, &resolved_args)
         } else {
-            self.dispatch_main_thread_tool(resolved_name, resolved_args)
+            self.dispatch_main_thread_tool(session_id, request_id, resolved_name, resolved_args)
         }
     }
 
@@ -638,7 +1037,13 @@ impl Router {
         }
     }
 
-    fn dispatch_main_thread_tool(&self, name: &str, arguments: Value) -> ToolOutput {
+    fn dispatch_main_thread_tool(
+        &self,
+        session_id: &str,
+        request_id: &Value,
+        name: &str,
+        arguments: Value,
+    ) -> ToolOutput {
         let wait = arguments
             .get("wait")
             .and_then(Value::as_bool)
@@ -650,6 +1055,7 @@ impl Router {
         let timeout_ms = resolve_tool_timeout_ms(name, &arguments, env_timeout_ms);
         let total_timeout = Duration::from_millis(timeout_ms);
         let started = Instant::now();
+        let deadline = started + total_timeout;
 
         let current_phase = self.shared.phase();
         if current_phase == SessionPhase::ShuttingDown || self.shared.is_shutdown_requested() {
@@ -659,6 +1065,20 @@ impl Router {
                 SessionPhase::ShuttingDown,
             );
         }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let control = Arc::new(CommandControl::new(
+            session_id,
+            request_id.clone(),
+            deadline,
+        ));
+        let _active_guard = self.register_active_command(
+            session_id,
+            request_id,
+            name,
+            Arc::clone(&control),
+            reply_tx.clone(),
+        );
 
         if current_phase.is_busy() {
             if !wait {
@@ -678,32 +1098,45 @@ impl Router {
                 }
                 Ok(_) => {}
                 Err(busy_phase) => {
-                    return ToolOutput::error(
-                        "timeout",
-                        format!(
+                    let _ = control.try_expire();
+                    return ToolOutput::Error {
+                        code: "timeout".to_string(),
+                        message: format!(
                             "Timed out after {}ms waiting for phase '{}' to complete",
                             timeout_ms,
                             busy_phase.as_str()
                         ),
-                        busy_phase,
-                    );
+                        stack_trace: None,
+                        phase: busy_phase.as_str().to_string(),
+                        details: Some(json!({
+                            "state": "expired",
+                            "executed": false,
+                            "inFlight": false,
+                        })),
+                    };
                 }
             }
         }
 
-        let remaining = total_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return ToolOutput::error(
-                "timeout",
-                format!("Timed out after {timeout_ms}ms before dispatching tool '{name}'"),
-                self.shared.phase(),
-            );
+        // If cancelled while waiting for a busy phase, do not enqueue the command at all.
+        if control.state() == CommandState::Cancelled {
+            if let Ok(output) = reply_rx.try_recv() {
+                return output;
+            }
+            return cancelled_tool_output(name, self.shared.phase(), None);
         }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = control.try_expire();
+            return expired_timeout_output(name, timeout_ms, self.shared.phase());
+        }
+
         let cmd = McpCommand {
             tool: name.to_string(),
             arguments,
             reply: reply_tx,
+            control: Arc::clone(&control),
         };
 
         if self.cmd_tx.send(cmd).is_err() {
@@ -716,16 +1149,54 @@ impl Router {
 
         match reply_rx.recv_timeout(remaining) {
             Ok(output) => output,
-            Err(RecvTimeoutError::Timeout) => ToolOutput::error(
-                "timeout",
-                format!("Timed out after {timeout_ms}ms waiting for tool '{name}' to complete"),
-                self.shared.phase(),
-            ),
-            Err(RecvTimeoutError::Disconnected) => ToolOutput::error(
-                "disconnected",
-                format!("Tool '{name}' command was dropped before sending a result"),
-                self.shared.phase(),
-            ),
+            Err(RecvTimeoutError::Timeout) => {
+                // Handle simultaneous completion or cancellation at the timeout boundary.
+                if let Ok(output) = reply_rx.try_recv() {
+                    return output;
+                }
+                match control.try_expire() {
+                    Ok(()) | Err(CommandState::Expired) => {
+                        expired_timeout_output(name, timeout_ms, self.shared.phase())
+                    }
+                    Err(CommandState::Claimed) => {
+                        // Execution already started on the main thread; do NOT pretend to roll it
+                        // back retroactively — report the in-flight/uncertain state cleanly.
+                        ToolOutput::Error {
+                            code: "timeout".to_string(),
+                            message: format!(
+                                "Timed out after {timeout_ms}ms while tool '{name}' was already in-flight; outcome is uncertain and was not rolled back"
+                            ),
+                            stack_trace: None,
+                            phase: self.shared.phase().as_str().to_string(),
+                            details: Some(json!({
+                                "state": "in_flight",
+                                "inFlight": true,
+                                "outcomeUncertain": true,
+                            })),
+                        }
+                    }
+                    Err(CommandState::Cancelled) => {
+                        if let Ok(output) = reply_rx.try_recv() {
+                            return output;
+                        }
+                        cancelled_tool_output(name, self.shared.phase(), None)
+                    }
+                    Err(CommandState::Pending) => {
+                        expired_timeout_output(name, timeout_ms, self.shared.phase())
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => match control.state() {
+                CommandState::Cancelled => cancelled_tool_output(name, self.shared.phase(), None),
+                CommandState::Expired => {
+                    expired_timeout_output(name, timeout_ms, self.shared.phase())
+                }
+                _ => ToolOutput::error(
+                    "disconnected",
+                    format!("Tool '{name}' command was dropped before sending a result"),
+                    self.shared.phase(),
+                ),
+            },
         }
     }
 
@@ -757,7 +1228,12 @@ impl Router {
         )
     }
 
-    fn handle_resources_read(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+    fn handle_resources_read(
+        &self,
+        session_id: &str,
+        id: Value,
+        params: Option<Value>,
+    ) -> JsonRpcResponse {
         let Some(uri) = params
             .as_ref()
             .and_then(|p| p.get("uri"))
@@ -804,7 +1280,8 @@ impl Router {
                 )
             }
             RESOURCE_SCENE_HIERARCHY => {
-                match self.dispatch_main_thread_tool("scene_hierarchy", json!({})) {
+                match self.dispatch_main_thread_tool(session_id, &id, "scene_hierarchy", json!({}))
+                {
                     ToolOutput::Json(val) => {
                         let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
                         JsonRpcResponse::ok(
@@ -853,6 +1330,41 @@ impl Router {
                 None,
             ),
         }
+    }
+}
+
+fn cancelled_tool_output(name: &str, phase: SessionPhase, reason: Option<&str>) -> ToolOutput {
+    let message = match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("Tool '{name}' was cancelled before execution: {r}"),
+        None => format!("Tool '{name}' was cancelled before execution"),
+    };
+    let mut details = Map::new();
+    details.insert("state".to_string(), Value::String("cancelled".to_string()));
+    details.insert("executed".to_string(), Value::Bool(false));
+    details.insert("inFlight".to_string(), Value::Bool(false));
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        details.insert("reason".to_string(), Value::String(r.to_string()));
+    }
+    ToolOutput::Error {
+        code: "cancelled".to_string(),
+        message,
+        stack_trace: None,
+        phase: phase.as_str().to_string(),
+        details: Some(Value::Object(details)),
+    }
+}
+
+fn expired_timeout_output(name: &str, timeout_ms: u64, phase: SessionPhase) -> ToolOutput {
+    ToolOutput::Error {
+        code: "timeout".to_string(),
+        message: format!("Timed out after {timeout_ms}ms before tool '{name}' started executing"),
+        stack_trace: None,
+        phase: phase.as_str().to_string(),
+        details: Some(json!({
+            "state": "expired",
+            "executed": false,
+            "inFlight": false,
+        })),
     }
 }
 
@@ -1488,6 +2000,288 @@ mod tests {
             ),
             130_000
         );
+    }
+
+    #[test]
+    fn timed_out_write_command_is_skipped_on_drain_so_retry_creates_one_object_and_one_undo_step() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Edit);
+
+        // Pause consumer: send a write command with a short 25ms timeout.
+        let first_raw = router
+            .handle_message_for_session(
+                "sess-1",
+                r#"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"RetryCube","timeoutMs":25}}}"#,
+            )
+            .unwrap();
+        let first_val: Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_val["result"]["isError"], true);
+        let first_err: Value =
+            serde_json::from_str(first_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(first_err["code"], "timeout");
+        assert_eq!(first_err["details"]["state"], "expired");
+        assert_eq!(first_err["details"]["executed"], false);
+        assert_eq!(first_err["details"]["inFlight"], false);
+
+        // Client retries after receiving the timeout error.
+        let retry_router = Arc::clone(&router);
+        let retry_client = thread::spawn(move || {
+            retry_router
+                .handle_message_for_session(
+                    "sess-1",
+                    r#"{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"RetryCube","timeoutMs":5000}}}"#,
+                )
+                .unwrap()
+        });
+
+        // Wait until both the timed-out command and the retry are queued, then resume consumer
+        // using the same atomic `try_claim()` gate used by both idle and main-loop drain paths.
+        let mut created_objects: Vec<String> = Vec::new();
+        let mut undo_steps: usize = 0;
+        let mut skipped_expired: usize = 0;
+
+        for _ in 0..2 {
+            let cmd = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected queued command");
+            match cmd.try_claim() {
+                Ok(()) => {
+                    assert_eq!(cmd.tool, "gameobject_create");
+                    assert_eq!(cmd.request_id(), &json!(101));
+                    let name = cmd.arguments["name"].as_str().unwrap().to_string();
+                    created_objects.push(name.clone());
+                    undo_steps += 1;
+                    cmd.send_result(ToolOutput::Json(json!({ "name": name, "instanceId": 1 })));
+                }
+                Err(CommandState::Expired) => {
+                    assert_eq!(cmd.request_id(), &json!(100));
+                    skipped_expired += 1;
+                }
+                Err(other) => panic!("unexpected command state: {other:?}"),
+            }
+        }
+
+        let retry_raw = retry_client.join().unwrap();
+        let retry_val: Value = serde_json::from_str(&retry_raw).unwrap();
+        assert_eq!(retry_val["result"]["isError"], false);
+        assert_eq!(skipped_expired, 1);
+        assert_eq!(
+            created_objects,
+            vec!["RetryCube".to_string()],
+            "exactly 1 object must be created across timed-out attempt + retry"
+        );
+        assert_eq!(
+            undo_steps, 1,
+            "exactly 1 Undo step must be recorded across timed-out attempt + retry"
+        );
+    }
+
+    #[test]
+    fn claimed_in_flight_command_is_not_rolled_back_on_cancel_or_timeout() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Edit);
+
+        let r_call = Arc::clone(&router);
+        let client = thread::spawn(move || {
+            r_call
+                .handle_message_for_session(
+                    "sess-inflight",
+                    r#"{"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"SlowObj","timeoutMs":60}}}"#,
+                )
+                .unwrap()
+        });
+
+        let cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Consumer claims the command BEFORE cancel or timeout occurs.
+        assert_eq!(cmd.try_claim(), Ok(()));
+        assert_eq!(cmd.state(), CommandState::Claimed);
+
+        // Client sends notifications/cancelled after execution has already started.
+        assert!(
+            router
+                .handle_message_for_session(
+                    "sess-inflight",
+                    r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":200,"reason":"too slow"}}"#,
+                )
+                .is_none()
+        );
+        // State MUST stay Claimed — never retroactively transitioned to Cancelled.
+        assert_eq!(cmd.state(), CommandState::Claimed);
+
+        // Wait for the client's 60ms timeout to expire while the handler is still in-flight.
+        let resp_raw = client.join().unwrap();
+        let resp_val: Value = serde_json::from_str(&resp_raw).unwrap();
+        assert_eq!(resp_val["result"]["isError"], true);
+        let err_payload: Value =
+            serde_json::from_str(resp_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(err_payload["code"], "timeout");
+        assert_eq!(err_payload["details"]["state"], "in_flight");
+        assert_eq!(err_payload["details"]["inFlight"], true);
+        assert_eq!(err_payload["details"]["outcomeUncertain"], true);
+
+        // Handler finishes later and sends result cleanly without panic or rollback.
+        assert_eq!(cmd.state(), CommandState::Claimed);
+        cmd.send_result(ToolOutput::Json(json!({ "name": "SlowObj" })));
+    }
+
+    #[test]
+    fn concurrent_claim_vs_cancel_and_expire_is_mutually_exclusive() {
+        use std::sync::Barrier;
+
+        for iter in 0..200u64 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let control = Arc::new(CommandControl::new("sess", json!(iter), deadline));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let c_claim = Arc::clone(&control);
+            let b_claim = Arc::clone(&barrier);
+            let claimer = thread::spawn(move || {
+                b_claim.wait();
+                c_claim.try_claim()
+            });
+
+            let c_abort = Arc::clone(&control);
+            let b_abort = Arc::clone(&barrier);
+            let aborter = thread::spawn(move || {
+                b_abort.wait();
+                if iter % 2 == 0 {
+                    c_abort.try_cancel()
+                } else {
+                    c_abort.try_expire()
+                }
+            });
+
+            let claim_res = claimer.join().unwrap();
+            let abort_res = aborter.join().unwrap();
+            assert_ne!(
+                claim_res.is_ok(),
+                abort_res.is_ok(),
+                "exactly one of claim or cancel/expire must succeed (iter {iter})"
+            );
+            if claim_res.is_ok() {
+                assert_eq!(control.state(), CommandState::Claimed);
+                assert_eq!(abort_res, Err(CommandState::Claimed));
+            } else {
+                let expected = if iter % 2 == 0 {
+                    CommandState::Cancelled
+                } else {
+                    CommandState::Expired
+                };
+                assert_eq!(control.state(), expected);
+                assert_eq!(claim_res, Err(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn two_sessions_with_identical_request_ids_cancel_and_close_independently() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Edit);
+
+        // Both clients send a write request with identical JSON-RPC id = 7.
+        let r_a = Arc::clone(&router);
+        let client_a = thread::spawn(move || {
+            r_a.handle_message_for_session(
+                "client-a",
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"FromA","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cmd_a.session_id(), "client-a");
+        assert_eq!(cmd_a.request_id(), &json!(7));
+
+        let r_b = Arc::clone(&router);
+        let client_b = thread::spawn(move || {
+            r_b.handle_message_for_session(
+                "client-b",
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"FromB","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cmd_b.session_id(), "client-b");
+        assert_eq!(cmd_b.request_id(), &json!(7));
+
+        // Cancel requestId 7 on client-a ONLY.
+        assert!(
+            router
+                .handle_message_for_session(
+                    "client-a",
+                    r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":"client A aborted"}}"#,
+                )
+                .is_none()
+        );
+
+        // client-a unblocks immediately with cancelled error; cmd_a cannot be claimed.
+        let resp_a: Value = serde_json::from_str(&client_a.join().unwrap()).unwrap();
+        assert_eq!(resp_a["result"]["isError"], true);
+        let err_a: Value =
+            serde_json::from_str(resp_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_a["code"], "cancelled");
+        assert_eq!(err_a["details"]["executed"], false);
+        assert_eq!(cmd_a.try_claim(), Err(CommandState::Cancelled));
+
+        // client-b's request with the SAME id = 7 is still Pending and claims & executes cleanly!
+        assert_eq!(cmd_b.state(), CommandState::Pending);
+        assert_eq!(cmd_b.try_claim(), Ok(()));
+        cmd_b.send_result(ToolOutput::Json(json!({ "name": "FromB" })));
+        let resp_b: Value = serde_json::from_str(&client_b.join().unwrap()).unwrap();
+        assert_eq!(resp_b["result"]["isError"], false);
+
+        // Session close drops all pending commands for the closed session without affecting peers.
+        let r_c1 = Arc::clone(&router);
+        let client_c1 = thread::spawn(move || {
+            r_c1.handle_message_for_session(
+                "closing-session",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"Drop1","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_c1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let r_c2 = Arc::clone(&router);
+        let client_c2 = thread::spawn(move || {
+            r_c2.handle_message_for_session(
+                "closing-session",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"Drop2","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_c2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let r_keep = Arc::clone(&router);
+        let client_keep = thread::spawn(move || {
+            r_keep
+                .handle_message_for_session(
+                    "staying-session",
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"KeepMe","timeoutMs":5000}}}"#,
+                )
+                .unwrap()
+        });
+        let cmd_keep = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let closed = router.close_session("closing-session");
+        assert_eq!(closed.cancelled, 2);
+        assert_eq!(closed.already_claimed, 0);
+
+        assert_eq!(cmd_c1.try_claim(), Err(CommandState::Cancelled));
+        assert_eq!(cmd_c2.try_claim(), Err(CommandState::Cancelled));
+        for raw in [client_c1.join().unwrap(), client_c2.join().unwrap()] {
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(val["result"]["isError"], true);
+            let err: Value =
+                serde_json::from_str(val["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(err["code"], "cancelled");
+        }
+
+        assert_eq!(cmd_keep.try_claim(), Ok(()));
+        cmd_keep.send_result(ToolOutput::Json(json!({ "name": "KeepMe" })));
+        let keep_val: Value = serde_json::from_str(&client_keep.join().unwrap()).unwrap();
+        assert_eq!(keep_val["result"]["isError"], false);
     }
 }
 

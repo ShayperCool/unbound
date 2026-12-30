@@ -603,7 +603,11 @@ async fn post_mcp(State(state): State<HttpState>, headers: HeaderMap, body: Stri
     };
 
     let router = Arc::clone(&state.router);
-    let result = tokio::task::spawn_blocking(move || router.handle_message(&body)).await;
+    let sid_for_dispatch = session_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        router.handle_message_for_session(&sid_for_dispatch, &body)
+    })
+    .await;
 
     let mut response = match result {
         Ok(Some(json_body)) => (
@@ -695,6 +699,7 @@ async fn get_mcp(State(state): State<HttpState>, headers: HeaderMap) -> Response
 async fn delete_mcp(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     if let Some(id) = session_header_value(&headers) {
         state.sessions.close(id);
+        state.router.close_session(id.trim());
     }
     (
         StatusCode::OK,
@@ -1273,5 +1278,65 @@ mod tests {
         assert!(!path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_delete_session_cancels_pending_commands_for_that_session_only() {
+        use crate::protocol::CommandState;
+        use std::thread;
+
+        let shared = Arc::new(SharedState::new());
+        shared.set_phase(SessionPhase::Edit);
+        let (tx, rx) = std_mpsc::channel();
+        let router = Arc::new(McpRouter::new(Arc::clone(&shared), tx));
+
+        let mut server = HttpServer::start(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            shared,
+            Arc::clone(&router),
+        )
+        .unwrap();
+        let addr = server.addr();
+        let token = server.auth_token().to_string();
+
+        // Start session A and enqueue a pending write command.
+        let tok_a = token.clone();
+        let req_a = thread::spawn(move || {
+            http_request_authed(
+                addr,
+                &tok_a,
+                "POST",
+                "/mcp",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Mcp-Session-Id", "http-sess-a"),
+                ],
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"A","timeoutMs":5000}}}"#,
+            )
+        });
+        let cmd_a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(cmd_a.session_id(), "http-sess-a");
+
+        // Close session A via DELETE /mcp -> pending command is immediately cancelled.
+        let (del_status, _, _) = http_request_authed(
+            addr,
+            &token,
+            "DELETE",
+            "/mcp",
+            &[("Mcp-Session-Id", "http-sess-a")],
+            "",
+        );
+        assert_eq!(del_status, 200);
+        assert_eq!(cmd_a.try_claim(), Err(CommandState::Cancelled));
+
+        let (status_a, _, body_a) = req_a.join().unwrap();
+        assert_eq!(status_a, 200);
+        let val_a: Value = serde_json::from_str(&body_a).unwrap();
+        assert_eq!(val_a["result"]["isError"], true);
+        let err_a: Value =
+            serde_json::from_str(val_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_a["code"], "cancelled");
+
+        server.shutdown();
     }
 }
