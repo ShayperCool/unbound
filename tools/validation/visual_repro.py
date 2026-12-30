@@ -24,6 +24,9 @@ from PIL import Image
 
 from check_android_apk_budget import check_head_to_head_fairness
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+from probe_paths import validation_cache
+
 
 FPS_MODES = ("det50_uncapped", "det50_native_fps")
 REPORT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Image.DecompressionBombError)
@@ -348,7 +351,7 @@ def main(argv=None):
     device.add_argument("--serial", required=True)
     device.add_argument("--fps-mode", choices=FPS_MODES, help="original mode for older reports")
     args = parser.parse_args(argv)
-    root = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "unbound/visual-repro"
+    root = validation_cache() / "visual-repro"
     if args.action == "run":
         return run_detector(args.runner, args.args, root)
     if args.action == "export":

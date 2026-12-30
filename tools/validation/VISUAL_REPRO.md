@@ -28,7 +28,8 @@ jq '.drivers, (.cases | to_entries[:5])' "$batch/index.json"
 ```
 
 Each invocation prints a new directory under
-`${XDG_CACHE_HOME:-$HOME/.cache}/unbound/visual-repro/`. It contains the
+`${XDG_CACHE_HOME:-$HOME/.cache}/unbound/validation/visual-repro/`. It follows
+the validation cache onto its storage volume. It contains the
 unaltered report and one pair of PNGs per affected frame. `index.json`
 maps each case ID to the original frame and finding, including its
 `[x, y, width, height]` in pixels from the top left. Overlapping regions,
@@ -38,7 +39,9 @@ scene, camera and gameplay metrics are stored by frame. Driver names come
 from injection metadata or the start of the local log for prebuilt APKs.
 Missing metadata remains unknown. Missing images and invalid regions are
 reported in the index and fail export. Retain the batch while working on
-the defect and record its path and case ID with the private issue.
+the defect and record its path and case ID with the private issue. These
+archives survive normal run cleanup. Retire unreferenced batches when
+the full verification is complete and the evidence is no longer needed.
 
 ## Iterate
 

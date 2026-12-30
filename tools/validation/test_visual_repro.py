@@ -164,7 +164,7 @@ class VisualReproTests(unittest.TestCase):
                               f"p.write_bytes(p.read_bytes() + b' ')\nraise SystemExit({code})\n")
             with patch.dict(os.environ, XDG_CACHE_HOME=str(out)):
                 self.assertEqual(repro.main(["run", str(runner), *args]), code)
-        indexes = list(out.rglob("index.json"))
+        indexes = list((out / "unbound/validation/visual-repro").glob("capture-*/index.json"))
         self.assertEqual(len(indexes), 2)
         for path in indexes:
             self.assertEqual(len(json.loads(path.read_text())["cases"]), 4)
