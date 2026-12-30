@@ -141,10 +141,25 @@ namespace Unbound.Runtime
             int mainTexId = shader.FlaggedProperty(ShaderPropertyFlags.MainTexture, s_MainTex);
             bool textured = false;
 
-            if (d.Textures.TryGetValue("DiffuseColor", out var diffuseTex) && diffuseTex.Texture != null)
+            if (d.IsLegacy)
+            {
+                // Match Unity's legacy model importer (ModelMaterialImport.Legacy):
+                // DiffuseColor always tints _Color / main color (no DiffuseFactor, no
+                // color-space conversion), even when a diffuse texture is also bound.
+                Color color = d.Vectors.TryGetValue("DiffuseColor", out Vector4 legacyDiffuse)
+                    ? new Color(legacyDiffuse.x, legacyDiffuse.y, legacyDiffuse.z, opacity)
+                    : new Color(1f, 1f, 1f, opacity);
+                SetMainColor(material, mainColorId, color, isSrp);
+                if (d.Textures.TryGetValue("DiffuseColor", out var legacyDiffuseTex) && legacyDiffuseTex.Texture != null)
+                {
+                    SetMainTexture(material, mainTexId, legacyDiffuseTex, isSrp);
+                    textured = true;
+                }
+            }
+            else if (d.Textures.TryGetValue("DiffuseColor", out var diffuseTex) && diffuseTex.Texture != null)
             {
                 Color color = Color.white;
-                if (!d.IsLegacy && d.Floats.TryGetValue("DiffuseFactor", out float diffuseFactor))
+                if (d.Floats.TryGetValue("DiffuseFactor", out float diffuseFactor))
                     color *= diffuseFactor;
                 color.a = opacity;
                 SetMainTexture(material, mainTexId, diffuseTex, isSrp);
@@ -154,15 +169,12 @@ namespace Unbound.Runtime
             else if (d.Vectors.TryGetValue("DiffuseColor", out Vector4 diffuseVec))
             {
                 Color color = new Color(diffuseVec.x, diffuseVec.y, diffuseVec.z, opacity);
-                if (!d.IsLegacy)
+                if (!isSrp && d.Floats.TryGetValue("DiffuseFactor", out float diffuseFactor))
+                    color = new Color(color.r * diffuseFactor, color.g * diffuseFactor, color.b * diffuseFactor, opacity);
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear)
                 {
-                    if (!isSrp && d.Floats.TryGetValue("DiffuseFactor", out float diffuseFactor))
-                        color = new Color(color.r * diffuseFactor, color.g * diffuseFactor, color.b * diffuseFactor, opacity);
-                    if (QualitySettings.activeColorSpace == ColorSpace.Linear)
-                    {
-                        color = color.gamma;
-                        color.a = opacity;
-                    }
+                    color = color.gamma;
+                    color.a = opacity;
                 }
                 SetMainColor(material, mainColorId, color, isSrp);
             }

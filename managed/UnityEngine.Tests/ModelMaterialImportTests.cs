@@ -407,5 +407,181 @@ namespace UnityEngine.Tests
             Assert.Equal(0.5f, strippedMat.GetFloat("_Smoothness"), 3);
             Assert.Equal(0f, strippedMat.GetFloat("_Surface"));
         }
+
+        [Fact]
+        public void RuntimeFallbackLegacyTexturedMaterialPreservesDiffuseColorAndDiffersFromDescription()
+        {
+            // Legacy model importer (materialImportMode: 1 / importer: legacy) always applies
+            // vectors.DiffuseColor to _Color even when a DiffuseColor texture is also bound
+            // (matching ModelMaterialImport.Legacy). By contrast, importer: description replaces
+            // the diffuse tint with Color.white * DiffuseFactor when textured.
+            string legacyTexturedYaml = @"Material:
+  m_Name: M_LegacyTextured
+  m_Shader: {fileID: 4800000, guid: " + PlaceholderGuid + @", type: 3}
+  m_UnboundMaterialImport:
+    importer: legacy
+    assetPath: Assets/Models/LegacyProp.fbx
+    floats:
+      DiffuseFactor: 0.5
+      TransparencyFactor: 1
+    vectors:
+      DiffuseColor:
+        x: 0.5882353
+        y: 0.5882353
+        z: 0.5882353
+        w: 1
+    strings: {}
+    textures:
+      DiffuseColor:
+        texture: {fileID: 2800000, guid: " + TextureGuid + @", type: 3}
+        offset:
+          x: 0
+          y: 0
+        scale:
+          x: 1
+          y: 1
+";
+            string descriptionTexturedYaml = legacyTexturedYaml.Replace("importer: legacy", "importer: description");
+            string legacyNoColorYaml = @"Material:
+  m_Name: M_LegacyTexturedNoColor
+  m_Shader: {fileID: 4800000, guid: " + PlaceholderGuid + @", type: 3}
+  m_UnboundMaterialImport:
+    importer: legacy
+    assetPath: Assets/Models/LegacyNoColor.fbx
+    floats:
+      TransparencyFactor: 0.25
+    vectors: {}
+    strings: {}
+    textures:
+      DiffuseColor:
+        texture: {fileID: 2800000, guid: " + TextureGuid + @", type: 3}
+        offset:
+          x: 0
+          y: 0
+        scale:
+          x: 1
+          y: 1
+";
+            var resolver = new Resolver(new Dictionary<string, Object>
+            {
+                [PlaceholderGuid] = m_Placeholder,
+                [TextureGuid] = m_Texture,
+            });
+
+            // Built-in RP (Standard) in Gamma space:
+            var prevColorSpace = QualitySettings.s_ColorSpace;
+            Shader tempStandard = null;
+            try
+            {
+                GraphicsSettings.defaultRenderPipeline = null;
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                if (Shader.Find("Standard") == null)
+                {
+                    tempStandard = ShaderUtil.CreateShaderAsset(
+                        "Shader \"Standard\" {\nProperties { _Color (\"Color\", Color) = (1, 1, 1, 1)"
+                        + " _MainTex (\"Albedo\", 2D) = \"white\" {}"
+                        + " _Mode (\"Mode\", Float) = 0 _SrcBlend (\"Src\", Float) = 1"
+                        + " _DstBlend (\"Dst\", Float) = 0 _ZWrite (\"ZWrite\", Float) = 1"
+                        + " _Glossiness (\"Smoothness\", Float) = 0.5 }\nSubShader { Pass { } } }");
+                    Shader.Register(tempStandard);
+                }
+                int mainTexId = Shader.PropertyToID("_MainTex");
+
+                var legacyMat = Own(new Material());
+                legacyMat.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    legacyMat,
+                    TestYaml.DocumentBody(legacyTexturedYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Assert.Same(m_Texture, legacyMat.SlotTexture(mainTexId));
+                Near(new Color(0.5882353f, 0.5882353f, 0.5882353f, 1f), legacyMat.GetColor("_Color"));
+                Assert.Equal(0f, legacyMat.GetFloat("_Glossiness"), 3);
+                Assert.Equal("Opaque", legacyMat.GetTag("RenderType", false));
+
+                // Control: importer: description with the same texture and DiffuseColor ignores
+                // vectors.DiffuseColor and uses Color.white * DiffuseFactor (0.5).
+                var descMat = Own(new Material());
+                descMat.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    descMat,
+                    TestYaml.DocumentBody(descriptionTexturedYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Assert.Same(m_Texture, descMat.SlotTexture(mainTexId));
+                Near(new Color(0.5f, 0.5f, 0.5f, 1f), descMat.GetColor("_Color"));
+
+                // Edge case: legacy textured without vectors.DiffuseColor defaults to white with
+                // opacity = 1 - TransparencyFactor = 0.75.
+                var legacyNoColor = Own(new Material());
+                legacyNoColor.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    legacyNoColor,
+                    TestYaml.DocumentBody(legacyNoColorYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Assert.Same(m_Texture, legacyNoColor.SlotTexture(mainTexId));
+                Near(new Color(1f, 1f, 1f, 0.75f), legacyNoColor.GetColor("_Color"));
+
+                // Edge case: Linear color space still keeps legacy DiffuseColor unconverted (no
+                // .gamma round-trip), matching ModelMaterialImport.Legacy.
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                var legacyLinear = Own(new Material());
+                legacyLinear.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    legacyLinear,
+                    TestYaml.DocumentBody(legacyTexturedYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Near(new Color(0.5882353f, 0.5882353f, 0.5882353f, 1f), legacyLinear.GetColor("_Color"));
+
+                // Control: untextured legacy material also ignores DiffuseFactor and skips
+                // Linear .gamma conversion, unlike importer: description.
+                string legacyUntexturedYaml = @"Material:
+  m_Name: M_LegacyUntextured
+  m_Shader: {fileID: 4800000, guid: " + PlaceholderGuid + @", type: 3}
+  m_UnboundMaterialImport:
+    importer: legacy
+    assetPath: Assets/Models/LegacyUntextured.fbx
+    floats:
+      DiffuseFactor: 0.5
+    vectors:
+      DiffuseColor:
+        x: 0.5882353
+        y: 0.5882353
+        z: 0.5882353
+        w: 1
+    strings: {}
+    textures: {}
+";
+                var legacyUntextured = Own(new Material());
+                legacyUntextured.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    legacyUntextured,
+                    TestYaml.DocumentBody(legacyUntexturedYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Assert.Null(legacyUntextured.SlotTexture(mainTexId));
+                Near(new Color(0.5882353f, 0.5882353f, 0.5882353f, 1f), legacyUntextured.GetColor("_Color"));
+
+                // Control: SRP Lit shader also preserves legacy DiffuseColor on _BaseColor and
+                // _Color when textured.
+                Use(Lit());
+                var legacySrp = Own(new Material());
+                legacySrp.shader = m_Placeholder;
+                ModelMaterialImportRuntime.Apply(
+                    legacySrp,
+                    TestYaml.DocumentBody(legacyTexturedYaml).Get("m_UnboundMaterialImport"),
+                    resolver);
+                Assert.Same(m_Texture, legacySrp.GetTexture("_BaseMap"));
+                Assert.Same(m_Texture, legacySrp.GetTexture("_MainTex"));
+                Near(new Color(0.5882353f, 0.5882353f, 0.5882353f, 1f), legacySrp.GetColor("_BaseColor"));
+                Near(new Color(0.5882353f, 0.5882353f, 0.5882353f, 1f), legacySrp.GetColor("_Color"));
+            }
+            finally
+            {
+                if (tempStandard != null)
+                {
+                    Shader.Unregister(tempStandard);
+                    Object.DestroyImmediate(tempStandard);
+                }
+                QualitySettings.s_ColorSpace = prevColorSpace;
+            }
+        }
     }
 }

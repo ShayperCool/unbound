@@ -4843,3 +4843,259 @@ Shader "Test/NullTextureDefaults" {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn gamma_legacy_diffuse_tint_and_sh_ambient_readback() {
+    let shader_src = r#"
+Shader "Test/GammaDiffuseAndSH" {
+    Properties {
+        _MainTex ("Albedo", 2D) = "white" {}
+        _Color ("Color", Color) = (1, 1, 1, 1)
+        _Mode ("Mode", Float) = 0
+        _NormalY ("NormalY", Float) = 1
+    }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            float4 _Color;
+            float _Mode;
+            float _NormalY;
+            float4 unity_SHAr;
+            float4 unity_SHAg;
+            float4 unity_SHAb;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float3 linear_to_gamma(float3 linRGB) {
+                linRGB = max(linRGB, float3(0.0, 0.0, 0.0));
+                return max(1.055 * pow(linRGB, float3(0.416666667, 0.416666667, 0.416666667)) - 0.055, 0.0);
+            }
+            float4 frag(v2f i) : SV_Target {
+                if (_Mode < 0.5) {
+                    float4 tex = _MainTex.Sample(sampler_MainTex, i.uv);
+                    return float4(tex.rgb * _Color.rgb, 1.0);
+                }
+                float4 n = float4(0.0, _NormalY, 0.0, 1.0);
+                float3 sh = float3(dot(unity_SHAr, n), dot(unity_SHAg, n), dot(unity_SHAb, n));
+                #ifdef UNITY_COLORSPACE_GAMMA
+                    sh = linear_to_gamma(sh);
+                #endif
+                return float4(sh, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "gamma_diffuse_and_sh",
+        &[("GammaDiffuseAndSH.shader", shader_src)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    // Neutral gray 2x2 texture (140/255) representing a color atlas texel.
+    let mut gray_tex = Vec::with_capacity(2 * 2 * 4);
+    for _ in 0..4 {
+        gray_tex.extend_from_slice(&[140, 140, 140, 255]);
+    }
+    renderer.apply(Upload::UploadTexture(
+        20,
+        owned::Texture {
+            width: 2,
+            height: 2,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: gray_tex,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 32,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    let draw_case = |renderer: &mut UnityRenderer,
+                     mat_id: u64,
+                     color_space: i32,
+                     camera_flags: u32,
+                     mode: f32,
+                     color: [f32; 4],
+                     normal_y: f32|
+     -> [u8; 4] {
+        let mut mat = owned::Material {
+            shader: "Test/GammaDiffuseAndSH".into(),
+            ..Default::default()
+        };
+        mat.properties.push((
+            PropName::intern("_MainTex"),
+            owned::PropertyValue::Texture {
+                handle: 20,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        mat.properties.push((
+            PropName::intern("_Color"),
+            owned::PropertyValue::Vector(color),
+        ));
+        mat.properties
+            .push((PropName::intern("_Mode"), owned::PropertyValue::Float(mode)));
+        mat.properties.push((
+            PropName::intern("_NormalY"),
+            owned::PropertyValue::Float(normal_y),
+        ));
+        renderer.apply(Upload::UpdateMaterial(mat_id, mat));
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 32,
+                    screen_height: 32,
+                    color_space,
+                    fixed_game_view: false,
+                },
+                Command::Global(
+                    PropName::intern("unity_SHAr"),
+                    owned::PropertyValue::Vector([0.0, 0.12, 0.0, 0.25]),
+                ),
+                Command::Global(
+                    PropName::intern("unity_SHAg"),
+                    owned::PropertyValue::Vector([0.0, 0.08, 0.0, 0.20]),
+                ),
+                Command::Global(
+                    PropName::intern("unity_SHAb"),
+                    owned::PropertyValue::Vector([0.0, 0.04, 0.0, 0.15]),
+                ),
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: camera_flags,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material: mat_id,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        let px = renderer
+            .read_texture(30, 0, 0, [0, 0, 32, 32], TextureReadOptions::default())
+            .expect("read gamma diffuse/SH target");
+        let center = (16 * 32 + 16) * 4;
+        [px[center], px[center + 1], px[center + 2], px[center + 3]]
+    };
+
+    // 1. Legacy textured diffuse tint (0.5882353) vs white override control (1.0) in Gamma space.
+    let legacy_tinted = draw_case(
+        &mut renderer,
+        1,
+        0,
+        0,
+        0.0,
+        [0.5882353, 0.5882353, 0.5882353, 1.0],
+        1.0,
+    );
+    let white_control = draw_case(&mut renderer, 2, 0, 0, 0.0, [1.0, 1.0, 1.0, 1.0], 1.0);
+    assert!(
+        (80..=85).contains(&legacy_tinted[0])
+            && (80..=85).contains(&legacy_tinted[1])
+            && (80..=85).contains(&legacy_tinted[2]),
+        "legacy diffuse tint 0.588 on 140/255 albedo must read back ~82, got {legacy_tinted:?}"
+    );
+    assert!(
+        (138..=142).contains(&white_control[0])
+            && (138..=142).contains(&white_control[1])
+            && (138..=142).contains(&white_control[2]),
+        "white diffuse control on 140/255 albedo must read back ~140, got {white_control:?}"
+    );
+
+    // 2. Gamma-space ShadeSH9 (UNITY_COLORSPACE_GAMMA defined):
+    //    n=(0,+1,0) -> linear (0.37, 0.28, 0.19) -> gamma ~(164, 145, 121)
+    //    n=(0,-1,0) -> linear (0.13, 0.12, 0.11) -> gamma ~(101, 98, 94)
+    let sh_up_gamma = draw_case(&mut renderer, 3, 0, 0, 1.0, [1.0; 4], 1.0);
+    let sh_down_gamma = draw_case(&mut renderer, 4, 0, 0, 1.0, [1.0; 4], -1.0);
+    assert!(
+        (sh_up_gamma[0] as i32 - 164).abs() <= 2
+            && (sh_up_gamma[1] as i32 - 145).abs() <= 2
+            && (sh_up_gamma[2] as i32 - 121).abs() <= 2,
+        "Gamma SH upper hemisphere must match LinearToGammaSpace(0.37,0.28,0.19)~(164,145,121), got {sh_up_gamma:?}"
+    );
+    assert!(
+        (sh_down_gamma[0] as i32 - 101).abs() <= 2
+            && (sh_down_gamma[1] as i32 - 98).abs() <= 2
+            && (sh_down_gamma[2] as i32 - 94).abs() <= 2,
+        "Gamma SH lower hemisphere must match LinearToGammaSpace(0.13,0.12,0.11)~(101,98,94), got {sh_down_gamma:?}"
+    );
+
+    // 3. Controls in Linear color space (color_space == 1, UNITY_COLORSPACE_GAMMA undefined):
+    //    - sRGB RT encodes linear (0.37, 0.28, 0.19) once -> ~(164, 144, 121), not double-gamma.
+    //    - NO_SRGB_WRITE RT stores raw linear (0.37, 0.28, 0.19) -> ~(94, 71, 48).
+    let sh_up_linear_srgb = draw_case(&mut renderer, 5, 1, 0, 1.0, [1.0; 4], 1.0);
+    assert!(
+        (sh_up_linear_srgb[0] as i32 - 164).abs() <= 2
+            && (sh_up_linear_srgb[1] as i32 - 144).abs() <= 2
+            && (sh_up_linear_srgb[2] as i32 - 121).abs() <= 2,
+        "Linear SH into sRGB RT must encode once ~(164,144,121) without double-gamma, got {sh_up_linear_srgb:?}"
+    );
+    let sh_up_linear_raw = draw_case(
+        &mut renderer,
+        6,
+        1,
+        commands::camera::NO_SRGB_WRITE,
+        1.0,
+        [1.0; 4],
+        1.0,
+    );
+    assert!(
+        (sh_up_linear_raw[0] as i32 - 94).abs() <= 2
+            && (sh_up_linear_raw[1] as i32 - 71).abs() <= 2
+            && (sh_up_linear_raw[2] as i32 - 48).abs() <= 2,
+        "Linear SH with NO_SRGB_WRITE must skip LinearToGammaSpace and read ~(94,71,48), got {sh_up_linear_raw:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
