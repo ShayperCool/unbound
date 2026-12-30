@@ -654,24 +654,27 @@ class ProbePreflightTests(unittest.TestCase):
             (root/'tools/agents').mkdir(parents=True)
             (root/'tools/agents/suite.py').touch()
             for probe in ('', '# comment', 'python3 "oops', 'bogus-executable-missing',
+                          './tools/agents', 'tools/agents/suite.py',
                           'python3 tests/projects/lighting/run.py gate --release "$UNBOUND_PROBE_UNITY_VERSION"',
                           'bash "missing script.sh"', 'UNBOUND_OFFLINE=1 python3 -B -W ignore -- missing.py',
                           'python3 tools/agents/suite.py --only absent'):
                 errors = io.StringIO()
-                with self.subTest(probe=probe), mock.patch.object(land, 'git') as git, \
-                     contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
-                    land.run_gate(root, 'main', [probe], False, 'control')
-                self.assertEqual(failure.exception.code, 2)
-                self.assertIn('--probe', errors.getvalue())
-                git.assert_not_called()
+                with self.subTest(probe=probe), mock.patch.object(land, 'git') as git:
+                    with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                        land.run_gate(root, 'main', [probe], False, 'control')
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn('--probe', errors.getvalue())
+                    git.assert_not_called()
 
     def test_shell_and_generated_inputs_are_left_to_the_real_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root/'script name.py').write_text('raise SystemExit(1)')
+            (root/'probe.sh').write_text('#!/bin/sh\ntouch marker\n')
+            (root/'probe.sh').chmod(0o755)
             land.validate_probes(root, [
                 'python3 -B "script name.py"', 'python3 -m unittest discover', 'python3 -c "print(1)"',
-                'true', 'cd tests && python3 relative.py', '"$UNBOUND" doctor',
+                'true', './probe.sh', 'cd tests && python3 relative.py', '"$UNBOUND" doctor',
                 'python3 "$WORK/generated.py"', './target/release/unbound --version',
                 'python3 script*.py', 'echo $(touch marker)', 'echo missing.py > marker'])
             self.assertFalse((root/'marker').exists())

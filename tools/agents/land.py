@@ -254,9 +254,14 @@ def validate_probes(worktree, probes, environment=None):
             argv = argv[1:]
         if not argv or '=' in argv[0] or not literal(argv[0]):
             continue
+        if '/' in argv[0]:
+            # Some shells report any existing path for command -v, even directories.
+            path = worktree/argv[0]
+            if not path.is_file() or not os.access(path, os.X_OK):
+                die(2, f'{label}: no executable at {path}')
         # Ask the same shell used at execution so builtins and PATH work alike.
-        if subprocess.run(['/bin/sh', '-c', 'command -v -- "$1"', 'sh', argv[0]],
-                          cwd=worktree, env=environment, capture_output=True).returncode:
+        elif subprocess.run(['/bin/sh', '-c', 'command -v -- "$1"', 'sh', argv[0]],
+                            cwd=worktree, env=environment, capture_output=True).returncode:
             die(2, f'{label}: command not found: {argv[0]}')
         interpreter = Path(argv[0]).name
         python = PYTHON.fullmatch(interpreter)
