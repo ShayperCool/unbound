@@ -7242,7 +7242,7 @@ fn deflate_size_for_apk(raw: &[u8]) -> usize {
 ///   APK zip without redundant LZ4 `UTZ1` pre-wrapping, which shrinks APK size and removes
 ///   runtime LZ4 decode overhead).
 /// - Packs baked/data textures (normal maps, lightmaps, shadowmasks, cookies, single-channel) and
-///   large non-JPEG uncompressed/`isReadable`/non-4×4 textures (>= 256 KiB or >= 512 px) into
+///   large non-JPEG uncompressed/non-4×4 textures (>= 256 KiB or >= 512 px) into
 ///   lossless raw `Rgba8` `.utex` so oversized raw `.png` files never leak into the APK
 ///   or stall on-device PNG decoding.
 /// - Small downscaled non-block-aligned / uncompressed sprites stay compact `.resized.png`/`.resized.jpg`.
@@ -7260,8 +7260,8 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 28;
-    const SKIP_MARKER: &[u8] = b"v28-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 29;
+    const SKIP_MARKER: &[u8] = b"v29-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
@@ -7419,12 +7419,11 @@ pub fn compress_android_textures_incremental(
 
         if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
             // Honor explicit Android `.meta` `ASTC_HDR_4x4..12x12` overrides (codes 66..=71) when
-            // compression is enabled and the texture is not readable/uncompressed/3D/mipmapped-NPOT;
-            // otherwise preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
+            // compression is enabled and the texture is not uncompressed/3D/mipmapped-NPOT;
+            // otherwise preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex).
             let explicit_hdr_astc = if mode != AndroidTextureCompression::None
                 && dim != UtexDimension::Tex3D
                 && !job.meta.settings.uncompressed
-                && !imported.is_readable
                 && !android_npot_mipmap_blocks_compression(tw, th, job.meta.settings.mipmaps)
             {
                 explicit_android_hdr_block_format(job.meta.settings.explicit_format)
@@ -7517,7 +7516,6 @@ pub fn compress_android_textures_incremental(
                 || is_all_subresources_opaque(&flat_subs);
             let target_fmt = if dim != UtexDimension::Tex3D
                 && !job.meta.settings.uncompressed
-                && !imported.is_readable
                 && !android_npot_mipmap_blocks_compression(tw, th, job.meta.settings.mipmaps)
             {
                 select_android_block_format(
@@ -7857,7 +7855,6 @@ pub fn compress_android_textures_incremental(
                     }
                 }
                 let block_eligible = !job.meta.settings.uncompressed
-                    && !job.meta.settings.is_readable
                     && !android_npot_mipmap_blocks_compression(
                         final_w,
                         final_h,
@@ -7938,7 +7935,6 @@ pub fn compress_android_textures_incremental(
                 }
                 opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
                 let block_eligible = !job.meta.settings.uncompressed
-                    && !job.meta.settings.is_readable
                     && !android_npot_mipmap_blocks_compression(w, h, job.meta.settings.mipmaps);
                 let target_block_fmt = if block_eligible {
                     select_android_block_format(
@@ -13042,7 +13038,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("Assets/EnvRaw.png.meta"),
-            "fileFormatVersion: 2\nguid: 30000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  isReadable: 1\n  sRGBTexture: 1\n",
+            "fileFormatVersion: 2\nguid: 30000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  textureShape: 2\n  generateCubemap: 6\n  enableMipMap: 1\n  isReadable: 1\n  sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 0\n",
         )
         .unwrap();
         fs::write(
@@ -15402,8 +15398,8 @@ mod tests {
         )
         .unwrap();
 
-        // 4a) Large uncompressed 512x512 `isReadable: 1` TGA (>= 1 MiB source):
-        //     must stay lossless Rgba8 (for CPU GetPixels32) inside UTZ1 .utex, shrinking raw TGA.
+        // 4a) Large uncompressed 512x512 `isReadable: 1` + `textureCompression: 0` TGA (>= 1 MiB source):
+        //     must stay lossless Rgba8 (for CPU GetPixels32) inside .utex, shrinking raw TGA.
         let readable_tga = root.join("Assets/ReadableBig.tga");
         {
             let mut tga = Vec::with_capacity(18 + 512 * 512 * 4);
@@ -15416,13 +15412,13 @@ mod tests {
         }
         fs::write(
             root.join("Assets/ReadableBig.tga.meta"),
-            "fileFormatVersion: 2\nguid: 10101010101010101010101010101004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 0\n",
         )
         .unwrap();
 
-        // 4b) Control: realistic detailed 512x512 `isReadable: 1` PNG (< 1 MiB source) where PNG
-        //     filtering + deflate is much smaller than LZ4 UTZ1 must remain compact PNG instead of
-        //     bloating APK size.
+        // 4b) Control: realistic detailed 512x512 `isReadable: 1` + `textureCompression: 0` PNG
+        //     (< 1 MiB source) where PNG filtering + deflate is smaller than uncompressed Rgba8
+        //     .utex must remain compact PNG instead of bloating APK size.
         let readable_noisy_png = root.join("Assets/ReadableNoisy.png");
         write_png(
             &readable_noisy_png,
@@ -15445,7 +15441,7 @@ mod tests {
         );
         fs::write(
             root.join("Assets/ReadableNoisy.png.meta"),
-            "fileFormatVersion: 2\nguid: 10101010101010101010101010101007\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101007\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 0\n",
         )
         .unwrap();
 
@@ -17035,8 +17031,9 @@ mod tests {
                 .into(),
         );
 
-        // (7) `isReadable: 1` must stay uncompressed under `Auto` (ASTC project).
-        let p = write_png("Assets/ReadableTex.png", 64, 64, [180, 120, 60, 255]);
+        // (7) `isReadable: 1` with `textureCompression: 1` compresses under `Auto` (matching Unity,
+        //     which keeps compressed blocks for CPU-readable textures and decodes on readback).
+        let p = write_flat_png("Assets/ReadableTex.png", 64, 64, [180, 120, 60, 255]);
         add(
             "40404040404040404040404040404008",
             "Assets/ReadableTex.png",
@@ -17148,6 +17145,21 @@ mod tests {
                 .into(),
         );
 
+        // (18) Control: `isReadable: 1` with explicit `textureCompression: 0` stays uncompressed.
+        let p = write_flat_png(
+            "Assets/ReadableUncompressed.png",
+            64,
+            64,
+            [180, 120, 60, 255],
+        );
+        add(
+            "40404040404040404040404040404019",
+            "Assets/ReadableUncompressed.png",
+            p,
+            "fileFormatVersion: 2\nguid: 40404040404040404040404040404019\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 0\n"
+                .into(),
+        );
+
         let run_pass = || {
             let mut packed_assets = Vec::new();
             let mut asset_index = Vec::new();
@@ -17241,8 +17253,24 @@ mod tests {
             read_utex(&idx_astc, &src_astc, 6).format,
             UtexFormat::Astc4x4
         );
-        // isReadable: 1 -> stays uncompressed.
-        assert_uncompressed(&idx_astc, &src_astc, 7);
+        // isReadable: 1 + textureCompression: 1 compresses to Astc6x6 and decodes accurately.
+        let readable_astc = read_utex(&idx_astc, &src_astc, 7);
+        assert_eq!(readable_astc.format, UtexFormat::Astc6x6);
+        let readable_astc_px = unbound_bundle::utex::decode_to_rgba8(
+            readable_astc.format,
+            readable_astc.width,
+            readable_astc.height,
+            readable_astc.blocks(),
+        )
+        .unwrap();
+        assert!(
+            (i32::from(readable_astc_px[0]) - 180).abs() <= 8
+                && (i32::from(readable_astc_px[1]) - 120).abs() <= 8
+                && (i32::from(readable_astc_px[2]) - 60).abs() <= 8
+                && readable_astc_px[3] >= 250,
+            "compressed isReadable ASTC texture must decode cleanly, got {:?}",
+            &readable_astc_px[0..4]
+        );
 
         // SingleChannel Red under ASTC -> Astc6x6 with RRR1 swizzle!
         let sc_red = read_utex(&idx_astc, &src_astc, 8);
@@ -17316,6 +17344,7 @@ mod tests {
             read_utex(&idx_astc, &src_astc, 17).format,
             UtexFormat::Astc6x6
         );
+        assert_uncompressed(&idx_astc, &src_astc, 18);
 
         // Pass B: Switch `ProjectSettings/ProjectSettings.asset` to ETC2 (`02000000`) in-place
         //         and re-run against the SAME incremental cache dir!
@@ -17326,6 +17355,24 @@ mod tests {
             read_utex(&idx_etc2, &src_etc2, 17).format,
             UtexFormat::Etc2Rgb8,
             "ProjectSettings.asset switch 03000000 -> 02000000 must invalidate android-tex-cache"
+        );
+        // isReadable: 1 + textureCompression: 1 compresses to Etc2Rgb8 under ETC2 project too.
+        let readable_etc2 = read_utex(&idx_etc2, &src_etc2, 7);
+        assert_eq!(readable_etc2.format, UtexFormat::Etc2Rgb8);
+        let readable_etc2_px = unbound_bundle::utex::decode_to_rgba8(
+            readable_etc2.format,
+            readable_etc2.width,
+            readable_etc2.height,
+            readable_etc2.blocks(),
+        )
+        .unwrap();
+        assert!(
+            (i32::from(readable_etc2_px[0]) - 180).abs() <= 8
+                && (i32::from(readable_etc2_px[1]) - 120).abs() <= 8
+                && (i32::from(readable_etc2_px[2]) - 60).abs() <= 8
+                && readable_etc2_px[3] >= 250,
+            "compressed isReadable ETC2 texture must decode cleanly, got {:?}",
+            &readable_etc2_px[0..4]
         );
         // SingleChannel Red & Alpha must stay lossless uncompressed Rgba8 under ETC2 (never ETC2)
         // with Unity's single-channel swizzle applied (`[R, 0, 0, 255]` and `[0, 0, 0, A]`).
@@ -17363,6 +17410,7 @@ mod tests {
         );
         assert_uncompressed(&idx_etc2, &src_etc2, 15);
         assert_uncompressed(&idx_etc2, &src_etc2, 16);
+        assert_uncompressed(&idx_etc2, &src_etc2, 18);
 
         // Pass C: Switch back to ASTC (`03000000`) -> cache restores Astc6x6 cleanly!
         write_project_settings("03000000");
@@ -18105,14 +18153,15 @@ mod tests {
         )
         .unwrap();
 
-        // 2) 64x64 isReadable PNG with 1.1 MB XMP metadata: stripping brings it well below
-        //    the 256 KiB large-raw threshold so it stays a tiny clean PNG instead of inflating.
+        // 2) 64x64 uncompressed (`textureCompression: 0`) isReadable PNG with 1.1 MB XMP metadata:
+        //    stripping brings it well below the 256 KiB large-raw threshold so it stays a tiny
+        //    clean PNG instead of inflating.
         let readable_bytes = make_bloated_png(64, 64, 1_135_000);
         let readable_path = root.join("Assets/ReadableIcon.png");
         fs::write(&readable_path, &readable_bytes).unwrap();
         fs::write(
             root.join("Assets/ReadableIcon.png.meta"),
-            "fileFormatVersion: 2\nguid: 41414141414141414141414141414102\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  sRGBTexture: 1\n",
+            "fileFormatVersion: 2\nguid: 41414141414141414141414141414102\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 0\n",
         )
         .unwrap();
 
