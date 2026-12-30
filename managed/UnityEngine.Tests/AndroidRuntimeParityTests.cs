@@ -1285,6 +1285,76 @@ public static class HashShimProbe
             }
         }
 
+        [Fact]
+        public void AndroidBootConfig_PersistentDataPathUsesExternalDirFromV8AndFallsBackToDataDir()
+        {
+            static byte[] BuildMinimalConfig(uint version, string dataDir, string? persistentDir)
+            {
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
+                void WriteStr(string s)
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(s);
+                    bw.Write((uint)bytes.Length);
+                    bw.Write(bytes);
+                }
+
+                bw.Write((byte)'U'); bw.Write((byte)'B'); bw.Write((byte)'C'); bw.Write((byte)'1');
+                bw.Write(version);
+                WriteStr(dataDir);
+                WriteStr(dataDir + "/managed");
+                WriteStr(dataDir + "/facades");
+                WriteStr("SampleApp");
+                WriteStr("SampleCo");
+                WriteStr("com.sample.App");
+                WriteStr("1.0");
+                WriteStr(Unbound.Runtime.Compat.Measured6000_0);
+                WriteStr("Android OS 14");
+                WriteStr("Device");
+                WriteStr("Assets/Main.unity");
+                bw.Write(0.02f); bw.Write(0.33333334f); bw.Write(1f);
+                bw.Write(0); bw.Write(0);
+                bw.Write(0f); bw.Write(0f); bw.Write(1f);
+                bw.Write((byte)0); bw.Write((byte)0); bw.Write((byte)0);
+                bw.Write((uint)0); // tags
+                bw.Write((uint)0); // layers
+                bw.Write((uint)0); // sorting layers
+                bw.Write((uint)0); // scenes
+                bw.Write((uint)0); // assemblies
+                bw.Write((uint)0); // preloaded
+                bw.Write((uint)0); // builtins
+                bw.Write((byte)0); // has features
+                bw.Write((uint)0); // features
+                bw.Write((uint)0); // input axes
+                bw.Write((uint)0); // shader guids
+                bw.Write((uint)0); // shader headers
+                bw.Write((byte)0); // has runtime initializer manifest
+                bw.Write((uint)0); // runtime initializers
+                if (version >= 2) bw.Write((uint)0); // facade names
+                if (version >= 3) bw.Write((uint)0); // shader defines
+                if (version >= 4) bw.Write(0); // active input handler
+                if (version >= 5) WriteStr(""); // cloud project id
+                if (version >= 6) bw.Write(4096); // system memory mb
+                if (version >= 7) { WriteStr("en-US"); bw.Write(2400); } // locale + cpu freq
+                if (version >= 8) bw.Write((uint)0); // asset index
+                if (version >= 9) WriteStr(persistentDir ?? "");
+                bw.Flush();
+                return ms.ToArray();
+            }
+
+            string dataDir = "/data/user/0/com.sample.App/files/unbound";
+            string externalDir = "/storage/emulated/0/Android/data/com.sample.App/files";
+
+            var v9 = AndroidEntry.ParseBootConfigBinary(BuildMinimalConfig(9, dataDir, externalDir));
+            Assert.Equal(externalDir, v9.PersistentDataDir);
+            Assert.Equal(externalDir, AndroidEntry.ResolvePersistentDataPath(v9));
+
+            // Control: legacy v8 config (without PersistentDataDir) falls back to <dataDir>/persistent.
+            var v8 = AndroidEntry.ParseBootConfigBinary(BuildMinimalConfig(8, dataDir, null));
+            Assert.Equal("", v8.PersistentDataDir);
+            Assert.Equal(Path.Combine(dataDir, "persistent"), AndroidEntry.ResolvePersistentDataPath(v8));
+        }
+
         sealed class OnValidateProbeSo : ScriptableObject
         {
             public int ValidateCount;

@@ -3906,7 +3906,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 8;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 9;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -4342,9 +4342,26 @@ pub(crate) fn read_android_processor_frequency_mhz() -> i32 {
     )
 }
 
+/// Resolves `Application.persistentDataPath` on Android to match Unity's contract:
+/// prefers the app-specific external files directory (`Context.getExternalFilesDir(null)`,
+/// e.g. `/storage/emulated/0/Android/data/<pkg>/files`), falls back to the app-specific
+/// internal files directory (`Context.getFilesDir()`, e.g. `/data/user/0/<pkg>/files`),
+/// and finally `<data_dir>/persistent` if neither Android path is available.
+pub(crate) fn resolve_android_persistent_data_dir(
+    external_data_path: Option<PathBuf>,
+    internal_data_path: Option<PathBuf>,
+    data_dir: &std::path::Path,
+) -> PathBuf {
+    external_data_path
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| internal_data_path.filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| data_dir.join("persistent"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_boot_config_binary(
     data_dir: &std::path::Path,
+    persistent_data_dir: &std::path::Path,
     managed_dir: &std::path::Path,
     facade_dir: &std::path::Path,
     manifest: &AndroidPackManifest,
@@ -4570,6 +4587,8 @@ pub(crate) fn encode_boot_config_binary(
         w.write_i64(entry.main_file_id);
         w.write_opt_str(entry.main_name.as_deref());
     }
+
+    w.write_str(&persistent_data_dir.to_string_lossy());
 
     w.buf
 }
@@ -5455,8 +5474,14 @@ mod android_coreclr {
         let builtins = super::builtin_resources_for_version(&manifest.unity_version);
         let features = super::compat_features_for_version(&manifest.unity_version);
         let input_axes = super::load_input_axes(&data_dir, &manifest.unity_version);
+        let persistent_data_dir = super::resolve_android_persistent_data_dir(
+            app.external_data_path(),
+            app.internal_data_path(),
+            &data_dir,
+        );
         let cfg_bytes = super::encode_boot_config_binary(
             &data_dir,
+            &persistent_data_dir,
             &managed_dir,
             &facade_dir,
             manifest,
@@ -7279,8 +7304,11 @@ InputManager:
             axis: 0,
             joy_num: 0,
         }];
+        let persistent_dir =
+            std::path::Path::new("/storage/emulated/0/Android/data/com.test.app/files");
         let bytes = encode_boot_config_binary(
             std::path::Path::new("/data/unbound"),
+            persistent_dir,
             std::path::Path::new("/data/unbound/managed"),
             std::path::Path::new("/data/unbound/facades"),
             &manifest,
@@ -7306,9 +7334,20 @@ InputManager:
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
         let cloud_id = b"264da68f-1111-2222-3333-444455556666";
         let locale = b"en-US";
-        // Trailing fields in v8: active_input_handler (4) + cloud_id (4+len) + mem (4)
-        // + locale (4+len) + freq (4) + asset_index count (4, 0 entries here).
-        let tail_start = bytes.len() - 4 - 4 - locale.len() - 4 - 4 - cloud_id.len() - 4 - 4;
+        // Trailing fields in v9: active_input_handler (4) + cloud_id (4+len) + mem (4)
+        // + locale (4+len) + freq (4) + asset_index count (4, 0 entries) + persistent_dir (4+len).
+        let persistent_bytes = persistent_dir.to_string_lossy().into_owned().into_bytes();
+        let tail_start = bytes.len()
+            - persistent_bytes.len()
+            - 4
+            - 4
+            - 4
+            - locale.len()
+            - 4
+            - 4
+            - cloud_id.len()
+            - 4
+            - 4;
         assert_eq!(
             i32::from_le_bytes(bytes[tail_start..tail_start + 4].try_into().unwrap()),
             2
@@ -7351,7 +7390,20 @@ InputManager:
             u32::from_le_bytes(bytes[asset_idx_off..asset_idx_off + 4].try_into().unwrap()),
             0
         );
-        assert_eq!(asset_idx_off + 4, bytes.len());
+        let persistent_len_off = asset_idx_off + 4;
+        assert_eq!(
+            u32::from_le_bytes(
+                bytes[persistent_len_off..persistent_len_off + 4]
+                    .try_into()
+                    .unwrap()
+            ) as usize,
+            persistent_bytes.len()
+        );
+        assert_eq!(
+            &bytes[persistent_len_off + 4..persistent_len_off + 4 + persistent_bytes.len()],
+            persistent_bytes.as_slice()
+        );
+        assert_eq!(persistent_len_off + 4 + persistent_bytes.len(), bytes.len());
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",
@@ -7369,6 +7421,33 @@ InputManager:
             START_PLAYER_VERSION
         );
         assert!(String::from_utf8_lossy(&start_bytes).contains("TestGPU"));
+    }
+
+    #[test]
+    fn resolve_android_persistent_data_dir_prefers_external_then_internal_then_data_dir() {
+        let data_dir = std::path::Path::new("/data/user/0/com.example.App/files/unbound");
+        assert_eq!(
+            resolve_android_persistent_data_dir(
+                Some(PathBuf::from(
+                    "/storage/emulated/0/Android/data/com.example.App/files"
+                )),
+                Some(PathBuf::from("/data/user/0/com.example.App/files")),
+                data_dir,
+            ),
+            PathBuf::from("/storage/emulated/0/Android/data/com.example.App/files")
+        );
+        assert_eq!(
+            resolve_android_persistent_data_dir(
+                None,
+                Some(PathBuf::from("/data/user/0/com.example.App/files")),
+                data_dir,
+            ),
+            PathBuf::from("/data/user/0/com.example.App/files")
+        );
+        assert_eq!(
+            resolve_android_persistent_data_dir(Some(PathBuf::new()), None, data_dir),
+            data_dir.join("persistent")
+        );
     }
 
     #[test]

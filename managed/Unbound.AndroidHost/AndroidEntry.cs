@@ -13,6 +13,7 @@ namespace Unbound.AndroidHost;
 internal sealed class AndroidBootConfig
 {
     public string DataDir { get; set; } = "";
+    public string PersistentDataDir { get; set; } = "";
     public string ManagedDir { get; set; } = "";
     public string FacadeDir { get; set; } = "";
     public string ProductName { get; set; } = "UnboundPlayer";
@@ -755,7 +756,19 @@ public static unsafe class AndroidEntry
             ProjectInfo.ProjectRootPath = cfg.DataDir;
             ProjectInfo.UnboundDirectoryPath = cfg.DataDir;
             ProjectInfo.AssetsPath = Path.Combine(cfg.DataDir, "assets", "Assets");
-            ProjectInfo.PersistentDataPath = Path.Combine(cfg.DataDir, "persistent");
+            string persistentPath = ResolvePersistentDataPath(cfg);
+            try
+            {
+                Directory.CreateDirectory(persistentPath);
+            }
+            catch (Exception ex)
+            {
+                string fallback = Path.Combine(cfg.DataDir, "persistent");
+                LogError($"Unbound.AndroidHost: failed to create persistentDataPath '{persistentPath}' ({ex.Message}); falling back to '{fallback}'");
+                persistentPath = fallback;
+                Directory.CreateDirectory(persistentPath);
+            }
+            ProjectInfo.PersistentDataPath = persistentPath;
             ProjectInfo.TemporaryCachePathOverride = Path.Combine(cfg.DataDir, "cache");
             ProjectInfo.ReadOnly = true;
             ProjectInfo.Features.Clear();
@@ -771,7 +784,6 @@ public static unsafe class AndroidEntry
             {
                 ProjectInfo.Features.Add("ImplicitUguiReferences");
             }
-            Directory.CreateDirectory(ProjectInfo.PersistentDataPath);
             Directory.CreateDirectory(ProjectInfo.TemporaryCachePathOverride);
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
 
@@ -1460,11 +1472,18 @@ public static unsafe class AndroidEntry
         ProjectInfo.CloudProjectId = cfg.CloudProjectId ?? "";
     }
 
+    internal static string ResolvePersistentDataPath(AndroidBootConfig cfg)
+    {
+        if (!string.IsNullOrWhiteSpace(cfg.PersistentDataDir))
+            return cfg.PersistentDataDir;
+        return Path.Combine(cfg.DataDir, "persistent");
+    }
+
     internal static AndroidBootConfig ParseBootConfigBinary(ReadOnlySpan<byte> data)
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 8)
+        if (version < 1 || version > 9)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1544,6 +1563,8 @@ public static unsafe class AndroidEntry
         }
         if (version >= 8)
             cfg.AssetIndex = r.ReadStandaloneAssetIndex();
+        if (version >= 9)
+            cfg.PersistentDataDir = r.ReadStr();
         return cfg;
     }
 
