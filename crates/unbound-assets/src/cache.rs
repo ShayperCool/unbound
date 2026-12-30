@@ -13,16 +13,16 @@
 //! partial entry and concurrent importers of the same asset are harmless.
 //!
 //! Fast path: hashing every source on each start would read the whole project. An index maps each
-//! file path to its `(mtime, size)` and content hash; files whose `mtime` and size match are not
-//! read. The index is one file, `<dir>/index.bin`, replaced atomically by [`AssetCache::save`]
-//! (also on drop).
+//! file path to its metadata stamp (`mtime`, `size`, plus inode and `ctime` on Unix) and content
+//! hash; files whose stamp matches are not read. The index is one file, `<dir>/index.bin`,
+//! replaced atomically by [`AssetCache::save`] (also on drop).
 //!
 //! All methods take `&self` and are safe to call from many threads (rayon).
 use crate::{IMPORTER_FORMAT_VERSION, Importer};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -39,7 +39,7 @@ const ENTRY_MAGIC: &[u8; 4] = b"UAI2";
 /// Maximum accepted uncompressed header size when reading a cache entry's fast header.
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 /// Layout version of the index file; a mismatch discards the index.
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 /// Whether a request was served from the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +48,92 @@ pub enum Outcome {
     Imported,
 }
 
+/// File metadata fingerprint extracted from [`fs::Metadata`] for fast cache validation.
+///
+/// On Unix, inode (`st_ino`) and status-change timestamp (`st_ctime` / `st_ctime_nsec`) are
+/// tracked alongside `(mtime_ns, size)` so unlink-and-recreate or same-length overwrites within
+/// the same coarse `mtime` tick still invalidate cached hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMetadataStamp {
+    pub mtime_ns: u128,
+    pub size: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime_ns: i128,
+}
+
+impl FileMetadataStamp {
+    /// Extracts a metadata fingerprint from [`fs::Metadata`].
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self::from_metadata_with_mtime(meta, mtime_ns)
+    }
+
+    /// Extracts a metadata fingerprint using a precomputed `mtime_ns` (nanoseconds since
+    /// [`UNIX_EPOCH`], or `0` if unavailable).
+    pub fn from_metadata_with_mtime(meta: &fs::Metadata, mtime_ns: u128) -> Self {
+        #[cfg(unix)]
+        let (ino, ctime_ns) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.ino(),
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            )
+        };
+        Self {
+            mtime_ns,
+            size: meta.len(),
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime_ns,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct FileStamp {
     mtime_ns: u128,
     size: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_ns: i128,
     hash: [u8; 32],
+}
+
+impl FileStamp {
+    fn from_meta(meta: FileMetadataStamp, hash: [u8; 32]) -> Self {
+        Self {
+            mtime_ns: meta.mtime_ns,
+            size: meta.size,
+            #[cfg(unix)]
+            ino: meta.ino,
+            #[cfg(unix)]
+            ctime_ns: meta.ctime_ns,
+            hash,
+        }
+    }
+
+    fn matches(&self, meta: FileMetadataStamp) -> bool {
+        #[cfg(unix)]
+        {
+            self.mtime_ns == meta.mtime_ns
+                && self.size == meta.size
+                && self.ino == meta.ino
+                && self.ctime_ns == meta.ctime_ns
+        }
+        #[cfg(not(unix))]
+        {
+            self.mtime_ns == meta.mtime_ns && self.size == meta.size
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -76,6 +157,12 @@ fn shard_index(key: &str) -> usize {
 pub struct AssetCache {
     dir: PathBuf,
     shards: Box<[RwLock<HashMap<String, FileStamp>>]>,
+    /// Keys evicted after a `NotFound` observation or explicit [`AssetCache::invalidate_path`].
+    /// Retained until [`AssetCache::save`] drains them and strips them from on-disk `index.bin`
+    /// before merging `shards`, so deleted files cannot be resurrected from disk and recreated
+    /// files with an older `mtime` cleanly replace prior on-disk stamps. Always acquired after
+    /// any `shards[i]` lock.
+    evicted: Mutex<HashSet<String>>,
     dirty: AtomicBool,
     dirty_updates: AtomicUsize,
     /// Settings an asset imports with in this session in place of its `.meta`'s (what the
@@ -131,6 +218,7 @@ impl AssetCache {
         Self {
             dir,
             shards,
+            evicted: Mutex::new(HashSet::new()),
             dirty: AtomicBool::new(false),
             dirty_updates: AtomicUsize::new(0),
             settings: Mutex::new(HashMap::new()),
@@ -592,45 +680,80 @@ impl AssetCache {
         Ok((Arc::new(output), Outcome::Imported))
     }
 
-    /// The content hash of `path`, from the index when its mtime and size are unchanged; else the
+    /// Evicts any cached file-hash stamp for `path` and records a tombstone so [`AssetCache::save`]
+    /// also drops any older stamp for `path` persisted in `index.bin`.
+    pub fn invalidate_path(&self, path: &Path) {
+        let key: std::borrow::Cow<'_, str> = match path.to_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => path.to_string_lossy(),
+        };
+        self.evict_key(key.as_ref());
+    }
+
+    fn evict_key(&self, key: &str) {
+        let shard = shard_index(key);
+        let mut map = self.shards[shard].write().unwrap();
+        let removed = map.remove(key).is_some();
+        let newly_evicted = {
+            let mut evicted = self.evicted.lock().unwrap();
+            if evicted.contains(key) {
+                false
+            } else {
+                evicted.insert(key.to_owned());
+                true
+            }
+        };
+        drop(map);
+        if removed || newly_evicted {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// The content hash of `path`, from the index when its metadata stamp is unchanged; else the
     /// file is read (and its bytes returned, so the caller need not read it again).
     fn content_hash(&self, path: &Path) -> Result<([u8; 32], Option<Vec<u8>>)> {
-        let stat = fs::metadata(path)?;
-        let mtime_ns = stat
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let size = stat.len();
-        if mtime_ns != 0
-            && let Some(hash) = self.cached_hash(path, mtime_ns, size)
+        let stat = match fs::metadata(path) {
+            Ok(stat) => stat,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.invalidate_path(path);
+                }
+                return Err(e.into());
+            }
+        };
+        let meta_stamp = FileMetadataStamp::from_metadata(&stat);
+        if meta_stamp.mtime_ns != 0
+            && let Some(hash) = self.cached_hash(path, meta_stamp)
         {
             return Ok((hash, None));
         }
-        let bytes = fs::read(path)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.invalidate_path(path);
+                }
+                return Err(e.into());
+            }
+        };
         let hash = *blake3::hash(&bytes).as_bytes();
         // A file rewritten between the stat and the read gets a fresh stat next time.
-        if bytes.len() as u64 == size {
+        if bytes.len() as u64 == meta_stamp.size {
             let name = path.to_string_lossy().into_owned();
             let shard = shard_index(&name);
-            self.shards[shard].write().unwrap().insert(
-                name,
-                FileStamp {
-                    mtime_ns,
-                    size,
-                    hash,
-                },
-            );
-            self.dirty.store(true, Ordering::Relaxed);
+            self.shards[shard]
+                .write()
+                .unwrap()
+                .insert(name, FileStamp::from_meta(meta_stamp, hash));
+            self.dirty.store(true, Ordering::Release);
             self.dirty_updates.fetch_add(1, Ordering::Relaxed);
         }
         Ok((hash, Some(bytes)))
     }
 
-    /// Returns a cached BLAKE3 hash for `path` if the index holds a matching `(mtime_ns, size)`.
-    pub fn cached_hash(&self, path: &Path, mtime_ns: u128, size: u64) -> Option<[u8; 32]> {
-        if mtime_ns == 0 {
+    /// Returns a cached BLAKE3 hash for `path` if the index holds a matching [`FileMetadataStamp`].
+    pub fn cached_hash(&self, path: &Path, stamp: FileMetadataStamp) -> Option<[u8; 32]> {
+        if stamp.mtime_ns == 0 {
             return None;
         }
         let key: std::borrow::Cow<'_, str> = match path.to_str() {
@@ -639,28 +762,24 @@ impl AssetCache {
         };
         let shard = shard_index(key.as_ref());
         let map = self.shards[shard].read().unwrap();
-        let stamp = map.get(key.as_ref())?;
-        (stamp.mtime_ns == mtime_ns && stamp.size == size).then_some(stamp.hash)
+        let entry = map.get(key.as_ref())?;
+        entry.matches(stamp).then_some(entry.hash)
     }
 
-    /// Batch-inserts freshly computed `(path, mtime_ns, size, blake3_hash)` entries into the index.
-    pub fn record_hashes(&self, stamps: impl IntoIterator<Item = (String, u128, u64, [u8; 32])>) {
+    /// Batch-inserts freshly computed `(path, metadata_stamp, blake3_hash)` entries into the index.
+    pub fn record_hashes(
+        &self,
+        stamps: impl IntoIterator<Item = (String, FileMetadataStamp, [u8; 32])>,
+    ) {
         let mut grouped: Vec<Vec<(String, FileStamp)>> =
             (0..INDEX_SHARDS).map(|_| Vec::new()).collect();
         let mut added = 0usize;
-        for (path, mtime_ns, size, hash) in stamps {
-            if mtime_ns == 0 {
+        for (path, meta_stamp, hash) in stamps {
+            if meta_stamp.mtime_ns == 0 {
                 continue;
             }
             let s = shard_index(&path);
-            grouped[s].push((
-                path,
-                FileStamp {
-                    mtime_ns,
-                    size,
-                    hash,
-                },
-            ));
+            grouped[s].push((path, FileStamp::from_meta(meta_stamp, hash)));
             added += 1;
         }
         if added == 0 {
@@ -685,7 +804,7 @@ impl AssetCache {
                 }
             }
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Release);
         self.dirty_updates.fetch_add(added, Ordering::Relaxed);
     }
 
@@ -818,19 +937,44 @@ impl AssetCache {
     /// other's file-hash stamps.
     pub fn save(&self) -> Result<()> {
         static INDEX_SAVE_LOCK: Mutex<()> = Mutex::new(());
-        if !self.dirty.swap(false, Ordering::Relaxed) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
         let _save_guard = INDEX_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let index_path = self.dir.join("index.bin");
-        let mut merged = fs::read(&index_path)
-            .ok()
-            .and_then(|bytes| postcard::from_bytes::<Index>(&bytes).ok())
-            .filter(|index| index.version == INDEX_VERSION)
-            .unwrap_or_else(|| Index {
-                version: INDEX_VERSION,
-                files: HashMap::new(),
-            });
+        let (index_existed, mut merged) = match fs::read(&index_path) {
+            Ok(bytes) => {
+                let parsed = postcard::from_bytes::<Index>(&bytes)
+                    .ok()
+                    .filter(|index| index.version == INDEX_VERSION)
+                    .unwrap_or_else(|| Index {
+                        version: INDEX_VERSION,
+                        files: HashMap::new(),
+                    });
+                (true, parsed)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                false,
+                Index {
+                    version: INDEX_VERSION,
+                    files: HashMap::new(),
+                },
+            ),
+            Err(_) => (
+                true,
+                Index {
+                    version: INDEX_VERSION,
+                    files: HashMap::new(),
+                },
+            ),
+        };
+        let evicted_keys = {
+            let mut evicted = self.evicted.lock().unwrap();
+            std::mem::take(&mut *evicted)
+        };
+        for key in &evicted_keys {
+            merged.files.remove(key);
+        }
         for shard in self.shards.iter() {
             let map = shard.read().unwrap();
             merged.files.reserve(map.len());
@@ -843,11 +987,19 @@ impl AssetCache {
                 }
             }
         }
-        let bytes = postcard::to_allocvec(&merged)?;
-        let res = self
-            .write_atomic(&index_path, &bytes)
-            .inspect_err(|_| self.dirty.store(true, Ordering::Relaxed));
-        if res.is_ok() {
+        if !index_existed && merged.files.is_empty() {
+            self.dirty_updates.store(0, Ordering::Relaxed);
+            return Ok(());
+        }
+        let res = postcard::to_allocvec(&merged)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| self.write_atomic(&index_path, &bytes));
+        if res.is_err() {
+            if !evicted_keys.is_empty() {
+                self.evicted.lock().unwrap().extend(evicted_keys);
+            }
+            self.dirty.store(true, Ordering::Release);
+        } else {
             self.dirty_updates.store(0, Ordering::Relaxed);
         }
         res
@@ -1581,17 +1733,16 @@ mod tests {
 
         // Monotonic stamp preservation: saving an older stamp for a_src must not overwrite a newer
         // stamp already persisted on disk.
-        let newer_stamp = FileStamp {
+        let newer_meta = FileMetadataStamp {
             mtime_ns: u128::MAX - 1,
             size: 99,
-            hash: [7u8; 32],
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime_ns: 0,
         };
-        reloaded.record_hashes([(
-            a_src.to_string_lossy().into_owned(),
-            newer_stamp.mtime_ns,
-            newer_stamp.size,
-            newer_stamp.hash,
-        )]);
+        let newer_hash = [7u8; 32];
+        reloaded.record_hashes([(a_src.to_string_lossy().into_owned(), newer_meta, newer_hash)]);
         reloaded.save().unwrap();
 
         prewarm.dirty.store(true, Ordering::Relaxed);
@@ -1599,8 +1750,8 @@ mod tests {
 
         let check = AssetCache::new(&cache_dir);
         let kept = check.index_snapshot()[a_src.to_string_lossy().as_ref()];
-        assert_eq!(kept.mtime_ns, newer_stamp.mtime_ns);
-        assert_eq!(kept.hash, newer_stamp.hash);
+        assert_eq!(kept.mtime_ns, newer_meta.mtime_ns);
+        assert_eq!(kept.hash, newer_hash);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1753,6 +1904,178 @@ mod tests {
         assert_eq!(*val, "recovered");
         assert_eq!(outcome, Outcome::Imported);
         assert_eq!(importer2.calls.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notfound_evicts_stale_stamp_in_memory_and_across_save_reopen() {
+        let dir = temp_dir("notfound-evict");
+        let cache_dir = dir.join("cache");
+        let path = dir.join("Paint.mtl");
+        let key = path.to_string_lossy().into_owned();
+
+        let first = b"newmtl Paint\nKd 1 0 0\nTr 0.2\n";
+        let second = b"newmtl Paint\nmap_Kd Tint.png\n";
+        let third = b"newmtl Paint\nmap_Kd Next.png\n";
+        assert_eq!(first.len(), 29);
+        assert_eq!(second.len(), 29);
+        assert_eq!(third.len(), 29);
+        let hash1 = *blake3::hash(first).as_bytes();
+        let hash2 = *blake3::hash(second).as_bytes();
+        let hash3 = *blake3::hash(third).as_bytes();
+        assert_ne!(hash1, hash2);
+        assert_ne!(hash2, hash3);
+
+        // Step 1: hash initial 29-byte file and persist to index.bin.
+        fs::write(&path, first).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = AssetCache::new(&cache_dir);
+        assert_eq!(cache.content_hash_of(&path).unwrap(), hash1);
+        cache.save().unwrap();
+
+        // Step 2: remove file and query while missing -> NotFound evicts the stale stamp.
+        fs::remove_file(&path).unwrap();
+        let err = cache.content_hash_of(&path).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        assert!(!cache.index_snapshot().contains_key(&key));
+
+        // Step 3: recreate with different 29-byte content and the exact same mtime.
+        fs::write(&path, second).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            cache.content_hash_of(&path).unwrap(),
+            hash2,
+            "recreated same-size same-mtime file must hash fresh bytes in memory"
+        );
+
+        // Step 4: save and reopen -> must retain the new hash, never the stale one from disk.
+        cache.save().unwrap();
+        let reopened = AssetCache::new(&cache_dir);
+        assert_eq!(
+            reopened.content_hash_of(&path).unwrap(),
+            hash2,
+            "reopened cache must return new hash after save()"
+        );
+
+        // Step 5: remove -> NotFound -> save() -> reopen must strip the key from index.bin so
+        // it cannot be resurrected on disk.
+        fs::remove_file(&path).unwrap();
+        let err = reopened.content_hash_of(&path).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        reopened.save().unwrap();
+
+        let after_evict = AssetCache::new(&cache_dir);
+        assert!(
+            !after_evict.index_snapshot().contains_key(&key),
+            "evicted key must be stripped from index.bin on save()"
+        );
+        fs::write(&path, third).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(after_evict.content_hash_of(&path).unwrap(), hash3);
+        after_evict.save().unwrap();
+
+        // Step 5b: delete -> NotFound -> recreate with an OLDER mtime -> content_hash_of -> save()
+        // -> reopen must replace the stripped disk entry instead of resurrecting the newer-mtime
+        // pre-eviction hash from index.bin.
+        let older_mtime = mtime
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or(UNIX_EPOCH + std::time::Duration::from_secs(1));
+        fs::remove_file(&path).unwrap();
+        let err = after_evict.content_hash_of(&path).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        fs::write(&path, first).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(older_mtime)
+            .unwrap();
+        assert_eq!(after_evict.content_hash_of(&path).unwrap(), hash1);
+        after_evict.save().unwrap();
+        let reopened_older = AssetCache::new(&cache_dir);
+        assert_eq!(
+            reopened_older.content_hash_of(&path).unwrap(),
+            hash1,
+            "post-eviction recreate with older mtime must not resurrect stale disk hash"
+        );
+        // Restore hash3 with original mtime for the defense-in-depth check below.
+        fs::write(&path, third).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(after_evict.content_hash_of(&path).unwrap(), hash3);
+
+        // Step 6: cross-handle eviction — handle opened before another handle saved index.bin
+        // still strips the key on save() when invalidated.
+        let other = dir.join("Other.mtl");
+        let other_key = other.to_string_lossy().into_owned();
+        fs::write(&other, first).unwrap();
+        let older_handle = AssetCache::new(&cache_dir);
+        let writer_handle = AssetCache::new(&cache_dir);
+        assert_eq!(writer_handle.content_hash_of(&other).unwrap(), hash1);
+        writer_handle.save().unwrap();
+        fs::remove_file(&other).unwrap();
+        older_handle.invalidate_path(&other);
+        older_handle.save().unwrap();
+        let verified = AssetCache::new(&cache_dir);
+        assert!(!verified.index_snapshot().contains_key(&other_key));
+
+        // Step 7 (Unix defense-in-depth): cached_hash rejects mismatched ino or ctime_ns even
+        // when mtime_ns and size match.
+        #[cfg(unix)]
+        {
+            let meta = fs::metadata(&path).unwrap();
+            let stamp = FileMetadataStamp::from_metadata(&meta);
+            assert_eq!(after_evict.cached_hash(&path, stamp), Some(hash3));
+            let mut diff_ino = stamp;
+            diff_ino.ino = diff_ino.ino.wrapping_add(1);
+            assert_eq!(after_evict.cached_hash(&path, diff_ino), None);
+            let mut diff_ctime = stamp;
+            diff_ctime.ctime_ns += 1;
+            assert_eq!(after_evict.cached_hash(&path, diff_ctime), None);
+        }
+
+        // Step 8: legacy INDEX_VERSION=1 index.bin is discarded cleanly.
+        #[derive(Serialize)]
+        struct LegacyIndex {
+            version: u32,
+            files: HashMap<String, (u128, u64, [u8; 32])>,
+        }
+        let legacy_dir = dir.join("legacy-v1-cache");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let mut legacy_files = HashMap::new();
+        legacy_files.insert(key.clone(), (12345u128, 29u64, hash1));
+        let legacy_bytes = postcard::to_allocvec(&LegacyIndex {
+            version: 1,
+            files: legacy_files,
+        })
+        .unwrap();
+        fs::write(legacy_dir.join("index.bin"), legacy_bytes).unwrap();
+        let from_legacy = AssetCache::new(&legacy_dir);
+        assert!(from_legacy.index_snapshot().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

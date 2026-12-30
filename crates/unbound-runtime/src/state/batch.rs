@@ -750,7 +750,7 @@ pub(super) fn project_imports_stat_binary_with_cache(
         i64,
         i64,
         [u8; 32],
-        Option<(String, u128, u64, [u8; 32])>,
+        Option<(String, unbound_assets::FileMetadataStamp, [u8; 32])>,
     ) {
         if item.path.is_empty() {
             return (STATUS_MISSING, -1, 0, [0u8; 32], None);
@@ -758,7 +758,14 @@ pub(super) fn project_imports_stat_binary_with_cache(
         let path = std::path::Path::new(item.path);
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
-            Err(_) => return (STATUS_MISSING, -1, 0, [0u8; 32], None),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && let Some(c) = cache
+                {
+                    c.invalidate_path(path);
+                }
+                return (STATUS_MISSING, -1, 0, [0u8; 32], None);
+            }
         };
         if meta.is_dir() {
             return (STATUS_FOLDER, 0, 0, [0u8; 32], None);
@@ -772,8 +779,10 @@ pub(super) fn project_imports_stat_binary_with_cache(
         if item.has_known && item.known_size == size && item.known_ticks == ticks {
             return (STATUS_UNCHANGED, size, ticks, [0u8; 32], None);
         }
+        let meta_stamp =
+            unbound_assets::FileMetadataStamp::from_metadata_with_mtime(&meta, mtime_ns);
         if let Some(c) = cache
-            && let Some(hash) = c.cached_hash(path, mtime_ns, size_u64)
+            && let Some(hash) = c.cached_hash(path, meta_stamp)
         {
             return (STATUS_BLAKE3, size, ticks, hash, None);
         }
@@ -783,10 +792,17 @@ pub(super) fn project_imports_stat_binary_with_cache(
         match hash_file_blake3(path, size_u64) {
             Ok((hash, read_len)) => {
                 let record = (cache.is_some() && mtime_ns != 0 && read_len == size_u64)
-                    .then(|| (item.path.to_string(), mtime_ns, size_u64, hash));
+                    .then(|| (item.path.to_string(), meta_stamp, hash));
                 (STATUS_BLAKE3, size, ticks, hash, record)
             }
-            Err(_) => (STATUS_UNREADABLE, size, ticks, [0u8; 32], None),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && let Some(c) = cache
+                {
+                    c.invalidate_path(path);
+                }
+                (STATUS_UNREADABLE, size, ticks, [0u8; 32], None)
+            }
         }
     };
 

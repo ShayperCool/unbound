@@ -586,13 +586,13 @@ fn project_imports_stat_binary_hashes_caches_and_shortcuts_unchanged() {
 
     // Cache was warmed with the BLAKE3 hash of `small`.
     let small_meta = std::fs::metadata(&small).unwrap();
-    let mtime_ns = small_meta
-        .modified()
-        .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    assert_eq!(cache.cached_hash(&small, mtime_ns, 12), Some(h0));
+    assert_eq!(
+        cache.cached_hash(
+            &small,
+            unbound_assets::FileMetadataStamp::from_metadata(&small_meta)
+        ),
+        Some(h0)
+    );
 
     // Second call with matching (size, ticks) returns Unchanged (2).
     let req2 = encode(&[(&small_s, true, sz0, t0)]);
@@ -656,6 +656,81 @@ fn project_imports_stat_binary_hashes_caches_and_shortcuts_unchanged() {
         &resp_mod[17..49],
         blake3::hash(&modified_bytes).as_bytes().as_slice()
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_imports_stat_evicts_notfound_entry_from_asset_cache() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-project-imports-stat-evict-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_dir = dir.join("Cache");
+    let file = dir.join("Paint.mtl");
+    let first = b"newmtl Paint\nKd 1 0 0\nTr 0.2\n";
+    let second = b"newmtl Paint\nmap_Kd Tint.png\n";
+    assert_eq!(first.len(), 29);
+    assert_eq!(second.len(), 29);
+    let hash1 = *blake3::hash(first).as_bytes();
+    let hash2 = *blake3::hash(second).as_bytes();
+
+    std::fs::write(&file, first).unwrap();
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let file_s = file.to_string_lossy().into_owned();
+    let cache = unbound_assets::AssetCache::new(&cache_dir);
+
+    let encode_one = |path: &str| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0u8);
+        buf.extend_from_slice(&(-1i64).to_le_bytes());
+        buf.extend_from_slice(&0i64.to_le_bytes());
+        buf
+    };
+
+    // Warm cache via batch stat and persist to index.bin.
+    let resp1 =
+        super::project_imports_stat_binary_with_cache(&encode_one(&file_s), Some(&cache)).unwrap();
+    assert_eq!(resp1[0], 3);
+    assert_eq!(&resp1[17..49], hash1.as_slice());
+    cache.save().unwrap();
+
+    // Remove file and stat -> STATUS_MISSING (0) evicts the cached stamp.
+    std::fs::remove_file(&file).unwrap();
+    let resp2 =
+        super::project_imports_stat_binary_with_cache(&encode_one(&file_s), Some(&cache)).unwrap();
+    assert_eq!(resp2[0], 0);
+    cache.save().unwrap();
+
+    // Recreate with different 29-byte content and the exact same mtime.
+    std::fs::write(&file, second).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    // Both in-memory and reopened cache must report hash2 (never stale hash1).
+    let resp3 =
+        super::project_imports_stat_binary_with_cache(&encode_one(&file_s), Some(&cache)).unwrap();
+    assert_eq!(resp3[0], 3);
+    assert_eq!(&resp3[17..49], hash2.as_slice());
+    cache.save().unwrap();
+
+    let reopened = unbound_assets::AssetCache::new(&cache_dir);
+    let resp4 =
+        super::project_imports_stat_binary_with_cache(&encode_one(&file_s), Some(&reopened))
+            .unwrap();
+    assert_eq!(resp4[0], 3);
+    assert_eq!(&resp4[17..49], hash2.as_slice());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

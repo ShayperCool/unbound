@@ -89,7 +89,7 @@ pub mod tracker;
 #[cfg(feature = "full")]
 pub use audio::{AudioImporter, AudioSettings, ImportedAudio};
 #[cfg(feature = "full")]
-pub use cache::{AssetCache, Outcome};
+pub use cache::{AssetCache, FileMetadataStamp, Outcome};
 #[cfg(feature = "full")]
 pub use meta::{FileIdSource, FileIdTable};
 #[cfg(feature = "full")]
