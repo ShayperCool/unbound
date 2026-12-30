@@ -744,7 +744,10 @@ class LandTrain:
             self.api.die(2, str(error))
         probe_environment = {self.api.RELEASE_VARIABLE: os.environ.get(self.api.RELEASE_VARIABLE, '')}
         changed = self.commit_paths(head)
-        automatic = self.api.automatic_checks(self.worktree, changed, probes, probe_environment, full=full)
+        preliminary = []
+        automatic = self.api.automatic_checks(self.worktree, changed, probes, probe_environment,
+                                               full=full, preliminary=preliminary)
+        self.api.run_preliminary(self.worktree, preliminary)
         self.api.require_clean(self.worktree, 'this worktree')
         if self.git('rev-parse', 'HEAD') != head:
             self.api.die(2, 'branch changed during probe selection; retry the landing')

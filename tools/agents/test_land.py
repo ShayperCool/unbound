@@ -923,6 +923,57 @@ class TrainIntegrationTests(unittest.TestCase):
         self.assertFalse((self.state/'land-queue.json').exists())
         self.assertEqual(self.gates(), [])
 
+    def test_affected_unit_checks_run_before_queue_and_remain_in_postland(self):
+        checks = ['python3 -W ignore -m unittest discover -s tests/projects/control -p test_control.py',
+                  'python3 tests/projects/control/test_control.py', 'python3 run_after_build.py']
+        project = self.repo/'tests/projects/control'
+        (project/'gate.json').write_text(json.dumps({'commands': ['true'], 'fast_commands': checks,
+                                                     'engine_paths': ['crates/alpha/']}))
+        (project/'test_control.py').write_text("""import os, unittest
+from pathlib import Path
+class Control(unittest.TestCase):
+    def test_check(self):
+        self.assertEqual(os.environ['UNBOUND_PROBE_UNITY_VERSION'], '2022.3.10f1')
+        self.assertEqual(os.environ['UNBOUND_SUITE_NO_EDITOR'], '1')
+        self.assertNotIn('UNBOUND_LAND_GATE', os.environ)
+        with Path(os.environ['RESULT']).open('a') as result:
+            result.write('x')
+        self.assertNotIn('broken', Path('crates/alpha/src/lib.rs').read_text())
+if __name__ == '__main__':
+    unittest.main()
+""")
+        self.git('add', '.')
+        self.git('commit', '-qm', 'test(agents): targeted unit checks')
+        result = self.root/'result'
+        def run(name, crate):
+            path = self.branch(name, {f'crates/{crate}/src/lib.rs': f'// {name}\n'})
+            return self.finish([self.start(path, probe_release='2022.3.10f1',
+                                           extra_env={'RESULT': str(result)})])[0]
+        code, log = run('broken', 'alpha')
+        self.assertEqual(code, 5, log)
+        self.assertIn('broken', log)
+        self.assertFalse((self.state/'land-queue.json').exists())
+        self.assertEqual(self.gates(), [])
+        self.assertEqual(result.read_text(), 'xx')
+        code, log = run('unaffected', 'beta')
+        self.assertEqual(code, 0, log)
+        self.assertEqual(result.read_text(), 'xx')
+        code, log = run('fixed', 'alpha')
+        self.assertEqual(code, 0, log)
+        self.assertEqual(result.read_text(), 'xxxx')
+        self.assertEqual([row[1] for row in self.rows()[-1]['automatic'] if row[2] == 'fast check'], checks)
+
+    def test_unit_check_cannot_write_into_the_checkout(self):
+        project = 'tests/projects/control'
+        branch = self.branch('writer', {
+            project+'/gate.json': json.dumps({'commands': ['true'],
+                                              'fast_commands': [f'python3 {project}/test_writer.py']}),
+            project+'/test_writer.py': 'from pathlib import Path\nPath("leak.txt").touch()\n'})
+        code, log = self.finish([self.start(branch)])[0]
+        self.assertEqual(code, 5, log)
+        self.assertIn('leak.txt', log)
+        self.assertEqual(self.gates(), [])
+
     def test_automatic_checks_union_each_branch_even_when_later_edits_revert_a_path(self):
         for name, crate in [('left', 'alpha'), ('right', 'beta')]:
             project = self.repo/'tests/projects'/name

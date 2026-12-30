@@ -18,6 +18,8 @@ its original worktree and warm build target.
 Before queueing and again on the candidate tree, --probe checks shell syntax, simple
 command names, literal Python/shell script paths and literal suite selections. Compound
 commands, expansions and build outputs are left to the actual probe after the build.
+Before joining the queue, the caller runs standalone Python unit tests declared in the
+affected probes' fast_commands. These checks retain their post-land coverage on main.
 
 
 Gate:
@@ -214,6 +216,23 @@ def simple_command(command):
         return []
 
 
+def python_arguments(argv):
+    args = argv[1:]
+    while args and args[0] in (*PYTHON_FLAGS, '-W', '-X'):
+        skip = 2 if args[0] in ('-W', '-X') else 1
+        args = args[skip:]
+    return args
+
+
+def unit_check(command):
+    """Other fast checks may call the newly built CLI, e.g. doctor or api-check."""
+    argv = simple_command(command)
+    if not argv or not PYTHON.fullmatch(Path(argv[0]).name):
+        return False
+    args = python_arguments(argv)
+    return args[:2] == ['-m', 'unittest'] or bool(args and Path(args[0]).match('test_*.py'))
+
+
 def validate_probes(worktree, probes, environment=None):
     """Catch mistakes before waiting for a train or building a candidate."""
     def literal(word):
@@ -239,10 +258,7 @@ def validate_probes(worktree, probes, environment=None):
         interpreter = Path(argv[0]).name
         python = PYTHON.fullmatch(interpreter)
         if python or interpreter in ('sh', 'bash', 'dash'):
-            args = argv[1:]
-            while python and args and args[0] in (*PYTHON_FLAGS, '-W', '-X'):
-                skip = 2 if args[0] in ('-W', '-X') else 1
-                args = args[skip:]
+            args = python_arguments(argv) if python else argv[1:]
             if args and args[0] == '--':
                 args = args[1:]
             if args and not args[0].startswith('-') and literal(args[0]):
@@ -339,7 +355,7 @@ def selection_only_change(worktree, path):
     return drop(before) == drop(after)
 
 
-def automatic_probes(worktree, changed, explicit, environment=None):
+def automatic_probes(worktree, changed, explicit, environment=None, *, preliminary=None):
     """Select touched recipes and short checks, validating recipes in the candidate interpreter."""
     from suite import gate_spec, NoRecipe
     projects = worktree/'tests/projects'
@@ -379,6 +395,9 @@ def automatic_probes(worktree, changed, explicit, environment=None):
     catalog = candidate_recipes(worktree, requested)
     for name, prefix, touched, affected, spec in records:
         release = probe_release(prefix, worktree, environment)
+        if affected and preliminary is not None:
+            preliminary.extend((name, command, 'unit check', release)
+                               for command in spec.get('fast_commands', []) if unit_check(command))
         commands = [(None, 'changed files' if touched else 'engine paths')] if affected else []
         commands.extend((command, 'fast check') for command in spec.get('fast_commands', []))
         for command, reason in commands:
@@ -479,11 +498,25 @@ def automatic_key(command, release):
     return ('command', command, release)
 
 
-def automatic_checks(worktree, changed, explicit, environment=None, *, full=False):
+def automatic_checks(worktree, changed, explicit, environment=None, *, full=False, preliminary=None):
     if not full and all(DOCS_ONLY.search(path) for path in changed):
         return []
+    selected = automatic_probes(worktree, changed, explicit, environment, preliminary=preliminary)
     return [(name, command, reason, probe_release(f'tests/projects/{name}', worktree, environment))
-            for name, command, reason in automatic_probes(worktree, changed, explicit, environment)]
+            for name, command, reason in selected]
+
+
+def run_preliminary(worktree, checks):
+    """Run only on the submitting checkout, before acquiring the integration lock."""
+    if not checks:
+        return
+    log = STATE/'logs'/f'preflight-{os.getpid()}-{time.time_ns()}.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    gate = Gate(worktree, 'main', [], False, log, automatic=automatic_union([checks]))
+    gate.env.update(PATH=probe_path(gate.env, STATE/'python'), PYTHONDONTWRITEBYTECODE='1')
+    print(f'land: preliminary unit checks, log {log}', flush=True)
+    with gate.guard_checkout():
+        gate.run_automatic_probes()
 
 
 def automatic_union(groups, explicit=()):
@@ -670,10 +703,16 @@ class Gate:
 
     def run(self):
         self.note('gate started')
+        with self.guard_checkout():
+            self.steps()
+        self.note('gate passed')
+
+    @contextlib.contextmanager
+    def guard_checkout(self):
         # No gate step may write into the checkout (probes run on copies of their projects).
         before = checkout_state(self.worktree)
         try:
-            self.steps()
+            yield
         except BaseException:
             try:
                 self.check_checkout(before, failing=True)
@@ -681,7 +720,6 @@ class Gate:
                 print(f'land: the checkout could not be checked after the failure: {error!r}', file=sys.stderr)
             raise
         self.check_checkout(before)
-        self.note('gate passed')
 
     def check_checkout(self, before, failing=False):
         """Fail the gate (or, when it already fails, report) for every file of the checkout a step
