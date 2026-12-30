@@ -107,12 +107,12 @@ impl Default for UdocPackConfig {
         let default_codec = ChunkCodec::Deflate;
 
         Self {
-            asset_chunk_target_bytes: 512 * 1024,
-            scene_chunk_target_bytes: 4 * 1024 * 1024,
+            asset_chunk_target_bytes: 1024 * 1024,
+            scene_chunk_target_bytes: 8 * 1024 * 1024,
             asset_codec: default_codec,
             scene_codec: default_codec,
-            lzma_dict_bytes: 2 * 1024 * 1024,
-            lzma_preset: 5,
+            lzma_dict_bytes: 4 * 1024 * 1024,
+            lzma_preset: 6,
             deflate_level: 6,
         }
     }
