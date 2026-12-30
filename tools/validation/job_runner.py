@@ -30,6 +30,10 @@ import uuid
 CACHE = Path(os.environ.get('UNBOUND_JOB_RUNNER_STATE') or Path.home()/'.cache/compat')
 CONFIG = CACHE/'job-limits.json'
 TIMINGS = CACHE/'job-timings.jsonl'
+BUILD_WAITERS = CACHE/'build-waiters'
+# Bound the cost even when several months of launcher telemetry are available.
+HISTORY_BYTES = 512*1024
+TIMING_COMMAND_CHARS = 300
 BUILD_TOOLS = {'cargo': {'build', 'test', 'check', 'bench', 'clippy', 'doc',
                          'rustc', 'rustdoc', 'fetch', 'metadata', 'update',
                          'generate-lockfile', 'clean', 'fix'},
@@ -56,6 +60,10 @@ def policy():
     value.setdefault('build_memory_high_bytes', 7*2**30)
     value.setdefault('build_memory_max_bytes', 9*2**30)
     value.setdefault('build_slots', 1)
+    # Let one interactive build bypass FIFO until the oldest ordinary job
+    # has waited two short-job budgets. Keep older policies usable.
+    value.setdefault('short_build_seconds', 60)
+    value.setdefault('build_fifo_after_seconds', 120)
     value.setdefault('engine_slots', 2)
     value.setdefault('gpu_slots', 1)
     value.setdefault('tool_slots', 2)
@@ -71,6 +79,8 @@ def policy():
     value.setdefault('ordinary_nice', 10)
     assert 1 <= value['engine_slots'] <= 8
     assert 1 <= value['build_slots'] <= 3
+    for key in ('short_build_seconds','build_fifo_after_seconds'):
+        assert type(value[key]) is int and value[key] >= 0, key
     assert 1 <= value['gpu_slots'] <= len(GPU_SLOT_NAMES)
     assert 1 <= value['tool_slots'] <= 8
     assert 1 <= value['test_slots'] <= 4
@@ -180,9 +190,171 @@ def needs(kind, config):
     return result
 
 
-def attempt(kind, config):
+def build_family(args):
+    """Group dev test/check invocations across slots and changing test filters."""
+    if len(args) < 2 or args[1] not in ('test', 'check'):
+        return None
+    driver = Path(args[0]).name
+    if driver not in ('cargo', 'forge'):
+        return None
+    profile = 'test' if args[1] == 'test' else 'dev'
+    package = target = None
+    filtered = library = False
+    # Be conservative with unfamiliar options. For example --no-run, workspace
+    # builds and --all-targets should never inherit a filtered test's timings.
+    options = iter(args[2:])
+    for arg in options:
+        if arg == '--':
+            # Only the first plain test argument can safely be assumed to be a
+            # filter. Other arguments could be values for harness switches.
+            if not filtered and next(options, '-').startswith('-'):
+                return None
+            filtered = True
+            break
+        key, sep, value = arg.partition('=')
+        if key in ('-p', '--package', '--target', '--profile', '--features', '-F'):
+            value = value if sep else next(options, '')
+            if not value:
+                return None
+            if key in ('--features', '-F'):
+                continue
+            elif key == '--profile':
+                if value not in ('dev', 'test'):
+                    return None
+                profile = value
+            elif key == '--target':
+                if target is not None:
+                    return None
+                target = value
+            elif package is not None or not re.fullmatch(r'[\w-]+', value):
+                return None
+            else:
+                package = value
+        elif arg == '--lib':
+            library = True
+        elif not arg.startswith('-'):
+            filtered = True
+        elif arg not in ('--locked', '--offline', '--no-default-features', '--quiet', '-q'):
+            return None
+    if not package or (args[1] == 'test' and not filtered and not library):
+        return None
+    return driver, args[1], package, target, profile, library, filtered
+
+
+def short_build(command, config):
+    """Prioritize quick, repeated tests/checks and local metadata queries."""
+    if not config['short_build_seconds'] or not config['build_fifo_after_seconds']:
+        return False
+    args = payload(command)
+    if (len(args) > 1 and Path(args[0]).name in ('cargo', 'forge')
+            and args[1] == 'metadata' and '--no-deps' in args):
+        return True
+    family = build_family(args)
+    if not family:
+        return False
+    try:
+        with TIMINGS.open('rb') as history:
+            offset = max(0, os.fstat(history.fileno()).st_size - HISTORY_BYTES)
+            history.seek(offset)
+            tail = history.read(HISTORY_BYTES)
+            if offset:
+                tail = tail.partition(b'\n')[2]  # Drop the partial leading record.
+    except OSError:
+        return False
+    matches = 0
+    for line in reversed(tail.splitlines()):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # Concurrent append or malformed telemetry.
+        if not isinstance(row, dict) or row.get('kind') != 'build':
+            continue
+        cmd = row.get('cmd')
+        if not isinstance(cmd, str) or len(cmd) >= TIMING_COMMAND_CHARS or build_family(cmd.split()) != family:
+            continue
+        duration = row.get('run_s')
+        if type(duration) not in (int, float) or not 0 <= duration <= config['short_build_seconds']:
+            return False  # Even a failed run can reveal a long compile.
+        if row.get('exit') == 0:
+            matches += 1
+            if matches == 2:
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def build_ticket(tier):
+    """Publish a locked notice before competing for the entry turnstile."""
+    BUILD_WAITERS.mkdir(exist_ok=True)
+    with contextlib.ExitStack() as cleanup:
+        with lock('parity-build-queue.lock'):
+            ticket = BUILD_WAITERS/f'{time.monotonic_ns():020d}-{uuid.uuid4().hex}.{tier}'
+            handle = cleanup.enter_context(ticket.open('x'))
+            cleanup.callback(ticket.unlink, missing_ok=True)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield ticket
+
+
+def busy(path):
+    try:
+        with path.open('r') as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def build_waiters():
+    # Publication and scanning share a short lock, independent of admission.
+    # A killed waiter drops its flock even if it cannot remove the notice.
+    if not BUILD_WAITERS.is_dir():
+        return []
+    with lock('parity-build-queue.lock'):
+        live = []
+        for ticket in BUILD_WAITERS.glob('*'):
+            if not re.fullmatch(r'\d{20}-[a-f0-9]{32}\.(gate|short|normal)', ticket.name):
+                continue
+            if busy(ticket):
+                live.append(ticket)
+            else:
+                ticket.unlink(missing_ok=True)
+        return sorted(live)
+
+
+def wait_seconds(ticket):
+    return (time.monotonic_ns() - int(ticket.name[:20])) / 1e9
+
+
+def build_queue_status():
+    """Snapshot for routing work, including slots held by previous runners."""
+    capacity = policy()['build_slots']
+    waiters = build_waiters()
+    return dict(capacity=capacity,
+                running=sum(busy(CACHE/f'parity-build-slot-{i}.lock') for i in range(capacity)),
+                waiting=len(waiters), short_waiting=sum(t.suffix == '.short' for t in waiters),
+                gate_waiting=sum(t.suffix == '.gate' for t in waiters),
+                oldest_wait_s=round(wait_seconds(waiters[0]), 1) if waiters else 0.0)
+
+
+def build_turn(ticket, config, stack):
+    """One job can jump the queue at a time. It still needs a normal slot."""
+    waiters = build_waiters()
+    first = waiters[0]
+    if (first.suffix == '.normal' and config['short_build_seconds']
+            and wait_seconds(first) < config['build_fifo_after_seconds']):
+        short = next((t for t in waiters if t.suffix == '.short'), None)
+        if short and try_tokens(stack, ['parity-build-promotion.lock'], 1):
+            first = short
+    return ticket == first
+
+
+def attempt(kind, config, ticket=None):
     """Everything the job needs, or None with nothing held."""
     with contextlib.ExitStack() as stack:
+        if ticket is not None and not build_turn(ticket, config, stack):
+            return None
         handle = (CACHE/'parity-heavy-job.lock').open('a')
         try:
             fcntl.flock(handle, (fcntl.LOCK_EX if kind == 'heavy' else fcntl.LOCK_SH)|fcntl.LOCK_NB)
@@ -246,7 +418,7 @@ def pending_land_job(kind, config):
     return False
 
 
-def admit(kind, config):
+def admit(kind, config, command=()):
     # Only an exclusive job keeps the entry lock while it waits, so new pooled
     # jobs cannot keep bypassing it. A pooled job takes the entry lock just for
     # one attempt: a pooled waiter never delays jobs that need other slots.
@@ -267,10 +439,16 @@ def admit(kind, config):
 
     priority = land_gate()
     with contextlib.ExitStack() as waiting:
+        ticket = None
         if priority:
             # This is a notice, not an admission token. Publish it before waiting for the
             # entry turnstile, including when an ordinary exclusive writer owns it.
             waiting.enter_context(lock(f'parity-land-pending-{kind}.lock', fcntl.LOCK_SH))
+        if kind == 'build':
+            tier = 'gate' if priority else 'short' if short_build(command, config) else 'normal'
+            notice = waiting.enter_context(build_ticket(tier))
+            if not priority:  # Gate admission continues to bypass ordinary jobs.
+                ticket = notice
         while True:
             # Read policy and pending notices on every retry, including notices created after
             # this waiter started. Never retain partial admission tokens across retries.
@@ -281,7 +459,7 @@ def admit(kind, config):
             with lock('parity-heavy-entry.lock', on_wait=report_wait):
                 while True:
                     defer = not priority and pending_land_job(kind, config)
-                    held = None if defer else attempt(kind, config)
+                    held = None if defer else attempt(kind, config, ticket)
                     if held is not None:
                         return held
                     report_wait()
@@ -366,13 +544,13 @@ def execute(command, kind, config):
             # Wait before taking admission tokens, so another independent
             # project can use the engine pool while this project is busy.
             held.enter_context(lock('parity-engine-project-'+key+'.lock'))
-        held.enter_context(admit(kind, config))
+        held.enter_context(admit(kind, config, command))
         started = time.time()
         result = run(command)
         finished = time.time()
     record({'kind': kind, 'start': round(queued, 1), 'wait_s': round(started-queued, 1),
             'run_s': round(finished-started, 1), 'exit': result, 'cwd': os.getcwd(),
-            'cmd': ' '.join(command)[:300], 'memory_peak': own_memory_peak() if pooled else None,
+            'cmd': ' '.join(command)[:TIMING_COMMAND_CHARS], 'memory_peak': own_memory_peak() if pooled else None,
             'land_gate': land_gate(), 'nice': os.getpriority(os.PRIO_PROCESS, 0)})
     if editor:
         clean_idle_compilers(config)
@@ -491,6 +669,7 @@ def main(args):
     if args==['--status']:
         config = policy()
         result = dict(config)
+        result['build_queue'] = build_queue_status()
         for label, path in [('editor', group_path(config['slice'])),
                             ('engine', group_path(config['engine_slice'])),
                             ('total', group_path(config['slice']).parent)]:

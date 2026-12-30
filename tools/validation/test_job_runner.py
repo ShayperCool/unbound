@@ -40,6 +40,10 @@ if __name__ == "__main__":
             os.write(fd,(json.dumps(dict(name=name,kind=kind,phase=phase,time=time.monotonic(),pid=os.getpid(),
                 project=os.environ.get('TEST_ENGINE_PROJECT'),nice=os.getpriority(os.PRIO_PROCESS,0)))+'\n').encode())
             if phase=='start':
+                deadline=time.monotonic()+15
+                while output.with_name(name+'.hold').exists():
+                    assert time.monotonic()<deadline,('test worker still held',name)
+                    time.sleep(.03)
                 time.sleep(seconds)
         os.close(fd)
         raise SystemExit(0)
@@ -61,6 +65,35 @@ if __name__ == "__main__":
     spec=importlib.util.spec_from_file_location('job_runner',Path(__file__).with_name('job_runner.py'))
     runner=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
+    # Bound the history by backend, package, target and verb across worktrees.
+    # Truncated log lines and failures are not quick successful test runs.
+    measured=['/bin/forge','test','--lib','-p','sample','filter_one']
+    def timing_example(**changes):
+        entry=dict(kind='build',cwd=os.getcwd(),cmd=' '.join(measured),run_s=4,exit=0)
+        entry.update(changes)
+        return json.dumps(entry)+'\n'
+
+    history=state/'job-timings.jsonl'
+    history.write_text(timing_example()+timing_example(cmd='cargo test --lib -p sample filter')+
+                       timing_example(exit=101)+'{incomplete\n')
+    assert not runner.short_build(measured,runner.policy())
+    history.write_text(history.read_text()+timing_example(run_s=60,cwd='/other',
+                       cmd='forge test --lib --profile test --package=sample -- other_filter'))
+    assert runner.short_build(measured,runner.policy())
+    assert runner.short_build(measured+['--','--release'],runner.policy())
+    assert not runner.short_build(measured[:-1],runner.policy())  # Unfiltered --lib
+    assert not runner.short_build(measured[:-1]+['--','--test-threads','2'],runner.policy())
+    for extra in [['--release'],['-p','more'],['--workspace'],['--profile=bench'],
+                  ['--profile=dev'],['--no-run'],['--target','aarch64-linux-android']]:
+        assert not runner.short_build(measured+extra,runner.policy()),extra
+    for key in ('short_build_seconds','build_fifo_after_seconds'):
+        assert not runner.short_build(measured,{**runner.policy(),key:0})
+    history.write_text(history.read_text()+timing_example(run_s=61,exit=101))
+    assert not runner.short_build(measured,runner.policy())
+    history.write_text(timing_example()*2+'x'*(runner.HISTORY_BYTES+10)+'\n')
+    assert not runner.short_build(measured,runner.policy())
+    assert runner.short_build(['cargo','metadata','--no-deps'],runner.policy())
+    history.write_text(timing_example(cmd='cargo test -p sample --lib older_filter')*2)
     for command,expected in [
         (['timeout','600','/tmp/unbound','run','--headless','30000'],'engine-cpu'),
         (['/usr/bin/time','-v','-o','time.log','timeout','-s','KILL','600',
@@ -161,9 +194,16 @@ if __name__ == "__main__":
                    shlex.quote(sys.executable)+' '+shlex.quote(str(Path(__file__).resolve()))+' "$@"\n')
     fake.chmod(0o755)
 
-    def spawn(kind, name, seconds=.4, project=None, priority=False, nice=None):
+    cargo=out/'cargo'
+    cargo.write_text('#!/usr/bin/env bash\nset -eu\nshift 6\nexec '+
+                     shlex.quote(sys.executable)+' '+shlex.quote(str(Path(__file__).resolve()))+' "$@"\n')
+    cargo.chmod(0o755)
+
+    def spawn(kind, name, seconds=.4, project=None, priority=False, nice=None, short=False):
         handle=(out/(name+'.log')).open('w')
         command=([str(fake),'run','-p',str(project)] if project else [sys.executable,__file__])
+        if short:
+            command=[str(cargo),'test','-p','sample','--lib','--','new_filter']
         env = dict(os.environ)
         env.pop(runner.LAND_PRIORITY, None)
         if priority:
@@ -198,6 +238,79 @@ if __name__ == "__main__":
             time.sleep(.05)
         raise AssertionError((kind,'priority notice did not change',active))
 
+    # Hold the physical slots to impose a deterministic arrival order. A gate
+    # wins first, then one short job can bypass FIFO while all other slots
+    # remain available to ordinary workers. A dead waiter never pins its place.
+    capacity=runner.policy()['build_slots']
+    def wait_for_queue(waiting,short=0,gate=0):
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            q=runner.build_queue_status()
+            if (q['waiting'],q['short_waiting'],q['gate_waiting'])==(waiting,short,gate):
+                return q
+            time.sleep(.03)
+        raise AssertionError(('unexpected build queue',q))
+
+    handles=[]
+    for number in range(capacity):
+        handle=(state/f'parity-build-slot-{number}.lock').open('a')
+        fcntl.flock(handle,fcntl.LOCK_EX)
+        handles.append(handle)
+    hold=out/'short-one.hold'
+    hold.touch()
+    try:
+        cancelled,log=spawn('build','cancelled-queue',short=True)
+        wait_for_queue(1,1)
+        cancelled.terminate()
+        assert cancelled.wait(timeout=10)!=0
+        log.close()
+        wait_for_queue(0)
+        first=spawn('build','fifo-first',.05)
+        wait_for_queue(1)
+        fast=spawn('build','short-one',.05,short=True)
+        wait_for_queue(2,1)
+        next_fast=spawn('build','short-two',.05,short=True)
+        wait_for_queue(3,2)
+        gate=spawn('build','gate-first',.05,priority=True)
+        wait_for_queue(4,2,1)
+        q=json.loads(subprocess.check_output([sys.executable,str(RUNNER),'--status']))['build_queue']
+        assert q['running']==q['capacity']==capacity and q['oldest_wait_s']>0,q
+        handles.pop().close()
+        join([gate])
+        wait_for_queue(2,1)
+        deadline=time.monotonic()+10
+        while not any(r['name']=='short-one' for r in map(json.loads,events.read_text().splitlines())):
+            assert time.monotonic()<deadline,'short worker did not start'
+            time.sleep(.03)
+        handles.pop().close()
+        join([first,next_fast])
+        hold.unlink()
+        join([fast])
+    finally:
+        hold.unlink(missing_ok=True)
+        for handle in handles:
+            handle.close()
+    starts=[row['name'] for row in map(json.loads,events.read_text().splitlines()) if row['phase']=='start']
+    assert starts==['gate-first','short-one','fifo-first','short-two'],starts
+    assert wait_for_queue(0)['running']==0
+    assert not any((state/'build-waiters').iterdir())
+
+    # An older request gets the next slot even with a waiting short command.
+    original_policy=(state/'job-limits.json').read_text()
+    (state/'job-limits.json').write_text(json.dumps(dict(runner.policy(),build_slots=1,
+                                                         build_fifo_after_seconds=1)))
+    try:
+        with runner.lock('parity-build-slot-0.lock'):
+            slow=spawn('build','aged',.05)
+            wait_for_queue(1)
+            time.sleep(1.1)
+            fast=spawn('build','after-aged',.05,short=True)
+            wait_for_queue(2,1)
+        join([slow,fast])
+        starts=[row['name'] for row in map(json.loads,events.read_text().splitlines()) if row['phase']=='start']
+        assert starts[-2:]==['aged','after-aged'],starts
+    finally:
+        (state/'job-limits.json').write_text(original_policy)
 
     # An ordinary job already waiting must observe a later gate notice and leave the
     # next released slot to that gate. Waiting builds must not stop unrelated pools.

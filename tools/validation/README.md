@@ -44,7 +44,26 @@ turnstile too, so it cannot deadlock a gate behind that turnstile. A killed wait
 releases its notice automatically; a running job is never preempted. `--check`
 does not hold the landing lock and keeps ordinary admission priority.
 
-The same marker sets CPU priority. Every job started without it (workers' builds,
+Ordinary builds queue in arrival order. One short build at a time can move
+ahead of the queue until the oldest build has waited `build_fifo_after_seconds`
+(120 s). All physical slots stay available to longer jobs when no short job
+is waiting. Gate priority still comes first. Set either queue threshold to
+zero to disable promotion.
+
+The runner recognizes `metadata --no-deps` and estimates single-package Cargo
+and Forge tests and checks from the last 512 KiB of timing history. Two
+matching successful runs must each take at most `short_build_seconds` (60 s).
+A slower run resets the estimate even if it failed. Matches across worktrees
+keep driver, command, package, target, profile, library selection and filtered
+versus unfiltered tests separate. A new build can still take longer. No
+running command is interrupted by these thresholds.
+
+`with-heavy-job --status` reports `build_queue` with slot capacity, running
+and waiting counts, waiting gate and short jobs, and the oldest wait in
+seconds. Jobs waiting under an older runner only become visible once they
+occupy a physical slot.
+
+The `UNBOUND_LAND_GATE` marker also sets CPU priority. Every job started without it (workers' builds,
 tests, tools, Editors and engine runs, `--check` gates and suites) runs at the policy's
 `ordinary_nice` (10), and so does everything it starts; gate jobs keep their caller's
 niceness (normally 0). All pool slices sit in one CPU cgroup (`unbound.slice` does not
