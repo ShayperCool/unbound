@@ -668,49 +668,88 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    let idx = index()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tex_name = idx
-        .packed_textures
-        .get(&guid)
-        .map(|t| t.name.clone())
-        .unwrap_or_default();
-    let sprites = idx
-        .packed_sprites_by_tex
-        .get(&guid)
-        .map(|list| {
-            list.iter()
-                .map(|s| {
-                    let mut entry = json!({
-                        "fileId": s.file_id,
-                        "name": s.name,
-                        "spriteId": s.sprite_id,
-                        "rect": s.rect,
-                        "pivot": s.pivot,
-                        "border": s.border,
-                        "pixelsPerUnit": s.pixels_per_unit,
-                        "meshType": s.mesh_type,
-                        "polygon": s.polygon,
-                    });
-                    if !s.secondary_textures.is_empty()
-                        && let Some(obj) = entry.as_object_mut()
-                    {
-                        obj.insert(
-                            "secondaryTextures".to_string(),
-                            Value::Array(
-                                s.secondary_textures
-                                    .iter()
-                                    .map(|t| json!({ "name": t.name, "guid": t.guid }))
-                                    .collect(),
-                            ),
-                        );
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>()
+    let (tex_name, packed_sprites) = {
+        let idx = index()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tex_name = idx
+            .packed_textures
+            .get(&guid)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let list = idx
+            .packed_sprites_by_tex
+            .get(&guid)
+            .cloned()
+            .unwrap_or_default();
+        (tex_name, list)
+    };
+    let needs_tight_trace = packed_sprites.iter().any(|s| s.mesh_type == 1 || s.polygon);
+    let traced_texels = if needs_tight_trace {
+        crate::bundles::resolve_ios_sprite_texels(&guid).ok()
+    } else {
+        None
+    };
+    let sprites = packed_sprites
+        .iter()
+        .map(|s| {
+            let mut rect = s.rect;
+            if let Some(ref texels) = traced_texels
+                && packed_sprites.len() == 1
+                && rect[2] <= 1.0
+                && rect[3] <= 1.0
+                && texels.width > 1
+            {
+                rect = [0.0, 0.0, texels.width as f32, texels.height as f32];
+            }
+            let mut entry = json!({
+                "fileId": s.file_id,
+                "name": s.name,
+                "spriteId": s.sprite_id,
+                "rect": rect,
+                "pivot": s.pivot,
+                "border": s.border,
+                "pixelsPerUnit": s.pixels_per_unit,
+                "meshType": s.mesh_type,
+                "polygon": s.polygon,
+            });
+            if let Some(ref texels) = traced_texels
+                && let Some(geometry) = unbound_assets::sprite_mesh::sprite_geometry_default_packed(
+                    texels.width,
+                    texels.height,
+                    texels.rgba.as_deref(),
+                    rect,
+                    s.pivot,
+                    s.pixels_per_unit,
+                    s.mesh_type,
+                    s.polygon,
+                )
+                && let Some(obj) = entry.as_object_mut()
+            {
+                if let Some(mesh) = geometry.mesh {
+                    obj.insert("mesh".to_string(), json!(mesh));
+                }
+                obj.insert(
+                    "textureRectBounds".to_string(),
+                    json!(geometry.texture_rect),
+                );
+            }
+            if !s.secondary_textures.is_empty()
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert(
+                    "secondaryTextures".to_string(),
+                    Value::Array(
+                        s.secondary_textures
+                            .iter()
+                            .map(|t| json!({ "name": t.name, "guid": t.guid }))
+                            .collect(),
+                    ),
+                );
+            }
+            entry
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
     Ok(json!({ "name": tex_name, "sprites": sprites }).to_string())
 }
 

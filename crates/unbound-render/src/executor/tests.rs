@@ -3906,3 +3906,253 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn tight_sprite_mesh_silhouette_leaves_transparent_corners_untouched_vs_full_rect_control() {
+    const OPAQUE_SPRITE_SHADER: &str = r#"
+Shader "Test/OpaqueSprite" {
+Properties { _MainTex ("Base", 2D) = "white" {} }
+SubShader {
+    Tags { "Queue"="Geometry" "RenderType"="Opaque" }
+    Pass {
+        Cull Off
+        ZWrite Off
+        ZTest Always
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+        struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = float4(v.vertex.xy, 0.5, 1.0);
+            o.uv = v.uv;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float4 c = _MainTex.Sample(sampler_MainTex, i.uv);
+            return float4(c.rgb, 1.0);
+        }
+        ENDHLSL
+    }
+}
+}
+"#;
+
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "tight_sprite_mesh",
+        &[("OpaqueSprite.shader", OPAQUE_SPRITE_SHADER)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    // 64x64 sprite texture: opaque white circle (radius 18) centered at (32, 32) on a
+    // fully transparent pale-blue RGB background (160, 210, 255, 0). Under an opaque shader,
+    // a FullRect quad paints the pale-blue corners, while a Tight polygon silhouette leaves
+    // the render target's dark-green background untouched at all four corners.
+    let (w, h) = (64usize, 64usize);
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let i = (y * w + x) * 4;
+            if dx * dx + dy * dy <= 18.0 * 18.0 {
+                rgba[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+            } else {
+                rgba[i..i + 4].copy_from_slice(&[160, 210, 255, 0]);
+            }
+        }
+    }
+
+    let geom = unbound_assets::sprite_mesh::sprite_geometry_default_packed(
+        w as u32,
+        h as u32,
+        Some(&rgba),
+        [0.0, 0.0, 64.0, 64.0],
+        [0.5, 0.5],
+        32.0,
+        1,
+        false,
+    )
+    .expect("tight sprite geometry");
+    let sprite_mesh = geom.mesh.expect("tight sprite mesh");
+    let tight_mesh = owned::Mesh {
+        positions: sprite_mesh
+            .vertices
+            .iter()
+            .map(|v| crate::protocol::Vector3 {
+                x: v[0],
+                y: v[1],
+                z: 0.0,
+            })
+            .collect(),
+        normals: vec![
+            crate::protocol::Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: -1.0
+            };
+            sprite_mesh.vertices.len()
+        ],
+        tangents: vec![],
+        colors: vec![],
+        uv: [
+            sprite_mesh
+                .uv
+                .iter()
+                .map(|u| crate::protocol::Vector4 {
+                    x: u[0],
+                    y: u[1],
+                    z: 0.0,
+                    w: 0.0,
+                })
+                .collect(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ],
+        indices: sprite_mesh.triangles.iter().map(|&t| t as u32).collect(),
+        submeshes: vec![crate::protocol::SubMeshPacket {
+            index_start: 0,
+            index_count: sprite_mesh.triangles.len() as i32,
+            base_vertex: 0,
+            topology: 0,
+        }],
+    };
+
+    renderer.apply(Upload::UploadMesh(1, tight_mesh));
+    renderer.apply(Upload::UploadMesh(2, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UploadTexture(
+        10,
+        owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: rgba,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 64,
+            height: 64,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    let mut sprite_mat = owned::Material {
+        shader: "Test/OpaqueSprite".into(),
+        ..Default::default()
+    };
+    sprite_mat.properties.push((
+        PropName::intern("_MainTex"),
+        owned::PropertyValue::Texture {
+            handle: 10,
+            st: [1.0, 1.0, 0.0, 0.0],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(1, sprite_mat));
+
+    let bg = [0.1_f32, 0.45, 0.15, 1.0];
+    let render_mesh = |renderer: &mut UnityRenderer, mesh: u64| -> Vec<u8> {
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 64,
+                    screen_height: 64,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: bg,
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh,
+                    submesh: 0,
+                    material: 1,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 10,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        renderer
+            .read_texture(30, 0, 0, [0, 0, 64, 64], TextureReadOptions::default())
+            .expect("read rendered sprite target")
+    };
+
+    let tight_img = render_mesh(&mut renderer, 1);
+    let full_img = render_mesh(&mut renderer, 2);
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Center pixel (32, 32) is covered white in both Tight and FullRect renders.
+    let tight_center = px(&tight_img, 32, 32);
+    let full_center = px(&full_img, 32, 32);
+    assert!(
+        tight_center[0] >= 240 && tight_center[1] >= 240 && tight_center[2] >= 240,
+        "Tight mesh center should render white sprite interior: {tight_center:?}"
+    );
+    assert!(
+        full_center[0] >= 240 && full_center[1] >= 240 && full_center[2] >= 240,
+        "FullRect control center should render white sprite interior: {full_center:?}"
+    );
+
+    // All four corners must stay clear dark-green background for Tight mesh, whereas FullRect
+    // leaks the pale-blue RGB of transparent texels onto every corner.
+    for &(cx, cy) in &[(2usize, 2usize), (61, 2), (2, 61), (61, 61)] {
+        let tc = px(&tight_img, cx, cy);
+        let fc = px(&full_img, cx, cy);
+        assert!(
+            tc[0].abs_diff(26) <= 3 && tc[1].abs_diff(115) <= 3 && tc[2].abs_diff(38) <= 3,
+            "Tight mesh corner ({cx},{cy}) must keep untouched background, got {tc:?}"
+        );
+        assert!(
+            fc[0].abs_diff(160) <= 3 && fc[1].abs_diff(210) <= 3 && fc[2].abs_diff(255) <= 3,
+            "FullRect control corner ({cx},{cy}) should paint transparent texel RGB, got {fc:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

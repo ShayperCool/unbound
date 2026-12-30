@@ -2431,12 +2431,21 @@ pub unsafe extern "C" fn unbound_android_call(
                 .iter()
                 .map(|t| serde_json::json!({ "name": t.name, "guid": t.guid }))
                 .collect();
+            let needs_tight_trace = sprites.iter().any(|s| s.mesh_type == 1 || s.polygon);
+            let traced_texels = if needs_tight_trace {
+                resolve_android_sprite_texels(&guid).ok()
+            } else {
+                None
+            };
             let json_sprites: Vec<serde_json::Value> = sprites
                 .iter()
                 .map(|s| {
                     let mut rect = s.rect;
-                    if let Some((dw, dh)) = dims
-                        && sprites.len() == 1
+                    if let Some((dw, dh)) = dims.or_else(|| {
+                        traced_texels
+                            .as_ref()
+                            .map(|t| (t.width as f32, t.height as f32))
+                    }) && sprites.len() == 1
                         && rect[2] <= 1.0
                         && rect[3] <= 1.0
                         && dw > 1.0
@@ -2454,6 +2463,28 @@ pub unsafe extern "C" fn unbound_android_call(
                         "meshType": s.mesh_type,
                         "polygon": s.polygon,
                     });
+                    if let Some(ref texels) = traced_texels
+                        && let Some(geometry) =
+                            unbound_assets::sprite_mesh::sprite_geometry_default_packed(
+                                texels.width,
+                                texels.height,
+                                texels.rgba.as_deref(),
+                                rect,
+                                s.pivot,
+                                s.pixels_per_unit,
+                                s.mesh_type,
+                                s.polygon,
+                            )
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        if let Some(mesh) = geometry.mesh {
+                            obj.insert("mesh".to_string(), serde_json::json!(mesh));
+                        }
+                        obj.insert(
+                            "textureRectBounds".to_string(),
+                            serde_json::json!(geometry.texture_rect),
+                        );
+                    }
                     if !secondary_json.is_empty()
                         && let Some(obj) = entry.as_object_mut()
                     {

@@ -1932,6 +1932,45 @@ pub fn sprite_geometry(texture: &Texture, s: &SpriteSource, polygon: bool) -> Sp
     out
 }
 
+/// Traces default Tight / Polygon sprite geometry for a packed standalone sprite entry
+/// (`mesh_type == 1` or `polygon == true`) using Unity's default `TextureImporter` parameters
+/// (`extrude = 1`, `detail = -1.0`, no explicit custom outline/physics override). Returns `None`
+/// for FullRect non-polygon sprites (`mesh_type != 1 && !polygon`) so callers skip texture decode.
+pub fn sprite_geometry_default_packed(
+    width: u32,
+    height: u32,
+    rgba: Option<&[u8]>,
+    rect: [f32; 4],
+    pivot: [f32; 2],
+    pixels_per_unit: f32,
+    mesh_type: i32,
+    polygon: bool,
+) -> Option<SpriteGeometry> {
+    if mesh_type != 1 && !polygon {
+        return None;
+    }
+    let texture = Texture::whole(width as i32, height as i32, rgba);
+    Some(sprite_geometry(
+        &texture,
+        &SpriteSource {
+            rect,
+            pivot,
+            pixels_per_unit: if pixels_per_unit > 0.0 {
+                pixels_per_unit
+            } else {
+                100.0
+            },
+            extrude: 1,
+            tight: mesh_type == 1,
+            detail: -1.0,
+            outline: &[],
+            physics_shape: &[],
+            generate_physics_shape: false,
+        },
+        polygon,
+    ))
+}
+
 /// The triangles of the quad a sprite without a Tight mesh renders: top left, top right, bottom
 /// left, bottom right.
 const QUAD_TRIANGLES: [u16; 6] = [0, 1, 2, 2, 1, 3];
@@ -2918,6 +2957,75 @@ mod tests {
         let mesh_only = sprite_geometry(&tex, &src_mesh_only, false);
         assert_eq!(both.mesh, mesh_only.mesh);
         assert!(!both.physics.is_empty());
+    }
+
+    #[test]
+    fn sprite_geometry_default_packed_traces_tight_and_skips_full_rect() {
+        let (w, h) = (64usize, 64usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 31.5;
+                let dy = y as f32 - 31.5;
+                if dx * dx + dy * dy <= 16.0 * 16.0 {
+                    let i = (y * w + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        // FullRect non-polygon sprite must return None so standalone hosts skip texture decode.
+        assert!(
+            sprite_geometry_default_packed(
+                w as u32,
+                h as u32,
+                Some(&rgba),
+                [0.0, 0.0, 64.0, 64.0],
+                [0.5, 0.5],
+                32.0,
+                0,
+                false,
+            )
+            .is_none()
+        );
+
+        let tight = sprite_geometry_default_packed(
+            w as u32,
+            h as u32,
+            Some(&rgba),
+            [0.0, 0.0, 64.0, 64.0],
+            [0.5, 0.5],
+            32.0,
+            1,
+            false,
+        )
+        .expect("Tight sprite should emit geometry");
+        let mesh = tight
+            .mesh
+            .as_ref()
+            .expect("Tight sprite should emit a mesh");
+        assert!(
+            mesh.vertices.len() > 4 && !mesh.triangles.is_empty(),
+            "Expected polygon tight mesh, got {} verts / {} indices",
+            mesh.vertices.len(),
+            mesh.triangles.len()
+        );
+        // Circle radius 16 around (32, 32) leaves outer corners well inside [0, 64].
+        assert!(
+            tight.texture_rect[0] >= 10.0 && tight.texture_rect[1] >= 10.0,
+            "Tight texture_rect should trim transparent border: {:?}",
+            tight.texture_rect
+        );
+        assert!(
+            tight.texture_rect[2] <= 44.0 && tight.texture_rect[3] <= 44.0,
+            "Tight texture_rect width/height should shrink around circle: {:?}",
+            tight.texture_rect
+        );
+        for v in &mesh.vertices {
+            assert!(
+                v[0].abs() < 0.85 && v[1].abs() < 0.85,
+                "Tight silhouette vertex {v:?} should stay clear of full-rect corners"
+            );
+        }
     }
 
     #[test]

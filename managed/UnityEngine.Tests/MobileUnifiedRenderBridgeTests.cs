@@ -118,6 +118,67 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ParseImportedSpritesAotPreservesTightMeshAndPhysicsVsFullRectControl()
+        {
+            const string json = """
+                {
+                  "name": "ShapeAtlas",
+                  "sprites": [
+                    {
+                      "fileId": 21300001,
+                      "name": "TightDiamond",
+                      "rect": [0, 0, 64, 64],
+                      "pivot": [0.5, 0.5],
+                      "border": [0, 0, 0, 0],
+                      "pixelsPerUnit": 32,
+                      "meshType": 1,
+                      "polygon": false,
+                      "textureRectBounds": [16, 16, 32, 32],
+                      "mesh": {
+                        "vertices": [[0.0, 0.5], [0.5, 0.0], [0.0, -0.5], [-0.5, 0.0], [0.25, 0.25]],
+                        "uv": [[0.5, 0.75], [0.75, 0.5], [0.5, 0.25], [0.25, 0.5], [0.625, 0.625]],
+                        "triangles": [0, 4, 1, 0, 1, 2, 0, 2, 3]
+                      },
+                      "physics": [[[0.0, 0.5], [0.5, 0.0], [0.0, -0.5], [-0.5, 0.0]]]
+                    },
+                    {
+                      "fileId": 21300002,
+                      "name": "FullRectControl",
+                      "rect": [0, 0, 64, 64],
+                      "pivot": [0.5, 0.5],
+                      "border": [0, 0, 0, 0],
+                      "pixelsPerUnit": 32,
+                      "meshType": 0,
+                      "polygon": false
+                    }
+                  ]
+                }
+                """;
+            var tex = new Texture2D(64, 64);
+            try
+            {
+                var parsed = AssetImporters.ParseImportedSpritesAot(tex, "Fallback", json);
+                Assert.Equal(2, parsed.Count);
+
+                var tight = parsed[0].Sprite;
+                Assert.Equal(5, tight.vertices.Length);
+                Assert.Equal(9, tight.triangles.Length);
+                Assert.Equal(new Rect(16f, 16f, 32f, 32f), tight.textureRect);
+                Assert.Equal(1, tight.GetPhysicsShapeCount());
+
+                // Control: FullRect sprite without explicit mesh falls back to 4-vertex quad.
+                var fullRect = parsed[1].Sprite;
+                Assert.Equal(4, fullRect.vertices.Length);
+                Assert.Equal(6, fullRect.triangles.Length);
+                Assert.Equal(new Rect(0f, 0f, 64f, 64f), fullRect.textureRect);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
         public void FrameworkCompatMetadataTokenReturnsDeterministicTokensAndRejectsNull()
         {
             var field = typeof(Vector3).GetField(nameof(Vector3.x));

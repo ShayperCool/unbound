@@ -2521,12 +2521,21 @@ impl StandalonePack {
                     .collect()
             })
             .unwrap_or_default();
+        let needs_tight_trace = sprites.iter().any(|s| s.mesh_type == 1 || s.polygon);
+        let traced_texels = if needs_tight_trace {
+            asset.and_then(|a| self.resolve_traced_texels(&guid, a).ok())
+        } else {
+            None
+        };
         let json_sprites: Vec<serde_json::Value> = sprites
             .iter()
             .map(|s| {
                 let mut rect = s.rect;
-                if let Some((dw, dh)) = dims
-                    && sprites.len() == 1
+                if let Some((dw, dh)) = dims.or_else(|| {
+                    traced_texels
+                        .as_ref()
+                        .map(|(w, h, _)| (*w as f32, *h as f32))
+                }) && sprites.len() == 1
                     && rect[2] <= 1.0
                     && rect[3] <= 1.0
                     && dw > 1.0
@@ -2544,6 +2553,28 @@ impl StandalonePack {
                     "meshType": s.mesh_type,
                     "polygon": s.polygon,
                 });
+                if let Some((tw, th, ref rgba)) = traced_texels
+                    && let Some(geometry) =
+                        unbound_assets::sprite_mesh::sprite_geometry_default_packed(
+                            tw,
+                            th,
+                            rgba.as_deref(),
+                            rect,
+                            s.pivot,
+                            s.pixels_per_unit,
+                            s.mesh_type,
+                            s.polygon,
+                        )
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    if let Some(mesh) = geometry.mesh {
+                        obj.insert("mesh".to_string(), json!(mesh));
+                    }
+                    obj.insert(
+                        "textureRectBounds".to_string(),
+                        json!(geometry.texture_rect),
+                    );
+                }
                 if !secondary_json.is_empty()
                     && let Some(obj) = entry.as_object_mut()
                 {
@@ -2556,6 +2587,50 @@ impl StandalonePack {
             })
             .collect();
         Ok(json!({ "name": name, "sprites": json_sprites }).to_string())
+    }
+
+    fn resolve_traced_texels(
+        &self,
+        guid: &str,
+        asset: &DesktopPackedAsset,
+    ) -> Result<(u32, u32, Option<Arc<[u8]>>)> {
+        let cached = {
+            let guard = self.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(k, _, _, _)| k == guid)
+                .map(|(_, w, h, rgba)| (*w, *h, rgba.clone()))
+        };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let file = self.data_dir.join(&asset.pack_path);
+        let bytes = fs::read(&file)?;
+        let decoded = if unbound_bundle::utex::is_utex(&bytes) {
+            let utex = unbound_bundle::utex::decode(&bytes)?;
+            let sub = utex
+                .subresource(0, 0)
+                .context("sprite-geometry: missing mip 0")?;
+            if utex.format.is_hdr() {
+                (sub.width, sub.height, None)
+            } else {
+                let data = unbound_bundle::utex::decode_to_rgba8(
+                    utex.format,
+                    sub.width,
+                    sub.height,
+                    &sub.data,
+                )?;
+                (sub.width, sub.height, Some(Arc::<[u8]>::from(data)))
+            }
+        } else {
+            let mut img = unbound_assets::image_io::decode_for_path(&file, &bytes)?;
+            flip_rows_rgba8(&mut img.rgba, img.width as usize, img.height as usize);
+            (img.width, img.height, Some(Arc::<[u8]>::from(img.rgba)))
+        };
+        if let Ok(mut guard) = self.traced_texels.lock() {
+            *guard = Some((guid.to_string(), decoded.0, decoded.1, decoded.2.clone()));
+        }
+        Ok(decoded)
     }
 
     /// Traces Tight sprite meshes and fallback physics shapes directly from packed `.utex` (or
@@ -2581,44 +2656,7 @@ impl StandalonePack {
         let asset = self.asset_by_guid(&guid)?;
 
         let run = || -> Result<String> {
-            let cached = {
-                let guard = self.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .filter(|(k, _, _, _)| *k == guid)
-                    .map(|(_, w, h, rgba)| (*w, *h, rgba.clone()))
-            };
-            let (width, height, rgba) = if let Some(hit) = cached {
-                hit
-            } else {
-                let file = self.data_dir.join(&asset.pack_path);
-                let bytes = fs::read(&file)?;
-                let decoded = if unbound_bundle::utex::is_utex(&bytes) {
-                    let utex = unbound_bundle::utex::decode(&bytes)?;
-                    let sub = utex
-                        .subresource(0, 0)
-                        .context("sprite-geometry: missing mip 0")?;
-                    if utex.format.is_hdr() {
-                        (sub.width, sub.height, None)
-                    } else {
-                        let data = unbound_bundle::utex::decode_to_rgba8(
-                            utex.format,
-                            sub.width,
-                            sub.height,
-                            &sub.data,
-                        )?;
-                        (sub.width, sub.height, Some(Arc::<[u8]>::from(data)))
-                    }
-                } else {
-                    let mut img = unbound_assets::image_io::decode_for_path(&file, &bytes)?;
-                    flip_rows_rgba8(&mut img.rgba, img.width as usize, img.height as usize);
-                    (img.width, img.height, Some(Arc::<[u8]>::from(img.rgba)))
-                };
-                if let Ok(mut guard) = self.traced_texels.lock() {
-                    *guard = Some((guid.clone(), decoded.0, decoded.1, decoded.2.clone()));
-                }
-                decoded
-            };
+            let (width, height, rgba) = self.resolve_traced_texels(&guid, asset)?;
             let texture = unbound_assets::sprite_mesh::Texture::whole(
                 width as i32,
                 height as i32,

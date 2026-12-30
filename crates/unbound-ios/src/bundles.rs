@@ -43,7 +43,7 @@ pub fn trim_native_caches() -> String {
     .to_string()
 }
 
-fn resolve_ios_sprite_texels(guid_lower: &str) -> Result<DecodedSpriteTexels> {
+pub(crate) fn resolve_ios_sprite_texels(guid_lower: &str) -> Result<DecodedSpriteTexels> {
     let cache = TRACED_SPRITE_TEXELS.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());

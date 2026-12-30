@@ -444,6 +444,41 @@ namespace Unbound.Runtime
                 }
                 float ppu = s.TryGetProperty("pixelsPerUnit", out var pp) && pp.TryGetSingle(out var ppv) ? ppv : 100f;
                 int meshType = s.TryGetProperty("meshType", out var mt) && mt.TryGetInt32(out var mtv) ? mtv : 0;
+                Vector2[] meshVerts = null;
+                Vector2[] meshUv = null;
+                ushort[] meshTris = null;
+                if (s.TryGetProperty("mesh", out var meshEl) && meshEl.ValueKind == JsonValueKind.Object)
+                {
+                    meshVerts = ParsePointsAot(meshEl, "vertices");
+                    meshUv = ParsePointsAot(meshEl, "uv");
+                    if (meshEl.TryGetProperty("triangles", out var triEl) && triEl.ValueKind == JsonValueKind.Array)
+                    {
+                        meshTris = new ushort[triEl.GetArrayLength()];
+                        int idx = 0;
+                        foreach (var item in triEl.EnumerateArray())
+                            meshTris[idx++] = (ushort)item.GetInt32();
+                    }
+                }
+                Rect? texRectBounds = null;
+                if (s.TryGetProperty("textureRectBounds", out var trb) && trb.ValueKind == JsonValueKind.Array && trb.GetArrayLength() >= 4)
+                    texRectBounds = new Rect(trb[0].GetSingle(), trb[1].GetSingle(), trb[2].GetSingle(), trb[3].GetSingle());
+                Vector2[][] physics = null;
+                if (s.TryGetProperty("physics", out var physEl) && physEl.ValueKind == JsonValueKind.Array && physEl.GetArrayLength() > 0)
+                {
+                    var paths = new List<Vector2[]>(physEl.GetArrayLength());
+                    foreach (var pathEl in physEl.EnumerateArray())
+                    {
+                        if (pathEl.ValueKind != JsonValueKind.Array) continue;
+                        var pts = new Vector2[pathEl.GetArrayLength()];
+                        int idx = 0;
+                        foreach (var pt in pathEl.EnumerateArray())
+                            pts[idx++] = pt.ValueKind == JsonValueKind.Array && pt.GetArrayLength() >= 2
+                                ? new Vector2(pt[0].GetSingle(), pt[1].GetSingle())
+                                : Vector2.zero;
+                        paths.Add(pts);
+                    }
+                    if (paths.Count > 0) physics = paths.ToArray();
+                }
                 var sprite = Sprite.FromImport(
                     texture,
                     string.IsNullOrEmpty(sName) ? fallbackName : sName,
@@ -452,11 +487,11 @@ namespace Unbound.Runtime
                     new Vector4(bx, by, bz, bw),
                     ppu,
                     meshType,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null);
+                    meshVerts,
+                    meshUv,
+                    meshTris,
+                    texRectBounds,
+                    physics);
                 if (s.TryGetProperty("spriteId", out var sid))
                 {
                     var sidStr = sid.GetString();
@@ -479,6 +514,19 @@ namespace Unbound.Runtime
                 }
                 result.Add((fileId, sprite));
             }
+            return result;
+        }
+
+        static Vector2[] ParsePointsAot(JsonElement parent, string name)
+        {
+            if (!parent.TryGetProperty(name, out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return null;
+            var result = new Vector2[arr.GetArrayLength()];
+            int i = 0;
+            foreach (var pt in arr.EnumerateArray())
+                result[i++] = pt.ValueKind == JsonValueKind.Array && pt.GetArrayLength() >= 2
+                    ? new Vector2(pt[0].GetSingle(), pt[1].GetSingle())
+                    : Vector2.zero;
             return result;
         }
 
