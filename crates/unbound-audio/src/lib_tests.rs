@@ -3491,3 +3491,170 @@ fn rt_release_source_burst_beyond_capacity_allocates_nothing_and_releases_all() 
     assert!(engine.mixer().source(1).is_none());
     assert!(engine.mixer().source(160).is_none());
 }
+
+#[test]
+fn rt_dirty_handles_clip_store_contention_converges_published_state_without_allocs() {
+    let engine = Engine::new(
+        ProjectAudioSettings {
+            sample_rate: 48000,
+            dsp_buffer_size: 256,
+            ..Default::default()
+        },
+        false,
+    );
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.mixer().discard_output = false;
+    // Short 10-frame non-looping clip: finishes within a single 256-frame render block so the
+    // mixer returns to `main == NONE` (identical to pre-command `last_published`).
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 10]));
+
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 256 * 2];
+
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+    let _ = engine.frame(&frame_pkt);
+    render(&mut out, 2);
+    assert_eq!(engine.source_state(1).main, voice_state::NONE);
+
+    // Queue optimistic PLAY + Frame submission: control thread publishes `PLAYING` with
+    // `in_flight == 1`. Holding `clip_store.write()` during the drain block causes
+    // `snapshot_source_states_for_handles` to return `false` (`WouldBlock`) while `in_flight`
+    // decrements back to 0.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&frame_pkt);
+    assert_eq!(engine.source_state(1).main, voice_state::PLAYING);
+
+    {
+        let _clip_write = engine.clip_store.write().unwrap();
+        allocations::start();
+        render(&mut out, 2);
+        assert_eq!(
+            allocations::finish_detailed(),
+            (0, 0, 0),
+            "clip_store-contended DirtyHandles publish allocated on RT thread"
+        );
+    }
+
+    // Release `clip_store`: the 10-frame clip completes in this block, returning mixer state to
+    // `NONE` (identical to pre-command `last_published`). Without `force_republish()` on the
+    // contended `DirtyHandles` path, `snapshot_source_states_changed` would see `changed == false`
+    // and leave `PublishedState` permanently stuck at optimistic `PLAYING`.
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_detailed(),
+        (0, 0, 0),
+        "post-contention reconciliation allocated on RT thread"
+    );
+    assert_eq!(
+        engine.source_state(1).main,
+        voice_state::NONE,
+        "PublishedState stayed stuck at optimistic PLAYING after transient clip_store contention"
+    );
+}
+
+#[test]
+fn rt_more_than_256_active_sources_all_publish_without_starvation_or_allocs() {
+    let engine = Engine::new(
+        ProjectAudioSettings {
+            sample_rate: 48000,
+            dsp_buffer_size: 256,
+            real_voices: 32,
+            virtual_voices: 512,
+            ..Default::default()
+        },
+        false,
+    );
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.mixer().discard_output = false;
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.1; 48000]));
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 256 * 2];
+
+    const SOURCE_COUNT: u64 = 300;
+    for h in 1..=SOURCE_COUNT {
+        engine.update_source(
+            h,
+            SourceParams {
+                clip: 1,
+                volume: 0.2,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            engine.source_command(
+                h,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+    }
+    let _ = engine.frame(&AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    });
+    while engine.cmd_queue.has_pending() {
+        render(&mut out, 2);
+    }
+    // Two warmup blocks so all 300 sources establish initial published positions.
+    render(&mut out, 2);
+    render(&mut out, 2);
+    engine.reclaim_retired_payloads();
+
+    let baseline_positions: Vec<f64> = (1..=SOURCE_COUNT)
+        .map(|h| engine.source_state(h).position)
+        .collect();
+
+    // Two RT blocks must complete a full round-robin publish sweep across all 300 > 256 active
+    // sources with zero allocations/reallocations/deallocations and zero starved sources.
+    allocations::start();
+    render(&mut out, 2);
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_detailed(),
+        (0, 0, 0),
+        "publishing >256 active sources allocated on RT thread"
+    );
+
+    let mut advanced = 0usize;
+    for (idx, &prev_pos) in baseline_positions.iter().enumerate() {
+        let h = (idx as u64) + 1;
+        let cur_pos = engine.source_state(h).position;
+        if cur_pos > prev_pos {
+            advanced += 1;
+        }
+    }
+    assert_eq!(
+        advanced, SOURCE_COUNT as usize,
+        "all {SOURCE_COUNT} active sources must publish updated positions without starvation"
+    );
+}

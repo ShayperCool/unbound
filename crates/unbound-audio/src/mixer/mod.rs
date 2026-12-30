@@ -306,6 +306,10 @@ pub struct Mixer {
     spatial_epoch: u64,
     /// Monotonic stamp for O(1) dirty-handle deduplication during RT command drain / snapshots.
     dirty_stamp: u64,
+    /// Non-zero while a bounded `snapshot_source_states_changed` sweep is spanning multiple RT
+    /// quanta so already-visited sources are skipped until the remaining active sources publish.
+    publish_sweep: u64,
+    publish_sweep_seq: u64,
     /// Signal sent to each Receive or Duck Volume unit (by unit id) in the current block.
     sidechains: HashMap<String, Vec<f32>>,
     activated_mixers: HashSet<u64>,
@@ -435,6 +439,8 @@ impl Mixer {
             root_mixers: Vec::new(),
             spatial_epoch: 1,
             dirty_stamp: 0,
+            publish_sweep: 0,
+            publish_sweep_seq: 0,
             sidechains: HashMap::new(),
             activated_mixers: HashSet::new(),
             active_roots: HashSet::new(),

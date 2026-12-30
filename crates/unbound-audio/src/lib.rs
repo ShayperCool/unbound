@@ -433,10 +433,12 @@ const RT_DRAIN_DIRTY_CAP: usize = 256;
 const RT_DRAIN_SNAPSHOT_CAP: usize = 256;
 const RT_DRAIN_PENDING_IN_FLIGHT_CAP: usize = 512;
 const RT_DRAIN_PENDING_RELEASED_CAP: usize = 128;
-/// Preallocated `retire_queue` nodes kept in reserve on the RT audio thread so executing one more
-/// command plus post-drain `publish_after_mixer_update` / `mixer.render` retirements never falls
-/// back to heap allocation (`Box::new`).
-const RT_RETIRE_MIN_HEADROOM: usize = 32;
+/// Preallocated `retire_queue` nodes kept in reserve on the RT audio thread so even a single
+/// worst-case `UpdateSource` (up to `MAX_SOURCE_FILTERS = 64` resized Echo histories across 4
+/// surround lanes + 13 prepared buffers + filter chain/lanes/prepared/plugin/ring/old_params) plus
+/// post-drain `publish_after_mixer_update` / `mixer.render` retirements never falls back to heap
+/// allocation (`Box::new`).
+const RT_RETIRE_MIN_HEADROOM: usize = 320;
 
 /// Reusable scratch buffers owned by a drainer so RT command drains and publishes allocate nothing
 /// and never nest `ClipStore` inside `PublishedState`.

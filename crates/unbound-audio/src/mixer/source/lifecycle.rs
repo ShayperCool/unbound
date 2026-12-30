@@ -252,11 +252,24 @@ impl Mixer {
         }
     }
 
+    #[inline]
+    fn next_publish_sweep(&mut self) -> u64 {
+        self.publish_sweep_seq = self.publish_sweep_seq.wrapping_add(1);
+        if self.publish_sweep_seq == 0 {
+            for source in self.sources.values_mut() {
+                source.published_sweep = 0;
+            }
+            self.publish_sweep_seq = 1;
+        }
+        self.publish_sweep_seq
+    }
+
     /// Snapshots only sources whose published state may have changed since the last publish into
     /// `out` under a lazy `clip_store` read, releasing `clip_store` before returning so callers
     /// never nest `PublishedState` and `ClipStore`. Returns `false` if `rt_nonblocking` is active
-    /// and either `clip_store` is contended or `out` reached its preallocated capacity (leaving
-    /// remaining sources flagged for the next quantum with zero allocation).
+    /// and either `clip_store` is contended or `out` reached its preallocated capacity (keeping
+    /// the active `publish_sweep` so subsequent quanta visit unvisited sources first without
+    /// starvation or allocation).
     pub(crate) fn snapshot_source_states_changed(
         &mut self,
         out: &mut Vec<PublishedSourceSnapshot>,
@@ -264,9 +277,16 @@ impl Mixer {
         out.clear();
         let frames = self.frames;
         let nonblocking = self.rt_nonblocking;
+        let sweep = if self.publish_sweep != 0 {
+            self.publish_sweep
+        } else {
+            let next = self.next_publish_sweep();
+            self.publish_sweep = next;
+            next
+        };
         let mut store_guard = None;
         for (&handle, source) in &mut self.sources {
-            if !source.needs_publish_check() {
+            if source.published_sweep == sweep || !source.needs_publish_check() {
                 continue;
             }
             if store_guard.is_none() {
@@ -283,17 +303,21 @@ impl Mixer {
                 .is_none_or(|prev| !prev.same_as(&snap));
             if changed {
                 if nonblocking && out.len() == out.capacity() {
-                    // Preserve `state_may_have_changed` / `last_published` so the next RT block
-                    // publishes the overflow without allocating here.
+                    // Preserve `publish_sweep`, `state_may_have_changed`, and `last_published` so
+                    // the next RT block skips already-published sources and visits the remaining
+                    // active sources first without allocating or starving >256 active sources.
                     return false;
                 }
                 source.state_may_have_changed = false;
                 source.last_published = Some(snap);
+                source.published_sweep = sweep;
                 out.push(snap);
             } else {
                 source.state_may_have_changed = false;
+                source.published_sweep = sweep;
             }
         }
+        self.publish_sweep = 0;
         true
     }
 
@@ -317,6 +341,15 @@ impl Mixer {
         let nonblocking = self.rt_nonblocking;
         let snap_stamp = self.next_dirty_stamp();
         let Some(store) = read_clip_store_guard(&self.clip_store, nonblocking) else {
+            if force_emit {
+                // Force republish on the next quantum so optimistic control-thread state cannot
+                // stay desynchronized when mixer state matches pre-command `last_published`.
+                for &handle in handles {
+                    if let Some(source) = self.sources.get_mut(&handle) {
+                        source.force_republish();
+                    }
+                }
+            }
             return false;
         };
         let mut overflow = false;
