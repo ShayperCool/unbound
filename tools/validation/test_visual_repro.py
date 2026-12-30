@@ -112,6 +112,45 @@ class VisualReproTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bbox"):
             self.export()
 
+    def test_corrupt_png_preserves_other_frames_and_detector_failure(self):
+        frames = self.data["visual"]["per_frame"]
+        frames["40"] = dict(frames["20"], frame=40)
+        for path in (self.before, self.reference):
+            path.with_name("f0040.png").write_bytes(path.read_bytes())
+        png = bytearray(self.before.read_bytes())
+        png[png.index(b"IDAT") + 4] ^= 1
+        self.before.write_bytes(png)
+        self.report.write_text(json.dumps(self.data))
+        runner = self.root / "runner.py"
+        runner.write_text(f"from pathlib import Path\np = Path({str(self.report)!r})\n"
+                          "p.write_bytes(p.read_bytes() + b' ')\nraise SystemExit(9)\n")
+        out = self.root / "archive"
+        args = ["--game", "capture", "--out-dir", str(self.root)]
+        self.assertEqual(repro.run_detector(runner, args, out), 9)
+        index = json.loads(next(out.glob("capture-*/index.json")).read_text())
+        self.assertIn("frame 20", index["errors"][0])
+        self.assertEqual({case["frame"] for case in index["cases"].values()}, {40})
+
+    def test_aggregate_edge_follows_the_failing_side(self):
+        self.data["visual"] = {
+            "summary": {"persistent_edge_defects": {"left": 0.1, "right": 0.5}},
+            "per_frame": {
+                "20": {"visual": {"width": 65, "height": 65, "mae": 60,
+                                  "edge_maxB16": {"left": 99, "right": 0}}},
+                "40": {"visual": {"width": 65, "height": 65, "mae": 1,
+                                  "edge_maxB16": {"left": 0, "right": 66}}},
+            },
+        }
+        self.data["resource_parity"]["visual_parity"]["failing_defects"] = ["EDGE_SAFE_AREA"]
+        (number, category, source, item), = repro.findings(self.data)
+        self.assertEqual((number, category, source), (40, "EDGE_SAFE_AREA", "aggregate"))
+        self.assertEqual(item["bbox"], [64, 0, 1, 65])
+
+    def test_empty_cache_setting_uses_home(self):
+        with patch.dict(os.environ, XDG_CACHE_HOME="", HOME=str(self.root)), patch.object(repro, "run_detector") as run:
+            repro.main(["run", "runner.py"])
+            self.assertEqual(run.call_args.args[-1], self.root / ".cache/unbound/validation/visual-repro")
+
     def test_report_from_another_run(self):
         self.capture["screenshot_bytes"] = 123456
         with self.assertRaisesRegex(ValueError, "byte count"):
@@ -180,7 +219,6 @@ class VisualReproTests(unittest.TestCase):
         runner.normalize_host_arch.return_value = "x86_64"
         runner.detect_device_api_level.return_value = 35
         runner.detect_device_gpu_renderer.return_value = "hardware"
-        runner.avd_lock.return_value = nullcontext()
         runner.inspect_unbound_apk.return_value = {
             "package_name": self.data["package_id"], "matches_expected_abi": True,
             "apksigner_ok": True, "aapt2_ok": True,
@@ -188,15 +226,23 @@ class VisualReproTests(unittest.TestCase):
         apk = self.root / "candidate.apk"
         apk.write_bytes(b"dummy")
         capture = dict(self.capture)
+        returned = {"pkg": self.data["package_id"]}
+
+        def replace_after_audit(*args, **kwargs):
+            apk.write_bytes(b"replacement")
+            return nullcontext()
+        runner.avd_lock.side_effect = replace_after_audit
 
         def device(**kw):
             self.assertEqual(os.environ["ANDROID_SERIAL"], "emulator-5554")
+            self.assertEqual(kw["apk_path"], runner.inspect_unbound_apk.call_args.args[1])
+            self.assertEqual(kw["apk_path"].read_bytes(), b"dummy")
             self.assertEqual(kw["capture_frames"], [20])
             self.assertTrue(kw["native_fps"])
             path = kw["frames_out_dir"] / "f0020.png"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(self.reference.read_bytes())
-            return dict(self.data["side_a"], install_ok=True, det_captures={"20": capture},
+            return dict(self.data["side_a"], **returned, install_ok=True, det_captures={"20": capture},
                         vsync_mode="det50_native_fps")
 
         runner.run_apk_on_device_uvsu.side_effect = device
@@ -213,6 +259,11 @@ class VisualReproTests(unittest.TestCase):
             result = repro.replay(batch, "f0020-001", runner, apk, "emulator-5554")
             self.assertEqual(result["candidate"]["maxB16"], 0)
             self.assertEqual(os.environ["ANDROID_SERIAL"], "previous")
+            self.assertFalse(runner.inspect_unbound_apk.call_args.args[1].exists())
+            apk.write_bytes(b"dummy")
+            with patch.dict(returned, pkg="org.other"), self.assertRaisesRegex(ValueError, "package"):
+                repro.replay(batch, "f0020-001", runner, apk, "emulator-5554")
+            apk.write_bytes(b"dummy")
             capture["scene"] = "Another scene"
             with self.assertRaisesRegex(ValueError, "scene"):
                 repro.replay(batch, "f0020-001", runner, apk, "emulator-5554")
@@ -220,7 +271,7 @@ class VisualReproTests(unittest.TestCase):
         runner.detect_device_api_level.return_value = 34
         with self.assertRaisesRegex(ValueError, "api_level"):
             repro.replay(batch, "f0020-001", runner, apk, "emulator-5554")
-        self.assertEqual(runner.run_apk_on_device_uvsu.call_count, 2)
+        self.assertEqual(runner.run_apk_on_device_uvsu.call_count, 3)
         del self.data["runtime_a"]["vsync_mode"], self.data["runtime_u"]["vsync_mode"]
         with self.assertRaisesRegex(ValueError, "--fps-mode"):
             repro.replay(self.export(), "f0020-001", runner, apk, "emulator-5554")

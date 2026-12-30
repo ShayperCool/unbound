@@ -24,12 +24,10 @@ from PIL import Image
 
 from check_android_apk_budget import check_head_to_head_fairness
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
-from probe_paths import validation_cache
-
 
 FPS_MODES = ("det50_uncapped", "det50_native_fps")
-REPORT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, Image.DecompressionBombError)
+# Pillow reports a bad PNG chunk checksum as SyntaxError during verify().
+REPORT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError, Image.DecompressionBombError)
 
 
 def digest(path):
@@ -72,6 +70,27 @@ def run_detector(runner, args, root):
     return code
 
 
+def edge_samples(summary, frames):
+    # The detector reports persistence as the fraction of frames with a
+    # discrepancy in the outer 8% of its 16-pixel tile grid on each side.
+    for edge, fraction in (summary.get("persistent_edge_defects") or {}).items():
+        if float(fraction) < 0.25:
+            continue
+        samples = {n: v["visual"]["edge_maxB16"][edge] for n, v in frames.items()
+                   if edge in (v["visual"].get("edge_maxB16") or {})}
+        if not samples:
+            continue
+        num = max(samples, key=samples.get)
+        metrics = frames[num]["visual"]
+        w, h = metrics["width"], metrics["height"]
+        cols, rows = (w + 15) // 16, (h + 15) // 16
+        dx, dy = max(1, round(cols * 0.08)) * 16, max(1, round(rows * 0.08)) * 16
+        x, y = cols * 16 - dx, rows * 16 - dy
+        box = {"left": [0, 0, min(w, dx), h], "right": [x, 0, w - x, h],
+               "top": [0, 0, w, min(h, dy)], "bottom": [0, y, w, h - y]}[edge]
+        yield int(num), "EDGE_SAFE_AREA", "aggregate", {"bbox": box, "edge": edge}
+
+
 def findings(report):
     """Keep each detection, even when several overlap in the same frame."""
     visual = report["visual"]
@@ -95,6 +114,11 @@ def findings(report):
     # The aggregate gate can also identify global deltas without any region.
     axis = (report.get("resource_parity") or {}).get("visual_parity") or {}
     for category in axis.get("failing_defects") or []:
+        if category == "EDGE_SAFE_AREA":
+            samples = list(edge_samples(summary, frames))
+            if samples:
+                yield from samples
+                continue
         if category in categories:
             continue
         key = {"STRICT_MAGENTA": "strict_magenta_a_pct", "SHADING_LUMA_BIAS": "mean_dLuma",
@@ -286,36 +310,42 @@ def replay(batch, case, runner, apk, serial, fps_mode=None):
     manifest = json.loads(runner.MANIFEST_PATH.read_text(encoding="utf-8"))
     tools = runner.detect_unity_paths(reference["unity_version"], None, None, None, manifest,
                                       require_unity=False, require_ndk=False)
-    audit = runner.inspect_unbound_apk(tools, apk, side["app_abi"], {}, os.environ.copy())
-    if (not package or audit["package_name"] != package or not audit["matches_expected_abi"]
-            or not audit["apksigner_ok"] or not audit["aapt2_ok"]):
-        raise ValueError("wrong candidate package, signature or ABI")
-    out = Path(tempfile.mkdtemp(dir=batch, prefix="replay-"))
-    print(f"Replay evidence: {out}", flush=True)
-    host = runner.normalize_host_arch()
-    with runner.avd_lock(runner.DEFAULT_AVD_LOCK_FILE, tag="visual-repro"):
-        previous = os.environ.get("ANDROID_SERIAL")
-        os.environ["ANDROID_SERIAL"] = serial
-        try:
-            verify_environment({
-                "host_arch": host, "app_abi": side["app_abi"], "offline_mode": side["offline_mode"],
-                "android_api_level": runner.detect_device_api_level(tools["adb_bin"]),
-                "gpu_renderer": runner.detect_device_gpu_renderer(tools["adb_bin"]),
-            }, reference)
-            actual = runner.run_apk_on_device_uvsu(
-                manifest=tools, apk_path=apk, tag="visual-repro", provider=report["provider_a"],
-                frames_out_dir=out / "frames", log_dir=out / "logs", capture_frames=[number],
-                offline_mode=side["offline_mode"], timeout_s=runner.compute_emu_timeout_sec(number),
-                native_fps=mode == "det50_native_fps", package_name=package,
-            )
-        finally:
-            if previous is None:
-                os.environ.pop("ANDROID_SERIAL", None)
-            else:
-                os.environ["ANDROID_SERIAL"] = previous
+    # A build may replace the input while replay waits for the emulator.
+    # Audit and install one private copy, and release the space even on failure.
+    with tempfile.TemporaryDirectory(dir=batch, prefix=".apk-") as scratch:
+        apk = Path(shutil.copyfile(apk, Path(scratch) / "candidate.apk"))
+        audit = runner.inspect_unbound_apk(tools, apk, side["app_abi"], {}, os.environ.copy())
+        if (not package or audit["package_name"] != package or not audit["matches_expected_abi"]
+                or not audit["apksigner_ok"] or not audit["aapt2_ok"]):
+            raise ValueError("wrong candidate package, signature or ABI")
+        out = Path(tempfile.mkdtemp(dir=batch, prefix="replay-"))
+        print(f"Replay evidence: {out}", flush=True)
+        host = runner.normalize_host_arch()
+        with runner.avd_lock(runner.DEFAULT_AVD_LOCK_FILE, tag="visual-repro"):
+            previous = os.environ.get("ANDROID_SERIAL")
+            os.environ["ANDROID_SERIAL"] = serial
+            try:
+                verify_environment({
+                    "host_arch": host, "app_abi": side["app_abi"], "offline_mode": side["offline_mode"],
+                    "android_api_level": runner.detect_device_api_level(tools["adb_bin"]),
+                    "gpu_renderer": runner.detect_device_gpu_renderer(tools["adb_bin"]),
+                }, reference)
+                actual = runner.run_apk_on_device_uvsu(
+                    manifest=tools, apk_path=apk, tag="visual-repro", provider=report["provider_a"],
+                    frames_out_dir=out / "frames", log_dir=out / "logs", capture_frames=[number],
+                    offline_mode=side["offline_mode"], timeout_s=runner.compute_emu_timeout_sec(number),
+                    native_fps=mode == "det50_native_fps", package_name=package,
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("ANDROID_SERIAL", None)
+                else:
+                    os.environ["ANDROID_SERIAL"] = previous
     save(out / "runtime.json", actual)
     if not actual.get("install_ok") or any(actual.get(k) for k in ("died_early", "timed_out", "fatal_count", "anr_count")):
         raise ValueError(f"unsuccessful run, see {out}/runtime.json")
+    if actual.get("pkg") != package:
+        raise ValueError("replay package mismatch")
     verify_environment(dict(actual, host_arch=host, app_abi=side["app_abi"]), reference)
     if actual.get("vsync_mode") != mode:
         raise ValueError("replay FPS mode mismatch")
@@ -351,7 +381,10 @@ def main(argv=None):
     device.add_argument("--serial", required=True)
     device.add_argument("--fps-mode", choices=FPS_MODES, help="original mode for older reports")
     args = parser.parse_args(argv)
-    root = validation_cache() / "visual-repro"
+    cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+    if not cache.is_absolute():
+        cache = Path.home() / ".cache"
+    root = cache / "unbound/validation/visual-repro"
     if args.action == "run":
         return run_detector(args.runner, args.args, root)
     if args.action == "export":

@@ -34,7 +34,9 @@ unaltered report and one pair of PNGs per affected frame. `index.json`
 maps each case ID to the original frame and finding, including its
 `[x, y, width, height]` in pixels from the top left. Overlapping regions,
 specialized findings and persistent samples stay distinct. A failing
-category without a region gets a representative full frame. Both sides'
+category without a region gets a representative full frame. For each
+persistently failing screen edge the archive identifies the frame with
+the largest tile error on that edge and the corresponding pixel strip. Both sides'
 scene, camera and gameplay metrics are stored by frame. Driver names come
 from injection metadata or the start of the local log for prebuilt APKs.
 Missing metadata remains unknown. Missing images and invalid regions are
@@ -64,6 +66,8 @@ python3 "$tool" replay "$batch" "$case_id" --runner "$runner" \
     --apk "$candidate_apk" --serial "$dedicated_emulator_serial"
 ```
 
+Replay verifies the package, ABI and signature on a temporary private
+copy of the APK and installs that same copy. Keep space for one extra APK.
 For older reports without a recorded FPS mode, supply the original
 `--fps-mode det50_uncapped` or `--fps-mode det50_native_fps`. Replay runs
 the game from startup through the selected simulation frame with one
