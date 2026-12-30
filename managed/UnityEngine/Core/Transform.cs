@@ -112,8 +112,25 @@ namespace UnityEngine
             {
                 if (m_Header != null) m_Header->Versions[m_Slot] = value;
                 else m_DetachedVersion = value;
+                BumpGlobalChangeVersion();
             }
         }
+
+        static long s_GlobalChangeVersion = 1;
+        static long s_JobChangeVersion;
+
+        /// <summary>Monotonically incremented whenever any Transform pose, version, job write, or
+        /// hierarchy topology changes. Lets physics sync skip unchanged scenes in O(1).</summary>
+        internal static long GlobalChangeVersion =>
+            s_GlobalChangeVersion
+            + System.Threading.Volatile.Read(ref s_JobChangeVersion)
+            + TransformWorldNative.TopologyVersion;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void BumpGlobalChangeVersion() => s_GlobalChangeVersion++;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void BumpJobChangeVersion() => System.Threading.Interlocked.Increment(ref s_JobChangeVersion);
 
         /// <summary>The number of effective local or inherited pose changes. Reassigning the
         /// current pose still marks the transform changed publicly, without advancing this count.</summary>
@@ -903,6 +920,7 @@ namespace UnityEngine
                 || !pose.Scale.Equals(m_PoseAfterChange.Scale);
             m_PoseParent = m_Parent;
             m_PoseAfterChange = pose;
+            BumpGlobalChangeVersion();
             if (poseChanged && deferDirty && sameParent)
                 QueuePendingDirty();
             var h = m_Header;
@@ -1136,6 +1154,7 @@ namespace UnityEngine
 
                 h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
                     & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                BumpGlobalChangeVersion();
                 if (m_HasNonLeaf && (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRenderLink) != 0)
                     RenderWorldNative.BumpTransformEpoch();
                 marks.Slice(start, end - start).Clear();
@@ -1144,6 +1163,7 @@ namespace UnityEngine
 
         internal void MarkParentChanged(bool poseChanged)
         {
+            BumpGlobalChangeVersion();
             var h = m_Header;
             if (h != null)
             {
@@ -1226,6 +1246,7 @@ namespace UnityEngine
 
         void MarkParentChangedDetached(bool poseChanged)
         {
+            BumpGlobalChangeVersion();
             if (this is RectTransform selfRt) selfRt.InvalidateRectCache();
             if (poseChanged) m_DetachedPoseVersion++;
             m_DetachedHasChanged = true;

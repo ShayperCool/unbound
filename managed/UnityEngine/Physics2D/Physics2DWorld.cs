@@ -75,6 +75,9 @@ namespace Unbound.Runtime
             internal Body Ground;
             internal bool StructureDirty;
             internal bool AttachmentDirty;
+            internal long LastTransformSyncVersion = -1;
+            internal long LastLayerSyncVersion = -1;
+            internal long LastMassSyncVersion = -1;
             internal readonly List<Rigidbody2D> Rigidbodies = new List<Rigidbody2D>();
             internal readonly List<Collider2D> Colliders = new List<Collider2D>();
             /// <summary>Its contact listener and filter: Box2D calls them while it changes this world's
@@ -122,6 +125,12 @@ namespace Unbound.Runtime
         static int s_NextHandle = 1;
         /// <summary>Scene moves made during a step or its callbacks, applied once the step has ended.</summary>
         static bool s_MembershipPending;
+        static long s_LayerVersion = 1;
+        static long s_MassVersion = 1;
+        internal static long s_SyncFullRuns;
+        internal static long s_SyncSkippedRuns;
+        internal static void NotifyLayerChanged() => s_LayerVersion++;
+        internal static void NotifyMassDirty() => s_MassVersion++;
 
         // The state of the current physics scene, under the names it had when there was one.
         static World s_World { get => s_Space.World; set => s_Space.World = value; }
@@ -217,6 +226,9 @@ namespace Unbound.Runtime
                 space.StaticBody = null;
                 space.Ground = null;
                 space.StructureDirty = space.AttachmentDirty = false;
+                space.LastTransformSyncVersion = -1;
+                space.LastLayerSyncVersion = -1;
+                space.LastMassSyncVersion = -1;
             }
             if (orphan)
             {
@@ -413,6 +425,9 @@ namespace Unbound.Runtime
             space.Ground = null;
             space.StructureDirty = false;
             space.AttachmentDirty = false;
+            space.LastTransformSyncVersion = -1;
+            space.LastLayerSyncVersion = -1;
+            space.LastMassSyncVersion = -1;
             space.ContactLayers = Physics2D.AllLayers;
             space.SubStepCount = 0;
             space.SubStepLostTime = 0f;
@@ -609,6 +624,7 @@ namespace Unbound.Runtime
             if (!s_StructureDirty || s_World == null) return;
             if (s_Stepping) return;
             s_StructureDirty = false;
+            s_Space.LastTransformSyncVersion = -1;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
@@ -699,6 +715,7 @@ namespace Unbound.Runtime
             rb.m_PreviousPosition = rb.m_CurrentPosition = position;
             rb.m_PreviousAngle = rb.m_CurrentAngle = angle;
             rb.m_MassDirty = true;
+            NotifyMassDirty();
         }
 
         static void DestroyBody(Rigidbody2D rb)
@@ -730,7 +747,11 @@ namespace Unbound.Runtime
             {
                 s_Removing = was;
             }
-            if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
+            if (c.m_AttachedBody != null)
+            {
+                c.m_AttachedBody.m_MassDirty = true;
+                NotifyMassDirty();
+            }
             c.m_Fixtures.Clear();
             c.m_ShapeHashCarried = false;
         }
@@ -817,6 +838,7 @@ namespace Unbound.Runtime
             if (rb != null)
             {
                 rb.m_MassDirty = true;
+            NotifyMassDirty();
                 // A new shape on a sleeping body must not stay unnoticed.
                 if (c.m_Fixtures.Count > 0 && rb.m_SleepingMode != RigidbodySleepMode2D.StartAsleep) body.IsAwake = true;
             }
@@ -977,6 +999,20 @@ namespace Unbound.Runtime
         {
             if (s_World == null) return;
             FlushCurrent();
+            Transform.SyncJobs();
+            long transformVerSnapshot = Transform.GlobalChangeVersion;
+            long layerVerSnapshot = s_LayerVersion;
+            long massVerSnapshot = s_MassVersion;
+            bool checkLayers = s_Space.LastLayerSyncVersion != layerVerSnapshot;
+            if (s_Space.LastTransformSyncVersion == transformVerSnapshot
+                && !checkLayers
+                && s_Space.LastMassSyncVersion == massVerSnapshot
+                && !s_StructureDirty)
+            {
+                s_SyncSkippedRuns++;
+                return;
+            }
+            s_SyncFullRuns++;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
@@ -1003,7 +1039,7 @@ namespace Unbound.Runtime
             {
                 var c = s_Colliders[i];
                 var go = c.m_GameObject;
-                if (go.m_Layer != c.m_Layer)
+                if (checkLayers && go.m_Layer != c.m_Layer)
                 {
                     c.m_Layer = go.m_Layer;
                     SyncForceMasks(c);
@@ -1044,6 +1080,12 @@ namespace Unbound.Runtime
             {
                 var rb = s_Rigidbodies[i];
                 if (rb.m_MassDirty) rb.ApplyMass();
+            }
+            if (!s_StructureDirty)
+            {
+                s_Space.LastTransformSyncVersion = transformVerSnapshot;
+                s_Space.LastLayerSyncVersion = layerVerSnapshot;
+                s_Space.LastMassSyncVersion = massVerSnapshot;
             }
         }
 

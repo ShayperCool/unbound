@@ -95,6 +95,9 @@ namespace Unbound.Runtime
             internal bool LastSelectiveContactReports;
             internal long LastLayerSyncVersion = -1;
             internal long LastMaterialSyncVersion = -1;
+            internal long LastTransformSyncVersion = -1;
+            internal long LastAnimatedPhysicsStamp = -1;
+            internal long LastMassSyncVersion = -1;
             internal readonly Dictionary<EventPairKey, int> Pairs = new Dictionary<EventPairKey, int>();
             internal readonly List<int> PairOrder = new List<int>();
             internal Pair[] PairSlots = Array.Empty<Pair>();
@@ -154,11 +157,15 @@ namespace Unbound.Runtime
         static long s_WheelTopologyVersion = 1;
         static long s_LayerVersion = 1;
         static long s_MaterialVersion = 1;
+        static long s_MassVersion = 1;
+        internal static long s_SyncFullRuns;
+        internal static long s_SyncSkippedRuns;
         internal static long WheelTopologyVersion => s_WheelTopologyVersion;
         internal static void NotifyContactTopologyChanged() => s_ContactTopologyVersion++;
         internal static void NotifyWheelTopologyChanged() => s_WheelTopologyVersion++;
         internal static void NotifyLayerChanged() => s_LayerVersion++;
         internal static void NotifyMaterialChanged() => s_MaterialVersion++;
+        internal static void NotifyMassDirty() => s_MassVersion++;
         static Dictionary<EventPairKey, int> s_Pairs => s_Space.Pairs;
         static List<int> s_PairOrder => s_Space.PairOrder;
         static HashSet<(ulong, ulong)> s_PublicContactPairs => s_Space.PublicContactPairs;
@@ -252,6 +259,11 @@ namespace Unbound.Runtime
                 s_StructureDirty = false;
                 s_AttachmentDirty = false;
                 s_Space.HasGravity = false;
+                s_Space.LastTransformSyncVersion = -1;
+                s_Space.LastAnimatedPhysicsStamp = -1;
+                s_Space.LastLayerSyncVersion = -1;
+                s_Space.LastMaterialSyncVersion = -1;
+                s_Space.LastMassSyncVersion = -1;
             }
             if (orphan)
             {
@@ -503,6 +515,9 @@ namespace Unbound.Runtime
             s_Default.LastContactScanVersion = -1;
             s_Default.LastLayerSyncVersion = -1;
             s_Default.LastMaterialSyncVersion = -1;
+            s_Default.LastTransformSyncVersion = -1;
+            s_Default.LastAnimatedPhysicsStamp = -1;
+            s_Default.LastMassSyncVersion = -1;
             s_ContactTopologyVersion++;
             s_WheelTopologyVersion++;
             s_Default.HasGravity = false;
@@ -758,7 +773,11 @@ namespace Unbound.Runtime
                 B3.ua3_body_destroy(c.m_StaticBody);
                 c.m_StaticBody = 0;
             }
-            if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
+            if (c.m_AttachedBody != null)
+            {
+                c.m_AttachedBody.m_MassDirty = true;
+                NotifyMassDirty();
+            }
             c.m_AttachedBody = null;
             if (c.m_AttachedArticulation != null)
             {
@@ -791,7 +810,11 @@ namespace Unbound.Runtime
                 var half = Vector3.Scale(new Vector3(Mathf.Abs(size.x), Mathf.Abs(size.y), Mathf.Abs(size.z)) * .5f, scales);
                 half = Vector3.Max(half, new Vector3(1e-4f, 1e-4f, 1e-4f));
                 B3.ua3_shape_update_box(c.m_Shape, ShapeDefOf(c, c.m_AttachedBody), matrix.MultiplyPoint3x4(box.m_Center), Collider.AxisRotation(matrix), half);
-                if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
+                if (c.m_AttachedBody != null)
+            {
+                c.m_AttachedBody.m_MassDirty = true;
+                NotifyMassDirty();
+            }
                 c.m_GeometryDirty = false;
                 return;
             }
@@ -842,6 +865,7 @@ namespace Unbound.Runtime
         static void FlushCurrent()
         {
             s_StructureDirty = false;
+            s_Space.LastTransformSyncVersion = -1;
             s_ContactTopologyVersion++;
             FlushArticulations();
             // Triangle meshes can simulate on a static or kinematic actor, but not a dynamic
@@ -1042,6 +1066,7 @@ namespace Unbound.Runtime
             rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
             rb.m_InterpolationDisabled = true;
             rb.m_MassDirty = true;
+            NotifyMassDirty();
             // Its colliders attach in this flush.
             foreach (var c in s_Colliders)
                 if (ReferenceEquals(c.m_AttachedBody, rb)) c.m_ShapeDirty = true;
@@ -1096,7 +1121,11 @@ namespace Unbound.Runtime
                 s_ByShape.Remove(c.m_Shape);
                 B3.ua3_shape_destroy(c.m_Shape, 0);
                 c.m_Shape = 0;
-                if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
+                if (c.m_AttachedBody != null)
+            {
+                c.m_AttachedBody.m_MassDirty = true;
+                NotifyMassDirty();
+            }
             }
             if (c.m_HeightFieldData != IntPtr.Zero)
             {
@@ -1134,7 +1163,11 @@ namespace Unbound.Runtime
             var previousBody = c.m_AttachedBody;
             var previousArt = c.m_AttachedArticulation;
             DestroyShape(c, keepShape: Compat.ColliderLifetimeMeasured && !(c is CharacterController));
-            if (previousBody != null && !ReferenceEquals(previousBody, rb)) previousBody.m_MassDirty = true;
+            if (previousBody != null && !ReferenceEquals(previousBody, rb))
+            {
+                previousBody.m_MassDirty = true;
+                NotifyMassDirty();
+            }
             ulong previousShape = c.m_Shape;
             ulong previousStaticBody = 0;
             var transform = c.m_GameObject.m_Transform;
@@ -1251,6 +1284,7 @@ namespace Unbound.Runtime
             if (rb != null)
             {
                 rb.m_MassDirty = true;
+            NotifyMassDirty();
                 if (c.m_Shape != 0 && !rb.m_IsKinematic) B3.ua3_body_set_awake(body, 1);
             }
         }
@@ -1406,6 +1440,29 @@ namespace Unbound.Runtime
             Flush();
             Transform.SyncJobs();
 
+            long transformVerSnapshot = Transform.GlobalChangeVersion;
+            long animStampSnapshot = AnimatedPhysicsWrites.s_LastStamp;
+            long layerVerSnapshot = s_LayerVersion;
+            long matVerSnapshot = s_MaterialVersion;
+            long massVerSnapshot = s_MassVersion;
+            bool checkLayers = s_Space.LastLayerSyncVersion != layerVerSnapshot;
+            bool checkMaterials = s_Space.LastMaterialSyncVersion != matVerSnapshot;
+            bool hasTerrains = s_Space.TerrainColliderCount > 0;
+            if (s_Space.LastTransformSyncVersion == transformVerSnapshot
+                && s_Space.LastAnimatedPhysicsStamp == animStampSnapshot
+                && !checkLayers
+                && !checkMaterials
+                && s_Space.LastMassSyncVersion == massVerSnapshot
+                && !s_StructureDirty
+                && !s_Space.ArticulationMassDirty
+                && !hasTerrains
+                && s_InitiallyKinematic.Count == 0)
+            {
+                s_SyncSkippedRuns++;
+                return;
+            }
+            s_SyncFullRuns++;
+
             TransformWorldNative.PropagateAll(Compat.TransformLocalPoseMatrixMeasured, includeRect: false);
 
             int batchCount = 0;
@@ -1470,12 +1527,7 @@ namespace Unbound.Runtime
             FlushSoaSyncBatch(batchCount);
 
             batchCount = 0;
-            bool checkLayers = s_Space.LastLayerSyncVersion != s_LayerVersion;
-            bool checkMaterials = s_Space.LastMaterialSyncVersion != s_MaterialVersion;
-            bool hasTerrains = s_Space.TerrainColliderCount > 0;
             bool fastColliderCheck = !checkLayers && !checkMaterials && !hasTerrains;
-            long layerVerSnapshot = s_LayerVersion;
-            long matVerSnapshot = s_MaterialVersion;
             for (int i = 0; i < s_Colliders.Count; i++)
             {
                 var c = s_Colliders[i];
@@ -1583,8 +1635,14 @@ namespace Unbound.Runtime
                 if (rb.m_MassDirty) rb.ApplyMass();
             }
             UpdateArticulationMass();
-            s_Space.LastLayerSyncVersion = layerVerSnapshot;
-            s_Space.LastMaterialSyncVersion = matVerSnapshot;
+            if (!s_StructureDirty)
+            {
+                s_Space.LastTransformSyncVersion = transformVerSnapshot;
+                s_Space.LastAnimatedPhysicsStamp = animStampSnapshot;
+                s_Space.LastLayerSyncVersion = layerVerSnapshot;
+                s_Space.LastMaterialSyncVersion = matVerSnapshot;
+                s_Space.LastMassSyncVersion = massVerSnapshot;
+            }
         }
 
         /// <summary>Before a query: structural changes always apply, transform changes when

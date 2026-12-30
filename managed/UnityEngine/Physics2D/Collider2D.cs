@@ -222,6 +222,7 @@ namespace UnityEngine
                 m_Density = Mathf.Max(0f, value);
                 foreach (var f in m_Fixtures) f.Density = m_Density;
                 body.m_MassDirty = true;
+                W.NotifyMassDirty();
                 W.MarkBodyDirty(body);
             }
         }

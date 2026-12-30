@@ -435,6 +435,7 @@ namespace UnityEngine
                 bool changed = m_Mass != value;
                 m_Mass = Mathf.Max(1e-7f, value);
                 m_MassDirty = true;
+                W.NotifyMassDirty();
                 if (m_Registered) W.MarkBodyDirty(this);
                 if (changed) EditorHooks.Current.MarkObjectDirty(this);
             }
@@ -533,6 +534,7 @@ namespace UnityEngine
         void MassChanged()
         {
             m_MassDirty = true;
+            W.NotifyMassDirty();
             if (m_Registered) W.MarkBodyDirty(this);
         }
 

@@ -493,6 +493,7 @@ namespace UnityEngine
         void MassChanged()
         {
             m_MassDirty = true;
+            W.NotifyMassDirty();
             if (m_Body != null)
             {
                 W.FlushIfDirty(this);

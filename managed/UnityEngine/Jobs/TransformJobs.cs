@@ -177,6 +177,7 @@ namespace UnityEngine.Jobs
                 h->NodeFlags[slot] |= TransformHierarchyHeader.NodeFlagJobWritten;
                 h->Flags |= TransformHierarchyHeader.HierarchyFlagJobWritten;
             }
+            Transform.BumpJobChangeVersion();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
