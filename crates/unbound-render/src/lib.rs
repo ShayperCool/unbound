@@ -79,6 +79,8 @@ pub mod ffi;
 mod gl_backend_tests;
 #[cfg(feature = "gpu")]
 pub mod gl_interop;
+#[cfg(feature = "gpu")]
+pub mod gles_program_cache;
 #[cfg(all(test, feature = "desktop", feature = "runtime-shader-compile"))]
 mod layout_gpu_tests;
 #[cfg(all(test, feature = "desktop", feature = "runtime-shader-compile"))]

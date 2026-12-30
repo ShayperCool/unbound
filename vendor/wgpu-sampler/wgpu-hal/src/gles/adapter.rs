@@ -527,8 +527,8 @@ impl super::Adapter {
             }
         }
 
+        let sl_version = unsafe { gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION) };
         let shading_language_version = {
-            let sl_version = unsafe { gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION) };
             log::debug!("SL version: {}", &sl_version);
             if full_ver.is_some() {
                 let (sl_major, sl_minor) = Self::parse_full_version(&sl_version).ok()?;
@@ -580,7 +580,9 @@ impl super::Adapter {
                 // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
                 let new = (unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_SHADER_STORAGE_BLOCKS) }
                     as u32);
-                log::debug!("Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}");
+                log::debug!(
+                    "Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}"
+                );
                 new
             } else {
                 value
@@ -987,7 +989,8 @@ impl super::Adapter {
         #[cfg(not(any(windows, webgl)))]
         let (shader_binary, specialize_shader, patch_parameter_i) = {
             let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
-                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
+                || (full_ver.is_some_and(|v| v >= (4, 1))
+                    && extensions.contains("GL_ARB_gl_spirv"));
             let shader_binary = has_spirv
                 .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
                 .flatten()
@@ -1012,7 +1015,11 @@ impl super::Adapter {
             let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
                 || extensions.contains("GL_ARB_tessellation_shader");
             let patch_parameter_i = has_tess
-                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
+                .then(|| {
+                    context
+                        .egl_instance()?
+                        .get_proc_address("glPatchParameteri")
+                })
                 .flatten()
                 .map(|f| unsafe {
                     core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
@@ -1197,13 +1204,17 @@ impl super::Adapter {
                             // This should be at least 2048, but the driver for AMD Radeon HD 5870 on
                             // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
 
-                            log::debug!("Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048");
+                            log::debug!(
+                                "Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048"
+                            );
                             2048
                         } else {
                             value
                         }
                     } else {
-                        log::debug!("Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048");
+                        log::debug!(
+                            "Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048"
+                        );
                         2048
                     }
                 } else {
@@ -1320,6 +1331,19 @@ impl super::Adapter {
         } else {
             0
         };
+        #[cfg(native)]
+        let supports_program_binary = {
+            let has_api = supported((3, 0), (4, 1))
+                || extensions.contains("GL_ARB_get_program_binary")
+                || extensions.contains("GL_OES_get_program_binary");
+            has_api && unsafe { gl.get_parameter_i32(glow::NUM_PROGRAM_BINARY_FORMATS) } > 0
+        };
+        #[cfg(native)]
+        let program_binary_driver_key = format!(
+            "es={}\0arch={}\0vendor={vendor}\0renderer={renderer}\0version={version}\0glsl={sl_version}",
+            es_ver.is_some(),
+            std::env::consts::ARCH
+        );
 
         // Drop the GL guard so we can move the context into AdapterShared
         // ( on Wasm the gl handle is just a ref so we tell clippy to allow
@@ -1352,6 +1376,12 @@ impl super::Adapter {
                     shader_binary,
                     specialize_shader,
                     patch_parameter_i,
+                    #[cfg(native)]
+                    supports_program_binary,
+                    #[cfg(native)]
+                    program_binary_driver_key,
+                    #[cfg(native)]
+                    program_binary_cache: Mutex::new(None),
                 }),
             },
             info: Self::make_info(vendor, renderer, version),

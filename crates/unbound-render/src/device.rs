@@ -217,6 +217,9 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
 
     #[cfg(all(feature = "desktop", target_os = "macos"))]
     crate::metal_pso_cache::configure_device(&device);
+    if adapter_info.backend == wgpu::Backend::Gl {
+        crate::gles_program_cache::configure_device(&device, None);
+    }
     let pipeline_cache =
         crate::vulkan_pipeline_cache::VulkanPipelineCache::open(&device, &adapter_info);
 
@@ -398,6 +401,10 @@ where
             .map_err(|e| anyhow::anyhow!("mobile request_device failed: {e}"))?
         }
     };
+
+    if adapter_info.backend == wgpu::Backend::Gl {
+        crate::gles_program_cache::configure_device(&device, pipeline_cache_dir);
+    }
 
     let pipeline_cache = pipeline_cache_dir.and_then(|dir| {
         if adapter_info.backend == wgpu::Backend::Vulkan

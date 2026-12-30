@@ -13,9 +13,9 @@ use arrayvec::ArrayVec;
 use glow::HasContext;
 use naga::FastHashMap;
 
-use super::{conv, lock, MaybeMutex, PrivateCapabilities};
-use crate::auxil::map_naga_stage;
+use super::{MaybeMutex, PrivateCapabilities, conv, lock};
 use crate::TlasInstance;
+use crate::auxil::map_naga_stage;
 
 type ShaderStage<'a> = (
     naga::ShaderStage,
@@ -30,17 +30,16 @@ struct CompilationContext<'a> {
     immediates_items: &'a mut Vec<naga::back::glsl::ImmediateItem>,
     multiview_mask: Option<NonZeroU32>,
     clip_distance_count: &'a mut u32,
+    varying_bindings: &'a mut Vec<(naga::ShaderStage, u32, String)>,
 }
 
 impl CompilationContext<'_> {
     fn consume_reflection(
         self,
-        gl: &glow::Context,
         module: &naga::Module,
         ep_info: &naga::valid::FunctionInfo,
         reflection_info: naga::back::glsl::ReflectionInfo,
         naga_stage: naga::ShaderStage,
-        program: glow::Program,
     ) {
         for (handle, var) in module.global_variables.iter() {
             if ep_info[handle].is_empty() {
@@ -96,13 +95,10 @@ impl CompilationContext<'_> {
 
         for (name, location) in reflection_info.varying {
             match naga_stage {
-                naga::ShaderStage::Vertex => {
+                naga::ShaderStage::Vertex | naga::ShaderStage::Fragment => {
                     assert_eq!(location.index, 0);
-                    unsafe { gl.bind_attrib_location(program, location.location, &name) }
-                }
-                naga::ShaderStage::Fragment => {
-                    assert_eq!(location.index, 0);
-                    unsafe { gl.bind_frag_data_location(program, location.location, &name) }
+                    self.varying_bindings
+                        .push((naga_stage, location.location, name));
                 }
                 naga::ShaderStage::Compute => {}
                 naga::ShaderStage::Task
@@ -136,6 +132,32 @@ impl super::Device {
     /// Unbound: whether the context supports native sampled texture view swizzles (`glTextureView`).
     pub fn supports_texture_view_swizzle(&self) -> bool {
         self.shared.texture_view.is_some()
+    }
+
+    /// Unbound: enables the persistent on-disk OpenGL / OpenGL ES program binary cache at `dir`
+    /// when the context supports `glProgramBinary` / `glGetProgramBinary`.
+    #[cfg(native)]
+    pub fn set_program_binary_cache_dir(&self, dir: std::path::PathBuf) -> bool {
+        if !self.shared.supports_program_binary {
+            return false;
+        }
+        let cache = super::program_cache::ProgramBinaryCache::open(dir);
+        *self.shared.program_binary_cache.lock() = Some(cache);
+        true
+    }
+
+    /// Unbound: whether the context exposes `glProgramBinary` / `glGetProgramBinary`.
+    #[cfg(native)]
+    pub fn supports_program_binary(&self) -> bool {
+        self.shared.supports_program_binary
+    }
+
+    /// Unbound: flushes pending asynchronous program binary cache writes to disk.
+    #[cfg(native)]
+    pub fn flush_program_binary_cache(&self) {
+        if let Some(cache) = self.shared.program_binary_cache.lock().clone() {
+            cache.flush();
+        }
     }
 
     /// # Safety
@@ -281,13 +303,8 @@ impl super::Device {
         }
     }
 
-    unsafe fn compile_shader(
-        gl: &glow::Context,
-        shader: &str,
-        naga_stage: naga::ShaderStage,
-        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
-    ) -> Result<glow::Shader, crate::PipelineError> {
-        let target = match naga_stage {
+    fn gl_shader_target(naga_stage: naga::ShaderStage) -> u32 {
+        match naga_stage {
             naga::ShaderStage::Vertex => glow::VERTEX_SHADER,
             naga::ShaderStage::Fragment => glow::FRAGMENT_SHADER,
             naga::ShaderStage::Compute => glow::COMPUTE_SHADER,
@@ -297,141 +314,126 @@ impl super::Device {
             | naga::ShaderStage::AnyHit
             | naga::ShaderStage::ClosestHit
             | naga::ShaderStage::Miss => unreachable!(),
-        };
+        }
+    }
 
+    /// Unbound: submits `glShaderSource` + `glCompileShader` without synchronously querying
+    /// `GL_COMPILE_STATUS`, allowing the GL driver to compile vertex and fragment stages in
+    /// parallel before `glLinkProgram`. Compile errors are checked if `glLinkProgram` fails.
+    unsafe fn submit_shader_compile(
+        gl: &glow::Context,
+        shader: &str,
+        naga_stage: naga::ShaderStage,
+        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
+    ) -> glow::Shader {
+        let target = Self::gl_shader_target(naga_stage);
         let raw = unsafe { gl.create_shader(target) }.unwrap();
         #[cfg(native)]
         if gl.supports_debug() {
             let name = raw.0.get();
             unsafe { gl.object_label(glow::SHADER, name, label) };
         }
-
         unsafe { gl.shader_source(raw, shader) };
         unsafe { gl.compile_shader(raw) };
-
-        log::debug!("\tCompiled shader {raw:?}");
-
-        let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
-        let msg = unsafe { gl.get_shader_info_log(raw) };
-        if compiled_ok {
-            if !msg.is_empty() {
-                log::debug!("\tCompile message: {msg}");
-            }
-            Ok(raw)
-        } else {
-            log::error!("\tShader compilation failed: {msg}");
-            unsafe { gl.delete_shader(raw) };
-            Err(crate::PipelineError::Linkage(
-                map_naga_stage(naga_stage),
-                msg,
-            ))
-        }
+        raw
     }
 
-    fn create_shader(
+    fn generate_shader_source<'a>(
         gl: &glow::Context,
         naga_stage: naga::ShaderStage,
-        stage: &crate::ProgrammableStage<super::ShaderModule>,
+        stage: &'a crate::ProgrammableStage<'a, super::ShaderModule>,
         context: CompilationContext,
-        program: glow::Program,
-    ) -> Result<glow::Shader, crate::PipelineError> {
-        let source = 'outer: {
-            use naga::back::glsl;
-            let pipeline_options = glsl::PipelineOptions {
-                shader_stage: naga_stage,
-                entry_point: stage.entry_point.to_owned(),
-                multiview: context
-                    .multiview_mask
-                    .map(|a| NonZeroU32::new(a.get().count_ones()).unwrap()),
-            };
-
-            let naga = match stage.module.source {
-                super::ShaderModuleSource::Naga(ref naga) => naga,
-                super::ShaderModuleSource::Passthrough { ref source } => {
-                    break 'outer Cow::Borrowed(source);
-                }
-            };
-
-            let (module, info) = naga::back::pipeline_constants::process_overrides(
-                &naga.module,
-                &naga.info,
-                Some((naga_stage, stage.entry_point)),
-                stage.constants,
-            )
-            .map_err(|e| {
-                let msg = format!("{e}");
-                crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
-            })?;
-
-            let entry_point_index = module
-                .entry_points
-                .iter()
-                .position(|ep| ep.name.as_str() == stage.entry_point)
-                .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
-
-            use naga::proc::BoundsCheckPolicy;
-            // The image bounds checks require the TEXTURE_LEVELS feature available in GL core 4.3+.
-            let version = gl.version();
-            let image_check = if !version.is_embedded && (version.major, version.minor) >= (4, 3) {
-                BoundsCheckPolicy::ReadZeroSkipWrite
-            } else {
-                BoundsCheckPolicy::Unchecked
-            };
-
-            // Other bounds check are either provided by glsl or not implemented yet.
-            let policies = naga::proc::BoundsCheckPolicies {
-                index: BoundsCheckPolicy::Unchecked,
-                buffer: BoundsCheckPolicy::Unchecked,
-                image_load: image_check,
-                binding_array: BoundsCheckPolicy::Unchecked,
-            };
-
-            let mut output = String::new();
-            let needs_temp_options = stage.zero_initialize_workgroup_memory
-                != context.layout.naga_options.zero_initialize_workgroup_memory;
-            let mut temp_options;
-            let naga_options = if needs_temp_options {
-                // We use a conditional here, as cloning the naga_options could be expensive
-                // That is, we want to avoid doing that unless we cannot avoid it
-                temp_options = context.layout.naga_options.clone();
-                temp_options.zero_initialize_workgroup_memory =
-                    stage.zero_initialize_workgroup_memory;
-                &temp_options
-            } else {
-                &context.layout.naga_options
-            };
-            let mut writer = glsl::Writer::new(
-                &mut output,
-                &module,
-                &info,
-                naga_options,
-                &pipeline_options,
-                policies,
-            )
-            .map_err(|e| {
-                let msg = format!("{e}");
-                crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
-            })?;
-
-            let reflection_info = writer.write().map_err(|e| {
-                let msg = format!("{e}");
-                crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
-            })?;
-
-            log::debug!("Naga generated shader:\n{output}");
-
-            context.consume_reflection(
-                gl,
-                &module,
-                info.get_entry_point(entry_point_index),
-                reflection_info,
-                naga_stage,
-                program,
-            );
-            Cow::Owned(output)
+    ) -> Result<Cow<'a, str>, crate::PipelineError> {
+        use naga::back::glsl;
+        let pipeline_options = glsl::PipelineOptions {
+            shader_stage: naga_stage,
+            entry_point: stage.entry_point.to_owned(),
+            multiview: context
+                .multiview_mask
+                .map(|a| NonZeroU32::new(a.get().count_ones()).unwrap()),
         };
 
-        unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }
+        let naga = match stage.module.source {
+            super::ShaderModuleSource::Naga(ref naga) => naga,
+            super::ShaderModuleSource::Passthrough { ref source } => {
+                return Ok(Cow::Borrowed(source));
+            }
+        };
+
+        let (module, info) = naga::back::pipeline_constants::process_overrides(
+            &naga.module,
+            &naga.info,
+            Some((naga_stage, stage.entry_point)),
+            stage.constants,
+        )
+        .map_err(|e| {
+            let msg = format!("{e}");
+            crate::PipelineError::PipelineConstants(map_naga_stage(naga_stage), msg)
+        })?;
+
+        let entry_point_index = module
+            .entry_points
+            .iter()
+            .position(|ep| ep.name.as_str() == stage.entry_point)
+            .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
+
+        use naga::proc::BoundsCheckPolicy;
+        // The image bounds checks require the TEXTURE_LEVELS feature available in GL core 4.3+.
+        let version = gl.version();
+        let image_check = if !version.is_embedded && (version.major, version.minor) >= (4, 3) {
+            BoundsCheckPolicy::ReadZeroSkipWrite
+        } else {
+            BoundsCheckPolicy::Unchecked
+        };
+
+        // Other bounds check are either provided by glsl or not implemented yet.
+        let policies = naga::proc::BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Unchecked,
+            buffer: BoundsCheckPolicy::Unchecked,
+            image_load: image_check,
+            binding_array: BoundsCheckPolicy::Unchecked,
+        };
+
+        let mut output = String::new();
+        let needs_temp_options = stage.zero_initialize_workgroup_memory
+            != context.layout.naga_options.zero_initialize_workgroup_memory;
+        let mut temp_options;
+        let naga_options = if needs_temp_options {
+            // We use a conditional here, as cloning the naga_options could be expensive
+            // That is, we want to avoid doing that unless we cannot avoid it
+            temp_options = context.layout.naga_options.clone();
+            temp_options.zero_initialize_workgroup_memory = stage.zero_initialize_workgroup_memory;
+            &temp_options
+        } else {
+            &context.layout.naga_options
+        };
+        let mut writer = glsl::Writer::new(
+            &mut output,
+            &module,
+            &info,
+            naga_options,
+            &pipeline_options,
+            policies,
+        )
+        .map_err(|e| {
+            let msg = format!("{e}");
+            crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
+        })?;
+
+        let reflection_info = writer.write().map_err(|e| {
+            let msg = format!("{e}");
+            crate::PipelineError::Linkage(map_naga_stage(naga_stage), msg)
+        })?;
+
+        log::debug!("Naga generated shader:\n{output}");
+
+        context.consume_reflection(
+            &module,
+            info.get_entry_point(entry_point_index),
+            reflection_info,
+            naga_stage,
+        );
+        Ok(Cow::Owned(output))
     }
 
     unsafe fn create_pipeline<'a>(
@@ -470,15 +472,7 @@ impl super::Device {
                 group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
             })
             .or_insert_with(|| unsafe {
-                Self::create_program(
-                    gl,
-                    shaders,
-                    layout,
-                    label,
-                    multiview_mask,
-                    self.shared.shading_language_version,
-                    self.shared.private_caps,
-                )
+                Self::create_program(gl, shaders, layout, label, multiview_mask, &self.shared)
             })
             .to_owned()?;
         drop(guard);
@@ -503,13 +497,13 @@ impl super::Device {
         layout: &super::PipelineLayout,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
-        glsl_version: naga::back::glsl::Version,
-        private_caps: PrivateCapabilities,
+        shared: &super::AdapterShared,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
-        let glsl_version = match glsl_version {
+        let glsl_version = match shared.shading_language_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
             naga::back::glsl::Version::Desktop(version) => format!("{version}"),
         };
+        let private_caps = shared.private_caps;
         let program = unsafe { gl.create_program() }.unwrap();
         #[cfg(native)]
         if let Some(label) = label {
@@ -523,8 +517,12 @@ impl super::Device {
         let mut immediates_items = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
         let mut has_stages = wgt::ShaderStages::empty();
-        let mut shaders_to_delete = ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
         let mut clip_distance_count = 0;
+        let mut varying_bindings: Vec<(naga::ShaderStage, u32, String)> = Vec::new();
+        let mut prepared_stages: ArrayVec<
+            (naga::ShaderStage, Cow<'a, str>, Option<&'a str>),
+            { crate::MAX_CONCURRENT_SHADER_STAGES },
+        > = ArrayVec::new();
 
         for &(naga_stage, stage) in &shaders {
             has_stages |= map_naga_stage(naga_stage);
@@ -539,45 +537,169 @@ impl super::Device {
                 immediates_items: pc_item,
                 multiview_mask,
                 clip_distance_count: &mut clip_distance_count,
+                varying_bindings: &mut varying_bindings,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
-            shaders_to_delete.push(shader);
+            let source = match Self::generate_shader_source(gl, naga_stage, stage, context) {
+                Ok(src) => src,
+                Err(err) => {
+                    unsafe { gl.delete_program(program) };
+                    return Err(err);
+                }
+            };
+            prepared_stages.push((naga_stage, source, stage.module.label.as_deref()));
         }
 
         // Create empty fragment shader if only vertex shader is present
         if has_stages == wgt::ShaderStages::VERTEX {
             let shader_src = format!("#version {glsl_version}\n void main(void) {{}}",);
             log::debug!("Only vertex shader is present. Creating an empty fragment shader",);
-            let shader = unsafe {
-                Self::compile_shader(
-                    gl,
-                    &shader_src,
-                    naga::ShaderStage::Fragment,
-                    Some("(wgpu internal) dummy fragment shader"),
-                )
-            }?;
-            shaders_to_delete.push(shader);
+            prepared_stages.push((
+                naga::ShaderStage::Fragment,
+                Cow::Owned(shader_src),
+                Some("(wgpu internal) dummy fragment shader"),
+            ));
         }
 
-        for &shader in shaders_to_delete.iter() {
-            unsafe { gl.attach_shader(program, shader) };
+        // Unbound: attempt persistent on-disk `glProgramBinary` hit before compiling GLSL.
+        #[cfg(native)]
+        let mut binary_cache_target: Option<(
+            Arc<super::program_cache::ProgramBinaryCache>,
+            [u8; 16],
+        )> = None;
+        #[cfg(native)]
+        let mut loaded_from_binary_cache = false;
+        #[cfg(native)]
+        if shared.supports_program_binary {
+            let cache_opt = shared.program_binary_cache.lock().clone();
+            if let Some(cache) = cache_opt {
+                let mut stage_refs: ArrayVec<(u32, &str), { crate::MAX_CONCURRENT_SHADER_STAGES }> =
+                    ArrayVec::new();
+                for (st, src, _) in &prepared_stages {
+                    stage_refs.push((Self::gl_shader_target(*st), src.as_ref()));
+                }
+                let mut varying_refs: Vec<(u32, u32, &str)> = varying_bindings
+                    .iter()
+                    .map(|(st, loc, name)| (Self::gl_shader_target(*st), *loc, name.as_str()))
+                    .collect();
+                varying_refs.sort_unstable();
+                let key = super::program_cache::compute_program_key(
+                    &shared.program_binary_driver_key,
+                    &stage_refs,
+                    &varying_refs,
+                );
+                if let Some(binary) = cache.load(&key) {
+                    unsafe { gl.program_binary(program, &binary) };
+                    if unsafe { gl.get_program_link_status(program) } {
+                        loaded_from_binary_cache = true;
+                        log::debug!("\tLoaded cached program binary for {program:?}");
+                    } else {
+                        for _ in 0..8 {
+                            if unsafe { gl.get_error() } == glow::NO_ERROR {
+                                break;
+                            }
+                        }
+                        cache.invalidate(&key);
+                        log::debug!(
+                            "\tDriver rejected cached program binary for {program:?}; recompiling"
+                        );
+                    }
+                }
+                if !loaded_from_binary_cache {
+                    binary_cache_target = Some((cache, key));
+                }
+            }
         }
-        unsafe { gl.link_program(program) };
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
+        #[cfg(not(native))]
+        let loaded_from_binary_cache = false;
 
-        log::debug!("\tLinked program {program:?}");
+        if !loaded_from_binary_cache {
+            for (naga_stage, loc, name) in &varying_bindings {
+                match naga_stage {
+                    naga::ShaderStage::Vertex => {
+                        unsafe { gl.bind_attrib_location(program, *loc, name) };
+                    }
+                    naga::ShaderStage::Fragment => {
+                        unsafe { gl.bind_frag_data_location(program, *loc, name) };
+                    }
+                    _ => {}
+                }
+            }
 
-        let linked_ok = unsafe { gl.get_program_link_status(program) };
-        let msg = unsafe { gl.get_program_info_log(program) };
-        if !linked_ok {
-            return Err(crate::PipelineError::Linkage(has_stages, msg));
-        }
-        if !msg.is_empty() {
-            log::debug!("\tLink message: {msg}");
+            // Unbound: submit all stage compilations before linking so drivers with background
+            // shader compiler threads overlap VS + FS compilation and synchronize once at link.
+            let mut shaders_to_delete: ArrayVec<
+                (glow::Shader, naga::ShaderStage),
+                { crate::MAX_CONCURRENT_SHADER_STAGES },
+            > = ArrayVec::new();
+            for (naga_stage, source, stage_label) in &prepared_stages {
+                let shader =
+                    unsafe { Self::submit_shader_compile(gl, source, *naga_stage, *stage_label) };
+                shaders_to_delete.push((shader, *naga_stage));
+            }
+
+            for &(shader, _) in shaders_to_delete.iter() {
+                unsafe { gl.attach_shader(program, shader) };
+            }
+            #[cfg(native)]
+            if binary_cache_target.is_some() {
+                unsafe { gl.program_binary_retrievable_hint(program, true) };
+            }
+            unsafe { gl.link_program(program) };
+
+            let linked_ok = unsafe { gl.get_program_link_status(program) };
+            if !linked_ok {
+                let mut compile_err = None;
+                for &(shader, naga_stage) in shaders_to_delete.iter() {
+                    if !unsafe { gl.get_shader_compile_status(shader) } {
+                        let msg = unsafe { gl.get_shader_info_log(shader) };
+                        log::error!("\tShader compilation failed: {msg}");
+                        compile_err = Some(crate::PipelineError::Linkage(
+                            map_naga_stage(naga_stage),
+                            msg,
+                        ));
+                        break;
+                    }
+                }
+                let link_msg = if compile_err.is_none() {
+                    Some(unsafe { gl.get_program_info_log(program) })
+                } else {
+                    None
+                };
+                for (shader, _) in shaders_to_delete {
+                    unsafe { gl.delete_shader(shader) };
+                }
+                unsafe { gl.delete_program(program) };
+                if let Some(err) = compile_err {
+                    return Err(err);
+                }
+                return Err(crate::PipelineError::Linkage(
+                    has_stages,
+                    link_msg.unwrap_or_default(),
+                ));
+            }
+
+            for (shader, _) in shaders_to_delete {
+                unsafe { gl.delete_shader(shader) };
+            }
+
+            log::debug!("\tLinked program {program:?}");
+            if log::log_enabled!(log::Level::Debug) {
+                let msg = unsafe { gl.get_program_info_log(program) };
+                if !msg.is_empty() {
+                    log::debug!("\tLink message: {msg}");
+                }
+            }
+
+            #[cfg(native)]
+            if let Some((cache, key)) = binary_cache_target {
+                if let Some(binary) = unsafe { gl.get_program_binary(program) } {
+                    if !binary.buffer.is_empty() {
+                        cache.store(key, binary);
+                    }
+                }
+            }
         }
 
         if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
@@ -765,13 +887,7 @@ impl super::Device {
                 crate::PipelineError::Linkage(err_stage, alloc::format!("entry point: {e}"))
             })?;
             unsafe {
-                specialize_shader(
-                    id,
-                    entry_c.as_ptr(),
-                    0,
-                    ptr::null(),
-                    ptr::null(),
-                );
+                specialize_shader(id, entry_c.as_ptr(), 0, ptr::null(), ptr::null());
             }
             let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
             let msg = unsafe { gl.get_shader_info_log(raw) };
@@ -1526,10 +1642,26 @@ impl crate::Device for super::Device {
                 if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
                     unsafe {
                         gl.bind_texture(view_target, Some(view));
-                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_R, glow::ZERO as i32);
-                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_G, glow::ZERO as i32);
-                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_B, glow::ZERO as i32);
-                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
+                        gl.tex_parameter_i32(
+                            view_target,
+                            glow::TEXTURE_SWIZZLE_R,
+                            glow::ZERO as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            view_target,
+                            glow::TEXTURE_SWIZZLE_G,
+                            glow::ZERO as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            view_target,
+                            glow::TEXTURE_SWIZZLE_B,
+                            glow::ZERO as i32,
+                        );
+                        gl.tex_parameter_i32(
+                            view_target,
+                            glow::TEXTURE_SWIZZLE_A,
+                            glow::RED as i32,
+                        );
                         gl.bind_texture(view_target, None);
                     }
                 }
@@ -1844,8 +1976,10 @@ impl crate::Device for super::Device {
                 } => {
                     let view = desc.textures[entry.resource_index as usize].view;
                     if view.array_layers.start != 0 {
-                        log::error!("Unable to create a sampled texture binding for non-zero array layer.\n{}",
-                            "This is an implementation problem of wgpu-hal/gles backend.")
+                        log::error!(
+                            "Unable to create a sampled texture binding for non-zero array layer.\n{}",
+                            "This is an implementation problem of wgpu-hal/gles backend."
+                        )
                     }
                     let (raw, target) = view.inner.as_native();
 

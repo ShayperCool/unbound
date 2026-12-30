@@ -83,5 +83,7 @@ PATCHES.append('gles-msaa-texture-fbo-probe.patch')
 PATCHES.append('native-astc-non-block-multiple.patch')
 # Gate GLES present glFinish to desktop NVIDIA, invalidate swapchain RBO after blit, add direct GLES texture present, and deduplicate GLES HAL command state.
 PATCHES.append('gles-present-and-state-opt.patch')
+# Pipeline GL/GLES multi-stage shader compilation before link and add a persistent driver-isolated glProgramBinary disk cache.
+PATCHES.append('gles-program-binary-cache-and-pipeline-compile.patch')
 
 if __name__ == '__main__': main()

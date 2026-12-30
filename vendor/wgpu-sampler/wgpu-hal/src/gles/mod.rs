@@ -94,6 +94,8 @@ mod command;
 mod conv;
 mod device;
 mod fence;
+#[cfg(native)]
+mod program_cache;
 mod queue;
 
 pub use fence::Fence;
@@ -126,7 +128,7 @@ use alloc::{boxed::Box, string::String, string::ToString as _, sync::Arc, vec::V
 use core::{
     fmt,
     ops::Range,
-    sync::atomic::{AtomicU32, AtomicU8},
+    sync::atomic::{AtomicU8, AtomicU32},
 };
 use parking_lot::Mutex;
 
@@ -340,6 +342,16 @@ struct AdapterShared {
     specialize_shader: Option<SpecializeShaderFn>,
     /// Unbound: `glPatchParameteri` (desktop OpenGL 4.0 / `GL_ARB_tessellation_shader`).
     patch_parameter_i: Option<PatchParameterIFn>,
+    /// Unbound: whether the context exposes `glProgramBinary` / `glGetProgramBinary` with at least
+    /// one binary format (`GL_NUM_PROGRAM_BINARY_FORMATS > 0`).
+    #[cfg(native)]
+    supports_program_binary: bool,
+    /// Unbound: driver identity string isolating cached GL program binaries on disk.
+    #[cfg(native)]
+    program_binary_driver_key: String,
+    /// Unbound: optional persistent on-disk GL program binary cache configured by the host.
+    #[cfg(native)]
+    program_binary_cache: Mutex<Option<Arc<program_cache::ProgramBinaryCache>>>,
 }
 
 /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
@@ -377,11 +389,17 @@ impl fmt::Debug for AdapterShared {
             shader_binary: _,
             specialize_shader: _,
             patch_parameter_i: _,
+            #[cfg(native)]
+            supports_program_binary,
+            #[cfg(native)]
+                program_binary_driver_key: _,
+            #[cfg(native)]
+                program_binary_cache: _,
             max_msaa_samples,
             multisample_texture_mask,
         } = self;
-        f.debug_struct("AdapterShared")
-            .field("private_caps", private_caps)
+        let mut dbg = f.debug_struct("AdapterShared");
+        dbg.field("private_caps", private_caps)
             .field("features", features)
             .field("limits", limits)
             .field("workarounds", workarounds)
@@ -390,8 +408,10 @@ impl fmt::Debug for AdapterShared {
             .field("next_shader_id", next_shader_id)
             .field("es", es)
             .field("max_msaa_samples", max_msaa_samples)
-            .field("multisample_texture_mask", multisample_texture_mask)
-            .finish_non_exhaustive()
+            .field("multisample_texture_mask", multisample_texture_mask);
+        #[cfg(native)]
+        dbg.field("supports_program_binary", supports_program_binary);
+        dbg.finish_non_exhaustive()
     }
 }
 

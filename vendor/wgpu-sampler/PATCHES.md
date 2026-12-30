@@ -718,6 +718,24 @@ index/vertex-buffer, vertex-attribute, and depth-state GL calls across consecuti
   - Skips the `glUniform1ui` call for `first_instance` when the program has no `first_instance_location`.
   - Covered by real GL GPU pixel-readback and unit tests in `crates/unbound-render/src/gl_backend_tests.rs`.
 
+## Pipelined GL/GLES shader compilation and persistent `glProgramBinary` cache (`gles-program-binary-cache-and-pipeline-compile.patch`)
+
+Compiling each GLSL stage with an immediate `glGetShaderiv(GL_COMPILE_STATUS)` + `glGetShaderInfoLog`
+serializes vertex and fragment shader compilation inside drivers that otherwise overlap stage
+compiles on background threads, and re-compiling every program from GLSL source across launches
+adds multi-second shader startup and scene-transition stalls on OpenGL ES 3 devices.
+
+- `wgpu-hal/src/gles/program_cache.rs`, `mod.rs`, `adapter.rs`, `device.rs`:
+  - Submits `glShaderSource` + `glCompileShader` for all stages in a program before calling
+    `glLinkProgram`, synchronizing once at `glGetProgramiv(GL_LINK_STATUS)` and querying per-stage
+    `GL_COMPILE_STATUS` / info logs only when linking fails (preserving identical stage-attributed
+    `PipelineError::Linkage` errors).
+  - Probes `GL_NUM_PROGRAM_BINARY_FORMATS > 0` during `Adapter::expose` and adds an opt-in
+    driver-isolated (`GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`, `GL_SHADING_LANGUAGE_VERSION`,
+    ES/Desktop mode, architecture, format version) persistent `.ugpb` `glProgramBinary` cache
+    configured via `wgpu_hal::gles::Device::set_program_binary_cache_dir`, with asynchronous
+    atomic background writes, 64 MiB oldest-mtime eviction, checksum validation, and automatic
+    invalidation + source-compile fallback on corrupt or driver-rejected binaries.
 
 
 

@@ -3437,3 +3437,160 @@ fn gles_command_encoder_dedup_cross_unit_gles30_attrs_and_query_copy() {
     dedup_self_test::gles30_vertex_attribute_dedup_and_transition_dirty_mask();
     dedup_self_test::copy_query_results_invalidates_index_buffer_only_for_element_array_target();
 }
+
+#[test]
+fn gl_program_binary_cache_persists_reloads_and_recovers_from_corruption() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device1, queue1)) = gl_device() else {
+        return;
+    };
+    let supports_binary = unsafe {
+        device1
+            .as_hal::<Gles>()
+            .is_some_and(|hal| hal.supports_program_binary())
+    };
+    if !supports_binary {
+        eprintln!("skipped: GL context does not advertise GL_NUM_PROGRAM_BINARY_FORMATS > 0");
+        return;
+    }
+
+    let tmp_root =
+        std::env::temp_dir().join(format!("unbound-gl-progcache-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let cache_dir = tmp_root.join("gl-program-cache");
+
+    let render_once = |device: &wgpu::Device, queue: &wgpu::Queue| -> Vec<[u8; 4]> {
+        let configured = crate::gles_program_cache::configure_device(device, Some(&tmp_root));
+        assert!(configured, "GL program binary cache should configure");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gl program binary cache test"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+                    var pos = array<vec2<f32>, 3>(
+                        vec2<f32>(-1.0, -1.0),
+                        vec2<f32>( 3.0, -1.0),
+                        vec2<f32>(-1.0,  3.0)
+                    );
+                    return vec4<f32>(pos[idx], 0.0, 1.0);
+                }
+                @fragment fn fs() -> @location(0) vec4<f32> {
+                    return vec4<f32>(42.0 / 255.0, 180.0 / 255.0, 99.0 / 255.0, 1.0);
+                }
+                "#
+                .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gl program binary cache pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let tex = texture(
+            device,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let view = tex.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(enc.finish()));
+        unsafe {
+            if let Some(hal) = device.as_hal::<Gles>() {
+                hal.flush_program_binary_cache();
+            }
+        }
+        read(device, queue, &tex)
+    };
+
+    let expected = vec![[42, 180, 99, 255]; 16];
+
+    // 1. Cold compile + persist to disk.
+    let pixels1 = render_once(&device1, &queue1);
+    assert_eq!(
+        pixels1, expected,
+        "cold GL draw should match expected color"
+    );
+    drop((device1, queue1));
+
+    let cached_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .expect("cache dir should exist after cold compile")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ugpb"))
+        .collect();
+    assert!(
+        !cached_files.is_empty(),
+        "expected at least one persisted .ugpb program binary in {}",
+        cache_dir.display()
+    );
+
+    // 2. Warm reload on a fresh GL device (hits glProgramBinary from disk).
+    let (device2, queue2) = gl_device().expect("second GL device");
+    let pixels2 = render_once(&device2, &queue2);
+    assert_eq!(
+        pixels2, expected,
+        "warm glProgramBinary reload must produce identical pixels"
+    );
+    drop((device2, queue2));
+
+    // 3. Corrupt the cached file on disk -> must recover cleanly via source recompile.
+    for path in &cached_files {
+        let mut bytes = std::fs::read(path).unwrap();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 0xFF;
+        }
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let (device3, queue3) = gl_device().expect("third GL device");
+    let pixels3 = render_once(&device3, &queue3);
+    assert_eq!(
+        pixels3, expected,
+        "corrupted cache entry must fall back to source compile and render identically"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}
