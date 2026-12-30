@@ -91,9 +91,14 @@ namespace UnityEngine
         {
             // With automatic seeding, the seed drawn for the current playback; before one
             // has begun, the serialized seed (unmeasured).
-            get => m_Main.autoRandomSeed && m_InitialRandomReady ? m_PlaybackSeed : m_Main.randomSeed;
+            get
+            {
+                ThrowIfDestroyed();
+                return m_Main.autoRandomSeed && m_InitialRandomReady ? m_PlaybackSeed : m_Main.randomSeed;
+            }
             set
             {
+                ThrowIfDestroyed();
                 if (isPlaying || m_Count > 0)
                 {
                     Debug.LogError("Cannot set the random seed while system is playing.\nUse ParticleSystem.Stop() before changing the random seed or use ParticleSystem.useAutoRandomSeed.", this);
@@ -108,9 +113,14 @@ namespace UnityEngine
 
         public bool useAutoRandomSeed
         {
-            get => m_Main.autoRandomSeed;
+            get
+            {
+                ThrowIfDestroyed();
+                return m_Main.autoRandomSeed;
+            }
             set
             {
+                ThrowIfDestroyed();
                 if (isPlaying || m_Count > 0)
                 {
                     Debug.LogError("Cannot change useAutoRandomSeed while system is playing.\nUse ParticleSystem.Stop() before changing useAutoRandomSeed.", this);
@@ -133,7 +143,14 @@ namespace UnityEngine
         /// lights, custom data, a mesh shape, start delay, prewarm, simulation speed, unscaled
         /// time, ring buffer, emitter velocity mode). Module methods that change settings (bursts,
         /// planes, colliders, sub-emitters, sprites) are unmeasured and keep it.</summary>
-        public bool proceduralSimulationSupported => !m_HasPlayed || !m_ProceduralLost && ProceduralSettings();
+        public bool proceduralSimulationSupported
+        {
+            get
+            {
+                ThrowIfDestroyed();
+                return !m_HasPlayed || !m_ProceduralLost && ProceduralSettings();
+            }
+        }
 
         /// <summary>A playback has started (procedural mode is decided from then on).</summary>
         bool m_HasPlayed;
@@ -267,48 +284,55 @@ namespace UnityEngine
         public TrailModule trails => new TrailModule(this);
         public CustomDataModule customData => new CustomDataModule(this);
 
+        MainData LiveMain { get { ThrowIfDestroyed(); return m_Main; } }
+        EmissionData LiveEmission { get { ThrowIfDestroyed(); return m_Emission; } }
+
         // ------------------------------------------------------------------ obsolete accessors
 
         [Obsolete("safeCollisionEventSize has been deprecated. Use GetSafeCollisionEventSize() instead (UnityUpgradable) -> ParticlePhysicsExtensions.GetSafeCollisionEventSize(UnityEngine.ParticleSystem)", false)]
         public int safeCollisionEventSize => this.GetSafeCollisionEventSize();
 
         [Obsolete("startDelay property is deprecated. Use main.startDelay or main.startDelayMultiplier instead.", false)]
-        public float startDelay { get => m_Main.startDelay.Multiplier; set => ModifiedByScript().m_Main.startDelay.Multiplier = value; }
+        public float startDelay { get => LiveMain.startDelay.Multiplier; set => ModifiedByScript().m_Main.startDelay.Multiplier = value; }
 
         [Obsolete("loop property is deprecated. Use main.loop instead.", false)]
-        public bool loop { get => m_Main.loop; set => ModifiedByScript().m_Main.loop = value; }
+        public bool loop { get => LiveMain.loop; set => ModifiedByScript().m_Main.loop = value; }
 
         [Obsolete("playOnAwake property is deprecated. Use main.playOnAwake instead.", false)]
-        public bool playOnAwake { get => m_Main.playOnAwake; set => ModifiedByScript().m_Main.playOnAwake = value; }
+        public bool playOnAwake { get => LiveMain.playOnAwake; set => ModifiedByScript().m_Main.playOnAwake = value; }
 
         [Obsolete("duration property is deprecated. Use main.duration instead.", false)]
-        public float duration => m_Main.duration;
+        public float duration => LiveMain.duration;
 
         [Obsolete("playbackSpeed property is deprecated. Use main.simulationSpeed instead.", false)]
-        public float playbackSpeed { get => m_Main.simulationSpeed; set => ModifiedByScript().m_Main.simulationSpeed = value; }
+        public float playbackSpeed { get => LiveMain.simulationSpeed; set => ModifiedByScript().m_Main.simulationSpeed = value; }
 
         [Obsolete("enableEmission property is deprecated. Use emission.enabled instead.", false)]
-        public bool enableEmission { get => m_Emission.enabled; set => ModifiedByScript().m_Emission.enabled = value; }
+        public bool enableEmission { get => LiveEmission.enabled; set => ModifiedByScript().m_Emission.enabled = value; }
 
         [Obsolete("emissionRate property is deprecated. Use emission.rateOverTime, emission.rateOverDistance, emission.rateOverTimeMultiplier or emission.rateOverDistanceMultiplier instead.", false)]
-        public float emissionRate { get => m_Emission.rateOverTime.Multiplier; set => ModifiedByScript().m_Emission.rateOverTime.Set(value); }
+        public float emissionRate { get => LiveEmission.rateOverTime.Multiplier; set => ModifiedByScript().m_Emission.rateOverTime.Set(value); }
 
         [Obsolete("startSpeed property is deprecated. Use main.startSpeed or main.startSpeedMultiplier instead.", false)]
-        public float startSpeed { get => m_Main.startSpeed.Multiplier; set => ModifiedByScript().m_Main.startSpeed.Multiplier = value; }
+        public float startSpeed { get => LiveMain.startSpeed.Multiplier; set => ModifiedByScript().m_Main.startSpeed.Multiplier = value; }
 
         [Obsolete("startSize property is deprecated. Use main.startSize or main.startSizeMultiplier instead.", false)]
-        public float startSize { get => m_Main.startSizeX.Multiplier; set => ModifiedByScript().m_Main.startSizeX.Multiplier = value; }
+        public float startSize { get => LiveMain.startSizeX.Multiplier; set => ModifiedByScript().m_Main.startSizeX.Multiplier = value; }
 
         [Obsolete("startColor property is deprecated. Use main.startColor instead.", false)]
-        public Color startColor { get => m_Main.startColor.color; set => ModifiedByScript().m_Main.startColor = value; }
+        public Color startColor { get => LiveMain.startColor.color; set => ModifiedByScript().m_Main.startColor = value; }
 
         [Obsolete("startRotation property is deprecated. Use main.startRotation or main.startRotationMultiplier instead.", false)]
-        public float startRotation { get => m_Main.startRotationZ.Multiplier; set => ModifiedByScript().m_Main.startRotationZ.Multiplier = value; }
+        public float startRotation { get => LiveMain.startRotationZ.Multiplier; set => ModifiedByScript().m_Main.startRotationZ.Multiplier = value; }
 
         [Obsolete("startRotation3D property is deprecated. Use main.startRotationX, main.startRotationY and main.startRotationZ instead. (Or main.startRotationXMultiplier, main.startRotationYMultiplier and main.startRotationZMultiplier).", false)]
         public Vector3 startRotation3D
         {
-            get => new Vector3(m_Main.startRotationX.Multiplier, m_Main.startRotationY.Multiplier, m_Main.startRotationZ.Multiplier);
+            get
+            {
+                var main = LiveMain;
+                return new Vector3(main.startRotationX.Multiplier, main.startRotationY.Multiplier, main.startRotationZ.Multiplier);
+            }
             set
             {
                 var main = ModifiedByScript().m_Main;
@@ -319,19 +343,19 @@ namespace UnityEngine
         }
 
         [Obsolete("startLifetime property is deprecated. Use main.startLifetime or main.startLifetimeMultiplier instead.", false)]
-        public float startLifetime { get => m_Main.startLifetime.Multiplier; set => ModifiedByScript().m_Main.startLifetime.Multiplier = value; }
+        public float startLifetime { get => LiveMain.startLifetime.Multiplier; set => ModifiedByScript().m_Main.startLifetime.Multiplier = value; }
 
         [Obsolete("gravityModifier property is deprecated. Use main.gravityModifier or main.gravityModifierMultiplier instead.", false)]
-        public float gravityModifier { get => m_Main.gravityModifier.Multiplier; set => ModifiedByScript().m_Main.gravityModifier.Multiplier = value; }
+        public float gravityModifier { get => LiveMain.gravityModifier.Multiplier; set => ModifiedByScript().m_Main.gravityModifier.Multiplier = value; }
 
         [Obsolete("maxParticles property is deprecated. Use main.maxParticles instead.", false)]
-        public int maxParticles { get => m_Main.maxParticles; set => ModifiedByScript().m_Main.maxParticles = Math.Max(0, value); }
+        public int maxParticles { get => LiveMain.maxParticles; set => ModifiedByScript().m_Main.maxParticles = Math.Max(0, value); }
 
         [Obsolete("simulationSpace property is deprecated. Use main.simulationSpace instead.", false)]
-        public ParticleSystemSimulationSpace simulationSpace { get => m_Main.simulationSpace; set => ModifiedByScript().m_Main.simulationSpace = value; }
+        public ParticleSystemSimulationSpace simulationSpace { get => LiveMain.simulationSpace; set => ModifiedByScript().m_Main.simulationSpace = value; }
 
         [Obsolete("scalingMode property is deprecated. Use main.scalingMode instead.", false)]
-        public ParticleSystemScalingMode scalingMode { get => m_Main.scalingMode; set => ModifiedByScript().m_Main.scalingMode = value; }
+        public ParticleSystemScalingMode scalingMode { get => LiveMain.scalingMode; set => ModifiedByScript().m_Main.scalingMode = value; }
 
         [global::System.@ObsoleteAttribute("automaticCullingEnabled property is deprecated. Use proceduralSimulationSupported instead (UnityUpgradable) -> proceduralSimulationSupported", true)]
         public bool automaticCullingEnabled => proceduralSimulationSupported;
@@ -610,6 +634,7 @@ namespace UnityEngine
 
         public void Simulate(float t, [Internal.DefaultValue("true")] bool withChildren, [Internal.DefaultValue("true")] bool restart, [Internal.DefaultValue("true")] bool fixedTimeStep)
         {
+            ThrowIfDestroyed();
             ParticleSystemManager.Sync();
             if ((!withChildren || !HasChildObjects) && !HasEnabledSubEmitters)
             {

@@ -367,6 +367,18 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly List<string> m_Errors;
+            internal CapturingLogHandler(List<string> errors) => m_Errors = errors;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Error || logType == LogType.Exception || logType == LogType.Assert)
+                    m_Errors.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            }
+            public void LogException(Exception exception, Object context) => m_Errors.Add(exception.ToString());
+        }
+
         sealed class MutateAndRecordOnEnter : MonoBehaviour
         {
             internal bool DestroySelfOnEnter;
@@ -382,7 +394,7 @@ namespace UnityEngine.Tests
                 EnterCount++;
                 if (c.contactCount < MinEnterContacts) MinEnterContacts = c.contactCount;
                 if (c.contactCount > 0) FirstNormalLength = c.contacts[0].normal.magnitude;
-                if (DestroySelfOnEnter) Object.DestroyImmediate(gameObject);
+                if (DestroySelfOnEnter) Object.Destroy(gameObject);
                 else if (DeactivateSelfOnEnter) gameObject.SetActive(false);
             }
 
@@ -399,11 +411,15 @@ namespace UnityEngine.Tests
         public void OnCollisionEnter_SideDestroyingOrDeactivatingGameObject_PreservesOppositeContactsAndExitControl(bool reuseCallbacks)
         {
             bool prevReuse = Physics.reuseCollisionCallbacks;
+            var prevLogHandler = Debug.unityLogger.logHandler;
+            var errors = new List<string>();
             Physics.reuseCollisionCallbacks = reuseCallbacks;
+            Debug.unityLogger.logHandler = new CapturingLogHandler(errors);
             try
             {
-                // Pair 1: dynamic body A destroys its own GameObject in OnCollisionEnter;
-                // opposite side B must still receive buffered contacts with valid normal.
+                // Pair 1: dynamic body A calls deferred Object.Destroy(gameObject) in OnCollisionEnter;
+                // opposite side B must still receive buffered contacts with valid normal, and A is
+                // destroyed cleanly when deferred destroys flush.
                 var colA = Box("destroySelfA", Vector3.zero, dynamic: true);
                 colA.providesContacts = false;
                 var recA = colA.gameObject.AddComponent<MutateAndRecordOnEnter>();
@@ -442,6 +458,7 @@ namespace UnityEngine.Tests
                 Assert.InRange(recB.FirstNormalLength, 0.99f, 1.01f);
 
                 Assert.Equal(1, recC.EnterCount);
+                Assert.False(colC.gameObject.activeSelf);
                 Assert.Equal(1, recD.EnterCount);
                 Assert.True(recD.MinEnterContacts > 0, $"survivingD received {recD.MinEnterContacts} contacts");
                 Assert.InRange(recD.FirstNormalLength, 0.99f, 1.01f);
@@ -449,6 +466,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, recE.EnterCount);
                 Assert.Equal(1, recF.EnterCount);
                 Assert.True(recE.MinEnterContacts > 0);
+
+                Unbound.Runtime.Destruction.BeginDelivery();
+                Unbound.Runtime.Destruction.DeliverRequested();
+                Unbound.Runtime.Destruction.FlushEndOfFrame();
+                Assert.True(colA == null, "Expected colA to be destroyed after flushing deferred Object.Destroy.");
 
                 // Separate control pair and confirm OnCollisionExit receives 0 contacts.
                 colE.transform.position = new Vector3(25f, 0f, 0f);
@@ -459,9 +481,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, recE.LastExitContacts);
                 Assert.Equal(1, recF.ExitCount);
                 Assert.Equal(0, recF.LastExitContacts);
+                Assert.Empty(errors);
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevLogHandler;
                 Physics.reuseCollisionCallbacks = prevReuse;
             }
         }

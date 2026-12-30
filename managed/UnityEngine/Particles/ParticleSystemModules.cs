@@ -12,17 +12,25 @@ namespace UnityEngine
         // defaultstate reference, including handles retained after destruction.
         static bool ModuleHasNoOwner(ParticleSystem owner) => owner == null && Compat.ParticleModuleHandlesMeasured;
 
+        // Require a live, non-destroyed owner before dereferencing module data (which is detached on destroy).
+        static ParticleSystem RequireLiveOwner(ParticleSystem owner)
+        {
+            if (owner is null) throw new NullReferenceException();
+            owner.ThrowIfDestroyed();
+            return owner;
+        }
+
         // These managed-facing properties require a live owner rather than a fallback value.
         static ParticleSystem ModuleManagedOwner(ParticleSystem owner) => ModuleHasNoOwner(owner)
-            ? throw new NullReferenceException() : owner;
+            ? throw new NullReferenceException() : RequireLiveOwner(owner);
 
         public partial struct MainModule
         {
             internal ParticleSystem m_ParticleSystem;
             internal MainModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            MainData D => m_ParticleSystem.m_Main;
+            MainData D => RequireLiveOwner(m_ParticleSystem).m_Main;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
-            MainData W => m_ParticleSystem.ModifiedByScript().m_Main;
+            MainData W => RequireLiveOwner(m_ParticleSystem).ModifiedByScript().m_Main;
 
             [Obsolete("Please use flipRotation instead. (UnityUpgradable) -> UnityEngine.ParticleSystem/MainModule.flipRotation", false)]
             public float randomizeRotationDirection { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.flipRotation; set => W.flipRotation = value; }
@@ -34,9 +42,10 @@ namespace UnityEngine
                 get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.duration;
                 set
                 {
-                    if (m_ParticleSystem.isPlaying || m_ParticleSystem.m_Count > 0)
+                    var owner = RequireLiveOwner(m_ParticleSystem);
+                    if (owner.isPlaying || owner.m_Count > 0)
                     {
-                        Debug.LogError("Setting the duration while system is still playing is not supported. Please wait until the system has stopped and all particles have expired or call Stop with ParticleSystemStopBehavior.StopEmittingAndClear to stop and clear the system.", m_ParticleSystem);
+                        Debug.LogError("Setting the duration while system is still playing is not supported. Please wait until the system has stopped and all particles have expired or call Stop with ParticleSystemStopBehavior.StopEmittingAndClear to stop and clear the system.", owner);
                         return;
                     }
                     W.duration = Mathf.Max(0.05f, value);
@@ -95,9 +104,9 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal EmissionModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            EmissionData D => m_ParticleSystem.m_Emission;
+            EmissionData D => RequireLiveOwner(m_ParticleSystem).m_Emission;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
-            EmissionData W => m_ParticleSystem.ModifiedByScript().m_Emission;
+            EmissionData W => RequireLiveOwner(m_ParticleSystem).ModifiedByScript().m_Emission;
 
             [Obsolete("ParticleSystemEmissionType no longer does anything. Time and Distance based emission are now both always active.", false)]
             [Unbound.EditorFaithful("obsolete: Unity says it no longer does anything")]
@@ -164,9 +173,9 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal ShapeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            ShapeData D => m_ParticleSystem.m_Shape;
+            ShapeData D => RequireLiveOwner(m_ParticleSystem).m_Shape;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
-            ShapeData W => m_ParticleSystem.ModifiedByScript().m_Shape;
+            ShapeData W => RequireLiveOwner(m_ParticleSystem).ModifiedByScript().m_Shape;
 
             [Obsolete("Please use scale instead. (UnityUpgradable) -> UnityEngine.ParticleSystem/ShapeModule.scale", false)]
             public Vector3 box { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.scale; set => W.scale = value; }
@@ -228,7 +237,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal VelocityOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            VelocityData D => m_ParticleSystem.m_Velocity;
+            VelocityData D => RequireLiveOwner(m_ParticleSystem).m_Velocity;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             VelocityData W => m_ParticleSystem.ModifiedByScript().m_Velocity;
 
@@ -262,7 +271,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal LimitVelocityOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            LimitVelocityData D => m_ParticleSystem.m_LimitVelocity;
+            LimitVelocityData D => RequireLiveOwner(m_ParticleSystem).m_LimitVelocity;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             LimitVelocityData W => m_ParticleSystem.ModifiedByScript().m_LimitVelocity;
 
@@ -288,7 +297,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal InheritVelocityModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            InheritVelocityData D => m_ParticleSystem.m_InheritVelocity;
+            InheritVelocityData D => RequireLiveOwner(m_ParticleSystem).m_InheritVelocity;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             InheritVelocityData W => m_ParticleSystem.ModifiedByScript().m_InheritVelocity;
 
@@ -302,7 +311,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal LifetimeByEmitterSpeedModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            LifetimeByEmitterSpeedData D => m_ParticleSystem.m_LifetimeByEmitterSpeed;
+            LifetimeByEmitterSpeedData D => RequireLiveOwner(m_ParticleSystem).m_LifetimeByEmitterSpeed;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             LifetimeByEmitterSpeedData W => m_ParticleSystem.ModifiedByScript().m_LifetimeByEmitterSpeed;
 
@@ -316,7 +325,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal ForceOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            ForceData D => m_ParticleSystem.m_Force;
+            ForceData D => RequireLiveOwner(m_ParticleSystem).m_Force;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             ForceData W => m_ParticleSystem.ModifiedByScript().m_Force;
 
@@ -335,7 +344,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal ColorOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            ColorData D => m_ParticleSystem.m_Color;
+            ColorData D => RequireLiveOwner(m_ParticleSystem).m_Color;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             ColorData W => m_ParticleSystem.ModifiedByScript().m_Color;
 
@@ -347,7 +356,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal ColorBySpeedModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            ColorBySpeedData D => m_ParticleSystem.m_ColorBySpeed;
+            ColorBySpeedData D => RequireLiveOwner(m_ParticleSystem).m_ColorBySpeed;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             ColorBySpeedData W => m_ParticleSystem.ModifiedByScript().m_ColorBySpeed;
 
@@ -360,7 +369,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal SizeOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            SizeData D => m_ParticleSystem.m_Size;
+            SizeData D => RequireLiveOwner(m_ParticleSystem).m_Size;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             SizeData W => m_ParticleSystem.ModifiedByScript().m_Size;
 
@@ -380,7 +389,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal SizeBySpeedModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            SizeBySpeedData D => m_ParticleSystem.m_SizeBySpeed;
+            SizeBySpeedData D => RequireLiveOwner(m_ParticleSystem).m_SizeBySpeed;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             SizeBySpeedData W => m_ParticleSystem.ModifiedByScript().m_SizeBySpeed;
 
@@ -401,7 +410,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal RotationOverLifetimeModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            RotationData D => m_ParticleSystem.m_Rotation;
+            RotationData D => RequireLiveOwner(m_ParticleSystem).m_Rotation;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             RotationData W => m_ParticleSystem.ModifiedByScript().m_Rotation;
 
@@ -419,7 +428,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal RotationBySpeedModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            RotationBySpeedData D => m_ParticleSystem.m_RotationBySpeed;
+            RotationBySpeedData D => RequireLiveOwner(m_ParticleSystem).m_RotationBySpeed;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             RotationBySpeedData W => m_ParticleSystem.ModifiedByScript().m_RotationBySpeed;
 
@@ -438,7 +447,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal ExternalForcesModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            ExternalForcesData D => m_ParticleSystem.m_ExternalForces;
+            ExternalForcesData D => RequireLiveOwner(m_ParticleSystem).m_ExternalForces;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             ExternalForcesData W => m_ParticleSystem.ModifiedByScript().m_ExternalForces;
 
@@ -474,7 +483,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal NoiseModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            NoiseData D => m_ParticleSystem.m_Noise;
+            NoiseData D => RequireLiveOwner(m_ParticleSystem).m_Noise;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             NoiseData W => m_ParticleSystem.ModifiedByScript().m_Noise;
 
@@ -515,7 +524,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal CollisionModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            CollisionData D => m_ParticleSystem.m_Collision;
+            CollisionData D => RequireLiveOwner(m_ParticleSystem).m_Collision;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             CollisionData W => m_ParticleSystem.ModifiedByScript().m_Collision;
 
@@ -569,7 +578,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal TriggerModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            TriggerData D => m_ParticleSystem.m_Trigger;
+            TriggerData D => RequireLiveOwner(m_ParticleSystem).m_Trigger;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             TriggerData W => m_ParticleSystem.ModifiedByScript().m_Trigger;
 
@@ -600,7 +609,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal SubEmittersModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            SubEmittersData D => m_ParticleSystem.m_SubEmitters;
+            SubEmittersData D => RequireLiveOwner(m_ParticleSystem).m_SubEmitters;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             SubEmittersData W => m_ParticleSystem.ModifiedByScript().m_SubEmitters;
 
@@ -694,7 +703,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal TextureSheetAnimationModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            TextureSheetData D => m_ParticleSystem.m_TextureSheet;
+            TextureSheetData D => RequireLiveOwner(m_ParticleSystem).m_TextureSheet;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             TextureSheetData W => m_ParticleSystem.ModifiedByScript().m_TextureSheet;
 
@@ -752,7 +761,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal LightsModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            LightsData D => m_ParticleSystem.m_Lights;
+            LightsData D => RequireLiveOwner(m_ParticleSystem).m_Lights;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             LightsData W => m_ParticleSystem.ModifiedByScript().m_Lights;
 
@@ -775,7 +784,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal TrailModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            TrailData D => m_ParticleSystem.m_Trails;
+            TrailData D => RequireLiveOwner(m_ParticleSystem).m_Trails;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             TrailData W => m_ParticleSystem.ModifiedByScript().m_Trails;
 
@@ -818,7 +827,7 @@ namespace UnityEngine
         {
             internal ParticleSystem m_ParticleSystem;
             internal CustomDataModule(ParticleSystem particleSystem) { m_ParticleSystem = particleSystem; }
-            CustomDataData D => m_ParticleSystem.m_CustomData;
+            CustomDataData D => RequireLiveOwner(m_ParticleSystem).m_CustomData;
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             CustomDataData W => m_ParticleSystem.ModifiedByScript().m_CustomData;
 

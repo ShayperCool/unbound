@@ -593,9 +593,11 @@ namespace UnityEngine
                 CanvasSystem.NotifyGameObjectActiveChanged(this);
             if (EditorHooks.IsEditorLoaded) EditorHooks.Current.MarkObjectDirty(this);
             bool inActiveHierarchy = IsInActiveParentHierarchy();
-            // Deactivating an object already inactive in its hierarchy (e.g., a child deactivating
-            // during an ancestor's SetActive(false) or DestroyImmediate, or a prefab asset) only
-            // updates activeSelf without re-entering deactivation.
+            // Measured on Unity 6000.0.71f1: calling SetActive(false) on a child whose parent
+            // hierarchy is already inactive (e.g. from OnDisable/OnBecameInvisible during
+            // parent.SetActive(false) or DestroyImmediate) logs 0 errors and sets activeSelf=false;
+            // calling SetActive(true) on that child while it is still transitioning logs
+            // "GameObject is already being activated or deactivated." and leaves activeSelf=true.
             if (!value && !inActiveHierarchy) return;
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {

@@ -63,11 +63,26 @@ namespace UnityEngine.Tests
             var mf = meshChild.AddComponent<MeshFilter>();
             var mr = meshChild.AddComponent<MeshRenderer>();
             var mc = meshChild.AddComponent<MeshCollider>();
-            var mesh = new Mesh { name = $"RuntimeMesh_{tag}" };
+            var mesh = new Mesh
+            {
+                name = $"RuntimeMesh_{tag}",
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                triangles = new[] { 0, 1, 2 },
+            };
+            var streamMesh = new Mesh
+            {
+                name = $"StreamMesh_{tag}",
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                colors = new[] { Color.red, Color.green, Color.blue },
+            };
             var mat = new Material(Shader.Create("Standard", 2000)) { name = $"RuntimeMat_{tag}" };
             mf.sharedMesh = mesh;
             mr.sharedMaterial = mat;
+            mr.additionalVertexStreams = streamMesh;
             mc.sharedMesh = mesh;
+            var generatedStreamedMesh = mr.RealtimeGIMesh();
+            Assert.NotNull(generatedStreamedMesh);
+            Assert.NotSame(mesh, generatedStreamedMesh);
 
             var psChild = new GameObject($"Particles_{tag}");
             psChild.transform.SetParent(root.transform, false);
@@ -90,6 +105,7 @@ namespace UnityEngine.Tests
                 new WeakReference(mf),
                 new WeakReference(mr),
                 new WeakReference(mc),
+                new WeakReference(generatedStreamedMesh),
                 new WeakReference(psChild),
                 new WeakReference(psChild.transform),
                 new WeakReference(psr),
@@ -100,7 +116,9 @@ namespace UnityEngine.Tests
             };
 
             Object.DestroyImmediate(root);
+            Assert.True(generatedStreamedMesh == null, "MeshRenderer teardown must destroy its internal HideAndDontSave m_StreamedMesh.");
             Object.DestroyImmediate(mesh);
+            Object.DestroyImmediate(streamMesh);
             Object.DestroyImmediate(mat);
             return (subscriber, expectedCollected);
         }
@@ -120,10 +138,23 @@ namespace UnityEngine.Tests
             Assert.Equal("label_42", retained.UserLabel);
             Assert.True(retained.DirectParticles == null);
 
-            // Destroyed ParticleSystem module handles continue returning Unity 6000.0 fallback values.
+            // Destroyed ParticleSystem module handles return Unity 6000.0 fallback values on
+            // measured releases and throw MissingReferenceException (never NullReferenceException)
+            // on writes, unmeasured releases, and direct ParticleSystem APIs.
             var destroyedMain = retained.DirectParticles.main;
-            Assert.Equal(default, destroyedMain.duration);
+            if (Compat.ParticleModuleHandlesMeasured)
+                Assert.Equal(default, destroyedMain.duration);
+            else
+                Assert.Throws<MissingReferenceException>(() => _ = destroyedMain.duration);
             Assert.Throws<MissingReferenceException>(() => destroyedMain.loop = true);
+            Assert.Throws<MissingReferenceException>(() => _ = retained.DirectParticles.randomSeed);
+            Assert.Throws<MissingReferenceException>(() => _ = retained.DirectParticles.useAutoRandomSeed);
+            Assert.Throws<MissingReferenceException>(() => _ = retained.DirectParticles.proceduralSimulationSupported);
+            Assert.Throws<MissingReferenceException>(() => retained.DirectParticles.Simulate(0.1f));
+#pragma warning disable CS0618
+            Assert.Throws<MissingReferenceException>(() => _ = retained.DirectParticles.duration);
+#pragma warning restore CS0618
+            Assert.Throws<MissingReferenceException>(() => _ = retained.DirectParticles.emission.GetBurst(0));
 
             // Every detached GameObject, Transform, sibling component, and ParticleSystem module
             // data must be collectible rather than pinned through the lingering MonoBehaviour.
