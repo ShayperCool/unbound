@@ -356,6 +356,113 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void QualitySettings_StandalonePlayerMissingPlatformDefaultFallsBackToFirstOfferedNotCurrentQuality()
+        {
+            var prevProject = GraphicsSettings.Project;
+            string[] prevNames = QualitySettings.names;
+            var prevLevelSettings = QualitySettings.s_LevelSettings;
+            var prevAllLevels = QualitySettings.s_AllLevels;
+            var prevMipGroups = new List<string>(QualitySettings.Internal_GetTextureMipmapLimitGroups());
+            int prevLevel = QualitySettings.GetQualityLevel();
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            var prevLoader = Native.DocumentLoaderOverride;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound-quality-missing-default-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string settingsDir = Path.Combine(tempRoot, "ProjectSettings");
+                Directory.CreateDirectory(settingsDir);
+                string qualityAsset = Path.Combine(settingsDir, "QualitySettings.asset");
+                File.WriteAllText(qualityAsset, "%YAML 1.1\n");
+
+                static YNode Scalar(string s) => new YNode { Kind = YKind.Scalar, Scalar = s };
+                static YNode Seq(params YNode[] items) => new YNode { Kind = YKind.Seq, Items = items };
+                static YNode Map(params (string Key, YNode Value)[] entries)
+                {
+                    var keys = new string[entries.Length];
+                    var vals = new YNode[entries.Length];
+                    for (int i = 0; i < entries.Length; i++) { keys[i] = entries[i].Key; vals[i] = entries[i].Value; }
+                    return new YNode { Kind = YKind.Map, Keys = keys, Values = vals };
+                }
+
+                var veryLow = Map(("name", Scalar("Very Low")), ("shadows", Scalar("0")), ("shadowDistance", Scalar("15")));
+                var low = Map(("name", Scalar("Low")), ("shadows", Scalar("1")), ("shadowDistance", Scalar("25")));
+                var ultra = Map(("name", Scalar("Ultra")), ("shadows", Scalar("2")), ("shadowDistance", Scalar("150")));
+
+                // Case 1: Empty m_PerPlatformDefaultQuality with Editor m_CurrentQuality = 2 ("Ultra").
+                // Standalone Android player must fall back to index 0 ("Very Low", shadows Disabled), NOT "Ultra".
+                YNode currentBody = Map(
+                    ("m_CurrentQuality", Scalar("2")),
+                    ("m_QualitySettings", Seq(veryLow, low, ultra)),
+                    ("m_PerPlatformDefaultQuality", Map()));
+
+                ProjectInfo.ProjectPath = tempRoot;
+                Native.DocumentLoaderOverride = path => string.Equals(path, qualityAsset, StringComparison.Ordinal)
+                    ? new List<YDocument> { new YDocument { ClassId = 47, FileId = 1, TypeName = "QualitySettings", Body = currentBody } }
+                    : new List<YDocument>();
+
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+                GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+
+                Assert.Equal(new[] { "Very Low", "Low", "Ultra" }, QualitySettings.names);
+                Assert.Equal(0, QualitySettings.GetQualityLevel());
+                Assert.Equal(ShadowQuality.Disable, QualitySettings.shadows);
+                Assert.Equal(15f, QualitySettings.shadowDistance);
+
+                // Case 2: Level 0 excludes Android and m_PerPlatformDefaultQuality lacks Android -> first offered ("Low").
+                var desktopOnly = Map(
+                    ("name", Scalar("DesktopOnly")),
+                    ("excludedTargetPlatforms", Seq(Scalar("Android"))),
+                    ("shadows", Scalar("0")),
+                    ("shadowDistance", Scalar("10")));
+                currentBody = Map(
+                    ("m_CurrentQuality", Scalar("2")),
+                    ("m_QualitySettings", Seq(desktopOnly, low, ultra)),
+                    ("m_PerPlatformDefaultQuality", Map(("Standalone", Scalar("2")))));
+
+                GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+                Assert.Equal(new[] { "Low", "Ultra" }, QualitySettings.names);
+                Assert.Equal(0, QualitySettings.GetQualityLevel());
+                Assert.Equal(ShadowQuality.HardOnly, QualitySettings.shadows);
+                Assert.Equal(25f, QualitySettings.shadowDistance);
+
+                // Control: Editor Play mode (non-standalone) still selects m_CurrentQuality (2 = "Ultra").
+                ProjectInfo.IsAndroidPlayer = false;
+                GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+                Assert.Equal(new[] { "DesktopOnly", "Low", "Ultra" }, QualitySettings.names);
+                Assert.Equal(2, QualitySettings.GetQualityLevel());
+                Assert.Equal(ShadowQuality.All, QualitySettings.shadows);
+                Assert.Equal(150f, QualitySettings.shadowDistance);
+            }
+            finally
+            {
+                GraphicsSettings.Project = prevProject;
+                QualitySettings.Internal_SetNames(prevNames);
+                QualitySettings.s_LevelSettings = prevLevelSettings;
+                QualitySettings.Internal_SetAllLevels(prevAllLevels);
+                QualitySettings.Internal_SetTextureMipmapLimitGroupNames(prevMipGroups);
+                QualitySettings.ClearPipelineCache();
+                QualitySettings.Internal_SetInitialQualityLevel(prevLevel);
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                Native.DocumentLoaderOverride = prevLoader;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, true);
+            }
+        }
+
+        [Fact]
         public void QualitySettings_ShadowsDisableHardOnlyAndZeroDistance_GateMapsAndShadowsScreenKeyword()
         {
             var definesField = typeof(GraphicsSettings).GetField("s_PlatformDefines", BindingFlags.NonPublic | BindingFlags.Static)!;

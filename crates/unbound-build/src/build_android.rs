@@ -9559,15 +9559,9 @@ fn stage_project_settings_into_sync(
     if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("QualitySettings.asset"))
         && let Some(body) = docs.first().map(|d| &d.body)
         && let Some(levels) = body.get("m_QualitySettings").and_then(Value::as_seq)
-        && !levels.is_empty()
+        && let Some(android_idx) =
+            crate::shader_precompile::resolve_platform_default_quality_index(body, "Android")
     {
-        let android_idx = body
-            .get("m_PerPlatformDefaultQuality")
-            .and_then(|m| m.get("Android"))
-            .and_then(Value::as_i64)
-            .or_else(|| body.get("m_CurrentQuality").and_then(Value::as_i64))
-            .unwrap_or(0)
-            .clamp(0, levels.len().saturating_sub(1) as i64) as usize;
         if let Some(v) = levels[android_idx]
             .get("resolutionScalingFixedDPIFactor")
             .and_then(Value::as_f64)

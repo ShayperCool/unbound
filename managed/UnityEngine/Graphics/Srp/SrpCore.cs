@@ -907,20 +907,32 @@ namespace UnityEngine.Rendering
                             qualityLevelNames = levelNames;
 
                             int rawInitial = -1;
-                            if (platformKey != null
-                                && body.Get("m_PerPlatformDefaultQuality") is YNode perPlatform
-                                && perPlatform.Kind == YKind.Map
-                                && perPlatform.Get(platformKey) is YNode platformDefaultNode
-                                && platformDefaultNode.Kind == YKind.Scalar
-                                && int.TryParse(platformDefaultNode.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out int platformDefault))
+                            if (platformKey != null)
                             {
-                                rawInitial = platformDefault;
+                                if (body.Get("m_PerPlatformDefaultQuality") is YNode perPlatform
+                                    && perPlatform.Kind == YKind.Map
+                                    && perPlatform.Get(platformKey) is YNode platformDefaultNode
+                                    && platformDefaultNode.Kind == YKind.Scalar
+                                    && int.TryParse(platformDefaultNode.Scalar, NumberStyles.Integer, CultureInfo.InvariantCulture, out int platformDefault)
+                                    && platformDefault >= 0)
+                                {
+                                    rawInitial = platformDefault;
+                                }
                             }
-                            if (rawInitial < 0)
+                            else
+                            {
                                 rawInitial = body.Get("m_CurrentQuality")?.AsInt() ?? 0;
-                            if (rawInitial < 0) rawInitial = 0;
+                                if (rawInitial < 0) rawInitial = 0;
+                            }
 
-                            if (rawInitial >= total)
+                            if (rawInitial < 0)
+                            {
+                                // Standalone player with no per-platform default entry falls back
+                                // to the first offered (non-excluded) quality level, not Editor-only
+                                // `m_CurrentQuality`.
+                                initialQuality = 0;
+                            }
+                            else if (rawInitial >= total)
                             {
                                 initialQuality = offered.Count - 1;
                             }

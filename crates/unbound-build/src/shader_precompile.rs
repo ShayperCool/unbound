@@ -706,6 +706,56 @@ fn quality_platform_key(target_name: &str) -> &'static str {
     }
 }
 
+/// Resolves the initial `m_QualitySettings` level index for a standalone build target (`Android`,
+/// `iPhone`, `WebGL`, `Standalone`).
+///
+/// Mirrors Unity standalone player startup: honors `m_PerPlatformDefaultQuality[platform_key]`
+/// when present and offered for that platform; if the platform key is absent or points to a level
+/// excluded from `platform_key`, falls back to the first non-excluded level (or index `0` when
+/// all levels exclude the platform), rather than Editor-only `m_CurrentQuality`.
+pub(crate) fn resolve_platform_default_quality_index(
+    body: &unbound_yaml::Value,
+    platform_key: &str,
+) -> Option<usize> {
+    let levels = body.get("m_QualitySettings")?.as_seq()?;
+    if levels.is_empty() {
+        return None;
+    }
+    let is_offered = |level: &unbound_yaml::Value| {
+        !level
+            .get("excludedTargetPlatforms")
+            .and_then(|v| v.as_seq())
+            .is_some_and(|excluded| excluded.iter().any(|p| p.as_str() == Some(platform_key)))
+    };
+    let offered_indices: Vec<usize> = levels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_offered(l).then_some(i))
+        .collect();
+    let effective_offered: Vec<usize> = if offered_indices.is_empty() {
+        (0..levels.len()).collect()
+    } else {
+        offered_indices
+    };
+    let platform_default = body
+        .get("m_PerPlatformDefaultQuality")
+        .and_then(|m| m.get(platform_key))
+        .and_then(|v| v.as_i64());
+    match platform_default {
+        Some(raw) if raw >= 0 => {
+            let idx = raw as usize;
+            if idx >= levels.len() {
+                effective_offered.last().copied()
+            } else if effective_offered.contains(&idx) {
+                Some(idx)
+            } else {
+                effective_offered.first().copied()
+            }
+        }
+        _ => effective_offered.first().copied(),
+    }
+}
+
 /// Resolves the active URP pipeline asset GUID for `target_name` from `QualitySettings.asset`
 /// (platform default quality level's `customRenderPipeline`) falling back to `GraphicsSettings.asset`
 /// (`m_CustomRenderPipeline`).
@@ -719,14 +769,10 @@ fn active_urp_pipeline_guid(project_root: &Path, target_name: &str) -> Option<St
                 continue;
             }
             let platform_key = quality_platform_key(target_name);
-            let level = doc
-                .body
-                .get("m_PerPlatformDefaultQuality")
-                .and_then(|m| m.get(platform_key))
-                .and_then(|v| v.as_i64())
-                .or_else(|| doc.body.get("m_CurrentQuality").and_then(|v| v.as_i64()))
-                .unwrap_or(0)
-                .max(0) as usize;
+            let Some(level) = resolve_platform_default_quality_index(&doc.body, platform_key)
+            else {
+                continue;
+            };
             if let Some(levels) = doc.body.get("m_QualitySettings").and_then(|v| v.as_seq())
                 && let Some(entry) = levels.get(level)
                 && let Some(guid) = entry
@@ -11771,6 +11817,58 @@ public class ShaderLoader : MonoBehaviour {
         assert_eq!(
             resolve_material_shader_name(shader_ref, &empty_guids, &builtin_ids).as_deref(),
             Some("Legacy Shaders/Particles/Alpha Blended")
+        );
+    }
+
+    #[test]
+    fn resolve_platform_default_quality_index_ignores_editor_current_when_platform_absent() {
+        let parse = |yaml: &str| {
+            unbound_yaml::parse_documents(yaml)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .body
+        };
+
+        // Empty m_PerPlatformDefaultQuality with Editor m_CurrentQuality=2 -> first offered (0).
+        let empty_defaults = parse(
+            "%YAML 1.1\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 2\n  m_QualitySettings:\n  - name: Very Low\n  - name: Medium\n  - name: Ultra\n  m_PerPlatformDefaultQuality: {}\n",
+        );
+        assert_eq!(
+            resolve_platform_default_quality_index(&empty_defaults, "Android"),
+            Some(0)
+        );
+
+        // Level 0 excludes Android and Android is absent from m_PerPlatformDefaultQuality -> level 1.
+        let excl_first = parse(
+            "%YAML 1.1\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 2\n  m_QualitySettings:\n  - name: DesktopOnly\n    excludedTargetPlatforms:\n    - Android\n  - name: Low\n  - name: Ultra\n  m_PerPlatformDefaultQuality:\n    Standalone: 2\n",
+        );
+        assert_eq!(
+            resolve_platform_default_quality_index(&excl_first, "Android"),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_platform_default_quality_index(&excl_first, "Standalone"),
+            Some(2)
+        );
+
+        // Explicit platform default pointing to an excluded level -> first non-excluded level (1).
+        let excl_explicit = parse(
+            "%YAML 1.1\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 2\n  m_QualitySettings:\n  - name: DesktopOnly\n    excludedTargetPlatforms:\n    - Android\n  - name: Low\n  - name: Ultra\n  m_PerPlatformDefaultQuality:\n    Android: 0\n",
+        );
+        assert_eq!(
+            resolve_platform_default_quality_index(&excl_explicit, "Android"),
+            Some(1)
+        );
+
+        // Out-of-range explicit default clamps to last offered level.
+        let out_of_range = parse(
+            "%YAML 1.1\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 0\n  m_QualitySettings:\n  - name: Low\n  - name: High\n  - name: DesktopOnly\n    excludedTargetPlatforms:\n    - Android\n  m_PerPlatformDefaultQuality:\n    Android: 99\n",
+        );
+        assert_eq!(
+            resolve_platform_default_quality_index(&out_of_range, "Android"),
+            Some(1)
         );
     }
 }
