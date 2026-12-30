@@ -666,5 +666,203 @@ namespace UnityEngine.Tests
                 QualitySettings.globalTextureMipmapLimit = prevMipLimit;
             }
         }
+
+        [Fact]
+        public void ShadowCaster_ResolvesLegacyShortFallbackAliases_UnderHardOnlySoftAndMixedShadowMixing()
+        {
+            var definesField = typeof(GraphicsSettings).GetField("s_PlatformDefines", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var savedDefines = definesField.GetValue(null);
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            var savedStream = GfxStream.Current;
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            int prevCascades = QualitySettings.shadowCascades;
+            var prevMaskMode = QualitySettings.shadowmaskMode;
+            var savedExtraNames = new Dictionary<long, string>(BuiltinShaders.ExtraNames);
+            var savedExtraClasses = new Dictionary<long, int>(BuiltinObjects.ExtraClasses);
+            var prevLightmaps = LightmapSettings.lightmaps;
+
+            var camGo = new GameObject("legacy-fb-cam");
+            var dirGo = new GameObject("legacy-fb-sun");
+            var casterGo = new GameObject("legacy-fb-caster");
+            Shader toonShader = null;
+            Shader noFallbackShader = null;
+            Material toonMat = null;
+            Material noFallbackMat = null;
+            Texture2D shadowMaskTex = null;
+            try
+            {
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+
+                BuiltinShaders.ExtraNames[6] = "Legacy Shaders/VertexLit";
+                BuiltinObjects.ExtraClasses[6] = 48;
+                BuiltinShaders.ExtraNames[7] = "Legacy Shaders/Diffuse";
+                BuiltinObjects.ExtraClasses[7] = 48;
+
+                // Simulate a mobile toon shader with `Fallback "Diffuse"` (short legacy alias) ->
+                // `"Legacy Shaders/Diffuse"` (`Fallback "VertexLit"`) -> `"Legacy Shaders/VertexLit"`
+                // (owns the ShadowCaster pass at pass index 1), plus a `Fallback Off` control.
+                ShaderPassInfo.s_CallForTests = name => name switch
+                {
+                    "Tests/MobileToonLegacyFallback" =>
+                        "{\"shader\":\"Tests/MobileToonLegacyFallback\",\"found\":true,\"fallback\":\"Diffuse\",\"tags\":{},\"passes\":["
+                        + "{\"name\":\"FORWARD\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":true}"
+                        + "]}",
+                    "Tests/MobileToonNoFallback" =>
+                        "{\"shader\":\"Tests/MobileToonNoFallback\",\"found\":true,\"fallback\":\"Off\",\"tags\":{},\"passes\":["
+                        + "{\"name\":\"FORWARD\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":true}"
+                        + "]}",
+                    "Legacy Shaders/Diffuse" =>
+                        "{\"shader\":\"Legacy Shaders/Diffuse\",\"found\":true,\"fallback\":\"VertexLit\",\"tags\":{},\"passes\":["
+                        + "{\"name\":\"FORWARD\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":true}"
+                        + "]}",
+                    "Legacy Shaders/VertexLit" =>
+                        "{\"shader\":\"Legacy Shaders/VertexLit\",\"found\":true,\"tags\":{},\"passes\":["
+                        + "{\"name\":\"VERTEX\",\"tags\":{\"LightMode\":\"Vertex\"},\"lighting\":true},"
+                        + "{\"name\":\"ShadowCaster\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                        + "]}",
+                    _ =>
+                        "{\"shader\":\"" + name + "\",\"found\":false,\"tags\":{},\"passes\":[]}",
+                };
+
+                toonShader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Tests/MobileToonLegacyFallback\" { SubShader { Pass {} } Fallback \"Diffuse\" }");
+                noFallbackShader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Tests/MobileToonNoFallback\" { SubShader { Pass {} } Fallback Off }");
+                toonMat = new Material(toonShader);
+                noFallbackMat = new Material(noFallbackShader);
+
+                // 1. ShaderPassInfo.FindPassSource must follow `Diffuse` -> `Legacy Shaders/Diffuse`
+                //    -> `VertexLit` -> `Legacy Shaders/VertexLit` (ShadowCasterPass == 1).
+                var resolved = ShaderPassInfo.FindPassSource(toonShader, info => info.ShadowCasterPass >= 0, out var resolvedInfo);
+                Assert.NotNull(resolved);
+                Assert.Equal("Legacy Shaders/VertexLit", resolved.name);
+                Assert.Equal(1, resolvedInfo.ShadowCasterPass);
+
+                // 2. FrameBuilder.ShadowCaster must emit a valid caster pass for the material
+                //    using the short legacy fallback, and return false for the `Fallback Off` control.
+                Assert.True(FrameBuilder.ShadowCaster(toonMat, out var drawnCasterMat, out int casterPass));
+                Assert.NotNull(drawnCasterMat);
+                Assert.Equal("Legacy Shaders/VertexLit", drawnCasterMat.shader.name);
+                Assert.Equal(1, casterPass);
+
+                Assert.False(FrameBuilder.ShadowCaster(noFallbackMat, out _, out int noFallbackPass));
+                Assert.Equal(-1, noFallbackPass);
+
+                // 3. Direct forward directional shadow rendering under HardOnly, Soft, and Mixed/Hard
+                //    with Shadowmask (`LIGHTMAP_SHADOW_MIXING` + `SHADOWS_SCREEN`).
+                var cam = camGo.AddComponent<Camera>();
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 150f;
+                camGo.transform.position = new Vector3(0f, 5f, -8f);
+                camGo.transform.LookAt(Vector3.zero);
+
+                var dir = dirGo.AddComponent<Light>();
+                dir.type = LightType.Directional;
+                dir.shadows = LightShadows.Hard;
+                dir.shadowStrength = 0.327f;
+                dir.color = Color.white;
+                dir.intensity = 1f;
+                dir.lightmapBakeType = LightmapBakeType.Mixed;
+                dirGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+
+                var renderer = casterGo.AddComponent<MeshRenderer>();
+                renderer.receiveShadows = true;
+                var drawItem = new FrameBuilder.DrawItem
+                {
+                    Mesh = 201,
+                    Submesh = 0,
+                    Material = toonMat,
+                    Renderer = renderer,
+                    Model = Matrix4x4.identity,
+                    Bounds = new Bounds(Vector3.zero, Vector3.one),
+                    Queue = 2000,
+                };
+
+                GraphicsSettings.SetPlatformShaderDefines(new[] { "UNITY_NO_SCREENSPACE_SHADOWS" });
+                QualitySettings.shadowCascades = 1;
+                QualitySettings.shadowDistance = 150f;
+                var ctx = FrameBuilder.ContextOf(cam);
+                var nameTable = new Dictionary<uint, string> { [0] = "" };
+
+                // HardOnly + Hard directional light: Point filter on direct shadow map + SHADOWS_SCREEN.
+                QualitySettings.shadows = ShadowQuality.HardOnly;
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                Assert.True(FrameBuilder.HasScreenShadowsForTests);
+                Assert.Equal(FilterMode.Point, FrameBuilder.ScreenShadowMaskForTests.filterMode);
+                GfxStream.Flush();
+                int startHard = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(drawItem, Matrix4x4.identity);
+                var kwsHard = ParseStreamKeywords(GfxStream.CopyForTests(startHard), nameTable);
+                Assert.Contains(("SHADOWS_SCREEN", true), kwsHard);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // All + Soft directional light: Bilinear filter on direct shadow map + SHADOWS_SCREEN.
+                QualitySettings.shadows = ShadowQuality.All;
+                dir.shadows = LightShadows.Soft;
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                Assert.True(FrameBuilder.HasScreenShadowsForTests);
+                Assert.Equal(FilterMode.Bilinear, FrameBuilder.ScreenShadowMaskForTests.filterMode);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+
+                // Mixed/Hard directional light + baked shadowmask in Shadowmask mode ->
+                // emits both SHADOWS_SCREEN and LIGHTMAP_SHADOW_MIXING.
+                dir.shadows = LightShadows.Hard;
+                dir.bakingOutput = new LightBakingOutput
+                {
+                    lightmapBakeType = LightmapBakeType.Mixed,
+                    mixedLightingMode = MixedLightingMode.Shadowmask,
+                    isBaked = true,
+                    occlusionMaskChannel = 0,
+                };
+                shadowMaskTex = new Texture2D(4, 4);
+                LightmapSettings.lightmaps = new[] { new LightmapData { shadowMask = shadowMaskTex } };
+                QualitySettings.shadowmaskMode = ShadowmaskMode.Shadowmask;
+                ForwardLights.BeginCamera(cam);
+                GfxStream.Flush();
+                FrameBuilder.RenderShadowsForTests(cam, ctx, 256, 256, deferred: false);
+                Assert.True(FrameBuilder.HasScreenShadowsForTests);
+                GfxStream.Flush();
+                int startMixed = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(drawItem, Matrix4x4.identity);
+                var kwsMixed = ParseStreamKeywords(GfxStream.CopyForTests(startMixed), nameTable);
+                Assert.Contains(("SHADOWS_SCREEN", true), kwsMixed);
+                Assert.Contains(("LIGHTMAP_SHADOW_MIXING", true), kwsMixed);
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+            }
+            finally
+            {
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+                ForwardLights.ClearDomainState();
+                definesField.SetValue(null, savedDefines);
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                QualitySettings.shadowCascades = prevCascades;
+                QualitySettings.shadowmaskMode = prevMaskMode;
+                LightmapSettings.lightmaps = prevLightmaps;
+                BuiltinShaders.ExtraNames.Clear();
+                foreach (var kv in savedExtraNames) BuiltinShaders.ExtraNames[kv.Key] = kv.Value;
+                BuiltinObjects.ExtraClasses.Clear();
+                foreach (var kv in savedExtraClasses) BuiltinObjects.ExtraClasses[kv.Key] = kv.Value;
+                if (shadowMaskTex != null) Object.DestroyImmediate(shadowMaskTex);
+                if (toonMat != null) Object.DestroyImmediate(toonMat);
+                if (noFallbackMat != null) Object.DestroyImmediate(noFallbackMat);
+                if (toonShader != null) Object.DestroyImmediate(toonShader);
+                if (noFallbackShader != null) Object.DestroyImmediate(noFallbackShader);
+                Object.DestroyImmediate(casterGo);
+                Object.DestroyImmediate(dirGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
     }
 }

@@ -44,8 +44,13 @@ namespace Unbound.Runtime
                 info = Of(shader);
                 if (info == null) return null;
                 if (matches(info)) return shader;
-                if (!info.Found || string.IsNullOrEmpty(info.Fallback)) return null;
-                shader = Shader.Find(info.Fallback);
+                if (!info.Found || string.IsNullOrEmpty(info.Fallback)
+                    || string.Equals(info.Fallback, "Off", StringComparison.OrdinalIgnoreCase))
+                    return null;
+                var next = Shader.Find(info.Fallback);
+                if (next == null && !info.Fallback.StartsWith("Legacy Shaders/", StringComparison.Ordinal))
+                    next = Shader.Find("Legacy Shaders/" + info.Fallback);
+                shader = next;
             }
             info = null;
             return null;

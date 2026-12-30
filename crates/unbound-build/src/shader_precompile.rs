@@ -303,7 +303,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 40;
+const PRECOMPILE_CACHE_VERSION: u32 = 41;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -4186,16 +4186,28 @@ fn expand_shader_closure(
     let renderer_name = device.pragma_renderer();
 
     while let Some(name) = queue.pop() {
-        if !closed.insert(name.clone()) {
-            continue;
-        }
         let Some(path) = index.path_of(&name).cloned() else {
+            closed.insert(name);
             continue;
         };
         let Ok(bytes) = fs::read(&path) else {
+            closed.insert(name);
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
+        // Canonicalize legacy short fallback/dependency/UsePass aliases (e.g. `Fallback "Diffuse"`
+        // -> `"Legacy Shaders/Diffuse"`, `Fallback "VertexLit"` -> `"Legacy Shaders/VertexLit"`)
+        // so standalone bundles register the shader under its declared canonical name that
+        // `Shader.Find("Legacy Shaders/...")` looks up at runtime.
+        let canonical = unbound_shaders::shader_tags::declared_shader_name(&text)
+            .filter(|decl| {
+                *decl == name || decl.strip_prefix("Legacy Shaders/") == Some(name.as_str())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| name.clone());
+        if !closed.insert(canonical) {
+            continue;
+        }
         let Some(mut lab) = ShaderLab::parse_file_for_rules(&text, &path, renderer_name, rules)
         else {
             continue;
@@ -11517,5 +11529,99 @@ public class ShaderLoader : MonoBehaviour {
             .as_deref(),
             Some("Hidden/FrameDebuggerRenderTargetDisplay")
         );
+    }
+
+    #[test]
+    fn expand_shader_closure_canonicalizes_legacy_short_fallback_names() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_legacy_fb_closure_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("CustomToon.shader"),
+            r#"Shader "Custom/ToonMobile" {
+                SubShader {
+                    Pass {
+                        Tags { "LightMode"="ForwardBase" }
+                        CGPROGRAM
+                        #pragma vertex vert
+                        #pragma fragment frag
+                        float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                        float4 frag() : SV_Target { return 1; }
+                        ENDCG
+                    }
+                }
+                Fallback "Transparent/Cutout/Diffuse"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("CutoutDiffuse.shader"),
+            r#"Shader "Legacy Shaders/Transparent/Cutout/Diffuse" {
+                SubShader {
+                    Pass {
+                        Tags { "LightMode"="ForwardBase" }
+                        CGPROGRAM
+                        #pragma vertex vert
+                        #pragma fragment frag
+                        float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                        float4 frag() : SV_Target { return 1; }
+                        ENDCG
+                    }
+                }
+                Fallback "Transparent/Cutout/VertexLit"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("CutoutVertexLit.shader"),
+            r#"Shader "Legacy Shaders/Transparent/Cutout/VertexLit" {
+                SubShader {
+                    Pass {
+                        Name "Caster"
+                        Tags { "LightMode"="ShadowCaster" }
+                        CGPROGRAM
+                        #pragma vertex vert
+                        #pragma fragment frag
+                        float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                        float4 frag() : SV_Target { return 0; }
+                        ENDCG
+                    }
+                }
+                Fallback Off
+            }"#,
+        )
+        .unwrap();
+
+        let mut index = ShaderIndex::scan(&[tmp.clone()]);
+        let seed: BTreeSet<String> = ["Custom/ToonMobile".to_string()].into_iter().collect();
+        let closed = expand_shader_closure(
+            &mut index,
+            &seed,
+            "",
+            GraphicsDevice::Vulkan,
+            Some(SelectionRules::Unity6000_0),
+        );
+
+        assert!(closed.contains("Custom/ToonMobile"));
+        assert!(
+            closed.contains("Legacy Shaders/Transparent/Cutout/Diffuse"),
+            "short fallback must canonicalize to Legacy Shaders/Transparent/Cutout/Diffuse; got {closed:?}"
+        );
+        assert!(
+            closed.contains("Legacy Shaders/Transparent/Cutout/VertexLit"),
+            "transitive short fallback must canonicalize to Legacy Shaders/Transparent/Cutout/VertexLit; got {closed:?}"
+        );
+        assert!(
+            !closed.contains("Transparent/Cutout/Diffuse")
+                && !closed.contains("Transparent/Cutout/VertexLit"),
+            "raw unprefixed legacy fallback aliases must not leak into shader bundle closure; got {closed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

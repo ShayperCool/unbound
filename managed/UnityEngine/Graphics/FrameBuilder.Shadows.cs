@@ -407,7 +407,7 @@ namespace Unbound.Runtime
         /// its cutout shadow). False when none has one. The built-in pipeline draws it even where
         /// the material disables it (measured: disabled_passes, a material asset and one set from
         /// script both still cast their shadows; renderer lists leave it out).</summary>
-        static bool ShadowCaster(Material material, out Material drawn, out int pass)
+        internal static bool ShadowCaster(Material material, out Material drawn, out int pass)
         {
             drawn = material;
             var source = ShaderPassInfo.FindPassSource(material.shader, s_HasShadowCaster, out var info);
