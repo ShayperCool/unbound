@@ -57,6 +57,16 @@ namespace UnityEngine
             return boneIndex < 9 ? boneIndex : boneIndex - 1;
         }
 
+        /// <summary>True when <paramref name="humanName"/> names one of the 25 humanoid body bones
+        /// (Hips..Jaw and UpperChest), as opposed to a finger bone or unknown name.</summary>
+        internal static bool IsBodyBoneName(string humanName)
+        {
+            if (string.IsNullOrEmpty(humanName)) return false;
+            for (int i = 0; i < 24; i++)
+                if (s_BoneNames[i] == humanName) return true;
+            return s_BoneNames[54] == humanName;
+        }
+
         static readonly string[] s_MuscleNames =
         {
             "Spine Front-Back", "Spine Left-Right", "Spine Twist Left-Right", "Chest Front-Back",

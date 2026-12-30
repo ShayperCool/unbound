@@ -545,5 +545,250 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(clipRoot);
             }
         }
+
+        [Fact]
+        public void CopyFromOtherClipWithMissingMappedFingersUsesInlineClipAvatarScale()
+        {
+            // Measured on Unity 6000.0.71f1: when a CopyFromOther clip model's hierarchy omits
+            // mapped finger bones that exist in the copied HumanDescription, the clip's inline
+            // avatar still builds at the clip model's 1x scale instead of falling back to the
+            // 6x source avatar (which would collapse RootT.y by 6x). Missing mapped body bones
+            // (including optional ones such as Jaw) still invalidate the inline avatar.
+            var targetRoot = BuildStandardHumanHierarchy();
+            targetRoot.name = "TargetRig";
+            var clipRoot = BuildStandardHumanHierarchy();
+            clipRoot.name = "ClipRig";
+            try
+            {
+                foreach (var t in targetRoot.GetComponentsInChildren<Transform>())
+                    if (t != targetRoot.transform) t.localPosition *= 6f;
+
+                var leftHand = clipRoot.transform.Find("Hips/Spine/LeftUpperArm/LeftLowerArm/LeftHand");
+                var leftIndex = new GameObject("LeftIndex1");
+                leftIndex.transform.SetParent(leftHand, false);
+                leftIndex.transform.localPosition = new Vector3(-0.05f, 0f, 0f);
+
+                var targetAvatar = DeserializeModelHumanoidAvatar(targetRoot, autoGenerate: true);
+                var required = new[]
+                {
+                    "Hips", "Spine", "Head",
+                    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+                    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+                    "RightUpperArm", "RightLowerArm", "RightHand",
+                };
+                try
+                {
+                    float clipHipsY = clipRoot.transform.Find("Hips").localPosition.y;
+
+                    string BuildClipYaml((string Human, string Bone)[] extraMappings)
+                    {
+                        var sb = new System.Text.StringBuilder();
+                        sb.AppendLine("--- !u!74 &7400000");
+                        sb.AppendLine("AnimationClip:");
+                        sb.AppendLine("  m_Name: React");
+                        sb.AppendLine("  m_Legacy: 0");
+                        sb.AppendLine("  m_SampleRate: 30");
+                        sb.AppendLine("  m_PositionCurves:");
+                        sb.AppendLine("  - curve:");
+                        sb.AppendLine("      serializedVersion: 2");
+                        sb.AppendLine("      m_Curve:");
+                        sb.AppendLine("      - serializedVersion: 3");
+                        sb.AppendLine("        time: 0");
+                        sb.AppendLine($"        value: {{x: 0, y: {clipHipsY.ToString(System.Globalization.CultureInfo.InvariantCulture)}, z: 0}}");
+                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("      - serializedVersion: 3");
+                        sb.AppendLine("        time: 0.5");
+                        sb.AppendLine($"        value: {{x: 0, y: {clipHipsY.ToString(System.Globalization.CultureInfo.InvariantCulture)}, z: 0}}");
+                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("    path: Hips");
+                        sb.AppendLine("  m_UnboundHumanAvatar: {fileID: 9000000}");
+                        sb.AppendLine("  m_UnboundClipAvatar:");
+                        sb.AppendLine("    m_Name: ClipRigAvatar");
+                        sb.AppendLine("    m_UnboundRoot: {fileID: 200}");
+                        sb.AppendLine("    m_UnboundAutoGenerateAvatarMapping: 0");
+                        sb.AppendLine("    m_UnboundHumanDescription:");
+                        sb.AppendLine("      human:");
+                        foreach (var b in required)
+                        {
+                            sb.AppendLine($"      - boneName: {b}");
+                            sb.AppendLine($"        humanName: {b}");
+                        }
+                        foreach (var (humanName, boneName) in extraMappings)
+                        {
+                            sb.AppendLine($"      - boneName: {boneName}");
+                            sb.AppendLine($"        humanName: {humanName}");
+                        }
+                        sb.AppendLine("      skeleton: []");
+                        return sb.ToString();
+                    }
+
+                    var resolver = new TestResolver();
+                    resolver.Add(9000000, targetAvatar);
+                    resolver.Add(200, clipRoot);
+
+                    var baselineClip = new AnimationClip();
+                    var missingFingersClip = new AnimationClip();
+                    var missingBodyBoneClip = new AnimationClip();
+                    try
+                    {
+                        baselineClip.ReadSerialized(UnityYaml.Parse(BuildClipYaml(new[]
+                        {
+                            ("Left Index Proximal", "LeftIndex1"),
+                        })).Single().Body, resolver);
+
+                        missingFingersClip.ReadSerialized(UnityYaml.Parse(BuildClipYaml(new[]
+                        {
+                            ("Left Index Proximal", "LeftIndex1"),
+                            ("Left Thumb Proximal", "MissingLeftThumb1"),
+                            ("Left Thumb Intermediate", "MissingLeftThumb2"),
+                            ("Left Thumb Distal", "MissingLeftThumb3"),
+                            ("Right Thumb Proximal", "MissingRightThumb1"),
+                            ("Right Thumb Intermediate", "MissingRightThumb2"),
+                            ("Right Thumb Distal", "MissingRightThumb3"),
+                        })).Single().Body, resolver);
+
+                        missingBodyBoneClip.ReadSerialized(UnityYaml.Parse(BuildClipYaml(new[]
+                        {
+                            ("Jaw", "MissingJaw"),
+                        })).Single().Body, resolver);
+
+                        var baseVals = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        var missingFingerVals = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        var missingBodyVals = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        baselineClip.SampleHuman(0f, baseVals);
+                        missingFingersClip.SampleHuman(0f, missingFingerVals);
+                        missingBodyBoneClip.SampleHuman(0f, missingBodyVals);
+
+                        float baseRootY = baseVals[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                        float fingerRootY = missingFingerVals[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                        float bodyRootY = missingBodyVals[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+
+                        Assert.True(Mathf.Abs(baseRootY - 1f) < 0.05f, $"Expected baseline RootT.y ~1.0, got {baseRootY}");
+                        Near.Equal(baseRootY, fingerRootY, 1e-4f);
+                        // Control: missing optional body bone (Jaw) invalidates inline clip avatar and falls back to 6x source avatar.
+                        Assert.True(bodyRootY < 0.35f && fingerRootY / bodyRootY > 3.5f,
+                            $"Expected missing body bone to fall back to 6x source avatar ({bodyRootY}) vs missing fingers ({fingerRootY})");
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(baselineClip);
+                        Object.DestroyImmediate(missingFingersClip);
+                        Object.DestroyImmediate(missingBodyBoneClip);
+                    }
+                }
+                finally
+                {
+                    Object.DestroyImmediate(targetAvatar);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(targetRoot);
+                Object.DestroyImmediate(clipRoot);
+            }
+        }
+
+        [Fact]
+        public void BuildHumanAvatarIgnoresMissingMappedFingerBonesButRejectsMissingBodyBones()
+        {
+            // Measured on Unity 6000.0.71f1: AvatarBuilder.BuildHumanAvatar ignores missing mapped
+            // finger bones and unknown human bone names, while rejecting missing or ambiguous body
+            // bones (including optional body bones like Jaw, LeftEye, Neck, LeftToes).
+            var root = BuildStandardHumanHierarchy();
+            try
+            {
+                var leftHand = root.transform.Find("Hips/Spine/LeftUpperArm/LeftLowerArm/LeftHand");
+                var leftIndex = new GameObject("LeftIndex1");
+                leftIndex.transform.SetParent(leftHand, false);
+                leftIndex.transform.localPosition = new Vector3(-0.05f, 0f, 0f);
+
+                var required = new[]
+                {
+                    "Hips", "Spine", "Head",
+                    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+                    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+                    "RightUpperArm", "RightLowerArm", "RightHand",
+                };
+
+                HumanDescription MakeDesc(params (string Human, string Bone)[] extra)
+                {
+                    var list = new System.Collections.Generic.List<HumanBone>();
+                    foreach (var b in required)
+                        list.Add(new HumanBone { humanName = b, boneName = b, limit = new HumanLimit { useDefaultValues = true } });
+                    foreach (var (h, b) in extra)
+                        list.Add(new HumanBone { humanName = h, boneName = b, limit = new HumanLimit { useDefaultValues = true } });
+                    return new HumanDescription
+                    {
+                        human = list.ToArray(),
+                        skeleton = System.Array.Empty<SkeletonBone>(),
+                        upperArmTwist = 0.5f, lowerArmTwist = 0.5f, upperLegTwist = 0.5f, lowerLegTwist = 0.5f,
+                        armStretch = 0.05f, legStretch = 0.05f, feetSpacing = 0f,
+                    };
+                }
+
+                // 1) Missing mapped finger bones + unknown humanName succeed with no errors.
+                var avMissingFingers = AvatarBuilder.BuildHumanAvatar(root, MakeDesc(
+                    ("Left Index Proximal", "LeftIndex1"),
+                    ("Left Thumb Proximal", "MissingLeftThumb1"),
+                    ("Right Little Distal", "MissingRightLittle3"),
+                    ("NotARealHumanBone", "MissingBogus")));
+                try
+                {
+                    Assert.True(avMissingFingers.isValid);
+                    Assert.True(avMissingFingers.isHuman);
+                }
+                finally { Object.DestroyImmediate(avMissingFingers); }
+
+                // 2) Duplicate finger transform name under same parent still succeeds without double-counting.
+                var dupFinger = new GameObject("LeftIndex1");
+                dupFinger.transform.SetParent(leftHand, false);
+                var avDupFinger = AvatarBuilder.BuildHumanAvatar(root, MakeDesc(("Left Index Proximal", "LeftIndex1")));
+                try
+                {
+                    Assert.True(avDupFinger.isValid);
+                    Assert.True(avDupFinger.isHuman);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(avDupFinger);
+                    Object.DestroyImmediate(dupFinger);
+                }
+
+                // 3) Controls: missing optional body bones (Jaw, LeftEye, Neck, LeftToes) are rejected.
+                foreach (var bodyBone in new[] { "Jaw", "LeftEye", "Neck", "LeftToes" })
+                {
+                    var avMissingBody = AvatarBuilder.BuildHumanAvatar(root, MakeDesc((bodyBone, "Missing_" + bodyBone)));
+                    try
+                    {
+                        Assert.False(avMissingBody.isValid, $"Missing body bone '{bodyBone}' must fail AvatarBuilder");
+                        Assert.False(avMissingBody.isHuman);
+                    }
+                    finally { Object.DestroyImmediate(avMissingBody); }
+                }
+
+                // 4) Control: ambiguous body bone (duplicate Head) is rejected.
+                var dupHead = new GameObject("Head");
+                dupHead.transform.SetParent(root.transform, false);
+                var avDupHead = AvatarBuilder.BuildHumanAvatar(root, MakeDesc());
+                try
+                {
+                    Assert.False(avDupHead.isValid, "Ambiguous body bone 'Head' must fail AvatarBuilder");
+                    Assert.False(avDupHead.isHuman);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(avDupHead);
+                    Object.DestroyImmediate(dupHead);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+            }
+        }
     }
 }

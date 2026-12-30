@@ -151,12 +151,14 @@ namespace Unbound.Runtime.Humanoid
             return null;
         }
 
-        /// <summary>Every mapped transform exists once.</summary>
+        /// <summary>Every mapped body bone transform exists once (Unity 6000.0.71f1 allows mapped
+        /// finger bones and unknown human bone names to be absent from the hierarchy, while
+        /// rejecting missing or ambiguous body bones including optional ones like Jaw/LeftEye/Neck/LeftToes).</summary>
         static string ValidateHierarchy(in HumanDescription d, List<NamedTransform> transforms)
         {
             foreach (var bone in d.human)
             {
-                if (string.IsNullOrEmpty(bone.humanName)) continue;
+                if (!HumanTrait.IsBodyBoneName(bone.humanName)) continue;
                 int found = -1;
                 for (int i = 0; i < transforms.Count; i++)
                 {
@@ -280,7 +282,13 @@ namespace Unbound.Runtime.Humanoid
                 int h = FindHumanBone(d.human, humanName);
                 if (h < 0) return;
                 for (int i = 0; i < n; i++)
-                    if (transforms[i].Name == d.human[h].boneName) of[i] = value;
+                {
+                    if (transforms[i].Name == d.human[h].boneName)
+                    {
+                        of[i] = value;
+                        break;
+                    }
+                }
             }
             for (int b = 0; b < Bone.Last; b++) Map(bodyOf, body[b], b);
             for (int f = 0; f < Bone.FingerBoneCount; f++) Map(leftOf, FingerName(true, f), f);
