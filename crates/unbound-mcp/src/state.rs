@@ -12,6 +12,17 @@ use std::{
 
 pub const DEFAULT_CONSOLE_CAPACITY: usize = 4096;
 
+/// Outcome of [`SharedState::wait_until_ready_or`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReadyOutcome {
+    /// The session transitioned to a non-busy phase (or `ShuttingDown`).
+    Ready(SessionPhase),
+    /// The caller's abort predicate returned `true` (e.g. request cancelled or session closed).
+    Aborted,
+    /// The deadline elapsed while the session remained in the returned busy phase.
+    TimedOut(SessionPhase),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
@@ -741,23 +752,36 @@ impl SharedState {
             .collect()
     }
 
-    /// Waits until [`SharedState::phase`] is no longer busy or `timeout` elapses.
+    /// Outcome of [`SharedState::wait_until_ready_or`].
     ///
-    /// Returns `Ok(phase)` once the session is in a non-busy phase, or `Err(phase)`
-    /// with the still-busy phase on timeout.
-    pub fn wait_until_ready(&self, timeout: Duration) -> Result<SessionPhase, SessionPhase> {
-        let deadline = Instant::now() + timeout;
+    /// Wakes every thread waiting in [`SharedState::wait_until_ready`] or
+    /// [`SharedState::wait_until_ready_or`] so predicate-based aborts (such as request
+    /// cancellation or session close) are observed immediately instead of waiting for timeout.
+    pub fn notify_phase_waiters(&self) {
+        let _guard = self.phase_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.phase_cv.notify_all();
+    }
+
+    /// Waits until [`SharedState::phase`] is no longer busy, `should_abort()` returns `true`, or
+    /// `deadline` elapses.
+    pub fn wait_until_ready_or<F>(&self, deadline: Instant, mut should_abort: F) -> WaitReadyOutcome
+    where
+        F: FnMut() -> bool,
+    {
         let mut guard = self.phase_lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.is_shutdown_requested() {
-                return Ok(SessionPhase::ShuttingDown);
+                return WaitReadyOutcome::Ready(SessionPhase::ShuttingDown);
+            }
+            if should_abort() {
+                return WaitReadyOutcome::Aborted;
             }
             if !guard.is_busy() {
-                return Ok(*guard);
+                return WaitReadyOutcome::Ready(*guard);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(*guard);
+                return WaitReadyOutcome::TimedOut(*guard);
             }
             let remaining = deadline.saturating_duration_since(now);
             let (next_guard, wait_res) = self
@@ -765,9 +789,27 @@ impl SharedState {
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next_guard;
-            if wait_res.timed_out() && guard.is_busy() && !self.is_shutdown_requested() {
-                return Err(*guard);
+            if self.is_shutdown_requested() {
+                return WaitReadyOutcome::Ready(SessionPhase::ShuttingDown);
             }
+            if should_abort() {
+                return WaitReadyOutcome::Aborted;
+            }
+            if wait_res.timed_out() && guard.is_busy() {
+                return WaitReadyOutcome::TimedOut(*guard);
+            }
+        }
+    }
+
+    /// Waits until [`SharedState::phase`] is no longer busy or `timeout` elapses.
+    ///
+    /// Returns `Ok(phase)` once the session is in a non-busy phase, or `Err(phase)`
+    /// with the still-busy phase on timeout.
+    pub fn wait_until_ready(&self, timeout: Duration) -> Result<SessionPhase, SessionPhase> {
+        match self.wait_until_ready_or(Instant::now() + timeout, || false) {
+            WaitReadyOutcome::Ready(phase) => Ok(phase),
+            WaitReadyOutcome::TimedOut(phase) => Err(phase),
+            WaitReadyOutcome::Aborted => Err(self.phase()),
         }
     }
 

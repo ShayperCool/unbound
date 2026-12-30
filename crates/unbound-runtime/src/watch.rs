@@ -263,6 +263,22 @@ fn hidden(path: &Path) -> bool {
 }
 
 fn classify(path: &Path, kind: &notify::EventKind, into: &mut Changes) -> bool {
+    // Directory renames/removals can move or delete nested `.cs`/`.asmdef` files even when the
+    // folder name contains dots (e.g., `Assets/Plugins/com.vendor.pkg` or `Assets/Scripts.v2`).
+    let is_dir_remove_or_rename = matches!(
+        kind,
+        notify::EventKind::Remove(notify::event::RemoveKind::Folder)
+    ) || (matches!(
+        kind,
+        notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    ) && path.is_dir());
+    if is_dir_remove_or_rename {
+        into.content.insert(path.to_path_buf());
+        into.graph = true;
+        return true;
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -439,6 +455,35 @@ mod tests {
         ));
         assert!(c.graph);
         assert!(c.content.contains(Path::new("Assets/RemovedScriptsFolder")));
+
+        // Dot-named directories (e.g., `Assets/Plugins/com.vendor.pkg`) must also invalidate the
+        // compilation graph on Remove(Folder) and on Rename when the directory exists on disk.
+        let mut c = Changes::default();
+        assert!(classify(
+            Path::new("Assets/Plugins/com.vendor.pkg"),
+            &notify::EventKind::Remove(RemoveKind::Folder),
+            &mut c
+        ));
+        assert!(c.graph);
+        assert!(
+            c.content
+                .contains(Path::new("Assets/Plugins/com.vendor.pkg"))
+        );
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound_watch_dotdir_{}", std::process::id()));
+        let dot_dir = tmp_dir.join("com.vendor.pkg");
+        std::fs::create_dir_all(&dot_dir).unwrap();
+        let mut c = Changes::default();
+        let classified = classify(
+            &dot_dir,
+            &notify::EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            &mut c,
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(classified);
+        assert!(c.graph);
+        assert!(c.content.contains(&dot_dir));
     }
 
     #[test]

@@ -3,18 +3,18 @@ use crate::{
         META_TOOL_CALL, META_TOOL_SEARCH, McpToolsMode, is_domain_tool, is_registered_tool,
         resolve_domain_call, search_tools, tools_for_mode, translate_batch_execute_arguments,
     },
-    state::{ConsoleLevel, SessionPhase, SharedState},
+    state::{ConsoleLevel, SessionPhase, SharedState, WaitReadyOutcome},
     tools::{default_timeout_ms_for_tool, is_immediate_tool},
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender, SyncSender},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc::Sender,
     },
     time::{Duration, Instant},
 };
@@ -336,10 +336,140 @@ pub struct CancelResult {
     pub already_claimed: usize,
 }
 
+enum ReplySlot {
+    Empty,
+    Ready(ToolOutput),
+    Cancelled(ToolOutput),
+    Disconnected,
+}
+
+struct ReplyState {
+    slot: Mutex<ReplySlot>,
+    cv: Condvar,
+    producers: AtomicUsize,
+}
+
+impl ReplyState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Mutex::new(ReplySlot::Empty),
+            cv: Condvar::new(),
+            producers: AtomicUsize::new(1),
+        })
+    }
+
+    fn deliver_cancelled(&self, output: ToolOutput) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, ReplySlot::Empty) {
+            *slot = ReplySlot::Cancelled(output);
+            self.cv.notify_all();
+        }
+    }
+
+    fn take_if_ready(&self) -> Option<ToolOutput> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *slot, ReplySlot::Empty) {
+            ReplySlot::Ready(out) | ReplySlot::Cancelled(out) => Some(out),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> ReplyWaitResult {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match std::mem::replace(&mut *slot, ReplySlot::Empty) {
+                ReplySlot::Ready(out) => return ReplyWaitResult::Output(out),
+                ReplySlot::Cancelled(out) => return ReplyWaitResult::Output(out),
+                ReplySlot::Disconnected => {
+                    *slot = ReplySlot::Disconnected;
+                    return ReplyWaitResult::Disconnected;
+                }
+                ReplySlot::Empty => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return ReplyWaitResult::TimedOut;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_slot, wait_res) = self
+                .cv
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = next_slot;
+            if wait_res.timed_out() && matches!(*slot, ReplySlot::Empty) {
+                return ReplyWaitResult::TimedOut;
+            }
+        }
+    }
+}
+
+enum ReplyWaitResult {
+    Output(ToolOutput),
+    Disconnected,
+    TimedOut,
+}
+
+/// Producer handle owned by [`McpCommand`] (and movable/clonable into async pending ops).
+///
+/// Unlike holding a cloned `SyncSender` in the router's cancellation registry, `Router` only holds
+/// a non-producing observer handle (`Arc<ReplyState>`). Dropping the last [`CommandReply`] without
+/// calling [`Self::send`] immediately wakes any waiting caller with a `"disconnected"` error
+/// instead of hanging until the command timeout.
+pub struct CommandReply {
+    state: Arc<ReplyState>,
+}
+
+impl std::fmt::Debug for CommandReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandReply").finish_non_exhaustive()
+    }
+}
+
+impl CommandReply {
+    fn new(state: Arc<ReplyState>) -> Self {
+        Self { state }
+    }
+
+    pub fn send(&self, output: ToolOutput) -> Result<(), ToolOutput> {
+        let mut slot = self.state.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, ReplySlot::Empty) {
+            *slot = ReplySlot::Ready(output);
+            self.state.cv.notify_all();
+            Ok(())
+        } else {
+            Err(output)
+        }
+    }
+}
+
+impl Clone for CommandReply {
+    fn clone(&self) -> Self {
+        self.state.producers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for CommandReply {
+    fn drop(&mut self) {
+        if self.state.producers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut slot = self.state.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*slot, ReplySlot::Empty) {
+                *slot = ReplySlot::Disconnected;
+                self.state.cv.notify_all();
+            }
+        }
+    }
+}
+
 pub struct McpCommand {
     pub tool: String,
     pub arguments: Value,
-    pub reply: SyncSender<ToolOutput>,
+    pub reply: CommandReply,
     pub control: Arc<CommandControl>,
 }
 
@@ -379,7 +509,13 @@ struct ActiveCommandEntry {
     seq: u64,
     tool: String,
     control: Arc<CommandControl>,
-    reply: SyncSender<ToolOutput>,
+    reply_state: Arc<ReplyState>,
+}
+
+#[derive(Default)]
+struct ActiveCommandRegistry {
+    entries: HashMap<(String, String), Vec<ActiveCommandEntry>>,
+    closed_sessions: HashSet<String>,
 }
 
 struct ActiveCommandGuard<'a> {
@@ -406,7 +542,7 @@ pub struct Router {
     initialized: AtomicBool,
     cancelled_notifications: AtomicU64,
     next_command_seq: AtomicU64,
-    active_commands: Mutex<HashMap<(String, String), Vec<ActiveCommandEntry>>>,
+    active_commands: Mutex<ActiveCommandRegistry>,
 }
 
 impl Router {
@@ -427,7 +563,7 @@ impl Router {
             initialized: AtomicBool::new(false),
             cancelled_notifications: AtomicU64::new(0),
             next_command_seq: AtomicU64::new(1),
-            active_commands: Mutex::new(HashMap::new()),
+            active_commands: Mutex::new(ActiveCommandRegistry::default()),
         }
     }
 
@@ -437,28 +573,33 @@ impl Router {
         request_id: &Value,
         tool: &str,
         control: Arc<CommandControl>,
-        reply: SyncSender<ToolOutput>,
-    ) -> ActiveCommandGuard<'_> {
+        reply_state: Arc<ReplyState>,
+    ) -> Result<ActiveCommandGuard<'_>, ()> {
         let seq = self.next_command_seq.fetch_add(1, Ordering::Relaxed);
         let key = (session_id.to_string(), canonical_request_id_key(request_id));
         let mut active = self
             .active_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if active.closed_sessions.contains(session_id) {
+            let _ = control.try_cancel();
+            return Err(());
+        }
         active
+            .entries
             .entry(key.clone())
             .or_default()
             .push(ActiveCommandEntry {
                 seq,
                 tool: tool.to_string(),
                 control,
-                reply,
+                reply_state,
             });
-        ActiveCommandGuard {
+        Ok(ActiveCommandGuard {
             router: self,
             key,
             seq,
-        }
+        })
     }
 
     fn unregister_active_command(&self, key: &(String, String), seq: u64) {
@@ -466,10 +607,10 @@ impl Router {
             .active_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entries) = active.get_mut(key) {
+        if let Some(entries) = active.entries.get_mut(key) {
             entries.retain(|entry| entry.seq != seq);
             if entries.is_empty() {
-                active.remove(key);
+                active.entries.remove(key);
             }
         }
     }
@@ -486,17 +627,24 @@ impl Router {
         reason: Option<&str>,
     ) -> CancelResult {
         let key = (session_id.to_string(), canonical_request_id_key(request_id));
-        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
+        let candidates: Vec<(String, Arc<CommandControl>, Arc<ReplyState>)> = {
             let active = self
                 .active_commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             active
+                .entries
                 .get(&key)
                 .map(|entries| {
                     entries
                         .iter()
-                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                        .map(|e| {
+                            (
+                                e.tool.clone(),
+                                Arc::clone(&e.control),
+                                Arc::clone(&e.reply_state),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -505,20 +653,29 @@ impl Router {
     }
 
     /// Cancels every still-`Pending` command belonging to `session_id` (e.g. when an HTTP session
-    /// is closed via `DELETE /mcp` or a stdio transport reaches EOF).
+    /// is closed via `DELETE /mcp` or a stdio transport reaches EOF) and marks `session_id` closed
+    /// so concurrent in-flight dispatch threads for that session cannot enqueue new commands.
     pub fn close_session(&self, session_id: &str) -> CancelResult {
-        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
-            let active = self
+        let candidates: Vec<(String, Arc<CommandControl>, Arc<ReplyState>)> = {
+            let mut active = self
                 .active_commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if session_id != DEFAULT_SESSION_ID {
+                active.closed_sessions.insert(session_id.to_string());
+            }
             active
+                .entries
                 .iter()
                 .filter(|((sid, _), _)| sid == session_id)
                 .flat_map(|(_, entries)| {
-                    entries
-                        .iter()
-                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                    entries.iter().map(|e| {
+                        (
+                            e.tool.clone(),
+                            Arc::clone(&e.control),
+                            Arc::clone(&e.reply_state),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -527,17 +684,22 @@ impl Router {
 
     /// Cancels every still-`Pending` command across all sessions (used on server shutdown).
     pub fn cancel_all_pending(&self, reason: &str) -> CancelResult {
-        let candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)> = {
+        let candidates: Vec<(String, Arc<CommandControl>, Arc<ReplyState>)> = {
             let active = self
                 .active_commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             active
+                .entries
                 .values()
                 .flat_map(|entries| {
-                    entries
-                        .iter()
-                        .map(|e| (e.tool.clone(), Arc::clone(&e.control), e.reply.clone()))
+                    entries.iter().map(|e| {
+                        (
+                            e.tool.clone(),
+                            Arc::clone(&e.control),
+                            Arc::clone(&e.reply_state),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -546,22 +708,25 @@ impl Router {
 
     fn cancel_entries(
         &self,
-        candidates: Vec<(String, Arc<CommandControl>, SyncSender<ToolOutput>)>,
+        candidates: Vec<(String, Arc<CommandControl>, Arc<ReplyState>)>,
         reason: Option<&str>,
     ) -> CancelResult {
         let mut outcome = CancelResult::default();
         let phase = self.shared.phase();
-        for (tool, control, reply) in candidates {
+        for (tool, control, reply_state) in candidates {
             match control.try_cancel() {
                 Ok(()) => {
                     outcome.cancelled += 1;
-                    let _ = reply.try_send(cancelled_tool_output(&tool, phase, reason));
+                    reply_state.deliver_cancelled(cancelled_tool_output(&tool, phase, reason));
                 }
                 Err(CommandState::Claimed) => {
                     outcome.already_claimed += 1;
                 }
                 Err(CommandState::Cancelled | CommandState::Expired | CommandState::Pending) => {}
             }
+        }
+        if outcome.cancelled > 0 {
+            self.shared.notify_phase_waiters();
         }
         outcome
     }
@@ -1066,19 +1231,21 @@ impl Router {
             );
         }
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let reply_state = ReplyState::new();
         let control = Arc::new(CommandControl::new(
             session_id,
             request_id.clone(),
             deadline,
         ));
-        let _active_guard = self.register_active_command(
+        let Ok(_active_guard) = self.register_active_command(
             session_id,
             request_id,
             name,
             Arc::clone(&control),
-            reply_tx.clone(),
-        );
+            Arc::clone(&reply_state),
+        ) else {
+            return cancelled_tool_output(name, current_phase, Some("MCP session closed"));
+        };
 
         if current_phase.is_busy() {
             if !wait {
@@ -1088,17 +1255,31 @@ impl Router {
                     current_phase,
                 );
             }
-            match self.shared.wait_until_ready(total_timeout) {
-                Ok(SessionPhase::ShuttingDown) => {
+            match self
+                .shared
+                .wait_until_ready_or(deadline, || control.state() == CommandState::Cancelled)
+            {
+                WaitReadyOutcome::Ready(SessionPhase::ShuttingDown) => {
                     return ToolOutput::error(
                         "shutting_down",
                         "Session shut down while waiting for busy phase to complete",
                         SessionPhase::ShuttingDown,
                     );
                 }
-                Ok(_) => {}
-                Err(busy_phase) => {
-                    let _ = control.try_expire();
+                WaitReadyOutcome::Ready(_) => {}
+                WaitReadyOutcome::Aborted => {
+                    if let Some(output) = reply_state.take_if_ready() {
+                        return output;
+                    }
+                    return cancelled_tool_output(name, self.shared.phase(), None);
+                }
+                WaitReadyOutcome::TimedOut(busy_phase) => {
+                    if let Err(CommandState::Cancelled) = control.try_expire() {
+                        if let Some(output) = reply_state.take_if_ready() {
+                            return output;
+                        }
+                        return cancelled_tool_output(name, busy_phase, None);
+                    }
                     return ToolOutput::Error {
                         code: "timeout".to_string(),
                         message: format!(
@@ -1120,22 +1301,26 @@ impl Router {
 
         // If cancelled while waiting for a busy phase, do not enqueue the command at all.
         if control.state() == CommandState::Cancelled {
-            if let Ok(output) = reply_rx.try_recv() {
+            if let Some(output) = reply_state.take_if_ready() {
                 return output;
             }
             return cancelled_tool_output(name, self.shared.phase(), None);
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = control.try_expire();
+        if Instant::now() >= deadline {
+            if let Err(CommandState::Cancelled) = control.try_expire() {
+                if let Some(output) = reply_state.take_if_ready() {
+                    return output;
+                }
+                return cancelled_tool_output(name, self.shared.phase(), None);
+            }
             return expired_timeout_output(name, timeout_ms, self.shared.phase());
         }
 
         let cmd = McpCommand {
             tool: name.to_string(),
             arguments,
-            reply: reply_tx,
+            reply: CommandReply::new(Arc::clone(&reply_state)),
             control: Arc::clone(&control),
         };
 
@@ -1147,11 +1332,11 @@ impl Router {
             );
         }
 
-        match reply_rx.recv_timeout(remaining) {
-            Ok(output) => output,
-            Err(RecvTimeoutError::Timeout) => {
+        match reply_state.wait_until(deadline) {
+            ReplyWaitResult::Output(output) => output,
+            ReplyWaitResult::TimedOut => {
                 // Handle simultaneous completion or cancellation at the timeout boundary.
-                if let Ok(output) = reply_rx.try_recv() {
+                if let Some(output) = reply_state.take_if_ready() {
                     return output;
                 }
                 match control.try_expire() {
@@ -1159,6 +1344,9 @@ impl Router {
                         expired_timeout_output(name, timeout_ms, self.shared.phase())
                     }
                     Err(CommandState::Claimed) => {
+                        if let Some(output) = reply_state.take_if_ready() {
+                            return output;
+                        }
                         // Execution already started on the main thread; do NOT pretend to roll it
                         // back retroactively — report the in-flight/uncertain state cleanly.
                         ToolOutput::Error {
@@ -1176,7 +1364,7 @@ impl Router {
                         }
                     }
                     Err(CommandState::Cancelled) => {
-                        if let Ok(output) = reply_rx.try_recv() {
+                        if let Some(output) = reply_state.take_if_ready() {
                             return output;
                         }
                         cancelled_tool_output(name, self.shared.phase(), None)
@@ -1186,8 +1374,13 @@ impl Router {
                     }
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => match control.state() {
-                CommandState::Cancelled => cancelled_tool_output(name, self.shared.phase(), None),
+            ReplyWaitResult::Disconnected => match control.state() {
+                CommandState::Cancelled => {
+                    if let Some(output) = reply_state.take_if_ready() {
+                        return output;
+                    }
+                    cancelled_tool_output(name, self.shared.phase(), None)
+                }
                 CommandState::Expired => {
                     expired_timeout_output(name, timeout_ms, self.shared.phase())
                 }
@@ -1402,7 +1595,7 @@ fn parse_levels_arg(val: Option<&Value>) -> Result<Option<Vec<ConsoleLevel>>, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::{sync::mpsc, thread};
 
     fn test_router() -> (Arc<SharedState>, Arc<Router>, mpsc::Receiver<McpCommand>) {
         let shared = Arc::new(SharedState::new());
@@ -2282,6 +2475,137 @@ mod tests {
         cmd_keep.send_result(ToolOutput::Json(json!({ "name": "KeepMe" })));
         let keep_val: Value = serde_json::from_str(&client_keep.join().unwrap()).unwrap();
         assert_eq!(keep_val["result"]["isError"], false);
+    }
+
+    #[test]
+    fn dropping_pending_or_claimed_command_wakes_caller_immediately_with_disconnected() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Edit);
+
+        for claim_first in [false, true] {
+            let r = Arc::clone(&router);
+            let started = Instant::now();
+            let client = thread::spawn(move || {
+                r.handle_message_for_session(
+                    "drop-sess",
+                    r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"Dropped","timeoutMs":30000}}}"#,
+                )
+                .unwrap()
+            });
+
+            let cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if claim_first {
+                assert_eq!(cmd.try_claim(), Ok(()));
+            }
+            // Drop command without sending a result -> caller MUST wake immediately with "disconnected".
+            drop(cmd);
+
+            let raw = client.join().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "dropping McpCommand must not hang until 30s timeout (claim_first={claim_first})"
+            );
+            let val: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(val["result"]["isError"], true);
+            let inner: Value =
+                serde_json::from_str(val["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(inner["code"], "disconnected");
+        }
+    }
+
+    #[test]
+    fn cancel_during_busy_phase_wakes_immediately_and_reports_cancelled() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Compiling);
+
+        let r = Arc::clone(&router);
+        let started = Instant::now();
+        let client = thread::spawn(move || {
+            r.handle_message_for_session(
+                "busy-sess",
+                r#"{"jsonrpc":"2.0","id":"req-busy","method":"tools/call","params":{"name":"tool_call","arguments":{"name":"gameobject_create","arguments":{"name":"DuringCompile","timeoutMs":30000}}}}"#,
+            )
+            .unwrap()
+        });
+
+        // Wait briefly for the caller to enter active_commands + wait_until_ready_or.
+        let cancel_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let res = router.cancel_request("busy-sess", &json!("req-busy"), Some("stop wait"));
+            if res.cancelled == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < cancel_deadline,
+                "expected busy-phase request to register in active_commands"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let raw = client.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation during Compiling must wake immediately without waiting 30s"
+        );
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        let inner: Value =
+            serde_json::from_str(val["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["code"], "cancelled");
+        assert!(
+            rx.try_recv().is_err(),
+            "cancelled busy-phase request must never be enqueued"
+        );
+    }
+
+    #[test]
+    fn string_and_integer_request_ids_and_tool_call_wrapper_cancel_distinctly() {
+        let (shared, router, rx) = test_router();
+        shared.set_phase(SessionPhase::Edit);
+
+        let r1 = Arc::clone(&router);
+        let c_str = thread::spawn(move || {
+            r1.handle_message_for_session(
+                "mixed-id-sess",
+                r#"{"jsonrpc":"2.0","id":"7","method":"tools/call","params":{"name":"tool_call","arguments":{"name":"gameobject_create","arguments":{"name":"StrId","timeoutMs":5000}}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_str = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let r2 = Arc::clone(&router);
+        let c_int = thread::spawn(move || {
+            r2.handle_message_for_session(
+                "mixed-id-sess",
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"IntId","timeoutMs":5000}}}"#,
+            )
+            .unwrap()
+        });
+        let cmd_int = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Cancel string "7" ONLY; integer 7 must remain Pending!
+        assert!(
+            router
+                .handle_message_for_session(
+                    "mixed-id-sess",
+                    r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"7"}}"#,
+                )
+                .is_none()
+        );
+        assert_eq!(cmd_str.try_claim(), Err(CommandState::Cancelled));
+        assert_eq!(cmd_int.try_claim(), Ok(()));
+        cmd_int.send_result(ToolOutput::Json(json!({ "name": "IntId" })));
+
+        let str_val: Value = serde_json::from_str(&c_str.join().unwrap()).unwrap();
+        assert_eq!(str_val["result"]["isError"], true);
+        let str_inner: Value =
+            serde_json::from_str(str_val["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(str_inner["code"], "cancelled");
+
+        let int_val: Value = serde_json::from_str(&c_int.join().unwrap()).unwrap();
+        assert_eq!(int_val["result"]["isError"], false);
     }
 }
 

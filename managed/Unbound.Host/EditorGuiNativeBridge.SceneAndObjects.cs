@@ -1273,6 +1273,9 @@ public static unsafe partial class EditorGuiNativeBridge
         return null;
     }
 
+    static readonly List<GameObject> s_TransformSetTargets = new(8);
+    static readonly HashSet<int> s_TransformSetSeenIds = new(8);
+
     static BinVal? OpTransformSet(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
@@ -1284,61 +1287,69 @@ public static unsafe partial class EditorGuiNativeBridge
         Vector3? localScale = ReadOptVec3(req, ref pos);
         string? undoName = ReadOptStr(req, ref pos);
 
-        List<string>? extraIds = null;
-        byte posMask = 7, rotMask = 7, scaleMask = 7;
-        if (pos < req.Length)
+        s_TransformSetTargets.Clear();
+        s_TransformSetSeenIds.Clear();
+        try
         {
-            extraIds = ReadStrList(req, ref pos);
-            posMask = ReadU8(req, ref pos);
-            rotMask = ReadU8(req, ref pos);
-            scaleMask = ReadU8(req, ref pos);
-        }
-
-        Quaternion? rotation = null;
-        Quaternion? localRotation = null;
-        bool returnResult = false;
-        if (pos < req.Length)
-        {
-            rotation = ReadOptQuat(req, ref pos);
-            localRotation = ReadOptQuat(req, ref pos);
-            returnResult = ReadBool(req, ref pos);
-        }
-
-        var targets = new List<GameObject>(1 + (extraIds?.Count ?? 0)) { go };
-        if (extraIds != null)
-        {
-            var seenIds = new HashSet<int> { go.GetInstanceID() };
-            for (int i = 0; i < extraIds.Count; i++)
+            s_TransformSetTargets.Add(go);
+            byte posMask = 7, rotMask = 7, scaleMask = 7;
+            if (pos < req.Length)
             {
-                var other = RequireGameObjectHandle(extraIds[i], "extraIds");
-                if (seenIds.Add(other.GetInstanceID()))
-                    targets.Add(other);
+                int extraCount = (int)ReadU32(req, ref pos);
+                if (extraCount > 0)
+                {
+                    s_TransformSetSeenIds.Add(go.GetInstanceID());
+                    for (int i = 0; i < extraCount; i++)
+                    {
+                        var other = RequireGameObjectHandle(ReadUtf8(req, ref pos), "extraIds");
+                        if (s_TransformSetSeenIds.Add(other.GetInstanceID()))
+                            s_TransformSetTargets.Add(other);
+                    }
+                }
+                posMask = ReadU8(req, ref pos);
+                rotMask = ReadU8(req, ref pos);
+                scaleMask = ReadU8(req, ref pos);
             }
+
+            Quaternion? rotation = null;
+            Quaternion? localRotation = null;
+            bool returnResult = false;
+            if (pos < req.Length)
+            {
+                rotation = ReadOptQuat(req, ref pos);
+                localRotation = ReadOptQuat(req, ref pos);
+                returnResult = ReadBool(req, ref pos);
+            }
+
+            var spec = new TransformSetSpec(
+                space: space,
+                position: position,
+                localPosition: localPosition,
+                rotation: rotation,
+                localRotation: localRotation,
+                eulerAngles: eulerAngles,
+                localEulerAngles: localEulerAngles,
+                localScale: localScale,
+                posMask: posMask,
+                rotMask: rotMask,
+                scaleMask: scaleMask,
+                undoGroupName: undoName);
+
+            TransformAuthoring.Apply(
+                s_TransformSetTargets,
+                in spec,
+                HasAnyExplicitUndoGroup,
+                ActiveExplicitUndoGroupName,
+                static (code, msg) => new GuiOpError(code, msg));
+
+            if (!returnResult)
+                return null;
         }
-
-        var spec = new TransformSetSpec(
-            space: space,
-            position: position,
-            localPosition: localPosition,
-            rotation: rotation,
-            localRotation: localRotation,
-            eulerAngles: eulerAngles,
-            localEulerAngles: localEulerAngles,
-            localScale: localScale,
-            posMask: posMask,
-            rotMask: rotMask,
-            scaleMask: scaleMask,
-            undoGroupName: undoName);
-
-        TransformAuthoring.Apply(
-            targets,
-            in spec,
-            HasAnyExplicitUndoGroup,
-            ActiveExplicitUndoGroupName,
-            static (code, msg) => new GuiOpError(code, msg));
-
-        if (!returnResult)
-            return null;
+        finally
+        {
+            s_TransformSetTargets.Clear();
+            s_TransformSetSeenIds.Clear();
+        }
 
         var primaryT = go.transform;
         return BinVal.Obj(new Dictionary<string, BinVal>

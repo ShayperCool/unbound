@@ -108,7 +108,7 @@ namespace Unbound.Editor
                 throw createError("invalid_argument", "At least one target GameObject is required.");
 
             string rawSpace = spec.Space;
-            string space = string.IsNullOrEmpty(rawSpace) ? "local" : rawSpace.ToLowerInvariant();
+            string space = rawSpace == null ? "local" : rawSpace.ToLowerInvariant();
             if (space != "local" && space != "world")
                 throw createError("invalid_argument", $"Parameter 'space' must be 'local' or 'world', got '{rawSpace}'.");
             bool localDefault = space == "local";

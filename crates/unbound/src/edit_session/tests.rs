@@ -2,7 +2,7 @@ use super::{
     gui_commands::encode_project_settings_get,
     gui_encode::{encode_native_gui_command, encode_transform_set_op, parse_mcp_transform_set},
     gui_parsers::convert_native_scene,
-    mcp::{ack_compile_completion, apply_mcp_tool_gui_revisions},
+    mcp::{ack_compile_completion, apply_mcp_tool_gui_revisions, resolve_compile_force},
     resolve_edit_frame_limit,
     session::{
         apply_atomic_play_state_transition, apply_prewarm_phase, claim_queued_mcp_command,
@@ -422,6 +422,20 @@ fn pending_change_accumulator_preserves_events_across_play_pause_mid_compile_err
         assert!(after_no_reload.compile);
         assert!(after_no_reload.force_reload);
 
+        // Explicit reload request must force reload when `scripts_compile(reload=true, force=false)`
+        // runs with unchanged sources, and must NOT be discarded if reloaded=false and errorCount=0.
+        let mut acc_req = PendingChangeAccumulator::new();
+        acc_req.record_requests(false, true);
+        assert!(resolve_compile_force(&acc_req, true, false));
+        assert!(!resolve_compile_force(&acc_req, false, false));
+        let snap_req = acc_req.snapshot();
+        // Simulated unchanged/no-reload completion (ack_reload = false) keeps reload_request pending.
+        ack_compile_completion(&mut acc_req, snap_req, false, false);
+        assert!(acc_req.has_pending_reload_request());
+        // Actual reload (ack_reload = true) clears it.
+        ack_compile_completion(&mut acc_req, snap_req, true, false);
+        assert!(acc_req.is_empty());
+
         // Play-mode compile that returns compiled-reload-deferred-playmode retains a reload request
         // for when Play exits.
         let snap_deferred = acc.snapshot();
@@ -604,6 +618,12 @@ fn mcp_transform_set_parses_and_encodes_same_binary_op_as_gui() {
     );
     assert_eq!(
         parse_mcp_transform_set(&json!({ "id": "go:1:5", "space": "screen" }))
+            .unwrap_err()
+            .0,
+        "invalid_argument"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "space": "" }))
             .unwrap_err()
             .0,
         "invalid_argument"

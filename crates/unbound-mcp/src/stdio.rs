@@ -153,12 +153,7 @@ impl StdioTransport {
     }
 
     /// Spawns the stdio transport loop over arbitrary buffered reader and writer streams.
-    pub fn spawn<R, W, F>(
-        mut reader: R,
-        mut writer: W,
-        router: Arc<Router>,
-        on_eof: F,
-    ) -> Result<Self>
+    pub fn spawn<R, W, F>(mut reader: R, writer: W, router: Arc<Router>, on_eof: F) -> Result<Self>
     where
         R: BufRead + Send + 'static,
         W: Write + Send + 'static,
@@ -166,6 +161,7 @@ impl StdioTransport {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let shared_writer = Arc::new(std::sync::Mutex::new(writer));
         let session_id = format!(
             "stdio-{}",
             NEXT_STDIO_SESSION_ID.fetch_add(1, Ordering::Relaxed)
@@ -175,6 +171,7 @@ impl StdioTransport {
             .name("unbound-mcp-stdio".to_string())
             .spawn(move || {
                 let mut line = String::new();
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !thread_stop.load(Ordering::Relaxed) {
                     line.clear();
                     let read_bytes = match reader.read_line(&mut line) {
@@ -207,20 +204,50 @@ impl StdioTransport {
                         trimmed.to_string()
                     };
 
-                    if let Some(response) = router.handle_message_for_session(&session_id, &payload)
-                    {
-                        if let Err(err) = writeln!(writer, "{response}") {
-                            tracing::debug!("MCP stdio write error: {err}");
-                            break;
+                    if is_potentially_blocking_stdio_payload(&payload) {
+                        // Dispatch blocking `tools/call` requests on worker threads so the stdin
+                        // reader stays responsive to `notifications/cancelled` and EOF while a
+                        // command is queued on the main thread.
+                        workers.retain(|h| !h.is_finished());
+                        let r = Arc::clone(&router);
+                        let w = Arc::clone(&shared_writer);
+                        let sid = session_id.clone();
+                        let shared_payload = Arc::new(payload);
+                        let worker_payload = Arc::clone(&shared_payload);
+                        match thread::Builder::new()
+                            .name("unbound-mcp-stdio-req".to_string())
+                            .spawn(move || {
+                                if let Some(response) =
+                                    r.handle_message_for_session(&sid, &worker_payload)
+                                {
+                                    let _ = write_stdio_response(&w, &response);
+                                }
+                            }) {
+                            Ok(worker) => workers.push(worker),
+                            Err(err) => {
+                                tracing::debug!("MCP stdio worker spawn error: {err}");
+                                if let Some(response) =
+                                    router.handle_message_for_session(&session_id, &shared_payload)
+                                {
+                                    if write_stdio_response(&shared_writer, &response).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        if let Err(err) = writer.flush() {
-                            tracing::debug!("MCP stdio flush error: {err}");
+                    } else if let Some(response) =
+                        router.handle_message_for_session(&session_id, &payload)
+                    {
+                        if write_stdio_response(&shared_writer, &response).is_err() {
                             break;
                         }
                     }
                 }
                 router.close_session(&session_id);
                 on_eof();
+                for worker in workers {
+                    let _ = worker.join();
+                }
             })?;
 
         Ok(Self {
@@ -244,6 +271,29 @@ impl Drop for StdioTransport {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+}
+
+fn write_stdio_response<W: Write>(
+    writer: &Arc<std::sync::Mutex<W>>,
+    response: &str,
+) -> io::Result<()> {
+    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(guard, "{response}")?;
+    guard.flush()
+}
+
+fn is_potentially_blocking_stdio_payload(payload: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    fn value_has_tools_call(v: &serde_json::Value) -> bool {
+        if let Some(arr) = v.as_array() {
+            arr.iter().any(value_has_tools_call)
+        } else {
+            v.get("method").and_then(|m| m.as_str()) == Some("tools/call")
+        }
+    }
+    value_has_tools_call(&val)
 }
 
 fn parse_content_length_header(line: &str) -> Option<usize> {
@@ -352,5 +402,164 @@ mod tests {
         let resp2: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(resp2["id"], 2);
         assert_eq!(resp2["result"], serde_json::json!({}));
+    }
+
+    struct ChannelBufReader {
+        rx: mpsc::Receiver<Vec<u8>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl ChannelBufReader {
+        fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+            Self {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            }
+        }
+    }
+
+    impl io::Read for ChannelBufReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl BufRead for ChannelBufReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(chunk) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(&[]),
+                }
+            }
+            Ok(&self.buf[self.pos..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.buf.len());
+        }
+    }
+
+    #[test]
+    fn stdio_transport_cancels_pending_command_on_cancel_notification_and_eof() {
+        use crate::{CommandState, SessionPhase};
+        use std::time::Duration;
+
+        // 1. Live `notifications/cancelled` arrives while a `tools/call` is pending.
+        {
+            let shared = Arc::new(SharedState::new());
+            shared.set_phase(SessionPhase::Edit);
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let router = Arc::new(Router::new(shared, cmd_tx));
+
+            let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+            let writer = SharedWriter::default();
+            let transport = StdioTransport::spawn(
+                ChannelBufReader::new(in_rx),
+                writer.clone(),
+                Arc::clone(&router),
+                || {},
+            )
+            .unwrap();
+
+            in_tx
+                .send(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"gameobject_create\",\"arguments\":{\"name\":\"StdioCancel\",\"timeoutMs\":30000}}}\n"
+                        .to_vec(),
+                )
+                .unwrap();
+
+            let cmd = cmd_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected pending command from stdio");
+            assert_eq!(cmd.state(), CommandState::Pending);
+
+            // Send notifications/cancelled while the consumer has NOT claimed `cmd` yet.
+            in_tx
+                .send(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":10,\"reason\":\"stdio user abort\"}}\n"
+                        .to_vec(),
+                )
+                .unwrap();
+
+            // Wait briefly for reader thread to process the notification and cancel `cmd`.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while cmd.state() == CommandState::Pending && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(cmd.state(), CommandState::Cancelled);
+            assert_eq!(cmd.try_claim(), Err(CommandState::Cancelled));
+
+            drop(in_tx);
+            transport.join();
+
+            let output = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+            let resp: Value = serde_json::from_str(output.trim()).unwrap();
+            assert_eq!(resp["id"], 10);
+            assert_eq!(resp["result"]["isError"], true);
+            let inner: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(inner["code"], "cancelled");
+        }
+
+        // 2. Stdin EOF immediately cancels any still-Pending command from that stdio session.
+        {
+            let shared = Arc::new(SharedState::new());
+            shared.set_phase(SessionPhase::Edit);
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let router = Arc::new(Router::new(shared, cmd_tx));
+
+            let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+            let writer = SharedWriter::default();
+            let eof_called = Arc::new(AtomicBool::new(false));
+            let eof_flag = Arc::clone(&eof_called);
+            let transport = StdioTransport::spawn(
+                ChannelBufReader::new(in_rx),
+                writer,
+                Arc::clone(&router),
+                move || {
+                    eof_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+
+            in_tx
+                .send(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"gameobject_create\",\"arguments\":{\"name\":\"StdioEof\",\"timeoutMs\":30000}}}\n"
+                        .to_vec(),
+                )
+                .unwrap();
+
+            let cmd = cmd_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected pending command from stdio");
+            assert_eq!(cmd.state(), CommandState::Pending);
+
+            // Close stdin (EOF) while `cmd` is still Pending -> must cancel immediately without waiting 30s!
+            drop(in_tx);
+            transport.join();
+
+            assert!(eof_called.load(Ordering::SeqCst));
+            assert_eq!(cmd.state(), CommandState::Cancelled);
+            assert_eq!(cmd.try_claim(), Err(CommandState::Cancelled));
+        }
     }
 }

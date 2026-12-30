@@ -4,13 +4,11 @@ use super::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{
-    sync::mpsc::SyncSender,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use unbound_editor_ui::EditorBridge;
 use unbound_mcp::{
-    CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, SessionPhase, ToolOutput,
+    CommandReply, CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, SessionPhase,
+    ToolOutput,
 };
 use unbound_runtime::editor_gui_ffi::NativeOpResponse;
 
@@ -149,7 +147,7 @@ impl EditSession {
         }
     }
 
-    fn start_wait_for(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+    fn start_wait_for(&mut self, args: Value, reply: CommandReply) {
         let Some(kind) = args
             .get("kind")
             .and_then(|v| v.as_str())
@@ -262,7 +260,7 @@ impl EditSession {
         }
     }
 
-    fn handle_input_mouse(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+    fn handle_input_mouse(&mut self, args: Value, reply: CommandReply) {
         let Some(action) = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -376,7 +374,7 @@ impl EditSession {
         });
     }
 
-    fn handle_input_key(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+    fn handle_input_key(&mut self, args: Value, reply: CommandReply) {
         let Some(action) = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -446,7 +444,7 @@ impl EditSession {
         });
     }
 
-    fn handle_input_text(&mut self, args: Value, reply: SyncSender<ToolOutput>) {
+    fn handle_input_text(&mut self, args: Value, reply: CommandReply) {
         let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
             let _ = reply
                 .send(self.error_out("invalid_argument", "input_text requires string 'text'."));
@@ -477,20 +475,26 @@ impl EditSession {
         self.game
             .ingest_pending_changes(self.watch, &mut self.pending_changes);
         let compile_snapshot = self.pending_changes.snapshot();
+        let effective_force = resolve_compile_force(&self.pending_changes, reload, force);
 
-        let result = self.game.edit_compile_and_reload(reload, force);
+        let result = self.game.edit_compile_and_reload(reload, effective_force);
         match result {
             Ok(val) => {
+                let error_count =
+                    val.get("errorCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let reloaded = val
+                    .get("reloaded")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let reload_deferred_playmode = val.get("status").and_then(|v| v.as_str())
                     == Some("compiled-reload-deferred-playmode");
+                let ack_reload = reload && (reloaded || error_count > 0);
                 ack_compile_completion(
                     &mut self.pending_changes,
                     compile_snapshot,
-                    reload,
+                    ack_reload,
                     reload_deferred_playmode,
                 );
-                let error_count =
-                    val.get("errorCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let warning_count = val
                     .get("warningCount")
                     .and_then(|v| v.as_u64())
@@ -622,6 +626,22 @@ impl EditSession {
             details: None,
         }
     }
+}
+
+/// Resolves whether compilation/reload must force a domain reload even when `force` was `false`.
+///
+/// When a script previously requested `EditorUtility.RequestScriptReload()` or
+/// `CompilationPipeline.RequestScriptCompilation()` and the caller asks for `reload = true`,
+/// forcing prevents an `"unchanged"` no-op from skipping or discarding the pending reload.
+pub(super) fn resolve_compile_force(
+    pending_changes: &unbound_runtime::watch::PendingChangeAccumulator,
+    reload: bool,
+    force: bool,
+) -> bool {
+    force
+        || (reload
+            && (pending_changes.has_pending_reload_request()
+                || pending_changes.has_pending_compile_request()))
 }
 
 /// Acknowledges only up to the pre-compile generation snapshot `compile_snapshot`.
