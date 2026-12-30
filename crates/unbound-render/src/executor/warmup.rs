@@ -186,7 +186,9 @@ impl UnityRenderer {
                             packed: target.packed_formats(),
                             color_unorm8: false,
                         };
-                        if !self.shaders.compiled.has_pipeline(id, &pk) {
+                        if !self.shaders.compiled.has_pipeline(id, &pk)
+                            && !needed_keys.contains(&pk)
+                        {
                             needed_keys.push(pk);
                         }
                     }

@@ -1005,6 +1005,22 @@ struct AudioPrefetchState {
 /// `import_texture` (at which point it is removed and moved straight to the GPU backend).
 type PrefetchedTexture = (u32, u32, ImportedTextureInfo, owned::Texture);
 
+/// Mutex-guarded texture prefetch map + exact byte accounting so inserts, takes, and clears
+/// never suffer TOCTOU drift against `STARTUP_PREFETCH_MAX_BYTES`.
+#[derive(Default)]
+struct PrefetchedTextureCache {
+    entries: HashMap<String, (u64, PrefetchedTexture)>,
+    bytes: usize,
+}
+
+/// Mutex-guarded `.udoc` prefetch map + exact byte accounting so inserts, takes, and clears
+/// never suffer TOCTOU drift against `STANDALONE_PREFETCH_DOCS_MAX_BYTES`.
+#[derive(Default)]
+struct PrefetchedDocCache {
+    entries: HashMap<String, (u64, Vec<u8>)>,
+    bytes: usize,
+}
+
 /// Upper bound on total decoded texture bytes held in `StandalonePack`'s prefetch handoff cache.
 const STARTUP_PREFETCH_MAX_BYTES: usize = 192 * 1024 * 1024;
 /// Upper bound on total decoded `.udoc` bytes held in `StandalonePack`'s scene prefetch cache.
@@ -1028,9 +1044,9 @@ pub struct StandalonePack {
     texture_dimensions: Mutex<HashMap<String, (u32, u32)>>,
     audio_guids_by_handle: Mutex<HashMap<u64, String>>,
     audio_prefetch_state: Arc<Mutex<AudioPrefetchState>>,
-    prefetched_textures: Mutex<HashMap<String, (u64, PrefetchedTexture)>>,
+    prefetched_textures: Mutex<PrefetchedTextureCache>,
     prefetch_bytes: AtomicUsize,
-    prefetched_docs: Mutex<HashMap<String, (u64, Vec<u8>)>>,
+    prefetched_docs: Mutex<PrefetchedDocCache>,
     prefetch_doc_bytes: AtomicUsize,
     prefetch_gen: AtomicU64,
     prefetch_cancel_gen: AtomicU64,
@@ -1092,9 +1108,9 @@ impl StandalonePack {
             texture_dimensions: Mutex::new(HashMap::new()),
             audio_guids_by_handle: Mutex::new(HashMap::new()),
             audio_prefetch_state: Arc::new(Mutex::new(AudioPrefetchState::default())),
-            prefetched_textures: Mutex::new(HashMap::new()),
+            prefetched_textures: Mutex::new(PrefetchedTextureCache::default()),
             prefetch_bytes: AtomicUsize::new(0),
-            prefetched_docs: Mutex::new(HashMap::new()),
+            prefetched_docs: Mutex::new(PrefetchedDocCache::default()),
             prefetch_doc_bytes: AtomicUsize::new(0),
             prefetch_gen: AtomicU64::new(0),
             prefetch_cancel_gen: AtomicU64::new(0),
@@ -1145,7 +1161,6 @@ impl StandalonePack {
     /// spinning HDDs avoid seek thrashing while CPU cores decode textures in parallel.
     pub fn start_startup_prefetch(self: &Arc<Self>) {
         self.prefetch_cancel.store(false, Ordering::Release);
-        self.prefetch_bytes.store(0, Ordering::Release);
         let pack = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("unbound-pack-prefetch".into())
@@ -1154,15 +1169,37 @@ impl StandalonePack {
             });
     }
 
-    /// Cancels any in-flight startup prefetch and drops unconsumed decoded textures so zero
-    /// prefetch memory is retained into steady-state gameplay.
+    /// Cancels any in-flight startup prefetch (`generation == 0`) and drops unconsumed startup
+    /// decoded textures while preserving active scene-prefetch (`generation > 0`) entries.
     pub fn clear_startup_prefetch(&self) {
         self.prefetch_cancel.store(true, Ordering::Release);
-        if let Ok(mut map) = self.prefetched_textures.lock() {
-            map.clear();
-            map.shrink_to_fit();
+        if let Ok(mut cache) = self.prefetched_textures.lock() {
+            cache.entries.retain(|_, (g, _)| *g > 0);
+            cache.bytes = cache.entries.values().map(|(_, t)| t.3.data.len()).sum();
+            if cache.entries.is_empty() {
+                cache.entries.shrink_to_fit();
+            }
+            self.prefetch_bytes.store(cache.bytes, Ordering::Release);
         }
-        self.prefetch_bytes.store(0, Ordering::Release);
+    }
+
+    /// Cancels and clears all startup and scene prefetch caches on player shutdown.
+    pub fn clear_all_prefetch(&self) {
+        self.prefetch_cancel.store(true, Ordering::Release);
+        let cur = self.prefetch_gen.load(Ordering::Acquire);
+        self.prefetch_cancel_gen.fetch_max(cur, Ordering::AcqRel);
+        if let Ok(mut cache) = self.prefetched_textures.lock() {
+            cache.entries.clear();
+            cache.entries.shrink_to_fit();
+            cache.bytes = 0;
+            self.prefetch_bytes.store(0, Ordering::Release);
+        }
+        if let Ok(mut cache) = self.prefetched_docs.lock() {
+            cache.entries.clear();
+            cache.entries.shrink_to_fit();
+            cache.bytes = 0;
+            self.prefetch_doc_bytes.store(0, Ordering::Release);
+        }
     }
 
     fn run_startup_prefetch_worker(self: &Arc<Self>) {
@@ -1235,37 +1272,30 @@ impl StandalonePack {
                         let (width, height, info, owned_tex) =
                             build_owned_texture_from_utex(&utex, asset.texture.as_ref());
                         let tex_bytes = owned_tex.data.len();
-                        let prev = pack_clone
-                            .prefetch_bytes
-                            .fetch_add(tex_bytes, Ordering::AcqRel);
-                        if prev.saturating_add(tex_bytes) > STARTUP_PREFETCH_MAX_BYTES
-                            || pack_clone.prefetch_cancel.load(Ordering::Acquire)
-                        {
-                            let _ = pack_clone.prefetch_bytes.try_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                                |cur| Some(cur.saturating_sub(tex_bytes)),
-                            );
-                            continue;
-                        }
                         let key = asset.guid.to_ascii_lowercase();
-                        if let Ok(mut map) = pack_clone.prefetched_textures.lock() {
+                        if let Ok(mut cache) = pack_clone.prefetched_textures.lock() {
                             if pack_clone.prefetch_cancel.load(Ordering::Acquire) {
-                                let _ = pack_clone.prefetch_bytes.try_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(tex_bytes)),
-                                );
-                            } else if let Some((_, replaced)) =
-                                map.insert(key, (0, (width, height, info, owned_tex)))
-                            {
-                                let replaced_bytes = replaced.3.data.len();
-                                let _ = pack_clone.prefetch_bytes.try_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(replaced_bytes)),
-                                );
+                                continue;
                             }
+                            let existing_bytes = cache
+                                .entries
+                                .get(&key)
+                                .map(|(_, t)| t.3.data.len())
+                                .unwrap_or(0);
+                            let projected = cache
+                                .bytes
+                                .saturating_sub(existing_bytes)
+                                .saturating_add(tex_bytes);
+                            if projected > STARTUP_PREFETCH_MAX_BYTES {
+                                continue;
+                            }
+                            cache
+                                .entries
+                                .insert(key, (0, (width, height, info, owned_tex)));
+                            cache.bytes = projected;
+                            pack_clone
+                                .prefetch_bytes
+                                .store(cache.bytes, Ordering::Release);
                         }
                     }
                 })
@@ -1362,14 +1392,11 @@ impl StandalonePack {
     }
 
     fn take_prefetched_doc(&self, pack_path: &str) -> Option<Vec<u8>> {
-        let mut map = self.prefetched_docs.lock().ok()?;
-        let (_, bytes) = map.remove(pack_path)?;
-        let len = bytes.len();
-        let _ = self
-            .prefetch_doc_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(len))
-            });
+        let mut cache = self.prefetched_docs.lock().ok()?;
+        let (_, bytes) = cache.entries.remove(pack_path)?;
+        cache.bytes = cache.bytes.saturating_sub(bytes.len());
+        self.prefetch_doc_bytes
+            .store(cache.bytes, Ordering::Release);
         Some(bytes)
     }
 
@@ -1380,32 +1407,23 @@ impl StandalonePack {
         {
             return;
         }
-        let prev = self.prefetch_doc_bytes.fetch_add(len, Ordering::AcqRel);
-        if prev.saturating_add(len) > STANDALONE_PREFETCH_DOCS_MAX_BYTES
-            || self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
-        {
-            let _ =
-                self.prefetch_doc_bytes
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_sub(len))
-                    });
-            return;
-        }
-        if let Ok(mut map) = self.prefetched_docs.lock() {
+        if let Ok(mut cache) = self.prefetched_docs.lock() {
             if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
-                let _ = self.prefetch_doc_bytes.try_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |cur| Some(cur.saturating_sub(len)),
-                );
-            } else if let Some((_, old)) = map.insert(pack_path, (generation, bytes)) {
-                let old_len = old.len();
-                let _ = self.prefetch_doc_bytes.try_update(
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                    |cur| Some(cur.saturating_sub(old_len)),
-                );
+                return;
             }
+            let existing_len = cache
+                .entries
+                .get(&pack_path)
+                .map(|(_, b)| b.len())
+                .unwrap_or(0);
+            let projected = cache.bytes.saturating_sub(existing_len).saturating_add(len);
+            if projected > STANDALONE_PREFETCH_DOCS_MAX_BYTES {
+                return;
+            }
+            cache.entries.insert(pack_path, (generation, bytes));
+            cache.bytes = projected;
+            self.prefetch_doc_bytes
+                .store(cache.bytes, Ordering::Release);
         }
     }
 
@@ -1423,7 +1441,7 @@ impl StandalonePack {
             .prefetched_textures
             .lock()
             .ok()
-            .is_some_and(|map| map.contains_key(&key))
+            .is_some_and(|cache| cache.entries.contains_key(&key))
         {
             return;
         }
@@ -1443,34 +1461,32 @@ impl StandalonePack {
         let (width, height, info, owned_tex) =
             build_owned_texture_from_utex(&utex, asset.texture.as_ref());
         let tex_bytes = owned_tex.data.len();
-        let prev = self.prefetch_bytes.fetch_add(tex_bytes, Ordering::AcqRel);
-        if prev.saturating_add(tex_bytes) > STARTUP_PREFETCH_MAX_BYTES
+        if tex_bytes > STARTUP_PREFETCH_MAX_BYTES
             || self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation
         {
-            let _ = self
-                .prefetch_bytes
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(tex_bytes))
-                });
             return;
         }
-        if let Ok(mut map) = self.prefetched_textures.lock() {
+        if let Ok(mut cache) = self.prefetched_textures.lock() {
             if self.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
-                let _ =
-                    self.prefetch_bytes
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_sub(tex_bytes))
-                        });
-            } else if let Some((_, replaced)) =
-                map.insert(key, (generation, (width, height, info, owned_tex)))
-            {
-                let replaced_bytes = replaced.3.data.len();
-                let _ =
-                    self.prefetch_bytes
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            Some(cur.saturating_sub(replaced_bytes))
-                        });
+                return;
             }
+            let existing_bytes = cache
+                .entries
+                .get(&key)
+                .map(|(_, t)| t.3.data.len())
+                .unwrap_or(0);
+            let projected = cache
+                .bytes
+                .saturating_sub(existing_bytes)
+                .saturating_add(tex_bytes);
+            if projected > STARTUP_PREFETCH_MAX_BYTES {
+                return;
+            }
+            cache
+                .entries
+                .insert(key, (generation, (width, height, info, owned_tex)));
+            cache.bytes = projected;
+            self.prefetch_bytes.store(cache.bytes, Ordering::Release);
         }
     }
 
@@ -1531,7 +1547,7 @@ impl StandalonePack {
                     if p.prefetched_docs
                         .lock()
                         .ok()
-                        .is_some_and(|m| m.contains_key(&asset.pack_path))
+                        .is_some_and(|c| c.entries.contains_key(&asset.pack_path))
                     {
                         return;
                     }
@@ -1545,7 +1561,9 @@ impl StandalonePack {
                     if p.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
                         return;
                     }
-                    if let Ok(guids) = unbound_scene::extract_uyb_guids(&decoded) {
+                    let guids = unbound_scene::extract_uyb_guids(&decoded).ok();
+                    p.insert_prefetched_doc(generation, asset.pack_path.clone(), decoded);
+                    if let Some(guids) = guids {
                         for g in guids {
                             if p.prefetch_cancel_gen.load(Ordering::Acquire) >= generation {
                                 break;
@@ -1558,7 +1576,6 @@ impl StandalonePack {
                             }
                         }
                     }
-                    p.insert_prefetched_doc(generation, asset.pack_path.clone(), decoded);
                 });
             }
         });
@@ -1680,28 +1697,32 @@ impl StandalonePack {
         if r.generation == 0 {
             let cur = self.prefetch_gen.load(Ordering::Acquire);
             self.prefetch_cancel_gen.fetch_max(cur, Ordering::AcqRel);
-            if let Ok(mut map) = self.prefetched_textures.lock() {
-                map.retain(|_, (g, _)| *g == 0);
-                let remaining: usize = map.values().map(|(_, t)| t.3.data.len()).sum();
-                self.prefetch_bytes.store(remaining, Ordering::Release);
+            if let Ok(mut cache) = self.prefetched_textures.lock() {
+                cache.entries.retain(|_, (g, _)| *g == 0);
+                cache.bytes = cache.entries.values().map(|(_, t)| t.3.data.len()).sum();
+                self.prefetch_bytes.store(cache.bytes, Ordering::Release);
             }
-            if let Ok(mut map) = self.prefetched_docs.lock() {
-                map.clear();
-                map.shrink_to_fit();
+            if let Ok(mut cache) = self.prefetched_docs.lock() {
+                cache.entries.clear();
+                cache.entries.shrink_to_fit();
+                cache.bytes = 0;
+                self.prefetch_doc_bytes.store(0, Ordering::Release);
             }
-            self.prefetch_doc_bytes.store(0, Ordering::Release);
         } else {
             self.prefetch_cancel_gen
                 .fetch_max(r.generation, Ordering::AcqRel);
-            if let Ok(mut map) = self.prefetched_textures.lock() {
-                map.retain(|_, (g, _)| *g == 0 || *g > r.generation);
-                let remaining: usize = map.values().map(|(_, t)| t.3.data.len()).sum();
-                self.prefetch_bytes.store(remaining, Ordering::Release);
+            if let Ok(mut cache) = self.prefetched_textures.lock() {
+                cache
+                    .entries
+                    .retain(|_, (g, _)| *g == 0 || *g > r.generation);
+                cache.bytes = cache.entries.values().map(|(_, t)| t.3.data.len()).sum();
+                self.prefetch_bytes.store(cache.bytes, Ordering::Release);
             }
-            if let Ok(mut map) = self.prefetched_docs.lock() {
-                map.retain(|_, (g, _)| *g > r.generation);
-                let remaining: usize = map.values().map(|(_, b)| b.len()).sum();
-                self.prefetch_doc_bytes.store(remaining, Ordering::Release);
+            if let Ok(mut cache) = self.prefetched_docs.lock() {
+                cache.entries.retain(|_, (g, _)| *g > r.generation);
+                cache.bytes = cache.entries.values().map(|(_, b)| b.len()).sum();
+                self.prefetch_doc_bytes
+                    .store(cache.bytes, Ordering::Release);
             }
         }
         Ok("true".to_string())
@@ -1821,19 +1842,13 @@ impl StandalonePack {
         backend: &dyn RenderBackend,
     ) -> Result<ImportedTextureInfo> {
         let lower = guid.to_ascii_lowercase();
-        let prefetched = self
-            .prefetched_textures
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&lower))
-            .map(|(_, entry)| entry);
+        let prefetched = self.prefetched_textures.lock().ok().and_then(|mut cache| {
+            let (_, entry) = cache.entries.remove(&lower)?;
+            cache.bytes = cache.bytes.saturating_sub(entry.3.data.len());
+            self.prefetch_bytes.store(cache.bytes, Ordering::Release);
+            Some(entry)
+        });
         if let Some((width, height, info, owned_tex)) = prefetched {
-            let len = owned_tex.data.len();
-            let _ = self
-                .prefetch_bytes
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(len))
-                });
             if let Ok(mut dims) = self.texture_dimensions.lock() {
                 dims.insert(lower, (width, height));
             }
@@ -3068,7 +3083,7 @@ impl StandaloneGame {
     }
 
     pub fn shutdown(&mut self) {
-        self.pack.clear_startup_prefetch();
+        self.pack.clear_all_prefetch();
         if !self.stopped {
             self.stopped = true;
             unsafe { (self.shutdown)() };
@@ -3737,7 +3752,7 @@ mod tests {
 
         let pack = Arc::new(StandalonePack::open(&dir, None).unwrap());
         pack.run_startup_prefetch_worker();
-        assert_eq!(pack.prefetched_textures.lock().unwrap().len(), 2);
+        assert_eq!(pack.prefetched_textures.lock().unwrap().entries.len(), 2);
 
         let backend = crate::render_protocol::NullBackend;
         let info = pack
@@ -3745,10 +3760,11 @@ mod tests {
             .expect("import prefetched texture");
         assert_eq!((info.width, info.height), (2, 2));
         // Consumed texture is removed immediately; only unused `b` remains until cleared.
-        assert_eq!(pack.prefetched_textures.lock().unwrap().len(), 1);
+        assert_eq!(pack.prefetched_textures.lock().unwrap().entries.len(), 1);
 
         pack.clear_startup_prefetch();
-        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
+        assert!(pack.prefetched_textures.lock().unwrap().entries.is_empty());
+        assert_eq!(pack.prefetched_textures.lock().unwrap().bytes, 0);
         assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
 
         // Control: importing `b` after clear falls back cleanly to reading from disk.
@@ -4295,6 +4311,7 @@ mod tests {
                 .prefetched_textures
                 .lock()
                 .unwrap()
+                .entries
                 .contains_key(tex_guid)
             {
                 warmed = true;
@@ -4305,6 +4322,27 @@ mod tests {
         assert!(
             warmed,
             "standalone scene-prefetch must warm referenced texture"
+        );
+        // Control: frame-2 `clear_startup_prefetch()` must preserve active `generation > 0`
+        // scene-prefetch textures and keep exact byte accounting.
+        let bytes_before_startup_clear = pack.prefetched_textures.lock().unwrap().bytes;
+        assert!(bytes_before_startup_clear > 0);
+        pack.clear_startup_prefetch();
+        assert!(
+            pack.prefetched_textures
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(tex_guid),
+            "clear_startup_prefetch must not evict generation > 0 scene prefetch entries"
+        );
+        assert_eq!(
+            pack.prefetched_textures.lock().unwrap().bytes,
+            bytes_before_startup_clear
+        );
+        assert_eq!(
+            pack.prefetch_bytes.load(Ordering::Acquire),
+            bytes_before_startup_clear
         );
 
         // load_documents consumes the cached scene .udoc and decrements prefetch_doc_bytes.
@@ -4319,7 +4357,8 @@ mod tests {
                 .unwrap(),
             "true"
         );
-        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
+        assert!(pack.prefetched_textures.lock().unwrap().entries.is_empty());
+        assert_eq!(pack.prefetched_textures.lock().unwrap().bytes, 0);
         assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
 
         let resp2 = pack
@@ -4336,6 +4375,7 @@ mod tests {
                 .prefetched_textures
                 .lock()
                 .unwrap()
+                .entries
                 .contains_key(tex_guid)
             {
                 break;
@@ -4346,12 +4386,15 @@ mod tests {
             pack.prefetched_textures
                 .lock()
                 .unwrap()
+                .entries
                 .contains_key(tex_guid)
         );
 
         assert_eq!(pack.rpc_scene_prefetch_clear("{}").unwrap(), "true");
-        assert!(pack.prefetched_textures.lock().unwrap().is_empty());
-        assert!(pack.prefetched_docs.lock().unwrap().is_empty());
+        assert!(pack.prefetched_textures.lock().unwrap().entries.is_empty());
+        assert!(pack.prefetched_docs.lock().unwrap().entries.is_empty());
+        assert_eq!(pack.prefetched_textures.lock().unwrap().bytes, 0);
+        assert_eq!(pack.prefetched_docs.lock().unwrap().bytes, 0);
         assert_eq!(pack.prefetch_bytes.load(Ordering::Acquire), 0);
         assert_eq!(pack.prefetch_doc_bytes.load(Ordering::Acquire), 0);
 

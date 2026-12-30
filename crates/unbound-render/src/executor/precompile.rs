@@ -1748,7 +1748,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             },
         ));
 
-        // 1) Guard: when worker_gpu_create_allowed is false (OpenGL Core), precompile_batch is a no-op.
+        // 1) Guard: when worker_gpu_create_allowed is false (OpenGL Core / GLES),
+        //    compute dispatches are skipped (requiring GL context) and single-job batches
+        //    fall below the parallel fan-out threshold.
         let mut guard_batch = CommandBatch::new();
         let empty_targets = guard_batch.push_targets(&[]);
         let empty_props = guard_batch.push_properties(std::iter::empty());
@@ -1804,7 +1806,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
                 .compiled
                 .prepared_counts("Test/PrecompilePso"),
             (0, 0),
-            "worker_gpu_create_allowed == false must not precompile graphics variants"
+            "single remaining graphics draw below parallel threshold must not precompile"
         );
 
         // 2) Async shader compilation enabled: skips async-eligible screen draws (pass -1),

@@ -394,7 +394,10 @@ namespace Unbound.Runtime
         internal static void ExitPrefetchScope(ulong generation)
         {
             if (s_PrefetchDepth > 0) s_PrefetchDepth--;
-            if (generation != 0 && Native.IsReady) Native.ClearScenePrefetch(generation);
+            if (generation != 0 && (Native.IsReady || Native.CallOverride != null))
+            {
+                Native.ClearScenePrefetch(generation);
+            }
         }
 
         /// <summary>When the file of <paramref name="asset"/> is still being read (an asset that

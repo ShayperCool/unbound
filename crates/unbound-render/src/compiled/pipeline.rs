@@ -1431,11 +1431,13 @@ impl CompiledPrograms {
         match result {
             Ok((gpu, failed_psos)) => {
                 let id = self.merge_or_install_program_gpu(key, gpu);
-                if from_bundle && let Some(pk) = pruned_key {
-                    self.variant_cache.insert(pk, id);
-                }
-                for alias in extra_aliases {
-                    self.variant_cache.insert(alias, id);
+                if from_bundle {
+                    if let Some(pk) = pruned_key {
+                        self.variant_cache.insert(pk, id);
+                    }
+                    for alias in extra_aliases {
+                        self.variant_cache.insert(alias, id);
+                    }
                 }
                 for (pk, reason) in failed_psos {
                     self.failed_pipelines.entry((id, pk)).or_insert(reason);
@@ -1453,8 +1455,10 @@ impl CompiledPrograms {
                     );
                     self.failed.insert(key);
                 }
-                for alias in extra_aliases {
-                    self.failed.insert(alias);
+                if from_bundle {
+                    for alias in extra_aliases {
+                        self.failed.insert(alias);
+                    }
                 }
             }
         }
@@ -1868,5 +1872,72 @@ mod strip_wgsl_tests {
         } else {
             assert_eq!(stripped_rt.fragment.capacity(), 0);
         }
+    }
+
+    #[test]
+    fn install_precompiled_variant_only_aliases_extra_keys_when_from_bundle() {
+        let mut programs = CompiledPrograms::new(None);
+        let key_a = crate::async_shader::VariantKey {
+            program_hash: [1; 16],
+            keywords: vec!["KW_A".into()],
+            linear: false,
+            uav_formats: Vec::new(),
+        };
+        let key_b = crate::async_shader::VariantKey {
+            program_hash: [1; 16],
+            keywords: vec!["KW_B".into()],
+            linear: false,
+            uav_formats: Vec::new(),
+        };
+        let pruned = crate::async_shader::VariantKey {
+            program_hash: [1; 16],
+            keywords: Vec::new(),
+            linear: false,
+            uav_formats: Vec::new(),
+        };
+
+        // Control 1: `from_bundle == false` (runtime-compile fallback on raw keywords) must NOT
+        // mark `extra_aliases` as failed.
+        programs.install_precompiled_variant(
+            key_a.clone(),
+            Some(pruned.clone()),
+            vec![key_b.clone()],
+            false,
+            "Test/AliasGuard",
+            Err("runtime compile failed for KW_A".into()),
+        );
+        assert!(programs.failed.contains(&key_a));
+        assert!(
+            !programs.failed.contains(&key_b),
+            "extra_aliases must not be marked failed when from_bundle == false"
+        );
+
+        // Control 2: `from_bundle == true` (both raw keys mapped to the same pruned bundle entry)
+        // MUST alias `extra_aliases` so redundant lookups are avoided.
+        let key_c = crate::async_shader::VariantKey {
+            program_hash: [2; 16],
+            keywords: vec!["KW_C".into()],
+            linear: false,
+            uav_formats: Vec::new(),
+        };
+        let key_d = crate::async_shader::VariantKey {
+            program_hash: [2; 16],
+            keywords: vec!["KW_D".into()],
+            linear: false,
+            uav_formats: Vec::new(),
+        };
+        programs.install_precompiled_variant(
+            key_c.clone(),
+            Some(pruned),
+            vec![key_d.clone()],
+            true,
+            "Test/AliasGuard",
+            Err("bundle entry invalid".into()),
+        );
+        assert!(programs.failed.contains(&key_c));
+        assert!(
+            programs.failed.contains(&key_d),
+            "extra_aliases must be marked failed when from_bundle == true"
+        );
     }
 }

@@ -1375,6 +1375,7 @@ impl Drop for UnityRenderer {
         self.resources.readback_hub.clear();
         #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::metal_pso_cache::flush_device(&self.gpu.device);
+        crate::gles_program_cache::flush_device(&self.gpu.device);
         if let Some(cache) = self.gpu.pipeline_cache.as_ref() {
             cache.flush_and_log();
         }

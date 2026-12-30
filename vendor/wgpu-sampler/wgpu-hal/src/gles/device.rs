@@ -13,9 +13,9 @@ use arrayvec::ArrayVec;
 use glow::HasContext;
 use naga::FastHashMap;
 
-use super::{MaybeMutex, PrivateCapabilities, conv, lock};
-use crate::TlasInstance;
+use super::{conv, lock, MaybeMutex, PrivateCapabilities};
 use crate::auxil::map_naga_stage;
+use crate::TlasInstance;
 
 type ShaderStage<'a> = (
     naga::ShaderStage,
@@ -887,7 +887,13 @@ impl super::Device {
                 crate::PipelineError::Linkage(err_stage, alloc::format!("entry point: {e}"))
             })?;
             unsafe {
-                specialize_shader(id, entry_c.as_ptr(), 0, ptr::null(), ptr::null());
+                specialize_shader(
+                    id,
+                    entry_c.as_ptr(),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                );
             }
             let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
             let msg = unsafe { gl.get_shader_info_log(raw) };
@@ -1642,26 +1648,10 @@ impl crate::Device for super::Device {
                 if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
                     unsafe {
                         gl.bind_texture(view_target, Some(view));
-                        gl.tex_parameter_i32(
-                            view_target,
-                            glow::TEXTURE_SWIZZLE_R,
-                            glow::ZERO as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            view_target,
-                            glow::TEXTURE_SWIZZLE_G,
-                            glow::ZERO as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            view_target,
-                            glow::TEXTURE_SWIZZLE_B,
-                            glow::ZERO as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            view_target,
-                            glow::TEXTURE_SWIZZLE_A,
-                            glow::RED as i32,
-                        );
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_R, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_G, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_B, glow::ZERO as i32);
+                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
                         gl.bind_texture(view_target, None);
                     }
                 }
@@ -1976,10 +1966,8 @@ impl crate::Device for super::Device {
                 } => {
                     let view = desc.textures[entry.resource_index as usize].view;
                     if view.array_layers.start != 0 {
-                        log::error!(
-                            "Unable to create a sampled texture binding for non-zero array layer.\n{}",
-                            "This is an implementation problem of wgpu-hal/gles backend."
-                        )
+                        log::error!("Unable to create a sampled texture binding for non-zero array layer.\n{}",
+                            "This is an implementation problem of wgpu-hal/gles backend.")
                     }
                     let (raw, target) = view.inner.as_native();
 

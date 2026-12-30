@@ -148,12 +148,15 @@ enum WriterMsg {
     Flush(mpsc::SyncSender<()>),
 }
 
+/// Process-global monotonic sequence for atomic temp filenames so multiple `wgpu::Device`s in the
+/// same process sharing a cache directory never collide on `.tmp.<pid>.<seq>`.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct WriterState {
     dir: PathBuf,
     approx_bytes: u64,
     max_bytes: u64,
     prune_target: u64,
-    tmp_seq: AtomicU64,
 }
 
 impl WriterState {
@@ -170,7 +173,7 @@ impl WriterState {
         }
         let encoded = encode_entry(key, binary.format, &binary.buffer);
         let dst = self.entry_path(key);
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self.dir.join(format!(
             "{}.tmp.{}.{seq}",
             key_to_hex(key),
@@ -195,9 +198,26 @@ impl WriterState {
         };
         let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         let mut total = 0u64;
+        let now = SystemTime::now();
         for entry in read_dir.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("ugpb") {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.contains(".tmp.") {
+                        if let Ok(meta) = entry.metadata() {
+                            if let Ok(age) = meta
+                                .modified()
+                                .ok()
+                                .and_then(|m| now.duration_since(m).ok())
+                                .ok_or(())
+                            {
+                                if age.as_secs() >= 60 {
+                                    let _ = fs::remove_file(&path);
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -229,6 +249,7 @@ impl WriterState {
 pub(super) struct ProgramBinaryCache {
     dir: PathBuf,
     tx: Mutex<Option<mpsc::SyncSender<WriterMsg>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ProgramBinaryCache {
@@ -249,7 +270,6 @@ impl ProgramBinaryCache {
                     approx_bytes: initial_bytes,
                     max_bytes,
                     prune_target,
-                    tmp_seq: AtomicU64::new(0),
                 };
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -260,10 +280,14 @@ impl ProgramBinaryCache {
                     }
                 }
             });
-        let sender = if spawned.is_ok() { Some(tx) } else { None };
+        let (sender, worker) = match spawned {
+            Ok(handle) => (Some(tx), Some(handle)),
+            Err(_) => (None, None),
+        };
         Arc::new(Self {
             dir,
             tx: Mutex::new(sender),
+            worker: Mutex::new(worker),
         })
     }
 
@@ -299,11 +323,22 @@ impl ProgramBinaryCache {
     }
 
     pub(super) fn flush(&self) {
-        if let Some(tx) = self.tx.lock().as_ref() {
+        let tx = self.tx.lock().clone();
+        if let Some(tx) = tx {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
             if tx.send(WriterMsg::Flush(done_tx)).is_ok() {
                 let _ = done_rx.recv();
             }
+        }
+    }
+}
+
+impl Drop for ProgramBinaryCache {
+    fn drop(&mut self) {
+        // Drop the sender so the writer thread drains queued entries and exits cleanly.
+        self.tx.lock().take();
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
         }
     }
 }

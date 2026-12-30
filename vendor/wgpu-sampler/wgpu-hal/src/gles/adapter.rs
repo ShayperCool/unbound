@@ -580,9 +580,7 @@ impl super::Adapter {
                 // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
                 let new = (unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_SHADER_STORAGE_BLOCKS) }
                     as u32);
-                log::debug!(
-                    "Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}"
-                );
+                log::debug!("Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}");
                 new
             } else {
                 value
@@ -989,8 +987,7 @@ impl super::Adapter {
         #[cfg(not(any(windows, webgl)))]
         let (shader_binary, specialize_shader, patch_parameter_i) = {
             let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
-                || (full_ver.is_some_and(|v| v >= (4, 1))
-                    && extensions.contains("GL_ARB_gl_spirv"));
+                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
             let shader_binary = has_spirv
                 .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
                 .flatten()
@@ -1015,11 +1012,7 @@ impl super::Adapter {
             let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
                 || extensions.contains("GL_ARB_tessellation_shader");
             let patch_parameter_i = has_tess
-                .then(|| {
-                    context
-                        .egl_instance()?
-                        .get_proc_address("glPatchParameteri")
-                })
+                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
                 .flatten()
                 .map(|f| unsafe {
                     core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
@@ -1204,17 +1197,13 @@ impl super::Adapter {
                             // This should be at least 2048, but the driver for AMD Radeon HD 5870 on
                             // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
 
-                            log::debug!(
-                                "Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048"
-                            );
+                            log::debug!("Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048");
                             2048
                         } else {
                             value
                         }
                     } else {
-                        log::debug!(
-                            "Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048"
-                        );
+                        log::debug!("Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048");
                         2048
                     }
                 } else {

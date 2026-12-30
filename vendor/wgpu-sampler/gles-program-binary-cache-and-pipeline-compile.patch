@@ -1,5 +1,5 @@
 diff --git a/wgpu-hal/src/gles/adapter.rs b/wgpu-hal/src/gles/adapter.rs
-index 71500c912a..af6223f5f8 100644
+index 71500c912a..c56e350e8c 100644
 --- a/wgpu-hal/src/gles/adapter.rs
 +++ b/wgpu-hal/src/gles/adapter.rs
 @@ -527,8 +527,8 @@ impl super::Adapter {
@@ -12,61 +12,7 @@ index 71500c912a..af6223f5f8 100644
              log::debug!("SL version: {}", &sl_version);
              if full_ver.is_some() {
                  let (sl_major, sl_minor) = Self::parse_full_version(&sl_version).ok()?;
-@@ -580,7 +580,9 @@ impl super::Adapter {
-                 // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
-                 let new = (unsafe { gl.get_parameter_i32(glow::MAX_COMPUTE_SHADER_STORAGE_BLOCKS) }
-                     as u32);
--                log::debug!("Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}");
-+                log::debug!(
-+                    "Max vertex shader storage blocks is zero, but GL_ARB_shader_storage_buffer_object is specified. Assuming the compute value {new}"
-+                );
-                 new
-             } else {
-                 value
-@@ -987,7 +989,8 @@ impl super::Adapter {
-         #[cfg(not(any(windows, webgl)))]
-         let (shader_binary, specialize_shader, patch_parameter_i) = {
-             let has_spirv = full_ver.is_some_and(|v| v >= (4, 6))
--                || (full_ver.is_some_and(|v| v >= (4, 1)) && extensions.contains("GL_ARB_gl_spirv"));
-+                || (full_ver.is_some_and(|v| v >= (4, 1))
-+                    && extensions.contains("GL_ARB_gl_spirv"));
-             let shader_binary = has_spirv
-                 .then(|| context.egl_instance()?.get_proc_address("glShaderBinary"))
-                 .flatten()
-@@ -1012,7 +1015,11 @@ impl super::Adapter {
-             let has_tess = full_ver.is_some_and(|v| v >= (4, 0))
-                 || extensions.contains("GL_ARB_tessellation_shader");
-             let patch_parameter_i = has_tess
--                .then(|| context.egl_instance()?.get_proc_address("glPatchParameteri"))
-+                .then(|| {
-+                    context
-+                        .egl_instance()?
-+                        .get_proc_address("glPatchParameteri")
-+                })
-                 .flatten()
-                 .map(|f| unsafe {
-                     core::mem::transmute::<extern "system" fn(), super::PatchParameterIFn>(f)
-@@ -1197,13 +1204,17 @@ impl super::Adapter {
-                             // This should be at least 2048, but the driver for AMD Radeon HD 5870 on
-                             // Windows doesn't recognize `GL_MAX_VERTEX_ATTRIB_STRIDE`.
- 
--                            log::debug!("Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048");
-+                            log::debug!(
-+                                "Max vertex attribute stride is 0. Assuming it is the OpenGL minimum spec 2048"
-+                            );
-                             2048
-                         } else {
-                             value
-                         }
-                     } else {
--                        log::debug!("Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048");
-+                        log::debug!(
-+                            "Max vertex attribute stride unknown. Assuming it is the OpenGL minimum spec 2048"
-+                        );
-                         2048
-                     }
-                 } else {
-@@ -1320,6 +1331,19 @@ impl super::Adapter {
+@@ -1320,6 +1320,19 @@ impl super::Adapter {
          } else {
              0
          };
@@ -86,7 +32,7 @@ index 71500c912a..af6223f5f8 100644
  
          // Drop the GL guard so we can move the context into AdapterShared
          // ( on Wasm the gl handle is just a ref so we tell clippy to allow
-@@ -1352,6 +1376,12 @@ impl super::Adapter {
+@@ -1352,6 +1365,12 @@ impl super::Adapter {
                      shader_binary,
                      specialize_shader,
                      patch_parameter_i,
@@ -100,21 +46,9 @@ index 71500c912a..af6223f5f8 100644
              },
              info: Self::make_info(vendor, renderer, version),
 diff --git a/wgpu-hal/src/gles/device.rs b/wgpu-hal/src/gles/device.rs
-index 61a87109d1..3f37bab73d 100644
+index 61a87109d1..0bd3ad1274 100644
 --- a/wgpu-hal/src/gles/device.rs
 +++ b/wgpu-hal/src/gles/device.rs
-@@ -13,9 +13,9 @@ use arrayvec::ArrayVec;
- use glow::HasContext;
- use naga::FastHashMap;
- 
--use super::{conv, lock, MaybeMutex, PrivateCapabilities};
--use crate::auxil::map_naga_stage;
-+use super::{MaybeMutex, PrivateCapabilities, conv, lock};
- use crate::TlasInstance;
-+use crate::auxil::map_naga_stage;
- 
- type ShaderStage<'a> = (
-     naga::ShaderStage,
 @@ -30,17 +30,16 @@ struct CompilationContext<'a> {
      immediates_items: &'a mut Vec<naga::back::glsl::ImmediateItem>,
      multiview_mask: Option<NonZeroU32>,
@@ -686,70 +620,11 @@ index 61a87109d1..3f37bab73d 100644
          }
  
          if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
-@@ -765,13 +887,7 @@ impl super::Device {
-                 crate::PipelineError::Linkage(err_stage, alloc::format!("entry point: {e}"))
-             })?;
-             unsafe {
--                specialize_shader(
--                    id,
--                    entry_c.as_ptr(),
--                    0,
--                    ptr::null(),
--                    ptr::null(),
--                );
-+                specialize_shader(id, entry_c.as_ptr(), 0, ptr::null(), ptr::null());
-             }
-             let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
-             let msg = unsafe { gl.get_shader_info_log(raw) };
-@@ -1526,10 +1642,26 @@ impl crate::Device for super::Device {
-                 if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
-                     unsafe {
-                         gl.bind_texture(view_target, Some(view));
--                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_R, glow::ZERO as i32);
--                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_G, glow::ZERO as i32);
--                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_B, glow::ZERO as i32);
--                        gl.tex_parameter_i32(view_target, glow::TEXTURE_SWIZZLE_A, glow::RED as i32);
-+                        gl.tex_parameter_i32(
-+                            view_target,
-+                            glow::TEXTURE_SWIZZLE_R,
-+                            glow::ZERO as i32,
-+                        );
-+                        gl.tex_parameter_i32(
-+                            view_target,
-+                            glow::TEXTURE_SWIZZLE_G,
-+                            glow::ZERO as i32,
-+                        );
-+                        gl.tex_parameter_i32(
-+                            view_target,
-+                            glow::TEXTURE_SWIZZLE_B,
-+                            glow::ZERO as i32,
-+                        );
-+                        gl.tex_parameter_i32(
-+                            view_target,
-+                            glow::TEXTURE_SWIZZLE_A,
-+                            glow::RED as i32,
-+                        );
-                         gl.bind_texture(view_target, None);
-                     }
-                 }
-@@ -1844,8 +1976,10 @@ impl crate::Device for super::Device {
-                 } => {
-                     let view = desc.textures[entry.resource_index as usize].view;
-                     if view.array_layers.start != 0 {
--                        log::error!("Unable to create a sampled texture binding for non-zero array layer.\n{}",
--                            "This is an implementation problem of wgpu-hal/gles backend.")
-+                        log::error!(
-+                            "Unable to create a sampled texture binding for non-zero array layer.\n{}",
-+                            "This is an implementation problem of wgpu-hal/gles backend."
-+                        )
-                     }
-                     let (raw, target) = view.inner.as_native();
- 
 diff --git a/wgpu-hal/src/gles/mod.rs b/wgpu-hal/src/gles/mod.rs
-index d91b8648b7..8c56a08c43 100644
+index 3bdc1ead1e..c39bfdf40b 100644
 --- a/wgpu-hal/src/gles/mod.rs
 +++ b/wgpu-hal/src/gles/mod.rs
-@@ -94,14 +94,16 @@ mod command;
+@@ -94,6 +94,8 @@ mod command;
  mod conv;
  mod device;
  mod fence;
@@ -758,26 +633,7 @@ index d91b8648b7..8c56a08c43 100644
  mod queue;
  
  pub use fence::Fence;
- 
- #[cfg(not(any(windows, webgl)))]
- pub use self::egl::{
--    prefer_32bit_color_buffer, set_prefer_32bit_color_buffer, AdapterContext, AdapterContextLock,
--    AdapterContextPin, OwnedAdapterContext,
-+    AdapterContext, AdapterContextLock, AdapterContextPin, OwnedAdapterContext,
-+    prefer_32bit_color_buffer, set_prefer_32bit_color_buffer,
- };
- #[cfg(not(any(windows, webgl)))]
- pub use self::egl::{Instance, Surface};
-@@ -120,7 +122,7 @@ use alloc::{boxed::Box, string::String, string::ToString as _, sync::Arc, vec::V
- use core::{
-     fmt,
-     ops::Range,
--    sync::atomic::{AtomicU32, AtomicU8},
-+    sync::atomic::{AtomicU8, AtomicU32},
- };
- use parking_lot::Mutex;
- 
-@@ -334,6 +336,16 @@ struct AdapterShared {
+@@ -340,6 +342,16 @@ struct AdapterShared {
      specialize_shader: Option<SpecializeShaderFn>,
      /// Unbound: `glPatchParameteri` (desktop OpenGL 4.0 / `GL_ARB_tessellation_shader`).
      patch_parameter_i: Option<PatchParameterIFn>,
@@ -794,7 +650,7 @@ index d91b8648b7..8c56a08c43 100644
  }
  
  /// Unbound: `glTextureView(texture, target, origtexture, internalformat, minlevel, numlevels,
-@@ -371,11 +383,17 @@ impl fmt::Debug for AdapterShared {
+@@ -377,11 +389,17 @@ impl fmt::Debug for AdapterShared {
              shader_binary: _,
              specialize_shader: _,
              patch_parameter_i: _,
@@ -814,7 +670,7 @@ index d91b8648b7..8c56a08c43 100644
              .field("features", features)
              .field("limits", limits)
              .field("workarounds", workarounds)
-@@ -384,8 +402,10 @@ impl fmt::Debug for AdapterShared {
+@@ -390,8 +408,10 @@ impl fmt::Debug for AdapterShared {
              .field("next_shader_id", next_shader_id)
              .field("es", es)
              .field("max_msaa_samples", max_msaa_samples)
@@ -829,10 +685,10 @@ index d91b8648b7..8c56a08c43 100644
  
 diff --git a/wgpu-hal/src/gles/program_cache.rs b/wgpu-hal/src/gles/program_cache.rs
 new file mode 100644
-index 0000000000..eb355fa48f
+index 0000000000..97ec4dcd36
 --- /dev/null
 +++ b/wgpu-hal/src/gles/program_cache.rs
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,498 @@
 +//! Unbound: persistent on-disk OpenGL / OpenGL ES program binary cache (`glProgramBinary` /
 +//! `glGetProgramBinary`) isolated by driver identity (`GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`,
 +//! `GL_SHADING_LANGUAGE_VERSION`, ES/Desktop mode, architecture, and cache format version).
@@ -983,12 +839,15 @@ index 0000000000..eb355fa48f
 +    Flush(mpsc::SyncSender<()>),
 +}
 +
++/// Process-global monotonic sequence for atomic temp filenames so multiple `wgpu::Device`s in the
++/// same process sharing a cache directory never collide on `.tmp.<pid>.<seq>`.
++static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
++
 +struct WriterState {
 +    dir: PathBuf,
 +    approx_bytes: u64,
 +    max_bytes: u64,
 +    prune_target: u64,
-+    tmp_seq: AtomicU64,
 +}
 +
 +impl WriterState {
@@ -1005,7 +864,7 @@ index 0000000000..eb355fa48f
 +        }
 +        let encoded = encode_entry(key, binary.format, &binary.buffer);
 +        let dst = self.entry_path(key);
-+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
++        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
 +        let tmp = self.dir.join(format!(
 +            "{}.tmp.{}.{seq}",
 +            key_to_hex(key),
@@ -1030,9 +889,26 @@ index 0000000000..eb355fa48f
 +        };
 +        let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
 +        let mut total = 0u64;
++        let now = SystemTime::now();
 +        for entry in read_dir.flatten() {
 +            let path = entry.path();
 +            if path.extension().and_then(|e| e.to_str()) != Some("ugpb") {
++                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
++                    if name.contains(".tmp.") {
++                        if let Ok(meta) = entry.metadata() {
++                            if let Ok(age) = meta
++                                .modified()
++                                .ok()
++                                .and_then(|m| now.duration_since(m).ok())
++                                .ok_or(())
++                            {
++                                if age.as_secs() >= 60 {
++                                    let _ = fs::remove_file(&path);
++                                }
++                            }
++                        }
++                    }
++                }
 +                continue;
 +            }
 +            if let Ok(meta) = entry.metadata() {
@@ -1064,6 +940,7 @@ index 0000000000..eb355fa48f
 +pub(super) struct ProgramBinaryCache {
 +    dir: PathBuf,
 +    tx: Mutex<Option<mpsc::SyncSender<WriterMsg>>>,
++    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 +}
 +
 +impl ProgramBinaryCache {
@@ -1084,7 +961,6 @@ index 0000000000..eb355fa48f
 +                    approx_bytes: initial_bytes,
 +                    max_bytes,
 +                    prune_target,
-+                    tmp_seq: AtomicU64::new(0),
 +                };
 +                while let Ok(msg) = rx.recv() {
 +                    match msg {
@@ -1095,10 +971,14 @@ index 0000000000..eb355fa48f
 +                    }
 +                }
 +            });
-+        let sender = if spawned.is_ok() { Some(tx) } else { None };
++        let (sender, worker) = match spawned {
++            Ok(handle) => (Some(tx), Some(handle)),
++            Err(_) => (None, None),
++        };
 +        Arc::new(Self {
 +            dir,
 +            tx: Mutex::new(sender),
++            worker: Mutex::new(worker),
 +        })
 +    }
 +
@@ -1134,11 +1014,22 @@ index 0000000000..eb355fa48f
 +    }
 +
 +    pub(super) fn flush(&self) {
-+        if let Some(tx) = self.tx.lock().as_ref() {
++        let tx = self.tx.lock().clone();
++        if let Some(tx) = tx {
 +            let (done_tx, done_rx) = mpsc::sync_channel(1);
 +            if tx.send(WriterMsg::Flush(done_tx)).is_ok() {
 +                let _ = done_rx.recv();
 +            }
++        }
++    }
++}
++
++impl Drop for ProgramBinaryCache {
++    fn drop(&mut self) {
++        // Drop the sender so the writer thread drains queued entries and exits cleanly.
++        self.tx.lock().take();
++        if let Some(handle) = self.worker.lock().take() {
++            let _ = handle.join();
 +        }
 +    }
 +}

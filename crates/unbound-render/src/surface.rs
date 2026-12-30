@@ -47,6 +47,7 @@ impl Drop for SurfacePresenter {
     fn drop(&mut self) {
         #[cfg(all(feature = "desktop", target_os = "macos"))]
         crate::metal_pso_cache::flush_device(&self.device);
+        crate::gles_program_cache::flush_device(&self.device);
         if let Some(cache) = self.pipeline_cache.as_ref() {
             cache.flush_shutdown();
         }

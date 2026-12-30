@@ -128,7 +128,7 @@ use alloc::{boxed::Box, string::String, string::ToString as _, sync::Arc, vec::V
 use core::{
     fmt,
     ops::Range,
-    sync::atomic::{AtomicU8, AtomicU32},
+    sync::atomic::{AtomicU32, AtomicU8},
 };
 use parking_lot::Mutex;
 

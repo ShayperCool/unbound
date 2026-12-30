@@ -680,20 +680,21 @@ fn collect_android_texture_tasks(generation: u64, guids: &[[u8; 16]]) -> Vec<And
     if guids.is_empty() || is_android_prefetch_cancelled(generation) {
         return Vec::new();
     }
-    let already_cached: HashSet<String> = android_prefetch()
-        .lock()
-        .ok()
-        .map(|st| st.textures.keys().cloned().collect())
-        .unwrap_or_default();
+    let mut candidate_hex: Vec<String> = guids
+        .iter()
+        .map(unbound_scene::format_guid16_lower)
+        .collect();
+    if let Ok(st) = android_prefetch().lock() {
+        candidate_hex.retain(|hex| !st.textures.contains_key(hex));
+    }
+    if candidate_hex.is_empty() {
+        return Vec::new();
+    }
     let Ok(table) = extracted_assets().lock() else {
         return Vec::new();
     };
     let mut tasks = Vec::new();
-    for raw in guids {
-        let hex = unbound_scene::format_guid16_lower(raw);
-        if already_cached.contains(&hex) {
-            continue;
-        }
+    for hex in candidate_hex {
         if let Some(asset) = table.by_guid.get(&hex)
             && asset.kind.eq_ignore_ascii_case("texture")
         {
@@ -1501,22 +1502,7 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
             table
                 .unity_to_local
                 .insert(entry.unity_path.clone(), local.clone());
-            let main_file_id = if entry.main_file_id != 0 {
-                entry.main_file_id
-            } else if should_extract_asset_upfront(&entry.pack_path)
-                && entry.kind == "yaml"
-                && local.is_file()
-            {
-                yaml_first_file_id(&local)
-            } else if should_extract_asset_upfront(&entry.pack_path)
-                && entry.kind == "model"
-                && local.extension().and_then(|e| e.to_str()) == Some("umesh")
-                && local.is_file()
-            {
-                unbound_bundle::umesh::read_main_file_id_from_file(&local).unwrap_or(0)
-            } else {
-                0
-            };
+            let main_file_id = entry.main_file_id;
             if let Some(declared) = entry.shader_name.as_deref()
                 && !declared.is_empty()
             {
@@ -2312,12 +2298,24 @@ pub unsafe extern "C" fn unbound_android_call(
                 ) {
                     let _ = ensure_extracted_asset(&a.pack_path, &a.local_file);
                 }
+                let main_file_id = if a.main_file_id != 0 {
+                    a.main_file_id
+                } else if a.kind == "yaml" && a.local_file.is_file() {
+                    yaml_first_file_id(&a.local_file)
+                } else if a.kind == "model"
+                    && a.local_file.extension().and_then(|e| e.to_str()) == Some("umesh")
+                    && a.local_file.is_file()
+                {
+                    unbound_bundle::umesh::read_main_file_id_from_file(&a.local_file).unwrap_or(0)
+                } else {
+                    0
+                };
                 let reply = serde_json::json!({
                     "guid": a.guid,
                     "path": a.unity_path,
                     "file": a.local_file.to_string_lossy(),
                     "kind": a.kind,
-                    "mainFileId": a.main_file_id,
+                    "mainFileId": main_file_id,
                     "mainName": a.main_name,
                     "importer": serde_json::Value::Null,
                     "importerFileId": 0,

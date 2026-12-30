@@ -65,6 +65,19 @@ pub fn configure_device(_device: &wgpu::Device, _base_dir: Option<&Path>) -> boo
     false
 }
 
+/// Flushes any queued asynchronous GL / GLES program binary writes on `device` before shutdown.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn flush_device(device: &wgpu::Device) {
+    unsafe {
+        if let Some(hal) = device.as_hal::<wgpu::hal::api::Gles>() {
+            hal.flush_program_binary_cache();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn flush_device(_device: &wgpu::Device) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

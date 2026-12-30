@@ -239,7 +239,7 @@ internal ref struct BootBinReader
     public List<StandaloneAssetEntry> ReadStandaloneAssetIndex()
     {
         int count = ReadLen();
-        var list = new List<StandaloneAssetEntry>(count);
+        var list = new List<StandaloneAssetEntry>(Math.Min(count, 16384));
         for (int i = 0; i < count; i++)
         {
             list.Add(new StandaloneAssetEntry
