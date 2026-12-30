@@ -34,6 +34,45 @@ pub fn parse_value(text: &str) -> Result<Value> {
     parser.parse_block(0)
 }
 
+/// Applies minimal per-object YAML field patches (keyed by `file_id`) onto flattened `Document`
+/// bodies, leaving all untouched keys and documents intact. Returns the number of objects patched.
+pub fn apply_field_patches(docs: &mut [Document], patches: &[(i64, String)]) -> Result<usize> {
+    if patches.is_empty() {
+        return Ok(0);
+    }
+    let mut by_file_id: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::with_capacity(docs.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        if !doc.stripped {
+            by_file_id.entry(doc.file_id).or_insert(idx);
+        }
+    }
+
+    let mut patched_objects = 0usize;
+    for (file_id, fields_yaml) in patches {
+        let Some(&doc_idx) = by_file_id.get(file_id) else {
+            continue;
+        };
+        let parsed = parse_value(fields_yaml)
+            .with_context(|| format!("parsing validated field patch for fileID {file_id}"))?;
+        let Value::Map(patch_map) = parsed else {
+            continue;
+        };
+        let Value::Map(ref mut body_map) = docs[doc_idx].body else {
+            continue;
+        };
+        let mut applied_any = false;
+        for (key, value) in patch_map.iter() {
+            body_map.insert(key, value.clone());
+            applied_any = true;
+        }
+        if applied_any {
+            patched_objects += 1;
+        }
+    }
+    Ok(patched_objects)
+}
+
 /// Whether `line` is a version-control merge conflict marker (`<<<<<<<`, `=======`, `>>>>>>>`,
 /// or `|||||||`, 7 or more repeated marker characters at column 0 followed by whitespace or EOL).
 pub fn is_conflict_marker_line(line: &str) -> bool {

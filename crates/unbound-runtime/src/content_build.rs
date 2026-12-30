@@ -1183,6 +1183,13 @@ struct ScriptMetaInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ValidatedFieldPatchInput {
+    file_id: i64,
+    fields_yaml: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WriteSerializedRequest {
     output_folder: String,
     file_name: String,
@@ -1203,6 +1210,10 @@ struct WriteSerializedRequest {
     scripts: HashMap<String, ScriptMetaInput>,
     #[serde(default)]
     scripted_assets: HashMap<String, String>,
+    #[serde(default)]
+    validated_patches: HashMap<String, Vec<ValidatedFieldPatchInput>>,
+    #[serde(default)]
+    scene_validated_patches: Vec<ValidatedFieldPatchInput>,
 }
 
 #[derive(Serialize)]
@@ -3426,6 +3437,18 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
         .collect();
+    let validated_patches: HashMap<String, Vec<(i64, String)>> = req
+        .validated_patches
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_ascii_lowercase(),
+                v.iter()
+                    .map(|p| (p.file_id, p.fields_yaml.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
     let mut texture_jobs: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut atlas_jobs: Vec<(String, Guid, PathBuf, i64)> = Vec::new();
     let mut resolved_non_tex: Vec<(String, PathBuf, String)> = Vec::new();
@@ -3802,6 +3825,11 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         let docs: Vec<Document> = if is_serialized_asset_ext(&ext) {
             let mut loaded = load_yaml_or_binary_docs(s, &file)
                 .with_context(|| format!("loading serialized asset {}", file.display()))?;
+            if let Some(patches) = validated_patches.get(&guid) {
+                unbound_yaml::apply_field_patches(&mut loaded, patches).with_context(|| {
+                    format!("applying OnValidate patches to {}", file.display())
+                })?;
+            }
             for d in &mut loaded {
                 normalize_yaml_doc_for_bundle(d, &res_s_internal, &mut res_s_buf);
             }
@@ -3910,6 +3938,15 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             .into_iter()
             .filter(|doc| doc.class_id != 1001 && doc.class_id != 1660057539)
             .collect();
+        if !req.scene_validated_patches.is_empty() {
+            let scene_patches: Vec<(i64, String)> = req
+                .scene_validated_patches
+                .iter()
+                .map(|p| (p.file_id, p.fields_yaml.clone()))
+                .collect();
+            unbound_yaml::apply_field_patches(&mut scene_docs, &scene_patches)
+                .with_context(|| format!("applying OnValidate patches to scene '{scene_path}'"))?;
+        }
         let reserved_ids: HashSet<i64> = if split_scene_file.is_some() {
             HashSet::new()
         } else {
@@ -7420,6 +7457,164 @@ mod tests {
         assert!(
             tro_x > 0.0 && tro_y > 0.0,
             "trimmed tight-packed sprite must preserve non-zero textureRectOffset, got ({tro_x}, {tro_y})"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_serialized_applies_validated_field_patches_to_prefab_and_preserves_control() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-content-build-onvalidate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let out_dir = dir.join("Out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(dir.join("Assets/Prefabs")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        let g_script_val = "bbbb1111222233334444555566667701";
+        let g_script_ctrl = "bbbb1111222233334444555566667702";
+        let g_prefab = "cccc1111222233334444555566667701";
+
+        fs::write(dir.join("Assets/Scripts/ValComp.cs"), "").unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/ValComp.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_script_val}\nMonoImporter:\n  serializedVersion: 2\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("Assets/Scripts/CtrlComp.cs"), "").unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/CtrlComp.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_script_ctrl}\nMonoImporter:\n  serializedVersion: 2\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Prefabs/FxVariant.prefab"),
+            format!(
+                concat!(
+                    "%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!1 &1000\n",
+                    "GameObject:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_Component:\n",
+                    "  - component: {{fileID: 1001}}\n",
+                    "  - component: {{fileID: 1002}}\n",
+                    "  - component: {{fileID: 1003}}\n",
+                    "  - component: {{fileID: 1004}}\n",
+                    "  m_Layer: 0\n",
+                    "  m_Name: FxVariant\n",
+                    "  m_IsActive: 1\n",
+                    "--- !u!4 &1001\n",
+                    "Transform:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n",
+                    "  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n",
+                    "  m_LocalScale: {{x: 1, y: 1, z: 1}}\n",
+                    "  m_Children: []\n",
+                    "  m_Father: {{fileID: 0}}\n",
+                    "--- !u!198 &1002\n",
+                    "ParticleSystem:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "--- !u!114 &1003\n",
+                    "MonoBehaviour:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_Enabled: 1\n",
+                    "  m_Script: {{fileID: 11500000, guid: {g_script_val}, type: 3}}\n",
+                    "  _particleSystems:\n",
+                    "  - {{fileID: 0}}\n",
+                    "  - {{fileID: 1002}}\n",
+                    "  - {{fileID: 999999}}\n",
+                    "  _keepMe: 42\n",
+                    "--- !u!114 &1004\n",
+                    "MonoBehaviour:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 1000}}\n",
+                    "  m_Enabled: 1\n",
+                    "  m_Script: {{fileID: 11500000, guid: {g_script_ctrl}, type: 3}}\n",
+                    "  _rawValue: 77\n",
+                ),
+                g_script_val = g_script_val,
+                g_script_ctrl = g_script_ctrl,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Prefabs/FxVariant.prefab.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {g_prefab}\nPrefabImporter:\n  serializedVersion: 2\n"
+            ),
+        )
+        .unwrap();
+
+        let state = crate::state::test_runtime_state(&dir, false);
+        let req = serde_json::json!({
+            "fileName": "CAB-onvalidate-test",
+            "internalName": "archive:/CAB-onvalidate-test/CAB-onvalidate-test",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "serializeObjects": [
+                { "guid": g_prefab, "localId": 1000, "serializationIndex": 1 },
+                { "guid": g_prefab, "localId": 1001, "serializationIndex": 2 },
+                { "guid": g_prefab, "localId": 1002, "serializationIndex": 3 },
+                { "guid": g_prefab, "localId": 1003, "serializationIndex": 4 },
+                { "guid": g_prefab, "localId": 1004, "serializationIndex": 5 }
+            ],
+            "scripts": {
+                g_script_val: { "name": "ValComp", "className": "ValComp", "namespace": "", "assemblyName": "Assembly-CSharp.dll" },
+                g_script_ctrl: { "name": "CtrlComp", "className": "CtrlComp", "namespace": "", "assemblyName": "Assembly-CSharp.dll" }
+            },
+            "validatedPatches": {
+                g_prefab: [
+                    { "fileId": 1003, "fieldsYaml": "_particleSystems:\n- {fileID: 1002}\n" }
+                ]
+            }
+        });
+        write_serialized(&state, &req.to_string()).unwrap();
+
+        let bytes = fs::read(out_dir.join("CAB-onvalidate-test")).unwrap();
+        let docs =
+            unbound_assets::serialized::documents_with(&bytes, |ext| ext.path.clone()).unwrap();
+        let val_doc = docs
+            .iter()
+            .find(|d| d.file_id == 4)
+            .expect("validated MonoBehaviour");
+        let ps_seq = val_doc
+            .body
+            .get("_particleSystems")
+            .and_then(Value::as_seq)
+            .expect("_particleSystems array");
+        assert_eq!(
+            ps_seq.len(),
+            1,
+            "OnValidate patch must replace stale 3-entry array with 1 valid ParticleSystem"
+        );
+        assert_eq!(
+            ps_seq[0].get("fileID").and_then(Value::as_i64),
+            Some(3),
+            "Patched local ParticleSystem ref must remap to serialized index 3"
+        );
+        assert_eq!(
+            val_doc.body.get("_keepMe").and_then(Value::as_i64),
+            Some(42),
+            "Untouched serialized fields must be preserved"
+        );
+
+        let ctrl_doc = docs
+            .iter()
+            .find(|d| d.file_id == 5)
+            .expect("control MonoBehaviour");
+        assert_eq!(
+            ctrl_doc.body.get("_rawValue").and_then(Value::as_i64),
+            Some(77),
+            "Control MonoBehaviour without patches must remain intact"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use unbound_project::Project;
@@ -213,39 +213,7 @@ pub(crate) fn apply_validated_field_patches(
     docs: &mut [Document],
     patches: &[(i64, String)],
 ) -> Result<usize> {
-    if patches.is_empty() {
-        return Ok(0);
-    }
-    let mut by_file_id: HashMap<i64, usize> = HashMap::with_capacity(docs.len());
-    for (idx, doc) in docs.iter().enumerate() {
-        if !doc.stripped {
-            by_file_id.entry(doc.file_id).or_insert(idx);
-        }
-    }
-
-    let mut patched_objects = 0usize;
-    for (file_id, fields_yaml) in patches {
-        let Some(&doc_idx) = by_file_id.get(file_id) else {
-            continue;
-        };
-        let parsed = unbound_yaml::parse_value(fields_yaml)
-            .with_context(|| format!("parsing OnValidate field patch for fileID {file_id}"))?;
-        let Value::Map(patch_map) = parsed else {
-            continue;
-        };
-        let Value::Map(ref mut body_map) = docs[doc_idx].body else {
-            continue;
-        };
-        let mut applied_any = false;
-        for (key, value) in patch_map.iter() {
-            body_map.insert(key, value.clone());
-            applied_any = true;
-        }
-        if applied_any {
-            patched_objects += 1;
-        }
-    }
-    Ok(patched_objects)
+    unbound_yaml::apply_field_patches(docs, patches)
 }
 
 /// One cache-missed flattened document eligible for Editor `OnValidate()` baking before `.udoc`

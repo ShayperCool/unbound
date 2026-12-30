@@ -1890,6 +1890,8 @@ namespace UnityEditor.Build.Content
             }
 
             var scriptedAssetsPayload = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var validatedPatchesPayload = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            var sceneValidatedPatchesPayload = new List<object>();
             if (writeCommand.serializeObjects != null)
             {
                 var checkedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1900,9 +1902,15 @@ namespace UnityEditor.Build.Content
                     if (string.IsNullOrEmpty(g) || !checkedGuids.Add(g)) continue;
                     var inspected = InspectAssetByGuid(g);
                     if (inspected != null && !string.IsNullOrEmpty(inspected.ScriptedYaml))
+                    {
                         scriptedAssetsPayload[g] = inspected.ScriptedYaml;
+                        continue;
+                    }
+                    CollectAssetOnValidatePatches(g, inspected, validatedPatchesPayload);
                 }
             }
+            if (!string.IsNullOrEmpty(scenePath))
+                CollectSceneOnValidatePatches(scenePath, sceneValidatedPatchesPayload);
 
             string unityVersion = string.IsNullOrEmpty(ProjectInfo.UnityVersion)
                 ? Application.unityVersion
@@ -1923,6 +1931,8 @@ namespace UnityEditor.Build.Content
                 bundleInfo = bundleInfoPayload,
                 scripts = scriptsPayload,
                 scriptedAssets = scriptedAssetsPayload,
+                validatedPatches = validatedPatchesPayload,
+                sceneValidatedPatches = sceneValidatedPatchesPayload,
             });
 
             var rawResp = Native.Call("content-build-write-serialized", reqJson);
@@ -1993,6 +2003,103 @@ namespace UnityEditor.Build.Content
                 m_IncludedSerializeReferenceFQN = Array.Empty<string>(),
                 m_ExternalFileReferences = externals.ToArray(),
             };
+        }
+
+        static void CollectAssetOnValidatePatches(
+            string guid,
+            InspectedAssetCacheEntry inspected,
+            Dictionary<string, List<object>> into)
+        {
+            if (!Application.isEditor || (!Native.IsReady && SceneLoader.DocumentReader == Native.LoadDocuments))
+                return;
+            string assetPath = AssetDatabaseRuntime.TryInfo(guid, out var assetInfo) && !string.IsNullOrEmpty(assetInfo?.Path)
+                ? assetInfo.Path
+                : AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(assetPath))
+                return;
+            string kind = assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                ? "prefab"
+                : assetPath.EndsWith(".asset", StringComparison.OrdinalIgnoreCase)
+                    ? "asset"
+                    : null;
+            if (kind == null)
+                return;
+
+            if (inspected != null && inspected.Objects.Count > 0)
+            {
+                bool hasCandidate = false;
+                for (int i = 0; i < inspected.Objects.Count; i++)
+                {
+                    var obj = inspected.Objects[i];
+                    if (obj.ClassId != 114 || string.IsNullOrEmpty(obj.ScriptGuid))
+                        continue;
+                    var type = GameDomain.ResolveScript(obj.ScriptGuid, obj.ScriptLocalId);
+                    if (type != null && ScriptMessages.HasOnValidate(type))
+                    {
+                        hasCandidate = true;
+                        break;
+                    }
+                }
+                if (!hasCandidate)
+                    return;
+            }
+
+            try
+            {
+                if (!SceneLoader.TryReadDocuments(assetPath, out var docs, out _) || docs == null || docs.Count == 0)
+                    return;
+                if (inspected == null && !DocumentsContainOnValidateScript(docs))
+                    return;
+                var patches = BuildDocumentValidator.ValidateDocuments(docs, kind, guid, assetPath);
+                if (patches.Count == 0)
+                    return;
+                var list = new List<object>(patches.Count);
+                for (int i = 0; i < patches.Count; i++)
+                    list.Add(new { fileId = patches[i].FileId, fieldsYaml = patches[i].FieldsYaml });
+                into[guid] = list;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: OnValidate baking for '{assetPath}' failed: {e.Message}");
+            }
+        }
+
+        static void CollectSceneOnValidatePatches(string scenePath, List<object> into)
+        {
+            if (!Application.isEditor || (!Native.IsReady && SceneLoader.DocumentReader == Native.LoadDocuments))
+                return;
+            try
+            {
+                if (!SceneLoader.TryReadDocuments(scenePath, out var docs, out _) || docs == null || docs.Count == 0)
+                    return;
+                if (!DocumentsContainOnValidateScript(docs))
+                    return;
+                string sceneGuid = AssetDatabase.AssetPathToGUID(scenePath) ?? "";
+                var patches = BuildDocumentValidator.ValidateDocuments(docs, "scene", sceneGuid, scenePath);
+                for (int i = 0; i < patches.Count; i++)
+                    into.Add(new { fileId = patches[i].FileId, fieldsYaml = patches[i].FieldsYaml });
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: OnValidate baking for scene '{scenePath}' failed: {e.Message}");
+            }
+        }
+
+        static bool DocumentsContainOnValidateScript(List<YDocument> docs)
+        {
+            for (int i = 0; i < docs.Count; i++)
+            {
+                var doc = docs[i];
+                if (doc.Stripped || doc.ClassId != 114 || doc.Body == null)
+                    continue;
+                var script = doc.Body.Ref("m_Script");
+                if (script.IsNull || string.IsNullOrEmpty(script.Guid))
+                    continue;
+                var type = GameDomain.ResolveScript(script.Guid, script.FileId);
+                if (type != null && ScriptMessages.HasOnValidate(type))
+                    return true;
+            }
+            return false;
         }
 
         public static uint ArchiveAndCompress(ResourceFile[] resourceFiles, string outputBundlePath, UnityEngine.BuildCompression compression) =>

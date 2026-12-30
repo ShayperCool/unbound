@@ -21,6 +21,19 @@ namespace Unbound.Tests
         const string NoOpOnValidateGuid = "11112222333344445555666677778805";
         const string ValidatedSoGuid = "11112222333344445555666677778806";
         const string MaterialAccessorOnValidateGuid = "11112222333344445555666677778807";
+        const string ParticleCleanupOnValidateGuid = "11112222333344445555666677778808";
+
+        public sealed class ParticleArrayCleanupBehaviour : MonoBehaviour
+        {
+            [SerializeField] private ParticleSystem[] _particleSystems;
+
+            public ParticleSystem[] ParticleSystems => _particleSystems;
+
+            void OnValidate()
+            {
+                _particleSystems = GetComponentsInChildren<ParticleSystem>(true);
+            }
+        }
 
         public sealed class AutoWiredRendererBehaviour : MonoBehaviour
         {
@@ -579,6 +592,208 @@ MonoBehaviour:
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
                 ProjectInfo.IsIosPlayer = prevIos;
                 ProjectInfo.IsDesktopPlayer = prevDesktop;
+            }
+        }
+
+        [Fact]
+        public void ContentBuildInterface_WriteSerializedFile_CollectsOnValidatePatches_ForPrefabAndPreservesControl()
+        {
+            const string prefabGuid = "aaaa1111222233334444555566667701";
+            const string controlPrefabGuid = "aaaa1111222233334444555566667702";
+            const string prefabPath = "Assets/Prefabs/FxVariantCleanup.prefab";
+            const string controlPrefabPath = "Assets/Prefabs/PlainControl.prefab";
+
+            string variantYaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  - component: {{fileID: 103}}
+  m_Layer: 0
+  m_Name: FxVariant
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!198 &102
+ParticleSystem:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+--- !u!114 &103
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {ParticleCleanupOnValidateGuid}, type: 3}}
+  _particleSystems:
+  - {{fileID: 0}}
+  - {{fileID: 102}}
+  - {{fileID: 999999}}
+";
+            string controlYaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &200
+GameObject:
+  m_ObjectHideFlags: 0
+  m_Component:
+  - component: {{fileID: 201}}
+  - component: {{fileID: 202}}
+  m_Layer: 0
+  m_Name: PlainControl
+  m_IsActive: 1
+--- !u!4 &201
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 200}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!114 &202
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 200}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {PlainScriptGuid}, type: 3}}
+  Value: 99
+";
+
+            using var _regVal = RegisterScript(ParticleCleanupOnValidateGuid, typeof(ParticleArrayCleanupBehaviour));
+            using var _regPlain = RegisterScript(PlainScriptGuid, typeof(PlainBehaviour));
+
+            var prevInfoLookup = AssetDatabaseRuntime.InfoOverride;
+            var prevDocReader = SceneLoader.DocumentReader;
+            var prevNativeCall = Native.CallOverride;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            string outDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-cbi-onval-" + Guid.NewGuid().ToString("N"));
+            string capturedWriteReq = null;
+
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+                UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
+
+                AssetDatabaseRuntime.InfoOverride = guid =>
+                {
+                    if (string.Equals(guid, prefabGuid, StringComparison.OrdinalIgnoreCase))
+                        return new AssetDatabaseRuntime.AssetInfo { Guid = prefabGuid, Path = prefabPath, Kind = "prefab" };
+                    if (string.Equals(guid, controlPrefabGuid, StringComparison.OrdinalIgnoreCase))
+                        return new AssetDatabaseRuntime.AssetInfo { Guid = controlPrefabGuid, Path = controlPrefabPath, Kind = "prefab" };
+                    return null;
+                };
+                SceneLoader.DocumentReader = path =>
+                {
+                    if (string.Equals(path, prefabPath, StringComparison.OrdinalIgnoreCase))
+                        return UnityYaml.Parse(variantYaml);
+                    if (string.Equals(path, controlPrefabPath, StringComparison.OrdinalIgnoreCase))
+                        return UnityYaml.Parse(controlYaml);
+                    return null;
+                };
+                Native.CallOverride = (cmd, payload) =>
+                {
+                    if (cmd == "content-build-inspect-asset")
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(payload);
+                        string g = doc.RootElement.GetProperty("guid").GetString() ?? "";
+                        if (string.Equals(g, prefabGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return $@"{{
+                                ""objects"": [
+                                    {{ ""localId"": 100, ""classId"": 1, ""isMain"": true, ""isRepresentation"": true }},
+                                    {{ ""localId"": 102, ""classId"": 198, ""isMain"": false, ""isRepresentation"": true }},
+                                    {{ ""localId"": 103, ""classId"": 114, ""isMain"": false, ""isRepresentation"": true, ""scriptGuid"": ""{ParticleCleanupOnValidateGuid}"", ""scriptLocalId"": 11500000 }}
+                                ],
+                                ""references"": [],
+                                ""isScripted"": false
+                            }}";
+                        }
+                        if (string.Equals(g, controlPrefabGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return $@"{{
+                                ""objects"": [
+                                    {{ ""localId"": 200, ""classId"": 1, ""isMain"": true, ""isRepresentation"": true }},
+                                    {{ ""localId"": 202, ""classId"": 114, ""isMain"": false, ""isRepresentation"": true, ""scriptGuid"": ""{PlainScriptGuid}"", ""scriptLocalId"": 11500000 }}
+                                ],
+                                ""references"": [],
+                                ""isScripted"": false
+                            }}";
+                        }
+                        return "{\"objects\":[],\"references\":[],\"isScripted\":false}";
+                    }
+                    if (cmd == "content-build-write-serialized")
+                    {
+                        capturedWriteReq = payload;
+                        return "{\"resourceFiles\":[],\"serializedObjects\":[],\"externalFileReferences\":[]}";
+                    }
+                    return "{}";
+                };
+
+                var writeCmd = new UnityEditor.Build.Content.WriteCommand
+                {
+                    fileName = "CAB-onval-test",
+                    internalName = "archive:/CAB-onval-test/CAB-onval-test",
+                    serializeObjects = new List<UnityEditor.Build.Content.SerializationInfo>
+                    {
+                        new UnityEditor.Build.Content.SerializationInfo
+                        {
+                            serializationObject = UnityEditor.Build.Content.ObjectIdentifier.Of(prefabGuid, 100, UnityEditor.Build.Content.FileType.MetaAssetType, prefabPath),
+                            serializationIndex = 1,
+                        },
+                        new UnityEditor.Build.Content.SerializationInfo
+                        {
+                            serializationObject = UnityEditor.Build.Content.ObjectIdentifier.Of(controlPrefabGuid, 200, UnityEditor.Build.Content.FileType.MetaAssetType, controlPrefabPath),
+                            serializationIndex = 2,
+                        },
+                    },
+                };
+
+                UnityEditor.Build.Content.ContentBuildInterface.WriteSerializedFile(
+                    outDir,
+                    writeCmd,
+                    new UnityEditor.Build.Content.BuildSettings { target = BuildTarget.Android },
+                    new UnityEditor.Build.Content.BuildUsageTagGlobal(),
+                    new UnityEditor.Build.Content.BuildUsageTagSet(),
+                    new UnityEditor.Build.Content.BuildReferenceMap());
+
+                Assert.NotNull(capturedWriteReq);
+                using var reqDoc = System.Text.Json.JsonDocument.Parse(capturedWriteReq!);
+                var vp = reqDoc.RootElement.GetProperty("validatedPatches");
+                Assert.True(vp.TryGetProperty(prefabGuid, out var patchesEl), "Prefab with OnValidate must emit validatedPatches");
+                Assert.Equal(1, patchesEl.GetArrayLength());
+                Assert.Equal(103L, patchesEl[0].GetProperty("fileId").GetInt64());
+                string fieldsYaml = patchesEl[0].GetProperty("fieldsYaml").GetString() ?? "";
+                Assert.Contains("_particleSystems:", fieldsYaml);
+                Assert.Contains("{fileID: 102}", fieldsYaml);
+                Assert.DoesNotContain("{fileID: 0}", fieldsYaml);
+                Assert.DoesNotContain("{fileID: 999999}", fieldsYaml);
+
+                // Control: prefab without OnValidate emits no validatedPatches entry.
+                Assert.False(vp.TryGetProperty(controlPrefabGuid, out _), "Control prefab without OnValidate must not emit validatedPatches");
+            }
+            finally
+            {
+                UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
+                AssetDatabaseRuntime.InfoOverride = prevInfoLookup;
+                SceneLoader.DocumentReader = prevDocReader;
+                Native.CallOverride = prevNativeCall;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                if (System.IO.Directory.Exists(outDir)) System.IO.Directory.Delete(outDir, recursive: true);
             }
         }
     }
