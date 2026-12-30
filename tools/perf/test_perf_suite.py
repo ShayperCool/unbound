@@ -537,6 +537,45 @@ class MainBaselineGateTests(unittest.TestCase):
                     ]
                 )
 
+    def test_compare_baseline_local_path_is_privacy_clean_and_writes_outputs(self):
+        # Local file path containing a forbidden user-home prefix must be sanitized in JSON/Markdown
+        # outputs for both existing and missing baseline files.
+        with tempfile.TemporaryDirectory() as tmp:
+            existing_baseline = Path(tmp) / "custom-baseline.json"
+            existing_baseline.write_text(
+                json.dumps(_sample_doc("v6.0.7", "ci-linux-x86_64", scale=1.0)),
+                encoding="utf-8",
+            )
+            rc_found, doc_found, md_found = self._run_main_mocked(
+                ["--mode", "local", "--compare-baseline", str(existing_baseline)],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc_found, 0)
+            self.assertIsNotNone(doc_found)
+            self.assertEqual(doc_found["comparison"]["status"], "compared")
+            self.assertEqual(
+                doc_found["comparison"]["requested_baseline"],
+                "<local-file>/custom-baseline.json",
+            )
+            self.assertIsNotNone(md_found)
+
+            missing_path = "/Users/alice/private/missing-baseline.json"
+            rc_missing, doc_missing, md_missing = self._run_main_mocked(
+                ["--mode", "local", "--compare-baseline", missing_path],
+                baselines_root=Path(tmp),
+            )
+            self.assertEqual(rc_missing, 1)
+            self.assertIsNotNone(doc_missing)
+            self.assertEqual(doc_missing["comparison"]["status"], "missing_baseline")
+            self.assertEqual(
+                doc_missing["comparison"]["requested_baseline"],
+                "<local-file>/missing-baseline.json",
+            )
+            self.assertEqual(doc_missing["comparison"]["missing_baseline_metrics"], [])
+            self.assertIsNotNone(md_missing)
+            self.assertNotIn("/Users/alice", md_missing)
+            self.assertIn("<local-file>/missing-baseline.json", md_missing)
+
 
 if __name__ == "__main__":
     unittest.main()

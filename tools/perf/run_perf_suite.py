@@ -563,6 +563,16 @@ def extract_metric_value(metrics: Any, key: str, field: str | None) -> float | N
     return None
 
 
+def sanitize_baseline_ref(value: str | None) -> str | None:
+    """Anonymize path-like baseline references so persisted reports never leak local directories."""
+    if value is None:
+        return None
+    if "/" in value or "\\" in value or ":" in value:
+        name = Path(value.replace("\\", "/")).name or "baseline.json"
+        return f"<local-file>/{name}"
+    return value
+
+
 def find_missing_required_metrics(
     metrics: Any,
     required_metrics: Sequence[str] = REQUIRED_METRIC_KEYS,
@@ -595,34 +605,33 @@ def compare_baselines(
     curr_hw = current_doc.get("hardware", {}) if isinstance(current_doc, dict) else {}
     curr_profile = curr_hw.get("profile_id", "unknown") if isinstance(curr_hw, dict) else "unknown"
     curr_version = curr_hw.get("version", "unknown") if isinstance(curr_hw, dict) else "unknown"
+    safe_requested = sanitize_baseline_ref(requested_baseline)
     missing_current = find_missing_required_metrics(curr_metrics, required_metrics)
 
     if baseline_doc is None:
         if missing_current:
             status = COMPARISON_STATUS_INCOMPLETE_METRICS
-            missing_baseline = list(required_metrics)
             reason = (
-                f"No baseline found for {requested_baseline!r} (profile {curr_profile!r}) "
+                f"No baseline found for {safe_requested!r} (profile {curr_profile!r}) "
                 f"and current metrics are missing {len(missing_current)} required metric(s)."
             )
         else:
             status = COMPARISON_STATUS_MISSING_BASELINE
-            missing_baseline = []
             reason = (
-                f"No matching baseline found for {requested_baseline!r} "
+                f"No matching baseline found for {safe_requested!r} "
                 f"(profile {curr_profile!r})."
             )
         return {
             "status": status,
             "passed": False,
             "baseline_found": False,
-            "requested_baseline": requested_baseline,
+            "requested_baseline": safe_requested,
             "baseline_profile": None,
             "baseline_version": None,
             "current_profile": curr_profile,
             "current_version": curr_version,
             "rows": [],
-            "missing_baseline_metrics": missing_baseline,
+            "missing_baseline_metrics": [],
             "missing_current_metrics": missing_current,
             "deterministic_failures": [],
             "timing_failures": [],
@@ -730,7 +739,7 @@ def compare_baselines(
         "status": status,
         "passed": passed,
         "baseline_found": True,
-        "requested_baseline": requested_baseline,
+        "requested_baseline": safe_requested,
         "baseline_profile": base_profile,
         "baseline_version": base_version,
         "current_profile": curr_profile,
@@ -778,11 +787,8 @@ def render_standalone_markdown(
         if val is None:
             continue
         entry = metrics.get(key)
-        p95_str = (
-            _fmt_val(float(entry["p95"]), unit)
-            if isinstance(entry, dict) and "p95" in entry
-            else "-"
-        )
+        p95_val = _as_finite_float(entry.get("p95")) if isinstance(entry, dict) else None
+        p95_str = _fmt_val(p95_val, unit) if p95_val is not None else "-"
         allocs_str = str(entry.get("alloc_count", "-")) if isinstance(entry, dict) else "-"
         lines.append(f"| {label} | {_fmt_val(val, unit)} | {p95_str} | {allocs_str} |")
     md = "\n".join(lines) + "\n"
@@ -964,7 +970,8 @@ def render_release_notes(
                     continue
                 entry = metrics.get(key)
                 if isinstance(entry, dict):
-                    p95_str = _fmt_val(float(entry["p95"]), unit) if "p95" in entry else "-"
+                    p95_val = _as_finite_float(entry.get("p95"))
+                    p95_str = _fmt_val(p95_val, unit) if p95_val is not None else "-"
                     allocs_str = str(entry.get("alloc_count", "-"))
                 else:
                     p95_str = "-"
@@ -1104,6 +1111,7 @@ def main(argv: list[str] | None = None) -> int:
 
     markdown_text = ""
     if args.compare_baseline:
+        safe_requested = sanitize_baseline_ref(args.compare_baseline)
         base_path = resolve_baseline_path(
             args.compare_baseline,
             hardware["profile_id"],
@@ -1141,19 +1149,19 @@ def main(argv: list[str] | None = None) -> int:
             elif strict_missing:
                 exit_code = 1
                 print(
-                    f"[FAIL] Baseline not found for {args.compare_baseline!r} "
+                    f"[FAIL] Baseline not found for {safe_requested!r} "
                     f"(profile {hardware['profile_id']!r}); status={comparison['status']}.",
                     file=sys.stderr,
                 )
                 note = (
                     f"Comparison status: `{comparison['status']}` (FAIL — timing regression gate "
-                    f"could not be enforced; no baseline found for `{args.compare_baseline}` / "
+                    f"could not be enforced; no baseline found for `{safe_requested}` / "
                     f"`{hardware['profile_id']}`)."
                 )
             else:
                 warn_msg = (
                     f"Performance comparison status={comparison['status']}: timing regression gate "
-                    f"NOT enforced (no baseline found for {args.compare_baseline!r} / "
+                    f"NOT enforced (no baseline found for {safe_requested!r} / "
                     f"{hardware['profile_id']!r})."
                 )
                 print(f"[WARN] {warn_msg}", file=sys.stderr)
@@ -1162,7 +1170,7 @@ def main(argv: list[str] | None = None) -> int:
                 note = (
                     f"> [!WARNING]\n"
                     f"> Comparison status: `{comparison['status']}` — timing regression gate "
-                    f"**NOT enforced** (no baseline found for `{args.compare_baseline}` / "
+                    f"**NOT enforced** (no baseline found for `{safe_requested}` / "
                     f"`{hardware['profile_id']}` yet; displaying current measurements)."
                 )
             markdown_text = render_standalone_markdown(
