@@ -147,6 +147,8 @@ namespace Unbound.Runtime
         static List<Rigidbody> s_Rigidbodies => s_Space.Rigidbodies;
         static HashSet<Rigidbody> s_InitiallyKinematic => s_Space.InitiallyKinematic;
         static List<Collider> s_Colliders => s_Space.Colliders;
+        internal static Space CurrentSpace => s_Space;
+
         internal static List<WheelCollider> WheelColliders => s_Space.Wheels;
         static long s_ContactTopologyVersion = 1;
         static long s_WheelTopologyVersion = 1;
@@ -263,6 +265,7 @@ namespace Unbound.Runtime
         }
 
         internal static bool s_MigrationPending;
+        static bool s_Migrating;
 
         internal static void MarkSceneMembershipDirty() => s_MigrationPending = true;
 
@@ -272,7 +275,7 @@ namespace Unbound.Runtime
         internal static void SceneMembershipChanged()
         {
             CompleteQueryJobs();
-            if (s_Locals.Count > 0 && !s_Stepping) Migrate();
+            if (s_Locals.Count > 0 && !s_Stepping && !s_Migrating) Migrate();
         }
 
         static void Migrate()
@@ -289,15 +292,23 @@ namespace Unbound.Runtime
             // angular velocity (measured: tests/projects/localphysics `p3.into.*`,
             // `p3.back.velocity`). Unity documents only the move; the timing (here: the next
             // physics access) is Unbound's, not measured.
-            if (bodies != null) foreach (var rb in bodies) Remove(rb);
-            if (colliders != null) foreach (var c in colliders) Remove(c);
-            if (articulations != null)
+            s_Migrating = true;
+            try
             {
-                foreach (var body in articulations) Remove(body, matchChildren: false);
-                foreach (var body in articulations) Add(body);
+                if (bodies != null) foreach (var rb in bodies) Remove(rb);
+                if (colliders != null) foreach (var c in colliders) Remove(c);
+                if (articulations != null)
+                {
+                    foreach (var body in articulations) Remove(body, matchChildren: false);
+                    foreach (var body in articulations) Add(body);
+                }
+                if (bodies != null) foreach (var rb in bodies) Add(rb);
+                if (colliders != null) foreach (var c in colliders) Add(c);
             }
-            if (bodies != null) foreach (var rb in bodies) Add(rb);
-            if (colliders != null) foreach (var c in colliders) Add(c);
+            finally
+            {
+                s_Migrating = false;
+            }
 
             void Collect(Space space)
             {
@@ -668,7 +679,7 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             bool added;
             using (Enter(c.m_Registered ? c.m_Space : SpaceOf(c.m_GameObject))) added = AddCurrent(c);
-            if (added && c is WheelCollider wc) Vehicles.OnWheelEnabled(wc);
+            if (added && !s_Migrating && c is WheelCollider wc) Vehicles.OnWheelEnabled(wc);
         }
 
         static bool AddCurrent(Collider c)
@@ -724,7 +735,7 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             if (!c.m_Registered) return;
             using (Enter(c.m_Space)) RemoveCurrent(c);
-            if (c is WheelCollider wc) Vehicles.OnWheelDisabled(wc);
+            if (!s_Migrating && c is WheelCollider wc) Vehicles.OnWheelDisabled(wc);
         }
 
         static void RemoveCurrent(Collider c)
@@ -817,7 +828,7 @@ namespace Unbound.Runtime
         {
             CompleteQueryJobs();
             if (s_Stepping) return;
-            if (s_Locals.Count > 0) Migrate();
+            if (s_Locals.Count > 0 && !s_Migrating) Migrate();
             FlushSpace(s_Default);
             for (int i = 0; i < s_Locals.Count; i++) FlushSpace(s_Locals[i]);
         }
@@ -1059,6 +1070,7 @@ namespace Unbound.Runtime
             // velocity belongs to that simulation step and is not retained while inactive.
             rb.m_PendingVelocity = rb.m_IsKinematic ? Vector3.zero : B3.ua3_body_get_linear_velocity(rb.m_Body);
             rb.m_PendingAngularVelocity = rb.m_IsKinematic ? Vector3.zero : B3.ua3_body_get_angular_velocity(rb.m_Body);
+            Vehicles.OnBodyDestroyed(rb);
             s_ByActor.Remove(rb.m_Body);
             B3.ua3_body_destroy(rb.m_Body);
             rb.m_Body = 0;

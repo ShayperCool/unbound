@@ -29,6 +29,8 @@ namespace Unbound.Runtime
             internal ulong Body;
             internal WheelCollider[] Wheels = Array.Empty<WheelCollider>();
             internal int ActiveCount;
+            internal int LiveIndex = -1;
+            internal bool PendingVelocityReset;
             internal long WheelsVersion = -1;
             internal float Threshold = 5f;
             internal int Below = 5, Above = 1;
@@ -39,6 +41,9 @@ namespace Unbound.Runtime
 
         static readonly ConditionalWeakTable<Rigidbody, Vehicle> s_Vehicles = new ConditionalWeakTable<Rigidbody, Vehicle>();
         static readonly List<Rigidbody> s_Bodies = new List<Rigidbody>();
+        static readonly List<Rigidbody> s_LiveVehicles = new List<Rigidbody>();
+        static readonly List<ulong> s_PendingDestroyVehicles = new List<ulong>();
+        static readonly List<WheelCollider> s_ActiveScratch = new List<WheelCollider>(8);
 
         [StructLayout(LayoutKind.Sequential)]
         unsafe struct WheelDef
@@ -98,44 +103,115 @@ namespace Unbound.Runtime
 
         static Rigidbody BodyOf(WheelCollider w) => w.m_Registered ? W.FindRigidbody(w) : null;
 
-        /// <summary>The body's wheels in component order, disabled ones too.</summary>
-        static WheelCollider[] WheelsOf(Rigidbody rb) => rb.GetComponentsInChildren<WheelCollider>(true);
-
         static Vehicle VehicleOf(Rigidbody rb) => s_Vehicles.GetValue(rb, _ => new Vehicle());
 
-        static WheelCollider[] ActiveWheelsOf(Rigidbody rb)
+        /// <summary>Collects currently registered wheels owned directly by <paramref name="rb"/>
+        /// (excluding wheels under nested child Rigidbodies) in hierarchy order without allocating.</summary>
+        static void CollectActiveWheels(Rigidbody rb, List<WheelCollider> into)
         {
-            var all = WheelsOf(rb);
+            into.Clear();
+            rb.GetComponentsInChildren<WheelCollider>(false, into);
+            int write = 0;
+            for (int i = 0; i < into.Count; i++)
+            {
+                var c = into[i];
+                if (c != null && !c.m_Destroyed && c.m_Registered && ReferenceEquals(W.FindRigidbody(c), rb))
+                    into[write++] = c;
+            }
+            if (write < into.Count) into.RemoveRange(write, into.Count - write);
+        }
+
+        /// <summary>Counts registered wheels in <paramref name="wheels"/> still owned by
+        /// <paramref name="rb"/>, clearing any destroyed entries along the way.</summary>
+        static int CountOwnedActiveWheels(Rigidbody rb, WheelCollider[] wheels)
+        {
             int count = 0;
-            for (int i = 0; i < all.Length; i++)
-                if (all[i].m_Registered) count++;
-            if (count == 0) return Array.Empty<WheelCollider>();
-            if (count == all.Length) return all;
-            var active = new WheelCollider[count];
-            int k = 0;
-            for (int i = 0; i < all.Length; i++)
-                if (all[i].m_Registered) active[k++] = all[i];
-            return active;
+            for (int i = 0; i < wheels.Length; i++)
+            {
+                var c = wheels[i];
+                if (c == null) continue;
+                if (c.m_Destroyed)
+                {
+                    wheels[i] = null;
+                    continue;
+                }
+                if (c.m_Registered && ReferenceEquals(W.FindRigidbody(c), rb)) count++;
+            }
+            return count;
+        }
+
+        static void RegisterLive(Rigidbody rb, Vehicle v)
+        {
+            if (v.LiveIndex >= 0) return;
+            v.LiveIndex = s_LiveVehicles.Count;
+            s_LiveVehicles.Add(rb);
+        }
+
+        static void UnregisterLiveAt(int idx)
+        {
+            int last = s_LiveVehicles.Count - 1;
+            if (idx != last)
+            {
+                var moved = s_LiveVehicles[last];
+                s_LiveVehicles[idx] = moved;
+                if (moved != null && s_Vehicles.TryGetValue(moved, out var movedVehicle))
+                    movedVehicle.LiveIndex = idx;
+            }
+            s_LiveVehicles.RemoveAt(last);
+        }
+
+        static void UnregisterLive(Vehicle v)
+        {
+            int idx = v.LiveIndex;
+            if (idx < 0) return;
+            UnregisterLiveAt(idx);
+            v.LiveIndex = -1;
+        }
+
+        static void DrainPendingDestroy()
+        {
+            if (W.IsStepping || s_PendingDestroyVehicles.Count == 0) return;
+            for (int i = 0; i < s_PendingDestroyVehicles.Count; i++)
+                ua3_vehicle_destroy(s_PendingDestroyVehicles[i]);
+            s_PendingDestroyVehicles.Clear();
         }
 
         static void DestroyNative(Vehicle v, Rigidbody rb)
         {
-            if (v.Native != 0 && v.Body == rb.m_Body) ua3_vehicle_destroy(v.Native);
+            UnregisterLive(v);
+            if (v.Native != 0 && rb != null && v.Body == rb.m_Body)
+            {
+                if (W.IsStepping) s_PendingDestroyVehicles.Add(v.Native);
+                else ua3_vehicle_destroy(v.Native);
+            }
             v.Native = 0;
+        }
+
+        /// <summary>Clears cached native vehicle state when its owning body is torn down
+        /// (e.g. scene migration or body deactivation); ua3_body_destroy releases the native
+        /// vehicle with the actor while preserving the body's velocity and wheel inputs.</summary>
+        internal static void OnBodyDestroyed(Rigidbody rb)
+        {
+            if (rb == null || !s_Vehicles.TryGetValue(rb, out var v)) return;
+            UnregisterLive(v);
+            v.Native = 0;
+            v.Body = 0;
+            v.WheelsVersion = -1;
         }
 
         /// <summary>Updates the owning body's vehicle when a wheel becomes active: re-enabling a
         /// wheel already in a live vehicle keeps the body moving, whereas bringing a body from
-        /// zero active wheels or adding a new wheel rebuilds the vehicle to rest state and shares
+        /// zero active wheels or adding a new wheel rebuilds the vehicle to rest state and resets
         /// sprung masses across the active wheels (measured on Unity 6000.0.71f1).</summary>
         internal static void OnWheelEnabled(WheelCollider w)
         {
             var rb = W.FindRigidbody(w);
             if (rb == null) return;
             var v = VehicleOf(rb);
-            if (v.ActiveCount > 0 && Array.IndexOf(v.Wheels, w) >= 0)
+            int ownedActive = CountOwnedActiveWheels(rb, v.Wheels);
+            if (ownedActive > 1 && Array.IndexOf(v.Wheels, w) >= 0)
             {
-                v.ActiveCount++;
+                v.ActiveCount = ownedActive;
                 w.m_VehicleBody = rb;
                 return;
             }
@@ -156,7 +232,12 @@ namespace Unbound.Runtime
             var rb = w.m_VehicleBody;
             w.m_VehicleBody = null;
             if (rb == null || !s_Vehicles.TryGetValue(rb, out var v)) return;
-            if (v.ActiveCount > 0) v.ActiveCount--;
+            if (w.m_Destroyed)
+            {
+                int idx = Array.IndexOf(v.Wheels, w);
+                if (idx >= 0) v.Wheels[idx] = null;
+            }
+            v.ActiveCount = CountOwnedActiveWheels(rb, v.Wheels);
             if (v.ActiveCount == 0)
             {
                 DestroyNative(v, rb);
@@ -168,7 +249,8 @@ namespace Unbound.Runtime
         static void RebuildVehicle(Rigidbody rb, Vehicle v, WheelCollider added)
         {
             DestroyNative(v, rb);
-            var active = ActiveWheelsOf(rb);
+            CollectActiveWheels(rb, s_ActiveScratch);
+            var active = s_ActiveScratch.Count > 0 ? s_ActiveScratch.ToArray() : Array.Empty<WheelCollider>();
             v.Wheels = active;
             v.ActiveCount = active.Length;
             v.WheelsVersion = W.WheelTopologyVersion;
@@ -182,10 +264,23 @@ namespace Unbound.Runtime
                 if (!ReferenceEquals(c, added))
                     c.m_MotorTorque = c.m_BrakeTorque = c.m_SteerAngle = 0f;
             }
-            rb.ClearVelocityForVehicleReset();
+            if (W.IsStepping)
+            {
+                v.PendingVelocityReset = true;
+                if (!rb.m_IsKinematic)
+                {
+                    rb.m_PendingVelocity = Vector3.zero;
+                    rb.m_PendingAngularVelocity = Vector3.zero;
+                }
+            }
+            else
+            {
+                v.PendingVelocityReset = false;
+                rb.ClearVelocityForVehicleReset();
+            }
+            // Sprung masses stay marked dirty (-1) so the first sprungMass read (after pending
+            // chassis colliders flush) or Prepare() computes them once with the final centerOfMass.
             v.Mass = float.NaN;
-            if (active.Length > 0 && !W.IsStepping)
-                EnsureSprungMasses(rb, active[0], force: true);
         }
 
         // ------------------------------------------------------------------ sprung masses
@@ -194,14 +289,15 @@ namespace Unbound.Runtime
         {
             var rb = BodyOf(w);
             if (rb == null) return w.m_SprungMass >= 0f ? w.m_SprungMass : 0f;
-            EnsureSprungMasses(rb, w, force: false);
+            EnsureSprungMasses(rb, w, force: false, flush: true);
             return w.m_SprungMass;
         }
 
         /// <summary>Shares the body's mass anew when a wheel needs it or the mass or the center of
         /// mass changed (measured: a disabled wheel's share is not redistributed).</summary>
-        static void EnsureSprungMasses(Rigidbody rb, WheelCollider any, bool force)
+        static void EnsureSprungMasses(Rigidbody rb, WheelCollider any, bool force, bool flush)
         {
+            if (flush && !W.IsStepping) W.Flush();
             var vehicle = VehicleOf(rb);
             float mass = rb.mass;
             var center = rb.centerOfMass;
@@ -215,20 +311,47 @@ namespace Unbound.Runtime
         internal static void ResetSprungMasses(WheelCollider any)
         {
             var rb = BodyOf(any);
-            if (rb != null) ResetSprungMasses(rb);
+            if (rb != null)
+            {
+                if (!W.IsStepping) W.Flush();
+                ResetSprungMasses(rb);
+            }
         }
 
         static unsafe void ResetSprungMasses(Rigidbody rb)
         {
-            var wheels = ActiveWheelsOf(rb);
-            if (wheels.Length == 0) return;
-            var positions = new Vector3[wheels.Length];
-            for (int i = 0; i < wheels.Length; i++) positions[i] = BodyLocalTop(wheels[i], rb);
-            var masses = new float[wheels.Length];
-            fixed (Vector3* p = positions)
-            fixed (float* m = masses)
-                ua3_sprung_masses(wheels.Length, p, rb.centerOfMass, rb.mass, m);
-            for (int i = 0; i < wheels.Length; i++) wheels[i].m_SprungMass = masses[i];
+            CollectActiveWheels(rb, s_ActiveScratch);
+            int count = s_ActiveScratch.Count;
+            if (count == 0) return;
+            if (count <= 64)
+            {
+                var positions = stackalloc Vector3[count];
+                var masses = stackalloc float[count];
+                for (int i = 0; i < count; i++) positions[i] = BodyLocalTop(s_ActiveScratch[i], rb);
+                ua3_sprung_masses(count, positions, rb.centerOfMass, rb.mass, masses);
+                for (int i = 0; i < count; i++) s_ActiveScratch[i].m_SprungMass = masses[i];
+            }
+            else
+            {
+                var positions = new Vector3[count];
+                for (int i = 0; i < count; i++) positions[i] = BodyLocalTop(s_ActiveScratch[i], rb);
+                var masses = new float[count];
+                fixed (Vector3* p = positions)
+                fixed (float* m = masses)
+                    ua3_sprung_masses(count, p, rb.centerOfMass, rb.mass, m);
+                for (int i = 0; i < count; i++) s_ActiveScratch[i].m_SprungMass = masses[i];
+            }
+            // Invalidate disabled wheels on the same vehicle so a later re-enable does not keep
+            // a stale sprung mass computed for an older body mass or center of mass.
+            if (s_Vehicles.TryGetValue(rb, out var v))
+            {
+                var all = v.Wheels;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    var w = all[i];
+                    if (w != null && !w.m_Destroyed && !w.m_Registered) w.m_SprungMass = -1f;
+                }
+            }
         }
 
         // ------------------------------------------------------------------ queries
@@ -276,16 +399,47 @@ namespace Unbound.Runtime
         /// <summary>Before the world steps: every body with wheels gets its vehicle set up for the step.</summary>
         internal static void Update(float dt)
         {
+            DrainPendingDestroy();
             s_Bodies.Clear();
             var wheels = W.WheelColliders;
             int count = wheels.Count;
-            if (count == 0) return;
             for (int i = 0; i < count; i++)
             {
                 var w = wheels[i];
                 var rb = W.FindRigidbody(w);
                 if (rb == null || rb.m_Body == 0 || s_Bodies.Contains(rb)) continue;
                 s_Bodies.Add(rb);
+            }
+            if (s_LiveVehicles.Count > 0)
+            {
+                var currentSpace = W.CurrentSpace;
+                long wheelVer = W.WheelTopologyVersion;
+                for (int i = s_LiveVehicles.Count - 1; i >= 0; i--)
+                {
+                    var rb = s_LiveVehicles[i];
+                    if (rb == null || !s_Vehicles.TryGetValue(rb, out var v))
+                    {
+                        UnregisterLiveAt(i);
+                        continue;
+                    }
+                    if (rb.m_Destroyed || rb.m_Body == 0 || !rb.m_Registered)
+                    {
+                        DestroyNative(v, rb);
+                        v.Wheels = Array.Empty<WheelCollider>();
+                        v.ActiveCount = 0;
+                        v.WheelsVersion = -1;
+                        continue;
+                    }
+                    if (ReferenceEquals(rb.m_Space, currentSpace) && v.WheelsVersion != wheelVer && !s_Bodies.Contains(rb))
+                    {
+                        // All active wheels were reparented away from this body: tear down the
+                        // orphaned native vehicle so it stops casting rays or applying forces.
+                        DestroyNative(v, rb);
+                        v.Wheels = Array.Empty<WheelCollider>();
+                        v.ActiveCount = 0;
+                        v.WheelsVersion = wheelVer;
+                    }
+                }
             }
             for (int i = 0; i < s_Bodies.Count; i++)
             {
@@ -298,29 +452,40 @@ namespace Unbound.Runtime
         static unsafe void Prepare(Rigidbody rb)
         {
             var v = VehicleOf(rb);
+            if (v.PendingVelocityReset)
+            {
+                v.PendingVelocityReset = false;
+                rb.ClearVelocityForVehicleReset();
+            }
             long wheelVer = W.WheelTopologyVersion;
             WheelCollider[] wheels = v.Wheels;
             bool needNative = v.Native == 0 || v.Body != rb.m_Body;
             if (needNative || v.WheelsVersion != wheelVer)
             {
                 // Detect active wheels added/reparented before rb existed or while detached from v.Wheels.
-                var active = ActiveWheelsOf(rb);
-                bool topologyChanged = wheels.Length == 0 && active.Length > 0;
-                for (int i = 0; !topologyChanged && i < active.Length; i++)
-                    if (Array.IndexOf(wheels, active[i]) < 0) topologyChanged = true;
+                CollectActiveWheels(rb, s_ActiveScratch);
+                int activeCount = s_ActiveScratch.Count;
+                bool topologyChanged = wheels.Length == 0 && activeCount > 0;
+                for (int i = 0; !topologyChanged && i < activeCount; i++)
+                    if (Array.IndexOf(wheels, s_ActiveScratch[i]) < 0) topologyChanged = true;
                 for (int i = 0; !topologyChanged && i < wheels.Length; i++)
                 {
                     var existing = wheels[i];
-                    if (existing != null && !existing.m_Destroyed && existing.m_Registered
-                        && !ReferenceEquals(W.FindRigidbody(existing), rb))
+                    if (existing == null) continue;
+                    if (existing.m_Destroyed)
+                    {
+                        wheels[i] = null;
+                        continue;
+                    }
+                    if (existing.m_Registered && !ReferenceEquals(W.FindRigidbody(existing), rb))
                         topologyChanged = true;
                 }
                 if (topologyChanged)
                 {
                     DestroyNative(v, rb);
-                    wheels = active;
+                    wheels = activeCount > 0 ? s_ActiveScratch.ToArray() : Array.Empty<WheelCollider>();
                     v.Wheels = wheels;
-                    v.ActiveCount = active.Length;
+                    v.ActiveCount = activeCount;
                     for (int i = 0; i < wheels.Length; i++)
                     {
                         wheels[i].m_VehicleBody = rb;
@@ -331,16 +496,8 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    int activeCount = 0;
-                    for (int i = 0; i < wheels.Length; i++)
-                    {
-                        var existing = wheels[i];
-                        if (existing != null && !existing.m_Destroyed && existing.m_Registered)
-                        {
-                            existing.m_VehicleBody = rb;
-                            activeCount++;
-                        }
-                    }
+                    for (int i = 0; i < activeCount; i++)
+                        s_ActiveScratch[i].m_VehicleBody = rb;
                     v.ActiveCount = activeCount;
                 }
                 v.WheelsVersion = wheelVer;
@@ -350,6 +507,7 @@ namespace Unbound.Runtime
                 DestroyNative(v, rb);
                 v.Native = wheels.Length > 0 ? ua3_vehicle_create(rb.m_Body, wheels.Length) : 0;
                 v.Body = rb.m_Body;
+                if (v.Native != 0) RegisterLive(rb, v);
                 foreach (var w in wheels) if (w != null && !w.m_Destroyed) w.m_Simulated = false;
                 if (v.Native == 0) return;
             }
@@ -364,7 +522,7 @@ namespace Unbound.Runtime
                 if (w.m_SprungMass < 0f) needMasses = true;
             }
             if (registered != null && (needMasses || rb.mass != v.Mass || rb.centerOfMass != v.Center))
-                EnsureSprungMasses(rb, registered, force: needMasses);
+                EnsureSprungMasses(rb, registered, force: needMasses, flush: false);
 
             var cm = rb.centerOfMass;
             uint baseMask = unchecked((uint)Physics.s_LayerCollisionMatrix[rb.gameObject.layer & 31]);
@@ -436,13 +594,14 @@ namespace Unbound.Runtime
         {
             try
             {
+                DrainPendingDestroy();
                 foreach (var rb in s_Bodies)
                 {
                     if (rb == null || !s_Vehicles.TryGetValue(rb, out var v) || v.Native == 0) continue;
                     for (int i = 0; i < v.Wheels.Length; i++)
                     {
                         var c = v.Wheels[i];
-                        if (c == null) continue;
+                        if (c == null || c.m_Destroyed || !c.m_Registered) continue;
                         bool simulated = ua3_vehicle_state(v.Native, i, out var s) != 0;
                         c.m_CorrectedOmega = s.Omega;
                         c.m_Omega = s.RawOmega;
@@ -475,6 +634,11 @@ namespace Unbound.Runtime
         internal static void ClearDomainCaches()
         {
             s_Bodies.Clear();
+            s_LiveVehicles.Clear();
+            s_ActiveScratch.Clear();
+            for (int i = 0; i < s_PendingDestroyVehicles.Count; i++)
+                ua3_vehicle_destroy(s_PendingDestroyVehicles[i]);
+            s_PendingDestroyVehicles.Clear();
             foreach (var entry in s_Vehicles)
             {
                 var rb = entry.Key;
@@ -484,6 +648,9 @@ namespace Unbound.Runtime
                 v.Native = 0;
                 v.Body = 0;
                 v.Wheels = Array.Empty<WheelCollider>();
+                v.ActiveCount = 0;
+                v.LiveIndex = -1;
+                v.PendingVelocityReset = false;
                 v.WheelsVersion = -1;
             }
             s_Vehicles.Clear();

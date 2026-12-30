@@ -5577,6 +5577,9 @@ UA3_API void ua3_vehicle_configure( uint64_t id, const ua3_wheel_def* wheels, in
 		else if ( !data.getIsWheelDisabled( i ) )
 		{
 			v->drive->setDriveTorque( i, 0.0f );
+			// Measured on Unity 6000.0.71f1: disabling a wheel on a live vehicle does not zero
+			// mWheelSpeeds[i] (WheelCollider.rpm returns 0 while disabled, and re-enabling
+			// resumes the native wheel spin). PhysX is always built with NDEBUG.
 			data.disableWheel( i );
 		}
 	}

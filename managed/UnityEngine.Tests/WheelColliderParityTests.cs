@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -283,6 +284,217 @@ namespace UnityEngine.Tests
             Assert.True(plain.w0.isGrounded);
             Assert.True(disabledFlag.w0.isGrounded);
             Assert.False(activeFlag.w0.isGrounded);
+        }
+
+        [Fact]
+        public void DisablingOneWheelPreservesNativeSpinOnReenableWhileDisablingAllResetsSpin()
+        {
+            // Airborne two-wheel vehicle spinning under motor torque.
+            var body = Make("spin_vehicle", new Vector3(0f, 50f, 0f));
+            var rb = body.AddComponent<Rigidbody>();
+            rb.mass = 100f;
+            rb.useGravity = false;
+            var chassis = body.AddComponent<BoxCollider>();
+            chassis.size = new Vector3(1f, 0.4f, 2f);
+            var w0 = AddWheel(body, "w0", new Vector3(0f, 0f, 1f));
+            var w1 = AddWheel(body, "w1", new Vector3(0f, 0f, -1f));
+            w0.motorTorque = -100f;
+            w1.motorTorque = -100f;
+
+            for (int i = 0; i < 5; i++) Physics.Simulate(Dt);
+            Assert.True(w0.rpm < -5f);
+            Assert.Equal(w0.rpm, w1.rpm, 2);
+
+            w0.motorTorque = 0f;
+            w1.motorTorque = 0f;
+
+            // Disable only w1: w1 reports rpm 0 while disabled, and re-enabling on the same live
+            // vehicle resumes its native spin matching w0 (measured on Unity 6000.0.71f1).
+            w1.enabled = false;
+            Physics.Simulate(Dt);
+            Assert.Equal(0f, w1.rpm, 4);
+            Assert.False(w1.isGrounded);
+
+            w1.enabled = true;
+            Physics.Simulate(Dt);
+            Assert.Equal(w0.rpm, w1.rpm, 2);
+            Assert.True(w1.rpm < -5f);
+
+            // Control: disabling ALL wheels tears down the native vehicle so re-enabling starts at rpm 0.
+            w0.enabled = false;
+            w1.enabled = false;
+            w0.enabled = true;
+            w1.enabled = true;
+            Physics.Simulate(Dt);
+            Assert.Equal(0f, w0.rpm, 3);
+            Assert.Equal(0f, w1.rpm, 3);
+        }
+
+        [Fact]
+        public void MigratingMovingVehicleToLocalPhysicsScenePreservesVelocityAndInputs()
+        {
+            var local = SceneManager.CreateScene("WheelMigrationLocal", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            try
+            {
+                var body = Make("migrating_vehicle", new Vector3(0f, 10f, 0f));
+                var rb = body.AddComponent<Rigidbody>();
+                rb.mass = 100f;
+                rb.useGravity = false;
+                var chassis = body.AddComponent<BoxCollider>();
+                chassis.size = new Vector3(1f, 0.4f, 2f);
+                var w0 = AddWheel(body, "w0", new Vector3(0f, 0f, 1f));
+                var w1 = AddWheel(body, "w1", new Vector3(0f, 0f, -1f));
+                w0.motorTorque = 150f;
+                w0.steerAngle = 12f;
+
+                Physics.Simulate(Dt);
+                rb.linearVelocity = new Vector3(0f, 0f, 7f);
+                rb.angularVelocity = new Vector3(0f, 0.4f, 0f);
+
+                var defaultScene = SceneManager.GetActiveScene();
+                // Move vehicle into local 3D physics scene: velocity and wheel inputs must survive.
+                SceneManager.MoveGameObjectToScene(body, local);
+                var localPhysics = local.GetPhysicsScene();
+                localPhysics.Simulate(Dt);
+
+                Assert.Equal(7f, rb.linearVelocity.z, 2);
+                Assert.Equal(0.4f, rb.angularVelocity.y, 2);
+                Assert.Equal(150f, w0.motorTorque, 4);
+                Assert.Equal(12f, w0.steerAngle, 4);
+                Assert.True(w0.rpm > 0f);
+
+                // Move back to the default scene: velocity and inputs survive the return trip too.
+                SceneManager.MoveGameObjectToScene(body, defaultScene);
+                Physics.Simulate(Dt);
+
+                Assert.Equal(7f, rb.linearVelocity.z, 2);
+                Assert.Equal(0.4f, rb.angularVelocity.y, 2);
+                Assert.Equal(150f, w0.motorTorque, 4);
+                Assert.Equal(12f, w0.steerAngle, 4);
+            }
+            finally
+            {
+                SceneManager.UnloadSceneAsync(local);
+            }
+        }
+
+        [Fact]
+        public void NestedChildRigidbodyWheelsStayIsolatedFromParentVehicle()
+        {
+            MakeGround();
+            var parent = Make("parent_rb", new Vector3(0f, 0.7f, 0f));
+            var parentRb = parent.AddComponent<Rigidbody>();
+            parentRb.mass = 100f;
+            var parentBox = parent.AddComponent<BoxCollider>();
+            parentBox.size = new Vector3(1f, 0.4f, 2f);
+            parentBox.center = new Vector3(0f, 0.5f, 0f);
+            var parentWheel = AddWheel(parent, "parent_wheel", new Vector3(0f, 0f, 1f));
+            parentWheel.motorTorque = 120f;
+
+            var child = new GameObject("child_rb");
+            child.transform.SetParent(parent.transform, false);
+            child.transform.localPosition = new Vector3(3f, 0f, 0f);
+            var childRb = child.AddComponent<Rigidbody>();
+            childRb.mass = 40f;
+            var childBox = child.AddComponent<BoxCollider>();
+            childBox.size = new Vector3(1f, 0.4f, 1f);
+            childBox.center = new Vector3(0f, 0.5f, 0f);
+            var childWheel = AddWheel(child, "child_wheel", Vector3.zero);
+            childWheel.motorTorque = 60f;
+
+            Physics.Simulate(Dt);
+
+            // Each Rigidbody owns only its own wheel's sprung mass and inputs.
+            Assert.Equal(100f, parentWheel.sprungMass, 2);
+            Assert.Equal(40f, childWheel.sprungMass, 2);
+            Assert.Equal(120f, parentWheel.motorTorque, 4);
+            Assert.Equal(60f, childWheel.motorTorque, 4);
+
+            // Rebuilding parent's vehicle must not clear child's wheel inputs or take over its wheel.
+            var parentWheel2 = AddWheel(parent, "parent_wheel_2", new Vector3(0f, 0f, -1f));
+            Assert.Equal(50f, parentWheel.sprungMass, 2);
+            Assert.Equal(50f, parentWheel2.sprungMass, 2);
+            Assert.Equal(40f, childWheel.sprungMass, 2);
+            Assert.Equal(60f, childWheel.motorTorque, 4);
+        }
+
+        [Fact]
+        public void ReparentingWheelOffRigidbodyTearsDownOrphanedVehicle()
+        {
+            MakeGround();
+            var body = Make("orphan_vehicle", new Vector3(0f, 0.65f, 0f));
+            var rb = body.AddComponent<Rigidbody>();
+            rb.mass = 100f;
+            rb.useGravity = false;
+            var chassis = body.AddComponent<BoxCollider>();
+            chassis.size = new Vector3(1f, 0.4f, 2f);
+            chassis.center = new Vector3(0f, 0.8f, 0f);
+            var w = AddWheel(body, "w0", Vector3.zero);
+
+            // Step once while attached: compressed suspension pushes body upward.
+            Physics.Simulate(Dt);
+            Assert.True(w.isGrounded);
+            Assert.True(rb.linearVelocity.y > 0.1f);
+
+            // Reparent the sole wheel off the Rigidbody and reset velocity: no phantom suspension
+            // force should act on the now wheel-less Rigidbody.
+            var detachedRoot = Make("detached_root", new Vector3(0f, 0.65f, 0f));
+            w.transform.SetParent(detachedRoot.transform, true);
+            rb.linearVelocity = Vector3.zero;
+            rb.angularVelocity = Vector3.zero;
+
+            for (int i = 0; i < 5; i++) Physics.Simulate(Dt);
+            Assert.Equal(0f, rb.linearVelocity.y, 4);
+        }
+
+        [Fact]
+        public void MassChangeWhileWheelDisabledRecomputesSprungMassOnReenable()
+        {
+            var body = Make("mass_change_vehicle", new Vector3(0f, 5f, 0f));
+            var rb = body.AddComponent<Rigidbody>();
+            rb.mass = 100f;
+            rb.useGravity = false;
+            var chassis = body.AddComponent<BoxCollider>();
+            chassis.size = new Vector3(1f, 0.4f, 2f);
+            var w0 = AddWheel(body, "w0", new Vector3(0f, 0f, 1f));
+            var w1 = AddWheel(body, "w1", new Vector3(0f, 0f, -1f));
+
+            Physics.Simulate(Dt);
+            Assert.Equal(50f, w0.sprungMass, 2);
+            Assert.Equal(50f, w1.sprungMass, 2);
+
+            w1.enabled = false;
+            rb.mass = 200f;
+            Physics.Simulate(Dt);
+            Assert.Equal(200f, w0.sprungMass, 2);
+
+            // Re-enabling w1 must recompute sprung masses for the new mass (100/100), not retain stale 50.
+            w1.enabled = true;
+            Assert.Equal(100f, w1.sprungMass, 2);
+            Assert.Equal(100f, w0.sprungMass, 2);
+        }
+
+        [Fact]
+        public void ActivatingVehicleWithOffsetChassisComputesSprungMassFromFlushedCenterOfMass()
+        {
+            // Inactive prefab-like hierarchy: chassis BoxCollider is shifted toward +Z (front wheel),
+            // so the front wheel must immediately carry more of the 100 kg mass than the rear wheel.
+            var body = Make("offset_prefab_vehicle", new Vector3(0f, 5f, 0f));
+            body.SetActive(false);
+            var rb = body.AddComponent<Rigidbody>();
+            rb.mass = 100f;
+            rb.useGravity = false;
+            var chassis = body.AddComponent<BoxCollider>();
+            chassis.size = new Vector3(1f, 0.5f, 1f);
+            chassis.center = new Vector3(0f, 0f, 0.5f);
+            var front = AddWheel(body, "front", new Vector3(0f, 0f, 1f));
+            var rear = AddWheel(body, "rear", new Vector3(0f, 0f, -1f));
+
+            body.SetActive(true);
+            // Read immediately before any Physics.Simulate call: centerOfMass at z = +0.5 gives
+            // 75 kg on front (z = +1) and 25 kg on rear (z = -1).
+            Assert.Equal(75f, front.sprungMass, 1);
+            Assert.Equal(25f, rear.sprungMass, 1);
         }
     }
 }
