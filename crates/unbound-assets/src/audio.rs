@@ -551,51 +551,7 @@ impl PcmSource {
     }
 }
 
-/// Averages the channels; with `normalize` the result is scaled so its peak is 1.
-pub fn downmix(samples: &[f32], channels: usize, normalize: bool) -> Vec<f32> {
-    let mut mono: Vec<f32> = samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect();
-    if normalize {
-        let peak = mono.iter().fold(0f32, |m, s| m.max(s.abs()));
-        if peak > 0.0 {
-            let gain = 1.0 / peak;
-            mono.iter_mut().for_each(|s| *s *= gain);
-        }
-    }
-    mono
-}
-
-/// Converts interleaved samples to another rate (Catmull-Rom interpolation); the length becomes
-/// `ceil(frames * to / from)`.
-pub fn resample(samples: &[f32], channels: usize, from: u32, to: u32) -> Vec<f32> {
-    let channels = channels.max(1);
-    let frames = samples.len() / channels;
-    if frames == 0 || from == 0 || to == 0 {
-        return samples.to_vec();
-    }
-    let out_frames = (frames as u64 * to as u64).div_ceil(from as u64) as usize;
-    let step = from as f64 / to as f64;
-    let at = |i: isize, c: usize| -> f32 {
-        let i = i.clamp(0, frames as isize - 1) as usize;
-        samples[i * channels + c]
-    };
-    let mut out = Vec::with_capacity(out_frames * channels);
-    for n in 0..out_frames {
-        let x = n as f64 * step;
-        let i = x.floor() as isize;
-        let t = (x - i as f64) as f32;
-        for c in 0..channels {
-            let (p0, p1, p2, p3) = (at(i - 1, c), at(i, c), at(i + 1, c), at(i + 2, c));
-            let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
-            let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
-            let d = -0.5 * p0 + 0.5 * p2;
-            out.push(((a * t + b) * t + d) * t + p1);
-        }
-    }
-    out
-}
+pub use crate::audio_stream::{downmix, resample};
 
 /// Serializes `Vec<f32>` as one little-endian byte string without intermediate copies on
 /// little-endian hosts (much faster than a sequence or `ByteBuf` round-trip).

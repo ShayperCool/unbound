@@ -931,6 +931,9 @@ fn collect_android_follow_tasks(
         return Vec::new();
     };
     let mut st = android_prefetch().lock().ok();
+    if st.as_ref().is_some_and(|s| s.cleared_through >= generation) {
+        return Vec::new();
+    }
     for hex in candidate_hex {
         let Some(asset) = table.by_guid.get(&hex) else {
             continue;
@@ -3236,30 +3239,27 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         },
-        "audio-settings"
-        | "audio-load-clip"
-        | "audio-unload-clip"
-        | "audio-reset"
-        | "audio-mixer-group"
-        | "audio-renderer-start"
-        | "audio-renderer-stop"
-        | "audio-renderer-count"
-        | "audio-renderer-render" => match crate::audio::handle_audio_call(name.as_ref(), &req_str)
-        {
-            Some(Ok(json)) => {
-                unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
-                0
+        audio_method if audio_method.starts_with("audio-") => {
+            match crate::audio::handle_audio_call(audio_method, &req_str) {
+                Some(Ok(json)) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                    0
+                }
+                Some(Err(err)) => {
+                    let msg = format!("{name}: {err:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+                None => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: unsupported Android native RPC method: {name}"
+                    ));
+                    let msg = format!("unsupported Android native RPC method: {name}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
             }
-            Some(Err(err)) => {
-                let msg = format!("{name}: {err:#}");
-                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
-                1
-            }
-            None => {
-                unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
-                0
-            }
-        },
+        }
         "asset-list" => {
             let entries: Vec<serde_json::Value> = extracted_assets()
                 .lock()
@@ -9353,6 +9353,193 @@ no colon here
         );
         let second_trim = trim_native_caches();
         assert_eq!(second_trim.cleared_udocpack_bytes, 0);
+
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_rpc_dispatches_audio_prefetch_and_clip_ready() {
+        let req = r#"{"handle":0}"#;
+        for (method, expected_key) in [("audio-prefetch-clip", "ok"), ("audio-clip-ready", "ready")]
+        {
+            let mut out = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            assert_eq!(
+                rc, 0,
+                "expected {method} RPC to succeed via unbound_android_call"
+            );
+            let body =
+                unsafe { std::slice::from_raw_parts(out.data, out.length as usize) }.to_vec();
+            unsafe { unbound_android_free_buffer(out) };
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                parsed.get(expected_key).is_some(),
+                "expected {method} JSON response to contain '{expected_key}', got {parsed}"
+            );
+        }
+    }
+
+    #[test]
+    fn android_follow_prefetch_orders_docs_audio_textures_and_respects_cancel_and_cap() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        let guid_tex_bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1u8];
+        let guid_audio_bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2u8];
+        let guid_doc_bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3u8];
+        let guid_tex = "00000000000000000000000000000001";
+        let guid_audio = "00000000000000000000000000000002";
+        let guid_doc = "00000000000000000000000000000003";
+        let mut manifest = AndroidPackManifest::default();
+        manifest
+            .asset_index
+            .push(crate::asset_pack::PackedAssetEntry {
+                guid: guid_tex.to_string(),
+                unity_path: "Assets/Tex.png".to_string(),
+                pack_path: "assets/Assets/Tex.png.utex".to_string(),
+                kind: "texture".to_string(),
+                main_file_id: 2800000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            });
+        manifest
+            .asset_index
+            .push(crate::asset_pack::PackedAssetEntry {
+                guid: guid_audio.to_string(),
+                unity_path: "Assets/Bgm.ogg".to_string(),
+                pack_path: "assets/Assets/Bgm.ogg".to_string(),
+                kind: "audio".to_string(),
+                main_file_id: 8300000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            });
+        manifest
+            .asset_index
+            .push(crate::asset_pack::PackedAssetEntry {
+                guid: guid_doc.to_string(),
+                unity_path: "Assets/Stage.prefab".to_string(),
+                pack_path: "assets/Assets/Stage.prefab.udoc".to_string(),
+                kind: "yaml".to_string(),
+                main_file_id: 100000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            });
+        register_extracted_assets(PathBuf::from("/tmp/unbound-follow-test"), &manifest);
+
+        let generation = {
+            let mut st = android_prefetch().lock().unwrap();
+            st.next_generation += 1;
+            st.next_generation
+        };
+        let guids = [guid_tex_bytes, guid_audio_bytes, guid_doc_bytes];
+        let tasks = collect_android_follow_tasks(generation, &guids, 1);
+        assert_eq!(tasks.len(), 3);
+        assert!(matches!(tasks[0], AndroidPrefetchTask::Doc { .. }));
+        assert!(matches!(tasks[1], AndroidPrefetchTask::Audio { .. }));
+        assert!(matches!(tasks[2], AndroidPrefetchTask::Texture { .. }));
+
+        // Control: cancelling the generation drops follow tasks and prevents re-inserting
+        // the cancelled generation into `dispatched_docs`.
+        clear_android_prefetch(generation);
+        let cancelled = collect_android_follow_tasks(generation, &guids, 1);
+        assert!(cancelled.is_empty());
+        assert!(
+            !android_prefetch()
+                .lock()
+                .unwrap()
+                .dispatched_docs
+                .contains_key(&generation),
+            "cancelled generation must not be re-inserted into dispatched_docs"
+        );
+
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+    }
+
+    #[test]
+    fn routine_trim_caches_evicts_over_cap_udocpack_chunks_while_keeping_warm_cap() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_warm_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut cfg = unbound_bundle::udocpack::UdocPackConfig::mobile();
+        cfg.asset_chunk_target_bytes = 64 * 1024;
+        let mut builder = unbound_bundle::udocpack::UdocPackBuilder::new(cfg);
+        let mut entry_paths = Vec::new();
+        // Create 10 multi-entry asset groups (2 entries each) so reading one entry per group
+        // populates the LRU well above ROUTINE_UDOCPACK_WARM_CHUNKS (4).
+        for chunk in 0..10usize {
+            for item in 0..2usize {
+                let payload = format!("payload_{chunk}_{item}_").repeat(1800);
+                let yaml = format!(
+                    "%YAML 1.1\n--- !u!1 &{}\nGameObject:\n  m_Name: {payload}\n",
+                    chunk * 10 + item + 1
+                );
+                let docs = unbound_yaml::parse_documents(&yaml).unwrap();
+                let encoded = unbound_scene::encode_documents(&docs);
+                let pack_path =
+                    format!("assets/Assets/Prefabs/Group{chunk}/Item{item}.prefab.udoc");
+                builder.add_entry(&pack_path, encoded).unwrap();
+                if item == 0 {
+                    entry_paths.push(pack_path);
+                }
+            }
+        }
+        let pack_file = tmp.join("docs.udocpack");
+        builder.write_to_file(&pack_file).unwrap();
+
+        let manifest = AndroidPackManifest::default();
+        register_extracted_assets(tmp.clone(), &manifest);
+        {
+            let reader =
+                current_udoc_pack().expect("register_extracted_assets should open docs.udocpack");
+            assert!(
+                reader.chunk_count() > ROUTINE_UDOCPACK_WARM_CHUNKS,
+                "test fixture must exceed ROUTINE_UDOCPACK_WARM_CHUNKS ({}), got {}",
+                ROUTINE_UDOCPACK_WARM_CHUNKS,
+                reader.chunk_count()
+            );
+            for path in &entry_paths {
+                assert!(reader.read_entry(path).unwrap().is_some());
+            }
+        }
+
+        // Routine trim trims excess chunks down to the warm cap (evicting > 0 bytes) while keeping
+        // the hottest chunks warm so a subsequent full LowMemory trim still frees the warm tail.
+        let rpc_trim: serde_json::Value = serde_json::from_str(&trim_caches_rpc_reply()).unwrap();
+        assert!(
+            rpc_trim["udocpackBytes"].as_u64().unwrap_or(0) > 0,
+            "routine trim should evict chunks above the warm cap"
+        );
+        let low_mem_trim = trim_native_caches();
+        assert!(
+            low_mem_trim.cleared_udocpack_bytes > 0,
+            "routine trim must leave the hottest chunks warm until LowMemory trim_native_caches"
+        );
 
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);

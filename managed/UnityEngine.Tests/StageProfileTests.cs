@@ -35,21 +35,41 @@ namespace Unbound.Tests
         public void DisabledModeIsNoOpAndEmitsNothing()
         {
             var lines = new List<string>();
-            using (StageProfile.OverrideForTests(enabled: false, lines.Add))
+            int rpcCalls = 0;
+            var prevOverride = Native.CallOverride;
+            Native.CallOverride = (method, req) =>
             {
-                Assert.False(StageProfile.IsEnabled);
-                Assert.Equal(0L, StageProfile.BeginTimestamp());
+                rpcCalls++;
+                return null;
+            };
+            try
+            {
+                using (StageProfile.OverrideForTests(enabled: false, lines.Add))
+                {
+                    Assert.False(StageProfile.IsEnabled);
+                    Assert.Equal(0L, StageProfile.BeginTimestamp());
 
-                StageProfile.EmitPhase("runtime_init", 12.5);
-                StageProfile.EmitFirstSceneLoad("MainMenu", 34.2);
-                StageProfile.EmitSceneLoad("Level01", LoadSceneMode.Single, async: true, durMs: 55.0, default);
-                StageProfile.EmitAssetBundleLoad("/tmp/assets/shared.bundle", async: false, durMs: 8.5);
+                    StageProfile.EmitPhase("runtime_init", 12.5);
+                    StageProfile.EmitFirstSceneLoad("MainMenu", 34.2);
+                    var sub = StageProfile.SnapshotSceneSubphases();
+                    StageProfile.AddScenePrefetchTicks(1000);
+                    StageProfile.AddSceneReadDocsTicks(1000);
+                    StageProfile.EmitSceneLoad("Level01", LoadSceneMode.Single, async: true, durMs: 55.0, default, sub);
+                    StageProfile.EmitAssetBundleLoad("/tmp/assets/shared.bundle", async: false, durMs: 8.5);
+                    StageProfile.EmitPrefabHydrate("Assets/Prefabs/Stage.prefab", 12.5);
+                    StageProfile.EmitInstantiate("StageRoot", 8.25);
 
-                // Calling real AssetBundle APIs while disabled must not emit any stage telemetry.
-                Assert.Null(AssetBundle.LoadFromMemory(new byte[] { 1, 2, 3, 4 }));
+                    // Calling real AssetBundle APIs while disabled must not emit any stage telemetry.
+                    Assert.Null(AssetBundle.LoadFromMemory(new byte[] { 1, 2, 3, 4 }));
+                }
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
             }
 
             Assert.Empty(lines);
+            Assert.Equal(0, rpcCalls);
         }
 
         [Fact]
@@ -209,14 +229,58 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void PrefabHydrateAndInstantiateEmitOnlyWhenEnabledAndAtLeastOneMs()
+        public void EnabledModeEmitsNonZeroSceneSubphaseDeltas()
         {
             var lines = new List<string>();
             var prevOverride = Native.CallOverride;
             Native.CallOverride = (method, req) =>
                 method == "stage-profile-counters"
+                    ? "enabled=1 t_ms=750.00 pso_count=0 pso_us=0 tex_count=0 tex_us=0 mesh_count=0 mesh_us=0 udoc_reads=4 udoc_hits=3 udoc_misses=1 udoc_uncached=0 udoc_decompress_us=500 udoc_bytes=65536"
+                    : null;
+
+            try
+            {
+                using (StageProfile.OverrideForTests(enabled: true, lines.Add))
+                {
+                    var before = StageProfile.SnapshotCounters(syncWatermark: false);
+                    var subBefore = StageProfile.SnapshotSceneSubphases();
+                    long freq = System.Diagnostics.Stopwatch.Frequency;
+                    StageProfile.AddScenePrefetchTicks((long)(freq * 0.010));
+                    StageProfile.AddSceneReadDocsTicks((long)(freq * 0.020));
+                    StageProfile.AddYBinDecodeTicks((long)(freq * 0.030));
+                    StageProfile.AddSceneGraphBuildTicks((long)(freq * 0.040));
+                    StageProfile.AddSceneActivateTicks((long)(freq * 0.050));
+
+                    StageProfile.EmitSceneLoad("StageSubphase", LoadSceneMode.Single, async: false, durMs: 150.0, before, subBefore);
+                }
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+            }
+
+            Assert.Single(lines);
+            Assert.Contains("prefetch_ms=10.00 ", lines[0]);
+            Assert.Contains("read_docs_ms=20.00 ", lines[0]);
+            Assert.Contains("ybin_decode_ms=30.00 ", lines[0]);
+            Assert.Contains("graph_build_ms=40.00 ", lines[0]);
+            Assert.Contains("activate_ms=50.00 ", lines[0]);
+        }
+
+        [Fact]
+        public void PrefabHydrateAndInstantiateEmitOnlyWhenEnabledAndAtLeastOneMs()
+        {
+            var lines = new List<string>();
+            int rpcCallsWhileDisabled = 0;
+            bool inDisabledPhase = true;
+            var prevOverride = Native.CallOverride;
+            Native.CallOverride = (method, req) =>
+            {
+                if (inDisabledPhase) rpcCallsWhileDisabled++;
+                return method == "stage-profile-counters"
                     ? "enabled=1 t_ms=600.00 pso_count=0 pso_us=0 tex_count=0 tex_us=0 mesh_count=0 mesh_us=0"
                     : null;
+            };
             try
             {
                 using (StageProfile.OverrideForTests(enabled: false, lines.Add))
@@ -225,7 +289,9 @@ namespace Unbound.Tests
                     StageProfile.EmitInstantiate("StageRoot", 8.25);
                 }
                 Assert.Empty(lines);
+                Assert.Equal(0, rpcCallsWhileDisabled);
 
+                inDisabledPhase = false;
                 using (StageProfile.OverrideForTests(enabled: true, lines.Add))
                 {
                     // Sub-1ms events are suppressed to avoid log noise.
