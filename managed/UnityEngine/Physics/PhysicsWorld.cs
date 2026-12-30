@@ -666,13 +666,15 @@ namespace Unbound.Runtime
         {
             if (!IsNativeAvailable()) return;
             CompleteQueryJobs();
-            using (Enter(c.m_Registered ? c.m_Space : SpaceOf(c.m_GameObject))) AddCurrent(c);
+            bool added;
+            using (Enter(c.m_Registered ? c.m_Space : SpaceOf(c.m_GameObject))) added = AddCurrent(c);
+            if (added && c is WheelCollider wc) Vehicles.OnWheelEnabled(wc);
         }
 
-        static void AddCurrent(Collider c)
+        static bool AddCurrent(Collider c)
         {
             EnsureWorld();
-            if (c.m_Registered) return;
+            if (c.m_Registered) return false;
             c.m_Registered = true;
             c.m_Space = s_Space;
             c.m_SceneHandle = c.m_GameObject.m_Scene.Value;
@@ -694,7 +696,7 @@ namespace Unbound.Runtime
             if (c is CharacterController)
             {
                 s_StructureDirty = true;
-                return;
+                return true;
             }
             bool hasBodyComponent = false;
             bool articulation = Compat.ArticulationPhysicsMeasured;
@@ -714,6 +716,7 @@ namespace Unbound.Runtime
             // The structural flush publishes actors for both kinds of body before attaching shapes.
             if (!hasBodyComponent) Rebuild(c);
             if (c.m_ShapeDirty) s_StructureDirty = true;
+            return true;
         }
 
         internal static void Remove(Collider c)
@@ -721,6 +724,7 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             if (!c.m_Registered) return;
             using (Enter(c.m_Space)) RemoveCurrent(c);
+            if (c is WheelCollider wc) Vehicles.OnWheelDisabled(wc);
         }
 
         static void RemoveCurrent(Collider c)

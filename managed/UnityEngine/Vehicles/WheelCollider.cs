@@ -104,6 +104,7 @@ namespace UnityEngine
         internal bool m_InAir = true;
         internal WheelHit m_Hit;
         internal float m_SprungMass = -1f;
+        internal Rigidbody m_VehicleBody;
 
         public WheelCollider() { }
 
@@ -181,48 +182,12 @@ namespace UnityEngine
             return grounded;
         }
 
-        internal override void OnAttached()
-        {
-            base.OnAttached();
-            // Adding a wheel rebuilds the vehicle: the body's other wheels lose their inputs and
-            // their spin, and the sprung masses are shared anew (measured).
-            for (var t = transform; t != null; t = t.parent)
-            {
-                var rb = t.GetComponent<Rigidbody>();
-                if (rb == null) continue;
-                foreach (var other in rb.GetComponentsInChildren<WheelCollider>(true))
-                {
-                    other.m_SprungMass = -1f;
-                    if (other == this) continue;
-                    other.m_MotorTorque = other.m_BrakeTorque = other.m_SteerAngle = 0f;
-                    other.ResetDynamics();
-                }
-                break;
-            }
-        }
-
         internal void ResetDynamics()
         {
             m_Omega = m_CorrectedOmega = 0f;
             m_RotationAngle = 0f;
             m_PrevJounce = float.MaxValue;
             m_LowForwardTimer = m_LowSideTimer = 0f;
-        }
-
-        internal override void OnEngineEnable()
-        {
-            base.OnEngineEnable();
-            if (m_SprungMass == 0f) m_SprungMass = -1f;
-        }
-
-        internal override void OnEngineDisable()
-        {
-            base.OnEngineDisable();
-            // A disabled wheel leaves the vehicle: no ground, no spin, no share of the mass.
-            ResetDynamics();
-            m_InAir = true;
-            m_Simulated = false;
-            m_SprungMass = 0f;
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)

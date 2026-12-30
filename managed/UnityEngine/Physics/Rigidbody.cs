@@ -340,6 +340,20 @@ namespace UnityEngine
                 B3.ua3_body_set_linear_velocity(m_Body, linearVelocity.normalized * m_MaxLinearVelocity);
         }
 
+        /// <summary>Zeroes a dynamic body's velocities when its vehicle is created or rebuilt
+        /// (PhysX's vehicle rest-state reset), without flushing the physics scene.</summary>
+        internal void ClearVelocityForVehicleReset()
+        {
+            if (m_IsKinematic) return;
+            m_PendingVelocity = Vector3.zero;
+            m_PendingAngularVelocity = Vector3.zero;
+            if (m_Body != 0)
+            {
+                B3.ua3_body_set_linear_velocity(m_Body, Vector3.zero);
+                B3.ua3_body_set_angular_velocity(m_Body, Vector3.zero);
+            }
+        }
+
         // ------------------------------------------------------------------ properties
 
         public Vector3 linearVelocity

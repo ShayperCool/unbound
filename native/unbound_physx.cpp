@@ -5577,7 +5577,6 @@ UA3_API void ua3_vehicle_configure( uint64_t id, const ua3_wheel_def* wheels, in
 		else if ( !data.getIsWheelDisabled( i ) )
 		{
 			v->drive->setDriveTorque( i, 0.0f );
-			v->drive->mWheelsDynData.setWheelRotationSpeed( i, 0.0f );
 			data.disableWheel( i );
 		}
 	}
