@@ -18,6 +18,12 @@ namespace Unbound.Runtime
         /// <summary>The drawn shader's `Fallback` (null: none): passes it lacks, such as its
         /// shadow caster, come from there.</summary>
         internal string Fallback;
+        /// <summary>Precomputed `"Legacy Shaders/" + Fallback` alias when <see cref="Fallback"/> is
+        /// a short non-Off name, avoiding per-draw string allocations during fallback lookup.</summary>
+        string m_LegacyFallback;
+        Shader m_ResolvedFallback;
+        int m_ResolvedFallbackGen = -1;
+        int m_ResolvedFallbackReg = -1;
         internal int ShadowCasterPass = -1;
         // The same bounded traversal serves preparation and shadow drawing, including cycles.
         const int FallbackPassLimit = 8;
@@ -47,9 +53,19 @@ namespace Unbound.Runtime
                 if (!info.Found || string.IsNullOrEmpty(info.Fallback)
                     || string.Equals(info.Fallback, "Off", StringComparison.OrdinalIgnoreCase))
                     return null;
+                int reg = Shader.s_RegistryVersion;
+                if (info.m_ResolvedFallbackGen == s_Generation && info.m_ResolvedFallbackReg == reg
+                    && (info.m_ResolvedFallback is null || !info.m_ResolvedFallback.m_Destroyed))
+                {
+                    shader = info.m_ResolvedFallback;
+                    continue;
+                }
                 var next = Shader.Find(info.Fallback);
-                if (next == null && !info.Fallback.StartsWith("Legacy Shaders/", StringComparison.Ordinal))
-                    next = Shader.Find("Legacy Shaders/" + info.Fallback);
+                if (next == null && info.m_LegacyFallback != null)
+                    next = Shader.Find(info.m_LegacyFallback);
+                info.m_ResolvedFallback = next;
+                info.m_ResolvedFallbackGen = s_Generation;
+                info.m_ResolvedFallbackReg = Shader.s_RegistryVersion;
                 shader = next;
             }
             info = null;
@@ -160,7 +176,13 @@ namespace Unbound.Runtime
                 info.UsesSpriteColor = root.TryGetProperty("uses_sprite_color", out var usc)
                     && usc.ValueKind == JsonValueKind.True;
                 if (root.TryGetProperty("fallback", out var fallback) && fallback.ValueKind == JsonValueKind.String)
+                {
                     info.Fallback = fallback.GetString();
+                    if (!string.IsNullOrEmpty(info.Fallback)
+                        && !string.Equals(info.Fallback, "Off", StringComparison.OrdinalIgnoreCase)
+                        && !info.Fallback.StartsWith("Legacy Shaders/", StringComparison.Ordinal))
+                        info.m_LegacyFallback = "Legacy Shaders/" + info.Fallback;
+                }
                 if (root.TryGetProperty("colors", out var colors))
                 {
                     info.ColorProperties = new HashSet<string>();

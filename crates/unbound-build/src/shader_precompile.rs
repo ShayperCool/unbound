@@ -4182,10 +4182,14 @@ fn expand_shader_closure(
     rules: Option<SelectionRules>,
 ) -> BTreeSet<String> {
     let mut closed = BTreeSet::new();
+    let mut seen_raw: HashSet<String> = HashSet::new();
     let mut queue: Vec<String> = seed.iter().cloned().collect();
     let renderer_name = device.pragma_renderer();
 
     while let Some(name) = queue.pop() {
+        if !seen_raw.insert(name.clone()) {
+            continue;
+        }
         let Some(path) = index.path_of(&name).cloned() else {
             closed.insert(name);
             continue;

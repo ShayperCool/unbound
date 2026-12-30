@@ -36,7 +36,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 9;
 const IOS_UMESH_CACHE_VERSION: u32 = 7;
-const IOS_UDOC_CACHE_VERSION: u32 = 7;
+const IOS_UDOC_CACHE_VERSION: u32 = 8;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -3802,17 +3802,16 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             .unwrap_or(&fallback_name)
             .to_string();
 
-        let (shader_file_id, shader_is_default_builtin) = doc
+        let (shader_file_id, shader_is_extra_builtin) = doc
             .body
             .get("m_Shader")
             .and_then(|v| v.as_ref())
             .map(|r| {
-                (
-                    r.file_id,
-                    r.guid.to_string() == "0000000000000000e000000000000000",
-                )
+                let is_extra =
+                    r.guid.is_zero() || r.guid.to_string() == "0000000000000000f000000000000000";
+                (r.file_id, is_extra)
             })
-            .unwrap_or((46, false));
+            .unwrap_or((46, true));
         let render_queue = doc
             .body
             .get("m_CustomRenderQueue")
@@ -3910,14 +3909,14 @@ pub fn parse_unity_material(path: &Path) -> Result<PackedIosMaterialMeta> {
             }
         }
 
-        let (shader_name, shader_kind) = match (shader_is_default_builtin, shader_file_id) {
-            (false, 10753 | 10757 | 10770 | 10782 | 10783) => {
+        let (shader_name, shader_kind) = match (shader_is_extra_builtin, shader_file_id) {
+            (true, 10753 | 10757 | 10770 | 10782 | 10783) => {
                 ("Sprites/Default".to_string(), "sprite".to_string())
             }
-            (false, 10750) => ("Unlit/Transparent".to_string(), "unlit".to_string()),
-            (false, 10751) => ("Unlit/Transparent Cutout".to_string(), "unlit".to_string()),
-            (false, 10752) => ("Unlit/Texture".to_string(), "unlit".to_string()),
-            (false, 10755) => ("Unlit/Color".to_string(), "unlit".to_string()),
+            (true, 10750) => ("Unlit/Transparent".to_string(), "unlit".to_string()),
+            (true, 10751) => ("Unlit/Transparent Cutout".to_string(), "unlit".to_string()),
+            (true, 10752) => ("Unlit/Texture".to_string(), "unlit".to_string()),
+            (true, 10755) => ("Unlit/Color".to_string(), "unlit".to_string()),
             _ => {
                 if name.to_ascii_lowercase().contains("unlit") {
                     ("Unlit/Texture".to_string(), "unlit".to_string())
@@ -4721,6 +4720,68 @@ Material:
         assert!(!opaque.emission_enabled);
         assert!(!opaque.alpha_test);
         assert!(!opaque.alpha_blend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_unity_material_maps_builtin_extra_shader_file_ids_accurately() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-mat-builtin-ids-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let extra = "0000000000000000f000000000000000";
+        let default = "0000000000000000e000000000000000";
+        let custom = "1234567890abcdef1234567890abcdef";
+        let parse_case = |fname: &str, fid: i64, guid: &str| {
+            let p = dir.join(format!("{fname}.mat"));
+            fs::write(
+                &p,
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: {fname}\n  m_Shader: {{fileID: {fid}, guid: {guid}, type: 0}}\n"
+                ),
+            )
+            .unwrap();
+            parse_unity_material(&p).unwrap()
+        };
+
+        let unlit_color = parse_case("Band", 10755, extra);
+        assert_eq!(unlit_color.shader_name, "Unlit/Color");
+        assert_eq!(unlit_color.shader_kind, "unlit");
+
+        let unlit_trans = parse_case("Trans", 10750, extra);
+        assert_eq!(unlit_trans.shader_name, "Unlit/Transparent");
+        assert_eq!(unlit_trans.shader_kind, "unlit");
+
+        let unlit_cutout = parse_case("Cutout", 10751, extra);
+        assert_eq!(unlit_cutout.shader_name, "Unlit/Transparent Cutout");
+        assert_eq!(unlit_cutout.shader_kind, "unlit");
+
+        let unlit_tex = parse_case("Tex", 10752, extra);
+        assert_eq!(unlit_tex.shader_name, "Unlit/Texture");
+        assert_eq!(unlit_tex.shader_kind, "unlit");
+
+        let sprites_mask = parse_case("Mask", 10757, extra);
+        assert_eq!(sprites_mask.shader_name, "Sprites/Default");
+        assert_eq!(sprites_mask.shader_kind, "sprite");
+
+        let ui_etc1 = parse_case("Etc1", 10783, extra);
+        assert_eq!(ui_etc1.shader_name, "Sprites/Default");
+        assert_eq!(ui_etc1.shader_kind, "sprite");
+
+        // Controls: default 10755 and custom non-builtin GUID with fileID 10755 must NOT match
+        // unity_builtin_extra's Unlit/Color entry.
+        let default_10755 = parse_case("DebugDisplay", 10755, default);
+        assert_eq!(default_10755.shader_name, "Standard");
+        assert_eq!(default_10755.shader_kind, "lit");
+
+        let custom_10755 = parse_case("CustomAsset", 10755, custom);
+        assert_eq!(custom_10755.shader_name, "Standard");
+        assert_eq!(custom_10755.shader_kind, "lit");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
