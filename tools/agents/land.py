@@ -214,7 +214,7 @@ def simple_command(command):
     if any(c in command for c in '\n|&;()<>`'):
         return []
     try:
-        return shlex.split(command)
+        return shlex.split(command, comments=True)
     except ValueError:
         return []
 
@@ -234,6 +234,31 @@ def unit_check(command):
         return False
     args = python_arguments(argv)
     return args[:2] == ['-m', 'unittest'] or bool(args and Path(args[0]).match('test_*.py'))
+
+
+def validate_suite(worktree, argv, label):
+    """Parse a literal suite invocation strictly. Coverage inference tolerates unknown options."""
+    from suite import argument_parser
+    if not argv or (worktree/argv[0]).resolve() != (worktree/'tools/agents/suite.py').resolve():
+        return
+    if any(any(c in arg for c in '$~*?[') for arg in argv[1:]):
+        return  # The shell determines the argument list at execution time.
+    errors = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+            args = argument_parser().parse_args(argv[1:])
+    except SystemExit as exit:
+        if exit.code:
+            die(2, f'{label}: {errors.getvalue().strip()}')
+        return  # --help
+    if args.promote or args.only is None:
+        return
+    if args.update_baseline and not args.list:
+        die(2, f'{label}: --update-baseline needs a full run')
+    projects = worktree/'tests/projects'
+    for name in args.only.split(','):
+        if not name or Path(name).name != name or not (projects/name/'Reference').is_dir():
+            die(2, f'{label}: no probe with a Reference/ directory: {name}')
 
 
 def validate_probes(worktree, probes, environment=None):
@@ -265,6 +290,7 @@ def validate_probes(worktree, probes, environment=None):
             die(2, f'{label}: command not found: {argv[0]}')
         interpreter = Path(argv[0]).name
         python = PYTHON.fullmatch(interpreter)
+        script = argv
         if python or interpreter in ('sh', 'bash', 'dash'):
             args = python_arguments(argv) if python else argv[1:]
             if args and args[0] == '--':
@@ -273,9 +299,8 @@ def validate_probes(worktree, probes, environment=None):
                 path = worktree/args[0]
                 if not path.is_file() and not (python and (path/'__main__.py').is_file()):
                     die(2, f'{label}: no script at {path}')
-        for name, _ in suite_coverage(command, ''):
-            if literal(name) and not (worktree/'tests/projects'/name/'Reference').is_dir():
-                die(2, f'{label}: no probe with a Reference/ directory: {name}')
+            script = args
+        validate_suite(worktree, script, label)
 
 
 def candidate_recipes(worktree, requested):

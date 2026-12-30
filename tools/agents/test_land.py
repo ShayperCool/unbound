@@ -657,7 +657,13 @@ class ProbePreflightTests(unittest.TestCase):
                           './tools/agents', 'tools/agents/suite.py',
                           'python3 tests/projects/lighting/run.py gate --release "$UNBOUND_PROBE_UNITY_VERSION"',
                           'bash "missing script.sh"', 'UNBOUND_OFFLINE=1 python3 -B -W ignore -- missing.py',
-                          'python3 tools/agents/suite.py --only absent'):
+                          'python3 tools/agents/suite.py --only absent',
+                          'python3 -B ./tools/agents/suite.py --only absent',
+                          'FOO=1 python3 ./tools/agents/suite.py --only',
+                          'python3 tools/agents/suite.py --jobs zero',
+                          'python3 tools/agents/suite.py --onyl absent',
+                          'python3 tools/agents/suite.py --only=../projects',
+                          'python3 tools/agents/suite.py --only='):
                 errors = io.StringIO()
                 with self.subTest(probe=probe), mock.patch.object(land, 'git') as git:
                     with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
@@ -678,6 +684,23 @@ class ProbePreflightTests(unittest.TestCase):
                 'python3 "$WORK/generated.py"', './target/release/unbound --version',
                 'python3 script*.py', 'echo $(touch marker)', 'echo missing.py > marker'])
             self.assertFalse((root/'marker').exists())
+
+    def test_literal_suite_paths_with_valid_or_dynamic_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'tests/projects/control/Reference').mkdir(parents=True)
+            script = root/'tools/agents/suite.py'
+            script.parent.mkdir(parents=True)
+            script.write_text('#!/usr/bin/env python3\nraise SystemExit(1)')
+            script.chmod(0o755)
+            land.validate_probes(root, [
+                './tools/agents/suite.py --only control --jobs 1',
+                'python3 -- ./tools/agents/suite.py --only=control # --ignored',
+                'python3 -B tools/agents/suite.py --only "$PROBE" --jobs "$JOBS"',
+                f'python3 {script} --only control',
+            ])
+            with self.assertRaises(SystemExit):
+                land.validate_probes(root, [f'python3 {script} --only absent'])
 
 
 class GateCacheTests(unittest.TestCase):
