@@ -701,26 +701,29 @@ namespace UnityEngine.Tests
                 Assert.Same(drawn, fastMesh);
                 Assert.Same(s.root.transform, skinRoot);
 
-                // Control: explicit rootBone changes the draw model space to rootBone.localToWorldMatrix.
+                // Control: explicit rootBone changes the draw model space to rootBone's rigid TRS(pos, rot, 1).
                 s.bone.localPosition = new Vector3(1f, 2f, 0f);
                 s.bone.localRotation = Quaternion.Euler(0f, 90f, 0f);
                 s.renderer.rootBone = s.bone;
                 NextSkinningFrame();
                 var rootedDrawn = s.renderer.DrawGeometry(out var rootedModel);
-                Assert.Equal(s.bone.localToWorldMatrix, rootedModel);
+                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), rootedModel);
                 Assert.True(s.renderer.TryGetCurrentPassSkinnedMesh(out _, out var rootedSkinRoot));
                 Assert.Same(s.bone, rootedSkinRoot);
                 Assert.False(s.renderer.DrawFlipWinding(rootedModel));
 
-                // Control: negative scale on rootBone yields mirrored model matrix without double-flipping winding.
+                // Control: negative scale on rootBone still submits the unscaled rigid root matrix
+                // TRS(pos, rot, 1) (det +1, matching Unity 6000.0.71f1) and flips winding via DrawFlipWinding.
                 s.bone.localScale = new Vector3(-1f, 1f, 1f);
                 NextSkinningFrame();
                 s.renderer.DrawGeometry(out var mirroredModel);
-                Assert.True(mirroredModel.determinant < 0f);
-                Assert.False(s.renderer.DrawFlipWinding(mirroredModel));
+                Assert.True(mirroredModel.determinant > 0f);
+                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), mirroredModel);
+                Assert.True(s.renderer.DrawFlipWinding(mirroredModel));
 
-                // Control: non-uniform scale on SkinRoot preserves exact world positions, inverse-transpose
-                // normals (matching ObjectToWorldNormal), and world tangents compared to world-space CurrentGeometry.
+                // Control: non-uniform scale on SkinRoot keeps the draw model rigid (unit scale, matching
+                // Unity 6000.0.71f1) and bakes the scale into deformed vertices/normals (v.vertex = S*p,
+                // v.normal = S*n) while preserving exact world positions, normals, and tangents.
                 s.bone.localScale = new Vector3(2f, 0.5f, 3f);
                 s.mesh.normals = new[]
                 {
@@ -736,11 +739,21 @@ namespace UnityEngine.Tests
                 };
                 NextSkinningFrame();
                 var nonUniformDrawn = s.renderer.DrawGeometry(out var nonUniformModel);
+                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), nonUniformModel);
+                Assert.False(s.renderer.DrawFlipWinding(nonUniformModel));
                 var worldRef = s.renderer.CurrentGeometry(out var worldRefModel);
                 Assert.Equal(Matrix4x4.identity, worldRefModel);
                 var normalMatrix = nonUniformModel.inverse.transpose;
                 for (int i = 0; i < 3; i++)
                 {
+                    var expectedScaledPos = Vector3.Scale(s.bone.localScale, s.mesh.vertices[i]);
+                    Assert.True((nonUniformDrawn.vertices[i] - expectedScaledPos).sqrMagnitude < 1e-5f,
+                        $"scaled root-space pos[{i}]: got={nonUniformDrawn.vertices[i]} expected={expectedScaledPos}");
+
+                    var expectedScaledNorm = Vector3.Scale(s.bone.localScale, s.mesh.normals[i]);
+                    Assert.True((nonUniformDrawn.normals[i] - expectedScaledNorm).sqrMagnitude < 1e-5f,
+                        $"scaled root-space norm[{i}]: got={nonUniformDrawn.normals[i]} expected={expectedScaledNorm}");
+
                     var worldPos = nonUniformModel.MultiplyPoint3x4(nonUniformDrawn.vertices[i]);
                     Assert.True((worldPos - worldRef.vertices[i]).sqrMagnitude < 1e-5f,
                         $"non-uniform pos[{i}]: got={worldPos} expected={worldRef.vertices[i]}");

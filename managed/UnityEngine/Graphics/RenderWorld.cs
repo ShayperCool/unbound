@@ -927,6 +927,7 @@ namespace Unbound.Runtime
         internal const uint DrawEntryFlagReceivesShadows = 1u << 4;
         internal const uint DrawEntryFlagIsLit = 1u << 5;
         internal const uint DrawEntryFlagHasGrabPass = 1u << 6;
+        internal const uint DrawEntryFlagUnscaledModel = 1u << 7;
         internal const ushort SortKeyFlagGrabPass = 1;
 
         internal const uint SortModeBuiltinCamera = 1u << 16;

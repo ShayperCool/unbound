@@ -1,9 +1,9 @@
 use super::encode::determinant3;
 use super::types::{
     DRAW_SLOT_NATIVE, DRAW_SLOT_UNCACHED, DrawSlotMeta, ENTRY_FLAG_HAS_GRAB_PASS,
-    ENTRY_FLAG_HAS_MODEL, NativeDrawEntry, NativeEmitSegment, NativeSlotLighting, NativeSortKey,
-    NativeStateOverride, SLOT_LIGHT_USES_PROBE_BLENDING, SORT_KEY_FLAG_GRAB_PASS,
-    try_submit_direct_stream,
+    ENTRY_FLAG_HAS_MODEL, ENTRY_FLAG_UNSCALED_MODEL, NativeDrawEntry, NativeEmitSegment,
+    NativeSlotLighting, NativeSortKey, NativeStateOverride, SLOT_LIGHT_USES_PROBE_BLENDING,
+    SORT_KEY_FLAG_GRAB_PASS, try_submit_direct_stream,
 };
 use crate::hierarchy::{
     self, HIERARCHY_FLAG_HAS_RECT, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED,
@@ -317,13 +317,22 @@ impl DrawTable {
                 {
                     return false;
                 }
-                let model = *header.local_to_world.add(tslot);
-                let mirrored = determinant3(&model) < 0.0;
+                let full_model = *header.local_to_world.add(tslot);
+                let mirrored = determinant3(&full_model) < 0.0;
+                let mut unscaled_model: Option<[f32; 16]> = None;
                 self.slots[slot].model_version = ver;
                 let start = meta.first_entry as usize;
                 let end = start + meta.entry_count as usize;
                 for entry in &mut self.entries[start..end] {
-                    entry.model = model;
+                    entry.model = if (entry.flags & ENTRY_FLAG_UNSCALED_MODEL) != 0 {
+                        *unscaled_model.get_or_insert_with(|| {
+                            let pos = *header.world_pos.add(tslot);
+                            let rot = *header.world_rot.add(tslot);
+                            crate::math::trs(pos, rot, [1.0, 1.0, 1.0], transform_measured)
+                        })
+                    } else {
+                        full_model
+                    };
                     let key_mirrored =
                         if entry.sb_index_count > 0 && (entry.flags & ENTRY_FLAG_HAS_MODEL) == 0 {
                             false

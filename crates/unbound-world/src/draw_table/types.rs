@@ -18,6 +18,9 @@ pub const ENTRY_FLAG_AUTO_INSTANCING: u32 = 1 << 3;
 pub const ENTRY_FLAG_RECEIVES_SHADOWS: u32 = 1 << 4;
 pub const ENTRY_FLAG_IS_LIT: u32 = 1 << 5;
 pub const ENTRY_FLAG_HAS_GRAB_PASS: u32 = 1 << 6;
+/// Bone-skinned pass draw: model matrix is the root bone's unscaled rigid TRS (position +
+/// rotation, scale = 1) while `mirrored` still tracks `SkinRoot.localToWorldMatrix` determinant < 0.
+pub const ENTRY_FLAG_UNSCALED_MODEL: u32 = 1 << 7;
 
 /// `NativeSortKey::sort_flags` bit: draw's shader declares a `GrabPass`.
 pub const SORT_KEY_FLAG_GRAB_PASS: u16 = 1 << 0;
@@ -83,6 +86,8 @@ pub(super) const GFX_OP_DRAW_INDEX_RANGE: u8 = 46;
 pub(super) const GFX_OP_DRAW_INDEX_RANGES: u8 = 52;
 /// `op::DRAW` flag bit matching `unbound_render::commands::Draw.clip.is_some()`.
 pub(super) const GFX_DRAW_FLAG_CLIP: u8 = 1;
+/// `op::DRAW` flag bit matching `unbound_render::commands::Draw.flip_winding`.
+pub(super) const GFX_DRAW_FLAG_FLIP_WINDING: u8 = 4;
 /// `op::DRAW` flag bit matching `unbound_render::commands::DRAW_FLAG_REUSE_PROPERTIES`.
 pub(super) const GFX_DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
 pub(super) const GFX_PROP_VECTOR_KIND: u8 = 1;

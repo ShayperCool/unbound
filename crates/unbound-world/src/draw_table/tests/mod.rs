@@ -456,3 +456,234 @@ fn fallback_queue_range_filters_out_of_range_visible_slots_and_preserves_unbound
     assert_eq!(res_trans.fallback_count, 3);
     assert_eq!(rw.draw_tables[0].fallback_scratch, vec![0, 1, 2]);
 }
+
+#[test]
+fn unscaled_model_entry_strips_scale_and_emits_flip_winding_for_mirrored_root() {
+    use super::types::{
+        ENTRY_FLAG_UNSCALED_MODEL, GFX_DRAW_FLAG_FLIP_WINDING, GFX_OP_DRAW,
+        PASS_MODE_BUILTIN_FORWARD,
+    };
+
+    let header = crate::world::create_root(false, 200, 4);
+    unsafe {
+        let pos = [3.0, -1.5, 2.25];
+        let rot = [0.0, 0.38268343, 0.0, 0.9238795]; // 45 deg around Y
+        let child =
+            crate::hierarchy::append_node(&mut *header, 0, pos, rot, [0.8, 0.4, 0.8], 1, 1, 0, 201);
+        assert_eq!(child, 1);
+        crate::hierarchy::ensure_world(&mut *header, 1, true);
+
+        let expected_rigid = crate::math::trs(pos, rot, [1.0, 1.0, 1.0], true);
+        let mut stamp = 1u32;
+        let check_draw_flags = |rw: &mut RenderWorld, pass_mode: u8, cur_stamp: u32| -> u8 {
+            let params = NativeShadowEmitParams {
+                stamp: cur_stamp,
+                range_low: 0,
+                range_high: 5000,
+                use_queue: 1,
+                optimize_state: 1,
+                can_direct_emit: 1,
+                pass_mode,
+                default_rendering_layer_mask: 0,
+                rendering_layer_str_id: 0,
+                sequence_start: 1,
+                ..Default::default()
+            };
+            let res = sort_and_emit_mixed(rw, 0, &params, &[], &[]);
+            assert_eq!(res.emitted_direct, 1);
+            let bytes = &rw.draw_table_mut(0).stream_bytes;
+            // `GFX_OP_DRAW` (9) header is 114 bytes; byte 113 holds draw flags (`4` = flip_winding).
+            assert_eq!(bytes[0], GFX_OP_DRAW, "expected GFX_OP_DRAW at byte 0");
+            bytes[113]
+        };
+
+        // 1. Positive non-uniform scale with ENTRY_FLAG_UNSCALED_MODEL -> rigid model, no flip flag.
+        let mut rw = RenderWorld::default();
+        rw.renderers.flags.push(RENDERER_FLAG_ALIVE);
+        rw.draw_table_mut(0).reset(stamp);
+        let mut seq = 1i64;
+        let entry = make_entry(
+            10,
+            20,
+            2000,
+            1,
+            0,
+            0,
+            0,
+            ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_UNSCALED_MODEL,
+            0,
+        );
+        rw.draw_table_mut(0).set_slot(
+            0,
+            stamp,
+            DRAW_SLOT_NATIVE,
+            header,
+            1,
+            0, // stale version so refresh_slot_transform runs
+            &[entry],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        assert!(rw.draw_table_mut(0).refresh_slot_transform(0, true));
+        {
+            let e = &rw.draw_table_mut(0).entries[0];
+            for c in 0..16 {
+                assert!(
+                    (e.model[c] - expected_rigid[c]).abs() < 1e-5,
+                    "col/row {c}: got {} expected {}",
+                    e.model[c],
+                    expected_rigid[c]
+                );
+            }
+            assert_eq!((e.state_mat >> 32) & 1, 0);
+        }
+        // Populate sort_keys from the refreshed entry and check both SRP and Built-in Forward emit.
+        let refreshed_entry = rw.draw_table_mut(0).entries[0];
+        for pass_mode in [PASS_MODE_SRP_TAGGED, PASS_MODE_BUILTIN_FORWARD] {
+            stamp += 1;
+            {
+                let dt = rw.draw_table_mut(0);
+                dt.reset(stamp);
+                dt.sort_keys.clear();
+            }
+            let mut s = 1i64;
+            rw.draw_table_mut(0).set_slot(
+                0,
+                stamp,
+                DRAW_SLOT_NATIVE,
+                header,
+                1,
+                *(*header).versions.add(1),
+                &[refreshed_entry],
+                None,
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut s,
+            );
+            let flags = check_draw_flags(&mut rw, pass_mode, stamp);
+            assert_eq!(flags & GFX_DRAW_FLAG_FLIP_WINDING, 0);
+        }
+
+        // 2. Negative scale on root -> rigid model (det +1), mirrored bit set, flip_winding stamped!
+        *(*header).local_scale.add(1) = [-2.0, 0.5, 3.0];
+        *(*header).node_flags.add(1) |= crate::hierarchy::NODE_FLAG_WORLD_DIRTY;
+        (*header).flags |= crate::hierarchy::HIERARCHY_FLAG_DIRTY;
+        *(*header).versions.add(1) += 1;
+        assert!(rw.draw_table_mut(0).refresh_slot_transform(0, true));
+        let mirrored_entry = rw.draw_table_mut(0).entries[0];
+        for c in 0..16 {
+            assert!((mirrored_entry.model[c] - expected_rigid[c]).abs() < 1e-5);
+        }
+        assert_eq!((mirrored_entry.state_mat >> 32) & 1, 1);
+        for pass_mode in [PASS_MODE_SRP_TAGGED, PASS_MODE_BUILTIN_FORWARD] {
+            stamp += 1;
+            {
+                let dt = rw.draw_table_mut(0);
+                dt.reset(stamp);
+                dt.sort_keys.clear();
+            }
+            let mut s = 1i64;
+            rw.draw_table_mut(0).set_slot(
+                0,
+                stamp,
+                DRAW_SLOT_NATIVE,
+                header,
+                1,
+                *(*header).versions.add(1),
+                &[mirrored_entry],
+                None,
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut s,
+            );
+            let flags = check_draw_flags(&mut rw, pass_mode, stamp);
+            assert_ne!(flags & GFX_DRAW_FLAG_FLIP_WINDING, 0);
+        }
+
+        // 3. Control: regular MeshRenderer (no ENTRY_FLAG_UNSCALED_MODEL) keeps full mirrored model
+        //    and does NOT stamp GFX_DRAW_FLAG_FLIP_WINDING (renderer flips winding from det < 0).
+        let regular_entry = make_entry(10, 20, 2000, 1, 0, 0, 0, ENTRY_FLAG_HAS_MODEL, 0);
+        stamp += 1;
+        {
+            let dt = rw.draw_table_mut(0);
+            dt.reset(stamp);
+            dt.sort_keys.clear();
+        }
+        let mut s = 1i64;
+        rw.draw_table_mut(0).set_slot(
+            0,
+            stamp,
+            DRAW_SLOT_NATIVE,
+            header,
+            1,
+            0,
+            &[regular_entry],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut s,
+        );
+        assert!(rw.draw_table_mut(0).refresh_slot_transform(0, true));
+        let refreshed_regular = rw.draw_table_mut(0).entries[0];
+        assert_eq!((refreshed_regular.state_mat >> 32) & 1, 1);
+        assert!(refreshed_regular.model != expected_rigid);
+        stamp += 1;
+        {
+            let dt = rw.draw_table_mut(0);
+            dt.reset(stamp);
+            dt.sort_keys.clear();
+        }
+        let mut s = 1i64;
+        rw.draw_table_mut(0).set_slot(
+            0,
+            stamp,
+            DRAW_SLOT_NATIVE,
+            header,
+            1,
+            *(*header).versions.add(1),
+            &[refreshed_regular],
+            None,
+            true,
+            0,
+            5000,
+            true,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut s,
+        );
+        assert_eq!(
+            check_draw_flags(&mut rw, PASS_MODE_SRP_TAGGED, stamp) & GFX_DRAW_FLAG_FLIP_WINDING,
+            0
+        );
+
+        crate::world::destroy_hierarchy(header);
+    }
+}

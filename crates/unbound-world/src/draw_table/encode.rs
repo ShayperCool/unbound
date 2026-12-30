@@ -1,11 +1,11 @@
 use super::lighting::{BuiltinLightStore, NativeBuiltinLight, ResolvedObjectLights};
 use super::types::{
-    DEFAULT_TEX_ST, ENTRY_FLAG_HAS_MODEL, GFX_DRAW_FLAG_CLIP, GFX_DRAW_FLAG_REUSE_PROPERTIES,
-    GFX_OP_DRAW, GFX_OP_DRAW_INDEX_RANGE, GFX_OP_DRAW_INDEX_RANGES, GFX_OP_INSTANCED_BATCH,
-    GFX_OP_KEYWORD, GFX_OP_STATE_OVERRIDE, GFX_PROP_ARRAY_KIND, GFX_PROP_MATRIX_KIND,
-    GFX_PROP_TEXTURE_KIND, GFX_PROP_VECTOR_KIND, IDENTITY_MATRIX, INSTANCED_BATCH_HAS_LIGHTMAP_ST,
-    LIGHT_TYPE_DIRECTIONAL, NativeDrawEntry, NativeDrawStringIds, NativeSlotLighting,
-    NativeSortKey, NativeStateOverride, NativeWindProp, SLOT_LIGHT_DIRECTIONAL,
+    DEFAULT_TEX_ST, ENTRY_FLAG_HAS_MODEL, GFX_DRAW_FLAG_CLIP, GFX_DRAW_FLAG_FLIP_WINDING,
+    GFX_DRAW_FLAG_REUSE_PROPERTIES, GFX_OP_DRAW, GFX_OP_DRAW_INDEX_RANGE, GFX_OP_DRAW_INDEX_RANGES,
+    GFX_OP_INSTANCED_BATCH, GFX_OP_KEYWORD, GFX_OP_STATE_OVERRIDE, GFX_PROP_ARRAY_KIND,
+    GFX_PROP_MATRIX_KIND, GFX_PROP_TEXTURE_KIND, GFX_PROP_VECTOR_KIND, IDENTITY_MATRIX,
+    INSTANCED_BATCH_HAS_LIGHTMAP_ST, LIGHT_TYPE_DIRECTIONAL, NativeDrawEntry, NativeDrawStringIds,
+    NativeSlotLighting, NativeSortKey, NativeStateOverride, NativeWindProp, SLOT_LIGHT_DIRECTIONAL,
     SLOT_LIGHT_HAS_LIGHTMAP, SLOT_LIGHT_HAS_OCCLUSION, SLOT_LIGHT_HAS_REFLECTION,
     SLOT_LIGHT_HAS_SH, SLOT_LIGHT_HAS_SHADOWMASK, SLOT_LIGHT_ZERO_SH, ZERO_SH_C, ZERO_VEC4,
 };
@@ -373,7 +373,13 @@ pub(super) fn write_draw_header(
     pass: i32,
     model: &[f32; 16],
     clip: Option<[f32; 4]>,
+    flip_winding: bool,
 ) -> usize {
+    let flip_flag = if flip_winding {
+        GFX_DRAW_FLAG_FLIP_WINDING
+    } else {
+        0
+    };
     #[cfg(target_endian = "little")]
     {
         const ONE_VEC4: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -391,12 +397,15 @@ pub(super) fn write_draw_header(
             std::ptr::copy_nonoverlapping(ONE_VEC4.as_ptr().cast::<u8>(), p.add(89), 16);
             if let Some(c) = clip {
                 std::ptr::write_unaligned(p.add(105).cast::<u64>(), 0u64);
-                *p.add(113) = GFX_DRAW_FLAG_CLIP;
+                *p.add(113) = GFX_DRAW_FLAG_CLIP | flip_flag;
                 std::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), p.add(114), 16);
                 std::ptr::write_unaligned(p.add(130).cast::<u32>(), 0u32);
             } else {
                 // mainTexture(8) + flags(1) + clip(16) + prop_count(4) = 29 zero bytes
                 std::ptr::write_bytes(p.add(105), 0, 29);
+                if flip_flag != 0 {
+                    *p.add(113) = flip_flag;
+                }
             }
             buf.set_len(old_len + 134);
         }
@@ -421,11 +430,13 @@ pub(super) fn write_draw_header(
         raw[101..105].copy_from_slice(&one);
         // mainTexture = 0 (105..113), flags (113), clip (114..130), prop_count = 0 (130..134)
         if let Some(c) = clip {
-            raw[113] = GFX_DRAW_FLAG_CLIP;
+            raw[113] = GFX_DRAW_FLAG_CLIP | flip_flag;
             raw[114..118].copy_from_slice(&c[0].to_le_bytes());
             raw[118..122].copy_from_slice(&c[1].to_le_bytes());
             raw[122..126].copy_from_slice(&c[2].to_le_bytes());
             raw[126..130].copy_from_slice(&c[3].to_le_bytes());
+        } else {
+            raw[113] = flip_flag;
         }
         let prop_count_pos = buf.len() + 130;
         buf.extend_from_slice(&raw);
@@ -444,9 +455,19 @@ pub(super) fn encode_draw_no_props(
     pass: i32,
     model: &[f32; 16],
     clip: Option<[f32; 4]>,
+    flip_winding: bool,
     prev_props: &mut Option<(usize, usize)>,
 ) {
-    let _ = write_draw_header(buf, mesh, submesh, material, pass, model, clip);
+    let _ = write_draw_header(
+        buf,
+        mesh,
+        submesh,
+        material,
+        pass,
+        model,
+        clip,
+        flip_winding,
+    );
     *prev_props = None;
 }
 
@@ -463,7 +484,13 @@ pub(super) fn encode_draw_reuse_props(
     pass: i32,
     model: &[f32; 16],
     clip: Option<[f32; 4]>,
+    flip_winding: bool,
 ) {
+    let flip_flag = if flip_winding {
+        GFX_DRAW_FLAG_FLIP_WINDING
+    } else {
+        0
+    };
     #[cfg(target_endian = "little")]
     {
         const ONE_VEC4: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -481,10 +508,10 @@ pub(super) fn encode_draw_reuse_props(
             std::ptr::copy_nonoverlapping(ONE_VEC4.as_ptr().cast::<u8>(), p.add(89), 16);
             std::ptr::write_unaligned(p.add(105).cast::<u64>(), 0u64);
             if let Some(c) = clip {
-                *p.add(113) = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES;
+                *p.add(113) = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES | flip_flag;
                 std::ptr::copy_nonoverlapping(c.as_ptr().cast::<u8>(), p.add(114), 16);
             } else {
-                *p.add(113) = GFX_DRAW_FLAG_REUSE_PROPERTIES;
+                *p.add(113) = GFX_DRAW_FLAG_REUSE_PROPERTIES | flip_flag;
                 std::ptr::write_bytes(p.add(114), 0, 16);
             }
             buf.set_len(old_len + 130);
@@ -508,13 +535,13 @@ pub(super) fn encode_draw_reuse_props(
         raw[97..101].copy_from_slice(&one);
         raw[101..105].copy_from_slice(&one);
         if let Some(c) = clip {
-            raw[113] = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES;
+            raw[113] = GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES | flip_flag;
             raw[114..118].copy_from_slice(&c[0].to_le_bytes());
             raw[118..122].copy_from_slice(&c[1].to_le_bytes());
             raw[122..126].copy_from_slice(&c[2].to_le_bytes());
             raw[126..130].copy_from_slice(&c[3].to_le_bytes());
         } else {
-            raw[113] = GFX_DRAW_FLAG_REUSE_PROPERTIES;
+            raw[113] = GFX_DRAW_FLAG_REUSE_PROPERTIES | flip_flag;
         }
         buf.extend_from_slice(&raw);
     }
@@ -537,14 +564,23 @@ pub(super) fn encode_draw_ex(
     need_lightmaps: bool,
     need_probes: bool,
     need_reflections: bool,
-    _unused: bool,
+    flip_winding: bool,
     builtin_vertex_lights: Option<(&BuiltinLightStore, f32, f32)>,
     builtin_sh: Option<&[[f32; 4]; 7]>,
     wind_props: &[NativeWindProp],
     clip: Option<[f32; 4]>,
     prev_props: &mut Option<(usize, usize)>,
 ) {
-    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, pass, model, clip);
+    let prop_count_pos = write_draw_header(
+        buf,
+        mesh,
+        submesh,
+        material,
+        pass,
+        model,
+        clip,
+        flip_winding,
+    );
     let mut prop_count = 0u32;
 
     if rendering_layer_mask != default_rlm && rlm_str_id != 0 {
@@ -765,8 +801,18 @@ pub(super) fn encode_builtin_forward_add_draw(
     ids: &NativeDrawStringIds,
     wind_props: &[NativeWindProp],
     clip: Option<[f32; 4]>,
+    flip_winding: bool,
 ) {
-    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, add_pass, model, clip);
+    let prop_count_pos = write_draw_header(
+        buf,
+        mesh,
+        submesh,
+        material,
+        add_pass,
+        model,
+        clip,
+        flip_winding,
+    );
     let mut prop_count = 0u32;
 
     if ids.light_color0 != 0 {

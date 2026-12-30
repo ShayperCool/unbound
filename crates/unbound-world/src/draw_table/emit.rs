@@ -10,15 +10,15 @@ use super::sort_dispatch::{sort_by_sequence_vec, sort_keys_vec_with_scratch};
 use super::table::DrawTable;
 use super::types::{
     DEFAULT_TEX_ST, ENTRY_FLAG_AUTO_INSTANCING, ENTRY_FLAG_HAS_MODEL, ENTRY_FLAG_IS_LIT,
-    ENTRY_FLAG_IS_STATIC_BATCHED, ENTRY_FLAG_RECEIVES_SHADOWS, GFX_FORWARD_PASSES,
-    GFX_TAGGED_PASSES, IDENTITY_MATRIX, KW_BIT_SHADOWS_SCREEN, KW_BIT_VERTEXLIGHT_ON,
-    MAX_GPU_INSTANCES_PER_BATCH, NativeEmitSegment, NativeShadowEmitParams, NativeShadowEmitResult,
-    PASS_MODE_BUILTIN_FORWARD, PASS_MODE_EXPLICIT, PER_OBJECT_LIGHT_DATA, PER_OBJECT_LIGHT_INDICES,
-    PER_OBJECT_LIGHT_PROBE, PER_OBJECT_LIGHTMAPS, PER_OBJECT_OCCLUSION_PROBE,
-    PER_OBJECT_REFLECTION_PROBE_DATA, PER_OBJECT_REFLECTION_PROBES, SLOT_LIGHT_BAKED_STATIC_ST,
-    SLOT_LIGHT_HAS_LIGHTMAP, SORT_CRITERIA_NONE, SORT_CRITERIA_OPTIMIZE_STATE_CHANGES,
-    SORT_CRITERIA_RENDER_QUEUE, SORT_CRITERIA_SORTING_LAYER, SORT_FLAG_SKIP_SORT,
-    try_submit_direct_stream,
+    ENTRY_FLAG_IS_STATIC_BATCHED, ENTRY_FLAG_RECEIVES_SHADOWS, ENTRY_FLAG_UNSCALED_MODEL,
+    GFX_FORWARD_PASSES, GFX_TAGGED_PASSES, IDENTITY_MATRIX, KW_BIT_SHADOWS_SCREEN,
+    KW_BIT_VERTEXLIGHT_ON, MAX_GPU_INSTANCES_PER_BATCH, NativeEmitSegment, NativeShadowEmitParams,
+    NativeShadowEmitResult, PASS_MODE_BUILTIN_FORWARD, PASS_MODE_EXPLICIT, PER_OBJECT_LIGHT_DATA,
+    PER_OBJECT_LIGHT_INDICES, PER_OBJECT_LIGHT_PROBE, PER_OBJECT_LIGHTMAPS,
+    PER_OBJECT_OCCLUSION_PROBE, PER_OBJECT_REFLECTION_PROBE_DATA, PER_OBJECT_REFLECTION_PROBES,
+    SLOT_LIGHT_BAKED_STATIC_ST, SLOT_LIGHT_HAS_LIGHTMAP, SORT_CRITERIA_NONE,
+    SORT_CRITERIA_OPTIMIZE_STATE_CHANGES, SORT_CRITERIA_RENDER_QUEUE, SORT_CRITERIA_SORTING_LAYER,
+    SORT_FLAG_SKIP_SORT, try_submit_direct_stream,
 };
 use crate::render_world::RenderWorld;
 
@@ -214,6 +214,7 @@ pub(super) fn emit_sorted_segments(
         head_wind_profile_id: u32,
         wind_profiles: &super::NativeWindProfileStore,
         clip_rect: Option<[f32; 4]>,
+        flip_winding: bool,
         seg_prev_props: &mut Option<(usize, usize)>,
         seg_prev_prop_key: &mut Option<(u32, i32, ResolvedObjectLights)>,
     ) {
@@ -230,6 +231,7 @@ pub(super) fn emit_sorted_segments(
                 draw_pass,
                 model,
                 clip_rect,
+                flip_winding,
                 seg_prev_props,
             );
             *seg_prev_prop_key = None;
@@ -248,6 +250,7 @@ pub(super) fn emit_sorted_segments(
                 draw_pass,
                 model,
                 clip_rect,
+                flip_winding,
             );
         } else {
             let head_wind_props = wind_profiles.props_for(head_wind_profile_id);
@@ -271,7 +274,7 @@ pub(super) fn emit_sorted_segments(
                 need_lightmaps,
                 need_probes,
                 need_reflections,
-                false,
+                flip_winding,
                 None,
                 None,
                 head_wind_props,
@@ -468,6 +471,7 @@ pub(super) fn emit_sorted_segments(
             } else {
                 None
             };
+            let head_flip_winding = (head.flags & ENTRY_FLAG_UNSCALED_MODEL) != 0 && head_mirrored;
             encode_draw_ex(
                 stream_bytes,
                 head_mesh,
@@ -484,7 +488,7 @@ pub(super) fn emit_sorted_segments(
                 need_lightmaps,
                 need_probes,
                 need_reflections,
-                false,
+                head_flip_winding,
                 if has_vertex {
                     Some((builtin_lights, pixel_fade, vertex_fade))
                 } else {
@@ -546,6 +550,7 @@ pub(super) fn emit_sorted_segments(
                         &string_ids,
                         head_wind_props,
                         clip_rect,
+                        head_flip_winding,
                     );
                     seg_prev_props = None;
                     if kw_id != 0 && !already_global {
@@ -713,6 +718,7 @@ pub(super) fn emit_sorted_segments(
                     head_wind_profile_id,
                     wind_profiles,
                     clip_rect,
+                    false,
                     &mut seg_prev_props,
                     &mut seg_prev_prop_key,
                 );
@@ -855,6 +861,7 @@ pub(super) fn emit_sorted_segments(
                     head_wind_profile_id,
                     wind_profiles,
                     clip_rect,
+                    false,
                     &mut seg_prev_props,
                     &mut seg_prev_prop_key,
                 );
@@ -883,6 +890,7 @@ pub(super) fn emit_sorted_segments(
             } else {
                 &IDENTITY_MATRIX
             };
+            let head_flip_winding = (head.flags & ENTRY_FLAG_UNSCALED_MODEL) != 0 && head_mirrored;
             emit_draw_with_prop_reuse(
                 stream_bytes,
                 head_mesh,
@@ -904,6 +912,7 @@ pub(super) fn emit_sorted_segments(
                 head_wind_profile_id,
                 wind_profiles,
                 clip_rect,
+                head_flip_winding,
                 &mut seg_prev_props,
                 &mut seg_prev_prop_key,
             );

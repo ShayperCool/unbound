@@ -1260,9 +1260,11 @@ namespace Unbound.Runtime
         {
             if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
-            var model = skinRoot.LocalToWorldFast;
+            var fullModel = skinRoot.LocalToWorldFast;
+            var model = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
             if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
                 return false;
+            bool mirrored = IsMirrored(in fullModel);
             var materials = smr.m_Materials;
             int matCount = materials.Length;
             if (matCount == 0)
@@ -1293,6 +1295,7 @@ namespace Unbound.Runtime
             int sortLayerVal = smr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(smr.m_SortingLayerID);
             int sortOrder = smr.m_SortingOrder;
             uint baseFlags = RenderWorldNative.DrawEntryFlagHasModel
+                | RenderWorldNative.DrawEntryFlagUnscaledModel
                 | RenderWorldNative.DrawEntryFlagIsLit
                 | (smr.receiveShadows ? RenderWorldNative.DrawEntryFlagReceivesShadows : 0u);
             int addedCount = 0;
@@ -1312,7 +1315,7 @@ namespace Unbound.Runtime
                     MaterialHandle = cm.Handle,
                     VariantKey = 0UL,
                     HighKey = ((ulong)((uint)sortLayerVal ^ 0x80000000u) << 32) | ((uint)sortOrder ^ 0x80000000u),
-                    StateMat = (uint)mat.GetInstanceID() ^ 0x80000000u,
+                    StateMat = ((ulong)(mirrored ? 1u : 0u) << 32) | ((uint)mat.GetInstanceID() ^ 0x80000000u),
                     Triangles = tris,
                     Vertices = verts,
                     QueueKey = (uint)cm.Queue ^ 0x80000000u,
@@ -1378,7 +1381,8 @@ namespace Unbound.Runtime
             {
                 if (!smr.TryGetCurrentPassSkinnedMesh(out var skinMesh, out var skinRoot))
                     return false;
-                var skinModel = skinRoot.LocalToWorldFast;
+                var fullSkinModel = skinRoot.LocalToWorldFast;
+                var skinModel = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
                 if (!skinRoot.TryGetNativeTransformHandle(out var skinHeader, out var skinSlot, out var skinVersion))
                     return false;
                 var skinMats = smr.m_Materials;
@@ -1405,7 +1409,7 @@ namespace Unbound.Runtime
                 int sortLayerVal = smr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(smr.m_SortingLayerID);
                 int sortOrder = smr.m_SortingOrder;
                 ulong highKey = !isShadows ? (((ulong)((uint)sortLayerVal ^ 0x80000000u) << 32) | ((uint)sortOrder ^ 0x80000000u)) : 0UL;
-                bool mirrored = IsMirrored(in skinModel);
+                bool mirrored = IsMirrored(in fullSkinModel);
                 int addedCount = 0;
                 for (int mi = 0; mi < skinMatCount; mi++)
                 {
@@ -1438,7 +1442,7 @@ namespace Unbound.Runtime
                         RenderingLayerMask = 0u,
                         Queue = cm.Queue,
                         PassCount = 1,
-                        Flags = RenderWorldNative.DrawEntryFlagHasModel,
+                        Flags = RenderWorldNative.DrawEntryFlagHasModel | RenderWorldNative.DrawEntryFlagUnscaledModel,
                         MaterialSlot = matSlot,
                         RendererSlot = (uint)slot,
                         ExplicitPass = cm.ExplicitPass,
@@ -2037,10 +2041,11 @@ namespace Unbound.Runtime
         {
             if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
-            var model = skinRoot.LocalToWorldFast;
+            var fullModel = skinRoot.LocalToWorldFast;
+            var model = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
             if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
                 return false;
-            bool mirrored = IsMirrored(in model);
+            bool mirrored = IsMirrored(in fullModel);
             var materials = smr.m_Materials;
             int matCount = materials.Length;
             if (matCount == 0)
@@ -2116,7 +2121,7 @@ namespace Unbound.Runtime
                     RenderingLayerMask = rlm,
                     Queue = cm.Queue,
                     PassCount = cm.PassCount,
-                    Flags = RenderWorldNative.DrawEntryFlagHasModel,
+                    Flags = RenderWorldNative.DrawEntryFlagHasModel | RenderWorldNative.DrawEntryFlagUnscaledModel,
                     MaterialSlot = matSlot,
                     RendererSlot = (uint)slot,
                     ExplicitPass = GfxStream.TaggedPasses,

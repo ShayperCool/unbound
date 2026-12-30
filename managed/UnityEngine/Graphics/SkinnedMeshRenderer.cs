@@ -18,8 +18,9 @@ namespace UnityEngine
     /// A mesh deformed by blend shapes and bones: the shapes' deltas at the renderer's weights, then
     /// linear blend skinning, on the CPU once a frame however many cameras draw it. Each vertex
     /// moves by its bones' current world matrices times their bind poses, weighted (up to the
-    /// quality's bone count); pass draws skin into <see cref="SkinRoot"/> local space and submit
-    /// <c>SkinRoot.localToWorldMatrix</c> as the draw model matrix. A mesh without bone weights
+    /// quality's bone count); pass draws skin into unscaled <see cref="SkinRoot"/> rigid space
+    /// (position + rotation, unit scale) and submit that rigid matrix as <c>unity_ObjectToWorld</c>,
+    /// matching Unity 6000.0.71f1. A mesh without bone weights
     /// draws like a MeshRenderer's (with its shapes).
     /// </summary>
     [ClassId(137)]
@@ -403,9 +404,11 @@ namespace UnityEngine
                             Matrix4x4 toRoot = default, normalToRoot = default;
                             if (rooted)
                             {
-                                var root = r.SkinRoot;
-                                toRoot = root.worldToLocalMatrix;
-                                normalToRoot = root.localToWorldMatrix.transpose;
+                                // Unity draws bone-skinned renderers with an unscaled root rigid matrix
+                                // TRS(root.position, root.rotation, 1) and skins positions/normals/tangents
+                                // into that rigid space (where (toRoot^-1)^T == toRoot).
+                                toRoot = SkinRootRigidInverse(r.SkinRoot);
+                                normalToRoot = toRoot;
                             }
 
                             var rt = r.transform;
@@ -1242,6 +1245,21 @@ namespace UnityEngine
             return changed;
         }
 
+        /// <summary>The unscaled rigid world transform of <paramref name="root"/> (position and
+        /// rotation with unit scale), matching the <c>unity_ObjectToWorld</c> matrix Unity submits
+        /// for bone-skinned <see cref="SkinnedMeshRenderer"/> pass draws.</summary>
+        internal static Matrix4x4 SkinRootRigidMatrix(Transform root)
+        {
+            root.GetPositionAndRotation(out var position, out var rotation);
+            return Matrix4x4.TRS(position, rotation, Vector3.one);
+        }
+
+        static Matrix4x4 SkinRootRigidInverse(Transform root)
+        {
+            root.GetPositionAndRotation(out var position, out var rotation);
+            return Matrix4x4.TRS(position, rotation, Vector3.one).inverseDoublePrecision;
+        }
+
         /// <summary>Computes bone skin matrices into <paramref name="cache"/> and reports whether
         /// any matrix, fallback, or bone count differs bit-for-bit from the cached skin.</summary>
         bool UpdateBoneMatrices(Mesh mesh, bool rooted, ref SkinCacheState cache)
@@ -1249,9 +1267,8 @@ namespace UnityEngine
             Matrix4x4 toRoot = default, normalToRoot = default;
             if (rooted)
             {
-                var root = SkinRoot;
-                toRoot = root.worldToLocalMatrix;
-                normalToRoot = root.localToWorldMatrix.transpose;
+                toRoot = SkinRootRigidInverse(SkinRoot);
+                normalToRoot = toRoot;
             }
             return UpdateBoneMatricesInto(mesh, rooted, toRoot, normalToRoot, ref cache);
         }
@@ -1622,9 +1639,7 @@ namespace UnityEngine
             get
             {
                 if (!IsSkinned) return base.MotionMatrix;
-                var root = m_RootBone != null ? m_RootBone : transform;
-                root.GetPositionAndRotation(out var position, out var rotation);
-                return Matrix4x4.TRS(position, rotation, Vector3.one);
+                return SkinRootRigidMatrix(SkinRoot);
             }
         }
 
@@ -1835,9 +1850,9 @@ namespace UnityEngine
             return mesh;
         }
 
-        // Pass draws skin into SkinRoot local space and submit SkinRoot.localToWorldMatrix, while
-        // immediate ("now") skins submit an identity model. Match the effective root bone's winding
-        // parity (rootBone when set, else transform) against the submitted model determinant.
+        // Pass draws skin into unscaled SkinRoot rigid space and submit SkinRootRigidMatrix (det +1),
+        // while immediate ("now") skins submit identity (det +1). Match the effective root bone's
+        // winding parity (rootBone when set, else transform) against the submitted model determinant.
         internal override bool DrawFlipWinding(in Matrix4x4 model) => Compat.RenderingMeasured
             && (((IsSkinned ? SkinRoot : transform).localToWorldMatrix.determinant < 0) != (model.determinant < 0));
 
@@ -1865,7 +1880,7 @@ namespace UnityEngine
             {
                 return HasShapes || m_GraphicsOutputRequested ? Deform(now, reuse) : m_Mesh;
             }
-            model = !now ? SkinRoot.localToWorldMatrix : Matrix4x4.identity;
+            model = !now ? SkinRootRigidMatrix(SkinRoot) : Matrix4x4.identity;
             // forceMatrixRecalculationPerRender "must be set ... to manually render a skinned mesh
             // multiple times within a single update" (the Scripting API): each draw then skins now,
             // apart from the pass's skin (measured: renderapi prevskin.force.forced).
