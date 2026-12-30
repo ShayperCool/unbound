@@ -145,6 +145,14 @@ namespace UnityEngine
             }
         }
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_CoroutinesHead = null;
+            m_InvokesHead = null;
+            m_CachedMessages = null;
+            base.DetachDestroyedReferences();
+        }
+
         public MonoBehaviour()
         {
             if (Compat.UncreatedObjectWrappersMeasured && m_InstanceID == 0 && m_Destroyed)

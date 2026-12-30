@@ -278,6 +278,13 @@ namespace UnityEngine
             if (m_GameObject != null && !m_GameObject.m_Destroyed) SendHierarchyChanged(m_GameObject.m_Transform);
         }
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_Camera = null;
+            m_DepthRenderers = null;
+            base.DetachDestroyedReferences();
+        }
+
         internal RenderMode RenderModeFast()
         {
             var root = rootCanvas;
@@ -1110,6 +1117,19 @@ namespace UnityEngine
             m_OwningCanvas = null;
             m_OwningTopoVer = -1;
             if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
+        }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_Materials = Array.Empty<Material>();
+            m_PopMaterials = Array.Empty<Material>();
+            m_MaterialCount = 0;
+            m_PopMaterialCount = 0;
+            m_Texture = null;
+            m_AlphaTexture = null;
+            m_DepthCanvas = null;
+            m_DepthRoot = null;
+            base.DetachDestroyedReferences();
         }
 
         public void Clear()

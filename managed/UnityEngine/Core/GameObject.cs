@@ -1075,6 +1075,19 @@ namespace UnityEngine
         {
             SceneRegistry.RemoveRoot(this);
         }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_Components.Clear();
+            m_Components.TrimExcess();
+            m_Transform = null;
+            m_Canvas = null;
+            if ((m_GoFlags & GoFlagHasRareData) != 0)
+            {
+                s_RareData?.Remove(this);
+                SetGoFlag(GoFlagHasRareData, false);
+            }
+        }
     }
 
 

@@ -165,9 +165,20 @@ namespace UnityEngine
             m_BlockMaterials = null;
             if (this is MeshRenderer mr)
             {
+                mr.ReleaseStreamedMeshOnDestroy();
                 StaticBatchingUtility.OnRendererDestroyed(mr);
                 if (!RenderWorldNative.HasDrawTable) s_AnyStateVersion++;
             }
+        }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_MaterialSlots = Array.Empty<Material>();
+            m_PropertyBlock = null;
+            m_MaterialBlocks = null;
+            m_LODGroup = null;
+            m_WorldBoundsTransform = null;
+            base.DetachDestroyedReferences();
         }
 
         internal static int s_AnyStateVersion;
@@ -1414,6 +1425,28 @@ namespace UnityEngine
         public int subMeshStartIndex => m_StaticBatched ? m_StaticBatchFirstSubMesh : 0;
         Mesh m_StreamedMesh;
         (Mesh, int, Mesh, int, Mesh, int) m_StreamedKey;
+
+        internal void ReleaseStreamedMeshOnDestroy()
+        {
+            if (m_StreamedMesh != null)
+            {
+                Object.DestroyImmediate(m_StreamedMesh);
+                m_StreamedMesh = null;
+                m_StreamedKey = default;
+            }
+        }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_CachedMeshFilter = null;
+            m_MeshFilterCached = false;
+            m_NativeMeshRef = null;
+            m_AdditionalVertexStreams = null;
+            m_EnlightenVertexStream = null;
+            m_StreamedMesh = null;
+            m_StreamedKey = default;
+            base.DetachDestroyedReferences();
+        }
         /// <summary>The UV channel realtime lightmap UVs are drawn from (TEXCOORD2).</summary>
         const int RealtimeUVChannel = 2;
 

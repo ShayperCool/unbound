@@ -513,6 +513,13 @@ namespace UnityEngine
             Horizontal = 0,
             Vertical = 1,
         }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_CachedRectParent = null;
+            m_DrivenBy = null;
+            base.DetachDestroyedReferences();
+        }
     }
 
     [Flags]

@@ -652,6 +652,11 @@ namespace UnityEngine
         // Called when the engine object is gone; subclasses release what they hold.
         internal virtual void OnEngineDestroy() { }
 
+        /// <summary>Severs engine-owned managed graph references after all <see cref="OnEngineDestroy"/>
+        /// callbacks in a destroyed object/subtree have completed, matching Unity's native C++ teardown
+        /// so a lingering managed reference to one destroyed object cannot retain an entire scene graph.</summary>
+        internal virtual void DetachDestroyedReferences() { }
+
         /// <summary>Returns a callback that releases native GPU/audio handles owned by this asset
         /// without capturing a reference to the managed <see cref="Object"/> itself, for GC-verified
         /// unloading in <c>Resources.UnloadUnusedAssets</c>.</summary>

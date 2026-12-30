@@ -87,6 +87,19 @@ namespace UnityEngine
             W.ForgetIgnoredPairs(this);
         }
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_Material = null;
+            m_UsedMaterial = null;
+            m_AttachedBody = null;
+            m_AttachedArticulation = null;
+            m_ShapeArticulationTree = null;
+            m_Space = null;
+            m_ExtraShapes.Clear();
+            m_ExtraShapes.TrimExcess();
+            base.DetachDestroyedReferences();
+        }
+
         public bool enabled
         {
             get { MainThreadCheck.Check("get_enabled"); return m_Enabled; }
@@ -726,6 +739,13 @@ namespace UnityEngine
         Mesh m_WarnedArticulationMesh;
 
         public MeshCollider() { }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_Mesh = null;
+            m_WarnedArticulationMesh = null;
+            base.DetachDestroyedReferences();
+        }
 
         internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
         {

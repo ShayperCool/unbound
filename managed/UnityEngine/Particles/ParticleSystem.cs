@@ -74,7 +74,7 @@ namespace UnityEngine
         public bool isPlaying => Completed.m_IsPlaying && !m_IsPaused;
         // A zero rate, an empty system and the start delay still count as emitting. The
         // module switch gates this observation without changing the playback state.
-        public bool isEmitting => Completed.m_IsPlaying && !m_IsPaused && !m_StopEmitting && m_Emission.enabled;
+        public bool isEmitting => Completed.m_IsPlaying && !m_IsPaused && !m_StopEmitting && m_Emission != null && m_Emission.enabled;
         public bool isStopped => !Completed.m_IsPlaying && !m_IsPaused;
         public bool isPaused => Completed.m_IsPaused;
         public int particleCount => Completed.m_Count;
@@ -82,7 +82,7 @@ namespace UnityEngine
         public float time
         {
             get => Completed.m_Time;
-            set => Completed.m_Time = Mathf.Clamp(value, 0f, m_Main.duration);
+            set { ThrowIfDestroyed(); Completed.m_Time = Mathf.Clamp(value, 0f, m_Main.duration); }
         }
 
         public float totalTime => Completed.m_TotalTime;
@@ -166,6 +166,7 @@ namespace UnityEngine
 
         internal ParticleSystem ModifiedByScript()
         {
+            ThrowIfDestroyed();
             if (m_IsPlaying) m_ProceduralLost = true;
             BumpParticleStateVersion();
             return this;
@@ -2051,6 +2052,52 @@ namespace UnityEngine
             ClearTriggerEvents();
             foreach (var e in m_SubEmitters.emitters)
                 if (e.system != null && e.system.m_SubEmitterParent == this) e.system.m_SubEmitterParent = null;
+        }
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_Particles = Array.Empty<Particle>();
+            m_Count = 0;
+            if (m_Custom != null) { m_Custom[0] = null; m_Custom[1] = null; }
+            m_BurstCycles = Array.Empty<int>();
+            m_SlotMarks = Array.Empty<SlotMark>();
+            m_SlotPoints = Array.Empty<Vector3>();
+            m_PreStepAges = Array.Empty<float>();
+            m_WorldCollideSteps = Array.Empty<NativeWorldCollisionStep>();
+            m_PendingCollisions = Array.Empty<PendingCollision>();
+            m_PendingCollisionCount = 0;
+            m_CollisionEvents.Clear();
+            m_CollisionEvents.TrimExcess();
+            m_CullingRenderer = null;
+            m_SubEmitterParent = null;
+            m_CachedNoJobMb = null;
+            // Release all 23 module data objects (curves, gradients, lists, cross-object refs).
+            // Destroyed module handles return fallback values via ModuleHasNoOwner (6000.0.71f1),
+            // and writes / playback queries throw MissingReferenceException via ThrowIfDestroyed().
+            m_Main = null;
+            m_Emission = null;
+            m_Shape = null;
+            m_Velocity = null;
+            m_LimitVelocity = null;
+            m_InheritVelocity = null;
+            m_LifetimeByEmitterSpeed = null;
+            m_Force = null;
+            m_Color = null;
+            m_ColorBySpeed = null;
+            m_Size = null;
+            m_SizeBySpeed = null;
+            m_Rotation = null;
+            m_RotationBySpeed = null;
+            m_ExternalForces = null;
+            m_Noise = null;
+            m_Collision = null;
+            m_Trigger = null;
+            m_SubEmitters = null;
+            m_TextureSheet = null;
+            m_Lights = null;
+            m_Trails = null;
+            m_CustomData = null;
+            base.DetachDestroyedReferences();
         }
 
         // ------------------------------------------------------------------ culling

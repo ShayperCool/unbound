@@ -466,6 +466,12 @@ namespace UnityEngine
             ParticleSystemSimulationSpace m_LastNativeSimSpace;
             ParticleSystemScalingMode m_LastNativeScalingMode;
             Transform m_LastNativeCustomSimSpace;
+
+            internal void DetachDestroyedReferences()
+            {
+                m_LastNativeCamera = null;
+                m_LastNativeCustomSimSpace = null;
+            }
             bool m_LastNativeTrailWorldSpace;
             ulong m_LastNativeSourceMeshesHash;
             int m_LastNativeParticleCount;

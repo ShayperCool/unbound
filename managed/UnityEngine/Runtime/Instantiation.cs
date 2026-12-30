@@ -572,6 +572,12 @@ namespace Unbound.Runtime
             foreach (var (_, dst) in clone.Pairs) dst.MarkDestroyed();
             foreach (var (_, dst) in clone.Pairs)
                 if (dst is Transform t) t.m_GameObject.MarkDestroyed();
+            foreach (var (_, dst) in clone.Pairs)
+            {
+                if (dst is Transform t && t.m_GameObject != null)
+                    t.m_GameObject.DetachDestroyedReferences();
+                dst.DetachDestroyedReferences();
+            }
         }
 
         static Transform CloneTree(Transform source, Transform parentClone, SceneHandle scene, Dictionary<Object, Object> map, List<(Component, Component)> pairs,
@@ -913,6 +919,7 @@ namespace Unbound.Runtime
             Lifecycle.OnComponentDestroyed(c);
             if (go != null) IdentityLists.Remove(go.m_Components, c);
             c.MarkDestroyed();
+            c.DetachDestroyedReferences();
         }
 
         static void DestroyGameObject(GameObject root)
@@ -993,6 +1000,13 @@ namespace Unbound.Runtime
                 for (int j = 0; j < comps.Count; j++) comps[j].MarkDestroyed();
                 go.MarkDestroyed();
             }
+            for (int i = 0; i < all.Count; i++)
+            {
+                var go = all[i];
+                var comps = go.m_Components;
+                for (int j = 0; j < comps.Count; j++) comps[j].DetachDestroyedReferences();
+                go.DetachDestroyedReferences();
+            }
         }
 
         // Children deactivate before their parent; OnDestroy below still walks parent first.
@@ -1045,6 +1059,7 @@ namespace Unbound.Runtime
                 if (obj is Component c && c.m_GameObject is not null)
                     IdentityLists.Remove(c.m_GameObject.m_Components, c);
                 obj.MarkDestroyed();
+                obj.DetachDestroyedReferences();
             }
         }
 

@@ -355,6 +355,7 @@ namespace UnityEngine
             foreach (var pair in s_Renderers)
                 if (pair.Value.Scene == scene) s_Released.Add(pair.Key);
             foreach (var renderer in s_Released) s_Renderers.Remove(renderer);
+            s_Released.Clear();
             foreach (var atlas in scene.Atlases) Object.DestroyImmediate(atlas);
             foreach (var directionality in scene.Directionality)
                 if (directionality != null) Object.DestroyImmediate(directionality);

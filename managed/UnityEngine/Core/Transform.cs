@@ -1955,6 +1955,14 @@ namespace UnityEngine
 
         void InvalidValue(string property, Vector3 value) =>
             Debug.LogError($"transform.{property} assign attempt for '{name}' is not valid. Input {property} is {{ {value.x}, {value.y}, {value.z} }}.", this);
+
+        internal override void DetachDestroyedReferences()
+        {
+            m_Parent = null;
+            m_Children.Clear();
+            m_Children.TrimExcess();
+            base.DetachDestroyedReferences();
+        }
     }
 
     internal enum RotationOrder

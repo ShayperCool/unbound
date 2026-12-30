@@ -2195,6 +2195,8 @@ namespace Unbound.Runtime
         static Collision s_ReusedCollision = new Collision();
         static readonly List<ContactPoint> s_CollisionPoints = new List<ContactPoint>(16);
 
+        internal static void ClearReusedCollision() => s_ReusedCollision.Reset();
+
         static void InvokePhysicsReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, object argument) =>
             ScriptMessages.InvokeCompiledCallback(mb, call, name, argument);
 

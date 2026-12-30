@@ -326,6 +326,8 @@ namespace UnityEngine
             Unbound.Runtime.Lifecycle.CompactRemoved();
             Transform.CompactPendingDirty();
             RenderTexture.ReleaseIdleTemporaries();
+            Texture.PruneDeadWeakReferences();
+            Unbound.Runtime.PhysicsWorld.ClearReusedCollision();
             Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
             Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();
             StaticBatchingUtility.PruneUnusedCombinedMeshes();

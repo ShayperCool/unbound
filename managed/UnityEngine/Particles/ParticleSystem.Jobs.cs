@@ -84,6 +84,7 @@ namespace UnityEngine
         /// change (pair.self*).</summary>
         internal void SyncForWrite()
         {
+            ThrowIfDestroyed();
             ParticleSystemManager.Sync();
             FinishStartedJobs();
             BumpParticleStateVersion();

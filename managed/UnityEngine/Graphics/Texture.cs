@@ -293,6 +293,28 @@ namespace UnityEngine
             }
         }
 
+        internal static void PruneDeadWeakReferences()
+        {
+            PruneWeakList(s_ImportedMipmapTextures);
+            PruneWeakList(s_GroupedTextures);
+
+            static void PruneWeakList(System.Collections.Generic.List<WeakReference<Texture>> list)
+            {
+                lock (list)
+                {
+                    int write = 0;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var entry = list[i];
+                        if (entry.TryGetTarget(out var tex) && tex != null && !tex.m_Destroyed)
+                            list[write++] = entry;
+                    }
+                    if (write < list.Count)
+                        list.RemoveRange(write, list.Count - write);
+                }
+            }
+        }
+
         internal static void LoadPendingImportedMipmapLimitGroups()
         {
             if (!Unbound.Runtime.Compat.MipmapLimitGroupsMeasured) return;

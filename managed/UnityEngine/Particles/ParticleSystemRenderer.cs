@@ -1427,6 +1427,15 @@ namespace UnityEngine
             }
         }
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_System = null;
+            m_Geometry.DetachDestroyedReferences();
+            m_Meshes.Clear();
+            m_Meshes.TrimExcess();
+            base.DetachDestroyedReferences();
+        }
+
         /// <summary>What a camera contributes to particle geometry.</summary>
         internal struct View
         {

@@ -2116,6 +2116,20 @@ namespace UnityEngine
             RemoveBufferUser(this);
         }
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_Mesh = null;
+            m_Bones = Array.Empty<Transform>();
+            m_RootBone = null;
+            m_BlendShapeWeights.Clear();
+            m_BlendShapeWeights.TrimExcess();
+            m_RigidSource = null;
+            m_RigidVertices = null;
+            m_RigidWeights = null;
+            m_SkinnedSource = null;
+            base.DetachDestroyedReferences();
+        }
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             ReadRendererData(body, resolver);

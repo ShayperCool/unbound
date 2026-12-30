@@ -28,6 +28,11 @@ namespace UnityEngine
 
         internal override string GetName() => m_GameObject != null ? m_GameObject.m_Name : m_Name;
 
+        internal override void DetachDestroyedReferences()
+        {
+            m_GameObject = null;
+        }
+
         internal override void SetName(string value)
         {
             if (m_GameObject != null) m_GameObject.m_Name = value;

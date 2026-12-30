@@ -215,6 +215,7 @@ namespace Unbound.Runtime
             rect.m_LocalRotation = savedRot;
             rect.m_LocalScale = savedScale;
             old.MarkDestroyed();
+            old.DetachDestroyedReferences();
             TransformWorldNative.BumpTopologyVersion();
             rect.InitializePoseSnapshot();
             rect.MarkChanged(deferDirty: false);
