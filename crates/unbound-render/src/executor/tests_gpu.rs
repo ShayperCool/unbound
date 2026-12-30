@@ -7143,3 +7143,472 @@ SubShader {
         "control pass without Fog Color must blend to scene unity_FogColor (blue), got {scene_px:?}"
     );
 }
+
+/// Headless GPU pixel-readback regression test for StretchedBillboard pivot axis orientation
+/// and particle trail ribbon rendering.
+///
+/// With upward velocity (0, 10, 0) and `pivot = (0, 2.8, 0)`, Unity shifts the stretched quad
+/// along +velocity (`+Y`) by `2 * pivot.y * size.y`, placing bright pixels in the upper-center
+/// region of the framebuffer with zero pixels in the right-sideways region where the pre-fix
+/// swapped-axis formula placed it. Also verifies a particle trail ribbon builds and rasterizes
+/// bright pixels along its horizontal path.
+#[test]
+fn stretched_billboard_pivot_and_trail_gpu_pixel_readback() {
+    use unbound_world::particle_mesh as pm;
+    use unbound_world::particles::{FLAG_AGE_INITIALIZED, NativeCurve, NativeParticle};
+
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!("unbound_particle_gpu_test_{unique}"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    struct TempDirCleanup(std::path::PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = TempDirCleanup(tmp_dir.clone());
+
+    std::fs::write(
+        tmp_dir.join("UnityCG.cginc"),
+        r#"#define fixed float
+#define fixed2 float2
+#define fixed3 float3
+#define fixed4 float4
+float4x4 unity_ObjectToWorld;
+float4x4 unity_MatrixVP;
+float4x4 unity_MatrixV;
+float4 UnityObjectToClipPos(float4 pos) {
+    return mul(unity_MatrixVP, mul(unity_ObjectToWorld, pos));
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(tmp_dir.join("UnityLightingCommon.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("HLSLSupport.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("UnityShaderVariables.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("UnityShaderUtilities.cginc"), "").unwrap();
+
+    std::fs::write(
+        tmp_dir.join("UnlitWhite.shader"),
+        r#"Shader "Tests/UnlitWhite" {
+SubShader {
+    Tags { "Queue"="Geometry" "RenderType"="Opaque" }
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        Color (1,1,1,1)
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let shader_settings = unbound_shaders::Settings {
+        includes: unbound_shaders::Includes {
+            project: tmp_dir.clone(),
+            packages: Vec::new(),
+            cg_includes: Some(tmp_dir.clone()),
+        },
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let mat_white = 9401u64;
+    renderer.apply(Upload::UpdateMaterial(
+        mat_white,
+        owned::Material {
+            shader: "Tests/UnlitWhite".into(),
+            ..Default::default()
+        },
+    ));
+
+    let api = pm::api();
+    let ident_mat: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    // Orthographic projection mapping world [-4, 4] x [-4, 4] x [-1, 1] -> NDC [-1, 1].
+    let ortho_proj: [f32; 16] = [
+        0.25, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let view = pm::NativeParticleView {
+        position: [0.0, 0.0, -10.0],
+        orthographic: 1,
+        right: [1.0, 0.0, 0.0],
+        orthographic_size: 4.0,
+        up: [0.0, 1.0, 0.0],
+        tan_half_fov: 0.57735026,
+        forward: [0.0, 0.0, 1.0],
+        aspect: 1.0,
+        velocity: [0.0, 0.0, 0.0],
+        _pad: 0,
+    };
+
+    let build_stretched_mesh = |pivot: [f32; 3]| -> (Vec<crate::protocol::Vector3>, Vec<u32>) {
+        let particle = NativeParticle {
+            position: [0.0, 0.0, 0.0],
+            velocity: [0.0, 10.0, 0.0],
+            animated_velocity: [0.0; 3],
+            inherited_velocity: [0.0; 3],
+            noise_impulse: [0.0; 3],
+            noise_sum: [0.0; 3],
+            axis_of_rotation: [0.0, 0.0, 1.0],
+            rotation: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            start_size: [0.6, 0.6, 0.6],
+            start_color: [255, 255, 255, 255],
+            random_seed: 1,
+            parent_random_seed: 1,
+            lifetime: 1.0,
+            start_lifetime: 2.0,
+            age_percent: 50.0,
+            inv_start_lifetime: 0.5,
+            mesh_index: 0,
+            emit_accumulator0: 0.0,
+            emit_accumulator1: 0.0,
+            flags: FLAG_AGE_INITIALIZED,
+            trail_id: 0,
+            custom_run: 0,
+            custom_age: 0.5,
+        };
+        let curves = [NativeCurve::default(); pm::MESH_CURVE_SLOTS];
+        let gradients = [pm::NativeGradient::default(); pm::MESH_GRADIENT_SLOTS];
+        let cfg = pm::NativeParticleBuildConfig {
+            flags: pm::BUILD_FLAG_MEASURED | pm::BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: pm::RENDER_MODE_STRETCH,
+            to_world: ident_mat,
+            emitter_scale: [1.0, 1.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            length_scale: 2.0,
+            velocity_scale: 0.0,
+            pivot,
+            max_particle_size: 100.0,
+            view,
+            ..Default::default()
+        };
+        let mut pos = [[0.0f32; 3]; 4];
+        let mut idx = [0i32; 6];
+        let out = pm::NativeParticleMeshOutputs {
+            positions: pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: idx.as_mut_ptr(),
+            vertex_capacity: 4,
+            index_capacity: 6,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = pm::NativeParticleMeshResult::default();
+        let ok = (api.build_quads)(
+            &particle,
+            1,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &out,
+            &mut res,
+        );
+        assert_eq!(ok, 1, "build_quads failed");
+        assert_eq!(res.vertex_count, 4);
+        assert_eq!(res.index_count, 6);
+        let verts = pos[..res.vertex_count as usize]
+            .iter()
+            .map(|p| crate::protocol::Vector3 {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+            })
+            .collect();
+        let indices = idx[..res.index_count as usize]
+            .iter()
+            .map(|&i| i as u32)
+            .collect();
+        (verts, indices)
+    };
+
+    const W: usize = 64;
+    const H: usize = 64;
+    let render_mesh = |r: &mut UnityRenderer,
+                       mesh_handle: u64,
+                       positions: Vec<crate::protocol::Vector3>,
+                       indices: Vec<u32>|
+     -> Vec<u8> {
+        let index_count = indices.len() as i32;
+        r.apply(Upload::UploadMesh(
+            mesh_handle,
+            owned::Mesh {
+                positions,
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: Default::default(),
+                indices,
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        let mut b = CommandBatch::new();
+        b.push(Command::BeginFrame {
+            screen_width: W as i32,
+            screen_height: H as i32,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b.push(Command::Viewport([0.0, 0.0, W as f32, H as f32]));
+        b.push(Command::Clear {
+            flags: 3,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        b.push(Command::Camera {
+            view: IDENTITY,
+            projection: ortho_proj,
+            clip_planes: Some([0.1, 100.0]),
+            flags: 0,
+        });
+        b.push(Command::Draw(commands::Draw {
+            mesh: mesh_handle,
+            submesh: 0,
+            material: mat_white,
+            pass: -1,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties: commands::ArenaRange::EMPTY,
+            flip_winding: false,
+            raw_winding: false,
+            tint: commands::DrawTint::None,
+        }));
+        b.push(Command::EndFrame);
+        r.execute(b);
+        r.read_pixels(0, [0, 0, W as i32, H as i32], false).unwrap()
+    };
+
+    let count_lit = |buf: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+        let mut lit = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * W + x) * 4;
+                if buf[off] >= 200 && buf[off + 1] >= 200 && buf[off + 2] >= 200 {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    };
+
+    // Control: pivot = (0, 0, 0) renders at x in [-0.3, 0.3], y in [-1.2, 0.0] -> center-bottom.
+    let (ctrl_v, ctrl_i) = build_stretched_mesh([0.0, 0.0, 0.0]);
+    let ctrl_px = render_mesh(&mut renderer, 9402, ctrl_v, ctrl_i);
+    assert!(
+        count_lit(&ctrl_px, 26, 38, 18, 36) > 10,
+        "control stretched quad (pivot=0) must rasterize in center-bottom band"
+    );
+    assert_eq!(
+        count_lit(&ctrl_px, 24, 40, 44, 64),
+        0,
+        "control stretched quad (pivot=0) must not light upper-center band"
+    );
+    assert_eq!(
+        count_lit(&ctrl_px, 44, 64, 0, 64),
+        0,
+        "control stretched quad (pivot=0) must not light right-sideways band"
+    );
+
+    // Fixed case: pivot = (0, 2.0, 0) shifts by +2 * 2.0 * 0.6 = +2.4 along +Y (velocity),
+    // placing the quad at x in [-0.3, 0.3], y in [+1.2, +2.4] -> upper-center band, with
+    // zero pixels in the right-sideways band where the pre-fix swapped-axis formula drew it.
+    let (piv_v, piv_i) = build_stretched_mesh([0.0, 2.0, 0.0]);
+    let piv_px = render_mesh(&mut renderer, 9403, piv_v, piv_i);
+    assert!(
+        count_lit(&piv_px, 26, 38, 40, 56) > 10,
+        "stretched quad with pivot=(0,2,0) must rasterize in upper-center band along +velocity"
+    );
+    assert_eq!(
+        count_lit(&piv_px, 44, 64, 0, 64),
+        0,
+        "stretched quad with pivot=(0,2,0) must not shift sideways into right band"
+    );
+    assert_eq!(
+        count_lit(&piv_px, 0, 64, 0, 36),
+        0,
+        "stretched quad with pivot=(0,2,0) must shift completely out of lower half"
+    );
+
+    // Trail ribbon check: build a horizontal trail ribbon across x in [-2, +2] at y = 0 and verify
+    // it rasterizes bright pixels across the horizontal center band.
+    let trails = [pm::NativeTrailInput {
+        head: [2.0, 0.0, 0.0],
+        width: 0.6,
+        color: [255, 255, 255, 255],
+        lifetime: 2.0,
+        head_time: 1.0,
+        width_random: 0.5,
+        color_random: 0.5,
+        point_offset: 0,
+        point_count: 3,
+        ribbon_offset: 0,
+        flags: 0,
+    }];
+    let trail_pts = [[-2.0, 0.0, 0.0], [-0.5, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let trail_times = [0.2, 0.5, 0.8];
+    let trail_cfg = pm::NativeTrailBuildConfig {
+        flags: pm::TRAIL_FLAG_MEASURED
+            | pm::TRAIL_FLAG_FAST_DEFAULT_UV
+            | pm::TRAIL_FLAG_WORLD_SPACE,
+        to_world: ident_mat,
+        trail_time: 1.0,
+        uniform_scale: 1.0,
+        maximum_size: 1.0,
+        texture_scale_x: 1.0,
+        view,
+        width_over_trail: NativeCurve {
+            scalar: 1.0,
+            ..Default::default()
+        },
+        color_over_trail: pm::NativeGradient {
+            color_max: [1.0, 1.0, 1.0, 1.0],
+            color_min: [1.0, 1.0, 1.0, 1.0],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut t_pos = [[0.0f32; 3]; 16];
+    let mut t_idx = [0i32; 36];
+    let t_out = pm::NativeParticleMeshOutputs {
+        positions: t_pos.as_mut_ptr(),
+        normals: std::ptr::null_mut(),
+        tangents: std::ptr::null_mut(),
+        colors: std::ptr::null_mut(),
+        uvs: [std::ptr::null_mut(); 8],
+        indices: t_idx.as_mut_ptr(),
+        vertex_capacity: 16,
+        index_capacity: 36,
+        particle_first: std::ptr::null_mut(),
+        particle_first_index: std::ptr::null_mut(),
+        particle_centres: std::ptr::null_mut(),
+        particle_transforms: std::ptr::null_mut(),
+        particle_capacity: 0,
+        _pad: 0,
+    };
+    let mut t_res = pm::NativeParticleMeshResult::default();
+    let t_ok = (api.build_trails)(
+        trails.as_ptr(),
+        trails.len() as u32,
+        trail_pts.as_ptr(),
+        trail_pts.len() as u32,
+        trail_times.as_ptr(),
+        trail_times.len() as u32,
+        std::ptr::null(),
+        std::ptr::null(),
+        0,
+        &trail_cfg,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        0,
+        std::ptr::null(),
+        &t_out,
+        &mut t_res,
+    );
+    assert_eq!(t_ok, 1, "build_trails failed");
+    assert!(t_res.vertex_count >= 8 && t_res.index_count >= 18);
+    let trail_verts: Vec<crate::protocol::Vector3> = t_pos[..t_res.vertex_count as usize]
+        .iter()
+        .map(|p| crate::protocol::Vector3 {
+            x: p[0],
+            y: p[1],
+            z: p[2],
+        })
+        .collect();
+    let trail_indices: Vec<u32> = t_idx[..t_res.index_count as usize]
+        .iter()
+        .map(|&i| i as u32)
+        .collect();
+    let trail_px = render_mesh(&mut renderer, 9404, trail_verts, trail_indices);
+    assert!(
+        count_lit(&trail_px, 16, 48, 28, 36) > 50,
+        "particle trail ribbon must rasterize across horizontal center band"
+    );
+    assert_eq!(
+        count_lit(&trail_px, 0, 64, 0, 20) + count_lit(&trail_px, 0, 64, 44, 64),
+        0,
+        "particle trail ribbon must not spill into outer vertical bands"
+    );
+}

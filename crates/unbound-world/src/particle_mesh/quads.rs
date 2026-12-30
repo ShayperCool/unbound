@@ -417,14 +417,13 @@ pub(super) unsafe fn emit_quad_particle(
                     let half = vec3_scale(vec3_scale_scalar(axis, width * 0.5_f32), scale);
                     let stretch_sqr = vec3_sqr_mag(stretch);
                     let head = if pre.has_pivot {
-                        let along = if stretch_sqr > 0.0 {
-                            vec3_normalize(stretch)
-                        } else {
-                            [0.0, 0.0, 0.0]
-                        };
+                        let vel_dir = vec3_scale_scalar(vw, 1.0_f32 / world_speed);
                         let pivot_v = vec3_add(
-                            vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0]),
-                            vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
+                            vec3_scale_scalar(
+                                vel_dir,
+                                2.0_f32 * cfg.pivot[1] * quad_size[1] * scale[1],
+                            ),
+                            vec3_scale_scalar(half, 2.0_f32 * cfg.pivot[0]),
                         );
                         vec3_add(position, pivot_v)
                     } else {
@@ -487,16 +486,22 @@ pub(super) unsafe fn emit_quad_particle(
                             scale,
                         ),
                     );
-                    let along = if vec3_sqr_mag(stretch) > 0.0 {
-                        vec3_normalize(stretch)
+                    let head = if pre.has_pivot {
+                        let vel_dir = quat_mul_vec3(
+                            cfg.output_rotation,
+                            vec3_scale_scalar(v, 1.0_f32 / speed),
+                        );
+                        let pivot_v = vec3_add(
+                            vec3_scale_scalar(
+                                vel_dir,
+                                2.0_f32 * cfg.pivot[1] * quad_size[1] * scale[1].abs(),
+                            ),
+                            vec3_scale_scalar(half, 2.0_f32 * cfg.pivot[0]),
+                        );
+                        vec3_add(position, pivot_v)
                     } else {
-                        [0.0, 0.0, 0.0]
+                        position
                     };
-                    let pivot_v = vec3_add(
-                        vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0].abs()),
-                        vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
-                    );
-                    let head = vec3_add(position, pivot_v);
                     let tail_head = vec3_sub(head, stretch);
                     let face = cross3(half, stretch);
                     let to_cam = if view.orthographic != 0 {

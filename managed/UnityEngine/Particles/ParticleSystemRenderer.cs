@@ -957,9 +957,9 @@ namespace UnityEngine
                 case ParticleSystemRenderMode.None: reach = 0f; break;
                 default: reach = HalfCubeDiagonal; break;
             }
-            // A stretched quad's pivot moves it pivot.x sizes along and 2·pivot.y sizes across
-            // (see Geometry.AddStretched); other quads move by the pivot in sizes. For 6000.0
-            // meshes, MeshReach already includes the mesh-bounds-scaled pivot offset.
+            // A stretched quad's pivot moves it 2·pivot.y sizes along velocity and pivot.x sizes
+            // across (see particle_mesh/quads.rs); other quads move by the pivot in sizes. For
+            // 6000.0 meshes, MeshReach already includes the mesh-bounds-scaled pivot offset.
             if (!(Compat.ParticleTrailsAndBakeMeasured && m_RenderMode == ParticleSystemRenderMode.Mesh))
                 reach += m_RenderMode == ParticleSystemRenderMode.Stretch ? Mathf.Abs(m_Pivot.x) + 2f * Mathf.Abs(m_Pivot.y) : m_Pivot.magnitude;
             // The speed part of a stretched length is the simulation-space speed, unscaled.

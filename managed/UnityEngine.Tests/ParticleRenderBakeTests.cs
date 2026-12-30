@@ -329,5 +329,82 @@ namespace UnityEngine.Tests
             Assert.Equal(Vector3.up, particles[0].axisOfRotation);
             Assert.Equal(Vector3.forward, particles[1].axisOfRotation);
         }
+
+        [Fact]
+        public void StretchedPivotMovesAlongVelocityByTwoPivotYAndAcrossByPivotX()
+        {
+            // Measured in Unity 6000.0.71f1: plain StretchedBillboard pivot.y shifts by
+            // +2 * pivot.y * size.y * scale.y along +velocity (even with negative lengthScale),
+            // and pivot.x shifts by +pivot.x * width * scale across the screen side axis.
+            var camera = FrontCamera();
+
+            var psBase = MakeSystem(r => { Stretched(r); r.lengthScale = 10f; r.pivot = Vector3.zero; });
+            Emit(psBase, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vBase = Bake(psBase, camera, out _, out _);
+
+            var psPivY = MakeSystem(r => { Stretched(r); r.lengthScale = 10f; r.pivot = new Vector3(0f, 2.8f, 0f); });
+            Emit(psPivY, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vPivY = Bake(psPivY, camera, out _, out _);
+            Near(vBase[0] + new Vector3(0f, 6.72f, 0f), vPivY[0]);
+            Near(vBase[1] + new Vector3(0f, 6.72f, 0f), vPivY[1]);
+
+            var psPivX = MakeSystem(r => { Stretched(r); r.lengthScale = 10f; r.pivot = new Vector3(2.8f, 0f, 0f); });
+            Emit(psPivX, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vPivX = Bake(psPivX, camera, out _, out _);
+            Near(vBase[0] + new Vector3(3.36f, 0f, 0f), vPivX[0]);
+            Near(vBase[1] + new Vector3(3.36f, 0f, 0f), vPivX[1]);
+
+            // Negative lengthScale (-2): pivot.y still moves +6.72 along +velocity, pivot.x flips (-3.36).
+            var psNegBase = MakeSystem(r => { Stretched(r); r.lengthScale = -2f; r.pivot = Vector3.zero; });
+            Emit(psNegBase, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vNegBase = Bake(psNegBase, camera, out _, out _);
+
+            var psNegY = MakeSystem(r => { Stretched(r); r.lengthScale = -2f; r.pivot = new Vector3(0f, 2.8f, 0f); });
+            Emit(psNegY, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vNegY = Bake(psNegY, camera, out _, out _);
+            Near(vNegBase[0] + new Vector3(0f, 6.72f, 0f), vNegY[0]);
+
+            var psNegX = MakeSystem(r => { Stretched(r); r.lengthScale = -2f; r.pivot = new Vector3(2.8f, 0f, 0f); });
+            Emit(psNegX, new Vector3(0f, 3.5f, 0f), new Vector3(0f, 14f, 0f), 1.2f);
+            var vNegX = Bake(psNegX, camera, out _, out _);
+            Near(vNegBase[0] + new Vector3(-3.36f, 0f, 0f), vNegX[0]);
+        }
+
+        [Fact]
+        public void RenderModeNoneWithTrailsStillBakesTrailGeometry()
+        {
+            var camera = FrontCamera();
+            var ps = MakeSystem(r => r.renderMode = ParticleSystemRenderMode.None);
+            var main = ps.main;
+            main.startLifetime = 2f;
+            main.startSpeed = 0f;
+            main.startSize = 0.5f;
+            var trails = ps.trails;
+            trails.enabled = true;
+            trails.mode = ParticleSystemTrailMode.PerParticle;
+            trails.ratio = 1f;
+            trails.lifetime = 1f;
+            trails.minVertexDistance = 0.05f;
+            trails.widthOverTrail = 0.4f;
+
+            Emit(ps, Vector3.zero, new Vector3(4f, 0f, 0f), 0.5f);
+            for (int i = 0; i < 6; i++)
+                ps.Simulate(0.05f, false, false, false);
+
+            var rdr = ps.GetComponent<ParticleSystemRenderer>();
+            Assert.False(rdr.BuildDirectGeometry(camera, out _));
+            Assert.True(rdr.BuildDirectTrailsGeometry(camera, out var trailGeom));
+            Assert.True(trailGeom.VertexCount >= 4, $"Expected direct trail vertices with RenderMode.None, got {trailGeom.VertexCount}");
+            var trailMesh = new Mesh();
+            try
+            {
+                rdr.BakeTrailsMesh(trailMesh, camera, true);
+                Assert.True(trailMesh.vertexCount >= 4, $"Expected baked trail vertices with RenderMode.None, got {trailMesh.vertexCount}");
+            }
+            finally
+            {
+                Object.DestroyImmediate(trailMesh);
+            }
+        }
     }
 }

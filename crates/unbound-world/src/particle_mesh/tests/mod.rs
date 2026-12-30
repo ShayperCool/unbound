@@ -1658,3 +1658,240 @@ fn native_staging_monotonic_index_cache_and_mesh_precomputed_parity() {
 
     ffi_buffer_destroy(buf_id);
 }
+
+#[test]
+fn stretched_billboard_pivot_moves_along_velocity_by_2_pivot_y_and_across_by_pivot_x() {
+    // Verified against Unity 6000.0.71f1 BakeMesh: for plain StretchedBillboard quads,
+    // pivot.y translates by +2 * pivot.y * size.y * scale.y along +velocity (even when
+    // lengthScale < 0), while pivot.x translates by +pivot.x * width * scale along screen_side.
+    fn bake_single(
+        flags: u32,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        size: [f32; 3],
+        length_scale: f32,
+        pivot: [f32; 3],
+        emitter_scale: [f32; 3],
+    ) -> [[f32; 3]; 4] {
+        let mut p = sample_particle(0);
+        p.position = pos;
+        p.velocity = vel;
+        p.animated_velocity = [0.0; 3];
+        p.inherited_velocity = [0.0; 3];
+        p.noise_impulse = [0.0; 3];
+        p.noise_sum = [0.0; 3];
+        p.start_size = size;
+        p.rotation = [0.0; 3];
+        p.axis_of_rotation = [0.0, 0.0, 1.0];
+        p.start_color = [255, 255, 255, 255];
+        p.lifetime = 1.5;
+        p.start_lifetime = 2.0;
+        p.age_percent = 0.25;
+        p.inv_start_lifetime = 0.5;
+        p.random_seed = 1;
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let cfg = NativeParticleBuildConfig {
+            flags,
+            render_mode: RENDER_MODE_STRETCH,
+            length_scale,
+            velocity_scale: 0.0,
+            min_particle_size: 0.0,
+            max_particle_size: 2.0,
+            pivot,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale,
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+        let mut out_pos = [[0.0_f32; 3]; 4];
+        let mut out_idx = [0i32; 6];
+        let out = NativeParticleMeshOutputs {
+            positions: out_pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: out_idx.as_mut_ptr(),
+            vertex_capacity: 4,
+            index_capacity: 6,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_quads(
+                &p,
+                1,
+                &cfg,
+                curves.as_ptr(),
+                curves.len() as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                gradients.len() as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &out,
+                &mut res,
+            ),
+            1
+        );
+        assert_eq!(res.vertex_count, 4);
+        out_pos
+    }
+
+    for flags in [BUILD_FLAG_MEASURED, 0] {
+        // 1) pivot=(0, 2.8, 0) with upward velocity: moves +2 * 2.8 * 1.2 = +6.72 along +Y, 0 along X.
+        let base = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        let piv_y = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [0.0, 2.8, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!((piv_y[0][0] - base[0][0]).abs() < 1e-4);
+        assert!(((piv_y[0][1] - base[0][1]) - 6.72).abs() < 1e-4);
+
+        // 2) pivot=(2.8, 0, 0) with upward velocity: moves +2.8 * 1.2 = +3.36 along +X, 0 along Y.
+        let piv_x = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [2.8, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!(((piv_x[0][0] - base[0][0]) - 3.36).abs() < 1e-4);
+        assert!((piv_x[0][1] - base[0][1]).abs() < 1e-4);
+
+        // 3) Separate 3D size (1.2, 3.6, 1.2) with pivot=(0, 2.8, 0): uses size.y=3.6 (+20.16 along +Y).
+        let sol_base = bake_single(
+            flags | BUILD_FLAG_STORAGE_3D_SIZE | BUILD_FLAG_HAS_NON_UNIFORM_SIZES,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 3.6, 1.2],
+            10.0,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        let sol_piv = bake_single(
+            flags | BUILD_FLAG_STORAGE_3D_SIZE | BUILD_FLAG_HAS_NON_UNIFORM_SIZES,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 3.6, 1.2],
+            10.0,
+            [0.0, 2.8, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!((sol_piv[0][0] - sol_base[0][0]).abs() < 1e-4);
+        assert!(((sol_piv[0][1] - sol_base[0][1]) - 20.16).abs() < 1e-4);
+
+        // 4) Non-uniform emitter scale (2, 3, 4): pivot.y scales by scale.y=3 (+20.16), pivot.x by scale.x=2 (+6.72).
+        let sc_base = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [0.0, 0.0, 0.0],
+            [2.0, 3.0, 4.0],
+        );
+        let sc_piv_y = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [0.0, 2.8, 0.0],
+            [2.0, 3.0, 4.0],
+        );
+        let sc_piv_x = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            10.0,
+            [2.8, 0.0, 0.0],
+            [2.0, 3.0, 4.0],
+        );
+        assert!((sc_piv_y[0][0] - sc_base[0][0]).abs() < 1e-4);
+        assert!(((sc_piv_y[0][1] - sc_base[0][1]) - 20.16).abs() < 1e-4);
+        assert!(((sc_piv_x[0][0] - sc_base[0][0]) - 6.72).abs() < 1e-4);
+        assert!((sc_piv_x[0][1] - sc_base[0][1]).abs() < 1e-4);
+
+        // 5) Negative lengthScale (-2.0): pivot.y stays along +velocity (+6.72), pivot.x flips with axis (-3.36).
+        let neg_base = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            -2.0,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        let neg_piv_y = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            -2.0,
+            [0.0, 2.8, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        let neg_piv_x = bake_single(
+            flags,
+            [0.0, 3.5, 0.0],
+            [0.0, 14.0, 0.0],
+            [1.2, 1.2, 1.2],
+            -2.0,
+            [2.8, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!((neg_piv_y[0][0] - neg_base[0][0]).abs() < 1e-4);
+        assert!(((neg_piv_y[0][1] - neg_base[0][1]) - 6.72).abs() < 1e-4);
+        assert!(((neg_piv_x[0][0] - neg_base[0][0]) - (-3.36)).abs() < 1e-4);
+        assert!((neg_piv_x[0][1] - neg_base[0][1]).abs() < 1e-4);
+
+        // 6) Forward-stretching negative lengthScale (-1.2) with small +Z velocity stretches +3.6 ahead.
+        let fwd = bake_single(
+            flags,
+            [0.0, 0.0, 0.005],
+            [0.0, 0.0, 0.01],
+            [3.0, 3.0, 3.0],
+            -1.2,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!((fwd[0][2] - 0.005).abs() < 1e-4);
+        assert!((fwd[1][2] - 3.605).abs() < 1e-4);
+    }
+}
