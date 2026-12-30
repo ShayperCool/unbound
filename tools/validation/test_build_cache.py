@@ -224,15 +224,75 @@ class ForgeBackendTests(unittest.TestCase):
         self.assertEqual(backend, 'none')
         self.assertEqual(env['RUSTC_WRAPPER'], '')
 
-    @patch.object(build.shutil, 'which', side_effect=lambda name, **kw: '/usr/bin/sccache' if name == 'sccache' else None)
-    def test_linux_auto_never_selects_forge(self, _):
+    def linux_env(self, args, backend='auto', **extra):
+        return build.environment(
+            self.root, self.cache, backend,
+            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home), **extra},
+            platform='linux', cargo_args=args)
+
+    @patch.object(build.shutil, 'which', return_value='/installed/kache')
+    def test_linux_local_iterations_select_forge_and_isolate_intermediates(self, _):
         self.write_toolchain('1.99.0')
         self.install_fake_forge(['1.99.1'], platform='linux')
-        _, backend = build.environment(
-            self.root, self.cache, 'auto',
-            {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)},
-            platform='linux')
-        self.assertEqual(backend, 'sccache')
+        llvm, _ = self.linux_env(['check'], CARGO_TARGET_DIR='local')
+        for args in [['build'], ['test', '--locked', '-p', 'a'], ['test', '--profile=dev'],
+                     ['build', '--profile', 'dev'], ['run', '--', '--release', '--target', 'android']]:
+            with self.subTest(args=args):
+                env, backend = self.linux_env(args, CARGO_TARGET_DIR='local', RUSTC_WRAPPER='old')
+                self.assertEqual(backend, 'forge')
+                self.assertEqual(env['RUSTUP_TOOLCHAIN'], '1.99.1')
+                self.assertEqual(env['FORGE_STORE'], str(self.cache/'forge'))
+                self.assertNotIn('RUSTC_WRAPPER', env)
+                self.assertEqual(env['CARGO_TARGET_DIR'], llvm['CARGO_TARGET_DIR'])
+                self.assertNotEqual(env['CARGO_BUILD_BUILD_DIR'], llvm['CARGO_BUILD_BUILD_DIR'])
+                self.assertEqual(Path(env['CARGO_BUILD_BUILD_DIR']).parent, self.root/'local')
+        env, _ = self.linux_env(['test'], FORGE_STORE='/custom/forge')
+        self.assertEqual(env['FORGE_STORE'], '/custom/forge')
+
+    @patch.object(build.shutil, 'which', side_effect=lambda name, **kw: '/usr/bin/sccache' if name == 'sccache' else None)
+    def test_linux_auto_preserves_llvm_for_validation_and_cross_builds(self, _):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'], platform='linux')
+        for args in [[], ['check'], ['bench'], ['test', '--release'], ['build', '-r'],
+                     ['run', '-qr'], ['test', '--profile=release'], ['build', '--profile', 'player-release'],
+                     ['build', '--target=wasm32-unknown-unknown'], ['test', '--target', 'aarch64-linux-android'],
+                     ['test', '--benches'], ['test', '--', '--bench'], ['build', '--config', 'other.toml'],
+                     ['+nightly', 'build']]:
+            with self.subTest(args=args):
+                env, backend = self.linux_env(args)
+                self.assertEqual(backend, 'sccache')
+                self.assertNotIn('RUSTUP_TOOLCHAIN', env)
+        for extra in [{'CI': 'true'}, {'UNBOUND_LAND_GATE': '1'}, {'CARGO_BUILD_TARGET': 'wasm32-wasip1'},
+                      {'RUSTUP_TOOLCHAIN': '1.99.0'}]:
+            with self.subTest(extra=extra):
+                self.assertEqual(self.linux_env(['test'], **extra)[1], 'sccache')
+        self.assertEqual(self.linux_env(['test'], backend='none')[1], 'none')
+
+    @patch.object(build.shutil, 'which', return_value=None)
+    def test_linux_auto_falls_back_without_matching_plugin(self, _):
+        self.write_toolchain('1.99.0')
+        self.assertEqual(self.linux_env(['test'])[1], 'none')
+        self.install_fake_forge(['1.100.1'], platform='linux')
+        self.assertEqual(self.linux_env(['test'])[1], 'none')
+
+    def test_linux_auto_invokes_forge_through_one_build_lease(self):
+        self.write_toolchain('1.99.0')
+        self.install_fake_forge(['1.99.1'], platform='linux')
+        launcher = self.home/'.cache/compat/with-heavy-job'
+        launcher.parent.mkdir(parents=True)
+        launcher.touch()
+        args = ['test', '--locked', '--lib', '--', '--exact', 'example']
+        with patch.object(sys, 'argv', ['build.py', '--', *args]), \
+             patch.object(sys, 'platform', 'linux'), \
+             patch.object(build, 'build_root', return_value=self.cache), \
+             patch.object(build.Path, 'cwd', return_value=self.root), \
+             patch.dict(build.os.environ, {'HOME': str(self.home), 'FORGE_HOME': str(self.forge_home)}, clear=True), \
+             patch.object(build.os, 'execvpe') as execute, patch.object(build.sys, 'stderr'):
+            build.main()
+        execute.assert_called_once()
+        exe, argv, _ = execute.call_args.args
+        self.assertEqual(exe, str(launcher))
+        self.assertEqual(argv, [str(launcher), '--kind', 'build', str(self.forge_home/'bin/forge'), *args])
 
     @patch.object(build.shutil, 'which', return_value=None)
     def test_explicit_forge_rejects_mismatched_toolchain(self, _):

@@ -4,10 +4,9 @@
 Use `tools/build.py -- build --release --locked -p unbound`.
 The installed heavy-job launcher is used once. --direct is for an existing lease.
 No global Cargo/shell settings are changed and no target is copied or seeded.
-On macOS (outside CI), auto selects Forge when installed with a backend plugin
-matching the checkout's `rust-toolchain.toml` MAJOR.MINOR version, falling back
-to kache/sccache/cargo. Releases (`.github/workflows/release.yml`) and Linux
-keep using Cargo + LLVM.
+Outside CI, auto selects a compatible Forge installation on macOS and for
+native Linux dev builds, runs and tests. Other Linux jobs use Cargo + LLVM
+with kache or sccache when available.
 """
 import argparse
 import fcntl
@@ -133,7 +132,28 @@ def detect_forge(root, env, platform=None):
     return home, matched, None
 
 
-def environment(root, cache, backend, env, platform=None):
+def linux_dev_iteration(args, env):
+    """Limit automatic Forge use to native, non-benchmark developer commands."""
+    if not args or args[0] not in ('build', 'test', 'run'):
+        return False
+    if env.get('UNBOUND_LAND_GATE') or env.get('CARGO_BUILD_TARGET'):
+        return False
+    options = iter(args[1:])
+    for arg in options:
+        if arg == '--':  # Only the test harness can still request benchmark mode.
+            return args[0] != 'test' or '--bench' not in options
+        key, equal, value = arg.partition('=')
+        if key == '--profile':
+            if (value if equal else next(options, None)) != 'dev':
+                return False
+        elif key in ('--release', '--target', '--config', '--bench', '--benches', '--all-targets'):
+            return False
+        elif re.match(r'^-[vq]*r', arg):  # -r or a short-option group such as -vr
+            return False
+    return True
+
+
+def environment(root, cache, backend, env, platform=None, cargo_args=()):
     plat = platform or sys.platform
     env = dict(env)
     home = Path(env['HOME']).expanduser() if env.get('HOME') else Path.home()
@@ -144,42 +164,33 @@ def environment(root, cache, backend, env, platform=None):
         target = root/target
     target = target.resolve()
     env['CARGO_TARGET_DIR'] = str(target)
-    # Cargo's separate build-dir overrides target-dir for intermediates/OUT_DIR.
-    # Give it the same isolation even if the shell inherited a shared directory.
-    env['CARGO_BUILD_BUILD_DIR'] = str(target/'build')
     env.setdefault('CARGO_BUILD_JOBS', '6')
     pinned = home/'.cache/unbound/tools/kache-2.0.0/kache'
     kache = str(pinned) if pinned.is_file() else shutil.which('kache', path=env['PATH'])
     sccache = shutil.which('sccache', path=env['PATH'])
-    forge_home, forge_tc, forge_reason = None, None, None
     if backend == 'auto':
-        if plat == 'darwin':
-            if not env.get('CI'):
-                forge_home, forge_tc, forge_reason = detect_forge(root, env, platform=plat)
-            if forge_home:
+        backend = 'kache' if kache else 'sccache' if sccache else 'none'
+        eligible = plat == 'darwin' or (plat == 'linux' and linux_dev_iteration(cargo_args, env))
+        if eligible and not env.get('CI'):
+            forge_home, forge_tc, _ = detect_forge(root, env, platform=plat)
+            # An explicit rustup override cannot be shifted to a nearby plugin patch.
+            if forge_home and (not env.get('RUSTUP_TOOLCHAIN') or env['RUSTUP_TOOLCHAIN'] == forge_tc):
                 backend = 'forge'
-            elif kache:
-                backend = 'kache'
-            elif sccache:
-                backend = 'sccache'
-            else:
-                backend = 'none'
-        else:
-            if kache:
-                backend = 'kache'
-            elif sccache:
-                backend = 'sccache'
-            else:
-                backend = 'none'
     elif backend == 'forge':
         forge_home, forge_tc, forge_reason = detect_forge(root, env, platform=plat)
         if not forge_home:
             raise ValueError(f'{forge_reason}; pass --cache none to build with Cargo + LLVM')
 
+    # Keep Cargo's public output location. Each backend needs its own fingerprints,
+    # incremental state and OUT_DIR, even when both select the same compiler version.
+    env['CARGO_BUILD_BUILD_DIR'] = str(target/('build-forge' if backend == 'forge' else 'build'))
     if backend == 'forge':
         # Forge sets its own RUSTC_WRAPPER and caches C/C++ objects in FORGE_HOME/native-cache.
         env.pop('RUSTC_WRAPPER', None)
         env['FORGE_HOME'] = str(forge_home)
+        if plat == 'linux':
+            # Keep dependency artifacts on the build volume so worktrees can reflink them.
+            env.setdefault('FORGE_STORE', str(cache/'forge'))
         if forge_tc and not env.get('RUSTUP_TOOLCHAIN'):
             env['RUSTUP_TOOLCHAIN'] = forge_tc
         return env, backend
@@ -286,10 +297,13 @@ def main():
     parser.add_argument('--print-env', action='store_true', help='inspect the selected build environment')
     parser.add_argument('cargo_args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    cargo_args = args.cargo_args
+    if cargo_args[:1] == ['--']:
+        cargo_args = cargo_args[1:]
     root = Path.cwd().resolve()
     cache = build_root()
     try:
-        env, backend = environment(root, cache, args.cache, os.environ)
+        env, backend = environment(root, cache, args.cache, os.environ, cargo_args=cargo_args)
     except ValueError as error:
         parser.error(str(error))
     selected = {key: value for key, value in env.items()
@@ -298,9 +312,6 @@ def main():
     if args.print_env:
         print(json.dumps(selected, indent=2))
         return 0
-    cargo_args = args.cargo_args
-    if cargo_args[:1] == ['--']:
-        cargo_args = cargo_args[1:]
     if not cargo_args:
         parser.error('supply a Cargo command after --')
     if any(arg == '--target-dir' or arg.startswith('--target-dir=') for arg in cargo_args):

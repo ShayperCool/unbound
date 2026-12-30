@@ -192,8 +192,9 @@ interpretation differs between wrapper implementations.
 Cargo arguments follow `--`.
 
 The default target is `$XDG_CACHE_HOME/unbound/builds/targets/<checkout-path-hash>`
-or `~/.cache/unbound/builds/targets/<checkout-path-hash>`. Intermediates go to
-that target's `build/`, regardless of an inherited `CARGO_BUILD_BUILD_DIR`.
+or `~/.cache/unbound/builds/targets/<checkout-path-hash>`. Cargo intermediates go
+to that target's `build/` for LLVM and `build-forge/` for Forge. This isolates
+their fingerprints and incremental state even with the same rustc version.
 An explicit `CARGO_TARGET_DIR` wins; an ownership marker rejects sharing it
 between checkouts. Use that environment variable rather than `--target-dir`,
 because `unbound-host` reads the variable for managed/native output placement.
@@ -202,9 +203,21 @@ can select a different cache volume. Put `builds/` on an SSD with enough space;
 cache and targets on the same CoW filesystem allow kache to reflink outputs.
 Existing targets and global Cargo/shell configuration are not migrated.
 
-`--cache auto` selects kache when installed, otherwise sccache. `--cache none`
-disables the Rust wrapper for an uncached control. Explicit CC/CXX selections
-are preserved; otherwise C and C++ use the same cache as Rust. Worktree roots
+On Linux `--cache auto` tries Forge for local `build`, `run`, and `test` commands
+with the default profile or `--profile dev`. Checks, release and custom profiles,
+benchmarks, explicit targets, CI and landing builds use Cargo + LLVM. On macOS
+auto tries Forge outside CI as before. Install Prism Forge in `$FORGE_HOME`
+(default `~/.forge`) with a registered backend matching the Rust major and minor
+in `rust-toolchain.toml`. A pinned rustup override needs an exact plugin match.
+Linux defaults `FORGE_STORE` to `builds/forge` on the build volume. Set
+`FORGE_STORE` to choose another location. Inspect the actual command selection
+with `python3 tools/build.py --print-env -- test --locked -p unbound-compat`.
+Without a Cargo command, Linux `--print-env` reports the LLVM environment.
+
+If Forge is absent or incompatible, auto uses kache, then sccache, then plain
+Cargo. Use `--cache forge` to request Forge explicitly or `--cache none` for an
+uncached LLVM control. For kache and sccache, explicit CC/CXX selections
+are preserved, otherwise C and C++ use the same cache as Rust. Worktree roots
 are normalized through `KACHE_BASE_DIR` or `SCCACHE_BASEDIRS`. The kache store
 defaults to `builds/kache`, is local-only, and has a 30 GiB budget. The wrapper
 disables build-script-run caching, shared hermetic `OUT_DIR`s, target/incremental
