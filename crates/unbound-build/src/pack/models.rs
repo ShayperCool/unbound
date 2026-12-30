@@ -111,44 +111,149 @@ pub(crate) fn encode_imported_model_umesh_with_options(
     )
 }
 
-/// Returns `true` when `referenced_file_ids` is non-empty and every referenced sub-asset `fileID`
-/// resolves strictly to an `AnimationClip` (`74`) or `Avatar` (`90`) document in `docs`.
-fn is_animation_or_avatar_only_model(
-    docs: &[unbound_yaml::Document],
-    referenced_file_ids: Option<&BTreeSet<i64>>,
-) -> bool {
-    let Some(ref_fids) = referenced_file_ids else {
-        return false;
-    };
-    if ref_fids.is_empty() {
-        return false;
-    }
-    ref_fids.iter().all(|&fid| {
-        docs.iter()
-            .find(|d| !d.stripped && d.file_id == fid)
-            .is_some_and(|d| matches!(d.class_id, 74 | 90))
-    })
+/// Plan for pruning unreferenced sub-meshes from a `.umesh` container based on the complete set
+/// of external `fileID`s referencing the model across the build.
+enum MeshPruningPlan {
+    /// Keep all imported meshes and documents (e.g., model is referenced as a prefab/GameObject,
+    /// via `Resources/`/`StreamingAssets/`/Addressables, by an unknown/unresolvable `fileID`, or
+    /// every mesh in the model is referenced).
+    KeepAll,
+    /// Retain only the specified `Mesh` (`43`) and `Material` (`21`) `fileID`s and encode only
+    /// `kept_mesh_indices` (in ascending dense order, remapping `m_UnboundMesh` on each retained
+    /// `Mesh` document to its new dense index). Unreferenced `Mesh`, `Material`, and renderer /
+    /// filter documents (`23 | 33 | 137`) are removed while keeping `GameObject`/`Transform`/
+    /// `Animator`/`Avatar`/`AnimationClip` intact.
+    Prune {
+        kept_mesh_fids: HashSet<i64>,
+        kept_material_fids: HashSet<i64>,
+        kept_mesh_indices: Vec<usize>,
+    },
 }
 
-/// Drops unreferenced mesh/renderer/material documents (`Material` 21, `MeshRenderer` 23,
-/// `MeshFilter` 33, `Mesh` 43, `SkinnedMeshRenderer` 137) and prunes their entries from
-/// `GameObject.m_Component` while keeping `GameObject`/`Transform`/`Animator`/`Avatar`/`AnimationClip`
-/// intact so Humanoid clip avatar construction still sees the model's bone hierarchy.
-fn strip_mesh_and_renderer_docs(docs: &mut Vec<unbound_yaml::Document>) {
-    let removed_ids: HashSet<i64> = docs
-        .iter()
-        .filter(|d| !d.stripped && matches!(d.class_id, 21 | 23 | 33 | 43 | 137))
-        .map(|d| d.file_id)
-        .collect();
-    if removed_ids.is_empty() {
-        return;
+/// Computes a conservative per-mesh pruning plan for `docs` and `imported.meshes` given the
+/// complete set of external `fileID` references (`referenced_file_ids`).
+///
+/// Pruning activates only when `referenced_file_ids` is non-empty, EVERY referenced `fileID`
+/// resolves to a non-stripped leaf sub-asset (`Material` 21, `Mesh` 43, `AnimationClip` 74, or
+/// `Avatar` 90), and strictly fewer than `imported.meshes.len()` meshes are referenced. Any
+/// reference to a `GameObject`, `Transform`, renderer/filter, `PrefabInstance` (`100100000`), or
+/// unresolved `fileID` conservatively falls back to `KeepAll`.
+fn plan_mesh_pruning(
+    docs: &[unbound_yaml::Document],
+    mesh_count: usize,
+    referenced_file_ids: Option<&BTreeSet<i64>>,
+) -> MeshPruningPlan {
+    let Some(ref_fids) = referenced_file_ids else {
+        return MeshPruningPlan::KeepAll;
+    };
+    if ref_fids.is_empty() || mesh_count == 0 {
+        return MeshPruningPlan::KeepAll;
     }
-    docs.retain(|d| d.stripped || !matches!(d.class_id, 21 | 23 | 33 | 43 | 137));
-    for doc in docs.iter_mut() {
-        if doc.stripped || doc.class_id != 1 {
+
+    let mut kept_mesh_fids = HashSet::new();
+    let mut kept_material_fids = HashSet::new();
+    for &fid in ref_fids {
+        let Some(doc) = docs.iter().find(|d| !d.stripped && d.file_id == fid) else {
+            return MeshPruningPlan::KeepAll;
+        };
+        match doc.class_id {
+            43 => {
+                kept_mesh_fids.insert(fid);
+            }
+            21 => {
+                kept_material_fids.insert(fid);
+            }
+            74 | 90 => {}
+            _ => return MeshPruningPlan::KeepAll,
+        }
+    }
+
+    if kept_mesh_fids.len() >= mesh_count {
+        return MeshPruningPlan::KeepAll;
+    }
+
+    // Collect the original mesh payload indices of retained Mesh docs in deterministic doc order,
+    // verifying every retained Mesh doc references a valid `m_UnboundMesh` index.
+    let mut kept_mesh_indices = Vec::with_capacity(kept_mesh_fids.len());
+    for doc in docs {
+        if doc.stripped || doc.class_id != 43 || !kept_mesh_fids.contains(&doc.file_id) {
             continue;
         }
-        if let Some(map) = doc.body.as_map_mut()
+        let Some(mesh_idx) = doc
+            .body
+            .get("m_UnboundMesh")
+            .and_then(Value::as_i64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&i| i < mesh_count)
+        else {
+            return MeshPruningPlan::KeepAll;
+        };
+        if !kept_mesh_indices.contains(&mesh_idx) {
+            kept_mesh_indices.push(mesh_idx);
+        }
+    }
+
+    if kept_mesh_indices.len() >= mesh_count {
+        return MeshPruningPlan::KeepAll;
+    }
+
+    MeshPruningPlan::Prune {
+        kept_mesh_fids,
+        kept_material_fids,
+        kept_mesh_indices,
+    }
+}
+
+/// Drops unreferenced mesh/renderer/material documents (`Material` 21 not in `kept_material_fids`,
+/// `Mesh` 43 not in `kept_mesh_fids`, and `MeshRenderer` 23 / `MeshFilter` 33 /
+/// `SkinnedMeshRenderer` 137), remaps `m_UnboundMesh` on retained `Mesh` documents to their new
+/// dense payload indices, and prunes removed component entries from `GameObject.m_Component`.
+fn prune_unreferenced_mesh_docs(
+    docs: &mut Vec<unbound_yaml::Document>,
+    kept_mesh_fids: &HashSet<i64>,
+    kept_material_fids: &HashSet<i64>,
+    kept_mesh_indices: &[usize],
+) {
+    let index_remap: std::collections::HashMap<usize, usize> = kept_mesh_indices
+        .iter()
+        .enumerate()
+        .map(|(new_idx, &old_idx)| (old_idx, new_idx))
+        .collect();
+    let should_remove = |d: &unbound_yaml::Document| -> bool {
+        if d.stripped {
+            return false;
+        }
+        match d.class_id {
+            23 | 33 | 137 => true,
+            43 => !kept_mesh_fids.contains(&d.file_id),
+            21 => !kept_material_fids.contains(&d.file_id),
+            _ => false,
+        }
+    };
+    let removed_ids: HashSet<i64> = docs
+        .iter()
+        .filter(|d| should_remove(d))
+        .map(|d| d.file_id)
+        .collect();
+    if !removed_ids.is_empty() {
+        docs.retain(|d| !should_remove(d));
+    }
+    for doc in docs.iter_mut() {
+        if doc.stripped {
+            continue;
+        }
+        if doc.class_id == 43
+            && let Some(map) = doc.body.as_map_mut()
+            && let Some(old_idx) = map
+                .get("m_UnboundMesh")
+                .and_then(Value::as_i64)
+                .and_then(|v| usize::try_from(v).ok())
+            && let Some(&new_idx) = index_remap.get(&old_idx)
+        {
+            map.insert("m_UnboundMesh", Value::Scalar(new_idx.to_string()));
+        } else if doc.class_id == 1
+            && !removed_ids.is_empty()
+            && let Some(map) = doc.body.as_map_mut()
             && let Some(Value::Seq(components)) = map.get_mut("m_Component")
         {
             components.retain(|entry| {
@@ -164,10 +269,11 @@ fn strip_mesh_and_renderer_docs(docs: &mut Vec<unbound_yaml::Document>) {
 
 /// Like [`encode_imported_model_umesh_with_options`], additionally accepting the complete set of
 /// external `fileID`s referencing this model across the build. When every reference targets only
-/// `AnimationClip` (`74`) or `Avatar` (`90`) sub-assets (and the model is not dynamically loaded),
-/// unreferenced `Mesh` binary payloads and mesh/renderer/material sub-documents are omitted while
-/// keeping `AnimationClip` (`UMC2`) payloads, `Avatar`, and the bone `GameObject`/`Transform`
-/// hierarchy intact.
+/// leaf sub-assets (`Mesh` `43`, `Material` `21`, `AnimationClip` `74`, or `Avatar` `90`) and the
+/// model is not dynamically loaded, unreferenced `Mesh` binary payloads and unreferenced
+/// mesh/renderer/material sub-documents are pruned while keeping referenced `Mesh`es (with
+/// remapped dense `m_UnboundMesh` indices), `Material`s, `AnimationClip` (`UMC2`) payloads,
+/// `Avatar`, and the bone `GameObject`/`Transform` hierarchy intact.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_imported_model_umesh_with_options_and_refs(
     guid: Guid,
@@ -184,10 +290,23 @@ pub(crate) fn encode_imported_model_umesh_with_options_and_refs(
     if skip_if_empty_docs && docs.is_empty() {
         return Ok(None);
     }
-    let strip_all_meshes = is_animation_or_avatar_only_model(&docs, referenced_file_ids);
-    if strip_all_meshes {
-        strip_mesh_and_renderer_docs(&mut docs);
-    }
+    let kept_mesh_indices: Option<Vec<usize>> =
+        match plan_mesh_pruning(&docs, imported.meshes.len(), referenced_file_ids) {
+            MeshPruningPlan::KeepAll => None,
+            MeshPruningPlan::Prune {
+                kept_mesh_fids,
+                kept_material_fids,
+                kept_mesh_indices,
+            } => {
+                prune_unreferenced_mesh_docs(
+                    &mut docs,
+                    &kept_mesh_fids,
+                    &kept_material_fids,
+                    &kept_mesh_indices,
+                );
+                Some(kept_mesh_indices)
+            }
+        };
     let main_file_id = docs
         .iter()
         .find(|d| d.class_id == 1)
@@ -200,60 +319,58 @@ pub(crate) fn encode_imported_model_umesh_with_options_and_refs(
     } else {
         options.required_channels
     };
-    let mut mesh_payloads = if strip_all_meshes {
-        Vec::new()
-    } else {
-        Vec::with_capacity(imported.meshes.len())
+    let mesh_indices_to_pack: Vec<usize> = match kept_mesh_indices {
+        Some(indices) => indices,
+        None => (0..imported.meshes.len()).collect(),
     };
-    if !strip_all_meshes {
-        for mesh in &imported.meshes {
-            let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
-                mesh,
-                imported.settings.is_readable,
-            ))?;
-            let tangents: &[[f32; 4]] = match strip_req {
-                Some(req) if req & REQ_TANGENT == 0 => &[],
-                _ => &mesh.tangents,
-            };
-            let colors: &[[f32; 4]] = match strip_req {
-                Some(req) if req & REQ_COLOR == 0 => &[],
-                _ => &mesh.colors,
-            };
-            let filtered_uvs;
-            let uvs: &[Vec<[f32; 2]>] = if let Some(req) = strip_req {
-                let mut v: Vec<Vec<[f32; 2]>> = mesh
-                    .uvs
-                    .iter()
-                    .enumerate()
-                    .map(|(ch, ch_uvs)| {
-                        if ch == 0 || (req & req_uv_bit(ch)) != 0 {
-                            ch_uvs.clone()
-                        } else {
-                            Vec::new()
-                        }
-                    })
-                    .collect();
-                while v.last().is_some_and(Vec::is_empty) {
-                    v.pop();
-                }
-                filtered_uvs = v;
-                &filtered_uvs
-            } else {
-                &mesh.uvs
-            };
-            let payload = unbound_bundle::umesh::encode_binary_mesh(
-                &unbound_bundle::umesh::BinaryMeshInput {
-                    positions: &mesh.positions,
-                    normals: &mesh.normals,
-                    tangents,
-                    colors,
-                    uvs,
-                    submeshes: &mesh.submeshes,
-                    meta_json: &meta_json,
-                },
-            )?;
-            mesh_payloads.push(payload);
-        }
+    let mut mesh_payloads = Vec::with_capacity(mesh_indices_to_pack.len());
+    for mesh_idx in mesh_indices_to_pack {
+        let mesh = &imported.meshes[mesh_idx];
+        let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
+            mesh,
+            imported.settings.is_readable,
+        ))?;
+        let tangents: &[[f32; 4]] = match strip_req {
+            Some(req) if req & REQ_TANGENT == 0 => &[],
+            _ => &mesh.tangents,
+        };
+        let colors: &[[f32; 4]] = match strip_req {
+            Some(req) if req & REQ_COLOR == 0 => &[],
+            _ => &mesh.colors,
+        };
+        let filtered_uvs;
+        let uvs: &[Vec<[f32; 2]>] = if let Some(req) = strip_req {
+            let mut v: Vec<Vec<[f32; 2]>> = mesh
+                .uvs
+                .iter()
+                .enumerate()
+                .map(|(ch, ch_uvs)| {
+                    if ch == 0 || (req & req_uv_bit(ch)) != 0 {
+                        ch_uvs.clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            while v.last().is_some_and(Vec::is_empty) {
+                v.pop();
+            }
+            filtered_uvs = v;
+            &filtered_uvs
+        } else {
+            &mesh.uvs
+        };
+        let payload =
+            unbound_bundle::umesh::encode_binary_mesh(&unbound_bundle::umesh::BinaryMeshInput {
+                positions: &mesh.positions,
+                normals: &mesh.normals,
+                tangents,
+                colors,
+                uvs,
+                submeshes: &mesh.submeshes,
+                meta_json: &meta_json,
+            })?;
+        mesh_payloads.push(payload);
     }
     let mesh_opts = if imported.settings.is_readable {
         unbound_bundle::umesh::MeshEncodeOptions::lossless()
@@ -826,5 +943,152 @@ mod tests {
             unbound_bundle::umesh::read_clip_payload(&full.bytes, 0).unwrap(),
             "AnimationClip binary curves must remain bit-identical"
         );
+    }
+
+    #[test]
+    fn multi_mesh_model_prunes_unreferenced_submeshes_and_preserves_controls() {
+        // Multi-group OBJ producing 3 distinct Mesh sub-assets (ShardA, ShardB, ShardC).
+        let mut obj = String::new();
+        let mut v_base = 1usize;
+        for (idx, name) in ["ShardA", "ShardB", "ShardC"].iter().enumerate() {
+            obj.push_str(&format!("g {name}\n"));
+            let tris = 120usize;
+            for t in 0..tris {
+                let x = (idx as f32) * 10.0 + (t as f32) * 0.05;
+                obj.push_str(&format!("v {x} 0 0\nv {x} 1 0\nv {x} 0 1\n"));
+            }
+            for t in 0..tris {
+                let a = v_base + t * 3;
+                obj.push_str(&format!("f {a} {} {}\n", a + 1, a + 2));
+            }
+            v_base += tris * 3;
+        }
+        let mtl = unbound_compat::MtlRules::of(&unbound_compat::UnityVersion::new(6000, 0, 71));
+        let imported = unbound_assets::model::import_model(
+            Path::new("Assets/MultiShard.obj"),
+            obj.as_bytes(),
+            &unbound_yaml::Value::Null,
+            mtl,
+        )
+        .expect("import multi-mesh obj");
+        assert_eq!(imported.meshes.len(), 3, "expected 3 distinct sub-meshes");
+
+        let guid = Guid::parse("11223344556677889900aabbccddeeff").unwrap();
+        let db = unbound_project::AssetDb::default();
+
+        let full = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/MultiShard.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mesh_fids: Vec<(i64, usize)> = full
+            .docs
+            .iter()
+            .filter(|d| d.class_id == 43)
+            .map(|d| {
+                let idx = d.body.get("m_UnboundMesh").and_then(Value::as_i64).unwrap() as usize;
+                (d.file_id, idx)
+            })
+            .collect();
+        assert_eq!(mesh_fids.len(), 3);
+
+        // Positive case: reference ONLY the middle sub-mesh (index 1).
+        let (mid_fid, mid_orig_idx) = mesh_fids[1];
+        let only_mid = BTreeSet::from([mid_fid]);
+        let pruned = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/MultiShard.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&only_mid),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            pruned.bytes.len() < (full.bytes.len() * 2) / 3,
+            "pruning 2 of 3 equal sub-meshes must cut size by >33% ({} vs {})",
+            pruned.bytes.len(),
+            full.bytes.len()
+        );
+        let pruned_mesh_docs: Vec<&unbound_yaml::Document> =
+            pruned.docs.iter().filter(|d| d.class_id == 43).collect();
+        assert_eq!(pruned_mesh_docs.len(), 1);
+        assert_eq!(pruned_mesh_docs[0].file_id, mid_fid);
+        assert_eq!(
+            pruned_mesh_docs[0]
+                .body
+                .get("m_UnboundMesh")
+                .and_then(Value::as_i64),
+            Some(0),
+            "retained Mesh doc must remap m_UnboundMesh to dense index 0"
+        );
+        assert_eq!(
+            unbound_bundle::umesh::read_mesh_payload(&pruned.bytes, 0).unwrap(),
+            unbound_bundle::umesh::read_mesh_payload(&full.bytes, mid_orig_idx).unwrap(),
+            "retained sub-mesh payload must match original sub-mesh bit-for-bit"
+        );
+        assert!(
+            unbound_bundle::umesh::read_mesh_payload(&pruned.bytes, 1).is_err(),
+            "unreferenced sub-meshes must be omitted from mesh payload table"
+        );
+
+        // Negative control 1: PrefabInstance source ref (`100100000`, absent from docs) keeps all.
+        let prefab_ref = BTreeSet::from([100100000i64, mid_fid]);
+        let kept_prefab = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/MultiShard.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&prefab_ref),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept_prefab.bytes.len(), full.bytes.len());
+
+        // Negative control 2: GameObject ref keeps all sub-meshes (prefab/hierarchy usage).
+        let go_fid = full.docs.iter().find(|d| d.class_id == 1).unwrap().file_id;
+        let go_ref = BTreeSet::from([go_fid]);
+        let kept_go = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/MultiShard.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&go_ref),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept_go.bytes.len(), full.bytes.len());
+
+        // Negative control 3: referencing all 3 sub-meshes keeps full container unchanged.
+        let all_mesh_refs: BTreeSet<i64> = mesh_fids.iter().map(|&(fid, _)| fid).collect();
+        let kept_all = encode_imported_model_umesh_with_options_and_refs(
+            guid,
+            "Assets/MultiShard.obj",
+            &imported,
+            &db,
+            false,
+            true,
+            ModelPackOptions::lossless(),
+            Some(&all_mesh_refs),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept_all.bytes.len(), full.bytes.len());
     }
 }

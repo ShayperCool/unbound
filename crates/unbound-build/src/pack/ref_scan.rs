@@ -210,6 +210,47 @@ pub(crate) fn scan_yaml_bytes_guid_file_ids(
             None => *entry = GuidFileIdUsage::Unbounded,
         }
     }
+
+    // Unity Addressables `AssetReference` / `AssetReferenceT<T>` serialize bare `m_AssetGUID:`
+    // string fields without a `fileID:`. Conservatively mark any matching target GUID as
+    // `Unbounded` so Addressables-referenced models/sub-assets are never pruned.
+    const ASSET_GUID_NEEDLE: &[u8] = b"m_AssetGUID:";
+    let mut apos = 0usize;
+    while apos + ASSET_GUID_NEEDLE.len() < bytes.len() {
+        let Some(rel) = find_subslice(&bytes[apos..], ASSET_GUID_NEEDLE) else {
+            break;
+        };
+        let key_start = apos + rel;
+        apos = key_start + ASSET_GUID_NEEDLE.len();
+        if key_start > 0 {
+            let prev = bytes[key_start - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let mut gpos = apos;
+        while gpos < bytes.len() && matches!(bytes[gpos], b' ' | b'\t' | b'"' | b'\'') {
+            gpos += 1;
+        }
+        if gpos + 32 > bytes.len() {
+            continue;
+        }
+        let Ok(guid_str) = std::str::from_utf8(&bytes[gpos..gpos + 32]) else {
+            continue;
+        };
+        if gpos + 32 < bytes.len() {
+            let next = bytes[gpos + 32];
+            if next.is_ascii_alphanumeric() || next == b'_' {
+                continue;
+            }
+        }
+        if let Some(guid) = Guid::parse(guid_str)
+            && Some(guid) != self_guid
+            && targets.contains(&guid)
+        {
+            out.insert(guid, GuidFileIdUsage::Unbounded);
+        }
+    }
 }
 
 fn scan_value_guid_file_ids(
@@ -238,6 +279,13 @@ fn scan_value_guid_file_ids(
                     Some(id) => entry.merge_id(id),
                     None => *entry = GuidFileIdUsage::Unbounded,
                 }
+            }
+            if let Some(guid_str) = map.get("m_AssetGUID").and_then(Value::as_str)
+                && let Some(guid) = Guid::parse(guid_str)
+                && Some(guid) != self_guid
+                && targets.contains(&guid)
+            {
+                out.insert(guid, GuidFileIdUsage::Unbounded);
             }
             for (k, v) in &map.0 {
                 if skip_prefab_bookkeeping
@@ -680,5 +728,36 @@ MonoBehaviour:
             Some(&GuidFileIdUsage::Unbounded),
             "binary SerializedFile externals must conservatively pin referenced target GUIDs"
         );
+    }
+
+    #[test]
+    fn scans_addressables_asset_guid_as_unbounded_in_yaml_and_udoc() {
+        let g_yaml = Guid::parse("1234567890abcdef1234567890abcdef").unwrap();
+        let g_udoc = Guid::parse("fedcba0987654321fedcba0987654321").unwrap();
+        let targets: HashSet<Guid> = [g_yaml, g_udoc].into_iter().collect();
+
+        let yaml = b"%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  modelRef:\n    m_AssetGUID: 1234567890abcdef1234567890abcdef\n    m_SubObjectName: \"\"\n";
+        let mut out_yaml = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml, None, &targets, true, &mut out_yaml);
+        assert_eq!(out_yaml.get(&g_yaml), Some(&GuidFileIdUsage::Unbounded));
+
+        let doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400000,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(unbound_yaml::Map::from(vec![(
+                "modelRef".into(),
+                Value::Map(unbound_yaml::Map::from(vec![(
+                    "m_AssetGUID".into(),
+                    Value::Scalar("fedcba0987654321fedcba0987654321".into()),
+                )])),
+            )])),
+        };
+        let uyb = unbound_scene::encode_documents(&[doc]);
+        let udoc = unbound_bundle::udoc::encode(&uyb).expect("encode udoc");
+        let mut out_udoc = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(&udoc, None, &targets, true, &mut out_udoc);
+        assert_eq!(out_udoc.get(&g_udoc), Some(&GuidFileIdUsage::Unbounded));
     }
 }

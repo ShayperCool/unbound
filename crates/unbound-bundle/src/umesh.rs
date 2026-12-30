@@ -13,15 +13,18 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 pub const UMESH_MAGIC: &[u8; 4] = b"UMSH";
-/// Current `.umesh` container version. Version 7 adds compact `UMB4` channel-compressed geometry
-/// chunks honoring Unity's `VertexChannelCompressionMask` (octahedral SNorm16 normals/tangents,
-/// UNorm8/FP16 vertex colors, UNorm16-AABB/FP16 UVs with lossless `f32` fallback for out-of-range
-/// or non-finite values) and `ModelImporter.meshCompression` on non-readable meshes while keeping
-/// `isReadable == true` meshes lossless `UMB3`. Version 6 added the O(1)-seekable deduplicated
-/// binary animation clip section (`HEADER_FLAG_HAS_CLIPS`, `UMC2`). Readers remain 100%
-/// backwards-compatible with versions 2 (JSON), 3 (`UMB1` LZ4), 4 (`UMB2` LZ4/Deflate), 5
-/// (`UMB3` LZ4/Deflate/Raw), and 6 (`UMB3` + `UMC2` clips).
-pub const UMESH_FORMAT_VERSION: u16 = 7;
+/// Current `.umesh` container version. Version 8 adds compact `boneWeights`
+/// (`ATTR_MODE_COMPACT_BONE_WEIGHTS`: packed active-influence tags, `u8`/`u16`/`i32` bone indices,
+/// and lossless `u8`/`f32` or `UMB4` `UNorm16` weights) and sparse `blendShapes`
+/// (`ATTR_MODE_SPARSE_VEC3`: delta-varint non-zero vertex indices with lossless `UMB3` or `UMB4`
+/// `UNorm16-AABB` deltas) inside `UMB3`/`UMB4` metadata blobs. Version 7 added compact `UMB4`
+/// channel-compressed geometry chunks honoring Unity's `VertexChannelCompressionMask` and
+/// `ModelImporter.meshCompression` on non-readable meshes while keeping `isReadable == true`
+/// meshes lossless `UMB3`. Version 6 added the O(1)-seekable deduplicated binary animation clip
+/// section (`HEADER_FLAG_HAS_CLIPS`, `UMC2`). Readers remain 100% backwards-compatible with
+/// versions 2 (JSON), 3 (`UMB1` LZ4), 4 (`UMB2` LZ4/Deflate), 5 (`UMB3` LZ4/Deflate/Raw), 6
+/// (`UMB3` + `UMC2` clips), and 7 (`UMB4` geometry).
+pub const UMESH_FORMAT_VERSION: u16 = 8;
 /// Magic prefix for a binary mesh chunk inside a `.umesh` container (`UMB1`).
 pub const UMB1_MAGIC: &[u8; 4] = b"UMB1";
 /// Legacy v4 wire magic for byte-plane-shuffled + `u16`-index-compacted binary mesh chunks.
@@ -136,6 +139,20 @@ const ATTR_MODE_SNORM16: u8 = 12;
 const ATTR_MODE_FP16: u8 = 13;
 const ATTR_MODE_UNORM8: u8 = 14;
 const ATTR_MODE_UNORM16_AABB: u8 = 15;
+/// `UMB3`/`UMB4` v8 sparse `Vector3` metadata blob (blendshape deltas: non-zero vertex indices +
+/// values). Lossless in `UMB3`; optional `UNorm16-AABB` value quantization in `UMB4`.
+const ATTR_MODE_SPARSE_VEC3: u8 = 16;
+/// `UMB3`/`UMB4` v8 compact `BoneWeight` metadata blob (packed 4-bit per-vertex influence tags,
+/// `u8`/`u16`/`i32` slot-planar bone indices, lossless `u8`/`f32` or `UMB4` `UNorm16` weights).
+const ATTR_MODE_COMPACT_BONE_WEIGHTS: u8 = 17;
+
+const BONE_IDX_FMT_U8: u8 = 0;
+const BONE_IDX_FMT_U16: u8 = 1;
+const BONE_IDX_FMT_I32: u8 = 2;
+
+const BONE_WEIGHT_FMT_F32: u8 = 0;
+const BONE_WEIGHT_FMT_UNORM16: u8 = 1;
+const BONE_WEIGHT_FMT_UNORM8: u8 = 2;
 
 const PACKED_SUBMODE_SHUF: u8 = 0;
 const PACKED_SUBMODE_ZZSUB: u8 = 1;
@@ -580,9 +597,17 @@ fn unpack_submesh_tri_zz_varint(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaBlobKind {
+    Generic,
+    BoneWeights,
+    BlendShapeVec3,
+}
+
 struct MetaB64Blob {
     template_offset: u32,
     comps: u8,
+    kind: MetaBlobKind,
     raw: Vec<u8>,
 }
 
@@ -640,18 +665,19 @@ fn extract_meta_b64_blobs(meta_json: &[u8]) -> (Vec<u8>, Vec<MetaB64Blob>) {
                     && blobs.len() < MAX_META_BLOBS
                     && let Some(decoded) = decode_canonical_base64(&meta_json[v_start..v_end])
                 {
-                    let comps: u8 = match key {
-                        b"boneWeights" => 8,
-                        b"bindPoses" => 16,
+                    let (comps, kind): (u8, MetaBlobKind) = match key {
+                        b"boneWeights" => (8, MetaBlobKind::BoneWeights),
+                        b"bindPoses" => (16, MetaBlobKind::Generic),
                         b"deltaVertices" | b"deltaNormals" | b"deltaTangents" | b"vertices"
-                        | b"normals" | b"tangents" => 3,
-                        _ => 1,
+                        | b"normals" | b"tangents" => (3, MetaBlobKind::BlendShapeVec3),
+                        _ => (1, MetaBlobKind::Generic),
                     };
                     if let Ok(offset) = u32::try_from(template.len() + (v_start - copy_cursor)) {
                         template.extend_from_slice(&meta_json[copy_cursor..v_start]);
                         blobs.push(MetaB64Blob {
                             template_offset: offset,
                             comps,
+                            kind,
                             raw: decoded,
                         });
                         copy_cursor = v_end;
@@ -1630,13 +1656,808 @@ fn read_umb_attr_channel_into_umb1(
     }
 }
 
-fn write_umb_submeshes_and_meta(
-    dec: &DecodedBinaryMesh<'_>,
+#[inline]
+fn bone_tag_index_count(tag: u8) -> usize {
+    match tag {
+        0 => 0,
+        1 => 1,
+        2..=5 => (tag - 1) as usize,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn bone_tag_weight_count(tag: u8) -> usize {
+    match tag {
+        0 | 1 => 0,
+        2..=5 => (tag - 1) as usize,
+        _ => 0,
+    }
+}
+
+/// Encodes a blendshape `Vector3` delta array (`verts * 12` bytes) in `ATTR_MODE_SPARSE_VEC3`
+/// when smaller than dense storage (or when all deltas are zero, costing 8 bytes).
+/// Returns `Some(used_lossy)` when emitted, or `None` to fall back to dense `UMB3` encoding.
+fn try_write_meta_sparse_vec3(
+    raw: &[u8],
+    compact_opts: Option<MeshEncodeOptions>,
     out: &mut Vec<u8>,
     scratch_a: &mut Vec<u8>,
     scratch_b: &mut Vec<u8>,
     lz4_scratch: &mut Vec<u8>,
-) {
+) -> Option<bool> {
+    if raw.is_empty() || !raw.len().is_multiple_of(12) {
+        return None;
+    }
+    let verts = raw.len() / 12;
+    let verts_u32 = u32::try_from(verts).ok()?;
+    let mut nz_indices: Vec<u32> = Vec::new();
+    let mut nz_raw: Vec<u8> = Vec::new();
+    for v in 0..verts {
+        let slice = &raw[v * 12..v * 12 + 12];
+        if slice != [0u8; 12] {
+            nz_indices.push(v as u32);
+            nz_raw.extend_from_slice(slice);
+        }
+    }
+    let nz_u32 = u32::try_from(nz_indices.len()).ok()?;
+    if nz_u32 == 0 {
+        let mut payload = [0u8; 8];
+        payload[0..4].copy_from_slice(&verts_u32.to_le_bytes());
+        write_umb4_mode_payload(ATTR_MODE_SPARSE_VEC3, &payload, out);
+        return Some(false);
+    }
+
+    let mut idx_buf = Vec::with_capacity(nz_indices.len() * 2);
+    let mut prev = 0u32;
+    for (i, &idx) in nz_indices.iter().enumerate() {
+        let delta = if i == 0 { idx } else { idx - prev - 1 };
+        write_varint_u32(delta, &mut idx_buf);
+        prev = idx;
+    }
+
+    let mut val_buf = Vec::with_capacity(nz_raw.len() + 32);
+    let mut used_lossy = false;
+    if compact_opts.is_some() {
+        let nz_verts = nz_indices.len();
+        let mut mins = [f32::INFINITY; 3];
+        let mut maxs = [f32::NEG_INFINITY; 3];
+        let mut all_finite = true;
+        for v in 0..nz_verts {
+            for c in 0..3 {
+                let val = read_le_f32(&nz_raw, v * 12 + c * 4);
+                if !val.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                mins[c] = mins[c].min(val);
+                maxs[c] = maxs[c].max(val);
+            }
+            if !all_finite {
+                break;
+            }
+        }
+        if all_finite
+            && (0..3).all(|c| {
+                let span = f64::from(maxs[c]) - f64::from(mins[c]);
+                span.is_finite() && span >= 0.0
+            })
+        {
+            write_umb4_unorm16_aabb(
+                &nz_raw,
+                3,
+                16,
+                &mins,
+                &maxs,
+                &mut val_buf,
+                scratch_a,
+                scratch_b,
+                lz4_scratch,
+            );
+            used_lossy = true;
+        }
+    }
+    if !used_lossy {
+        write_umb3_attr_channel(&nz_raw, 3, &mut val_buf, scratch_a, scratch_b, lz4_scratch);
+    }
+
+    let payload_len = 8usize
+        .checked_add(4)?
+        .checked_add(idx_buf.len())?
+        .checked_add(val_buf.len())?;
+    if payload_len >= raw.len() {
+        return None;
+    }
+    let idx_len_u32 = u32::try_from(idx_buf.len()).ok()?;
+    let payload_len_u32 = u32::try_from(payload_len).ok()?;
+    out.push(ATTR_MODE_SPARSE_VEC3);
+    out.extend_from_slice(&payload_len_u32.to_le_bytes());
+    out.extend_from_slice(&verts_u32.to_le_bytes());
+    out.extend_from_slice(&nz_u32.to_le_bytes());
+    out.extend_from_slice(&idx_len_u32.to_le_bytes());
+    out.extend_from_slice(&idx_buf);
+    out.extend_from_slice(&val_buf);
+    Some(used_lossy)
+}
+
+/// Encodes skinned `boneWeights` (`verts * 32` bytes: 4 `i32` bone indices followed by 4 `f32`
+/// weights per vertex) in `ATTR_MODE_COMPACT_BONE_WEIGHTS` when smaller than dense storage.
+/// Preserves exact `u8`/`u16`/`i32` indices (with lossless `u16`/`i32` fallback above 255 / 65535
+/// or negative indices) and lossless `f32`/`u8` weights in `UMB3` or `UNorm16` weights in `UMB4`.
+/// Returns `Some(used_lossy)` when emitted, or `None` to fall back to dense `UMB3` encoding.
+fn try_write_meta_compact_bone_weights(
+    raw: &[u8],
+    compact_opts: Option<MeshEncodeOptions>,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> Option<bool> {
+    if raw.is_empty() || !raw.len().is_multiple_of(32) {
+        return None;
+    }
+    let verts = raw.len() / 32;
+    let verts_u32 = u32::try_from(verts).ok()?;
+    let mut tags = vec![0u8; verts];
+    let mut min_bone = i32::MAX;
+    let mut max_bone = i32::MIN;
+    let mut total_indices = 0usize;
+    let mut total_weights = 0usize;
+    let mut all_weights_unit = true;
+    let mut all_weights_exact_u8 = true;
+
+    let one_bits = 1.0f32.to_bits();
+    for (v, tag_slot) in tags.iter_mut().enumerate() {
+        let base = v * 32;
+        let mut bones = [0i32; 4];
+        let mut weights = [0u32; 4];
+        let mut active = 0usize;
+        for s in 0..4 {
+            let b = i32::from_le_bytes(raw[base + s * 4..base + s * 4 + 4].try_into().unwrap());
+            let w_bits = u32::from_le_bytes(
+                raw[base + 16 + s * 4..base + 16 + s * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            bones[s] = b;
+            weights[s] = w_bits;
+            if b != 0 || w_bits != 0 {
+                active = s + 1;
+            }
+        }
+        let tag: u8 = if active == 0 {
+            0
+        } else if active == 1 && weights[0] == one_bits {
+            1
+        } else {
+            (active + 1) as u8
+        };
+        *tag_slot = tag;
+        let n_idx = bone_tag_index_count(tag);
+        let n_w = bone_tag_weight_count(tag);
+        total_indices += n_idx;
+        total_weights += n_w;
+        for &b in &bones[..n_idx] {
+            min_bone = min_bone.min(b);
+            max_bone = max_bone.max(b);
+        }
+        for &w_bits in &weights[..n_w] {
+            let w = f32::from_bits(w_bits);
+            if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+                all_weights_unit = false;
+                all_weights_exact_u8 = false;
+            } else if all_weights_exact_u8 {
+                let q = (w * 255.0 + 0.5) as u8;
+                if (f32::from(q) / 255.0).to_bits() != w_bits {
+                    all_weights_exact_u8 = false;
+                }
+            }
+        }
+    }
+
+    let idx_fmt = if total_indices == 0 || (min_bone >= 0 && max_bone <= i32::from(u8::MAX)) {
+        BONE_IDX_FMT_U8
+    } else if min_bone >= 0 && max_bone <= i32::from(u16::MAX) {
+        BONE_IDX_FMT_U16
+    } else {
+        BONE_IDX_FMT_I32
+    };
+
+    let (weight_fmt, used_lossy) = if total_weights == 0 {
+        (BONE_WEIGHT_FMT_F32, false)
+    } else if all_weights_exact_u8 {
+        (BONE_WEIGHT_FMT_UNORM8, false)
+    } else if compact_opts.is_some() && all_weights_unit {
+        (BONE_WEIGHT_FMT_UNORM16, true)
+    } else {
+        (BONE_WEIGHT_FMT_F32, false)
+    };
+
+    let mut packed_tags = vec![0u8; verts.div_ceil(2)];
+    for (v, &tag) in tags.iter().enumerate() {
+        if v & 1 == 0 {
+            packed_tags[v >> 1] = tag & 0x0f;
+        } else {
+            packed_tags[v >> 1] |= (tag & 0x0f) << 4;
+        }
+    }
+
+    let mut idx_stream = Vec::new();
+    if total_indices > 0 {
+        match idx_fmt {
+            BONE_IDX_FMT_U8 => {
+                let mut vals = Vec::with_capacity(total_indices);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_index_count(tag) {
+                            let off = v * 32 + slot * 4;
+                            let b = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                            vals.push(b as u8);
+                        }
+                    }
+                }
+                write_u8_comp_stream(&vals, 1, &mut idx_stream, scratch_a, scratch_b, lz4_scratch);
+            }
+            BONE_IDX_FMT_U16 => {
+                let mut vals = Vec::with_capacity(total_indices);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_index_count(tag) {
+                            let off = v * 32 + slot * 4;
+                            let b = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                            vals.push(b as u16);
+                        }
+                    }
+                }
+                write_u16_comp_stream(&vals, 1, &mut idx_stream, scratch_a, scratch_b, lz4_scratch);
+            }
+            _ => {
+                let mut vals = Vec::with_capacity(total_indices * 4);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_index_count(tag) {
+                            let off = v * 32 + slot * 4;
+                            vals.extend_from_slice(&raw[off..off + 4]);
+                        }
+                    }
+                }
+                write_umb3_attr_channel(
+                    &vals,
+                    1,
+                    &mut idx_stream,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            }
+        }
+    }
+
+    let mut weight_stream = Vec::new();
+    if total_weights > 0 {
+        match weight_fmt {
+            BONE_WEIGHT_FMT_UNORM8 => {
+                let mut vals = Vec::with_capacity(total_weights);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_weight_count(tag) {
+                            let w = read_le_f32(raw, v * 32 + 16 + slot * 4);
+                            vals.push((w * 255.0 + 0.5) as u8);
+                        }
+                    }
+                }
+                write_u8_comp_stream(
+                    &vals,
+                    1,
+                    &mut weight_stream,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            }
+            BONE_WEIGHT_FMT_UNORM16 => {
+                let mut vals = Vec::with_capacity(total_weights);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_weight_count(tag) {
+                            let w = read_le_f32(raw, v * 32 + 16 + slot * 4);
+                            let q = (w.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                            vals.push(q);
+                        }
+                    }
+                }
+                write_u16_comp_stream(
+                    &vals,
+                    1,
+                    &mut weight_stream,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            }
+            _ => {
+                let mut vals = Vec::with_capacity(total_weights * 4);
+                for slot in 0..4 {
+                    for (v, &tag) in tags.iter().enumerate() {
+                        if slot < bone_tag_weight_count(tag) {
+                            let off = v * 32 + 16 + slot * 4;
+                            vals.extend_from_slice(&raw[off..off + 4]);
+                        }
+                    }
+                }
+                write_umb3_attr_channel(
+                    &vals,
+                    1,
+                    &mut weight_stream,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            }
+        }
+    }
+
+    let payload_len = 6usize
+        .checked_add(packed_tags.len())?
+        .checked_add(4)?
+        .checked_add(idx_stream.len())?
+        .checked_add(4)?
+        .checked_add(weight_stream.len())?;
+    if payload_len >= raw.len() {
+        return None;
+    }
+    let payload_len_u32 = u32::try_from(payload_len).ok()?;
+    let idx_stream_len_u32 = u32::try_from(idx_stream.len()).ok()?;
+    let weight_stream_len_u32 = u32::try_from(weight_stream.len()).ok()?;
+
+    out.push(ATTR_MODE_COMPACT_BONE_WEIGHTS);
+    out.extend_from_slice(&payload_len_u32.to_le_bytes());
+    out.extend_from_slice(&verts_u32.to_le_bytes());
+    out.push(idx_fmt);
+    out.push(weight_fmt);
+    out.extend_from_slice(&packed_tags);
+    out.extend_from_slice(&idx_stream_len_u32.to_le_bytes());
+    out.extend_from_slice(&idx_stream);
+    out.extend_from_slice(&weight_stream_len_u32.to_le_bytes());
+    out.extend_from_slice(&weight_stream);
+    Some(used_lossy)
+}
+
+fn meta_blob_unpacked_len(mode: u8, payload: &[u8]) -> Result<usize> {
+    let raw_len = match mode {
+        ATTR_MODE_STRIDE4 | ATTR_MODE_COMP_SHUF | ATTR_MODE_COMP_ZZSUB => payload.len(),
+        ATTR_MODE_SPARSE_VEC3 => {
+            if payload.len() < 8 {
+                bail!("truncated UMB3/UMB4 SPARSE_VEC3 metadata header");
+            }
+            let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            verts
+                .checked_mul(12)
+                .context("UMB3/UMB4 SPARSE_VEC3 unpacked size overflow")?
+        }
+        ATTR_MODE_COMPACT_BONE_WEIGHTS => {
+            if payload.len() < 6 {
+                bail!("truncated UMB3/UMB4 COMPACT_BONE_WEIGHTS metadata header");
+            }
+            let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            verts
+                .checked_mul(32)
+                .context("UMB3/UMB4 COMPACT_BONE_WEIGHTS unpacked size overflow")?
+        }
+        other => bail!("unsupported UMB3/UMB4 metadata blob mode {other}"),
+    };
+    if raw_len > MAX_DECOMPRESSED_MESH_BYTES {
+        bail!(
+            "UMB3/UMB4 metadata blob unpacked size {raw_len} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
+        );
+    }
+    Ok(raw_len)
+}
+
+fn unpack_meta_sparse_vec3(payload: &[u8], allow_compact: bool, out: &mut Vec<u8>) -> Result<()> {
+    if payload.len() < 8 {
+        bail!("truncated UMB3/UMB4 SPARSE_VEC3 payload");
+    }
+    let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let nz = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    if nz > verts {
+        bail!("UMB3/UMB4 SPARSE_VEC3 non-zero count {nz} exceeds vertex count {verts}");
+    }
+    let out_bytes = verts
+        .checked_mul(12)
+        .context("UMB3/UMB4 SPARSE_VEC3 output size overflow")?;
+    if out_bytes > MAX_DECOMPRESSED_MESH_BYTES {
+        bail!(
+            "UMB3/UMB4 SPARSE_VEC3 unpacked size {out_bytes} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
+        );
+    }
+    let base = out.len();
+    out.resize(base + out_bytes, 0);
+    if nz == 0 {
+        if payload.len() != 8 {
+            bail!(
+                "UMB3/UMB4 SPARSE_VEC3 trailing bytes on zero frame (got {}, expected 8)",
+                payload.len()
+            );
+        }
+        return Ok(());
+    }
+    let mut pos = 8usize;
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos.checked_add(4).context("SPARSE_VEC3 offset overflow")?;
+        let s = payload
+            .get(*pos..end)
+            .context("truncated SPARSE_VEC3 u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes(s.try_into().unwrap()))
+    };
+    let idx_len = read_u32(&mut pos)? as usize;
+    let idx_end = pos
+        .checked_add(idx_len)
+        .context("SPARSE_VEC3 index slice overflow")?;
+    let idx_bytes = payload
+        .get(pos..idx_end)
+        .context("truncated SPARSE_VEC3 index bytes")?;
+    pos = idx_end;
+    if nz > idx_bytes.len() {
+        bail!(
+            "UMB3/UMB4 SPARSE_VEC3 non-zero count {nz} exceeds varint byte length {}",
+            idx_bytes.len()
+        );
+    }
+
+    let mut indices = Vec::with_capacity(nz);
+    let mut idx_pos = 0usize;
+    let mut prev = 0u32;
+    for i in 0..nz {
+        let delta = read_varint_u32(idx_bytes, &mut idx_pos)?;
+        let idx = if i == 0 {
+            delta
+        } else {
+            prev.checked_add(1)
+                .and_then(|n| n.checked_add(delta))
+                .context("UMB3/UMB4 SPARSE_VEC3 index overflow")?
+        };
+        if (idx as usize) >= verts {
+            bail!("UMB3/UMB4 SPARSE_VEC3 vertex index {idx} out of range {verts}");
+        }
+        indices.push(idx as usize);
+        prev = idx;
+    }
+    if idx_pos != idx_bytes.len() {
+        bail!(
+            "UMB3/UMB4 SPARSE_VEC3 trailing index bytes (consumed {idx_pos} of {})",
+            idx_bytes.len()
+        );
+    }
+
+    let val_mode = *payload
+        .get(pos)
+        .context("truncated SPARSE_VEC3 value mode")?;
+    pos += 1;
+    let val_len = read_u32(&mut pos)? as usize;
+    let val_end = pos
+        .checked_add(val_len)
+        .context("SPARSE_VEC3 value slice overflow")?;
+    let val_payload = payload
+        .get(pos..val_end)
+        .context("truncated SPARSE_VEC3 value payload")?;
+    pos = val_end;
+    if pos != payload.len() {
+        bail!(
+            "UMB3/UMB4 SPARSE_VEC3 trailing bytes (consumed {pos} of {})",
+            payload.len()
+        );
+    }
+
+    let mut vals_with_len = Vec::with_capacity(4 + nz * 12);
+    read_umb_attr_channel_into_umb1(val_mode, val_payload, 3, allow_compact, &mut vals_with_len)?;
+    if vals_with_len.len() < 4 {
+        bail!("UMB3/UMB4 SPARSE_VEC3 decoded empty value header");
+    }
+    let vals = &vals_with_len[4..];
+    let expected_val_bytes = nz
+        .checked_mul(12)
+        .context("UMB3/UMB4 SPARSE_VEC3 value byte length overflow")?;
+    if vals.len() != expected_val_bytes {
+        bail!(
+            "UMB3/UMB4 SPARSE_VEC3 value length mismatch (expected {expected_val_bytes}, got {})",
+            vals.len()
+        );
+    }
+    for (i, &v_idx) in indices.iter().enumerate() {
+        let dst = base + v_idx * 12;
+        out[dst..dst + 12].copy_from_slice(&vals[i * 12..i * 12 + 12]);
+    }
+    Ok(())
+}
+
+fn unpack_meta_compact_bone_weights(
+    payload: &[u8],
+    allow_compact: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if payload.len() < 6 {
+        bail!("truncated UMB3/UMB4 COMPACT_BONE_WEIGHTS header");
+    }
+    let verts = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let idx_fmt = payload[4];
+    let weight_fmt = payload[5];
+    if weight_fmt == BONE_WEIGHT_FMT_UNORM16 && !allow_compact {
+        bail!("UMB3 forbids lossy COMPACT_BONE_WEIGHTS UNORM16 format");
+    }
+    let out_bytes = verts
+        .checked_mul(32)
+        .context("UMB3/UMB4 COMPACT_BONE_WEIGHTS output size overflow")?;
+    if out_bytes > MAX_DECOMPRESSED_MESH_BYTES {
+        bail!(
+            "UMB3/UMB4 COMPACT_BONE_WEIGHTS unpacked size {out_bytes} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
+        );
+    }
+    let mut pos = 6usize;
+    let packed_tags_len = verts.div_ceil(2);
+    let tags_end = pos
+        .checked_add(packed_tags_len)
+        .context("COMPACT_BONE_WEIGHTS tags slice overflow")?;
+    let packed_tags = payload
+        .get(pos..tags_end)
+        .context("truncated COMPACT_BONE_WEIGHTS tags")?;
+    pos = tags_end;
+
+    let mut tags = Vec::with_capacity(verts);
+    let mut total_indices = 0usize;
+    let mut total_weights = 0usize;
+    for v in 0..verts {
+        let byte = packed_tags[v >> 1];
+        let tag = if v & 1 == 0 { byte & 0x0f } else { byte >> 4 };
+        if tag > 5 {
+            bail!("invalid COMPACT_BONE_WEIGHTS vertex tag {tag}");
+        }
+        total_indices += bone_tag_index_count(tag);
+        total_weights += bone_tag_weight_count(tag);
+        tags.push(tag);
+    }
+    if verts & 1 == 1 && (packed_tags[packed_tags_len - 1] >> 4) != 0 {
+        bail!("non-zero unused nibble in COMPACT_BONE_WEIGHTS tags");
+    }
+
+    let read_u32 = |pos: &mut usize| -> Result<u32> {
+        let end = pos
+            .checked_add(4)
+            .context("COMPACT_BONE_WEIGHTS offset overflow")?;
+        let s = payload
+            .get(*pos..end)
+            .context("truncated COMPACT_BONE_WEIGHTS u32")?;
+        *pos = end;
+        Ok(u32::from_le_bytes(s.try_into().unwrap()))
+    };
+
+    let idx_stream_len = read_u32(&mut pos)? as usize;
+    let idx_stream_end = pos
+        .checked_add(idx_stream_len)
+        .context("COMPACT_BONE_WEIGHTS index stream overflow")?;
+    let idx_stream = payload
+        .get(pos..idx_stream_end)
+        .context("truncated COMPACT_BONE_WEIGHTS index stream")?;
+    pos = idx_stream_end;
+
+    let weight_stream_len = read_u32(&mut pos)? as usize;
+    let weight_stream_end = pos
+        .checked_add(weight_stream_len)
+        .context("COMPACT_BONE_WEIGHTS weight stream overflow")?;
+    let weight_stream = payload
+        .get(pos..weight_stream_end)
+        .context("truncated COMPACT_BONE_WEIGHTS weight stream")?;
+    pos = weight_stream_end;
+
+    if pos != payload.len() {
+        bail!(
+            "COMPACT_BONE_WEIGHTS trailing bytes (consumed {pos} of {})",
+            payload.len()
+        );
+    }
+
+    let parse_submode = |b: u8| -> Result<bool> {
+        match b {
+            PACKED_SUBMODE_SHUF => Ok(false),
+            PACKED_SUBMODE_ZZSUB => Ok(true),
+            other => bail!("unsupported COMPACT_BONE_WEIGHTS packed submode {other}"),
+        }
+    };
+
+    let mut decoded_indices: Vec<i32> = Vec::with_capacity(total_indices);
+    if total_indices == 0 {
+        if !idx_stream.is_empty() {
+            bail!("COMPACT_BONE_WEIGHTS unexpected non-empty index stream");
+        }
+    } else {
+        match idx_fmt {
+            BONE_IDX_FMT_U8 => {
+                let sub = *idx_stream
+                    .first()
+                    .context("truncated COMPACT_BONE_WEIGHTS u8 index stream")?;
+                let zzsub = parse_submode(sub)?;
+                let mut raw_u8 = Vec::new();
+                unpack_u8_comp(&idx_stream[1..], 1, zzsub, &mut raw_u8)?;
+                if raw_u8.len() != total_indices {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS u8 index count mismatch (expected {total_indices}, got {})",
+                        raw_u8.len()
+                    );
+                }
+                decoded_indices.extend(raw_u8.into_iter().map(i32::from));
+            }
+            BONE_IDX_FMT_U16 => {
+                let sub = *idx_stream
+                    .first()
+                    .context("truncated COMPACT_BONE_WEIGHTS u16 index stream")?;
+                let zzsub = parse_submode(sub)?;
+                let mut raw_u16 = Vec::new();
+                unpack_u16_comp(&idx_stream[1..], 1, zzsub, &mut raw_u16)?;
+                if raw_u16.len() != total_indices {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS u16 index count mismatch (expected {total_indices}, got {})",
+                        raw_u16.len()
+                    );
+                }
+                decoded_indices.extend(raw_u16.into_iter().map(i32::from));
+            }
+            BONE_IDX_FMT_I32 => {
+                if idx_stream.len() < 5 {
+                    bail!("truncated COMPACT_BONE_WEIGHTS i32 index stream");
+                }
+                let mode = idx_stream[0];
+                let len = u32::from_le_bytes(idx_stream[1..5].try_into().unwrap()) as usize;
+                if idx_stream.len() != 5 + len {
+                    bail!("COMPACT_BONE_WEIGHTS i32 index stream length mismatch");
+                }
+                let mut raw_i32 = Vec::with_capacity(len);
+                read_umb3_attr_channel(mode, &idx_stream[5..], 1, &mut raw_i32)?;
+                if raw_i32.len() != total_indices * 4 {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS i32 index byte length mismatch (expected {}, got {})",
+                        total_indices * 4,
+                        raw_i32.len()
+                    );
+                }
+                for c in raw_i32.chunks_exact(4) {
+                    decoded_indices.push(i32::from_le_bytes(c.try_into().unwrap()));
+                }
+            }
+            other => bail!("unsupported COMPACT_BONE_WEIGHTS index format {other}"),
+        }
+    }
+
+    let mut decoded_weights: Vec<[u8; 4]> = Vec::with_capacity(total_weights);
+    if total_weights == 0 {
+        if !weight_stream.is_empty() {
+            bail!("COMPACT_BONE_WEIGHTS unexpected non-empty weight stream");
+        }
+    } else {
+        match weight_fmt {
+            BONE_WEIGHT_FMT_UNORM8 => {
+                let sub = *weight_stream
+                    .first()
+                    .context("truncated COMPACT_BONE_WEIGHTS u8 weight stream")?;
+                let zzsub = parse_submode(sub)?;
+                let mut raw_u8 = Vec::new();
+                unpack_u8_comp(&weight_stream[1..], 1, zzsub, &mut raw_u8)?;
+                if raw_u8.len() != total_weights {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS u8 weight count mismatch (expected {total_weights}, got {})",
+                        raw_u8.len()
+                    );
+                }
+                decoded_weights.extend(
+                    raw_u8
+                        .into_iter()
+                        .map(|b| (f32::from(b) / 255.0).to_le_bytes()),
+                );
+            }
+            BONE_WEIGHT_FMT_UNORM16 => {
+                let sub = *weight_stream
+                    .first()
+                    .context("truncated COMPACT_BONE_WEIGHTS u16 weight stream")?;
+                let zzsub = parse_submode(sub)?;
+                let mut raw_u16 = Vec::new();
+                unpack_u16_comp(&weight_stream[1..], 1, zzsub, &mut raw_u16)?;
+                if raw_u16.len() != total_weights {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS u16 weight count mismatch (expected {total_weights}, got {})",
+                        raw_u16.len()
+                    );
+                }
+                decoded_weights.extend(
+                    raw_u16
+                        .into_iter()
+                        .map(|q| (f32::from(q) / 65535.0).to_le_bytes()),
+                );
+            }
+            BONE_WEIGHT_FMT_F32 => {
+                if weight_stream.len() < 5 {
+                    bail!("truncated COMPACT_BONE_WEIGHTS f32 weight stream");
+                }
+                let mode = weight_stream[0];
+                let len = u32::from_le_bytes(weight_stream[1..5].try_into().unwrap()) as usize;
+                if weight_stream.len() != 5 + len {
+                    bail!("COMPACT_BONE_WEIGHTS f32 weight stream length mismatch");
+                }
+                let mut raw_f32 = Vec::with_capacity(len);
+                read_umb3_attr_channel(mode, &weight_stream[5..], 1, &mut raw_f32)?;
+                if raw_f32.len() != total_weights * 4 {
+                    bail!(
+                        "COMPACT_BONE_WEIGHTS f32 weight byte length mismatch (expected {}, got {})",
+                        total_weights * 4,
+                        raw_f32.len()
+                    );
+                }
+                for c in raw_f32.chunks_exact(4) {
+                    decoded_weights.push(c.try_into().unwrap());
+                }
+            }
+            other => bail!("unsupported COMPACT_BONE_WEIGHTS weight format {other}"),
+        }
+    }
+
+    let base = out.len();
+    out.resize(base + out_bytes, 0);
+    let mut idx_cursor = 0usize;
+    for slot in 0..4 {
+        for (v, &tag) in tags.iter().enumerate() {
+            if slot < bone_tag_index_count(tag) {
+                let dst = base + v * 32 + slot * 4;
+                out[dst..dst + 4].copy_from_slice(&decoded_indices[idx_cursor].to_le_bytes());
+                idx_cursor += 1;
+            }
+        }
+    }
+    let mut w_cursor = 0usize;
+    for slot in 0..4 {
+        for (v, &tag) in tags.iter().enumerate() {
+            if slot < bone_tag_weight_count(tag) {
+                let dst = base + v * 32 + 16 + slot * 4;
+                out[dst..dst + 4].copy_from_slice(&decoded_weights[w_cursor]);
+                w_cursor += 1;
+            }
+        }
+    }
+    let one_bytes = 1.0f32.to_le_bytes();
+    for (v, &tag) in tags.iter().enumerate() {
+        if tag == 1 {
+            let dst = base + v * 32 + 16;
+            out[dst..dst + 4].copy_from_slice(&one_bytes);
+        }
+    }
+    Ok(())
+}
+
+fn read_meta_blob_payload(
+    mode: u8,
+    payload: &[u8],
+    comps: usize,
+    allow_compact: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    match mode {
+        ATTR_MODE_STRIDE4 | ATTR_MODE_COMP_SHUF | ATTR_MODE_COMP_ZZSUB => {
+            read_umb3_attr_channel(mode, payload, comps, out)
+        }
+        ATTR_MODE_SPARSE_VEC3 => unpack_meta_sparse_vec3(payload, allow_compact, out),
+        ATTR_MODE_COMPACT_BONE_WEIGHTS => {
+            unpack_meta_compact_bone_weights(payload, allow_compact, out)
+        }
+        other => bail!("unsupported UMB3/UMB4 metadata blob mode {other}"),
+    }
+}
+
+fn write_umb_submeshes_and_meta(
+    dec: &DecodedBinaryMesh<'_>,
+    compact_opts: Option<MeshEncodeOptions>,
+    out: &mut Vec<u8>,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
+) -> bool {
     out.extend_from_slice(&(dec.submeshes.len() as u32).to_le_bytes());
     let mut varint_scratch = Vec::new();
     for sm in &dec.submeshes {
@@ -1658,6 +2479,7 @@ fn write_umb_submeshes_and_meta(
         shuffle_stride4(sm, out);
     }
 
+    let mut any_lossy_meta = false;
     let (template, meta_blobs) = extract_meta_b64_blobs(dec.meta_json);
     if meta_blobs.is_empty() {
         out.extend_from_slice(&(dec.meta_json.len() as u32).to_le_bytes());
@@ -1670,16 +2492,40 @@ fn write_umb_submeshes_and_meta(
         for blob in &meta_blobs {
             out.extend_from_slice(&blob.template_offset.to_le_bytes());
             out.push(blob.comps);
-            write_umb3_attr_channel(
-                &blob.raw,
-                blob.comps as usize,
-                out,
-                scratch_a,
-                scratch_b,
-                lz4_scratch,
-            );
+            let emitted_compact = match blob.kind {
+                MetaBlobKind::BlendShapeVec3 => try_write_meta_sparse_vec3(
+                    &blob.raw,
+                    compact_opts,
+                    out,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                ),
+                MetaBlobKind::BoneWeights => try_write_meta_compact_bone_weights(
+                    &blob.raw,
+                    compact_opts,
+                    out,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                ),
+                MetaBlobKind::Generic => None,
+            };
+            if let Some(lossy) = emitted_compact {
+                any_lossy_meta |= lossy;
+            } else {
+                write_umb3_attr_channel(
+                    &blob.raw,
+                    blob.comps as usize,
+                    out,
+                    scratch_a,
+                    scratch_b,
+                    lz4_scratch,
+                );
+            }
         }
     }
+    any_lossy_meta
 }
 
 /// Losslessly transforms a `UMB1` binary mesh payload into `UMB3` (adaptive component-deinterleaved
@@ -1724,6 +2570,7 @@ fn pack_umb1_to_umb3(umb1: &[u8]) -> Option<Vec<u8>> {
 
     write_umb_submeshes_and_meta(
         &dec,
+        None,
         &mut out,
         &mut scratch_a,
         &mut scratch_b,
@@ -1795,17 +2642,17 @@ fn pack_umb1_to_umb4(umb1: &[u8], opts: MeshEncodeOptions) -> Option<Vec<u8>> {
         );
     }
 
-    if !any_compact {
-        return None;
-    }
-
-    write_umb_submeshes_and_meta(
+    any_compact |= write_umb_submeshes_and_meta(
         &dec,
+        Some(opts),
         &mut out,
         &mut scratch_a,
         &mut scratch_b,
         &mut lz4_scratch,
     );
+    if !any_compact {
+        return None;
+    }
     Some(out)
 }
 
@@ -1926,7 +2773,7 @@ fn unpack_umb3_or_umb4_to_umb1(bytes: &[u8], allow_compact: bool) -> Result<Vec<
         out.extend_from_slice(&(template_len as u32).to_le_bytes());
         out.extend_from_slice(template);
     } else {
-        let mut specs: Vec<(usize, u8, u8, &[u8])> = Vec::with_capacity(blob_count);
+        let mut specs: Vec<(usize, u8, u8, usize, &[u8])> = Vec::with_capacity(blob_count);
         let mut prev_off = 0usize;
         let mut total_meta_len = template_len;
         for _ in 0..blob_count {
@@ -1942,9 +2789,10 @@ fn unpack_umb3_or_umb4_to_umb1(bytes: &[u8], allow_compact: bool) -> Result<Vec<
                 bail!("UMB3 metadata blob component count {comps} out of range");
             }
             let mode = read_u8(&mut pos)?;
-            let raw_len = read_u32(&mut pos)? as usize;
-            let payload = read_slice(&mut pos, raw_len)?;
-            let b64_len = raw_len
+            let payload_len = read_u32(&mut pos)? as usize;
+            let payload = read_slice(&mut pos, payload_len)?;
+            let unpacked_len = meta_blob_unpacked_len(mode, payload)?;
+            let b64_len = unpacked_len
                 .div_ceil(3)
                 .checked_mul(4)
                 .context("UMB3 metadata Base64 length overflow")?;
@@ -1956,7 +2804,7 @@ fn unpack_umb3_or_umb4_to_umb1(bytes: &[u8], allow_compact: bool) -> Result<Vec<
                     "UMB3 reconstructed meta_json size {total_meta_len} exceeds limit {MAX_DECOMPRESSED_MESH_BYTES}"
                 );
             }
-            specs.push((off, comps, mode, payload));
+            specs.push((off, comps, mode, unpacked_len, payload));
         }
         let new_len = out
             .len()
@@ -1973,10 +2821,22 @@ fn unpack_umb3_or_umb4_to_umb1(bytes: &[u8], allow_compact: bool) -> Result<Vec<
         out.reserve(total_meta_len);
         let mut raw_scratch = Vec::new();
         let mut cursor = 0usize;
-        for (off, comps, mode, payload) in specs {
+        for (off, comps, mode, unpacked_len, payload) in specs {
             out.extend_from_slice(&template[cursor..off]);
             raw_scratch.clear();
-            read_umb3_attr_channel(mode, payload, comps as usize, &mut raw_scratch)?;
+            read_meta_blob_payload(
+                mode,
+                payload,
+                comps as usize,
+                allow_compact,
+                &mut raw_scratch,
+            )?;
+            if raw_scratch.len() != unpacked_len {
+                bail!(
+                    "UMB3 metadata blob decoded size {} does not match expected {unpacked_len}",
+                    raw_scratch.len()
+                );
+            }
             encode_base64_into(&raw_scratch, &mut out);
             cursor = off;
         }
@@ -3179,7 +4039,7 @@ fn parse_header_bytes(header: &[u8; HEADER_LEN], total_len: u64) -> Result<Heade
         bail!("invalid .umesh magic");
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if !matches!(version, 2 | 3 | 4 | 5 | 6 | UMESH_FORMAT_VERSION) {
+    if !matches!(version, 2 | 3 | 4 | 5 | 6 | 7 | UMESH_FORMAT_VERSION) {
         bail!("unsupported .umesh format version {version}");
     }
     let flags = u16::from_le_bytes([header[6], header[7]]);
@@ -5467,5 +6327,423 @@ mod tests {
             "expected >= 50% ZIP-DEFLATE savings from UMB4(4054)+stripTan, got {:.1}%",
             deflate_save_stripped * 100.0
         );
+    }
+
+    fn encode_bone_weights_b64(entries: &[([i32; 4], [f32; 4])]) -> String {
+        let mut raw = Vec::with_capacity(entries.len() * 32);
+        for &(bones, weights) in entries {
+            for b in bones {
+                raw.extend_from_slice(&b.to_le_bytes());
+            }
+            for w in weights {
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut b64 = Vec::new();
+        encode_base64_into(&raw, &mut b64);
+        String::from_utf8(b64).unwrap()
+    }
+
+    fn decode_bone_weights_from_umb1(umb1: &[u8]) -> Vec<([i32; 4], [f32; 4])> {
+        let dec = decode_binary_mesh(umb1).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(dec.meta_json).unwrap();
+        let b64 = meta["boneWeights"].as_str().unwrap();
+        let raw = decode_canonical_base64(b64.as_bytes()).unwrap();
+        assert_eq!(raw.len() % 32, 0);
+        raw.chunks_exact(32)
+            .map(|c| {
+                let mut bones = [0i32; 4];
+                let mut weights = [0f32; 4];
+                for s in 0..4 {
+                    bones[s] = i32::from_le_bytes(c[s * 4..s * 4 + 4].try_into().unwrap());
+                    weights[s] =
+                        f32::from_le_bytes(c[16 + s * 4..16 + s * 4 + 4].try_into().unwrap());
+                }
+                (bones, weights)
+            })
+            .collect()
+    }
+
+    fn encode_vec3_b64(vecs: &[[f32; 3]]) -> String {
+        let mut raw = Vec::with_capacity(vecs.len() * 12);
+        for &[x, y, z] in vecs {
+            raw.extend_from_slice(&x.to_le_bytes());
+            raw.extend_from_slice(&y.to_le_bytes());
+            raw.extend_from_slice(&z.to_le_bytes());
+        }
+        let mut b64 = Vec::new();
+        encode_base64_into(&raw, &mut b64);
+        String::from_utf8(b64).unwrap()
+    }
+
+    fn decode_vec3_from_json(meta: &serde_json::Value, key: &str) -> Vec<[f32; 3]> {
+        let b64 = meta["blendShapes"][0]["frames"][0][key].as_str().unwrap();
+        let raw = decode_canonical_base64(b64.as_bytes()).unwrap();
+        assert_eq!(raw.len() % 12, 0);
+        raw.chunks_exact(12)
+            .map(|c| {
+                [
+                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    f32::from_le_bytes(c[8..12].try_into().unwrap()),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v8_compact_bone_weights_roundtrip_u8_u16_i32_and_shrinks() {
+        let opts_umb4 = MeshEncodeOptions {
+            is_readable: false,
+            vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+            mesh_compression: 0,
+        };
+
+        // Case 1: <= 255 bones (u8 index path), odd vertex count (513), mix of all-zero,
+        // rigid 1-bone (w0=1.0), 2/3/4-bone smooth weights.
+        let mut bw_u8 = Vec::with_capacity(513);
+        for v in 0..513usize {
+            let entry = match v % 5 {
+                0 => ([0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0]),
+                1 => ([(v % 60) as i32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                2 => (
+                    [(v % 60) as i32, ((v + 1) % 60) as i32, 0, 0],
+                    [0.725, 0.275, 0.0, 0.0],
+                ),
+                3 => ([12, 24, 36, 0], [0.5, 0.333_333_34, 0.166_666_67, 0.0]),
+                _ => ([1, 2, 3, 255], [0.4, 0.3, 0.2, 0.1]),
+            };
+            bw_u8.push(entry);
+        }
+        let pos: Vec<[f32; 3]> = (0..bw_u8.len()).map(|i| [i as f32, 0.0, 0.0]).collect();
+        let meta = format!(
+            r#"{{"name":"SkinnedU8","vertexCount":{},"boneWeights":"{}"}}"#,
+            bw_u8.len(),
+            encode_bone_weights_b64(&bw_u8)
+        );
+        let umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &pos,
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: meta.as_bytes(),
+        })
+        .unwrap();
+
+        // Lossless UMB3 must be bit-exact AND dramatically smaller than raw UMB1.
+        let umb3 = pack_umb1_to_umb3(&umb1).unwrap();
+        assert_eq!(&umb3[..4], UMB3_MAGIC);
+        assert_eq!(unpack_umb3_to_umb1(&umb3).unwrap(), umb1);
+        assert!(
+            umb3.len() < umb1.len() / 2,
+            "expected UMB3 compact boneWeights to shrink >50% ({} vs {} B)",
+            umb3.len(),
+            umb1.len()
+        );
+
+        // Compact UMB4 uses UNORM16 weights (even smaller than UMB3) with <= 1e-5 weight error.
+        let umb4 = pack_umb1_to_umb4(&umb1, opts_umb4).unwrap();
+        assert_eq!(&umb4[..4], UMB4_MAGIC);
+        assert!(
+            umb4.len() < umb3.len(),
+            "expected UMB4 UNORM16 boneWeights ({} B) < UMB3 ({} B)",
+            umb4.len(),
+            umb3.len()
+        );
+        let decoded_u8 = decode_bone_weights_from_umb1(&unpack_umb4_to_umb1(&umb4).unwrap());
+        assert_eq!(decoded_u8.len(), bw_u8.len());
+        for (v, (&(eb, ew), &(gb, gw))) in bw_u8.iter().zip(decoded_u8.iter()).enumerate() {
+            assert_eq!(gb, eb, "bone index mismatch at vertex {v}");
+            for s in 0..4 {
+                assert!(
+                    (gw[s] - ew[s]).abs() <= 1e-5,
+                    "weight mismatch at v={v} s={s}: got {} expected {}",
+                    gw[s],
+                    ew[s]
+                );
+            }
+        }
+
+        // Case 2: > 255 bones (u16 fallback, max bone = 400) + exact u8/255 weights.
+        let bw_u16: Vec<([i32; 4], [f32; 4])> = (0..128)
+            .map(|v| {
+                let b0 = (v * 3) as i32; // up to 381 > 255
+                let b1 = 400;
+                let q0 = (v % 256) as u8;
+                let w0 = f32::from(q0) / 255.0;
+                let w1 = f32::from(255 - q0) / 255.0;
+                ([b0, b1, 0, 0], [w0, w1, 0.0, 0.0])
+            })
+            .collect();
+        let meta_u16 = format!(
+            r#"{{"name":"SkinnedU16","vertexCount":128,"boneWeights":"{}"}}"#,
+            encode_bone_weights_b64(&bw_u16)
+        );
+        let umb1_u16 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &pos[..128],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: meta_u16.as_bytes(),
+        })
+        .unwrap();
+        let umb3_u16 = pack_umb1_to_umb3(&umb1_u16).unwrap();
+        assert_eq!(unpack_umb3_to_umb1(&umb3_u16).unwrap(), umb1_u16);
+        // Full container round-trip (v8) for >255 bones in UMB4.
+        let container_u16 = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            b"docs",
+            &[umb1_u16.clone()],
+            &[],
+            opts_umb4,
+        )
+        .unwrap();
+        let round_u16 =
+            decode_bone_weights_from_umb1(&read_mesh_payload(&container_u16, 0).unwrap());
+        assert_eq!(round_u16, bw_u16);
+
+        // Case 3: > 65535 bones, negative bone index, and NaN / out-of-range weights (lossless
+        // i32 + f32 fallback in BOTH UMB3 and UMB4).
+        let bw_i32: Vec<([i32; 4], [f32; 4])> = (0..64)
+            .map(|v| {
+                if v == 0 {
+                    ([-1, 70_000, 0, 0], [f32::NAN, 1.5, -0.25, -0.0])
+                } else {
+                    ([v as i32, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
+                }
+            })
+            .collect();
+        let meta_i32 = format!(
+            r#"{{"name":"SkinnedI32","vertexCount":64,"boneWeights":"{}"}}"#,
+            encode_bone_weights_b64(&bw_i32)
+        );
+        let umb1_i32 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &pos[..64],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: meta_i32.as_bytes(),
+        })
+        .unwrap();
+        let umb3_i32 = pack_umb1_to_umb3(&umb1_i32).unwrap();
+        assert_eq!(unpack_umb3_to_umb1(&umb3_i32).unwrap(), umb1_i32);
+        // UMB4 must keep NaN/negative-zero/out-of-range weights bit-exact via F32 fallback.
+        let umb4_i32 = pack_umb1_to_umb4(&umb1_i32, opts_umb4);
+        let out_i32 = match umb4_i32 {
+            Some(buf) => unpack_umb4_to_umb1(&buf).unwrap(),
+            None => unpack_umb3_to_umb1(&umb3_i32).unwrap(),
+        };
+        assert_eq!(out_i32, umb1_i32);
+    }
+
+    #[test]
+    fn v8_sparse_blend_shapes_roundtrip_zero_mixed_dense_and_degenerate() {
+        let opts_umb4 = MeshEncodeOptions {
+            is_readable: false,
+            vertex_channel_compression_mask: DEFAULT_VERTEX_CHANNEL_COMPRESSION_MASK,
+            mesh_compression: 0,
+        };
+        let n = 1000usize;
+        let positions: Vec<[f32; 3]> = (0..n).map(|i| [i as f32 * 0.01, 0.0, 0.0]).collect();
+
+        // 1. All-zero tangents (should compress to 8-byte sparse payload!).
+        let zero_deltas = vec![[0.0f32; 3]; n];
+        // 2. Sparse 5% non-zero vertices (including -0.0 on one vertex to verify bit-exact UMB3).
+        let mut sparse_verts = vec![[0.0f32; 3]; n];
+        for i in (0..n).step_by(20) {
+            sparse_verts[i] = [
+                (i as f32 * 0.001) - 0.5,
+                (i as f32 * 0.002).sin() * 0.2,
+                0.05,
+            ];
+        }
+        sparse_verts[13] = [-0.0, 0.0, 0.0];
+        // 3. Full dense normals (100% non-zero).
+        let dense_normals: Vec<[f32; 3]> = (0..n)
+            .map(|i| {
+                let t = i as f32 * 0.01;
+                [t.sin() * 0.1, t.cos() * 0.1, 0.05]
+            })
+            .collect();
+
+        let meta = serde_json::json!({
+            "name": "BlendMesh",
+            "vertexCount": n,
+            "blendShapes": [{
+                "name": "Smile",
+                "frames": [{
+                    "weight": 100.0,
+                    "vertices": encode_vec3_b64(&sparse_verts),
+                    "normals": encode_vec3_b64(&dense_normals),
+                    "tangents": encode_vec3_b64(&zero_deltas),
+                }]
+            }]
+        });
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &positions,
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: &meta_bytes,
+        })
+        .unwrap();
+
+        // UMB3 lossless round-trip must be bit-exact (including -0.0!) and much smaller than UMB1.
+        let umb3 = pack_umb1_to_umb3(&umb1).unwrap();
+        assert_eq!(unpack_umb3_to_umb1(&umb3).unwrap(), umb1);
+        assert!(
+            umb3.len() < umb1.len() / 2,
+            "expected UMB3 sparse blendShapes to shrink >50% ({} vs {} B)",
+            umb3.len(),
+            umb1.len()
+        );
+
+        // UMB4 compact round-trip compresses sparse + dense non-zero deltas with UNorm16-AABB.
+        let umb4 = pack_umb1_to_umb4(&umb1, opts_umb4).unwrap();
+        assert!(
+            umb4.len() < umb3.len(),
+            "expected UMB4 blendShapes ({} B) < UMB3 ({} B)",
+            umb4.len(),
+            umb3.len()
+        );
+        let umb4_unpacked = unpack_umb4_to_umb1(&umb4).unwrap();
+        let dec = decode_binary_mesh(&umb4_unpacked).unwrap();
+        let out_meta: serde_json::Value = serde_json::from_slice(dec.meta_json).unwrap();
+        let got_verts = decode_vec3_from_json(&out_meta, "vertices");
+        let got_normals = decode_vec3_from_json(&out_meta, "normals");
+        let got_tangents = decode_vec3_from_json(&out_meta, "tangents");
+        assert_eq!(got_tangents, zero_deltas);
+        for i in 0..n {
+            for c in 0..3 {
+                assert!(
+                    (got_verts[i][c] - sparse_verts[i][c]).abs() <= 1e-4,
+                    "vertex delta mismatch at {i}[{c}]: {} vs {}",
+                    got_verts[i][c],
+                    sparse_verts[i][c]
+                );
+                assert!(
+                    (got_normals[i][c] - dense_normals[i][c]).abs() <= 1e-4,
+                    "normal delta mismatch at {i}[{c}]: {} vs {}",
+                    got_normals[i][c],
+                    dense_normals[i][c]
+                );
+            }
+        }
+
+        // Degenerate / empty mesh (0 vertices) must round-trip cleanly in both UMB3 and UMB4.
+        let empty_umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[],
+            meta_json: br#"{"name":"Empty","vertexCount":0,"boneWeights":"","blendShapes":[]}"#,
+        })
+        .unwrap();
+        let empty_container = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            b"docs",
+            &[empty_umb1.clone()],
+            &[],
+            opts_umb4,
+        )
+        .unwrap();
+        assert_eq!(read_mesh_payload(&empty_container, 0).unwrap(), empty_umb1);
+
+        // NaN blendshape delta in UMB4 must fall back to lossless and survive round-trip.
+        let mut nan_verts = vec![[0.0f32; 3]; 100];
+        nan_verts[5] = [f32::NAN, 1.0, -2.0];
+        let nan_meta = serde_json::json!({
+            "name": "NanBlend",
+            "vertexCount": 100,
+            "blendShapes": [{
+                "name": "Bad",
+                "frames": [{
+                    "weight": 100.0,
+                    "vertices": encode_vec3_b64(&nan_verts),
+                    "normals": "",
+                    "tangents": "",
+                }]
+            }]
+        });
+        let nan_umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &positions[..100],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: &serde_json::to_vec(&nan_meta).unwrap(),
+        })
+        .unwrap();
+        let nan_container = encode_for_zip_archive_with_clips_and_options(
+            4300000,
+            b"docs",
+            &[nan_umb1.clone()],
+            &[],
+            opts_umb4,
+        )
+        .unwrap();
+        assert_eq!(read_mesh_payload(&nan_container, 0).unwrap(), nan_umb1);
+    }
+
+    #[test]
+    fn v8_rejects_malformed_meta_blobs_and_reads_v7_headers() {
+        // 1. SPARSE_VEC3 with nz > verts must error.
+        let mut bad_sparse = Vec::new();
+        bad_sparse.extend_from_slice(&4u32.to_le_bytes()); // verts = 4
+        bad_sparse.extend_from_slice(&5u32.to_le_bytes()); // nz = 5 > 4
+        let mut out = Vec::new();
+        assert!(unpack_meta_sparse_vec3(&bad_sparse, true, &mut out).is_err());
+
+        // 2. COMPACT_BONE_WEIGHTS forbids UNORM16 in UMB3 (allow_compact == false).
+        let mut bad_bw = vec![
+            1,
+            0,
+            0,
+            0, // verts = 1
+            BONE_IDX_FMT_U8,
+            BONE_WEIGHT_FMT_UNORM16,
+            0, // tag = 0
+            0,
+            0,
+            0,
+            0, // idx_len = 0
+            0,
+            0,
+            0,
+            0, // weight_len = 0
+        ];
+        assert!(unpack_meta_compact_bone_weights(&bad_bw, false, &mut out).is_err());
+        // Odd vertex count with non-zero unused high nibble must error.
+        bad_bw[5] = BONE_WEIGHT_FMT_F32;
+        bad_bw[6] = 0x10;
+        assert!(unpack_meta_compact_bone_weights(&bad_bw, true, &mut out).is_err());
+
+        // 3. Backwards-compatibility: a v7 header must still parse and read payloads cleanly.
+        let umb1 = encode_binary_mesh(&BinaryMeshInput {
+            positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: &[],
+            tangents: &[],
+            colors: &[],
+            uvs: &[],
+            submeshes: &[vec![0, 1, 2]],
+            meta_json: br#"{"name":"Tri","vertexCount":3}"#,
+        })
+        .unwrap();
+        let mut v7 = encode_for_zip_archive(4300000, b"docs", &[umb1.clone()]).unwrap();
+        v7[4..6].copy_from_slice(&7u16.to_le_bytes());
+        assert_eq!(read_main_file_id(&v7).unwrap(), 4300000);
+        assert_eq!(read_mesh_payload(&v7, 0).unwrap(), umb1);
     }
 }

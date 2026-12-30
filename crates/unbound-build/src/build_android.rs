@@ -5029,7 +5029,7 @@ pub fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 9;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 10;
 
     struct ModelJob {
         index: usize,
