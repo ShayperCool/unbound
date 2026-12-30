@@ -17,6 +17,7 @@ namespace UnityEngine.Tests
         readonly List<Object> m_Owned = new List<Object>();
         readonly string m_SavedVersion;
         readonly int m_SavedMainThreadId;
+        readonly (int Width, int Height) m_SavedScreen;
 
         interface IBenchLayoutElement
         {
@@ -96,6 +97,7 @@ namespace UnityEngine.Tests
             m_SavedMainThreadId = PlayerLoopDriver.s_MainThreadId;
             ProjectInfo.UnityVersion = "6000.0.71f1";
             PlayerLoopDriver.s_MainThreadId = Environment.CurrentManagedThreadId;
+            m_SavedScreen = Screen.PushTemporarySize(1080, 1920);
             CanvasSystem.ForgetCanvasMaterialsForTests();
         }
 
@@ -106,6 +108,7 @@ namespace UnityEngine.Tests
             m_Owned.Clear();
             Mesh.ClearDomainState();
             CanvasSystem.ForgetCanvasMaterialsForTests();
+            Screen.PopTemporarySize(m_SavedScreen);
             ProjectInfo.UnityVersion = m_SavedVersion;
             PlayerLoopDriver.s_MainThreadId = m_SavedMainThreadId;
         }
@@ -668,19 +671,150 @@ namespace UnityEngine.Tests
             var other = Track(new Mesh { name = "Other" });
 
             var srcVerts = new Vector3[] { new Vector3(1, 2, 3), new Vector3(4, 5, 6), new Vector3(7, 8, 9) };
+            var srcNorms = new Vector3[] { Vector3.up, Vector3.right, Vector3.forward };
+            var srcUvs = new Vector4[] { new Vector4(0.1f, 0.2f, 0, 0), new Vector4(0.3f, 0.4f, 0, 0), new Vector4(0.5f, 0.6f, 0, 0) };
             src.SetVertices(srcVerts);
+            src.SetNormals(srcNorms);
+            src.SetUVs(0, srcUvs);
             src.SetTriangles(new[] { 0, 1, 2 }, 0);
 
             dst.SetVertices(new Vector3[3]);
             dst.OverrideVertexChannels(src);
-            dst.Clear();
 
-            // A subsequent mesh requesting a 3-element vertex array must NOT receive src's array.
+            // Mutating dst directly while borrowed must not overwrite src's arrays.
+            dst.SetVertices(new Vector3[] { new Vector3(99, 99, 99), new Vector3(98, 98, 98), new Vector3(97, 97, 97) });
+            dst.SetUVs(0, new Vector4[] { Vector4.zero, Vector4.zero, Vector4.zero });
+            Assert.Equal(srcVerts, src.vertices);
+            Assert.Equal(srcUvs[0], src.m_UVs[0][0]);
+
+            // Re-borrow, Clear(), reuse dst (two-step leak check), Clear() again, then allocate on other.
+            dst.OverrideVertexChannels(src);
+            dst.Clear();
+            dst.SetVertices(new Vector3[] { Vector3.zero, Vector3.zero, Vector3.zero });
+            dst.SetNormals(new Vector3[] { Vector3.zero, Vector3.zero, Vector3.zero });
+            dst.SetUVs(0, new Vector4[] { Vector4.zero, Vector4.zero, Vector4.zero });
+            Assert.Equal(srcVerts, src.vertices);
+            Assert.Equal(srcNorms, src.normals);
+            Assert.Equal(srcUvs[0], src.m_UVs[0][0]);
+
+            dst.Clear();
             other.Clear();
-            other.SetVertices(new Vector3[] { Vector3.zero, Vector3.zero, Vector3.zero });
-            Assert.Equal(new Vector3(1, 2, 3), src.vertices[0]);
-            Assert.Equal(new Vector3(4, 5, 6), src.vertices[1]);
-            Assert.Equal(new Vector3(7, 8, 9), src.vertices[2]);
+            other.SetVertices(new Vector3[] { Vector3.one, Vector3.one, Vector3.one });
+            other.SetNormals(new Vector3[] { Vector3.one, Vector3.one, Vector3.one });
+            Assert.Equal(srcVerts, src.vertices);
+            Assert.Equal(srcNorms, src.normals);
+
+            // CopyGeometryCore onto a borrowed mesh must not overwrite src's arrays.
+            dst.OverrideVertexChannels(src);
+            dst.CopyGeometryForCanvasPrepare(other);
+            dst.m_Vertices[0] = new Vector3(-5, -5, -5);
+            Assert.Equal(srcVerts, src.vertices);
+
+            // Externally adopted buffers (AdoptVertices / AdoptDeformedGeometry) must not be pooled or mutated on Clear/reuse.
+            var callerVerts = new Vector3[] { new Vector3(11, 12, 13), new Vector3(14, 15, 16), new Vector3(17, 18, 19) };
+            var callerNorms = new Vector3[] { Vector3.down, Vector3.left, Vector3.back };
+            var adopted = Track(new Mesh { name = "Adopted" });
+            adopted.AdoptDeformedGeometry(callerVerts, callerNorms, null, new Bounds(Vector3.zero, Vector3.one));
+            adopted.Clear();
+            adopted.SetVertices(new Vector3[] { Vector3.zero, Vector3.zero, Vector3.zero });
+            adopted.SetNormals(new Vector3[] { Vector3.zero, Vector3.zero, Vector3.zero });
+            adopted.Clear();
+            other.Clear();
+            other.SetVertices(new Vector3[] { Vector3.one, Vector3.one, Vector3.one });
+            other.SetNormals(new Vector3[] { Vector3.one, Vector3.one, Vector3.one });
+            Assert.Equal(new Vector3(11, 12, 13), callerVerts[0]);
+            Assert.Equal(Vector3.down, callerNorms[0]);
+        }
+
+        [Fact]
+        public void RectTransformCache_InvalidatesDescendantsOnSetParentWorldPositionStays()
+        {
+            var oldRootGo = Track(new GameObject("OldRoot", typeof(RectTransform)));
+            var newRootGo = Track(new GameObject("NewRoot", typeof(RectTransform)));
+            var parentGo = Track(new GameObject("Parent", typeof(RectTransform)));
+            var childGo = Track(new GameObject("Child", typeof(RectTransform)));
+            var grandGo = Track(new GameObject("Grandchild", typeof(RectTransform)));
+
+            var oldRoot = (RectTransform)oldRootGo.transform;
+            var newRoot = (RectTransform)newRootGo.transform;
+            var parent = (RectTransform)parentGo.transform;
+            var child = (RectTransform)childGo.transform;
+            var grand = (RectTransform)grandGo.transform;
+
+            oldRoot.sizeDelta = new Vector2(100f, 100f);
+            newRoot.sizeDelta = new Vector2(500f, 500f);
+
+            parent.SetParent(oldRoot, false);
+            parent.anchorMin = Vector2.zero;
+            parent.anchorMax = Vector2.one;
+            parent.sizeDelta = Vector2.zero;
+            // Simulate a newly loaded / unnotified RectTransform (m_HasLastRect == false).
+            parent.m_HasLastRect = false;
+
+            child.SetParent(parent, false);
+            child.anchorMin = Vector2.zero;
+            child.anchorMax = Vector2.one;
+            child.sizeDelta = Vector2.zero;
+
+            grand.SetParent(child, false);
+            grand.anchorMin = Vector2.zero;
+            grand.anchorMax = Vector2.one;
+            grand.sizeDelta = Vector2.zero;
+
+            // Populate caches on Parent, Child, and Grandchild.
+            Assert.Equal(new Vector2(100f, 100f), grand.rect.size);
+            Assert.Equal(new Vector2(100f, 100f), child.rect.size);
+
+            // Reparent with worldPositionStays: true while OldRoot & NewRoot share world pose.
+            parent.SetParent(newRoot, worldPositionStays: true);
+            Assert.Equal(new Vector2(500f, 500f), parent.rect.size);
+            Assert.Equal(new Vector2(500f, 500f), child.rect.size);
+            Assert.Equal(new Vector2(500f, 500f), grand.rect.size);
+        }
+
+        [Fact]
+        public void Mesh_UpdateBounds_NaNIsOrderIndependentAndMatchesSubMesh()
+        {
+            var meshA = Track(new Mesh { name = "NaNFirst" });
+            meshA.SetVertices(new[] { new Vector3(float.NaN, 0f, 0f), new Vector3(1f, 2f, 0f), new Vector3(5f, 6f, 0f) });
+            meshA.SetTriangles(new[] { 0, 1, 2 }, 0);
+            meshA.RecalculateBounds();
+
+            var meshB = Track(new Mesh { name = "NaNMiddle" });
+            meshB.SetVertices(new[] { new Vector3(1f, 2f, 0f), new Vector3(float.NaN, 0f, 0f), new Vector3(5f, 6f, 0f) });
+            meshB.SetTriangles(new[] { 0, 1, 2 }, 0);
+            meshB.RecalculateBounds();
+
+            Assert.Equal(meshB.bounds, meshA.bounds);
+            Assert.Equal(meshA.GetSubMesh(0).bounds, meshA.bounds);
+            Assert.Equal(new Bounds(new Vector3(3f, 3f, 0f), new Vector3(4f, 6f, 0f)), meshA.bounds);
+        }
+
+        [Fact]
+        public void Mesh_HasIdenticalCanvasGeometry_RejectsStreamedAndPendingNativeSkin()
+        {
+            var a = Track(new Mesh { name = "A" });
+            var b = Track(new Mesh { name = "B" });
+            var verts = new Vector3[] { Vector3.zero, Vector3.up, Vector3.right };
+            var tris = new[] { 0, 1, 2 };
+            a.SetVertices(verts);
+            a.SetTriangles(tris, 0);
+            b.SetVertices(verts);
+            b.SetTriangles(tris, 0);
+            Assert.True(a.HasIdenticalCanvasGeometry(b));
+
+            a.m_StreamVertexCount = 2;
+            Assert.False(a.HasIdenticalCanvasGeometry(b));
+            a.m_StreamVertexCount = -1;
+
+            b.m_StreamIndexCount = 3;
+            Assert.False(a.HasIdenticalCanvasGeometry(b));
+            b.m_StreamIndexCount = -1;
+
+            a.m_NativeSkinReadbackPending = true;
+            Assert.False(a.HasIdenticalCanvasGeometry(b));
+            a.m_NativeSkinReadbackPending = false;
+            Assert.True(a.HasIdenticalCanvasGeometry(b));
         }
     }
 }

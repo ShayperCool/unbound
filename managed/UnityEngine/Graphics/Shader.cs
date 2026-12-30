@@ -795,9 +795,12 @@ namespace UnityEngine
                     || (shader.IsPersistentAsset && !BuiltinShaders.IsBuiltin(pair.Key)))
                     (evict ??= new List<string>()).Add(pair.Key);
             }
-            if (evict != null)
+            if (evict != null && evict.Count > 0)
+            {
                 for (int i = 0; i < evict.Count; i++)
                     s_ByName.Remove(evict[i]);
+                s_RegistryVersion++;
+            }
         }
 
         // ------------------------------------------------------------------ property ids

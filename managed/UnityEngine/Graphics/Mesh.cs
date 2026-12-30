@@ -462,30 +462,39 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
+            bool canReuse = reuseArrays && !m_BorrowedChannels;
             m_BorrowedChannels = false;
+            if (!canReuse)
+            {
+                m_CachedVertices = null;
+                m_CachedNormals = null;
+                m_CachedTangents = null;
+                m_CachedColors = null;
+                m_CachedUVs = null;
+            }
             ClearReleasedCpuState();
             if (skipVertexAndColorCopy)
             {
-                m_Vertices = EnsureLengthOf(source.m_Vertices.Length, m_Vertices, reuseArrays);
+                m_Vertices = EnsureLengthOf(source.m_Vertices.Length, m_Vertices, canReuse);
                 m_Colors = null;
             }
             else
             {
-                m_Vertices = CopyOf(source.m_Vertices, m_Vertices, reuseArrays);
-                m_Colors = CopyOf(source.m_Colors, m_Colors, reuseArrays);
+                m_Vertices = CopyOf(source.m_Vertices, m_Vertices, canReuse);
+                m_Colors = CopyOf(source.m_Colors, m_Colors, canReuse);
             }
-            m_Normals = CopyOf(source.m_Normals, m_Normals, reuseArrays);
-            m_Tangents = CopyOf(source.m_Tangents, m_Tangents, reuseArrays);
+            m_Normals = CopyOf(source.m_Normals, m_Normals, canReuse);
+            m_Tangents = CopyOf(source.m_Tangents, m_Tangents, canReuse);
             m_PositionsVersion++;
             m_IndicesVersion++;
             m_StaticAttributesVersion++;
             for (int i = 0; i < 8; i++)
             {
-                m_UVs[i] = CopyOf(source.m_UVs[i], m_UVs[i], reuseArrays);
+                m_UVs[i] = CopyOf(source.m_UVs[i], m_UVs[i], canReuse);
                 m_UVDimensions[i] = source.m_UVDimensions[i];
             }
             Array.Copy(source.m_UVMetrics, m_UVMetrics, m_UVMetrics.Length);
-            if (reuseArrays && m_SubMeshes.Count == source.m_SubMeshes.Count)
+            if (canReuse && m_SubMeshes.Count == source.m_SubMeshes.Count)
             {
                 for (int i = 0; i < m_SubMeshes.Count; i++)
                 {
@@ -500,11 +509,11 @@ namespace UnityEngine
             {
                 m_SubMeshes.Clear();
                 foreach (var s in source.m_SubMeshes)
-                    m_SubMeshes.Add(new SubMesh { Indices = CopyOf(s.Indices, null, reuseArrays), Topology = s.Topology, BaseVertex = s.BaseVertex, IndexStart = s.IndexStart, Bounds = s.Bounds, FirstVertex = s.FirstVertex, VertexCount = s.VertexCount });
+                    m_SubMeshes.Add(new SubMesh { Indices = CopyOf(s.Indices, null, canReuse), Topology = s.Topology, BaseVertex = s.BaseVertex, IndexStart = s.IndexStart, Bounds = s.Bounds, FirstVertex = s.FirstVertex, VertexCount = s.VertexCount });
             }
             m_UnmeasuredSkinBoundsMutation = source.m_UnmeasuredSkinBoundsMutation;
             if (source.m_Layout == null) m_Layout = null;
-            else if (reuseArrays && m_Layout != null && m_Layout.Length == source.m_Layout.Length)
+            else if (canReuse && m_Layout != null && m_Layout.Length == source.m_Layout.Length)
                 Array.Copy(source.m_Layout, m_Layout, source.m_Layout.Length);
             else m_Layout = (VertexAttributeDescriptor[])source.m_Layout.Clone();
             m_HasPositionChannel = source.m_HasPositionChannel;
@@ -535,6 +544,9 @@ namespace UnityEngine
         {
             if (other == null || other.m_DeferredModel || other.m_CpuDataReleased || m_DeferredModel || m_CpuDataReleased)
                 return false;
+            if (m_NativeSkinReadbackPending || other.m_NativeSkinReadbackPending) return false;
+            if (m_StreamVertexCount >= 0 || other.m_StreamVertexCount >= 0) return false;
+            if (m_StreamIndexCount >= 0 || other.m_StreamIndexCount >= 0) return false;
             if (m_PackedChannels != null || other.m_PackedChannels != null) return false;
             if (m_Layout != null || other.m_Layout != null) return false;
             if (m_IndexBuffer != null || other.m_IndexBuffer != null) return false;
@@ -881,15 +893,18 @@ namespace UnityEngine
             return m_Vertices;
         }
 
-        static T[] ReuseOrAllocate<T>(T[] current, ref T[] cached, int length) where T : unmanaged
+        T[] ReuseOrAllocate<T>(T[] current, ref T[] cached, int length) where T : unmanaged
         {
             if (length == 0) return Array.Empty<T>();
-            if (current != null && current.Length == length) return current;
-            if (cached != null && cached.Length == length)
+            if (!m_BorrowedChannels)
             {
-                var reused = cached;
-                cached = null;
-                return reused;
+                if (current != null && current.Length == length) return current;
+                if (cached != null && cached.Length == length)
+                {
+                    var reused = cached;
+                    cached = null;
+                    return reused;
+                }
             }
             return MeshArrayCache<T>.RentOrNew(length);
         }
@@ -928,7 +943,7 @@ namespace UnityEngine
             }
             var dst = ReuseOrAllocate(m_Vertices, ref m_CachedVertices, length);
             if (length > 0) value.CopyTo(dst);
-            AdoptVertices(dst, scriptSet: true);
+            AdoptVerticesCore(dst, scriptSet: true);
         }
 
         /// <summary>The highest vertex the submeshes' indices reach (their base vertex added), -1
@@ -951,6 +966,12 @@ namespace UnityEngine
         /// the sub-meshes' with them; the engine's own
         /// writes always make the mesh's again.</param>
         internal void AdoptVertices(Vector3[] value, bool scriptSet = false)
+        {
+            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            AdoptVerticesCore(value, scriptSet);
+        }
+
+        void AdoptVerticesCore(Vector3[] value, bool scriptSet)
         {
             EnsureModelLoaded();
             ClearReleasedCpuState();
@@ -1020,6 +1041,10 @@ namespace UnityEngine
         {
             EnsureModelLoaded();
             ClearReleasedCpuState();
+            if ((positions != null && positions.Length > 0)
+                || (normals != null && normals.Length > 0)
+                || (tangents != null && tangents.Length > 0))
+                m_BorrowedChannels = true;
             bool resized = m_Vertices.Length != positions.Length;
             bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == positions.Length && positions.Length > 0;
             m_Vertices = positions;
@@ -1231,20 +1256,26 @@ namespace UnityEngine
         {
             if (!Readable("normals")) return;
             EnsureModelLoaded();
-            if (value.Length == 0) { AdoptNormals(null); return; }
+            if (value.Length == 0) { AdoptNormalsCore(null); return; }
             if (value.Length != m_Vertices.Length)
             {
                 Debug.LogError("Mesh.normals is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
-                AdoptNormals(null);
+                AdoptNormalsCore(null);
                 return;
             }
             var dst = ReuseOrAllocate(m_Normals, ref m_CachedNormals, value.Length);
             value.CopyTo(dst);
-            AdoptNormals(dst);
+            AdoptNormalsCore(dst);
         }
 
         /// <summary>Mesh.normals with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
         internal void AdoptNormals(Vector3[] value)
+        {
+            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            AdoptNormalsCore(value);
+        }
+
+        void AdoptNormalsCore(Vector3[] value)
         {
             EnsureModelLoaded();
             m_Normals = value; m_PositionsVersion++; InvalidatePackedChannel(VertexAttribute.Normal); Changed(indices: false, positionsChanged: false);
@@ -1265,20 +1296,26 @@ namespace UnityEngine
         {
             if (!Readable("tangents")) return;
             EnsureModelLoaded();
-            if (value.Length == 0) { AdoptTangents(null); return; }
+            if (value.Length == 0) { AdoptTangentsCore(null); return; }
             if (value.Length != m_Vertices.Length)
             {
                 Debug.LogError("Mesh.tangents is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
-                AdoptTangents(null);
+                AdoptTangentsCore(null);
                 return;
             }
             var dst = ReuseOrAllocate(m_Tangents, ref m_CachedTangents, value.Length);
             value.CopyTo(dst);
-            AdoptTangents(dst);
+            AdoptTangentsCore(dst);
         }
 
         /// <summary>Mesh.tangents with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
         internal void AdoptTangents(Vector4[] value)
+        {
+            if (value != null && value.Length > 0) m_BorrowedChannels = true;
+            AdoptTangentsCore(value);
+        }
+
+        void AdoptTangentsCore(Vector4[] value)
         {
             EnsureModelLoaded();
             m_Tangents = value; InvalidatePackedChannel(VertexAttribute.Tangent); Changed(indices: false, positionsChanged: false);
@@ -1508,7 +1545,11 @@ namespace UnityEngine
         static int CheckedUVChannel(int channel) =>
             IsUVChannel(channel) ? channel : throw new ArgumentOutOfRangeException("uvIndex", channel, InvalidUVChannel);
 
-        internal void SetUVsNoCopy(int channel, Vector4[] values, int dimension) => SetUVsInternal(channel, values, dimension);
+        internal void SetUVsNoCopy(int channel, Vector4[] values, int dimension)
+        {
+            if (values != null && values.Length > 0) m_BorrowedChannels = true;
+            SetUVsInternal(channel, values, dimension);
+        }
 
         bool PrepareUVChannel(int channel, int length, int dimension, out Vector4[] dst)
         {
@@ -1535,11 +1576,11 @@ namespace UnityEngine
                 return false;
             }
             var current = m_UVs[channel];
-            if (current != null && current.Length == length)
+            if (!m_BorrowedChannels && current != null && current.Length == length)
             {
                 dst = current;
             }
-            else if (m_CachedUVs != null && m_CachedUVs[channel] != null && m_CachedUVs[channel].Length == length)
+            else if (!m_BorrowedChannels && m_CachedUVs != null && m_CachedUVs[channel] != null && m_CachedUVs[channel].Length == length)
             {
                 dst = m_CachedUVs[channel];
                 m_CachedUVs[channel] = null;
@@ -2174,25 +2215,20 @@ namespace UnityEngine
             ClearPackedChannels(keepVertexLayout);
             bool canPool = !m_BorrowedChannels;
             m_BorrowedChannels = false;
-            if (m_Vertices.Length > 0)
+            if (canPool)
             {
-                if (canPool) MeshArrayCache<Vector3>.Return(m_Vertices);
-                else m_CachedVertices = m_Vertices;
+                if (m_Vertices.Length > 0) MeshArrayCache<Vector3>.Return(m_Vertices);
+                if (m_Normals != null && m_Normals.Length > 0) MeshArrayCache<Vector3>.Return(m_Normals);
+                if (m_Tangents != null && m_Tangents.Length > 0) MeshArrayCache<Vector4>.Return(m_Tangents);
+                if (m_Colors != null && m_Colors.Length > 0) MeshArrayCache<Color32>.Return(m_Colors);
             }
-            if (m_Normals != null && m_Normals.Length > 0)
+            else
             {
-                if (canPool) MeshArrayCache<Vector3>.Return(m_Normals);
-                else m_CachedNormals = m_Normals;
-            }
-            if (m_Tangents != null && m_Tangents.Length > 0)
-            {
-                if (canPool) MeshArrayCache<Vector4>.Return(m_Tangents);
-                else m_CachedTangents = m_Tangents;
-            }
-            if (m_Colors != null && m_Colors.Length > 0)
-            {
-                if (canPool) MeshArrayCache<Color32>.Return(m_Colors);
-                else m_CachedColors = m_Colors;
+                m_CachedVertices = null;
+                m_CachedNormals = null;
+                m_CachedTangents = null;
+                m_CachedColors = null;
+                m_CachedUVs = null;
             }
             m_Vertices = Array.Empty<Vector3>();
             m_Normals = keepNormal ? Array.Empty<Vector3>() : null;
@@ -2200,18 +2236,8 @@ namespace UnityEngine
             m_Colors = keepColor ? Array.Empty<Color32>() : null;
             for (int i = 0; i < 8; i++)
             {
-                if (m_UVs[i] != null && m_UVs[i].Length > 0)
-                {
-                    if (canPool)
-                    {
-                        MeshArrayCache<Vector4>.Return(m_UVs[i]);
-                    }
-                    else
-                    {
-                        m_CachedUVs ??= new Vector4[8][];
-                        m_CachedUVs[i] = m_UVs[i];
-                    }
-                }
+                if (canPool && m_UVs[i] != null && m_UVs[i].Length > 0)
+                    MeshArrayCache<Vector4>.Return(m_UVs[i]);
                 m_UVs[i] = (keepUvMask & (1 << i)) != 0 ? Array.Empty<Vector4>() : null;
                 if (!keepVertexLayout) m_UVDimensions[i] = 0;
             }
@@ -2223,10 +2249,13 @@ namespace UnityEngine
             for (int i = 0; i < subCount; i++)
             {
                 var s = m_SubMeshes[i];
-                if (s.Indices.Length > 0)
+                if (canPool)
                 {
-                    if (canPool) MeshArrayCache<int>.Return(s.Indices);
-                    else s.CachedIndices = s.Indices;
+                    if (s.Indices.Length > 0) MeshArrayCache<int>.Return(s.Indices);
+                }
+                else
+                {
+                    s.CachedIndices = null;
                 }
                 s.Indices = Array.Empty<int>();
                 s.DeferredIndexCount = 0;
@@ -2369,10 +2398,9 @@ namespace UnityEngine
                 return;
             }
             var verts = m_Vertices.AsSpan(0, count);
-            var v0 = verts[0];
-            float minX = v0.x, minY = v0.y, minZ = v0.z;
-            float maxX = v0.x, maxY = v0.y, maxZ = v0.z;
-            for (int i = 1; i < count; i++)
+            float minX = float.PositiveInfinity, minY = float.PositiveInfinity, minZ = float.PositiveInfinity;
+            float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity, maxZ = float.NegativeInfinity;
+            for (int i = 0; i < count; i++)
             {
                 ref readonly var v = ref verts[i];
                 minX = v.x < minX ? v.x : minX;

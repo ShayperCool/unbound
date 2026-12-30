@@ -22,7 +22,7 @@ namespace UnityEngine
         internal Vector2 m_SizeDelta = new Vector2(100f, 100f);
         internal Vector2 m_Pivot = new Vector2(0.5f, 0.5f);
         Rect m_LastRect;
-        bool m_HasLastRect;
+        internal bool m_HasLastRect;
         bool m_SendChildDimensionsChange;
         Rect m_CachedRect;
         bool m_RectCacheValid;
@@ -370,10 +370,30 @@ namespace UnityEngine
 
         internal override void OnHierarchyChanged()
         {
-            InvalidateRectCache();
+            InvalidateRectCacheSubtree();
             NotifyOwningCanvasRectChanged();
             CanvasSystem.NotifyTransformHierarchyChanged(this);
             NotifyIfRectChanged();
+        }
+
+        internal void InvalidateRectCacheSubtree()
+        {
+            InvalidateRectCache();
+            if (m_Children.Count > 0)
+                InvalidateRectCacheDescendants(this);
+        }
+
+        static void InvalidateRectCacheDescendants(Transform t)
+        {
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
+                if (child is RectTransform childRt)
+                    childRt.InvalidateRectCache();
+                if (child.m_Children.Count > 0)
+                    InvalidateRectCacheDescendants(child);
+            }
         }
 
         void NotifyIfRectChanged()
@@ -389,7 +409,7 @@ namespace UnityEngine
 
         internal override void KeepWorldPose(Vector3 worldPosition, Quaternion worldRotation, Vector3 worldScale, Transform newParent)
         {
-            InvalidateRectCache();
+            InvalidateRectCacheSubtree();
             if (m_HasLastRect)
             {
                 var nextSizeDelta = m_LastRect.size - ParentSize() * (m_AnchorMax - m_AnchorMin);
@@ -414,7 +434,7 @@ namespace UnityEngine
             m_SizeDelta = s.m_SizeDelta;
             m_Pivot = s.m_Pivot;
             m_LocalPosition = s.m_LocalPosition;
-            InvalidateRectCache();
+            InvalidateRectCacheSubtree();
             MarkAttachedRectHeaderDirty();
         }
 
@@ -426,7 +446,7 @@ namespace UnityEngine
             m_AnchoredPosition = body.Vector2("m_AnchoredPosition");
             m_SizeDelta = body.Vector2("m_SizeDelta");
             m_Pivot = body.Get("m_Pivot") != null ? body.Vector2("m_Pivot") : new Vector2(0.5f, 0.5f);
-            InvalidateRectCache();
+            InvalidateRectCacheSubtree();
             InitializePoseSnapshot();
             MarkAttachedRectHeaderDirty();
         }
