@@ -47,9 +47,9 @@ pub use bcn::{
     decode_level as decode_blocks, decode_level_as_gpu,
 };
 pub use compression::{
-    COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, ForceExactMobileCompressionGuard,
-    MobileCompressionBypass, ProjectCompression, desktop_mobile_compression_bypass,
-    set_desktop_mobile_compression_bypass, storage,
+    COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, COMPRESSION_UNKNOWN,
+    ForceExactMobileCompressionGuard, MobileCompressionBypass, ProjectCompression,
+    desktop_mobile_compression_bypass, set_desktop_mobile_compression_bypass, storage,
 };
 pub use decoder::{
     EXTENSIONS, GIT_LFS_POINTER_PREFIX, GitLfsPointerError, ImageHeaderKind,

@@ -5267,3 +5267,193 @@ fn guid_only_image_size_retries_full_slice_for_jpeg_with_large_pre_sof_metadata(
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Unity 6000.0.71f1 resolves Android `TextureCompressionFormat.Unknown` (`0`, serialized as
+/// `m_Formats: 00000000` in `ProjectSettings/ProjectSettings.asset`) identically to `ASTC` (`3`)
+/// across all automatic compression tiers and texture types (ignoring `crunchedCompression`),
+/// whereas an absent Android entry defaults to `ETC` (`1`).
+#[test]
+fn android_unknown_default_compression_resolves_to_automatic_astc() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-unknown-android-compression-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+    std::fs::write(
+        dir.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.71f1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("ProjectSettings/ProjectSettings.asset"),
+        "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetDefaultTextureCompressionFormat:\n  - serializedVersion: 3\n    m_BuildTarget: Android\n    m_Formats: 00000000\n",
+    )
+    .unwrap();
+
+    let project = ProjectCompression::read(&dir);
+    assert_eq!(project.default_format("Android"), Some(COMPRESSION_UNKNOWN));
+    assert!(project.is_android_astc_default("Android"));
+    assert!(!project.is_android_astc_default("Standalone"));
+    assert!(project.encoders.measured_astc_encoders);
+
+    // Control: absent Android entry defaults to ETC (not ASTC).
+    let absent = ProjectCompression::default();
+    assert_eq!(absent.default_format("Android"), Some(COMPRESSION_ETC));
+    assert!(!absent.is_android_astc_default("Android"));
+
+    let _guard = ForceExactMobileCompressionGuard::enter();
+    // High-contrast 2x2 palette swatch atlas: royal blue directly adjacent to pure white and
+    // warm bronze directly adjacent to bright blue inside shared 4x4 blocks.
+    let swatch_blue = [42u8, 130, 238, 255];
+    let swatch_white = [255u8, 255, 255, 255];
+    let swatch_bronze = [159u8, 118, 42, 255];
+    let swatch_cyan_blue = [56u8, 135, 234, 255];
+    let palette = png(64, 64, |x, y| match ((x / 2) % 2, (y / 2) % 2) {
+        (0, 0) => swatch_blue,
+        (1, 0) => swatch_white,
+        (0, 1) => swatch_bronze,
+        _ => swatch_cyan_blue,
+    });
+
+    let import_case = |bytes: &[u8], meta_yaml: &str, proj: &ProjectCompression| {
+        let meta = unbound_yaml::parse_value(meta_yaml).unwrap();
+        let importer = TextureImporter {
+            build_target: "Android".into(),
+            gamma: true,
+            project: proj.clone(),
+            ..TextureImporter::default()
+        };
+        importer
+            .import(Path::new("Assets/palette.png"), bytes, &meta)
+            .unwrap()
+    };
+
+    // High Quality -> ASTC 4x4; Normal & Normal+Crunch -> ASTC 6x6; Low -> ASTC 8x8;
+    // Uncompressed -> uncompressed; NormalMap / Sprite / GUI / SingleChannel (Red & Alpha) -> ASTC 6x6.
+    let hq = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 2\n",
+        &project,
+    );
+    assert_eq!(
+        hq.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Astc4x4)
+    );
+    assert_eq!(
+        hq.reported_format(),
+        Some(BlockFormat::Astc4x4.unity_format())
+    );
+    assert!(!hq.uncompressed);
+
+    let normal_crunch = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n    crunchedCompression: 1\n",
+        &project,
+    );
+    assert_eq!(
+        normal_crunch.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Astc6x6)
+    );
+    assert!(normal_crunch.crunched.is_none());
+
+    let lq = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 3\n",
+        &project,
+    );
+    assert_eq!(
+        lq.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Astc8x8)
+    );
+
+    let uncomp = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    textureCompression: 0\n",
+        &project,
+    );
+    assert!(uncomp.blocks.is_none());
+
+    for meta_yaml in [
+        "TextureImporter:\n  textureType: 1\n",
+        "TextureImporter:\n  textureType: 2\n",
+        "TextureImporter:\n  textureType: 8\n",
+        "TextureImporter:\n  textureType: 10\n  singleChannelComponent: 0\n",
+        "TextureImporter:\n  textureType: 10\n  singleChannelComponent: 1\n",
+    ] {
+        let tex = import_case(&palette, meta_yaml, &project);
+        assert_eq!(
+            tex.blocks.as_ref().map(|b| b.format),
+            Some(BlockFormat::Astc6x6),
+            "meta:\n{meta_yaml}"
+        );
+    }
+
+    // NPOT with mips falls back to RGBA32 just like explicit COMPRESSION_ASTC.
+    let npot = png(20, 12, |x, y| [(x * 11) as u8, (y * 19) as u8, 80, 255]);
+    let npot_tex = import_case(
+        &npot,
+        "TextureImporter:\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: 1\n",
+        &project,
+    );
+    assert!(npot_tex.blocks.is_none());
+    assert!(npot_tex.uncompressed && npot_tex.approximation.is_none());
+    assert_eq!(npot_tex.settings.format_alpha, Some(true));
+    assert_eq!(npot_tex.reported_format(), None);
+
+    // Control: absent Android entry defaults to ETC (Etc1), not ASTC.
+    let absent_tex = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n",
+        &absent,
+    );
+    assert_eq!(
+        absent_tex.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Etc1)
+    );
+
+    // Control: unmeasured release (measured_astc_encoders == false) stays loudly unsupported.
+    let mut unmeasured = project.clone();
+    unmeasured.encoders = unbound_compat::TextureCompressionRules::default();
+    let unmeasured_tex = import_case(
+        &palette,
+        "TextureImporter:\n  mipmaps:\n    enableMipMap: 0\n",
+        &unmeasured,
+    );
+    assert!(unmeasured_tex.blocks.is_none());
+    assert!(unmeasured_tex.approximation.is_some());
+
+    // Swatch color fidelity check: ASTC 4x4 preserves saturated 2x2 swatches without the severe
+    // cross-swatch bleed ETC2 suffers on the same 4x4 block.
+    let mut max_blue_err = 0i32;
+    let mut max_bronze_err = 0i32;
+    let m0 = &hq.mips[0].data;
+    for y in 0..64usize {
+        for x in 0..64usize {
+            // Note: TextureImporter flips rows bottom-up, so source row is `63 - y`.
+            let sy = 63 - y;
+            let px = &m0[(y * 64 + x) * 4..][..4];
+            match ((x / 2) % 2, (sy / 2) % 2) {
+                (0, 0) => {
+                    for c in 0..3 {
+                        max_blue_err =
+                            max_blue_err.max((px[c] as i32 - swatch_blue[c] as i32).abs());
+                    }
+                }
+                (0, 1) => {
+                    for c in 0..3 {
+                        max_bronze_err =
+                            max_bronze_err.max((px[c] as i32 - swatch_bronze[c] as i32).abs());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        max_blue_err <= 20 && max_bronze_err <= 20,
+        "ASTC 4x4 under Unknown default must preserve 2x2 palette swatches: blue_err={max_blue_err}, bronze_err={max_bronze_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

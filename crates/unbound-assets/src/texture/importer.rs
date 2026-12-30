@@ -1,13 +1,12 @@
 //! `TextureImporter` orchestration, storage execution, and `AssetCache` integration.
 
 use super::{
-    BlockFormat, COMPRESSION_ASTC, Crunched, GitLfsPointerError, ImportedTexture,
-    MobileCompressionBypass, ProjectCompression, Storage, TEXTURE_MIPS_BLOB_KIND,
-    TEXTURE_MIPS_BLOB_VERSION, TextureFormat, TextureSettings, TextureShape, TextureSourceHeader,
-    TextureType, bcn, compress_bc7, compress_blocks, crunch, desktop_mobile_compression_bypass,
-    encode_crunch, encode_lighting, force_exact_mobile_active, guid_only_cube_measured, ihv,
-    import_texture, is_git_lfs_pointer, normalize_bypassed_mips, resize, rgbm, storage,
-    stored_as_bytes, usage_mode,
+    BlockFormat, Crunched, GitLfsPointerError, ImportedTexture, MobileCompressionBypass,
+    ProjectCompression, Storage, TEXTURE_MIPS_BLOB_KIND, TEXTURE_MIPS_BLOB_VERSION, TextureFormat,
+    TextureSettings, TextureShape, TextureSourceHeader, TextureType, bcn, compress_bc7,
+    compress_blocks, crunch, desktop_mobile_compression_bypass, encode_crunch, encode_lighting,
+    force_exact_mobile_active, guid_only_cube_measured, ihv, import_texture, is_git_lfs_pointer,
+    normalize_bypassed_mips, resize, rgbm, storage, stored_as_bytes, usage_mode,
 };
 use crate::Importer;
 use anyhow::Result;
@@ -130,8 +129,7 @@ impl TextureImporter {
                 }
                 None => {
                     !settings.uncompressed
-                        && self.build_target == "Android"
-                        && self.project.default_format(&self.build_target) == Some(COMPRESSION_ASTC)
+                        && self.project.is_android_astc_default(&self.build_target)
                 }
             };
         let bc6h_fallback = self.project.encoders.measured_import_encoders
@@ -409,7 +407,9 @@ impl Importer for TextureImporter {
     //     buffers and parallelizes across strips; uniform strips reuse one encoded block).
     // 78: guid-only image size reads PNG IHDR directly and retries full slices for >1 MiB headers,
     //     so guid-only PNGs/JPEGs with large metadata chunks resolve auto-cubemap layouts accurately.
-    const VERSION: u32 = 78;
+    // 79: resolve Android TextureCompressionFormat.Unknown (m_Formats: 00000000) identically to
+    //     ASTC (automatic ASTC_4x4/6x6/8x8 and NPOT-with-mips RGBA32 fallback), matching Unity 6000.0.
+    const VERSION: u32 = 79;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

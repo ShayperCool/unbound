@@ -21,6 +21,11 @@ pub struct ProjectCompression {
     pub bc7_compressor: i32,
 }
 
+/// `TextureCompressionFormat.Unknown` (`0`, serialized as `m_Formats: 00000000` in
+/// `ProjectSettings/ProjectSettings.asset`). Unity 6000.0.71f1 resolves Android `Unknown`
+/// identically to [`COMPRESSION_ASTC`] (automatic `ASTC_4x4` / `ASTC_6x6` / `ASTC_8x8`),
+/// whereas an absent Android entry defaults to [`COMPRESSION_ETC`].
+pub const COMPRESSION_UNKNOWN: i32 = 0;
 /// `TextureCompressionFormat.ETC`.
 pub const COMPRESSION_ETC: i32 = 1;
 /// `TextureCompressionFormat.ETC2`.
@@ -93,6 +98,17 @@ impl ProjectCompression {
             .find(|(t, _)| t == build_target)
             .map(|(_, f)| *f)
             .or((build_target == "Android").then_some(COMPRESSION_ETC))
+    }
+
+    /// True when `build_target` is `"Android"` and the project's Android default compression
+    /// format resolves to automatic ASTC (`COMPRESSION_ASTC` or `COMPRESSION_UNKNOWN` = `0`,
+    /// matching the Unity 6000.0.71f1 Editor).
+    pub fn is_android_astc_default(&self, build_target: &str) -> bool {
+        build_target == "Android"
+            && matches!(
+                self.default_format(build_target),
+                Some(COMPRESSION_ASTC | COMPRESSION_UNKNOWN)
+            )
     }
 
     /// What of the settings imports for `build_target` depend on (part of the cache key).
@@ -209,9 +225,7 @@ pub fn storage(
         None if android && hdr => return unsupported("HDR textures of the Android target"),
         None if hdr => BlockFormat::Bc6h,
         None => match s.texture_type {
-            TextureType::SingleChannel
-                if android && project.default_format(build_target) == Some(COMPRESSION_ASTC) =>
-            {
+            TextureType::SingleChannel if project.is_android_astc_default(build_target) => {
                 automatic_astc()
             }
             TextureType::SingleChannel if s.single_channel_component == 0 => {
@@ -241,7 +255,7 @@ pub fn storage(
                     Some(COMPRESSION_ETC) => BlockFormat::Etc1,
                     Some(COMPRESSION_ETC2) if alpha => BlockFormat::Etc2Rgba8,
                     Some(COMPRESSION_ETC2) => BlockFormat::Etc2Rgb,
-                    Some(COMPRESSION_ASTC) => automatic_astc(),
+                    Some(COMPRESSION_ASTC | COMPRESSION_UNKNOWN) => automatic_astc(),
                     f => {
                         return unsupported(&format!(
                             "the Android target's default compression format {f:?}"

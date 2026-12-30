@@ -6087,7 +6087,8 @@ fn prune_android_redundant_staged_assets(
 pub enum AndroidTextureCompression {
     /// Follows `ProjectSettings/ProjectSettings.asset`
     /// `m_BuildTargetDefaultTextureCompressionFormat` for `"Android"` (ASTC when configured
-    /// to `3`, ETC2 when configured to `1` / `2` or unset — matching Unity 6000.0.71f1).
+    /// to `3` (`ASTC`) or `0` (`Unknown`), ETC2 when configured to `1` / `2` or unset —
+    /// matching Unity 6000.0.71f1).
     Auto,
     Etc2,
     Astc4x4,
@@ -6121,16 +6122,20 @@ impl AndroidTextureCompression {
 
     /// Resolves [`Self::Auto`] against `ProjectSettings/ProjectSettings.asset`
     /// `m_BuildTargetDefaultTextureCompressionFormat` for `"Android"` (Unity 6000.0.71f1):
-    /// `3` (`ASTC`) -> [`Self::AstcAuto`]; `1` (`ETC`), `2` (`ETC2`), or unset -> [`Self::Etc2`].
+    /// `3` (`ASTC`) or `0` (`Unknown`) -> [`Self::AstcAuto`]; `1` (`ETC`), `2` (`ETC2`), or
+    /// unset -> [`Self::Etc2`].
     pub fn resolve_for_project(
         self,
         project_compression: &unbound_assets::texture::ProjectCompression,
     ) -> Self {
         match self {
-            Self::Auto => match project_compression.default_format("Android") {
-                Some(unbound_assets::texture::COMPRESSION_ASTC) => Self::AstcAuto,
-                _ => Self::Etc2,
-            },
+            Self::Auto => {
+                if project_compression.is_android_astc_default("Android") {
+                    Self::AstcAuto
+                } else {
+                    Self::Etc2
+                }
+            }
             other => other,
         }
     }
@@ -6762,8 +6767,8 @@ pub fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 27;
-    const SKIP_MARKER: &[u8] = b"v27-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 28;
+    const SKIP_MARKER: &[u8] = b"v28-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 512 * 1024;
@@ -14531,7 +14536,8 @@ mod tests {
     #[test]
     fn android_astc_unity_6000_parity_matrix_psnr_and_size() {
         use unbound_assets::texture::{
-            COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, ProjectCompression, TextureType,
+            COMPRESSION_ASTC, COMPRESSION_ETC, COMPRESSION_ETC2, COMPRESSION_UNKNOWN,
+            ProjectCompression, TextureType,
         };
         use unbound_bundle::utex::UtexFormat;
 
@@ -14539,6 +14545,10 @@ mod tests {
         //    `ProjectSettings/ProjectSettings.asset` `m_BuildTargetDefaultTextureCompressionFormat`.
         let proj_astc = ProjectCompression {
             default_formats: vec![("Android".into(), COMPRESSION_ASTC)],
+            ..ProjectCompression::default()
+        };
+        let proj_unknown = ProjectCompression {
+            default_formats: vec![("Android".into(), COMPRESSION_UNKNOWN)],
             ..ProjectCompression::default()
         };
         let proj_etc2 = ProjectCompression {
@@ -14552,6 +14562,10 @@ mod tests {
         let proj_unset = ProjectCompression::default();
         assert_eq!(
             AndroidTextureCompression::Auto.resolve_for_project(&proj_astc),
+            AndroidTextureCompression::AstcAuto
+        );
+        assert_eq!(
+            AndroidTextureCompression::Auto.resolve_for_project(&proj_unknown),
             AndroidTextureCompression::AstcAuto
         );
         assert_eq!(
@@ -14573,6 +14587,10 @@ mod tests {
         );
         assert_eq!(
             AndroidTextureCompression::Etc2.resolve_for_project(&proj_astc),
+            AndroidTextureCompression::Etc2
+        );
+        assert_eq!(
+            AndroidTextureCompression::Etc2.resolve_for_project(&proj_unknown),
             AndroidTextureCompression::Etc2
         );
 
@@ -14991,6 +15009,167 @@ mod tests {
         assert!(
             astc6_psnr >= 35.0 && astc6_mae <= 4.0,
             "256x256 ASTC 6x6 quality must stay high: PSNR={astc6_psnr:.2} dB, MAE={astc6_mae:.2}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_unknown_default_compression_packs_astc_utex_without_palette_bleed() {
+        use unbound_bundle::utex::UtexFormat;
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_unknown_astc_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetDefaultTextureCompressionFormat:\n  - serializedVersion: 3\n    m_BuildTarget: Android\n    m_Formats: 00000000\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        // High-contrast 2x2 palette atlas: blue next to pure white and bronze next to bright blue.
+        let swatch_blue = [42u8, 130, 238, 255];
+        let swatch_white = [255u8, 255, 255, 255];
+        let swatch_bronze = [159u8, 118, 42, 255];
+        let swatch_cyan_blue = [56u8, 135, 234, 255];
+        let mut palette_img = image::RgbaImage::new(64, 64);
+        for (x, y, p) in palette_img.enumerate_pixels_mut() {
+            *p = image::Rgba(match ((x / 2) % 2, (y / 2) % 2) {
+                (0, 0) => swatch_blue,
+                (1, 0) => swatch_white,
+                (0, 1) => swatch_bronze,
+                _ => swatch_cyan_blue,
+            });
+        }
+        // Vertical 6px-wide tan band next to lime green (crunchedCompression: 1 must be ignored under ASTC).
+        let swatch_tan = [232u8, 174, 112, 255];
+        let swatch_lime = [159u8, 186, 54, 255];
+        let mut stripe_img = image::RgbaImage::new(64, 64);
+        for (x, _y, p) in stripe_img.enumerate_pixels_mut() {
+            *p = image::Rgba(if (x / 6) % 2 == 0 {
+                swatch_tan
+            } else {
+                swatch_lime
+            });
+        }
+
+        let hq_path = root.join("Assets/PaletteHQ.png");
+        let cr_path = root.join("Assets/PaletteCrunched.png");
+        palette_img.save(&hq_path).unwrap();
+        stripe_img.save(&cr_path).unwrap();
+
+        let hq_guid = "40404040404040404040404040404001";
+        let cr_guid = "40404040404040404040404040404002";
+        fs::write(
+            root.join("Assets/PaletteHQ.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {hq_guid}\nTextureImporter:\n  textureType: 0\n  mipmaps:\n    enableMipMap: 0\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 2\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/PaletteCrunched.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {cr_guid}\nTextureImporter:\n  textureType: 0\n  mipmaps:\n    enableMipMap: 0\n    sRGBTexture: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n    crunchedCompression: 1\n"
+            ),
+        )
+        .unwrap();
+
+        let mut packed_assets = Vec::new();
+        let mut sources = BTreeMap::new();
+        let mut asset_index = Vec::new();
+        for (guid, unity_path, disk_path) in [
+            (hq_guid, "Assets/PaletteHQ.png", &hq_path),
+            (cr_guid, "Assets/PaletteCrunched.png", &cr_path),
+        ] {
+            let pack_path = format!("assets/{unity_path}");
+            packed_assets.push(pack_path.clone());
+            sources.insert(pack_path.clone(), disk_path.clone());
+            asset_index.push(PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: unity_path.into(),
+                pack_path,
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            });
+        }
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::Auto,
+        )
+        .unwrap();
+
+        // Both textures must compress to ASTC (4x4 for HQ, 6x6 for Normal+Crunch), never ETC2.
+        let hq_dec =
+            unbound_bundle::utex::decode(&fs::read(&sources[&asset_index[0].pack_path]).unwrap())
+                .unwrap();
+        let cr_dec =
+            unbound_bundle::utex::decode(&fs::read(&sources[&asset_index[1].pack_path]).unwrap())
+                .unwrap();
+        assert_eq!(hq_dec.format, UtexFormat::Astc4x4);
+        assert_eq!(cr_dec.format, UtexFormat::Astc6x6);
+
+        // Decode ASTC 4x4 payload and confirm localized swatch fidelity on the 2x2 palette.
+        // 2D `.utex` payloads store rows bottom-up (Unity convention), so source row `sy = 63 - y`.
+        let hq_rgba = unbound_bundle::utex::decode_to_rgba8(
+            hq_dec.format,
+            hq_dec.width,
+            hq_dec.height,
+            hq_dec.blocks(),
+        )
+        .unwrap();
+        let mut max_blue_err = 0i32;
+        let mut max_bronze_err = 0i32;
+        for y in 0..64usize {
+            let sy = 63 - y;
+            for x in 0..64usize {
+                let px = &hq_rgba[(y * 64 + x) * 4..][..4];
+                match ((x / 2) % 2, (sy / 2) % 2) {
+                    (0, 0) => {
+                        for c in 0..3 {
+                            max_blue_err =
+                                max_blue_err.max((px[c] as i32 - swatch_blue[c] as i32).abs());
+                        }
+                    }
+                    (0, 1) => {
+                        for c in 0..3 {
+                            max_bronze_err =
+                                max_bronze_err.max((px[c] as i32 - swatch_bronze[c] as i32).abs());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            max_blue_err <= 20 && max_bronze_err <= 20,
+            "ASTC 4x4 .utex must preserve 2x2 swatches without ETC2 bleed: blue_err={max_blue_err}, bronze_err={max_bronze_err}"
         );
 
         let _ = fs::remove_dir_all(&root);
