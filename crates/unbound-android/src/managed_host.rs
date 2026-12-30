@@ -232,11 +232,103 @@ impl Default for AndroidDisplayMetrics {
     }
 }
 
+/// Computes the Android render resolution under Unity's `ResolutionScalingMode.FixedDPI`
+/// (`resolutionScalingMode == 1`).
+///
+/// Matches Unity 6000.0 Android scaling:
+/// `scale = min(1.0, (target_dpi * fixed_dpi_factor) / dpi)`, rounding width and height to the
+/// nearest integer pixel (clamped to `>= 1`). When `scaling_mode != 1` or inputs are invalid
+/// (`dpi <= 0`, `target_dpi <= 0`, `fixed_dpi_factor <= 0`), returns `(native_w, native_h)`.
+pub fn compute_fixed_dpi_resolution(
+    native_w: u32,
+    native_h: u32,
+    dpi: f32,
+    scaling_mode: i32,
+    target_dpi: f32,
+    fixed_dpi_factor: f32,
+) -> (u32, u32) {
+    if scaling_mode != 1
+        || native_w == 0
+        || native_h == 0
+        || !dpi.is_finite()
+        || dpi <= 0.0
+        || !target_dpi.is_finite()
+        || target_dpi <= 0.0
+        || !fixed_dpi_factor.is_finite()
+        || fixed_dpi_factor <= 0.0
+    {
+        return (native_w, native_h);
+    }
+    let scale = ((target_dpi * fixed_dpi_factor) / dpi).min(1.0);
+    if scale >= 1.0 {
+        return (native_w, native_h);
+    }
+    let scaled_w = ((native_w as f32) * scale).round().max(1.0) as u32;
+    let scaled_h = ((native_h as f32) * scale).round().max(1.0) as u32;
+    (scaled_w, scaled_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scale_insets_and_cutouts_for_logical_screen(
+    physical_w: i32,
+    physical_h: i32,
+    logical_w: i32,
+    logical_h: i32,
+    inset_left: i32,
+    inset_top: i32,
+    inset_right: i32,
+    inset_bottom: i32,
+    raw_cutouts: &[[i32; 4]],
+) -> ([i32; 4], [[i32; 4]; MAX_ANDROID_CUTOUTS], usize) {
+    let mut scaled_cutouts = [[0i32; 4]; MAX_ANDROID_CUTOUTS];
+    let n = raw_cutouts.len().min(MAX_ANDROID_CUTOUTS);
+    if physical_w <= 0
+        || physical_h <= 0
+        || logical_w <= 0
+        || logical_h <= 0
+        || (physical_w == logical_w && physical_h == logical_h)
+    {
+        scaled_cutouts[..n].copy_from_slice(&raw_cutouts[..n]);
+        return (
+            [inset_left, inset_top, inset_right, inset_bottom],
+            scaled_cutouts,
+            n,
+        );
+    }
+    let sx = logical_w as f32 / physical_w as f32;
+    let sy = logical_h as f32 / physical_h as f32;
+    let scale_x = |v: i32| ((v.max(0) as f32) * sx).round() as i32;
+    let scale_y = |v: i32| ((v.max(0) as f32) * sy).round() as i32;
+    for (dst, src) in scaled_cutouts[..n].iter_mut().zip(&raw_cutouts[..n]) {
+        *dst = [
+            scale_x(src[0]),
+            scale_y(src[1]),
+            scale_x(src[2]),
+            scale_y(src[3]),
+        ];
+    }
+    (
+        [
+            scale_x(inset_left),
+            scale_y(inset_top),
+            scale_x(inset_right),
+            scale_y(inset_bottom),
+        ],
+        scaled_cutouts,
+        n,
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawAndroidDisplayMetrics {
     version: u64,
+    physical_width: i32,
+    physical_height: i32,
     screen_width: i32,
     screen_height: i32,
+    resolution_scaling_mode: i32,
+    target_pixel_density: f32,
+    resolution_scaling_fixed_dpi_factor: f32,
     dpi: f32,
     inset_left: i32,
     inset_top: i32,
@@ -251,8 +343,13 @@ impl Default for RawAndroidDisplayMetrics {
     fn default() -> Self {
         Self {
             version: 1,
+            physical_width: 1080,
+            physical_height: 1920,
             screen_width: 1080,
             screen_height: 1920,
+            resolution_scaling_mode: 0,
+            target_pixel_density: 30.0,
+            resolution_scaling_fixed_dpi_factor: 1.0,
             dpi: 0.0,
             inset_left: 0,
             inset_top: 0,
@@ -261,6 +358,72 @@ impl Default for RawAndroidDisplayMetrics {
             orientation: 0,
             cutout_count: 0,
             raw_cutouts_ltrb: [[0; 4]; MAX_ANDROID_CUTOUTS],
+        }
+    }
+}
+
+fn recompute_logical_screen_size(slot: &mut RawAndroidDisplayMetrics) -> bool {
+    let (lw, lh) = compute_fixed_dpi_resolution(
+        slot.physical_width.max(0) as u32,
+        slot.physical_height.max(0) as u32,
+        slot.dpi,
+        slot.resolution_scaling_mode,
+        slot.target_pixel_density,
+        slot.resolution_scaling_fixed_dpi_factor,
+    );
+    let next_w = lw as i32;
+    let next_h = lh as i32;
+    if slot.screen_width != next_w || slot.screen_height != next_h {
+        slot.screen_width = next_w;
+        slot.screen_height = next_h;
+        true
+    } else {
+        false
+    }
+}
+
+/// Configures Android `FixedDPI` resolution scaling parameters loaded from `manifest.json`.
+pub fn set_android_fixed_dpi_config(
+    scaling_mode: i32,
+    target_pixel_density: f32,
+    fixed_dpi_factor: f32,
+) {
+    if let Ok(mut slot) = display_metrics_slot().lock() {
+        let target = if target_pixel_density.is_finite() && target_pixel_density > 0.0 {
+            target_pixel_density
+        } else {
+            30.0
+        };
+        let factor = if fixed_dpi_factor.is_finite() && fixed_dpi_factor > 0.0 {
+            fixed_dpi_factor
+        } else {
+            1.0
+        };
+        slot.resolution_scaling_mode = scaling_mode;
+        slot.target_pixel_density = target;
+        slot.resolution_scaling_fixed_dpi_factor = factor;
+        if recompute_logical_screen_size(&mut slot) {
+            let next_version = slot.version.wrapping_add(1).max(1);
+            slot.version = next_version;
+            DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
+        }
+    }
+}
+
+/// Seeds the display DPI from `AConfiguration` (`android_app.config().density()`) before the first
+/// JNI layout callback arrives, without overwriting a non-zero DPI already reported by Java.
+pub fn seed_android_dpi_if_unset(dpi: f32) {
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return;
+    }
+    if let Ok(mut slot) = display_metrics_slot().lock()
+        && slot.dpi <= 0.0
+    {
+        slot.dpi = dpi;
+        if recompute_logical_screen_size(&mut slot) {
+            let next_version = slot.version.wrapping_add(1).max(1);
+            slot.version = next_version;
+            DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
         }
     }
 }
@@ -311,16 +474,17 @@ pub fn push_android_overlay_passthrough_touch(
     push_android_touch(pointer_id, phase, tx, ty);
 }
 
-/// Records the live Android surface pixel dimensions `(width, height)` for `display-info`.
-/// Only bumps `DISPLAY_METRICS_VERSION` when the dimensions actually change.
+/// Records the live physical Android surface pixel dimensions `(width, height)` and updates
+/// the logical render resolution (`android_display_size`) according to `FixedDPI` settings.
+/// Only bumps `DISPLAY_METRICS_VERSION` when the logical dimensions actually change.
 pub fn set_android_display_size(width: i32, height: i32) {
     if width <= 0 || height <= 0 {
         return;
     }
     if let Ok(mut slot) = display_metrics_slot().lock() {
-        if slot.screen_width != width || slot.screen_height != height {
-            slot.screen_width = width;
-            slot.screen_height = height;
+        slot.physical_width = width;
+        slot.physical_height = height;
+        if recompute_logical_screen_size(&mut slot) {
             let next_version = slot.version.wrapping_add(1).max(1);
             slot.version = next_version;
             DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
@@ -345,6 +509,7 @@ pub fn set_android_display_metrics(
         let mut changed = false;
         if dpi > 0.0 && dpi.is_finite() && slot.dpi.to_bits() != dpi.to_bits() {
             slot.dpi = dpi;
+            let _ = recompute_logical_screen_size(&mut slot);
             changed = true;
         }
         let il = inset_left.max(0);
@@ -393,14 +558,40 @@ pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let width = raw.screen_width.max(1);
     let height = raw.screen_height.max(1);
+    let (insets, scaled_cutouts, scaled_cutout_count) = if raw.resolution_scaling_mode == 1 {
+        scale_insets_and_cutouts_for_logical_screen(
+            raw.physical_width,
+            raw.physical_height,
+            width,
+            height,
+            raw.inset_left,
+            raw.inset_top,
+            raw.inset_right,
+            raw.inset_bottom,
+            &raw.raw_cutouts_ltrb[..raw.cutout_count],
+        )
+    } else {
+        let mut copy = [[0i32; 4]; MAX_ANDROID_CUTOUTS];
+        copy[..raw.cutout_count].copy_from_slice(&raw.raw_cutouts_ltrb[..raw.cutout_count]);
+        (
+            [
+                raw.inset_left,
+                raw.inset_top,
+                raw.inset_right,
+                raw.inset_bottom,
+            ],
+            copy,
+            raw.cutout_count,
+        )
+    };
     let (safe, _, _) = compute_android_safe_area_and_cutouts(
         width,
         height,
-        raw.inset_left,
-        raw.inset_top,
-        raw.inset_right,
-        raw.inset_bottom,
-        &raw.raw_cutouts_ltrb[..raw.cutout_count],
+        insets[0],
+        insets[1],
+        insets[2],
+        insets[3],
+        &scaled_cutouts[..scaled_cutout_count],
     );
     unbound_mobile_runtime::input::build_display_info_json(
         request,
@@ -438,14 +629,40 @@ pub unsafe extern "C" fn unbound_android_get_display_metrics(
     };
     let raw = *slot;
     drop(slot);
+    let (insets, scaled_cutouts, scaled_cutout_count) = if raw.resolution_scaling_mode == 1 {
+        scale_insets_and_cutouts_for_logical_screen(
+            raw.physical_width,
+            raw.physical_height,
+            screen_w,
+            screen_h,
+            raw.inset_left,
+            raw.inset_top,
+            raw.inset_right,
+            raw.inset_bottom,
+            &raw.raw_cutouts_ltrb[..raw.cutout_count],
+        )
+    } else {
+        let mut copy = [[0i32; 4]; MAX_ANDROID_CUTOUTS];
+        copy[..raw.cutout_count].copy_from_slice(&raw.raw_cutouts_ltrb[..raw.cutout_count]);
+        (
+            [
+                raw.inset_left,
+                raw.inset_top,
+                raw.inset_right,
+                raw.inset_bottom,
+            ],
+            copy,
+            raw.cutout_count,
+        )
+    };
     let (safe, cutouts, cutout_count) = compute_android_safe_area_and_cutouts(
         screen_w,
         screen_h,
-        raw.inset_left,
-        raw.inset_top,
-        raw.inset_right,
-        raw.inset_bottom,
-        &raw.raw_cutouts_ltrb[..raw.cutout_count],
+        insets[0],
+        insets[1],
+        insets[2],
+        insets[3],
+        &scaled_cutouts[..scaled_cutout_count],
     );
     let orientation = if raw.orientation > 0 {
         raw.orientation
@@ -5590,8 +5807,15 @@ mod android_coreclr {
             ));
 
             set_android_display_size(screen_width.max(1) as i32, screen_height.max(1) as i32);
-            let start_bytes =
-                super::encode_start_player_config_binary(gpu, screen_width, screen_height);
+            let (render_w, render_h) = {
+                let (dw, dh) = android_display_size();
+                if dw > 0 && dh > 0 {
+                    (dw, dh)
+                } else {
+                    (screen_width.max(1), screen_height.max(1))
+                }
+            };
+            let start_bytes = super::encode_start_player_config_binary(gpu, render_w, render_h);
             super::restore_coreclr_signals_if_preempted();
             let t_start = std::time::Instant::now();
             let status = unsafe {
@@ -7250,7 +7474,7 @@ InputManager:
             PackedRuntimeInitializer, PackedSceneEntry, PackedScriptEntry, PackedSortingLayer,
         };
         let mut manifest = AndroidPackManifest {
-            format_version: 3,
+            format_version: 4,
             build_id: "b1".into(),
             product_name: "TestApp".into(),
             company_name: "TestCo".into(),
@@ -9884,5 +10108,72 @@ no colon here
 
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fixed_dpi_resolution_scaling_matches_unity_formula_and_scales_safe_area_cutouts() {
+        // Exact Unity FixedDPI scaling: 1080x2400 @ 420dpi, target=320, factor=1.0 -> 823x1829.
+        assert_eq!(
+            compute_fixed_dpi_resolution(1080, 2400, 420.0, 1, 320.0, 1.0),
+            (823, 1829)
+        );
+        // QualitySettings.resolutionScalingFixedDPIFactor < 1.0 scales target DPI further.
+        assert_eq!(
+            compute_fixed_dpi_resolution(1080, 2400, 420.0, 1, 320.0, 0.75),
+            (617, 1371)
+        );
+        // Never upscales past native resolution when target_dpi * factor >= device dpi.
+        assert_eq!(
+            compute_fixed_dpi_resolution(1080, 2400, 280.0, 1, 320.0, 1.0),
+            (1080, 2400)
+        );
+        // Control: Disabled mode (0) keeps full native resolution.
+        assert_eq!(
+            compute_fixed_dpi_resolution(1080, 2400, 420.0, 0, 320.0, 1.0),
+            (1080, 2400)
+        );
+        // Invalid/unset DPI keeps native resolution.
+        assert_eq!(
+            compute_fixed_dpi_resolution(1080, 2400, 0.0, 1, 320.0, 1.0),
+            (1080, 2400)
+        );
+
+        let _guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_android_fixed_dpi_config(1, 320.0, 1.0);
+        set_android_display_size(1080, 2400);
+        set_android_display_metrics(420.0, 0, 118, 0, 63, 1, &[[490, 0, 590, 118]]);
+
+        assert_eq!(android_display_size(), (823, 1829));
+
+        // C-ABI display metrics scale physical notch/nav insets into 823x1829 space while keeping
+        // physical Screen.dpi = 420.0.
+        let mut dm = AndroidDisplayMetrics::default();
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(823, 1829, &mut dm) },
+            1
+        );
+        assert_eq!(dm.dpi, 420.0);
+        // 63 * (1829/2400) = 48.01 -> 48; 118 * (1829/2400) = 89.93 -> 90; safe_h = 1829 - 90 - 48 = 1691.
+        assert_eq!(dm.safe_x, 0.0);
+        assert_eq!(dm.safe_y, 48.0);
+        assert_eq!(dm.safe_width, 823.0);
+        assert_eq!(dm.safe_height, 1691.0);
+        assert_eq!(dm.cutout_count, 1);
+        // Cutout top=0, bottom=118 -> scaled bottom=90 -> Unity bottom-left y = 1829 - 90 = 1739.
+        assert_eq!(dm.cutouts[0].y, 1739.0);
+        assert_eq!(dm.cutouts[0].height, 90.0);
+
+        // `display-info` RPC reports the scaled 823x1829 resolution and physical DPI.
+        let info_str = handle_display_info("{}").unwrap();
+        let info: serde_json::Value = serde_json::from_str(&info_str).unwrap();
+        assert_eq!(info["width"].as_i64(), Some(823));
+        assert_eq!(info["height"].as_i64(), Some(1829));
+        assert_eq!(info["dpi"].as_f64(), Some(420.0));
+
+        // Reset FixedDPI config so sibling display-metrics tests observe Disabled defaults.
+        set_android_fixed_dpi_config(0, 30.0, 1.0);
+        assert_eq!(android_display_size(), (1080, 2400));
     }
 }

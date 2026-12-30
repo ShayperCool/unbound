@@ -404,14 +404,23 @@ mod app_loop {
                         TouchPhase::Cancelled => 4,
                     };
                     let (raw_x, raw_y) = (touch.location.x as f32, touch.location.y as f32);
-                    let (tx, ty) = if let Some(renderer) = &self.renderer {
-                        let (sw, sh) = renderer.surface_size();
+                    let (tx, ty) = {
+                        let (dw, dh) = crate::managed_host::android_display_size();
+                        let (sw, sh) = if dw > 0 && dh > 0 {
+                            (dw, dh)
+                        } else if let Some(renderer) = &self.renderer {
+                            renderer.surface_size()
+                        } else {
+                            (0, 0)
+                        };
                         let (vw, vh) = self.view_size;
-                        unbound_mobile_runtime::input::scale_view_to_surface_pixels(
-                            raw_x, raw_y, vw, vh, sw, sh,
-                        )
-                    } else {
-                        (raw_x, raw_y)
+                        if sw > 0 && sh > 0 && vw > 0 && vh > 0 {
+                            unbound_mobile_runtime::input::scale_view_to_surface_pixels(
+                                raw_x, raw_y, vw, vh, sw, sh,
+                            )
+                        } else {
+                            (raw_x, raw_y)
+                        }
                     };
                     crate::managed_host::push_android_touch(touch.id as i32, phase, tx, ty);
                 }
@@ -446,7 +455,12 @@ mod app_loop {
 
                     let t_tick0 = Instant::now();
                     if let (Some(managed), Some(renderer)) = (&self.managed, &self.renderer) {
-                        let (w, h) = renderer.surface_size();
+                        let (dw, dh) = crate::managed_host::android_display_size();
+                        let (w, h) = if dw > 0 && dh > 0 {
+                            (dw, dh)
+                        } else {
+                            renderer.surface_size()
+                        };
                         if managed.tick(dt, w, h) {
                             event_loop.exit();
                             return;
@@ -601,6 +615,16 @@ mod app_loop {
         let asset_index_span = unbound_graphics::stage_profile::StageSpan::begin();
         let manifest = load_android_manifest(&app);
         asset_index_span.finish("asset_index_init");
+        crate::managed_host::set_android_fixed_dpi_config(
+            manifest.resolution_scaling_mode,
+            manifest.target_pixel_density,
+            manifest.resolution_scaling_fixed_dpi_factor,
+        );
+        if let Some(density_dpi) = app.config().density()
+            && density_dpi > 0
+        {
+            crate::managed_host::seed_android_dpi_if_unset(density_dpi as f32);
+        }
         crate::android_log_info(&format!(
             "Unbound: android_main '{}' v{} (scenes={}, runtime_dlls={}, game_asms={}, plugins={})",
             manifest.product_name,

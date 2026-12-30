@@ -746,6 +746,10 @@ struct PackManifest {
     runtime_initializers: Vec<PackedRuntimeInitializer>,
     #[serde(default)]
     active_input_handler: i32,
+    #[serde(default)]
+    resolution_scaling_mode: i32,
+    target_pixel_density: f32,
+    resolution_scaling_fixed_dpi_factor: f32,
 }
 
 #[derive(Debug, Serialize)]
@@ -1743,7 +1747,7 @@ pub(crate) fn build_android_with_runtime(
 
     let graphics_apis = resolve_android_graphics_apis(settings);
     let mut manifest = PackManifest {
-        format_version: 3,
+        format_version: 4,
         build_id: String::new(),
         product_name: product_name.clone(),
         company_name: company_name.clone(),
@@ -1810,6 +1814,10 @@ pub(crate) fn build_android_with_runtime(
             unbound_compat::InputHandling::InputSystem => 1,
             unbound_compat::InputHandling::Both => 2,
         },
+        resolution_scaling_mode: project_runtime_settings.resolution_scaling_mode,
+        target_pixel_density: project_runtime_settings.target_pixel_density,
+        resolution_scaling_fixed_dpi_factor: project_runtime_settings
+            .resolution_scaling_fixed_dpi_factor,
         shader_headers,
         has_runtime_initializer_manifest,
         runtime_initializers,
@@ -9054,11 +9062,14 @@ struct ProjectRuntimeSettings {
     color_space: i32,
     transparency_sort_mode: i32,
     transparency_sort_axis: [f32; 3],
+    resolution_scaling_mode: i32,
+    target_pixel_density: f32,
+    resolution_scaling_fixed_dpi_factor: f32,
 }
 
 /// Schedules essential `ProjectSettings/*.asset` YAML files into `stage_sync` at
-/// `assets/unbound/ProjectSettings/` and parses sorting layers, time, color space, and
-/// transparency sort settings for `manifest.json`.
+/// `assets/unbound/ProjectSettings/` and parses sorting layers, time, color space,
+/// transparency sort, and Android FixedDPI resolution-scaling settings for `manifest.json`.
 fn stage_project_settings_into_sync(
     project_root: &Path,
     stage_sync: &mut SurgicalSync,
@@ -9086,6 +9097,9 @@ fn stage_project_settings_into_sync(
         color_space: 0,
         transparency_sort_mode: 0,
         transparency_sort_axis: [0.0, 0.0, 1.0],
+        resolution_scaling_mode: 0,
+        target_pixel_density: 30.0,
+        resolution_scaling_fixed_dpi_factor: 1.0,
     };
 
     if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("TagManager.asset"))
@@ -9131,9 +9145,41 @@ fn stage_project_settings_into_sync(
 
     if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("ProjectSettings.asset"))
         && let Some(body) = docs.first().map(|d| &d.body)
-        && let Some(v) = body.get("m_ActiveColorSpace").and_then(Value::as_i64)
     {
-        out.color_space = v as i32;
+        if let Some(v) = body.get("m_ActiveColorSpace").and_then(Value::as_i64) {
+            out.color_space = v as i32;
+        }
+        if let Some(v) = body.get("resolutionScalingMode").and_then(Value::as_i64) {
+            out.resolution_scaling_mode = v as i32;
+        }
+        if let Some(v) = body.get("targetPixelDensity").and_then(Value::as_f64)
+            && v > 0.0
+            && v.is_finite()
+        {
+            out.target_pixel_density = v as f32;
+        }
+    }
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("QualitySettings.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(levels) = body.get("m_QualitySettings").and_then(Value::as_seq)
+        && !levels.is_empty()
+    {
+        let android_idx = body
+            .get("m_PerPlatformDefaultQuality")
+            .and_then(|m| m.get("Android"))
+            .and_then(Value::as_i64)
+            .or_else(|| body.get("m_CurrentQuality").and_then(Value::as_i64))
+            .unwrap_or(0)
+            .clamp(0, levels.len().saturating_sub(1) as i64) as usize;
+        if let Some(v) = levels[android_idx]
+            .get("resolutionScalingFixedDPIFactor")
+            .and_then(Value::as_f64)
+            && v > 0.0
+            && v.is_finite()
+        {
+            out.resolution_scaling_fixed_dpi_factor = v as f32;
+        }
     }
 
     if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("GraphicsSettings.asset"))
@@ -10380,7 +10426,7 @@ mod tests {
         let hash_before = sync.planned_tree_hash("assets/", Some("assets/unbound/manifest.json"));
         sync.add_bytes(
             "assets/unbound/manifest.json",
-            b"{\"format_version\":3}".to_vec(),
+            b"{\"format_version\":4}".to_vec(),
         )
         .unwrap();
         let (_stats, stage_manifest) = sync.commit(&[]).unwrap();
@@ -18586,6 +18632,51 @@ LightingDataAsset:\n\
             key_v25, key_v26,
             "cache version bump 25 -> 26 must invalidate prior single-mip .utex entries"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_project_settings_parses_android_fixed_dpi_and_defaults() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_fixed_dpi_settings_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ps = root.join("ProjectSettings");
+        fs::create_dir_all(&ps).unwrap();
+
+        // 1) FixedDPI enabled with Android-specific default quality tier factor.
+        fs::write(
+            ps.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ActiveColorSpace: 0\n  resolutionScalingMode: 1\n  targetPixelDensity: 320\n",
+        )
+        .unwrap();
+        fs::write(
+            ps.join("QualitySettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 0\n  m_QualitySettings:\n  - name: Low\n    resolutionScalingFixedDPIFactor: 0.5\n  - name: Medium\n    resolutionScalingFixedDPIFactor: 0.75\n  - name: High\n    resolutionScalingFixedDPIFactor: 1\n  m_PerPlatformDefaultQuality:\n    Android: 1\n",
+        )
+        .unwrap();
+
+        let stage_dir = root.join("stage");
+        let mut sync = SurgicalSync::open(&stage_dir, ".stage.json").unwrap();
+        let mut packed = Vec::new();
+        let parsed = stage_project_settings_into_sync(&root, &mut sync, &mut packed).unwrap();
+        assert_eq!(parsed.resolution_scaling_mode, 1);
+        assert_eq!(parsed.target_pixel_density, 320.0);
+        assert_eq!(parsed.resolution_scaling_fixed_dpi_factor, 0.75);
+
+        // 2) Control: missing fields fall back to Unity defaults (Disabled, 30 DPI, 1.0 factor).
+        let empty_root = root.join("empty");
+        fs::create_dir_all(&empty_root).unwrap();
+        let mut sync_empty = SurgicalSync::open(&root.join("stage_empty"), ".stage.json").unwrap();
+        let mut packed_empty = Vec::new();
+        let defaults =
+            stage_project_settings_into_sync(&empty_root, &mut sync_empty, &mut packed_empty)
+                .unwrap();
+        assert_eq!(defaults.resolution_scaling_mode, 0);
+        assert_eq!(defaults.target_pixel_density, 30.0);
+        assert_eq!(defaults.resolution_scaling_fixed_dpi_factor, 1.0);
 
         let _ = fs::remove_dir_all(&root);
     }

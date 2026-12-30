@@ -90,10 +90,25 @@ pub struct AndroidPackManifest {
     /// PlayerSettings `activeInputHandler` (0 = InputManager, 1 = InputSystem, 2 = Both).
     #[serde(default)]
     pub active_input_handler: i32,
+    /// `PlayerSettings.resolutionScalingMode` (0 = Disabled, 1 = FixedDPI).
+    #[serde(default)]
+    pub resolution_scaling_mode: i32,
+    /// `PlayerSettings.targetPixelDensity` (default `30.0`) used when `resolution_scaling_mode == 1`.
+    #[serde(default = "default_target_pixel_density")]
+    pub target_pixel_density: f32,
+    /// `QualitySettings.resolutionScalingFixedDPIFactor` (default `1.0`) for Android's default tier.
+    #[serde(default = "default_one_f32")]
+    pub resolution_scaling_fixed_dpi_factor: f32,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_target_pixel_density() -> f32 {
+    30.0
+}
+fn default_one_f32() -> f32 {
+    1.0
 }
 fn default_fixed_delta_time() -> f32 {
     0.02
@@ -257,7 +272,7 @@ pub struct PackedScriptEntry {
 impl Default for AndroidPackManifest {
     fn default() -> Self {
         Self {
-            format_version: 3,
+            format_version: 4,
             build_id: String::new(),
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
@@ -294,6 +309,9 @@ impl Default for AndroidPackManifest {
             has_runtime_initializer_manifest: false,
             runtime_initializers: Vec::new(),
             active_input_handler: 0,
+            resolution_scaling_mode: 0,
+            target_pixel_density: default_target_pixel_density(),
+            resolution_scaling_fixed_dpi_factor: default_one_f32(),
         }
     }
 }
@@ -653,6 +671,32 @@ mod tests {
     }
 
     #[test]
+    fn manifest_fixed_dpi_fields_round_trip_and_default_for_legacy() {
+        let mut legacy_json = serde_json::to_value(AndroidPackManifest::default()).unwrap();
+        let obj = legacy_json.as_object_mut().unwrap();
+        obj.remove("resolution_scaling_mode");
+        obj.remove("target_pixel_density");
+        obj.remove("resolution_scaling_fixed_dpi_factor");
+        let legacy: AndroidPackManifest = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.resolution_scaling_mode, 0);
+        assert_eq!(legacy.target_pixel_density, 30.0);
+        assert_eq!(legacy.resolution_scaling_fixed_dpi_factor, 1.0);
+
+        let fixed = AndroidPackManifest {
+            resolution_scaling_mode: 1,
+            target_pixel_density: 320.0,
+            resolution_scaling_fixed_dpi_factor: 0.85,
+            ..AndroidPackManifest::default()
+        };
+        let bytes = serde_json::to_vec(&fixed).unwrap();
+        let parsed = AndroidPackManifest::from_json_bytes(&bytes).unwrap();
+        assert_eq!(parsed.format_version, 4);
+        assert_eq!(parsed.resolution_scaling_mode, 1);
+        assert_eq!(parsed.target_pixel_density, 320.0);
+        assert_eq!(parsed.resolution_scaling_fixed_dpi_factor, 0.85);
+    }
+
+    #[test]
     fn manifest_trim_after_boot_drops_heavy_tables_and_keeps_resume_fields() {
         let mut manifest = AndroidPackManifest {
             build_id: "build-42".into(),
@@ -661,6 +705,9 @@ mod tests {
             unity_version: "6000.0.71f1".into(),
             graphics_apis: vec!["Vulkan".into()],
             use_32_bit_display_buffer: false,
+            resolution_scaling_mode: 1,
+            target_pixel_density: 320.0,
+            resolution_scaling_fixed_dpi_factor: 0.9,
             native_plugins: vec!["libplugin.so".into()],
             preloaded_plugins: vec!["libpreload.so".into()],
             scenes: vec![PackedSceneEntry {
@@ -705,6 +752,9 @@ mod tests {
         assert_eq!(manifest.unity_version, "6000.0.71f1");
         assert_eq!(manifest.graphics_apis, vec!["Vulkan"]);
         assert!(!manifest.use_32_bit_display_buffer);
+        assert_eq!(manifest.resolution_scaling_mode, 1);
+        assert_eq!(manifest.target_pixel_density, 320.0);
+        assert_eq!(manifest.resolution_scaling_fixed_dpi_factor, 0.9);
         assert_eq!(manifest.native_plugins, vec!["libplugin.so"]);
         assert_eq!(manifest.preloaded_plugins, vec!["libpreload.so"]);
     }

@@ -4156,3 +4156,219 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn fixed_dpi_scaled_begin_frame_allocates_scaled_screen_and_presents_to_physical_surface() {
+    const VERTEX_COLOR_SHADER: &str = r#"
+Shader "Test/FixedDpiVertexColor" {
+    SubShader {
+        Pass {
+            ZWrite Off
+            ZTest Always
+            Cull Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+            struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.color = v.color;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target { return i.color; }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "fixed_dpi_scaled_screen",
+        &[("FixedDpiVertexColor.shader", VERTEX_COLOR_SHADER)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    // 1080x2400 @ 420dpi -> FixedDPI target 320dpi scales by 0.7619 -> 823x1829; test a
+    // proportionally scaled screen target (64x142) and verify full-surface physical present.
+    assert_eq!(
+        crate::surface::presentation_rect((1080, 2400), (823, 1829), false),
+        [0.0, 0.0, 1080.0, 2400.0],
+        "FixedDPI scaled backbuffer must stretch across the entire physical swapchain"
+    );
+
+    let scaled_w = 64u32;
+    let scaled_h = 142u32;
+    let quad = owned::Mesh {
+        positions: vec![
+            crate::protocol::Vector3 {
+                x: -1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: 1.0,
+                y: -1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            crate::protocol::Vector3 {
+                x: -1.0,
+                y: 1.0,
+                z: 0.0,
+            },
+        ],
+        normals: vec![],
+        tangents: vec![],
+        colors: vec![
+            crate::protocol::Vector4 {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            crate::protocol::Vector4 {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            crate::protocol::Vector4 {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+                w: 1.0,
+            },
+            crate::protocol::Vector4 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+                w: 1.0,
+            },
+        ],
+        uv: Default::default(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![crate::protocol::SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            base_vertex: 0,
+            topology: 0,
+        }],
+    };
+    renderer.apply(Upload::UploadMesh(1, quad));
+    let mat = owned::Material {
+        shader: "Test/FixedDpiVertexColor".into(),
+        render_queue: 2000,
+        ..Default::default()
+    };
+    renderer.apply(Upload::UpdateMaterial(1, mat));
+
+    renderer.execute(
+        vec![
+            Command::BeginFrame {
+                screen_width: scaled_w as i32,
+                screen_height: scaled_h as i32,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                flags: 0,
+                clip_planes: None,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            }),
+            Command::EndFrame,
+        ]
+        .into(),
+    );
+
+    let presented = renderer
+        .frame
+        .presented
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("presented frame");
+    assert_eq!(
+        presented.size,
+        (scaled_w, scaled_h),
+        "presented backbuffer must allocate at FixedDPI-scaled dimensions"
+    );
+
+    let pixels = renderer
+        .read_texture(
+            0,
+            0,
+            0,
+            [0, 0, scaled_w as i32, scaled_h as i32],
+            TextureReadOptions::default(),
+        )
+        .expect("read scaled screen backbuffer");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * scaled_w as usize + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let bottom_left = px(1, 1);
+    let bottom_right = px(scaled_w as usize - 2, 1);
+    let top_right = px(scaled_w as usize - 2, scaled_h as usize - 2);
+    let top_left = px(1, scaled_h as usize - 2);
+    assert!(
+        bottom_left[0] > 200 && bottom_left[1] < 40 && bottom_left[2] < 40,
+        "bottom-left corner should be red, got {bottom_left:?}"
+    );
+    assert!(
+        bottom_right[1] > 200 && bottom_right[0] < 40 && bottom_right[2] < 40,
+        "bottom-right corner should be green, got {bottom_right:?}"
+    );
+    assert!(
+        top_right[2] > 200 && top_right[0] < 40 && top_right[1] < 40,
+        "top-right corner should be blue, got {top_right:?}"
+    );
+    assert!(
+        top_left[0] > 200 && top_left[1] > 200 && top_left[2] < 40,
+        "top-left corner should be yellow, got {top_left:?}"
+    );
+
+    // Blit the scaled frame into an UNORM swapchain target; center interpolates the 4 corners
+    // to ~(128, 128, 64, 255).
+    let blitted = present_blit_pixel(&mut renderer, &presented, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(
+        blitted[0] > 90 && blitted[1] > 90 && blitted[2] > 30 && blitted[3] == 255,
+        "present blit of FixedDPI-scaled frame should produce valid interpolated center pixel, got {blitted:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
