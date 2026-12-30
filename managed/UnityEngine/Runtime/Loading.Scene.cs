@@ -74,18 +74,65 @@ namespace Unbound.Runtime
             return file;
         }
 
+        static string s_BootPrefetchKey;
+        static ulong s_BootPrefetchGen;
+
+        static bool CanNativePrefetchKey(string key) =>
+            (Native.IsReady || Native.CallOverride != null)
+            && DocumentReader == Native.LoadDocuments
+            && !string.IsNullOrEmpty(key)
+            && !key.StartsWith("bundle:", StringComparison.Ordinal)
+            && !key.StartsWith("meta:", StringComparison.Ordinal)
+            && !key.StartsWith("raw:", StringComparison.Ordinal);
+
+        /// <summary>Starts native parallel prefetch for the boot startup scene early (before
+        /// preloaded assets and <c>RuntimeInitializeOnLoadMethod</c> callbacks) so disk/APK I/O
+        /// and texture decoding overlap with managed startup.</summary>
+        internal static void BeginBootScenePrefetch(string key)
+        {
+            ClearBootScenePrefetch();
+            if (!CanNativePrefetchKey(key)) return;
+            ulong gen = Native.PrefetchSceneAssets(key, packAtlases: true).Generation;
+            if (gen != 0)
+            {
+                s_BootPrefetchKey = key.Replace('\\', '/');
+                s_BootPrefetchGen = gen;
+            }
+        }
+
+        internal static bool TryTakeBootScenePrefetch(string key, out ulong generation)
+        {
+            if (s_BootPrefetchGen != 0
+                && !string.IsNullOrEmpty(s_BootPrefetchKey)
+                && !string.IsNullOrEmpty(key)
+                && string.Equals(s_BootPrefetchKey, key.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))
+            {
+                generation = s_BootPrefetchGen;
+                s_BootPrefetchKey = null;
+                s_BootPrefetchGen = 0;
+                return true;
+            }
+            generation = 0;
+            return false;
+        }
+
+        internal static void ClearBootScenePrefetch()
+        {
+            ulong gen = s_BootPrefetchGen;
+            s_BootPrefetchKey = null;
+            s_BootPrefetchGen = 0;
+            if (gen != 0 && (Native.IsReady || Native.CallOverride != null))
+                Native.ClearScenePrefetch(gen);
+        }
+
         internal static void LoadInto(SceneData scene, Action beforeAwake = null)
         {
             ulong prefetchGen = 0;
             string key = scene.LoadKey ?? scene.Path;
-            if (Native.IsReady
-                && DocumentReader == Native.LoadDocuments
-                && !string.IsNullOrEmpty(key)
-                && !key.StartsWith("bundle:", StringComparison.Ordinal)
-                && !key.StartsWith("meta:", StringComparison.Ordinal)
-                && !key.StartsWith("raw:", StringComparison.Ordinal))
+            if (CanNativePrefetchKey(key))
             {
-                prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
+                if (!TryTakeBootScenePrefetch(key, out prefetchGen))
+                    prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
             }
             AssetDatabaseRuntime.EnterPrefetchScope();
             bool inScope = true;

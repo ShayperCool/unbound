@@ -767,60 +767,72 @@ namespace Unbound.Runtime
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
-            if (ProjectInfo.IsStandalonePlayer)
-                PreloadPlayerAssets();
-            long tPreload = swBoot?.ElapsedMilliseconds ?? 0;
-            RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
-            RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
-            RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
-            long tInits = swBoot?.ElapsedMilliseconds ?? 0;
-            long firstSceneStart = StageProfile.BeginTimestamp();
-            if (EditorSession.PlaysStartSceneAsOpened)
+            bool prefetchFirstScene = !EditorSession.PlaysStartSceneAsOpened
+                && !string.IsNullOrEmpty(firstScene);
+            try
             {
-                // Options that keep the scene: the one Edit mode opened plays, not loaded again;
-                // what its Edit mode drew was validated first, as for a loaded start scene.
-                EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(initialScene);
-                RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
-                EditorSession.PlayOpenScenes(reloaded: false);
-            }
-            else if (EditorSession.TakeDirectPlayReload(out var directReload, out var directFirstScene))
-            {
-                try
+                if (ProjectInfo.IsStandalonePlayer)
+                    PreloadPlayerAssets(prefetchFirstScene ? firstScene : null);
+                else if (prefetchFirstScene)
+                    SceneLoader.BeginBootScenePrefetch(firstScene);
+                long tPreload = swBoot?.ElapsedMilliseconds ?? 0;
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
+                long tInits = swBoot?.ElapsedMilliseconds ?? 0;
+                long firstSceneStart = StageProfile.BeginTimestamp();
+                if (EditorSession.PlaysStartSceneAsOpened)
                 {
-                    EditorHooks.Current.OpenPreparedSceneSetup(
-                        directReload, playModeEntry: true, firstPrepared: directFirstScene ?? initialScene);
+                    // Options that keep the scene: the one Edit mode opened plays, not loaded again;
+                    // what its Edit mode drew was validated first, as for a loaded start scene.
+                    EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(initialScene);
+                    RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                    EditorSession.PlayOpenScenes(reloaded: false);
                 }
-                catch (Exception e)
+                else if (EditorSession.TakeDirectPlayReload(out var directReload, out var directFirstScene))
                 {
-                    Debug.LogException(e);
+                    SceneLoader.ClearBootScenePrefetch();
+                    try
+                    {
+                        EditorHooks.Current.OpenPreparedSceneSetup(
+                            directReload, playModeEntry: true, firstPrepared: directFirstScene ?? initialScene);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(firstScene))
+                {
+                    try
+                    {
+                        SceneManagerInternal.LoadPath(firstScene, playModeEntry: true, prepared: initialScene);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e);
+                    }
+                }
+                else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                long tScene = swBoot?.ElapsedMilliseconds ?? 0;
+                SendPlayModeStart();
+                RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+                if (firstSceneStart != 0L)
+                {
+                    string loadedSceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                    if (string.IsNullOrEmpty(loadedSceneName) && !string.IsNullOrEmpty(firstScene))
+                        loadedSceneName = System.IO.Path.GetFileNameWithoutExtension(firstScene);
+                    StageProfile.EmitFirstSceneLoad(loadedSceneName, StageProfile.ElapsedMsSince(firstSceneStart));
+                }
+                long tAfter = swBoot?.ElapsedMilliseconds ?? 0;
+                if (swBoot != null)
+                {
+                    Native.Log(0, $"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
                 }
             }
-            else if (!string.IsNullOrEmpty(firstScene))
+            finally
             {
-                try
-                {
-                    SceneManagerInternal.LoadPath(firstScene, playModeEntry: true, prepared: initialScene);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
-            }
-            else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
-            long tScene = swBoot?.ElapsedMilliseconds ?? 0;
-            SendPlayModeStart();
-            RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
-            if (firstSceneStart != 0L)
-            {
-                string loadedSceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-                if (string.IsNullOrEmpty(loadedSceneName) && !string.IsNullOrEmpty(firstScene))
-                    loadedSceneName = System.IO.Path.GetFileNameWithoutExtension(firstScene);
-                StageProfile.EmitFirstSceneLoad(loadedSceneName, StageProfile.ElapsedMsSince(firstSceneStart));
-            }
-            long tAfter = swBoot?.ElapsedMilliseconds ?? 0;
-            if (swBoot != null)
-            {
-                Native.Log(0, $"Unbound: PlayerLoopDriver.Boot prep={tPrep}ms reg={tReg - tPrep}ms preload={tPreload - tReg}ms inits={tInits - tPreload}ms scene={tScene - tInits}ms after={tAfter - tScene}ms");
+                SceneLoader.ClearBootScenePrefetch();
             }
             if (!ProjectInfo.IsStandalonePlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;
@@ -833,28 +845,54 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Loads PlayerSettings.preloadedAssets before RuntimeInitializeOnLoadMethod
-        /// callbacks and the first scene in standalone Android players, keeping strong references
-        /// in PlayerSettings.s_Preloaded so singleton ScriptableObjects (e.g. LocalizationSettings)
-        /// stay live for Object.FindFirstObjectByType.</summary>
-        internal static void PreloadPlayerAssets()
+        /// callbacks and the first scene in standalone players, keeping strong references in
+        /// PlayerSettings.s_Preloaded so singleton ScriptableObjects stay live for
+        /// Object.FindFirstObjectByType. Pre-warms preloaded asset dependencies in parallel and
+        /// optionally overlaps first-scene prefetch across preloading and initializers.</summary>
+        internal static void PreloadPlayerAssets(string overlapFirstScene = null)
         {
             var refs = PreloadedAssets.Refs;
-            if (refs == null || refs.Count == 0) return;
-            var loaded = new List<UnityEngine.Object>(refs.Count);
-            foreach (var (guid, fileId) in refs)
+            ulong preloadGen = 0;
+            if (refs != null && refs.Count > 0 && (Native.IsReady || Native.CallOverride != null))
             {
-                if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
-                try
+                var guids = new List<string>(refs.Count);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (guid, fileId) in refs)
                 {
-                    var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
-                    if (obj != null) loaded.Add(obj);
+                    if (!string.IsNullOrEmpty(guid) && fileId != 0 && seen.Add(guid))
+                        guids.Add(guid);
                 }
-                catch (Exception e)
-                {
-                    Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
-                }
+                if (guids.Count > 0)
+                    preloadGen = Native.PrefetchAssets(guids);
             }
-            PreloadedAssets.Loaded = loaded.ToArray();
+            // Start first-scene prefetch strictly AFTER preloadGen so ClearScenePrefetch(preloadGen)
+            // only evicts preloaded-asset entries while the first-scene batch stays warm.
+            if (!string.IsNullOrEmpty(overlapFirstScene))
+                SceneLoader.BeginBootScenePrefetch(overlapFirstScene);
+            if (refs == null || refs.Count == 0) return;
+            try
+            {
+                var loaded = new List<UnityEngine.Object>(refs.Count);
+                foreach (var (guid, fileId) in refs)
+                {
+                    if (string.IsNullOrEmpty(guid) || fileId == 0) continue;
+                    try
+                    {
+                        var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(UnityEngine.Object));
+                        if (obj != null) loaded.Add(obj);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
+                    }
+                }
+                PreloadedAssets.Loaded = loaded.ToArray();
+            }
+            finally
+            {
+                if (preloadGen != 0 && (Native.IsReady || Native.CallOverride != null))
+                    Native.ClearScenePrefetch(preloadGen);
+            }
         }
 
         static void PrepareEditorPipelineTag()
