@@ -412,21 +412,32 @@ fn extract_file_id_near_guid(
     line_end: usize,
     guid_key_pos: usize,
 ) -> Option<i64> {
-    // 1. If `guid:` sits directly inside an enclosing `{ ... }` flow map on the same line (no
-    //    intervening `}` before it and no intervening `{` after it), only that flow map may
-    //    supply its `fileID`. Never fall through to sibling flow maps on the same line.
-    let before = &bytes[line_start..guid_key_pos];
-    let after = &bytes[guid_key_pos..line_end];
-    let flow_start = before
+    // 1. If `guid:` sits directly inside an enclosing `{ ... }` flow map (same line OR
+    //    line-wrapped across adjacent lines, as Unity's YAML serializer wraps at ~80 columns,
+    //    e.g. `m_Motion: {fileID: 1827226128182048838, guid: <32hex>,\n    type: 3}`),
+    //    only that enclosing flow map may supply its `fileID`. Never cross an intervening `}`
+    //    (backward), `{` (forward), quotes, or a `--- ` YAML document separator, and never
+    //    fall through to sibling flow maps.
+    const FLOW_WRAP_WINDOW: usize = 256;
+    let back_start = guid_key_pos.saturating_sub(FLOW_WRAP_WINDOW);
+    let back = &bytes[back_start..guid_key_pos];
+    let flow_start = back
         .iter()
         .rposition(|&b| b == b'{' || b == b'}')
-        .and_then(|off| (before[off] == b'{').then_some(line_start + off));
-    let flow_end = after
+        .and_then(|off| (back[off] == b'{').then_some(back_start + off));
+    let fwd_end = (guid_key_pos + FLOW_WRAP_WINDOW).min(bytes.len());
+    let fwd = &bytes[guid_key_pos..fwd_end];
+    let flow_end = fwd
         .iter()
         .position(|&b| b == b'}' || b == b'{')
-        .and_then(|off| (after[off] == b'}').then_some(guid_key_pos + off));
+        .and_then(|off| (fwd[off] == b'}').then_some(guid_key_pos + off));
     if let (Some(fs), Some(fe)) = (flow_start, flow_end) {
-        return parse_file_id_in_slice(&bytes[fs..=fe]);
+        let span = &bytes[fs..=fe];
+        let newlines = span.iter().filter(|&&b| b == b'\n').count();
+        let has_quotes = span.iter().any(|&b| b == b'"' || b == b'\'');
+        if newlines <= 2 && !has_quotes && find_subslice(span, b"\n---").is_none() {
+            return parse_file_id_in_slice(span);
+        }
     }
 
     // 2. Check the whole current line only when it contains no flow-map braces.
@@ -765,5 +776,57 @@ MonoBehaviour:
         let mut out_udoc = HashMap::new();
         scan_yaml_bytes_guid_file_ids(&udoc, None, &targets, true, &mut out_udoc);
         assert_eq!(out_udoc.get(&g_udoc), Some(&GuidFileIdUsage::Unbounded));
+    }
+
+    #[test]
+    fn scans_multiline_wrapped_yaml_flow_map_references() {
+        let g_wrap_type = Guid::parse("a75284f359ecf1742b7ca45f011e164c").unwrap();
+        let g_wrap_guid = Guid::parse("b75284f359ecf1742b7ca45f011e164d").unwrap();
+        let g_wrap_three = Guid::parse("c75284f359ecf1742b7ca45f011e164e").unwrap();
+        let g_no_fid = Guid::parse("d75284f359ecf1742b7ca45f011e164f").unwrap();
+        let targets: HashSet<Guid> = [g_wrap_type, g_wrap_guid, g_wrap_three, g_no_fid]
+            .into_iter()
+            .collect();
+
+        let yaml = concat!(
+            "%YAML 1.1\n",
+            "--- !u!1102 &110200001\n",
+            "AnimatorState:\n",
+            "  m_Motion: {fileID: 1827226128182048838, guid: a75284f359ecf1742b7ca45f011e164c,\n",
+            "    type: 3}\n",
+            "  m_Mesh: {fileID: -203655887218126122,\n",
+            "    guid: b75284f359ecf1742b7ca45f011e164d, type: 3}\n",
+            "  m_Alt: {fileID: 4300002,\n",
+            "    guid: c75284f359ecf1742b7ca45f011e164e,\n",
+            "    type: 3}\n",
+            "  m_Bad: {guid: d75284f359ecf1742b7ca45f011e164f,\n",
+            "    type: 3}\n",
+        );
+        let mut out = HashMap::new();
+        scan_yaml_bytes_guid_file_ids(yaml.as_bytes(), None, &targets, false, &mut out);
+        assert_eq!(
+            out.get(&g_wrap_type),
+            Some(&GuidFileIdUsage::Tracked(
+                [1827226128182048838].into_iter().collect()
+            )),
+            "wrapped `type: 3}}` on next line must still resolve `fileID`"
+        );
+        assert_eq!(
+            out.get(&g_wrap_guid),
+            Some(&GuidFileIdUsage::Tracked(
+                [-203655887218126122].into_iter().collect()
+            )),
+            "wrapped `guid:` on next line inside flow map must still resolve `fileID`"
+        );
+        assert_eq!(
+            out.get(&g_wrap_three),
+            Some(&GuidFileIdUsage::Tracked([4300002].into_iter().collect())),
+            "3-line wrapped flow map must still resolve `fileID`"
+        );
+        assert_eq!(
+            out.get(&g_no_fid),
+            Some(&GuidFileIdUsage::Unbounded),
+            "wrapped flow map missing `fileID` must stay Unbounded"
+        );
     }
 }

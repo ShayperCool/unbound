@@ -8670,7 +8670,11 @@ pub fn compress_android_audio_incremental(
                         return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
                     }
                 }
-            } else if !imported.is_tracker && !is_tracker_ext && is_raw_pcm_ext {
+            } else if !imported.is_tracker
+                && !is_tracker_ext
+                && is_raw_pcm_ext
+                && imported.frames() == 0
+            {
                 // Degenerate 0-frame raw WAV/AIFF placeholder clip outside StreamingAssets: pack
                 // into a valid 0-frame FSB5 PCM16 container so no raw WAV/AIFF ever leaks into APK.
                 let channels = usize::from(imported.channels.max(1));
