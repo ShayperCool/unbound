@@ -780,8 +780,18 @@ class AndroidProfileLtoGuardTests(unittest.TestCase):
         self.assertIn("codegen-units = 1", profile_table)
         self.assertIn('panic = "abort"', profile_table)
         self.assertIn("strip = true", profile_table)
-        self.assertNotIn("[profile.android-release.package.unbound-shaders]", cargo_toml)
-        self.assertNotIn("[profile.android-release.package.unbound-scene]", cargo_toml)
+        # `unbound-scene` and `unbound-shaders` are intentionally in the hot-path
+        # `opt-level = 3` set for cold-boot scene decode and GLES3 shader compilation.
+        # Keep genuinely cold/size-sensitive crates on the profile default `opt-level = "z"`.
+        for cold_crate in (
+            "unbound-assets",
+            "unbound-compat",
+            "unbound-yaml",
+            "unbound-project",
+            "unbound-build",
+            "unbound-editor-ui",
+        ):
+            self.assertNotIn(f"[profile.android-release.package.{cold_crate}]", cargo_toml)
 
 
 if __name__ == "__main__":
