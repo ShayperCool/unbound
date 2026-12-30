@@ -129,6 +129,15 @@ class SlotTests(unittest.TestCase):
             self.run_slot('prepare', path.name, 't3/next', '--expect', expected)
         self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
 
+    def test_dispatch_skips_slow_checkouts_without_treating_them_as_clean(self):
+        self.run_slot('create', '--count', '2')
+        def cold_status(path, **kwargs):
+            if path == self.slot_path(1):
+                raise subprocess.TimeoutExpired('git status', 2)
+            return 0
+        with mock.patch.object(slot, 'changed_paths', side_effect=cold_status):
+            self.assertEqual([s['name'] for s in slot.available_slots(self.repo, set())], ['slot-02'])
+
     def test_prepare_from_a_remote_branch_or_over_a_tracking_branch_leaves_no_upstream(self):
         remote = Path(self.temp.name).resolve()/'remote.git'
         subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(remote)], check=True)

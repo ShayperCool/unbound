@@ -45,8 +45,8 @@ DEFAULT_COUNT = 10
 SLOT_PREFIX = 'slot-'
 
 
-def git(*args, cwd, check=True):
-    result = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True)
+def git(*args, cwd, check=True, timeout=None):
+    result = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
     if check and result.returncode:
         raise SystemExit(f'git {" ".join(args)} in {cwd}: {result.stderr.strip()}')
     return result.stdout.strip()
@@ -97,10 +97,10 @@ def unmerged_commits(path, repo):
     return int(git('rev-list', '--count', f'main..{head}', cwd=repo))
 
 
-def changed_paths(path):
+def changed_paths(path, *, timeout=None):
     # --no-optional-locks: a check must not refresh the index, whose mtime measures idleness.
     return len(git('--no-optional-locks', 'status', '--porcelain', '--untracked-files=all',
-                   '--ignore-submodules=none', cwd=path).splitlines())
+                   '--ignore-submodules=none', cwd=path, timeout=timeout).splitlines())
 
 
 def hidden_index_paths(path):
@@ -162,7 +162,15 @@ def available_slots(repo, active):
     result = []
     for path, head, branch in sorted(worktrees(repo)):
         if (path.parent != root or path.name in active or path in locked or
-                not path.is_dir() or leftover_work(path, repo) or hidden_index_paths(path)):
+                not path.is_dir() or unmerged_commits(path, repo)):
+            continue
+        # A cold git status can take minutes during disk contention. Only the
+        # advisory scan skips slow slots. Prepare always repeats the full check.
+        try:
+            if changed_paths(path, timeout=2) or hidden_index_paths(path):
+                continue
+        except subprocess.TimeoutExpired:
+            print(f'dispatch: skipping {path.name} (slow git status)', file=sys.stderr)
             continue
         result.append(dict(name=path.name, expect=f'{head}:{branch or ""}',
                            warm=warm_target(path, cache), subsystem=last_subsystem(path)))
