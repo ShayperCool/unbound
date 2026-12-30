@@ -54,6 +54,7 @@ namespace Unbound.Runtime
         {
             var sourceGo = original as GameObject ?? (original as Component)?.m_GameObject;
             if (sourceGo == null) return Clone(original, null, false, null, null);
+            long stageStart = StageProfile.BeginTimestamp();
             var parent = WithoutPersistentParent(parameters.parent);
             var scene = TargetScene(parent, parameters.scene);
             bool needsWorldPose = parent != null && parameters.worldSpace;
@@ -68,6 +69,11 @@ namespace Unbound.Runtime
             finally
             {
                 clone.ReleasePooled();
+                if (stageStart != 0L)
+                {
+                    double durMs = StageProfile.ElapsedMsSince(stageStart);
+                    if (durMs >= 1.0) StageProfile.EmitInstantiate(sourceGo.m_Name, durMs);
+                }
             }
         }
 
@@ -83,6 +89,7 @@ namespace Unbound.Runtime
 
         static Object CloneGameObject(Object original, GameObject sourceGo, Transform parent, bool instantiateInWorldSpace, Vector3? position, Quaternion? rotation)
         {
+            long stageStart = StageProfile.BeginTimestamp();
             parent = WithoutPersistentParent(parent);
             var scene = TargetScene(parent, default);
             bool needsWorldPose = parent != null && (instantiateInWorldSpace || position.HasValue || rotation.HasValue);
@@ -97,6 +104,11 @@ namespace Unbound.Runtime
             finally
             {
                 clone.ReleasePooled();
+                if (stageStart != 0L)
+                {
+                    double durMs = StageProfile.ElapsedMsSince(stageStart);
+                    if (durMs >= 1.0) StageProfile.EmitInstantiate(sourceGo.m_Name, durMs);
+                }
             }
         }
 

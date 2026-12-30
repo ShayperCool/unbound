@@ -233,6 +233,7 @@ namespace Unbound.Runtime
             if (!s_Files.TryGetValue(guid, out var file) || file == null) return;
             if (!ReferenceEquals(file.DeferredPrefabRoot, stub)) return;
             if (!s_Loading.Add(guid)) return;
+            long stageStart = StageProfile.BeginTimestamp();
             file.DeferredPrefabRoot = null;
             stub.ClearDeferredPrefabMarker();
             bool read = false;
@@ -289,6 +290,11 @@ namespace Unbound.Runtime
                         catch (Exception e) { Debug.LogException(e); }
                     }
                 if (read) NotifyFileRead(file);
+                if (stageStart != 0L)
+                {
+                    double durMs = StageProfile.ElapsedMsSince(stageStart);
+                    if (durMs >= 1.0) StageProfile.EmitPrefabHydrate(file.Path, durMs);
+                }
             }
         }
 

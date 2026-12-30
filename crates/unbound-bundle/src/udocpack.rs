@@ -30,13 +30,15 @@ use std::io::{Read, Write};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use rustc_hash::FxHashMap;
 
 use crate::bundle::compression::{
-    compress_lzma_with_dict, decompress_lzma_into, decompress_lzma_range,
+    compress_lz4_chunk, compress_lzma_with_dict, decompress_lzma_into, decompress_lzma_range,
 };
 use crate::udoc;
 
@@ -50,10 +52,11 @@ const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 const DEFLATE_PREALLOC_MULTIPLIER: usize = 16;
 const DEFLATE_PREALLOC_MIN: usize = 4096;
 
-/// Default bounded LRU chunk cache limits on runtime readers (at most 4 chunks / 4 MiB total RAM,
-/// and never caching individual chunks larger than 1 MiB so multi-scene chunks stay transient).
-pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 4;
-pub const DEFAULT_MAX_CACHED_BYTES: usize = 4 * 1024 * 1024;
+/// Default bounded LRU chunk cache limits on runtime readers (up to 16 chunks / 8 MiB total RAM,
+/// and never caching individual chunks larger than 1 MiB so oversized standalone chunks stay
+/// transient while mobile 256 KiB asset chunks and 512 KiB scene chunks always cache cleanly).
+pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 16;
+pub const DEFAULT_MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_CACHED_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,12 +91,30 @@ pub struct UdocPackConfig {
     pub asset_codec: ChunkCodec,
     /// Codec for scene chunks.
     pub scene_codec: ChunkCodec,
+    /// Use LZ4-HC (`lz4-sys` level 9 when compiled with `lz4-hc`, else standard LZ4) for `Lz4` chunks.
+    pub lz4_hc: bool,
     /// Maximum LZMA1 dictionary size (bytes) when `Lzma1` is selected.
     pub lzma_dict_bytes: u32,
     /// LZMA1 preset (`0..=9`) when `native-lzma` is enabled.
     pub lzma_preset: u32,
     /// Deflate level (`1..=9`) when `Deflate` is selected.
     pub deflate_level: u32,
+}
+
+impl UdocPackConfig {
+    /// Mobile-optimized preset: LZ4-HC compression with 256 KiB asset chunks and 512 KiB scene
+    /// chunks so Android/iOS arm64 runtimes decompress 30–50x faster than pure-Rust LZMA1 while
+    /// keeping every multi-entry chunk well inside the runtime LRU cache ceiling.
+    pub fn mobile() -> Self {
+        Self {
+            asset_chunk_target_bytes: 256 * 1024,
+            scene_chunk_target_bytes: 512 * 1024,
+            asset_codec: ChunkCodec::Lz4,
+            scene_codec: ChunkCodec::Lz4,
+            lz4_hc: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for UdocPackConfig {
@@ -111,6 +132,7 @@ impl Default for UdocPackConfig {
             scene_chunk_target_bytes: 8 * 1024 * 1024,
             asset_codec: default_codec,
             scene_codec: default_codec,
+            lz4_hc: false,
             lzma_dict_bytes: 4 * 1024 * 1024,
             lzma_preset: 6,
             deflate_level: 6,
@@ -466,7 +488,7 @@ fn compress_chunk(
     }
     let compressed = match requested {
         ChunkCodec::Raw => return Ok((ChunkCodec::Raw, raw.to_vec())),
-        ChunkCodec::Lz4 => lz4_flex::block::compress(raw),
+        ChunkCodec::Lz4 => compress_lz4_chunk(raw, config.lz4_hc),
         ChunkCodec::Deflate => deflate_compress(raw, config.deflate_level)?,
         ChunkCodec::Lzma1 => {
             compress_lzma_with_dict(raw, config.lzma_dict_bytes, config.lzma_preset)?
@@ -659,6 +681,31 @@ impl ChunkLruCache {
         self.total_bytes = 0;
         freed
     }
+
+    fn trim_to(&mut self, max_chunks: usize, max_bytes: usize) -> usize {
+        let before = self.total_bytes;
+        while !self.order.is_empty()
+            && (self.chunks.len() > max_chunks || self.total_bytes > max_bytes)
+        {
+            if let Some(evict) = self.order.pop_front()
+                && let Some(old) = self.chunks.remove(&evict)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        before.saturating_sub(self.total_bytes)
+    }
+}
+
+/// Cumulative zero-overhead telemetry counters collected by [`UdocPackReader`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UdocPackCounters {
+    pub reads: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub uncached_range_reads: u64,
+    pub decompress_us: u64,
+    pub bytes_decompressed: u64,
 }
 
 /// Random-access reader for `UDP1` `.udocpack` archives with a bounded LRU chunk cache.
@@ -667,6 +714,12 @@ pub struct UdocPackReader {
     chunks: Vec<ChunkMeta>,
     entries: FxHashMap<String, EntryMeta>,
     cache: Mutex<ChunkLruCache>,
+    reads: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    uncached_range_reads: AtomicU64,
+    decompress_us: AtomicU64,
+    bytes_decompressed: AtomicU64,
 }
 
 impl UdocPackReader {
@@ -861,6 +914,12 @@ impl UdocPackReader {
             chunks,
             entries,
             cache: Mutex::new(ChunkLruCache::new(max_chunks, max_bytes)),
+            reads: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            uncached_range_reads: AtomicU64::new(0),
+            decompress_us: AtomicU64::new(0),
+            bytes_decompressed: AtomicU64::new(0),
         })
     }
 
@@ -876,11 +935,28 @@ impl UdocPackReader {
         self.chunks.len()
     }
 
+    pub fn chunk_codec(&self, chunk_index: usize) -> Option<ChunkCodec> {
+        self.chunks.get(chunk_index).map(|chunk| chunk.codec)
+    }
+
+    /// Returns a lock-free snapshot of cumulative read, cache, and decompression telemetry.
+    pub fn counters(&self) -> UdocPackCounters {
+        UdocPackCounters {
+            reads: self.reads.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            uncached_range_reads: self.uncached_range_reads.load(Ordering::Relaxed),
+            decompress_us: self.decompress_us.load(Ordering::Relaxed),
+            bytes_decompressed: self.bytes_decompressed.load(Ordering::Relaxed),
+        }
+    }
+
     /// Reads and returns the raw `UYB3`/`UYB2` bytes for `pack_path`, or `Ok(None)` if not present.
     pub fn read_entry(&self, pack_path: &str) -> Result<Option<Vec<u8>>> {
         let Some(&entry) = self.entries.get(pack_path) else {
             return Ok(None);
         };
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let chunk = self.chunks[entry.chunk_index as usize];
         let start = entry.offset_in_chunk as usize;
         let len = entry.uncompressed_len as usize;
@@ -894,10 +970,12 @@ impl UdocPackReader {
         let uncached_chunk = chunk.entry_count <= 1
             || (chunk.uncompressed_len as usize) > MAX_SINGLE_CACHED_CHUNK_BYTES;
         if uncached_chunk {
+            self.uncached_range_reads.fetch_add(1, Ordering::Relaxed);
             let compressed = self
                 .source
                 .read_exact_at(chunk.offset, chunk.compressed_len as usize)?;
-            let payload = if chunk.codec == ChunkCodec::Lzma1 {
+            let t0 = Instant::now();
+            let (payload, decompressed_bytes) = if chunk.codec == ChunkCodec::Lzma1 {
                 let mut dst = vec![0u8; len];
                 let mut cursor = std::io::Cursor::new(compressed.as_slice());
                 decompress_lzma_range(
@@ -907,16 +985,22 @@ impl UdocPackReader {
                     &mut dst,
                 )
                 .context("streaming UDP1 LZMA1 entry slice")?;
-                dst
+                (dst, end as u64)
             } else {
                 let mut decoded =
                     decompress_chunk(&compressed, chunk.codec, chunk.uncompressed_len as usize)?;
-                if start == 0 && end == decoded.len() {
+                let n = decoded.len() as u64;
+                let out = if start == 0 && end == decoded.len() {
                     decoded
                 } else {
                     decoded.drain(start..end).collect()
-                }
+                };
+                (out, n)
             };
+            self.decompress_us
+                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.bytes_decompressed
+                .fetch_add(decompressed_bytes, Ordering::Relaxed);
             if !udoc::is_raw_uyb(&payload) {
                 bail!("UDP1 entry {pack_path} is not valid UYB3/UYB2");
             }
@@ -929,6 +1013,7 @@ impl UdocPackReader {
             .unwrap_or_else(|e| e.into_inner())
             .get(entry.chunk_index)
         {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
             let slice = &hit[start..end];
             if !udoc::is_raw_uyb(slice) {
                 bail!("UDP1 cached entry {pack_path} is not valid UYB3/UYB2");
@@ -936,11 +1021,17 @@ impl UdocPackReader {
             return Ok(Some(slice.to_vec()));
         }
 
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
         let compressed = self
             .source
             .read_exact_at(chunk.offset, chunk.compressed_len as usize)?;
+        let t0 = Instant::now();
         let decoded: Arc<[u8]> =
             decompress_chunk(&compressed, chunk.codec, chunk.uncompressed_len as usize)?.into();
+        self.decompress_us
+            .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.bytes_decompressed
+            .fetch_add(decoded.len() as u64, Ordering::Relaxed);
         let slice = &decoded[start..end];
         if !udoc::is_raw_uyb(slice) {
             bail!("UDP1 entry {pack_path} is not valid UYB3/UYB2");
@@ -953,10 +1044,20 @@ impl UdocPackReader {
         Ok(Some(result))
     }
 
-    /// Evicts all cached decompressed chunks (e.g., during scene unload / `trim_native_caches`)
+    /// Evicts all cached decompressed chunks (e.g., during Android `LowMemory` / `TrimMemory`)
     /// and returns the number of bytes freed.
     pub fn clear_cache(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear()
+    }
+
+    /// Trims the LRU cache down to at most `max_chunks` chunks and `max_bytes` bytes without
+    /// altering the steady-state cache limits (e.g., during routine `UnloadUnusedAssets` between
+    /// scenes so hot prefab/material chunks stay warm). Returns the number of bytes freed.
+    pub fn trim_cache_to(&self, max_chunks: usize, max_bytes: usize) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim_to(max_chunks, max_bytes)
     }
 
     /// Returns the total uncompressed bytes currently pinned in the chunk LRU cache.
@@ -1166,5 +1267,103 @@ mod tests {
                 Some(raw.as_slice())
             );
         }
+    }
+
+    #[test]
+    fn mobile_lz4_hc_config_caches_scene_and_asset_chunks_with_zero_uncached_rereads_and_telemetry()
+    {
+        let cfg = UdocPackConfig::mobile();
+        assert_eq!(cfg.asset_codec, ChunkCodec::Lz4);
+        assert_eq!(cfg.scene_codec, ChunkCodec::Lz4);
+        assert!(cfg.lz4_hc);
+        assert_eq!(cfg.asset_chunk_target_bytes, 256 * 1024);
+        assert_eq!(cfg.scene_chunk_target_bytes, 512 * 1024);
+        assert_eq!(DEFAULT_MAX_CACHED_CHUNKS, 16);
+        assert_eq!(DEFAULT_MAX_CACHED_BYTES, 8 * 1024 * 1024);
+
+        let mut builder = UdocPackBuilder::new(cfg);
+        let mut asset_entries = Vec::new();
+        let mut scene_entries = Vec::new();
+
+        // Build 6 multi-entry asset chunks (~200 KiB each across 4 entries -> 24 entries)
+        // and 4 multi-entry scene chunks (~400 KiB each across 2 entries -> 8 entries):
+        // 10 total multi-entry chunks, which would thrash a 4-chunk LRU but fit completely
+        // inside the 16-chunk / 8 MiB mobile LRU.
+        for i in 0..24 {
+            let path = format!("assets/prefabs/Stage{i:02}.prefab.udoc");
+            let raw = fake_uyb3_doc(i, 900); // ~52 KiB each -> 4 entries per ~210 KiB chunk
+            builder.add_entry(path.clone(), raw.clone()).unwrap();
+            asset_entries.push((path, raw));
+        }
+        for i in 0..8 {
+            let path = format!("scenes/Level{i:02}.unity.udoc");
+            let raw = fake_uyb3_doc(100 + i, 3400); // ~197 KiB each -> 2 entries per ~394 KiB chunk
+            builder.add_entry(path.clone(), raw.clone()).unwrap();
+            scene_entries.push((path, raw));
+        }
+
+        let (archive, stats) = builder.finish_bytes().unwrap();
+        assert_eq!(stats.entry_count, 32);
+        assert!(
+            stats.chunk_count >= 10 && stats.chunk_count <= 14,
+            "expected ~10-14 mobile chunks (256 KiB assets / 512 KiB scenes), got {}",
+            stats.chunk_count
+        );
+        assert!(
+            stats.total_archive_bytes * 4 < stats.total_uncompressed_bytes,
+            "expected compact LZ4-HC compression: {} vs {}",
+            stats.total_archive_bytes,
+            stats.total_uncompressed_bytes
+        );
+
+        let reader = UdocPackReader::from_bytes(archive).unwrap();
+        assert_eq!(reader.counters(), UdocPackCounters::default());
+
+        // First pass across all 32 entries: each chunk decompresses once (cache_misses == chunk_count),
+        // subsequent entries in each chunk hit LRU, and 0 uncached range reads occur!
+        for (path, raw) in asset_entries.iter().chain(scene_entries.iter()) {
+            assert_eq!(
+                reader.read_entry(path).unwrap().as_deref(),
+                Some(raw.as_slice())
+            );
+        }
+        let pass1 = reader.counters();
+        assert_eq!(pass1.reads, 32);
+        assert_eq!(
+            pass1.uncached_range_reads, 0,
+            "all multi-entry 256 KiB asset & 512 KiB scene chunks must enter LRU"
+        );
+        assert_eq!(pass1.cache_misses as usize, stats.chunk_count);
+        assert_eq!(pass1.cache_hits, 32 - pass1.cache_misses);
+        assert_eq!(pass1.bytes_decompressed, stats.total_uncompressed_bytes);
+        assert!(reader.cached_bytes() > 0 && reader.cached_bytes() <= DEFAULT_MAX_CACHED_BYTES);
+
+        // Second pass across all 32 entries across all chunks: 100% cache hits (0 new misses!).
+        for (path, raw) in asset_entries.iter().chain(scene_entries.iter()) {
+            assert_eq!(
+                reader.read_entry(path).unwrap().as_deref(),
+                Some(raw.as_slice())
+            );
+        }
+        let pass2 = reader.counters();
+        assert_eq!(pass2.reads, 64);
+        assert_eq!(pass2.cache_misses, pass1.cache_misses);
+        assert_eq!(pass2.cache_hits, pass1.cache_hits + 32);
+        assert_eq!(pass2.uncached_range_reads, 0);
+        assert_eq!(pass2.bytes_decompressed, pass1.bytes_decompressed);
+
+        // `trim_cache_to(4, 2 MiB)` keeps a warm 4-chunk cap without clearing hot entries.
+        let freed = reader.trim_cache_to(4, 2 * 1024 * 1024);
+        assert!(freed > 0);
+        assert!(reader.cached_bytes() > 0 && reader.cached_bytes() <= 2 * 1024 * 1024);
+        // Most recently accessed scene entry stays warm after trim.
+        let last_scene = &scene_entries[scene_entries.len() - 1];
+        assert_eq!(
+            reader.read_entry(&last_scene.0).unwrap().as_deref(),
+            Some(last_scene.1.as_slice())
+        );
+        let after_trim = reader.counters();
+        assert_eq!(after_trim.cache_misses, pass2.cache_misses);
+        assert_eq!(after_trim.cache_hits, pass2.cache_hits + 1);
     }
 }

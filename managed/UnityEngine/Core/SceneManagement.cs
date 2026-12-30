@@ -617,6 +617,7 @@ namespace UnityEngine.SceneManagement
         {
             long stageLoadStart = StageProfile.BeginTimestamp();
             var stageCountersBefore = stageLoadStart != 0L ? StageProfile.SnapshotCounters(syncWatermark: false) : default;
+            var stageSubphasesBefore = stageLoadStart != 0L ? StageProfile.SnapshotSceneSubphases() : default;
             var op = new AsyncOperation();
             List<YDocument> documents = null;
             ulong prefetchGen = 0;
@@ -649,7 +650,9 @@ namespace UnityEngine.SceneManagement
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
                 if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch) return;
+                long tPrefetch = StageProfile.BeginTimestamp();
                 var result = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey, packAtlases: packAtlases);
+                if (tPrefetch != 0L) StageProfile.AddScenePrefetchTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrefetch);
                 System.Threading.Volatile.Write(ref preloadGuids, result.Guids);
                 System.Threading.Volatile.Write(ref warmPrefabs, result.WarmPrefabs);
                 System.Threading.Volatile.Write(ref prefetchGen, result.Generation);
@@ -662,7 +665,9 @@ namespace UnityEngine.SceneManagement
                 if (async && (result.WarmPrefabs == null || result.WarmPrefabs.Length == 0))
                 {
                     System.Threading.Volatile.Write(ref triedOffMainDocs, true);
+                    long tOffMain = StageProfile.BeginTimestamp();
                     var decoded = Unbound.Runtime.Native.TryLoadDocumentsOffMain(prefetchKey);
+                    if (tOffMain != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tOffMain);
                     if (decoded != null && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
                         System.Threading.Volatile.Write(ref prefetchedDocuments, decoded);
                 }
@@ -795,7 +800,7 @@ namespace UnityEngine.SceneManagement
                     s_Requested.Remove(data);
                     CleanupPrefetch();
                     if (stageLoadStart != 0L)
-                        StageProfile.EmitSceneLoad(data.Name, parameters.loadSceneMode, async, StageProfile.ElapsedMsSince(stageLoadStart), stageCountersBefore);
+                        StageProfile.EmitSceneLoad(data.Name, parameters.loadSceneMode, async, StageProfile.ElapsedMsSince(stageLoadStart), stageCountersBefore, stageSubphasesBefore);
                 }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {

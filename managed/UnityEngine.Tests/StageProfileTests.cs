@@ -67,8 +67,8 @@ namespace Unbound.Tests
                 {
                     callIndex++;
                     if (callIndex == 1)
-                        return "enabled=1 t_ms=100.25 pso_count=10 pso_us=50000 tex_count=4 tex_us=20000 mesh_count=2 mesh_us=5000";
-                    return "enabled=1 t_ms=245.75 pso_count=15 pso_us=87500 tex_count=7 tex_us=35250 mesh_count=3 mesh_us=8000";
+                        return "enabled=1 t_ms=100.25 pso_count=10 pso_us=50000 tex_count=4 tex_us=20000 mesh_count=2 mesh_us=5000 udoc_reads=10 udoc_hits=8 udoc_misses=2 udoc_uncached=0 udoc_decompress_us=1200 udoc_bytes=524288";
+                    return "enabled=1 t_ms=245.75 pso_count=15 pso_us=87500 tex_count=7 tex_us=35250 mesh_count=3 mesh_us=8000 udoc_reads=16 udoc_hits=12 udoc_misses=4 udoc_uncached=0 udoc_decompress_us=3700 udoc_bytes=1048576";
                 }
                 return null;
             };
@@ -91,7 +91,7 @@ namespace Unbound.Tests
 
             Assert.Single(lines);
             Assert.Equal(
-                "[UNBOUND_STAGE] phase=scene_load t_ms=245.75 dur_ms=145.50 scene=Game_Arena mode=Additive async=1 pso_delta_count=5 pso_delta_ms=37.50 tex_delta_ms=15.25 pso_total_count=15 pso_total_ms=87.50 tex_total_ms=35.25 mesh_total_ms=8.00",
+                "[UNBOUND_STAGE] phase=scene_load t_ms=245.75 dur_ms=145.50 scene=Game_Arena mode=Additive async=1 pso_delta_count=5 pso_delta_ms=37.50 tex_delta_ms=15.25 pso_total_count=15 pso_total_ms=87.50 tex_total_ms=35.25 mesh_total_ms=8.00 prefetch_ms=0.00 read_docs_ms=0.00 ybin_decode_ms=0.00 graph_build_ms=0.00 activate_ms=0.00 udoc_decompress_ms=2.50 udoc_misses=2 udoc_bytes=524288",
                 lines[0]);
             Assert.Equal(2, rpcRequests.Count);
             Assert.Equal(("stage-profile-counters", ""), rpcRequests[0]);
@@ -206,6 +206,45 @@ namespace Unbound.Tests
             Assert.Equal("Main_Menu_01", StageProfile.SanitizeToken("Main Menu\t01"));
             Assert.Equal("shared_assets.bundle", StageProfile.BundleBasename("https://cdn.example.test/v1/shared assets.bundle?sig=abc"));
             Assert.Equal("unknown", StageProfile.BundleBasename(null));
+        }
+
+        [Fact]
+        public void PrefabHydrateAndInstantiateEmitOnlyWhenEnabledAndAtLeastOneMs()
+        {
+            var lines = new List<string>();
+            var prevOverride = Native.CallOverride;
+            Native.CallOverride = (method, req) =>
+                method == "stage-profile-counters"
+                    ? "enabled=1 t_ms=600.00 pso_count=0 pso_us=0 tex_count=0 tex_us=0 mesh_count=0 mesh_us=0"
+                    : null;
+            try
+            {
+                using (StageProfile.OverrideForTests(enabled: false, lines.Add))
+                {
+                    StageProfile.EmitPrefabHydrate("Assets/Prefabs/Stage.prefab", 12.5);
+                    StageProfile.EmitInstantiate("StageRoot", 8.25);
+                }
+                Assert.Empty(lines);
+
+                using (StageProfile.OverrideForTests(enabled: true, lines.Add))
+                {
+                    // Sub-1ms events are suppressed to avoid log noise.
+                    StageProfile.EmitPrefabHydrate("Assets/Prefabs/Tiny.prefab", 0.4);
+                    StageProfile.EmitInstantiate("TinyObj", 0.99);
+                    Assert.Empty(lines);
+
+                    StageProfile.EmitPrefabHydrate("Assets/Prefabs/Stage 01.prefab", 4.5);
+                    StageProfile.EmitInstantiate("Stage Root", 2.75);
+                }
+            }
+            finally
+            {
+                Native.CallOverride = prevOverride;
+            }
+
+            Assert.Equal(2, lines.Count);
+            Assert.Equal("[UNBOUND_STAGE] phase=prefab_hydrate t_ms=600.00 dur_ms=4.50 prefab=Stage_01.prefab", lines[0]);
+            Assert.Equal("[UNBOUND_STAGE] phase=instantiate t_ms=600.00 dur_ms=2.75 name=Stage_Root", lines[1]);
         }
     }
 }

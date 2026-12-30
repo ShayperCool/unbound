@@ -22,6 +22,78 @@ namespace Unbound.Runtime
         static bool s_Enabled = s_DefaultEnabled;
         static Action<string> s_TestSink;
 
+        // Monotonic atomic sub-phase tick accumulators for scene_load breakdown (only updated
+        // when s_Enabled is true; thread-safe for background prefetch / off-main decode).
+        static long s_TotalScenePrefetchTicks;
+        static long s_TotalSceneReadDocsTicks;
+        static long s_TotalYBinDecodeTicks;
+        static long s_TotalSceneGraphBuildTicks;
+        static long s_TotalSceneActivateTicks;
+
+        internal readonly struct SceneSubphaseSnapshot
+        {
+            internal readonly long PrefetchTicks;
+            internal readonly long ReadDocsTicks;
+            internal readonly long YBinDecodeTicks;
+            internal readonly long GraphBuildTicks;
+            internal readonly long ActivateTicks;
+
+            internal SceneSubphaseSnapshot(
+                long prefetchTicks,
+                long readDocsTicks,
+                long ybinDecodeTicks,
+                long graphBuildTicks,
+                long activateTicks)
+            {
+                PrefetchTicks = prefetchTicks;
+                ReadDocsTicks = readDocsTicks;
+                YBinDecodeTicks = ybinDecodeTicks;
+                GraphBuildTicks = graphBuildTicks;
+                ActivateTicks = activateTicks;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddScenePrefetchTicks(long ticks)
+        {
+            if (ticks > 0) System.Threading.Interlocked.Add(ref s_TotalScenePrefetchTicks, ticks);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddSceneReadDocsTicks(long ticks)
+        {
+            if (ticks > 0) System.Threading.Interlocked.Add(ref s_TotalSceneReadDocsTicks, ticks);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddYBinDecodeTicks(long ticks)
+        {
+            if (ticks > 0) System.Threading.Interlocked.Add(ref s_TotalYBinDecodeTicks, ticks);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddSceneGraphBuildTicks(long ticks)
+        {
+            if (ticks > 0) System.Threading.Interlocked.Add(ref s_TotalSceneGraphBuildTicks, ticks);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void AddSceneActivateTicks(long ticks)
+        {
+            if (ticks > 0) System.Threading.Interlocked.Add(ref s_TotalSceneActivateTicks, ticks);
+        }
+
+        internal static SceneSubphaseSnapshot SnapshotSceneSubphases()
+        {
+            if (!s_Enabled) return default;
+            return new SceneSubphaseSnapshot(
+                System.Threading.Volatile.Read(ref s_TotalScenePrefetchTicks),
+                System.Threading.Volatile.Read(ref s_TotalSceneReadDocsTicks),
+                System.Threading.Volatile.Read(ref s_TotalYBinDecodeTicks),
+                System.Threading.Volatile.Read(ref s_TotalSceneGraphBuildTicks),
+                System.Threading.Volatile.Read(ref s_TotalSceneActivateTicks));
+        }
+
         // Per-window frame breakdown accumulators (only updated when s_Enabled is true).
         static int s_FrameWindowCount;
         static long s_WindowTickTicks;
@@ -284,6 +356,12 @@ namespace Unbound.Runtime
             internal readonly ulong TexUs;
             internal readonly ulong MeshCount;
             internal readonly ulong MeshUs;
+            internal readonly ulong UdocReads;
+            internal readonly ulong UdocHits;
+            internal readonly ulong UdocMisses;
+            internal readonly ulong UdocUncached;
+            internal readonly ulong UdocDecompressUs;
+            internal readonly ulong UdocBytes;
             internal readonly double NativeTimeMs;
             internal readonly bool HasNativeTime;
 
@@ -295,7 +373,13 @@ namespace Unbound.Runtime
                 ulong meshCount,
                 ulong meshUs,
                 double nativeTimeMs,
-                bool hasNativeTime)
+                bool hasNativeTime,
+                ulong udocReads = 0,
+                ulong udocHits = 0,
+                ulong udocMisses = 0,
+                ulong udocUncached = 0,
+                ulong udocDecompressUs = 0,
+                ulong udocBytes = 0)
             {
                 PsoCount = psoCount;
                 PsoUs = psoUs;
@@ -303,6 +387,12 @@ namespace Unbound.Runtime
                 TexUs = texUs;
                 MeshCount = meshCount;
                 MeshUs = meshUs;
+                UdocReads = udocReads;
+                UdocHits = udocHits;
+                UdocMisses = udocMisses;
+                UdocUncached = udocUncached;
+                UdocDecompressUs = udocDecompressUs;
+                UdocBytes = udocBytes;
                 NativeTimeMs = nativeTimeMs;
                 HasNativeTime = hasNativeTime;
             }
@@ -345,6 +435,7 @@ namespace Unbound.Runtime
         internal static CounterSnapshot ParseCounters(string text)
         {
             ulong psoCount = 0, psoUs = 0, texCount = 0, texUs = 0, meshCount = 0, meshUs = 0;
+            ulong udocReads = 0, udocHits = 0, udocMisses = 0, udocUncached = 0, udocDecompressUs = 0, udocBytes = 0;
             double nativeTimeMs = 0.0;
             bool hasNativeTime = false;
             if (string.IsNullOrEmpty(text)) return default;
@@ -368,13 +459,22 @@ namespace Unbound.Runtime
                 else if (key.SequenceEqual("tex_us")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out texUs);
                 else if (key.SequenceEqual("mesh_count")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out meshCount);
                 else if (key.SequenceEqual("mesh_us")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out meshUs);
+                else if (key.SequenceEqual("udoc_reads")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocReads);
+                else if (key.SequenceEqual("udoc_hits")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocHits);
+                else if (key.SequenceEqual("udoc_misses")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocMisses);
+                else if (key.SequenceEqual("udoc_uncached")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocUncached);
+                else if (key.SequenceEqual("udoc_decompress_us")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocDecompressUs);
+                else if (key.SequenceEqual("udoc_bytes")) ulong.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out udocBytes);
                 else if (key.SequenceEqual("t_ms") && double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedTime))
                 {
                     nativeTimeMs = parsedTime;
                     hasNativeTime = true;
                 }
             }
-            return new CounterSnapshot(psoCount, psoUs, texCount, texUs, meshCount, meshUs, nativeTimeMs, hasNativeTime);
+            return new CounterSnapshot(
+                psoCount, psoUs, texCount, texUs, meshCount, meshUs,
+                nativeTimeMs, hasNativeTime,
+                udocReads, udocHits, udocMisses, udocUncached, udocDecompressUs, udocBytes);
         }
 
         internal static string SanitizeToken(string value)
@@ -441,15 +541,54 @@ namespace Unbound.Runtime
             CounterSnapshot before)
         {
             if (!s_Enabled) return;
+            EmitSceneLoad(sceneName, mode, async, durMs, before, SnapshotSceneSubphases());
+        }
+
+        internal static void EmitSceneLoad(
+            string sceneName,
+            UnityEngine.SceneManagement.LoadSceneMode mode,
+            bool async,
+            double durMs,
+            CounterSnapshot before,
+            SceneSubphaseSnapshot subBefore)
+        {
+            if (!s_Enabled) return;
             var after = SnapshotCounters(syncWatermark: false);
+            var subAfter = SnapshotSceneSubphases();
             double tMs = after.HasNativeTime ? after.NativeTimeMs : LocalElapsedMs();
             ulong psoDeltaCount = after.PsoCount >= before.PsoCount ? after.PsoCount - before.PsoCount : 0UL;
             ulong psoDeltaUs = after.PsoUs >= before.PsoUs ? after.PsoUs - before.PsoUs : 0UL;
             ulong texDeltaUs = after.TexUs >= before.TexUs ? after.TexUs - before.TexUs : 0UL;
+            ulong udocDecompressDeltaUs = after.UdocDecompressUs >= before.UdocDecompressUs ? after.UdocDecompressUs - before.UdocDecompressUs : 0UL;
+            ulong udocMissesDelta = after.UdocMisses >= before.UdocMisses ? after.UdocMisses - before.UdocMisses : 0UL;
+            ulong udocBytesDelta = after.UdocBytes >= before.UdocBytes ? after.UdocBytes - before.UdocBytes : 0UL;
+            double prefetchMs = Math.Max(0L, subAfter.PrefetchTicks - subBefore.PrefetchTicks) * s_TicksToMs;
+            double readDocsMs = Math.Max(0L, subAfter.ReadDocsTicks - subBefore.ReadDocsTicks) * s_TicksToMs;
+            double ybinDecodeMs = Math.Max(0L, subAfter.YBinDecodeTicks - subBefore.YBinDecodeTicks) * s_TicksToMs;
+            double graphBuildMs = Math.Max(0L, subAfter.GraphBuildTicks - subBefore.GraphBuildTicks) * s_TicksToMs;
+            double activateMs = Math.Max(0L, subAfter.ActivateTicks - subBefore.ActivateTicks) * s_TicksToMs;
             string extra = string.Create(
                 CultureInfo.InvariantCulture,
-                $"scene={SanitizeToken(sceneName)} mode={mode} async={(async ? 1 : 0)} pso_delta_count={psoDeltaCount} pso_delta_ms={psoDeltaUs / 1000.0:F2} tex_delta_ms={texDeltaUs / 1000.0:F2} pso_total_count={after.PsoCount} pso_total_ms={after.PsoUs / 1000.0:F2} tex_total_ms={after.TexUs / 1000.0:F2} mesh_total_ms={after.MeshUs / 1000.0:F2}");
+                $"scene={SanitizeToken(sceneName)} mode={mode} async={(async ? 1 : 0)} pso_delta_count={psoDeltaCount} pso_delta_ms={psoDeltaUs / 1000.0:F2} tex_delta_ms={texDeltaUs / 1000.0:F2} pso_total_count={after.PsoCount} pso_total_ms={after.PsoUs / 1000.0:F2} tex_total_ms={after.TexUs / 1000.0:F2} mesh_total_ms={after.MeshUs / 1000.0:F2} prefetch_ms={prefetchMs:F2} read_docs_ms={readDocsMs:F2} ybin_decode_ms={ybinDecodeMs:F2} graph_build_ms={graphBuildMs:F2} activate_ms={activateMs:F2} udoc_decompress_ms={udocDecompressDeltaUs / 1000.0:F2} udoc_misses={udocMissesDelta} udoc_bytes={udocBytesDelta}");
             EmitLine("scene_load", tMs, durMs, extra);
+        }
+
+        internal static void EmitPrefabHydrate(string prefabPath, double durMs)
+        {
+            if (!s_Enabled || durMs < 1.0) return;
+            var snap = SnapshotCounters(syncWatermark: false);
+            double tMs = snap.HasNativeTime ? snap.NativeTimeMs : LocalElapsedMs();
+            string extra = $"prefab={BundleBasename(prefabPath)}";
+            EmitLine("prefab_hydrate", tMs, durMs, extra);
+        }
+
+        internal static void EmitInstantiate(string name, double durMs)
+        {
+            if (!s_Enabled || durMs < 1.0) return;
+            var snap = SnapshotCounters(syncWatermark: false);
+            double tMs = snap.HasNativeTime ? snap.NativeTimeMs : LocalElapsedMs();
+            string extra = $"name={SanitizeToken(name)}";
+            EmitLine("instantiate", tMs, durMs, extra);
         }
 
         internal static void EmitAssetBundleLoad(string bundlePathOrName, bool async, double durMs)

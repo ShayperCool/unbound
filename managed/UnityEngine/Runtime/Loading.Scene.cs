@@ -28,10 +28,14 @@ namespace Unbound.Runtime
 
         internal static List<YDocument> ReadDocuments(SceneData scene)
         {
+            long tRead = StageProfile.BeginTimestamp();
             string key = scene.LoadKey ?? scene.Path;
             var reader = DocumentReader;
             if (BundleSceneDocumentCache.TryGet(key, reader, out var cached))
+            {
+                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tRead);
                 return cached;
+            }
             try
             {
                 var docs = reader(key);
@@ -43,6 +47,10 @@ namespace Unbound.Runtime
             {
                 Debug.LogError($"Unbound: could not load scene {scene.Path}: {e.Message}" + ClassCoverage.DoctorHint);
                 return null;
+            }
+            finally
+            {
+                if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tRead);
             }
         }
 
@@ -57,6 +65,7 @@ namespace Unbound.Runtime
             bool? firstOverride = null,
             bool capturePrefabBaselines = true)
         {
+            long tBuild = StageProfile.BeginTimestamp();
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
             scene.File = file;
             foreach (var doc in documents)
@@ -71,6 +80,7 @@ namespace Unbound.Runtime
             {
                 EditorHooks.Current.CaptureScenePrefabBaselines(scene);
             }
+            if (tBuild != 0L) StageProfile.AddSceneGraphBuildTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tBuild);
             return file;
         }
 
@@ -131,8 +141,10 @@ namespace Unbound.Runtime
             string key = scene.LoadKey ?? scene.Path;
             if (CanNativePrefetchKey(key))
             {
+                long tPrefetch = StageProfile.BeginTimestamp();
                 if (!TryTakeBootScenePrefetch(key, out prefetchGen))
                     prefetchGen = Native.PrefetchSceneAssets(key, packAtlases: Application.isPlaying).Generation;
+                if (tPrefetch != 0L) StageProfile.AddScenePrefetchTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrefetch);
             }
             AssetDatabaseRuntime.EnterPrefetchScope();
             bool inScope = true;
@@ -266,18 +278,26 @@ namespace Unbound.Runtime
         /// tests/projects/editorcallbacks).</summary>
         internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null)
         {
-            if (beforeAwake != null)
+            long tActivate = StageProfile.BeginTimestamp();
+            try
             {
-                foreach (var root in roots) root.m_AwaitingSceneAwake = true;
-                try { beforeAwake(); }
-                finally { foreach (var root in roots) root.m_AwaitingSceneAwake = false; }
+                if (beforeAwake != null)
+                {
+                    foreach (var root in roots) root.m_AwaitingSceneAwake = true;
+                    try { beforeAwake(); }
+                    finally { foreach (var root in roots) root.m_AwaitingSceneAwake = false; }
+                }
+                var active = new List<Component>(roots.Count * 2);
+                for (int i = 0; i < roots.Count; i++) CollectActive(roots[i].m_Transform, active);
+                // Measured for Play-mode loads, whose prefab instances are copies (CreationOrder); an
+                // Edit-mode open keeps its instances linked, with ids after the file's own, and keeps
+                // the hierarchy order (unmeasured).
+                Lifecycle.Activate(active, Application.IsPlayingRuntime ? Lifecycle.ScriptOrder.InstanceIdAscending : Lifecycle.ScriptOrder.Listed);
             }
-            var active = new List<Component>(roots.Count * 2);
-            for (int i = 0; i < roots.Count; i++) CollectActive(roots[i].m_Transform, active);
-            // Measured for Play-mode loads, whose prefab instances are copies (CreationOrder); an
-            // Edit-mode open keeps its instances linked, with ids after the file's own, and keeps
-            // the hierarchy order (unmeasured).
-            Lifecycle.Activate(active, Application.IsPlayingRuntime ? Lifecycle.ScriptOrder.InstanceIdAscending : Lifecycle.ScriptOrder.Listed);
+            finally
+            {
+                if (tActivate != 0L) StageProfile.AddSceneActivateTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tActivate);
+            }
         }
 
         static void CollectActive(Transform t, List<Component> into)

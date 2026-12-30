@@ -478,7 +478,10 @@ namespace Unbound.Runtime
                     var error = buffer.Length == 0 ? "unknown error" : Encoding.UTF8.GetString(buffer.Data, (int)buffer.Length);
                     throw new InvalidOperationException($"loading {pathOrGuid}: {error}");
                 }
-                return YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                long tDecode = StageProfile.BeginTimestamp();
+                var decoded = YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                if (tDecode != 0L) StageProfile.AddYBinDecodeTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tDecode);
+                return decoded;
             }
             finally
             {
@@ -545,7 +548,10 @@ namespace Unbound.Runtime
                 try
                 {
                     if (status != 0 || buffer.Length == 0 || buffer.Data == null) return null;
-                    return YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                    long tDecode = StageProfile.BeginTimestamp();
+                    var decoded = YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                    if (tDecode != 0L) StageProfile.AddYBinDecodeTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tDecode);
+                    return decoded;
                 }
                 finally
                 {
