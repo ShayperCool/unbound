@@ -26,6 +26,19 @@ namespace UnityEngine.U2D
         internal static void Register(SpriteAtlas spriteAtlas)
         {
             SpriteAtlasPacking.Register(spriteAtlas);
+            if (spriteAtlas != null && spriteAtlas.m_RegisteredOnLoad)
+            {
+                spriteAtlas.m_RegisteredOnLoad = false;
+                return;
+            }
+            atlasRegistered?.Invoke(spriteAtlas);
+        }
+
+        internal static void RegisterFromLoad(SpriteAtlas spriteAtlas)
+        {
+            if (spriteAtlas == null) return;
+            SpriteAtlasPacking.Register(spriteAtlas);
+            spriteAtlas.m_RegisteredOnLoad = true;
             atlasRegistered?.Invoke(spriteAtlas);
         }
     }

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine.U2D;
 using Xunit;
 
@@ -367,6 +369,247 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(otherSprite);
                 Object.DestroyImmediate(atlas);
                 Object.DestroyImmediate(page);
+            }
+        }
+
+        [Fact]
+        public void LateBoundSerializedSpriteAtlas_RebuildsTilemapAndSlicedSprite_RetainsSharedTag_AndFiresSingleRegistration()
+        {
+            using var scope = SpriteAtlasPacking.ScopeForTests();
+            var pageA = new Texture2D(64, 32, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            var pageB = new Texture2D(64, 32, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            var resolver = new DictResolver();
+            resolver.Add(100, pageA);
+            resolver.Add(101, pageB);
+
+            string vertHex =
+                "00000000" + "00000000" + "00000000" +
+                "0000803f" + "00000000" + "00000000" +
+                "00000000" + "0000803f" + "00000000" +
+                "0000803f" + "0000803f" + "00000000" +
+                new string('0', 64);
+            string emptyChannel =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 0\n";
+            string uv0Channel =
+                "      - stream: 1\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 2\n";
+            string channelsYaml =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 3\n" +
+                string.Concat(System.Linq.Enumerable.Repeat(emptyChannel, 3)) +
+                uv0Channel +
+                string.Concat(System.Linq.Enumerable.Repeat(emptyChannel, 9));
+
+            string MakeSpriteYaml(string name, long internalId, string tag) => $@"Sprite:
+  m_Name: {name}
+  m_Rect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 16
+    height: 8
+  m_Offset: {{x: 0, y: 0}}
+  m_Border: {{x: 2, y: 2, z: 2, w: 2}}
+  m_PixelsToUnits: 100
+  m_Pivot: {{x: 0.5, y: 0.5}}
+  m_Extrude: 0
+  m_IsPolygon: 0
+  m_RenderDataKey:
+    first:
+      data[0]: 173707566
+      data[1]: 287454020
+      data[2]: 305419896
+      data[3]: 4022250974
+    second: {internalId}
+  m_AtlasTags:
+  - {tag}
+  m_SpriteAtlas: {{fileID: 0}}
+  m_RD:
+    serializedVersion: 3
+    texture: {{fileID: 0}}
+    alphaTexture: {{fileID: 0}}
+    secondaryTextures: []
+    textureRect:
+      serializedVersion: 2
+      x: 0
+      y: 0
+      width: 16
+      height: 8
+    textureRectOffset: {{x: 0, y: 0}}
+    atlasRectOffset: {{x: -1, y: -1}}
+    settingsRaw: 64
+    uvTransform: {{x: 100, y: 8, z: 100, w: 4}}
+    downscaleMultiplier: 1
+    m_IndexBuffer: 000001000200020001000300
+    m_SubMeshes:
+    - serializedVersion: 2
+      firstByte: 0
+      indexCount: 6
+      topology: 0
+      baseVertex: 0
+      firstVertex: 0
+      vertexCount: 4
+    m_VertexData:
+      serializedVersion: 3
+      m_VertexCount: 4
+      m_Channels:
+{channelsYaml}      m_DataSize: 80
+      _typelessdata: {vertHex}
+";
+
+            string MakeAtlasYaml(string name, string tag, long internalId, long texId, float rx, float ry, long packedSpriteId = 0)
+            {
+                string packedBlock = packedSpriteId != 0
+                    ? $"  m_PackedSprites:\n  - {{fileID: {packedSpriteId}}}\n"
+                    : "  m_PackedSprites: []\n";
+                return $@"SpriteAtlas:
+  m_Name: {name}
+  m_Tag: {tag}
+  m_IsVariant: 0
+  m_MasterAtlas: {{fileID: 0}}
+{packedBlock}  m_PackedSpriteNamesToIndex: []
+  m_RenderDataMap:
+  - first:
+      first:
+        data[0]: 173707566
+        data[1]: 287454020
+        data[2]: 305419896
+        data[3]: 4022250974
+      second: {internalId}
+    second:
+      texture: {{fileID: {texId}}}
+      alphaTexture: {{fileID: 0}}
+      textureRect:
+        x: {rx}
+        y: {ry}
+        width: 16
+        height: 8
+      textureRectOffset: {{x: 0, y: 0}}
+      uvTransform: {{x: 100, y: {rx + 8}, z: 100, w: {ry + 4}}}
+      downscaleMultiplier: 1
+      settingsRaw: 1
+";
+            }
+
+            var spriteA = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var spriteB = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var spriteDirect = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            spriteA.hideFlags = HideFlags.HideAndDontSave;
+            spriteB.hideFlags = HideFlags.HideAndDontSave;
+            spriteDirect.hideFlags = HideFlags.HideAndDontSave;
+            resolver.Add(200, spriteDirect);
+
+            var atlasA = new SpriteAtlas { name = "SharedAtlasA", hideFlags = HideFlags.HideAndDontSave };
+            var atlasB = new SpriteAtlas { name = "SharedAtlasB", hideFlags = HideFlags.HideAndDontSave };
+            var atlasDirect = new SpriteAtlas { name = "DirectLoadAtlas", hideFlags = HideFlags.HideAndDontSave };
+
+            var gridGo = new GameObject("LateAtlasGrid");
+            gridGo.AddComponent<Grid>();
+            var tilemapGo = new GameObject("LateAtlasTilemap");
+            tilemapGo.transform.SetParent(gridGo.transform, false);
+            var tilemap = tilemapGo.AddComponent<UnityEngine.Tilemaps.Tilemap>();
+            var tilemapRenderer = tilemapGo.AddComponent<UnityEngine.Tilemaps.TilemapRenderer>();
+            var mat = new Material(Shader.Create("Probe/LateAtlasTilemap", 3000)) { hideFlags = HideFlags.HideAndDontSave };
+            tilemapRenderer.sharedMaterial = mat;
+            var tile = ScriptableObject.CreateInstance<UnityEngine.Tilemaps.Tile>();
+            tile.hideFlags = HideFlags.HideAndDontSave;
+            var slicedGo = new GameObject("LateAtlasSlicedSprite");
+            var sr = slicedGo.AddComponent<SpriteRenderer>();
+            sr.drawMode = SpriteDrawMode.Sliced;
+            sr.size = new Vector2(1f, 0.5f);
+            var eyeGo = new GameObject("LateAtlasCam");
+            eyeGo.transform.position = new Vector3(0f, 0f, -10f);
+            var cam = eyeGo.AddComponent<Camera>();
+            cam.orthographic = true;
+
+            int directRegCount = 0;
+            void OnDirectReg(SpriteAtlas a)
+            {
+                if (ReferenceEquals(a, atlasDirect)) directRegCount++;
+            }
+            void SharedTagListener(string tag, Action<SpriteAtlas> register)
+            {
+                if (tag != "SharedLateTag") return;
+                atlasA.ReadSerialized(TestYaml.DocumentBody(MakeAtlasYaml("SharedAtlasA", "SharedLateTag", 21300101, 100, 16, 8)), resolver);
+                atlasB.ReadSerialized(TestYaml.DocumentBody(MakeAtlasYaml("SharedAtlasB", "SharedLateTag", 21300102, 101, 32, 16)), resolver);
+                // Register atlasA first (matches spriteA only); spriteB must remain queued for atlasB.
+                register(atlasA);
+                Assert.Same(pageA, spriteA.texture);
+                Assert.Null(spriteB.texture);
+                register(atlasB);
+            }
+
+            SpriteAtlasManager.atlasRequested += SharedTagListener;
+            SpriteAtlasManager.atlasRegistered += OnDirectReg;
+            try
+            {
+                spriteA.ReadSerialized(TestYaml.DocumentBody(MakeSpriteYaml("SpriteA", 21300101, "SharedLateTag")), resolver);
+                spriteB.ReadSerialized(TestYaml.DocumentBody(MakeSpriteYaml("SpriteB", 21300102, "SharedLateTag")), resolver);
+                spriteDirect.ReadSerialized(TestYaml.DocumentBody(MakeSpriteYaml("SpriteDirect", 21300103, "DirectTag")), resolver);
+
+                tile.sprite = spriteA;
+                tilemap.SetTile(Vector3Int.zero, tile);
+                sr.sprite = spriteA;
+
+                // Before atlas registration: TilemapRenderer produces 0 draws, SlicedMesh caches pre-bind UVs.
+                var drawsBefore = new List<FrameBuilder.DrawItem>();
+                tilemapRenderer.CollectDraws(FrameBuilder.ContextOf(cam), drawsBefore);
+                Assert.Empty(drawsBefore);
+                var slicedBefore = sr.SlicedMesh();
+                var uvBefore = slicedBefore.uv[0];
+
+                // Dispatch late-binding for SharedLateTag: both sprites bind across the two atlases.
+                SpriteAtlasPacking.DispatchRequests();
+                Assert.Same(pageA, spriteA.texture);
+                Assert.Same(pageB, spriteB.texture);
+
+                // TilemapRenderer must detect Sprite.s_AtlasBindVersion and rebuild non-empty draws.
+                var drawsAfter = new List<FrameBuilder.DrawItem>();
+                tilemapRenderer.CollectDraws(FrameBuilder.ContextOf(cam), drawsAfter);
+                Assert.Single(drawsAfter);
+                Assert.Equal(TextureHandles.Of(pageA), drawsAfter[0].MainTexture);
+                Assert.True(tilemapRenderer.BatchMesh(0).vertexCount >= 4);
+
+                // SpriteRenderer.SlicedMesh must detect m_AtlasBindVersion and update UVs to atlas rect (16/64=0.25, 8/32=0.25).
+                var slicedAfter = sr.SlicedMesh();
+                var uvAfter = slicedAfter.uv[0];
+                Assert.NotEqual(uvBefore, uvAfter);
+                Assert.Equal(0.25f, uvAfter.x, 3);
+                Assert.Equal(0.25f, uvAfter.y, 3);
+
+                // Direct bundle load with m_PackedSprites fires atlasRegistered once, and a follow-up Register does not double-fire.
+                atlasDirect.ReadSerialized(
+                    TestYaml.DocumentBody(MakeAtlasYaml("DirectLoadAtlas", "DirectTag", 21300103, 100, 16, 8, packedSpriteId: 200)),
+                    resolver);
+                Assert.Same(pageA, spriteDirect.texture);
+                Assert.Equal(1, directRegCount);
+                SpriteAtlasManager.Register(atlasDirect);
+                Assert.Equal(1, directRegCount);
+            }
+            finally
+            {
+                SpriteAtlasManager.atlasRequested -= SharedTagListener;
+                SpriteAtlasManager.atlasRegistered -= OnDirectReg;
+                Object.DestroyImmediate(eyeGo);
+                Object.DestroyImmediate(slicedGo);
+                Object.DestroyImmediate(gridGo);
+                Object.DestroyImmediate(tile);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(spriteA);
+                Object.DestroyImmediate(spriteB);
+                Object.DestroyImmediate(spriteDirect);
+                Object.DestroyImmediate(atlasA);
+                Object.DestroyImmediate(atlasB);
+                Object.DestroyImmediate(atlasDirect);
+                Object.DestroyImmediate(pageA);
+                Object.DestroyImmediate(pageB);
             }
         }
     }

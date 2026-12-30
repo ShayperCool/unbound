@@ -670,13 +670,19 @@ namespace UnityEngine.U2D
                 if (list[i] == null) list.RemoveAt(i);
             if (!list.Contains(spriteAtlas)) list.Add(spriteAtlas);
             if (!s_WaitingSerialized.TryGetValue(tag, out var waiting)) return;
-            s_WaitingSerialized.Remove(tag);
-            for (int i = 0; i < waiting.Sprites.Count; i++)
+            for (int i = waiting.Sprites.Count - 1; i >= 0; i--)
             {
                 var sprite = waiting.Sprites[i];
-                if (sprite != null && sprite.m_SerializedRenderDataKey is { } key)
-                    spriteAtlas.TryBindSerializedSprite(sprite, key);
+                if (sprite == null)
+                {
+                    waiting.Sprites.RemoveAt(i);
+                    continue;
+                }
+                if (sprite.m_SerializedRenderDataKey is { } key && spriteAtlas.TryBindSerializedSprite(sprite, key))
+                    waiting.Sprites.RemoveAt(i);
             }
+            if (waiting.Sprites.Count == 0)
+                s_WaitingSerialized.Remove(tag);
         }
 
         /// <summary>An atlas given to an atlasRequested callback: its waiting sprites bind to it

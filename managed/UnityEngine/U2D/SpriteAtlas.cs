@@ -79,6 +79,7 @@ namespace UnityEngine.U2D
         readonly List<string> m_SerializedPackedSpriteNames = new List<string>();
         Dictionary<(string Guid, long InternalId), SerializedRenderData> m_SerializedRenderDataMap;
         List<Sprite> m_SerializedBundleSprites;
+        internal bool m_RegisteredOnLoad;
         bool m_PackedDataModified;
         List<Sprite> m_Sprites;
         List<Sprite> m_IndexedSprites;
@@ -640,6 +641,7 @@ namespace UnityEngine.U2D
                 if (rdMap.Count > 0) m_SerializedRenderDataMap = rdMap;
             }
             m_SerializedBundleSprites = null;
+            bool boundAny = false;
             if (m_SerializedRenderDataMap != null && m_SerializedPackedSprites.Count > 0 && resolver != null)
             {
                 var resolved = new List<Sprite>(m_SerializedPackedSprites.Count);
@@ -650,7 +652,7 @@ namespace UnityEngine.U2D
                     if (resolver.Resolve(r, typeof(Sprite)) is Sprite s)
                     {
                         if (s.m_SerializedRenderDataKey is { } sKey && s.texture == null)
-                            TryBindSerializedSprite(s, sKey);
+                            boundAny |= TryBindSerializedSprite(s, sKey);
                         resolved.Add(s);
                     }
                 }
@@ -659,6 +661,8 @@ namespace UnityEngine.U2D
             m_PackedDataModified = false;
             ResetSpriteCache();
             EditorHooks.Current.ClearDirty(this);
+            if (boundAny)
+                SpriteAtlasManager.RegisterFromLoad(this);
         }
     }
 }

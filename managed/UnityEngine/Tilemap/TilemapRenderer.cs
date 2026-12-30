@@ -30,7 +30,7 @@ namespace UnityEngine.Tilemaps
         /// color each one's draw carries (white in Chunk mode, whose vertices carry the colors).</summary>
         readonly List<(Mesh Mesh, Texture Texture, Dictionary<int, object> Secondary, Vector3 Center, Color Tint)> m_Batches =
             new List<(Mesh, Texture, Dictionary<int, object>, Vector3, Color)>();
-        (int Tilemap, int Grid, SortOrder Order, Mode Mode, ColorSpace Space) m_BuiltFor = (-1, -1, default, default, default);
+        (int Tilemap, int Grid, SortOrder Order, Mode Mode, ColorSpace Space, int AtlasVersion) m_BuiltFor = (-1, -1, default, default, default, -1);
 
         public TilemapRenderer() { InitializeBillboardDefaults(); }
 
@@ -170,7 +170,7 @@ namespace UnityEngine.Tilemaps
             var tilemap = m_GameObject.GetComponent<Tilemap>();
             if (tilemap == null) return;
             var grid = tilemap.layoutGrid;
-            var key = (tilemap.m_RenderVersion, grid != null ? grid.m_LayoutVersion : 0, m_SortOrder, m_Mode, QualitySettings.activeColorSpace);
+            var key = (tilemap.m_RenderVersion, grid != null ? grid.m_LayoutVersion : 0, m_SortOrder, m_Mode, QualitySettings.activeColorSpace, Sprite.s_AtlasBindVersion);
             if (!key.Equals(m_BuiltFor))
             {
                 Rebuild(tilemap);

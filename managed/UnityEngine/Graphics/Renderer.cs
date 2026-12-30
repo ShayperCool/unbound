@@ -1689,7 +1689,7 @@ namespace UnityEngine
         float m_AdaptiveModeThreshold = 0.5f;
         internal SpriteSortPoint m_SpriteSortPoint;
         Mesh m_SlicedMesh;
-        (Sprite, Vector2, SpriteDrawMode, SpriteTileMode, float) m_SlicedKey;
+        (Sprite, int, Vector2, SpriteDrawMode, SpriteTileMode, float) m_SlicedKey;
         bool m_WarnedTight;
         Mesh m_FlippedMesh;
         (Mesh, int, bool, bool) m_FlippedKey;
@@ -2083,7 +2083,7 @@ namespace UnityEngine
         /// tight sprite mesh is drawn as its full rect (Unity warns about it, as here).</summary>
         internal Mesh SlicedMesh()
         {
-            var key = (m_Sprite, m_Size, m_DrawMode, m_TileMode, m_AdaptiveModeThreshold);
+            var key = (m_Sprite, m_Sprite != null ? m_Sprite.m_AtlasBindVersion : 0, m_Size, m_DrawMode, m_TileMode, m_AdaptiveModeThreshold);
             if (m_SlicedMesh != null && m_SlicedKey.Equals(key)) return m_SlicedMesh;
             m_SlicedKey = key;
             var s = m_Sprite;

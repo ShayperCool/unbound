@@ -771,14 +771,27 @@ namespace UnityEngine
         /// is false (explicit V1 packing outside Play-mode packing modes, tests/projects/spriteatlaspack),
         /// the clone binds its texture to the packed page while `packed` remains false and
         /// `spriteAtlasTextureScale` remains 1.</summary>
+        /// <summary>Monotonic counter incremented whenever any sprite binds or rebinds to a
+        /// <see cref="U2D.SpriteAtlas"/> page, so renderers caching merged sprite meshes (such as
+        /// <see cref="Tilemaps.TilemapRenderer"/>) detect late atlas binding in O(1) without
+        /// per-frame allocations.</summary>
+        internal static int s_AtlasBindVersion;
+        /// <summary>Per-sprite bind counter incremented by <see cref="BindAtlas"/> so sliced/tiled
+        /// <see cref="SpriteRenderer"/> geometry invalidates on late atlas binding.</summary>
+        internal int m_AtlasBindVersion;
+
         internal void BindAtlas(Texture2D page, Rect atlasRect, Vector4 uvTransform, SpritePackingMode mode, SpritePackingRotation rotation,
             Vector2 uvSize, float scale, bool reportAsPacked = true)
         {
             m_Texture = page;
+            m_AtlasBindVersion++;
+            s_AtlasBindVersion++;
             if (!reportAsPacked)
             {
                 m_AtlasRect = null;
                 m_AtlasScale = 1f;
+                m_Mesh = null;
+                m_ShapeMesh = null;
                 return;
             }
             m_AtlasRect = atlasRect;
