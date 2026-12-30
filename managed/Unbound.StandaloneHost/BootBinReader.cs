@@ -235,4 +235,23 @@ internal ref struct BootBinReader
             target[kind] = table;
         }
     }
+
+    public List<StandaloneAssetEntry> ReadStandaloneAssetIndex()
+    {
+        int count = ReadLen();
+        var list = new List<StandaloneAssetEntry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            list.Add(new StandaloneAssetEntry
+            {
+                Guid = ReadStr(),
+                UnityPath = ReadStr(),
+                PackPath = ReadStr(),
+                Kind = ReadStr(),
+                MainFileId = ReadI64(),
+                MainName = ReadOptStr(),
+            });
+        }
+        return list;
+    }
 }

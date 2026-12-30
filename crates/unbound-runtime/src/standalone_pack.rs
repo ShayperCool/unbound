@@ -37,7 +37,7 @@ use unbound_shaders::bundle::PrecompiledShaderIndex;
 /// Binary boot config magic (`"UBC1"`).
 pub const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
 /// Desktop standalone `UBC1` binary boot config format version (matches `PlayerEntry.cs`).
-pub const DESKTOP_BOOT_CONFIG_VERSION: u32 = 101;
+pub const DESKTOP_BOOT_CONFIG_VERSION: u32 = 102;
 /// Minimum desktop standalone `UBC1` binary boot config version accepted by `decode_ubc1`.
 pub const MIN_DESKTOP_BOOT_CONFIG_VERSION: u32 = 100;
 
@@ -109,6 +109,20 @@ pub struct DesktopAssemblyEntry {
     pub scripts: Vec<DesktopScriptEntry>,
     pub has_prebaked_plugin_scripts: bool,
     pub plugin_scripts: Vec<DesktopPluginScriptEntry>,
+}
+
+/// Compact asset entry passed in-memory via `UBC1` v102 so `Unbound.PlayerHost` can bulk-seed
+/// `AssetDatabaseRuntime` and `Resources.PackedFinder` at boot without per-asset JSON FFI calls.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopBootAssetEntry {
+    pub guid: String,
+    pub unity_path: String,
+    pub pack_path: String,
+    pub kind: String,
+    pub main_file_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_name: Option<String>,
 }
 
 /// Complete desktop standalone boot configuration stored in `<Data>/boot.ubc` (`UBC1` v100).
@@ -184,6 +198,8 @@ pub struct DesktopBootConfig {
     pub native_plugins: Vec<String>,
     pub preloaded_native_plugins: Vec<String>,
     pub render_pipeline_json: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_index: Vec<DesktopBootAssetEntry>,
 }
 
 impl Default for DesktopBootConfig {
@@ -252,6 +268,7 @@ impl Default for DesktopBootConfig {
             native_plugins: Vec::new(),
             preloaded_native_plugins: Vec::new(),
             render_pipeline_json: String::new(),
+            asset_index: Vec::new(),
         }
     }
 }
@@ -551,10 +568,19 @@ impl DesktopBootConfig {
         w.str_list(&self.preloaded_native_plugins);
         w.str(&self.render_pipeline_json);
         w.str(&self.cloud_project_id);
+        w.len(self.asset_index.len());
+        for entry in &self.asset_index {
+            w.str(&entry.guid);
+            w.str(&entry.unity_path);
+            w.str(&entry.pack_path);
+            w.str(&entry.kind);
+            w.i64(entry.main_file_id);
+            w.opt_str(entry.main_name.as_deref());
+        }
         w.buf
     }
 
-    /// Decodes a binary `UBC1` v100..=v101 boot configuration buffer.
+    /// Decodes a binary `UBC1` v100..=v102 boot configuration buffer.
     pub fn decode_ubc1(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 8 || &bytes[..4] != BOOT_CONFIG_MAGIC {
             bail!("invalid desktop UBC1 boot config magic");
@@ -752,6 +778,20 @@ impl DesktopBootConfig {
         cfg.render_pipeline_json = r.str()?;
         if version >= 101 {
             cfg.cloud_project_id = r.str()?;
+        }
+        if version >= 102 {
+            let asset_count = r.len()?;
+            cfg.asset_index.reserve(asset_count.min(16384));
+            for _ in 0..asset_count {
+                cfg.asset_index.push(DesktopBootAssetEntry {
+                    guid: r.str()?,
+                    unity_path: r.str()?,
+                    pack_path: r.str()?,
+                    kind: r.str()?,
+                    main_file_id: r.i64()?,
+                    main_name: r.opt_str()?,
+                });
+            }
         }
         Ok(cfg)
     }
@@ -1047,6 +1087,41 @@ impl StandalonePack {
             prefetch_cancel: AtomicBool::new(false),
             traced_texels: Mutex::new(None),
         })
+    }
+
+    /// Builds the compact in-memory asset index entries (packed assets + build scenes) sent to
+    /// `Unbound.PlayerHost` over `UBC1` v102 to bulk-seed `AssetDatabaseRuntime` and
+    /// `Resources.PackedFinder` at boot.
+    pub fn boot_asset_index_entries(&self) -> Vec<DesktopBootAssetEntry> {
+        let mut out = Vec::with_capacity(self.index.assets.len() + self.index.scenes.len());
+        for a in &self.index.assets {
+            out.push(DesktopBootAssetEntry {
+                guid: a.guid.to_ascii_lowercase(),
+                unity_path: a.unity_path.clone(),
+                pack_path: a.pack_path.clone(),
+                kind: a.kind.clone(),
+                main_file_id: a.main_file_id,
+                main_name: a.main_name.clone(),
+            });
+        }
+        for sc in &self.index.scenes {
+            if sc.guid.is_empty() {
+                continue;
+            }
+            let guid_lower = sc.guid.to_ascii_lowercase();
+            if self.by_guid.contains_key(&guid_lower) {
+                continue;
+            }
+            out.push(DesktopBootAssetEntry {
+                guid: guid_lower,
+                unity_path: sc.unity_path.clone(),
+                pack_path: sc.pack_path.clone(),
+                kind: "scene".to_string(),
+                main_file_id: 0,
+                main_name: None,
+            });
+        }
+        out
     }
 
     /// Starts asynchronous background I/O + parallel `.utex` decoding for packed assets so disk
@@ -2802,6 +2877,14 @@ mod tests {
             native_plugins: vec!["libdemo.so".into()],
             preloaded_native_plugins: vec![],
             render_pipeline_json: r#"{"currentQuality":0}"#.into(),
+            asset_index: vec![DesktopBootAssetEntry {
+                guid: "dd".repeat(16),
+                unity_path: "Assets/Resources/Hero.png".into(),
+                pack_path: "assets/Hero.utex".into(),
+                kind: "texture".into(),
+                main_file_id: 2800000,
+                main_name: Some("Hero".into()),
+            }],
         };
 
         let bytes = cfg.encode_ubc1();
@@ -2812,19 +2895,30 @@ mod tests {
             decoded.cloud_project_id,
             "264da68f-1111-2222-3333-444455556666"
         );
+        assert_eq!(decoded.asset_index.len(), 1);
 
-        // Control: empty cloud_project_id round-trips as "" and v100 payloads default to "".
+        // Control: empty cloud_project_id + empty asset_index round-trips and v100/v101 payloads
+        // remain backwards-compatible.
         let mut empty_cfg = cfg.clone();
         empty_cfg.cloud_project_id.clear();
+        empty_cfg.asset_index.clear();
         let empty_bytes = empty_cfg.encode_ubc1();
         let decoded_empty =
             DesktopBootConfig::decode_ubc1(&empty_bytes).expect("decode empty cloud_project_id");
         assert_eq!(decoded_empty.cloud_project_id, "");
+        assert!(decoded_empty.asset_index.is_empty());
 
-        let mut v100_bytes = empty_bytes[..empty_bytes.len() - 4].to_vec();
+        let mut v101_bytes = empty_bytes[..empty_bytes.len() - 4].to_vec();
+        v101_bytes[4..8].copy_from_slice(&101u32.to_le_bytes());
+        let decoded_v101 = DesktopBootConfig::decode_ubc1(&v101_bytes).expect("decode UBC1 v101");
+        assert_eq!(decoded_v101.cloud_project_id, "");
+        assert!(decoded_v101.asset_index.is_empty());
+
+        let mut v100_bytes = empty_bytes[..empty_bytes.len() - 8].to_vec();
         v100_bytes[4..8].copy_from_slice(&100u32.to_le_bytes());
         let decoded_v100 = DesktopBootConfig::decode_ubc1(&v100_bytes).expect("decode UBC1 v100");
         assert_eq!(decoded_v100.cloud_project_id, "");
+        assert!(decoded_v100.asset_index.is_empty());
     }
 
     #[test]

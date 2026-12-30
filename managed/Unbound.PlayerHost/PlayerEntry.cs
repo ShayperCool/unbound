@@ -76,6 +76,7 @@ internal sealed class DesktopBootConfig
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
     public string RenderPipelineJson { get; set; } = "";
+    public List<StandaloneAssetEntry> AssetIndex { get; set; } = new();
 }
 
 internal sealed class RenderPipelineDto
@@ -116,7 +117,7 @@ internal sealed class AssetRefDto
 public static unsafe class PlayerEntry
 {
     const uint MinDesktopBootConfigVersion = 100;
-    const uint DesktopBootConfigVersion = 101;
+    const uint DesktopBootConfigVersion = 102;
 
     static readonly JsonSerializerOptions s_Json = new() { PropertyNameCaseInsensitive = true };
     static bool s_PendingPostFirstFrameCleanup;
@@ -334,6 +335,10 @@ public static unsafe class PlayerEntry
             c.ShaderGuids,
             c.ShaderHeaders,
             allowComputeFileFallback: false);
+        StandaloneHostRuntime.SeedAssetIndexAndResources(
+            c.DataDir,
+            c.AssetIndex,
+            lazyDiskExtraction: false);
 
         StandaloneHostRuntime.ApplyColorSpaceAndGraphicsSettings(
             c.ColorSpace,
@@ -492,6 +497,8 @@ public static unsafe class PlayerEntry
         cfg.RenderPipelineJson = r.ReadStr();
         if (version >= 101)
             cfg.CloudProjectId = r.ReadStr();
+        if (version >= 102)
+            cfg.AssetIndex = r.ReadStandaloneAssetIndex();
         return cfg;
     }
 }

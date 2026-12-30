@@ -439,7 +439,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, v5.ProcessorFrequencyMHz);
 
                 // Unsupported future version throws InvalidDataException.
-                Assert.Throws<InvalidDataException>(() => AndroidEntry.ParseBootConfigBinary(BuildBootConfig(8)));
+                Assert.Throws<InvalidDataException>(() => AndroidEntry.ParseBootConfigBinary(BuildBootConfig(9)));
             }
             finally
             {

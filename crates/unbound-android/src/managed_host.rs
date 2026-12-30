@@ -3363,7 +3363,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 7;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 8;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -4014,6 +4014,19 @@ pub(crate) fn encode_boot_config_binary(
     w.write_i32(system_memory_mb);
     w.write_str(system_locale);
     w.write_i32(processor_frequency_mhz);
+
+    // Compact packed asset index for bulk managed `AssetDatabaseRuntime` + `Resources.PackedFinder`
+    // seeding during `PrepareDomain`, eliminating thousands of per-asset `asset-info` /
+    // `resources-find` JSON FFI round-trips during boot and scene transitions.
+    w.write_len(manifest.asset_index.len());
+    for entry in &manifest.asset_index {
+        w.write_str(&entry.guid.to_ascii_lowercase());
+        w.write_str(&entry.unity_path);
+        w.write_str(&entry.pack_path);
+        w.write_str(&entry.kind);
+        w.write_i64(entry.main_file_id);
+        w.write_opt_str(entry.main_name.as_deref());
+    }
 
     w.buf
 }
@@ -6750,7 +6763,9 @@ InputManager:
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
         let cloud_id = b"264da68f-1111-2222-3333-444455556666";
         let locale = b"en-US";
-        let tail_start = bytes.len() - 4 - locale.len() - 4 - 4 - cloud_id.len() - 4 - 4;
+        // Trailing fields in v8: active_input_handler (4) + cloud_id (4+len) + mem (4)
+        // + locale (4+len) + freq (4) + asset_index count (4, 0 entries here).
+        let tail_start = bytes.len() - 4 - 4 - locale.len() - 4 - 4 - cloud_id.len() - 4 - 4;
         assert_eq!(
             i32::from_le_bytes(bytes[tail_start..tail_start + 4].try_into().unwrap()),
             2
@@ -6788,7 +6803,12 @@ InputManager:
             i32::from_le_bytes(bytes[freq_off..freq_off + 4].try_into().unwrap()),
             3187
         );
-        assert_eq!(freq_off + 4, bytes.len());
+        let asset_idx_off = freq_off + 4;
+        assert_eq!(
+            u32::from_le_bytes(bytes[asset_idx_off..asset_idx_off + 4].try_into().unwrap()),
+            0
+        );
+        assert_eq!(asset_idx_off + 4, bytes.len());
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",

@@ -60,6 +60,7 @@ internal sealed class AndroidBootConfig
     public List<(string AssemblyName, string TypeFullName, string MethodName)> RuntimeInitializers { get; set; } = new();
     public List<string> FacadeNames { get; set; } = new();
     public int ActiveInputHandler { get; set; }
+    public List<StandaloneAssetEntry> AssetIndex { get; set; } = new();
 }
 
 internal sealed class AndroidStartPlayerConfig
@@ -802,6 +803,10 @@ public static unsafe class AndroidEntry
                 cfg.ShaderGuids,
                 cfg.ShaderHeaders,
                 allowComputeFileFallback: true);
+            StandaloneHostRuntime.SeedAssetIndexAndResources(
+                cfg.DataDir,
+                cfg.AssetIndex,
+                lazyDiskExtraction: true);
             long msBuiltins = swTotal.ElapsedMilliseconds;
 
             ProjectInfo.BuildScenes.Clear();
@@ -1459,7 +1464,7 @@ public static unsafe class AndroidEntry
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 7)
+        if (version < 1 || version > 8)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1537,6 +1542,8 @@ public static unsafe class AndroidEntry
             cfg.SystemLocale = r.ReadStr();
             cfg.ProcessorFrequencyMHz = r.ReadI32();
         }
+        if (version >= 8)
+            cfg.AssetIndex = r.ReadStandaloneAssetIndex();
         return cfg;
     }
 

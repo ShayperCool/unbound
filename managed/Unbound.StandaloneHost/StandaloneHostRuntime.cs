@@ -29,6 +29,20 @@ internal sealed class StandaloneAssemblyEntry
 }
 
 /// <summary>
+/// Packed asset entry decoded from a standalone <c>UBC1</c> boot config (shared by Desktop and Android)
+/// for bulk <see cref="AssetDatabaseRuntime"/> and <see cref="Resources.PackedFinder"/> seeding.
+/// </summary>
+internal readonly struct StandaloneAssetEntry
+{
+    public string Guid { get; init; }
+    public string UnityPath { get; init; }
+    public string PackPath { get; init; }
+    public string Kind { get; init; }
+    public long MainFileId { get; init; }
+    public string? MainName { get; init; }
+}
+
+/// <summary>
 /// Parsed response from the native <c>gpu-info</c> RPC (shared by Android and iOS hosts).
 /// </summary>
 internal readonly struct GpuIdentityInfo
@@ -52,6 +66,133 @@ internal static class StandaloneHostRuntime
     const long PostLoadCompactCommittedSlackThresholdBytes = 32L * 1024 * 1024;
     const long MobilePostLoadCompactFragmentationThresholdBytes = 8L * 1024 * 1024;
     const long MobilePostLoadCompactCommittedSlackThresholdBytes = 16L * 1024 * 1024;
+    static readonly List<(string Guid, string Path)> s_EmptyResourcesList = new(0);
+
+    internal static bool IsAndroidLazyDiskKind(string? kind) => kind switch
+    {
+        "text" or "font" or "uxml" or "uss" or "tss" or "compute" or "video" or "script" or "unknown" => true,
+        _ => false,
+    };
+
+    /// <summary>Extracts the case-folded <c>Resources/</c> lookup key from a Unity asset path,
+    /// matching native <c>resources_key_from_unity_path</c>.</summary>
+    internal static string? ResourcesKeyFromUnityPath(string? unityPath)
+    {
+        if (string.IsNullOrEmpty(unityPath))
+            return null;
+        string norm = unityPath.IndexOf('\\') >= 0 ? unityPath.Replace('\\', '/') : unityPath;
+        int idx = norm.LastIndexOf("/Resources/", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+            return null;
+        int start = idx + "/Resources/".Length;
+        if (start >= norm.Length)
+            return null;
+        int lastDot = norm.LastIndexOf('.');
+        int end = (lastDot > start && norm.IndexOf('/', lastDot) < 0) ? lastDot : norm.Length;
+        if (end <= start)
+            return null;
+        return norm.Substring(start, end - start).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Bulk-seeds <see cref="AssetDatabaseRuntime"/> and installs <see cref="Resources.PackedFinder"/>
+    /// from the packed asset index encoded in <c>UBC1</c>, eliminating per-asset <c>asset-info</c>
+    /// and <c>resources-find</c> JSON FFI round-trips on cold boot and scene transitions.
+    ///
+    /// When <paramref name="lazyDiskExtraction"/> is <c>true</c> (Android APK host), kinds whose
+    /// native <c>asset-info</c> handler lazily extracts the file from the APK on first access
+    /// (<c>text</c>, <c>font</c>, <c>uxml</c>, <c>uss</c>, <c>tss</c>, <c>compute</c>, <c>video</c>,
+    /// <c>script</c>, <c>unknown</c>) and <c>yaml</c>/<c>model</c> entries missing a prebaked
+    /// <c>MainFileId</c> are registered as lazy so their first lookup still invokes native
+    /// <c>asset-info</c>.
+    /// </summary>
+    internal static void SeedAssetIndexAndResources(
+        string dataDir,
+        IReadOnlyList<StandaloneAssetEntry>? entries,
+        bool lazyDiskExtraction)
+    {
+        if (entries == null || entries.Count == 0)
+            return;
+
+        var resourcesByKey = new Dictionary<string, List<(string Guid, string Path)>>(StringComparer.OrdinalIgnoreCase);
+        var seenResourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        AssetDatabaseRuntime.SeedFromAssetList(entries.Count, emit =>
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                if (string.IsNullOrEmpty(e.Guid))
+                    continue;
+                string unityPath = e.UnityPath ?? "";
+                if (!string.IsNullOrEmpty(unityPath) && seenResourcePaths.Add(unityPath))
+                {
+                    string? resKey = ResourcesKeyFromUnityPath(unityPath);
+                    if (resKey != null)
+                    {
+                        if (!resourcesByKey.TryGetValue(resKey, out var bucket))
+                        {
+                            bucket = new List<(string, string)>(1);
+                            resourcesByKey[resKey] = bucket;
+                        }
+                        bucket.Add((e.Guid, unityPath));
+                    }
+                }
+
+                bool deferToNative = lazyDiskExtraction && (
+                    IsAndroidLazyDiskKind(e.Kind)
+                    || (e.MainFileId == 0 && (e.Kind == "yaml" || e.Kind == "model")));
+                if (deferToNative)
+                {
+                    emit(e.Guid, null!, false);
+                    continue;
+                }
+
+                string localFile = string.IsNullOrEmpty(e.PackPath)
+                    ? ""
+                    : (!string.IsNullOrEmpty(dataDir) ? Path.Combine(dataDir, e.PackPath) : e.PackPath);
+                var info = new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = e.Guid,
+                    Path = unityPath,
+                    File = localFile,
+                    Kind = e.Kind ?? "",
+                    MainFileId = e.MainFileId,
+                    MainName = e.MainName,
+                    Importer = null,
+                    ImporterFileId = 0,
+                    ListedKind = e.Kind ?? "",
+                    ImporterOverride = false,
+                    Managed = false,
+                };
+                emit(e.Guid, info, true);
+            }
+        });
+
+        Resources.PackedFinder = (path, folder) =>
+        {
+            string key = (path ?? "").Replace('\\', '/').Trim('/');
+            if (!folder)
+            {
+                return resourcesByKey.TryGetValue(key, out var exact)
+                    ? exact
+                    : s_EmptyResourcesList;
+            }
+            string prefix = key.Length == 0 ? "" : key + "/";
+            List<(string Guid, string Path)>? found = null;
+            foreach (var (k, bucket) in resourcesByKey)
+            {
+                if (prefix.Length == 0
+                    || k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    || k.Equals(key, StringComparison.OrdinalIgnoreCase))
+                {
+                    found ??= new List<(string, string)>(bucket.Count);
+                    found.AddRange(bucket);
+                }
+            }
+            return found ?? s_EmptyResourcesList;
+        };
+    }
 
     internal static void InstallUnhandledExceptionLogging(string hostTag, Action<string> logException)
     {
@@ -448,6 +589,7 @@ internal static class StandaloneHostRuntime
 
     internal static void ShutdownEngine()
     {
+        Resources.PackedFinder = null;
         PlayerLoopDriver.Quit();
         Transform.SyncJobs();
         TransformWorldNative.DrainLeakedHeaders();

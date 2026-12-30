@@ -529,6 +529,7 @@ fn run() -> Result<i32> {
 
     let t_pack_start = Instant::now();
     let pack = Arc::new(StandalonePack::open(&data_dir, precompiled_index.clone())?);
+    boot_cfg.asset_index = pack.boot_asset_index_entries();
     if !cli.nographics {
         pack.start_startup_prefetch();
     }
