@@ -8201,15 +8201,22 @@ pub fn compress_android_textures_incremental(
     Ok(())
 }
 
-/// Compresses eligible packed audio clips (`.wav`, `.aif`, `.aiff`, `.mp3`, `.flac`, `.ogg`)
-/// into Ogg Vorbis `.ogg` files on the host when the clip's Unity `AudioImporter` settings for
-/// `"Android"` select Vorbis compression (`compressionFormat == 1`, Unity's default) and the
-/// encoded result shrinks the file (with a 15% savings / channel-or-rate-transform guard for
-/// already-Vorbis `.ogg` sources to avoid pointless lossy re-encoding).
+/// Compresses and packs eligible audio clips (`.wav`, `.aif`, `.aiff`, `.mp3`, `.flac`, `.ogg`)
+/// on the host according to their Unity `AudioImporter` settings for `"Android"`:
+/// - Vorbis (`compressionFormat == 1`, Unity's default): encodes to Ogg Vorbis `.ogg` when it
+///   shrinks the clip (with a 15% savings / channel-or-rate-transform guard for already-Vorbis
+///   `.ogg` sources), falling back to lossless `FSB5` PCM16 `.fsb` for tiny/uncompressible raw
+///   `.wav`/`.aif`/`.aiff` clips so raw PCM containers never ship outside `StreamingAssets/`.
+/// - PCM (`compressionFormat == 0`): encodes raw `.wav`/`.aif`/`.aiff` clips into lossless `FSB5`
+///   PCM16 `.fsb` (honoring `forceToMono`, `normalize`, and `sampleRateOverride` while remaining
+///   DEFLATE-compressible in the APK), while preserving already-compressed `.ogg`/`.mp3`/`.flac`
+///   verbatim so they are never inflated ~5x on disk.
+/// - ADPCM (`compressionFormat == 2`): encodes into 4:1 `FSB5` IMA-ADPCM `.fsb` (always for raw
+///   `.wav`/`.aif`/`.aiff`, or when smaller for already-compressed sources).
 ///
 /// Results (and negative `.skip` markers) are cached by content hash under
-/// `<project-data>/android-audio-cache/`. Tracker modules, `StreamingAssets/`, and clips
-/// explicitly overridden to PCM/ADPCM are preserved unchanged.
+/// `<project-data>/android-audio-cache/`. Tracker modules and `StreamingAssets/` are preserved
+/// unchanged.
 pub fn compress_android_audio_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
@@ -8221,8 +8228,8 @@ pub fn compress_android_audio_incremental(
     use unbound_assets::Importer as _;
     use unbound_assets::audio::LoadType;
 
-    const ANDROID_AUDIO_CACHE_VERSION: u32 = 3;
-    const SKIP_MARKER: &[u8] = b"v3-skip";
+    const ANDROID_AUDIO_CACHE_VERSION: u32 = 4;
+    const SKIP_MARKER: &[u8] = b"v4-skip";
 
     struct AudioJob {
         index: usize,
@@ -8288,11 +8295,12 @@ pub fn compress_android_audio_incremental(
     let results: Vec<Option<AudioJobResult>> = jobs
         .into_par_iter()
         .map(|job| {
-            let new_pack_path = if job.ext == "ogg" {
+            let ogg_pack_path = if job.ext == "ogg" {
                 job.old_pack_path.clone()
             } else {
                 format!("{}.ogg", job.old_pack_path)
             };
+            let fsb_pack_path = format!("{}.fsb", job.old_pack_path);
             let src_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
@@ -8306,6 +8314,7 @@ pub fn compress_android_audio_incremental(
             let key = hasher.finalize().to_hex().to_string();
 
             let ogg_file = cache_dir.join(format!("{key}.ogg"));
+            let fsb_file = cache_dir.join(format!("{key}.fsb"));
             let skip_file = cache_dir.join(format!("{key}.skip"));
             let cached_meta_file = cache_dir.join(format!("{key}.meta.json"));
             let cached_meta = fs::read(&cached_meta_file)
@@ -8325,22 +8334,26 @@ pub fn compress_android_audio_incremental(
                         meta,
                     });
                 }
-                if let Ok(md) = fs::metadata(&ogg_file)
-                    && md.is_file()
-                    && md.len() > 0
+                for (cache_file, pack_path) in
+                    [(&ogg_file, &ogg_pack_path), (&fsb_file, &fsb_pack_path)]
                 {
-                    cached_hits.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(src_md) = fs::metadata(&job.source_path) {
-                        src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
+                    if let Ok(md) = fs::metadata(cache_file)
+                        && md.is_file()
+                        && md.len() > 0
+                    {
+                        cached_hits.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(src_md) = fs::metadata(&job.source_path) {
+                            src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
+                        }
+                        out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
+                        return Some(AudioJobResult {
+                            index: job.index,
+                            old_pack_path: job.old_pack_path,
+                            new_pack_path: Some(pack_path.clone()),
+                            cache_file: Some(cache_file.clone()),
+                            meta,
+                        });
                     }
-                    out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
-                    return Some(AudioJobResult {
-                        index: job.index,
-                        old_pack_path: job.old_pack_path,
-                        new_pack_path: Some(new_pack_path),
-                        cache_file: Some(ogg_file),
-                        meta,
-                    });
                 }
             }
 
@@ -8362,7 +8375,7 @@ pub fn compress_android_audio_incremental(
                 }
             };
 
-            let mut packed_meta = PackedAudioMeta {
+            let packed_meta = PackedAudioMeta {
                 frames: imported.frames().min(i32::MAX as usize) as i32,
                 channels: i32::from(imported.channels.max(1)),
                 frequency: imported.sample_rate.min(i32::MAX as u32) as i32,
@@ -8383,66 +8396,124 @@ pub fn compress_android_audio_incremental(
             };
 
             let is_tracker_ext = matches!(job.ext.as_str(), "mod" | "xm" | "s3m" | "it");
-            let can_transcode = !imported.is_tracker
+            let is_raw_pcm_ext = matches!(job.ext.as_str(), "wav" | "aif" | "aiff");
+            let can_bake = !imported.is_tracker
                 && !is_tracker_ext
-                && settings.sample.compression_format == 1
                 && imported.frames() > 0
                 && imported.sample_rate > 0;
 
-            if can_transcode {
+            let commit_baked = |cache_file: PathBuf,
+                                new_pack_path: String,
+                                encoded: &[u8],
+                                mut meta: PackedAudioMeta|
+             -> Option<AudioJobResult> {
+                // Baked Ogg / FSB5 already has mono downmix, normalization, and target
+                // sample rate applied in its bitstream, so runtime decodes it directly.
+                meta.force_to_mono = false;
+                meta.normalize = false;
+                meta.sample_rate_setting = 0;
+                meta.sample_rate_override = 0;
+                android_incremental::atomic_write_bytes(&cache_file, encoded).ok()?;
+                if let Ok(meta_json) = serde_json::to_vec(&meta) {
+                    let _ = android_incremental::atomic_write_bytes(&cached_meta_file, &meta_json);
+                }
+                src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
+                Some(AudioJobResult {
+                    index: job.index,
+                    old_pack_path: job.old_pack_path.clone(),
+                    new_pack_path: Some(new_pack_path),
+                    cache_file: Some(cache_file),
+                    meta,
+                })
+            };
+
+            if can_bake {
                 let channels = usize::from(imported.channels.max(1));
-                let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
-                    imported.settings.sample.quality,
-                );
-                let requires_transform =
-                    settings.force_to_mono || settings.sample.sample_rate_setting == 2;
-                let accept_encoded = |ogg: &[u8]| -> bool {
-                    if ogg.is_empty() || ogg.len() >= source_bytes.len() {
-                        return false;
+                let sample_rate = imported.sample_rate;
+                let fmt = settings.sample.compression_format;
+
+                if fmt == 0 {
+                    // PCM: bake raw WAV/AIFF into lossless FSB5 PCM16 (DEFLATE-compressed in APK)
+                    // while keeping already-compressed OGG/MP3/FLAC verbatim so they don't bloat.
+                    if is_raw_pcm_ext {
+                        let encoded = unbound_bundle::fsb5::encode_pcm16(
+                            channels,
+                            sample_rate,
+                            &imported.samples,
+                        );
+                        if !encoded.is_empty() {
+                            return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
+                        }
                     }
-                    if job.ext == "ogg" {
-                        requires_transform
-                            || ogg.len().saturating_mul(100) < source_bytes.len().saturating_mul(85)
-                    } else {
-                        true
+                } else if fmt == 2 {
+                    // ADPCM: 4:1 FMOD-compatible IMA ADPCM inside FSB5. Always encode raw
+                    // WAV/AIFF; keep already-compressed sources unless ADPCM is smaller.
+                    let encoded = unbound_bundle::fsb5::encode_ima_adpcm(
+                        channels,
+                        sample_rate,
+                        &imported.samples,
+                    );
+                    if !encoded.is_empty() && (is_raw_pcm_ext || encoded.len() < source_bytes.len())
+                    {
+                        return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
                     }
-                };
-                match unbound_bundle::vorbis::encode_ogg(
-                    channels,
-                    imported.sample_rate,
-                    quality,
-                    &imported.samples,
-                ) {
-                    Ok(encoded) if accept_encoded(&encoded) => {
-                        // Transcoded Ogg already has mono downmix, normalization, and target
-                        // sample rate baked into its bitstream, so runtime can stream it directly.
-                        packed_meta.force_to_mono = false;
-                        packed_meta.normalize = false;
-                        packed_meta.sample_rate_setting = 0;
-                        packed_meta.sample_rate_override = 0;
-                        android_incremental::atomic_write_bytes(&ogg_file, &encoded).ok()?;
-                        if let Ok(meta_json) = serde_json::to_vec(&packed_meta) {
-                            let _ = android_incremental::atomic_write_bytes(
-                                &cached_meta_file,
-                                &meta_json,
+                } else if fmt == 1 {
+                    let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
+                        imported.settings.sample.quality,
+                    );
+                    let requires_transform =
+                        settings.force_to_mono || settings.sample.sample_rate_setting == 2;
+                    let accept_encoded = |ogg: &[u8]| -> bool {
+                        if ogg.is_empty() || ogg.len() >= source_bytes.len() {
+                            return false;
+                        }
+                        if job.ext == "ogg" {
+                            requires_transform
+                                || ogg.len().saturating_mul(100)
+                                    < source_bytes.len().saturating_mul(85)
+                        } else {
+                            true
+                        }
+                    };
+                    match unbound_bundle::vorbis::encode_ogg(
+                        channels,
+                        sample_rate,
+                        quality,
+                        &imported.samples,
+                    ) {
+                        Ok(encoded) if accept_encoded(&encoded) => {
+                            return commit_baked(ogg_file, ogg_pack_path, &encoded, packed_meta);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android audio Vorbis encode failed for {}: {err:#}",
+                                job.source_path.display()
                             );
                         }
-                        src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
-                        out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
-                        return Some(AudioJobResult {
-                            index: job.index,
-                            old_pack_path: job.old_pack_path,
-                            new_pack_path: Some(new_pack_path),
-                            cache_file: Some(ogg_file),
-                            meta: packed_meta,
-                        });
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            "Android audio Vorbis encode failed for {}: {err:#}",
-                            job.source_path.display()
+                    // Fallback for tiny or Vorbis-incompatible raw WAV/AIFF clips so raw PCM
+                    // containers never leak outside StreamingAssets/.
+                    if is_raw_pcm_ext {
+                        let encoded = unbound_bundle::fsb5::encode_pcm16(
+                            channels,
+                            sample_rate,
+                            &imported.samples,
                         );
+                        if !encoded.is_empty() {
+                            return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
+                        }
+                    }
+                } else if is_raw_pcm_ext {
+                    // Any other/unknown importer format on raw WAV/AIFF still packs into FSB5 PCM16.
+                    let encoded = unbound_bundle::fsb5::encode_pcm16(
+                        channels,
+                        sample_rate,
+                        &imported.samples,
+                    );
+                    if !encoded.is_empty() {
+                        return commit_baked(fsb_file, fsb_pack_path, &encoded, packed_meta);
                     }
                 }
             }
@@ -8482,7 +8553,7 @@ pub fn compress_android_audio_incremental(
         let src_mb = src_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         let out_mb = out_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         println!(
-            "Compressed {encoded_count} Android audio clip(s) to Ogg Vorbis ({src_mb:.2} MB -> {out_mb:.2} MB, {} cached)",
+            "Baked {encoded_count} Android audio clip(s) (Ogg Vorbis / FSB5: {src_mb:.2} MB -> {out_mb:.2} MB, {} cached)",
             cached_hits.load(Ordering::Relaxed),
         );
     }
@@ -13944,9 +14015,17 @@ mod tests {
             wav.len()
         );
 
-        // Control: Android PCM override stays untouched as .wav.
-        assert_eq!(idx1[1].pack_path, "assets/Assets/Audio/sfx_pcm.wav");
-        assert_eq!(src1["assets/Assets/Audio/sfx_pcm.wav"], pcm_wav);
+        // Android PCM override packs into lossless FSB5 PCM16 (`.wav.fsb`, never lossy Vorbis
+        // and never leaking a raw `.wav` outside `StreamingAssets/`).
+        assert_eq!(idx1[1].pack_path, "assets/Assets/Audio/sfx_pcm.wav.fsb");
+        assert!(packed1.contains(&"assets/Assets/Audio/sfx_pcm.wav.fsb".to_string()));
+        let fsb_path = &src1["assets/Assets/Audio/sfx_pcm.wav.fsb"];
+        let fsb_bytes = fs::read(fsb_path).unwrap();
+        assert!(fsb_bytes.starts_with(b"FSB5"), "expected FSB5 header");
+        let decoded_pcm = unbound_bundle::fsb5::decode(&fsb_bytes, 0).unwrap();
+        assert_eq!(decoded_pcm.channels, 1);
+        assert_eq!(decoded_pcm.rate, 44_100);
+        assert_eq!(decoded_pcm.samples.len(), num_samples);
         // PackedAudioMeta must be populated for both Vorbis-transcoded and PCM-overridden clips.
         let vorbis_meta = idx1[0]
             .audio
@@ -13966,16 +14045,232 @@ mod tests {
         assert_eq!(pcm_meta.compression_format, 0);
         assert_eq!(pcm_meta.frames, vorbis_meta.frames);
 
-        // Second run must hit cache and produce the exact same cached file and PackedAudioMeta.
+        // Second run must hit cache and produce the exact same cached files and PackedAudioMeta.
         let mtime1 = android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap());
+        let fsb_mtime1 = android_incremental::mtime_nanos(&fs::metadata(fsb_path).unwrap());
         let (_packed2, idx2, src2) = run();
         assert_eq!(idx2[0].pack_path, "assets/Assets/Audio/sfx_vorbis.wav.ogg");
         assert_eq!(src2["assets/Assets/Audio/sfx_vorbis.wav.ogg"], *ogg_path);
+        assert_eq!(idx2[1].pack_path, "assets/Assets/Audio/sfx_pcm.wav.fsb");
+        assert_eq!(src2["assets/Assets/Audio/sfx_pcm.wav.fsb"], *fsb_path);
         assert_eq!(idx2[0].audio.as_ref(), Some(vorbis_meta));
         assert_eq!(idx2[1].audio.as_ref(), Some(pcm_meta));
         assert_eq!(
             android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap()),
             mtime1
+        );
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(fsb_path).unwrap()),
+            fsb_mtime1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_audio_packs_pcm_adpcm_and_tiny_wav_into_fsb5_while_preserving_streaming_assets()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-android-audio-fsb5-controls-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Audio")).unwrap();
+        fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let make_wav = |num_samples: usize| -> Vec<u8> {
+            let sample_rate: u32 = 44_100;
+            let data_bytes = (num_samples * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..num_samples {
+                let s =
+                    (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sample_rate as f32)).sin();
+                wav.extend_from_slice(&((s * 16000.0) as i16).to_le_bytes());
+            }
+            wav
+        };
+
+        let wav_1s = make_wav(44_100);
+        // Tiny 64-sample WAV (172 bytes): Ogg Vorbis headers are larger than 172 B, so Vorbis
+        // encoding cannot shrink it and must fall back to FSB5 PCM16 instead of leaking raw .wav.
+        let wav_tiny = make_wav(64);
+
+        let pcm_path = root.join("Assets/Audio/default_pcm.wav");
+        let adpcm_path = root.join("Assets/Audio/adpcm_sfx.wav");
+        let tiny_vorbis_path = root.join("Assets/Audio/tiny_click.wav");
+        let sa_wav_path = root.join("Assets/StreamingAssets/streamed_raw.wav");
+        fs::write(&pcm_path, &wav_1s).unwrap();
+        fs::write(&adpcm_path, &wav_1s).unwrap();
+        fs::write(&tiny_vorbis_path, &wav_tiny).unwrap();
+        fs::write(&sa_wav_path, &wav_1s).unwrap();
+
+        fs::write(
+            root.join("Assets/Audio/default_pcm.wav.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000001\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 0\n    quality: 1\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Audio/adpcm_sfx.wav.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000002\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 2\n    quality: 1\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Audio/tiny_click.wav.meta"),
+            "fileFormatVersion: 2\nguid: 10000000000000000000000000000003\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&root).unwrap();
+        let mut packed_assets = vec![
+            "assets/Assets/Audio/default_pcm.wav".to_string(),
+            "assets/Assets/Audio/adpcm_sfx.wav".to_string(),
+            "assets/Assets/Audio/tiny_click.wav".to_string(),
+            "assets/Assets/StreamingAssets/streamed_raw.wav".to_string(),
+        ];
+        let mut asset_index = vec![
+            PackedAssetEntry {
+                guid: "10000000000000000000000000000001".into(),
+                unity_path: "Assets/Audio/default_pcm.wav".into(),
+                pack_path: "assets/Assets/Audio/default_pcm.wav".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("default_pcm".into()),
+                shader_name: None,
+                texture: None,
+                audio: None,
+            },
+            PackedAssetEntry {
+                guid: "10000000000000000000000000000002".into(),
+                unity_path: "Assets/Audio/adpcm_sfx.wav".into(),
+                pack_path: "assets/Assets/Audio/adpcm_sfx.wav".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("adpcm_sfx".into()),
+                shader_name: None,
+                texture: None,
+                audio: None,
+            },
+            PackedAssetEntry {
+                guid: "10000000000000000000000000000003".into(),
+                unity_path: "Assets/Audio/tiny_click.wav".into(),
+                pack_path: "assets/Assets/Audio/tiny_click.wav".into(),
+                kind: "audio".into(),
+                main_file_id: 8300000,
+                main_name: Some("tiny_click".into()),
+                shader_name: None,
+                texture: None,
+                audio: None,
+            },
+            PackedAssetEntry {
+                guid: "10000000000000000000000000000004".into(),
+                unity_path: "Assets/StreamingAssets/streamed_raw.wav".into(),
+                pack_path: "assets/Assets/StreamingAssets/streamed_raw.wav".into(),
+                kind: "audio".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            },
+        ];
+        let mut sources = BTreeMap::new();
+        sources.insert("assets/Assets/Audio/default_pcm.wav".into(), pcm_path);
+        sources.insert("assets/Assets/Audio/adpcm_sfx.wav".into(), adpcm_path);
+        sources.insert(
+            "assets/Assets/Audio/tiny_click.wav".into(),
+            tiny_vorbis_path,
+        );
+        sources.insert(
+            "assets/Assets/StreamingAssets/streamed_raw.wav".into(),
+            sa_wav_path.clone(),
+        );
+
+        compress_android_audio_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+        )
+        .unwrap();
+
+        // 1. Default-settings PCM WAV -> FSB5 PCM16.
+        assert_eq!(
+            asset_index[0].pack_path,
+            "assets/Assets/Audio/default_pcm.wav.fsb"
+        );
+        let pcm_fsb = fs::read(&sources["assets/Assets/Audio/default_pcm.wav.fsb"]).unwrap();
+        assert!(pcm_fsb.starts_with(b"FSB5"));
+        assert_eq!(
+            unbound_bundle::fsb5::decode(&pcm_fsb, 0)
+                .unwrap()
+                .samples
+                .len(),
+            44_100
+        );
+
+        // 2. ADPCM WAV -> 4:1 FSB5 IMA-ADPCM.
+        assert_eq!(
+            asset_index[1].pack_path,
+            "assets/Assets/Audio/adpcm_sfx.wav.fsb"
+        );
+        let adpcm_fsb = fs::read(&sources["assets/Assets/Audio/adpcm_sfx.wav.fsb"]).unwrap();
+        assert!(adpcm_fsb.starts_with(b"FSB5"));
+        assert!(
+            adpcm_fsb.len() < wav_1s.len() / 3,
+            "expected >3x ADPCM shrink ({} vs {} B)",
+            adpcm_fsb.len(),
+            wav_1s.len()
+        );
+        let adpcm_decoded = unbound_bundle::fsb5::decode(&adpcm_fsb, 0).unwrap();
+        assert!(
+            adpcm_decoded.samples.len() >= 44_100 && adpcm_decoded.samples.len() < 44_100 + 64,
+            "expected IMA-ADPCM decoded samples within one 64-sample block of 44100, got {}",
+            adpcm_decoded.samples.len()
+        );
+
+        // 3. Tiny Vorbis WAV fallback -> FSB5 PCM16 (no raw .wav leak).
+        assert_eq!(
+            asset_index[2].pack_path,
+            "assets/Assets/Audio/tiny_click.wav.fsb"
+        );
+        let tiny_fsb = fs::read(&sources["assets/Assets/Audio/tiny_click.wav.fsb"]).unwrap();
+        assert!(tiny_fsb.starts_with(b"FSB5"));
+        assert_eq!(
+            unbound_bundle::fsb5::decode(&tiny_fsb, 0)
+                .unwrap()
+                .samples
+                .len(),
+            64
+        );
+
+        // 4. Control: StreamingAssets WAV stays completely untouched raw .wav.
+        assert_eq!(
+            asset_index[3].pack_path,
+            "assets/Assets/StreamingAssets/streamed_raw.wav"
+        );
+        assert_eq!(
+            sources["assets/Assets/StreamingAssets/streamed_raw.wav"],
+            sa_wav_path
         );
 
         let _ = fs::remove_dir_all(&root);

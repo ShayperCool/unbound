@@ -997,14 +997,19 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
     )
     .unwrap();
 
-    // Audio fixtures: default Vorbis WAV + AIFF outside StreamingAssets, plus raw WAV inside StreamingAssets.
+    // Audio fixtures: default Vorbis WAV + AIFF, PCM WAV, and ADPCM WAV outside StreamingAssets,
+    // plus raw WAV inside StreamingAssets.
     let wav_bytes = build_pcm_wav_1s_mono_44k();
     let aiff_bytes = build_pcm_aiff_1s_mono_44k();
     let wav_path = root.join("Assets/Audio/sfx_default.wav");
     let aiff_path = root.join("Assets/Audio/sfx_default.aiff");
+    let pcm_wav_path = root.join("Assets/Audio/sfx_pcm.wav");
+    let adpcm_wav_path = root.join("Assets/Audio/sfx_adpcm.wav");
     let sa_wav_path = root.join("Assets/StreamingAssets/raw_clip.wav");
     fs::write(&wav_path, &wav_bytes).unwrap();
     fs::write(&aiff_path, &aiff_bytes).unwrap();
+    fs::write(&pcm_wav_path, &wav_bytes).unwrap();
+    fs::write(&adpcm_wav_path, &wav_bytes).unwrap();
     fs::write(&sa_wav_path, &wav_bytes).unwrap();
     fs::write(
         root.join("Assets/Audio/sfx_default.wav.meta"),
@@ -1014,6 +1019,16 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
     fs::write(
         root.join("Assets/Audio/sfx_default.aiff.meta"),
         "fileFormatVersion: 2\nguid: a0000000000000000000000000000002\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides: {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Audio/sfx_pcm.wav.meta"),
+        "fileFormatVersion: 2\nguid: a0000000000000000000000000000004\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 0\n    quality: 1\n  platformSettingOverrides: {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Assets/Audio/sfx_adpcm.wav.meta"),
+        "fileFormatVersion: 2\nguid: a0000000000000000000000000000005\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 2\n    quality: 1\n  platformSettingOverrides: {}\n",
     )
     .unwrap();
 
@@ -1096,6 +1111,18 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
             "Assets/Audio/sfx_default.aiff",
             "audio",
             &aiff_path,
+        ),
+        (
+            "a0000000000000000000000000000004",
+            "Assets/Audio/sfx_pcm.wav",
+            "audio",
+            &pcm_wav_path,
+        ),
+        (
+            "a0000000000000000000000000000005",
+            "Assets/Audio/sfx_adpcm.wav",
+            "audio",
+            &adpcm_wav_path,
         ),
         (
             "a0000000000000000000000000000003",
@@ -1209,6 +1236,29 @@ fn android_audio_and_texture_policies_block_raw_wav_aiff_and_oversized_png_outsi
             ogg_bytes.len() < raw_len / 2,
             "{pack_key} must achieve >50% Vorbis compression ({} vs {raw_len})",
             ogg_bytes.len()
+        );
+    }
+
+    // Verify PCM and ADPCM WAVs outside StreamingAssets became valid FSB5 (never raw .wav).
+    for pack_key in [
+        "assets/Assets/Audio/sfx_pcm.wav.fsb",
+        "assets/Assets/Audio/sfx_adpcm.wav.fsb",
+    ] {
+        let fsb_bytes = fs::read(
+            sources
+                .get(pack_key)
+                .unwrap_or_else(|| panic!("expected FSB5 {pack_key}")),
+        )
+        .unwrap();
+        assert!(
+            fsb_bytes.starts_with(b"FSB5"),
+            "{pack_key} must be valid FSB5"
+        );
+        let decoded = unbound_bundle::fsb5::decode(&fsb_bytes, 0).unwrap();
+        assert!(
+            decoded.samples.len() >= 44_100 && decoded.samples.len() < 44_100 + 64,
+            "{pack_key} decoded sample count {} out of expected range",
+            decoded.samples.len()
         );
     }
 
