@@ -65,7 +65,8 @@ impl NativeBuffer {
         if self.data.is_null() || self.length <= 0 {
             return None;
         }
-        let slice = std::ptr::slice_from_raw_parts_mut(self.data, self.length as usize);
+        let len = usize::try_from(self.length).ok()?;
+        let slice = std::ptr::slice_from_raw_parts_mut(self.data, len);
         // SAFETY: Caller guarantees `self` originated from `Box::<[u8]>::into_raw` with exact length.
         Some(unsafe { Box::from_raw(slice) })
     }
