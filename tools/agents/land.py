@@ -236,17 +236,31 @@ def unit_check(command):
     return args[:2] == ['-m', 'unittest'] or bool(args and Path(args[0]).match('test_*.py'))
 
 
+def has_expansion(word):
+    return any(c in word for c in '$~*?[')
+
+
 def validate_suite(worktree, argv, label):
     """Parse a literal suite invocation strictly. Coverage inference tolerates unknown options."""
     from suite import argument_parser
     if not argv or (worktree/argv[0]).resolve() != (worktree/'tools/agents/suite.py').resolve():
         return
-    if any(any(c in arg for c in '$~*?[') for arg in argv[1:]):
-        return  # The shell determines the argument list at execution time.
+    # Only --jobs needs integer conversion. Let the real suite parse its
+    # expanded count while we still check static names and option syntax.
+    options = argv[1:]
+    for i, word in enumerate(options):
+        if has_expansion(word):
+            if word.startswith('--jobs='):
+                options[i] = '--jobs=1'
+            elif i and options[i-1] == '--jobs':
+                options[i] = '1'
     errors = io.StringIO()
     try:
         with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
-            args = argument_parser().parse_args(argv[1:])
+            parser = argument_parser()
+            args, unknown = parser.parse_known_args(options)
+            if any(not has_expansion(arg) for arg in unknown):
+                parser.error('unrecognized arguments: ' + ' '.join(unknown))
     except SystemExit as exit:
         if exit.code:
             die(2, f'{label}: {errors.getvalue().strip()}')
@@ -257,6 +271,8 @@ def validate_suite(worktree, argv, label):
         die(2, f'{label}: --update-baseline needs a full run')
     projects = worktree/'tests/projects'
     for name in args.only.split(','):
+        if has_expansion(name):
+            continue
         if not name or Path(name).name != name or not (projects/name/'Reference').is_dir():
             die(2, f'{label}: no probe with a Reference/ directory: {name}')
 
@@ -264,7 +280,7 @@ def validate_suite(worktree, argv, label):
 def validate_probes(worktree, probes, environment=None):
     """Catch mistakes before waiting for a train or building a candidate."""
     def literal(word):
-        return not any(c in word for c in '$~*?[') and not Path(word).is_relative_to('target')
+        return not has_expansion(word) and not Path(word).is_relative_to('target')
 
     for index, command in enumerate(probes, 1):
         label = f'--probe {index} ({command!r})'

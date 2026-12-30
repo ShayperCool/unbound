@@ -659,6 +659,8 @@ class ProbePreflightTests(unittest.TestCase):
                           'bash "missing script.sh"', 'UNBOUND_OFFLINE=1 python3 -B -W ignore -- missing.py',
                           'python3 tools/agents/suite.py --only absent',
                           'python3 -B ./tools/agents/suite.py --only absent',
+                          'python3 tools/agents/suite.py --only absent --release "$UNBOUND_PROBE_UNITY_VERSION"',
+                          'python3 tools/agents/suite.py --only="$PROBE,absent" --jobs="$JOBS"',
                           'FOO=1 python3 ./tools/agents/suite.py --only',
                           'python3 tools/agents/suite.py --jobs zero',
                           'python3 tools/agents/suite.py --onyl absent',
@@ -697,6 +699,7 @@ class ProbePreflightTests(unittest.TestCase):
                 './tools/agents/suite.py --only control --jobs 1',
                 'python3 -- ./tools/agents/suite.py --only=control # --ignored',
                 'python3 -B tools/agents/suite.py --only "$PROBE" --jobs "$JOBS"',
+                'python3 tools/agents/suite.py --only control --release "$UNBOUND_PROBE_UNITY_VERSION"',
                 f'python3 {script} --only control',
             ])
             with self.assertRaises(SystemExit):
