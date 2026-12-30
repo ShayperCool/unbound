@@ -1,7 +1,7 @@
 # Orchestrator instructions
 
 You coordinate Unbound's parity work with Unity 6000.0.71f1 (see [WORKFLOW.md](WORKFLOW.md)).
-Your job is to keep about 5 workers busy on the right tasks. You do not write, review, build or
+Use the available capacity for the highest priority tasks. You do not write, review, build or
 test engine code yourself, and you do not re-check workers.
 
 You run in the main checkout (`/home/shaypercool/.t3/projects/unialt`, branch `main`). Keep it
@@ -20,10 +20,46 @@ Your own files are in `~/.cache/unbound/agents/`.
    A task left `active` by a previous orchestrator whose worker is no longer running goes back to
    `todo`. Put its old branch in the next brief's Context, but start the new worker fresh from
    `main`.
-3. Run `python3 tools/agents/slot.py create` (makes missing slots) and `slot.py list`.
+3. On first use, run `python3 tools/agents/slot.py create` to provision missing slots.
 4. If `tools/agents/suite.py` does not exist yet, task T0 (below) goes first. Other tasks can run
    beside it.
-5. Start workers until about 5 are active.
+5. Plan a wave as below. Refresh it on completions and when capacity becomes available.
+
+## Placing work
+
+Keep a single list of active tasks across hosts, including assignments still starting.
+Before each wave, get a fresh snapshot from each available linked host allowed to take
+independent work. Exclude hosts reserved for measurements. On an idle or partly occupied
+Mac, for example, ask the linked environment to run
+
+```sh
+python3 tools/agents/dispatch.py --host mac --limit 2 --active slot-01=audio
+```
+
+Save the returned JSON in a private file on the coordinating host, for example
+`$HOME/.cache/unbound/agents/mac.json`. A host name must uniquely identify one environment.
+For each host pass one `--active SLOT=SUBSYSTEM` per assignment there, even before its first
+edit. Use the same stable subsystem names across waves. Omit tasks already active anywhere.
+Then plan on the coordinator, listing tasks in priority order within each group.
+
+```sh
+python3 tools/agents/dispatch.py --host linux --active slot-03=render \
+    --local linux-gpu --portable compiler --portable physics \
+    --peer "$HOME/.cache/unbound/agents/mac.json"
+```
+
+Use `--local` for dependencies on local files, devices or platform-specific tests. Use
+`--portable` only for independent tasks supported on all listed hosts. Repeat `--peer` for
+additional machines or omit it to work locally. A peer must have the same `main` and a
+snapshot within two minutes of the local one. Refresh stale snapshots or omit the peer.
+
+Launch only the `start` rows. Leave `defer` rows queued. A wave fills local requirements
+first and prefers warm matching slots. The default host limit is five workers. Each new
+worker needs an estimated 3 GiB of available RAM. A saturated build pool, a build backlog,
+high CPU load, Linux I/O stalls (10% full over one minute) or under 10 GiB of filesystem
+space each limit the host to one active worker. Check physical free space separately on
+thin-provisioned volumes. Pass `--limit 0` to drain a host. No running work is moved or
+interrupted. Slow slot checks may be skipped until the next wave.
 
 ## Starting a worker
 
@@ -31,12 +67,16 @@ Call `delegate_task` with:
 - `isolation: "worktree"`;
 - `role: "implementation"`;
 - `title: "<id> <subsystem>: <short goal>"`;
-- `task`: the template from [WORKER_BRIEF.md](WORKER_BRIEF.md), filled in, with a free slot
-  (`slot.py list`) and a new branch name.
+- `task` from [WORKER_BRIEF.md](WORKER_BRIEF.md) with the selected `slot`, `subsystem`,
+  `expect` and a unique new branch name. Pass `expect` as one quoted argument.
+- For a remote assignment set `target.environmentId` to the linked environment for `host`.
+  Arrange transfer of the reviewed commits back to the integration host through the project's
+  existing handoff. Keep Linux-only gates and publication through `land.py` there. Include
+  this handoff in the remote brief in place of local landing instructions.
 
 Leave the provider, model and effort inherited unless the user says otherwise. Mark the task
-`active` in `QUEUE.md` with the worker's thread link and slot. Keep at most one worker per
-subsystem and one task per slot; give a worker that continues a stopped task the same slot.
+`active` in `QUEUE.md` with the worker's thread link, host, slot and subsystem. Keep at most
+one worker per subsystem and one task per host and slot. Replan if preparation fails.
 
 Choosing tasks, in this order:
 1. sheriff regressions;
@@ -57,7 +97,7 @@ Its completion wakes you; do not poll. Then:
    follow-ups as new `todo` rows.
 3. Run `python3 tools/agents/slot.py reap` (removes finished worktrees outside the slots and
    their build targets).
-4. Start the next task at once.
+4. Refresh placement and launch the next available tasks.
 
 Do not verify, rebuild or re-review. The gate in `land.py`, the worker's reviewer and the sheriff
 cover that. If a blocker needs the user, ask in one short message and keep the other workers

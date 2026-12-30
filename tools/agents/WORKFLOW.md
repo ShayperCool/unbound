@@ -23,8 +23,9 @@ Machine-local state lives in `~/.cache/unbound/agents/` (not in Git):
 Its full instructions are in [ORCHESTRATOR.md](ORCHESTRATOR.md).
 
 - Writes no engine code and does not re-review or re-run workers' work.
-- Keeps about 5 workers busy, at most one per subsystem at a time (physics, particles, rendering,
-  UI Toolkit, animation, audio, assets, navigation, scripting/lifecycle, ...).
+- Uses `tools/agents/dispatch.py` to place each wave by host pressure, build queue and warm
+  slots, with one active worker per subsystem across all hosts. Only portable work may go
+  to another machine. See [Placing work](ORCHESTRATOR.md#placing-work).
 - Keeps `QUEUE.md`: one line per task with id, subsystem, goal (gap row or roadmap item), status
   (`todo`, `active`, `landed`, `blocked`), the worker thread link and the landed commit.
   Tasks come from:
@@ -35,7 +36,7 @@ Its full instructions are in [ORCHESTRATOR.md](ORCHESTRATOR.md).
   Split bigger rows before assigning them.
 - Gives each worker its own slot (see Slots below) and a branch name, with
   [WORKER_BRIEF.md](WORKER_BRIEF.md) filled in. When a worker reports, it updates the queue, runs
-  `python3 tools/agents/slot.py reap` and starts the next task at once. It acts only on
+  `python3 tools/agents/slot.py reap` and refreshes placement. It acts only on
   blockers, failures and decisions that are the user's.
 - Starts a sheriff after about every 8 landings or 3 hours, whichever comes first.
 - Restarting: `QUEUE.md`, `landed.jsonl` and `git log main` are the whole state. A fresh
@@ -50,10 +51,11 @@ a task is incremental instead of cold. No target is shared or copied between che
 tools/validation/README.md for why that is unsafe).
 
 - `python3 tools/agents/slot.py create` makes the missing slots; `slot.py list` shows each slot's
-  branch, whether it still holds work, idle time and whether its target is warm.
-- A worker starts with `python3 tools/agents/slot.py prepare <slot> <branch>`: it refuses a slot
-  that still holds unlanded commits or changes (`--discard` drops them once they are landed or
-  abandoned), then switches the slot to a new branch from `main` without an upstream (also
+  branch, pending work, idle time, target warmth and last assigned subsystem.
+- Start with `python3 tools/agents/slot.py prepare <slot> <branch> --subsystem <area> --expect '<expect>'`.
+  Preparation checks the planned HEAD and branch under a lock. It refuses changed, locked
+  or occupied slots, hidden index paths and existing branch names. Request a new assignment
+  on failure. Success switches the slot to a new branch from `main` without an upstream (also
   from `--base origin/main`) and keeps ignored files. It also installs the repository's git hooks
   (`tools/agents/git_hooks.py install`; `.git/hooks` is outside Git).
 - One slot holds one task at a time. A slot is free once its branch is on `main` and it is clean.
@@ -84,9 +86,8 @@ tools/validation/README.md for why that is unsafe).
 
 ## Worker
 
-1. Start in your slot: `python3 tools/agents/slot.py prepare <slot> <branch>`, then work only
-   there. Read `AGENTS.md`, this section and the code involved. Check that the gap is still real;
-   if not, report that and stop.
+1. Prepare your assigned slot as above, then work only there. Read `AGENTS.md`, this section
+   and the code involved. Check that the gap is still real. Otherwise report that and stop.
 2. Check the Unity contract: read the Manual and Scripting API pages for the release, including
    their limitations. Keep three things apart: what is documented, what the reference capture
    shows, and your own hypotheses.
@@ -118,7 +119,14 @@ tools/validation/README.md for why that is unsafe).
      which also makes `tests/editor_runner.py` refuse a launch. Guarded runs require Linux with
      `/proc` and pidfd support; other platforms fail explicitly before starting a probe.
 4. Implement:
-   - Build with `python3 tools/build.py -- build --release --locked -p unbound`.
+   - During development use `python3 tools/build.py -- test --locked -p <crate> --lib <filter>`
+     or a `--profile dev` build. Compatible Linux hosts use Forge automatically for these
+     iterations. For final verification build with
+     `python3 tools/build.py -- build --release --locked -p unbound`.
+   - Wrap Android gameplay detector runs with
+     [visual_repro.py run](../validation/VISUAL_REPRO.md). Keep the private archive path and
+     case ID with the finding. Iterate on the matching frame and region, then verify the fix
+     with a permanent regression test and the complete two-sided interactive run.
    - Run the managed tests and the probe against the reference. Iterate until it matches.
    - Engine-only probes use immutable matching runtimes. `suite.py` and `land.py` capture them
      automatically. For a manual replay, capture the completed build with
@@ -142,6 +150,12 @@ tools/validation/README.md for why that is unsafe).
    optional.
    If you disagree with a finding, say why in your report.
 8. Land: `python3 tools/agents/land.py --probe '<probe command>' ...`.
+   - Before queueing, landing checks shell syntax, simple executable and script paths and
+     explicit suite selections. It also runs affected standalone Python unit tests declared
+     in `fast_commands`. Keep those tests independent of build outputs. See `logs/preflight-*.log`.
+     If a second caller is already preparing a request, landing allows it up to five seconds
+     to join the train outside the integration lock. The gate validates commands again on the
+     candidate checkout. Post-land checks still run on main.
    - Run it in the background and wait for completion (`t3_background_wait`); it may queue
      behind another landing.
    - Exit 3 is a conflict: run `git rebase main`, resolve (see Conflicts), re-run the affected tests,

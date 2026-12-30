@@ -187,8 +187,9 @@ these requirements in each worker and reviewer brief.
 
 The full workflow is in [tools/agents/WORKFLOW.md](tools/agents/WORKFLOW.md). In short:
 
-- An orchestrator keeps about 5 workers busy, one per subsystem, each in its own persistent slot
-  worktree (`tools/agents/slot.py`) on a fresh branch from `main`, so builds stay incremental.
+- An orchestrator uses `tools/agents/dispatch.py` to size each wave by host pressure and assign
+  one worker per subsystem to a persistent slot (`tools/agents/slot.py`) on a new branch from
+  `main`. Prefer a warm slot for the same subsystem and send independent work to idle hosts.
   It writes no engine code and does not re-check workers.
 - A worker owns its task end to end. It probes against the Unity Editor, implements, builds,
   tests and runs the engine and the Editor as often as it needs (no budgets; the job pool bounds
@@ -217,12 +218,13 @@ The full workflow is in [tools/agents/WORKFLOW.md](tools/agents/WORKFLOW.md). In
 
 ## Toolchains
 
-- For new Rust/native builds use `python3 tools/build.py -- build --release --locked -p unbound`.
-  It takes one installed build lease, gives each checkout private targets/intermediates, and
-  shares compiler results through kache when installed, otherwise sccache (on macOS outside CI,
-  auto selects Forge from `$FORGE_HOME` when a registered plugin matches `rust-toolchain.toml`'s
-  `MAJOR.MINOR`, else kache/sccache/cargo; pass `--cache none` or `UNBOUND_BUILD_CACHE=none` to
-  force Cargo + LLVM; releases in `.github/workflows/release.yml` always use Cargo + LLVM).
+- Iterate with `python3 tools/build.py -- test --locked -p <crate> --lib <filter>` or
+  `python3 tools/build.py -- build --profile dev --locked -p unbound`. For final checks and
+  benchmarks use `python3 tools/build.py -- build --release --locked -p unbound`.
+  The wrapper takes one build lease and keeps each checkout's targets private. Outside CI,
+  auto selects a compatible Forge plugin on macOS and for native Linux development builds,
+  runs and tests. Linux release builds and landing gates use Cargo + LLVM with kache, sccache
+  or no wrapper. Use `--cache none` to force Cargo + LLVM on any host. Release CI uses LLVM.
   Inside an existing build lease add `--direct`; never nest leases. An explicit `CARGO_TARGET_DIR`
   is preserved. See `tools/validation/README.md` for setup and the parallel cache benchmark. Do not
   enable kache build-script-run caching or target seeding: our host build has outputs outside

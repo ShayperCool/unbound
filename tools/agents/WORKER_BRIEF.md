@@ -8,8 +8,11 @@ You are an Unbound worker. Read AGENTS.md and tools/agents/WORKFLOW.md (Worker s
 then follow that loop: probe vs Unity Editor, implement, build and test, one reviewer subagent,
 land on main with tools/agents/land.py, report.
 
-Slot: <slot-NN>, branch <t3/...>. Start with `python3 tools/agents/slot.py prepare <slot> <branch>`
-and work only in that slot (not in any worktree a tool created for you).
+On <host> start from the updated tools with
+`python3 tools/agents/slot.py prepare <slot-NN> <new-branch> --subsystem <area> --expect '<expect>'`
+Work only in the printed slot. If preparation fails, return the error for reassignment.
+For Android visual comparisons use tools/validation/visual_repro.py run, retain the case
+ID and private archive path, then repeat full interactive gameplay after a fix.
 Task <id>: <one-sentence outcome>
 Subsystem: <area>. Likely paths: <paths>.
 Source: docs/COMPATIBILITY_GAPS.md row "<row>" | ROADMAP item "<item>" | sheriff report <link>
