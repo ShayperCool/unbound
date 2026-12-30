@@ -902,6 +902,9 @@ impl Parser<'_> {
                         Token::Word(w) if w.eq_ignore_ascii_case("Mode") => {
                             states.fog_mode = self.value()
                         }
+                        Token::Word(w) if w.eq_ignore_ascii_case("Color") => {
+                            states.fog_color = self.color_value()
+                        }
                         _ => {}
                     }
                 }

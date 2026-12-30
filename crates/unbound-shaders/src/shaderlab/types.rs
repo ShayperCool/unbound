@@ -75,6 +75,10 @@ pub struct States {
     /// fixed-function keyword space and generated fixed-function programs
     /// (`tests/projects/fixedfunctionfog`).
     pub fog_mode: Option<Value>,
+    /// `Fog { Color (r,g,b,a) }` or `Fog { Color [_Prop] }`: overrides `unity_FogColor` in
+    /// fixed-function fog blending (e.g. `Mobile/Particles/Additive` uses `Fog { Color (0,0,0,0) }`
+    /// so additive particles fade to black instead of adding the scene fog color).
+    pub fog_color: Option<ColorValue>,
     pub tags: HashMap<String, String>,
     /// Fixed-function setup (used by passes without a program).
     pub fixed: FixedStates,
@@ -130,6 +134,7 @@ impl States {
                 .clone()
                 .or_else(|| self.conservative.clone()),
             fog_mode: other.fog_mode.clone().or_else(|| self.fog_mode.clone()),
+            fog_color: other.fog_color.clone().or_else(|| self.fog_color.clone()),
             tags,
             fixed: FixedStates {
                 lighting: b.lighting.or(a.lighting),
@@ -187,6 +192,7 @@ impl States {
             stages: f.stages.clone(),
             bindings: f.bindings.clone().unwrap_or_default(),
             fog_mode: self.fixed_fog_mode().unwrap_or(FixedFogMode::Global),
+            fog_color: self.fog_color.clone(),
         }
     }
 }

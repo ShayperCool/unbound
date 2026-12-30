@@ -66,6 +66,8 @@ pub struct FixedFunction {
     pub bindings: Vec<(String, String)>,
     /// `Fog { Mode ... }`.
     pub fog_mode: FixedFogMode,
+    /// `Fog { Color (r,g,b,a) }` / `Fog { Color [_Prop] }`: overrides `unity_FogColor` when set.
+    pub fog_color: Option<ColorValue>,
 }
 
 /// The program's source (CG: `HLSLSupport.cginc`, `UnityShaderVariables.cginc` and
@@ -238,6 +240,14 @@ pub fn generate(ff: &FixedFunction) -> Result<String> {
         )?;
     }
 
+    let fog_color_expr = if ff.fog_mode != FixedFogMode::Off {
+        ff.fog_color
+            .as_ref()
+            .map(|c| format!("{}.rgb", color(c, &mut declare)))
+    } else {
+        None
+    };
+
     let mut out = String::new();
     out.push_str("#pragma vertex unbound_ff_vert\n#pragma fragment unbound_ff_frag\n");
     out.push_str("#include \"UnityCG.cginc\"\n#include \"UnityLightingCommon.cginc\"\n");
@@ -312,12 +322,13 @@ fixed4 unbound_ff_frag(unbound_ff_v2f i) : SV_Target
     );
     out.push_str(&fragment);
     if ff.fog_mode != FixedFogMode::Off {
-        out.push_str(
+        let fog_rgb = fog_color_expr.as_deref().unwrap_or("unity_FogColor.rgb");
+        writeln!(
+            out,
             "#if defined(FOG_LINEAR) || defined(FOG_EXP) || defined(FOG_EXP2)
-    ff_previous.rgb = lerp(unity_FogColor.rgb, ff_previous.rgb, i.fog);
-#endif
-",
-        );
+    ff_previous.rgb = lerp({fog_rgb}, ff_previous.rgb, i.fog);
+#endif"
+        )?;
     }
     out.push_str("    return ff_previous;\n}\n");
     Ok(out)
@@ -565,5 +576,25 @@ mod tests {
             assert!(!src.contains("multi_compile_fog"));
             assert!(src.contains("UNITY_CALC_FOG_FACTOR_RAW(ff_fogCoord);"));
         }
+
+        let black_fog = generate(&FixedFunction {
+            fog_mode: FixedFogMode::Global,
+            fog_color: Some(ColorValue::Literal([0.0, 0.0, 0.0, 0.0])),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            black_fog.contains("lerp(fixed4(0.0, 0.0, 0.0, 0.0).rgb, ff_previous.rgb, i.fog);")
+        );
+        assert!(!black_fog.contains("unity_FogColor"));
+
+        let prop_fog = generate(&FixedFunction {
+            fog_mode: FixedFogMode::Global,
+            fog_color: Some(ColorValue::Property("_FogTint".into())),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(prop_fog.contains("fixed4 _FogTint;"));
+        assert!(prop_fog.contains("lerp(_FogTint.rgb, ff_previous.rgb, i.fog);"));
     }
 }

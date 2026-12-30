@@ -6876,3 +6876,270 @@ SubShader {
         "unflipped opaque blit control must invert sampling (top=BLUE, bottom=RED), got top={opaque_bug_top:?} bottom={opaque_bug_bottom:?}"
     );
 }
+
+/// Permanent headless GPU pixel-readback regression test for ShaderLab fixed-function
+/// `Fog { Color (...) }` overrides (used by built-in additive particle shaders such as
+/// `Mobile/Particles/Additive` so transparent/black margins fade to black instead of
+/// accumulating scene fog color across the whole particle quad).
+#[test]
+fn fixed_function_fog_color_override_blends_to_override_instead_of_scene_fog() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_fixed_fog_color_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    std::fs::write(
+        tmp_dir.join("UnityCG.cginc"),
+        r#"#define fixed float
+#define fixed2 float2
+#define fixed3 float3
+#define fixed4 float4
+float4x4 unity_ObjectToWorld;
+float4x4 unity_MatrixVP;
+float4x4 unity_MatrixV;
+float4 unity_FogColor;
+float4 unity_FogParams;
+float4 UnityObjectToClipPos(float4 pos) {
+    return mul(unity_MatrixVP, mul(unity_ObjectToWorld, pos));
+}
+float3 UnityObjectToViewPos(float4 pos) {
+    return mul(unity_MatrixV, mul(unity_ObjectToWorld, pos)).xyz;
+}
+#define UNITY_CALC_FOG_FACTOR_RAW(coord) float unityFogFactor = (coord) * unity_FogParams.z + unity_FogParams.w
+"#,
+    )
+    .unwrap();
+    std::fs::write(tmp_dir.join("UnityLightingCommon.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("HLSLSupport.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("UnityShaderVariables.cginc"), "").unwrap();
+    std::fs::write(tmp_dir.join("UnityShaderUtilities.cginc"), "").unwrap();
+
+    // Fixed-function additive pass with `Fog { Color (0,0,0,0) }` (like Mobile/Particles/Additive).
+    std::fs::write(
+        tmp_dir.join("AdditiveFogBlack.shader"),
+        r#"Shader "Tests/AdditiveFogBlack" {
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Pass {
+        Blend SrcAlpha One
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        Fog { Color (0,0,0,0) }
+        Color (1,0,0,1)
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    // Fixed-function additive pass with explicit green `Fog { Color (0,1,0,1) }`.
+    std::fs::write(
+        tmp_dir.join("AdditiveFogGreen.shader"),
+        r#"Shader "Tests/AdditiveFogGreen" {
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Pass {
+        Blend SrcAlpha One
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        Fog { Color (0,1,0,1) }
+        Color (1,0,0,1)
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    // Control: identical pass without `Fog { Color }`, which must blend to scene `unity_FogColor`.
+    std::fs::write(
+        tmp_dir.join("AdditiveFogScene.shader"),
+        r#"Shader "Tests/AdditiveFogScene" {
+SubShader {
+    Tags { "Queue"="Transparent" "RenderType"="Transparent" }
+    Pass {
+        Blend SrcAlpha One
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        Color (1,0,0,1)
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let shader_settings = unbound_shaders::Settings {
+        includes: unbound_shaders::Includes {
+            project: tmp_dir.clone(),
+            packages: Vec::new(),
+            cg_includes: Some(tmp_dir.clone()),
+        },
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let quad = 9301u64;
+    let mat_black = 9302u64;
+    let mat_green = 9303u64;
+    let mat_scene = 9304u64;
+    let v3 = |x: f32, y: f32, z: f32| crate::protocol::Vector3 { x, y, z };
+    renderer.apply(Upload::UploadMesh(
+        quad,
+        owned::Mesh {
+            positions: vec![
+                v3(-1.0, -1.0, 0.0),
+                v3(1.0, -1.0, 0.0),
+                v3(1.0, 1.0, 0.0),
+                v3(-1.0, 1.0, 0.0),
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    for (handle, shader) in [
+        (mat_black, "Tests/AdditiveFogBlack"),
+        (mat_green, "Tests/AdditiveFogGreen"),
+        (mat_scene, "Tests/AdditiveFogScene"),
+    ] {
+        renderer.apply(Upload::UpdateMaterial(
+            handle,
+            owned::Material {
+                shader: shader.into(),
+                ..Default::default()
+            },
+        ));
+    }
+
+    let render_and_sample = |r: &mut UnityRenderer, material: u64| -> [u8; 4] {
+        let mut b = CommandBatch::new();
+        b.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+        b.push(Command::Clear {
+            flags: 3,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        b.push(Command::Camera {
+            view: IDENTITY,
+            projection: IDENTITY,
+            clip_planes: Some([0.1, 100.0]),
+            flags: 0,
+        });
+        b.push(Command::Keyword("FOG_LINEAR".into(), true));
+        // Scene fog is bright blue; linear fog params force 100% fog (factor = 0) at any distance.
+        b.push(Command::Global(
+            PropName::from("unity_FogColor"),
+            owned::PropertyValue::Vector([0.2, 0.4, 1.0, 1.0]),
+        ));
+        b.push(Command::Global(
+            PropName::from("unity_FogParams"),
+            owned::PropertyValue::Vector([0.0, 0.0, -1.0, 0.0]),
+        ));
+        b.push(Command::Draw(commands::Draw {
+            mesh: quad,
+            submesh: 0,
+            material,
+            pass: -1,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties: commands::ArenaRange::EMPTY,
+            flip_winding: false,
+            raw_winding: false,
+            tint: commands::DrawTint::None,
+        }));
+        b.push(Command::EndFrame);
+        r.execute(b);
+        let px = r.read_pixels(0, [4, 4, 1, 1], false).unwrap();
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    let black_px = render_and_sample(&mut renderer, mat_black);
+    assert!(
+        black_px[0] <= 2 && black_px[1] <= 2 && black_px[2] <= 2,
+        "Fog {{ Color (0,0,0,0) }} must attenuate additive quad to black under full fog, got {black_px:?}"
+    );
+
+    let green_px = render_and_sample(&mut renderer, mat_green);
+    assert!(
+        green_px[0] <= 2 && green_px[1] >= 250 && green_px[2] <= 2,
+        "Fog {{ Color (0,1,0,1) }} must blend to green override under full fog, got {green_px:?}"
+    );
+
+    let scene_px = render_and_sample(&mut renderer, mat_scene);
+    assert!(
+        scene_px[0] <= 60 && scene_px[1] >= 90 && scene_px[2] >= 245,
+        "control pass without Fog Color must blend to scene unity_FogColor (blue), got {scene_px:?}"
+    );
+}

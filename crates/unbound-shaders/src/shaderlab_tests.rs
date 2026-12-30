@@ -988,6 +988,31 @@ fn fog_mode_metadata_inherits_and_pass_modes_override_it() {
     .unwrap();
     assert_eq!(unrecognized.passes[0].states.fixed_fog_mode(), None);
     assert_eq!(unrecognized.passes[1].states.fixed_fog_mode(), None);
+
+    let fog_color = ShaderLab::parse(
+        r#"Shader "Tests/FogColor" {
+        Category {
+            Fog { Color (0,0,0,0) }
+            SubShader {
+                Pass { SetTexture [_MainTex] { combine texture * primary } }
+                Pass { Fog { Color [_FogTint] } SetTexture [_MainTex] { combine texture } }
+            }
+        }
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        fog_color.passes[0].states.fixed_function().fog_color,
+        Some(crate::fixed::ColorValue::Literal([0.0, 0.0, 0.0, 0.0]))
+    );
+    assert_eq!(
+        fog_color.passes[1].states.fixed_function().fog_color,
+        Some(crate::fixed::ColorValue::Property("_FogTint".into()))
+    );
+    assert_ne!(
+        fog_color.passes[0].states.fixed_function(),
+        fog_color.passes[1].states.fixed_function()
+    );
 }
 
 #[test]
