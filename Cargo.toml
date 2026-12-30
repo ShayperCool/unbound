@@ -189,34 +189,22 @@ opt-level = 3
 [profile.android-release.package.unbound-bundle]
 opt-level = 3
 
-[profile.android-release.package.unbound-scene]
-opt-level = 3
-
-[profile.android-release.package.unbound-shaders]
-opt-level = 3
-
-[profile.android-release.package.unbound-android]
-opt-level = 3
-
-[profile.android-release.package.unbound-graphics]
-opt-level = 3
-
 [profile.android-release.package.flate2]
 opt-level = 3
 
 [profile.android-release.package.zlib-rs]
 opt-level = 3
 
+[profile.android-release.package.liblzma]
+opt-level = 3
+
+[profile.android-release.package.liblzma-sys]
+opt-level = 3
+
 [profile.android-release.package.lzma-rs]
 opt-level = 3
 
 [profile.android-release.package.lz4_flex]
-opt-level = 3
-
-[profile.android-release.package.fdeflate]
-opt-level = 3
-
-[profile.android-release.package.png]
 opt-level = 3
 
 [profile.android-release.package.wgpu]
@@ -228,40 +216,7 @@ opt-level = 3
 [profile.android-release.package.wgpu-hal]
 opt-level = 3
 
-[profile.android-release.package.wgpu-naga-bridge]
-opt-level = 3
-
-[profile.android-release.package.naga]
-opt-level = 3
-
-[profile.android-release.package.naga-types]
-opt-level = 3
-
-[profile.android-release.package.ash]
-opt-level = 3
-
 [profile.android-release.package.glow]
-opt-level = 3
-
-[profile.android-release.package.hashbrown]
-opt-level = 3
-
-[profile.android-release.package.rustc-hash]
-opt-level = 3
-
-[profile.android-release.package.smallvec]
-opt-level = 3
-
-[profile.android-release.package.parking_lot]
-opt-level = 3
-
-[profile.android-release.package.rayon]
-opt-level = 3
-
-[profile.android-release.package.rayon-core]
-opt-level = 3
-
-[profile.android-release.package.crossbeam-deque]
 opt-level = 3
 
 # Size-optimized mobile release profile for iOS `libunbound_ios.a`.

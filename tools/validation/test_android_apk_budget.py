@@ -780,9 +780,20 @@ class AndroidProfileLtoGuardTests(unittest.TestCase):
         self.assertIn("codegen-units = 1", profile_table)
         self.assertIn('panic = "abort"', profile_table)
         self.assertIn("strip = true", profile_table)
-        # `unbound-scene` and `unbound-shaders` are intentionally in the hot-path
-        # `opt-level = 3` set for cold-boot scene decode and GLES3 shader compilation.
-        # Keep genuinely cold/size-sensitive crates on the profile default `opt-level = "z"`.
+        # Keep hot per-frame and boot decompression crates (`unbound-bundle`, `liblzma`,
+        # `liblzma-sys`, `lz4_flex`, `flate2`, `zlib-rs`, `wgpu*`, `unbound-render`, etc.) at
+        # `opt-level = 3`, while keeping cold/size-sensitive crates on the profile default
+        # `opt-level = "z"` so stripped compressed `libunbound.so` stays <= 5.50 MiB.
+        for hot_crate in (
+            "unbound-bundle",
+            "liblzma",
+            "liblzma-sys",
+            "lz4_flex",
+            "unbound-render",
+            "unbound-world",
+            "unbound-audio",
+        ):
+            self.assertIn(f"[profile.android-release.package.{hot_crate}]", cargo_toml)
         for cold_crate in (
             "unbound-assets",
             "unbound-compat",
@@ -790,8 +801,27 @@ class AndroidProfileLtoGuardTests(unittest.TestCase):
             "unbound-project",
             "unbound-build",
             "unbound-editor-ui",
+            "unbound-scene",
+            "unbound-shaders",
+            "unbound-android",
+            "unbound-graphics",
+            "naga",
+            "naga-types",
+            "wgpu-naga-bridge",
+            "ash",
+            "png",
+            "fdeflate",
         ):
             self.assertNotIn(f"[profile.android-release.package.{cold_crate}]", cargo_toml)
+
+    def test_unbound_android_enables_native_lzma_decoder(self) -> None:
+        manifest = (self.REPO_ROOT / "crates" / "unbound-android" / "Cargo.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertRegex(
+            manifest,
+            r'unbound-bundle\s*=\s*\{[^\n]*features\s*=\s*\[[^\]]*"native-lzma"',
+        )
 
 
 if __name__ == "__main__":

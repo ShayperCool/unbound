@@ -21,7 +21,7 @@ texture2ddecoder.workspace = true
 tracing.workspace = true
 unbound-assets = { path = "../unbound-assets", default-features = false, features = ["sprite-mesh"] }
 unbound-audio.workspace = true
-unbound-bundle.workspace = true
+unbound-bundle = { path = "../unbound-bundle", features = ["native-lzma"] }
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
 unbound-jobs.workspace = true
