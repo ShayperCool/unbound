@@ -501,14 +501,20 @@ namespace UnityEngine.Tests
             var spriteA = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
             var spriteB = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
             var spriteDirect = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var spriteDirect2 = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
+            var spriteLateWaiter = (Sprite)Activator.CreateInstance(typeof(Sprite), nonPublic: true);
             spriteA.hideFlags = HideFlags.HideAndDontSave;
             spriteB.hideFlags = HideFlags.HideAndDontSave;
             spriteDirect.hideFlags = HideFlags.HideAndDontSave;
+            spriteDirect2.hideFlags = HideFlags.HideAndDontSave;
+            spriteLateWaiter.hideFlags = HideFlags.HideAndDontSave;
             resolver.Add(200, spriteDirect);
+            resolver.Add(201, spriteDirect2);
 
             var atlasA = new SpriteAtlas { name = "SharedAtlasA", hideFlags = HideFlags.HideAndDontSave };
             var atlasB = new SpriteAtlas { name = "SharedAtlasB", hideFlags = HideFlags.HideAndDontSave };
             var atlasDirect = new SpriteAtlas { name = "DirectLoadAtlas", hideFlags = HideFlags.HideAndDontSave };
+            var atlasDirect2 = new SpriteAtlas { name = "DirectLoadAtlas2", hideFlags = HideFlags.HideAndDontSave };
 
             var gridGo = new GameObject("LateAtlasGrid");
             gridGo.AddComponent<Grid>();
@@ -530,9 +536,11 @@ namespace UnityEngine.Tests
             cam.orthographic = true;
 
             int directRegCount = 0;
+            int directReg2Count = 0;
             void OnDirectReg(SpriteAtlas a)
             {
                 if (ReferenceEquals(a, atlasDirect)) directRegCount++;
+                if (ReferenceEquals(a, atlasDirect2)) directReg2Count++;
             }
             void SharedTagListener(string tag, Action<SpriteAtlas> register)
             {
@@ -584,7 +592,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(0.25f, uvAfter.x, 3);
                 Assert.Equal(0.25f, uvAfter.y, 3);
 
-                // Direct bundle load with m_PackedSprites fires atlasRegistered once, and a follow-up Register does not double-fire.
+                // Direct bundle load with m_PackedSprites fires atlasRegistered once, and a follow-up Register with no waiting sprites does not double-fire.
                 atlasDirect.ReadSerialized(
                     TestYaml.DocumentBody(MakeAtlasYaml("DirectLoadAtlas", "DirectTag", 21300103, 100, 16, 8, packedSpriteId: 200)),
                     resolver);
@@ -592,6 +600,25 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, directRegCount);
                 SpriteAtlasManager.Register(atlasDirect);
                 Assert.Equal(1, directRegCount);
+
+                // If a directly loaded atlas is later passed to SpriteAtlasManager.Register and binds a newly queued waiting sprite,
+                // atlasRegistered MUST fire so tracked UI elements rebuild.
+                spriteDirect2.ReadSerialized(TestYaml.DocumentBody(MakeSpriteYaml("SpriteDirect2", 21300104, "DirectTag2")), resolver);
+                atlasDirect2.ReadSerialized(
+                    TestYaml.DocumentBody(MakeAtlasYaml("DirectLoadAtlas2", "DirectTag2", 21300104, 100, 16, 8, packedSpriteId: 201)),
+                    resolver);
+                Assert.Equal(1, directReg2Count);
+                // Clear registered atlas table (as on reload) while game code keeps atlasDirect2 cached,
+                // then load a new sprite waiting on DirectTag2 and re-register atlasDirect2.
+                SpriteAtlasPacking.ClearAllSpriteReferences();
+                spriteLateWaiter.ReadSerialized(TestYaml.DocumentBody(MakeSpriteYaml("SpriteLateWaiter", 21300104, "DirectTag2")), resolver);
+                Assert.Null(spriteLateWaiter.texture);
+                int verBeforeUnbind = spriteDirect.m_AtlasBindVersion;
+                spriteDirect.UnbindTexture();
+                Assert.True(spriteDirect.m_AtlasBindVersion > verBeforeUnbind, "UnbindTexture must bump m_AtlasBindVersion");
+                SpriteAtlasManager.Register(atlasDirect2);
+                Assert.Same(pageA, spriteLateWaiter.texture);
+                Assert.Equal(2, directReg2Count);
             }
             finally
             {
@@ -605,9 +632,12 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(spriteA);
                 Object.DestroyImmediate(spriteB);
                 Object.DestroyImmediate(spriteDirect);
+                Object.DestroyImmediate(spriteDirect2);
+                Object.DestroyImmediate(spriteLateWaiter);
                 Object.DestroyImmediate(atlasA);
                 Object.DestroyImmediate(atlasB);
                 Object.DestroyImmediate(atlasDirect);
+                Object.DestroyImmediate(atlasDirect2);
                 Object.DestroyImmediate(pageA);
                 Object.DestroyImmediate(pageB);
             }

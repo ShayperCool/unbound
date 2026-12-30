@@ -926,6 +926,8 @@ namespace UnityEngine
             m_UV = new Vector2[m_Vertices.Length];
             m_Mesh = null;
             m_ShapeMesh = null;
+            m_AtlasBindVersion++;
+            s_AtlasBindVersion++;
         }
         public Vector2[] vertices => (Vector2[])m_Vertices.Clone();
         public ushort[] triangles => (ushort[])m_Triangles.Clone();

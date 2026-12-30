@@ -94,6 +94,12 @@ namespace UnityEngine.U2D
                 if (m_Added.Add(sprite)) Sprites.Add(sprite);
             }
 
+            internal void RemoveAt(int index)
+            {
+                m_Added.Remove(Sprites[index]);
+                Sprites.RemoveAt(index);
+            }
+
             internal void RemoveDestroyed()
             {
                 for (int i = Sprites.Count - 1; i >= 0; i--)
@@ -661,59 +667,72 @@ namespace UnityEngine.U2D
             }
         }
 
-        static void RegisterSerializedTag(string tag, SpriteAtlas spriteAtlas)
+        static bool RegisterSerializedTag(string tag, SpriteAtlas spriteAtlas)
         {
-            if (string.IsNullOrEmpty(tag)) return;
+            if (string.IsNullOrEmpty(tag)) return false;
             if (!s_RegisteredSerializedByTag.TryGetValue(tag, out var list))
                 s_RegisteredSerializedByTag[tag] = list = new List<SpriteAtlas>(1);
             for (int i = list.Count - 1; i >= 0; i--)
                 if (list[i] == null) list.RemoveAt(i);
             if (!list.Contains(spriteAtlas)) list.Add(spriteAtlas);
-            if (!s_WaitingSerialized.TryGetValue(tag, out var waiting)) return;
+            if (!s_WaitingSerialized.TryGetValue(tag, out var waiting)) return false;
+            bool boundAny = false;
             for (int i = waiting.Sprites.Count - 1; i >= 0; i--)
             {
                 var sprite = waiting.Sprites[i];
                 if (sprite == null)
                 {
-                    waiting.Sprites.RemoveAt(i);
+                    waiting.RemoveAt(i);
                     continue;
                 }
                 if (sprite.m_SerializedRenderDataKey is { } key && spriteAtlas.TryBindSerializedSprite(sprite, key))
-                    waiting.Sprites.RemoveAt(i);
+                {
+                    waiting.RemoveAt(i);
+                    boundAny = true;
+                }
             }
             if (waiting.Sprites.Count == 0)
                 s_WaitingSerialized.Remove(tag);
+            return boundAny;
         }
 
         /// <summary>An atlas given to an atlasRequested callback: its waiting sprites bind to it
         /// (whether master or variant; a sprite waiting on multiple excluded tags re-binds to each
         /// matching atlas registered, matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/spriteatlasmultibind).</summary>
-        internal static void Register(SpriteAtlas spriteAtlas)
+        /// tests/projects/spriteatlasmultibind). Returns true if any waiting sprite bound during
+        /// this call.</summary>
+        internal static bool Register(SpriteAtlas spriteAtlas)
         {
-            if (spriteAtlas == null) return;
+            if (spriteAtlas == null) return false;
+            bool boundWaiting = false;
             if (spriteAtlas.HasSerializedRenderData)
             {
                 var primaryTag = spriteAtlas.tag;
-                RegisterSerializedTag(primaryTag, spriteAtlas);
+                if (RegisterSerializedTag(primaryTag, spriteAtlas))
+                    boundWaiting = true;
                 if (!string.IsNullOrEmpty(spriteAtlas.name)
-                    && !string.Equals(spriteAtlas.name, primaryTag, StringComparison.Ordinal))
-                    RegisterSerializedTag(spriteAtlas.name, spriteAtlas);
+                    && !string.Equals(spriteAtlas.name, primaryTag, StringComparison.Ordinal)
+                    && RegisterSerializedTag(spriteAtlas.name, spriteAtlas))
+                    boundWaiting = true;
             }
-            if (!Active) return;
+            if (!Active) return boundWaiting;
             EnsureAtlasPacked(spriteAtlas);
             var atlas = Find(spriteAtlas);
-            if (atlas == null) return;
+            if (atlas == null) return boundWaiting;
             atlas.Registered = true;
             if (!s_RegisteredByTag.TryGetValue(atlas.Tag, out var registered))
                 s_RegisteredByTag[atlas.Tag] = registered = new List<Atlas>(1);
             if (!registered.Contains(atlas)) registered.Add(atlas);
-            if (!s_Waiting.TryGetValue(atlas.Tag, out var waiting)) return;
+            if (!s_Waiting.TryGetValue(atlas.Tag, out var waiting)) return boundWaiting;
             s_Waiting.Remove(atlas.Tag);
             foreach (var sprite in waiting.Sprites)
                 if (sprite != null && sprite.m_AtlasBinding is (string Texture, long FileId) key
                     && atlas.ByKey.TryGetValue(key, out var binding))
+                {
                     Bind(sprite, binding);
+                    boundWaiting = true;
+                }
+            return boundWaiting;
         }
 
         static Atlas Find(SpriteAtlas spriteAtlas)

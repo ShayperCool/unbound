@@ -25,11 +25,11 @@ namespace UnityEngine.U2D
 
         internal static void Register(SpriteAtlas spriteAtlas)
         {
-            SpriteAtlasPacking.Register(spriteAtlas);
+            bool boundWaiting = SpriteAtlasPacking.Register(spriteAtlas);
             if (spriteAtlas != null && spriteAtlas.m_RegisteredOnLoad)
             {
                 spriteAtlas.m_RegisteredOnLoad = false;
-                return;
+                if (!boundWaiting) return;
             }
             atlasRegistered?.Invoke(spriteAtlas);
         }
