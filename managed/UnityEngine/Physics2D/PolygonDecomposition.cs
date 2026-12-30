@@ -12,61 +12,125 @@ namespace Unbound.Runtime
     internal static class PolygonDecomposition
     {
         const int MaxVertices = Unbound.Box2D.Common.Settings.MaxPolygonVertices;
+        const float DedupEpsilon = 1e-6f;
+        const float DedupEpsilonSq = DedupEpsilon * DedupEpsilon;
+        const float ConvexTolerance = -1e-9f;
+        const float BlockerCrossTolerance = 1e-7f;
 
         internal static List<List<V>> ConvexPieces(IReadOnlyList<V> outline)
         {
             var result = new List<List<V>>();
+            if (outline == null || outline.Count < 3) return result;
             var points = Clean(outline);
             if (points.Count < 3) return result;
-            if (SignedArea(points) < 0f) points.Reverse();
-            if (points.Count <= MaxVertices && IsConvex(points))
+            float area = SignedArea(points);
+            if (MathF.Abs(area) <= 1e-12f) return result;
+            if (area < 0f) points.Reverse();
+            if (IsConvex(points))
             {
-                result.Add(points);
+                if (points.Count <= MaxVertices)
+                {
+                    result.Add(points);
+                    return result;
+                }
+                SliceConvex(points, result);
                 return result;
             }
 
             var triangles = Triangulate(points);
-            var polygons = new List<List<int>>();
-            foreach (var t in triangles) polygons.Add(new List<int> { t.A, t.B, t.C });
-            Merge(points, polygons);
-            foreach (var polygon in polygons)
+            if (triangles.Count == 0) return result;
+            MergeAndEmit(points, triangles, reverseOrder: false, result);
+            return result;
+        }
+
+        /// <summary>Directly partitions a counter-clockwise convex polygon with more than
+        /// <see cref="MaxVertices"/> vertices into convex fan slices in O(N) time.</summary>
+        static void SliceConvex(List<V> points, List<List<V>> result)
+        {
+            int n = points.Count;
+            const int step = MaxVertices - 2;
+            var anchor = points[0];
+            for (int start = 1; start < n - 1; start += step)
             {
-                var piece = new List<V>(polygon.Count);
-                foreach (var i in polygon) piece.Add(points[i]);
+                int end = Math.Min(start + step, n - 1);
+                var piece = new List<V>(end - start + 2) { anchor };
+                for (int k = start; k <= end; k++) piece.Add(points[k]);
                 result.Add(piece);
             }
-            return result;
+        }
+
+        static bool IsCollinearBetween(V a, V b, V c)
+        {
+            float scale = MathF.Max(1e-12f, V.Distance(a, c));
+            return MathF.Abs(Cross(b - a, c - a)) / scale <= 1e-6f && V.Dot(b - a, c - b) >= 0f;
         }
 
         static List<V> Clean(IReadOnlyList<V> outline)
         {
-            const float epsilon = 1e-6f;
-            var points = new List<V>(outline.Count);
-            foreach (var p in outline)
-                if (points.Count == 0 || V.DistanceSquared(points[points.Count - 1], p) > epsilon * epsilon)
-                    points.Add(p);
-            while (points.Count > 1 && V.DistanceSquared(points[0], points[points.Count - 1]) <= epsilon * epsilon)
-                points.RemoveAt(points.Count - 1);
-            // Collinear points add nothing but degenerate triangles.
-            bool removed = true;
-            while (removed && points.Count > 3)
+            int rawCount = outline.Count;
+            var dedup = new List<V>(rawCount);
+            for (int i = 0; i < rawCount; i++)
             {
-                removed = false;
-                for (int i = 0; i < points.Count; i++)
+                var p = outline[i];
+                if (!float.IsFinite(p.X) || !float.IsFinite(p.Y)) continue;
+                if (dedup.Count == 0 || V.DistanceSquared(dedup[dedup.Count - 1], p) > DedupEpsilonSq)
+                    dedup.Add(p);
+            }
+            while (dedup.Count > 1 && V.DistanceSquared(dedup[0], dedup[dedup.Count - 1]) <= DedupEpsilonSq)
+                dedup.RemoveAt(dedup.Count - 1);
+
+            int m = dedup.Count;
+            if (m <= 3) return dedup;
+
+            // O(N) cyclic collinear removal using a doubly-linked ring and worklist stack:
+            // removing vertex i only changes collinearity for prev[i] and next[i], so each
+            // vertex is pushed initially once and at most twice per removal (< 3m pops total).
+            var prev = new int[m];
+            var next = new int[m];
+            var alive = new bool[m];
+            var inQueue = new bool[m];
+            var stack = new int[m * 3];
+            int sp = 0;
+            for (int i = 0; i < m; i++)
+            {
+                prev[i] = i == 0 ? m - 1 : i - 1;
+                next[i] = i == m - 1 ? 0 : i + 1;
+                alive[i] = true;
+                inQueue[i] = true;
+            }
+            // Push in reverse so index 0 is popped first, matching sequential scan order.
+            for (int i = m - 1; i >= 0; i--) stack[sp++] = i;
+
+            int remaining = m;
+            while (sp > 0 && remaining > 3)
+            {
+                int i = stack[--sp];
+                inQueue[i] = false;
+                if (!alive[i]) continue;
+                int p = prev[i];
+                int n = next[i];
+                if (IsCollinearBetween(dedup[p], dedup[i], dedup[n]))
                 {
-                    var a = points[(i + points.Count - 1) % points.Count];
-                    var b = points[i];
-                    var c = points[(i + 1) % points.Count];
-                    float scale = Math.Max(1e-12f, V.Distance(a, c));
-                    if (Math.Abs(Cross(b - a, c - a)) / scale <= 1e-6f && V.Dot(b - a, c - b) >= 0f)
-                    {
-                        points.RemoveAt(i);
-                        removed = true;
-                        break;
-                    }
+                    alive[i] = false;
+                    next[p] = n;
+                    prev[n] = p;
+                    remaining--;
+                    if (!inQueue[n]) { inQueue[n] = true; stack[sp++] = n; }
+                    if (!inQueue[p]) { inQueue[p] = true; stack[sp++] = p; }
                 }
             }
-            return points;
+
+            if (remaining == m) return dedup;
+            var cleaned = new List<V>(remaining);
+            int first = 0;
+            while (first < m && !alive[first]) first++;
+            int cur = first;
+            for (int k = 0; k < remaining; k++)
+            {
+                cleaned.Add(dedup[cur]);
+                cur = next[cur];
+            }
+            return cleaned;
         }
 
         static float Cross(V a, V b) => a.X * b.Y - a.Y * b.X;
@@ -74,31 +138,21 @@ namespace Unbound.Runtime
         static float SignedArea(List<V> points)
         {
             float area = 0f;
-            for (int i = 0; i < points.Count; i++)
-                area += Cross(points[i], points[(i + 1) % points.Count]);
+            int n = points.Count;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+                area += Cross(points[j], points[i]);
             return area * 0.5f;
         }
 
         static bool IsConvex(List<V> points)
         {
-            for (int i = 0; i < points.Count; i++)
+            int n = points.Count;
+            for (int i = 0; i < n; i++)
             {
                 var a = points[i];
-                var b = points[(i + 1) % points.Count];
-                var c = points[(i + 2) % points.Count];
-                if (Cross(b - a, c - b) < -1e-9f) return false;
-            }
-            return true;
-        }
-
-        static bool IsConvex(List<V> points, List<int> polygon)
-        {
-            for (int i = 0; i < polygon.Count; i++)
-            {
-                var a = points[polygon[i]];
-                var b = points[polygon[(i + 1) % polygon.Count]];
-                var c = points[polygon[(i + 2) % polygon.Count]];
-                if (Cross(b - a, c - b) < -1e-9f) return false;
+                var b = points[i + 1 < n ? i + 1 : i + 1 - n];
+                var c = points[i + 2 < n ? i + 2 : i + 2 - n];
+                if (Cross(b - a, c - b) < ConvexTolerance) return false;
             }
             return true;
         }
@@ -110,67 +164,145 @@ namespace Unbound.Runtime
 
         static List<Triangle> Triangulate(List<V> points)
         {
-            var triangles = new List<Triangle>();
-            var remaining = new List<int>(points.Count);
-            for (int i = 0; i < points.Count; i++) remaining.Add(i);
-            int guard = 0;
-            while (remaining.Count > 3 && guard++ < points.Count * points.Count)
+            int n = points.Count;
+            var triangles = new List<Triangle>(Math.Max(0, n - 2));
+            if (n < 3) return triangles;
+
+            var prev = new int[n];
+            var next = new int[n];
+            // Blocker list tracks reflex or collinear vertices (Cross <= 0); in a simple polygon,
+            // any candidate ear containing another vertex must contain at least one blocker.
+            var blockers = new int[n];
+            var blockerPos = new int[n];
+            int blockerCount = 0;
+
+            for (int i = 0; i < n; i++)
             {
-                bool clipped = false;
-                for (int i = 0; i < remaining.Count; i++)
+                prev[i] = i == 0 ? n - 1 : i - 1;
+                next[i] = i == n - 1 ? 0 : i + 1;
+                blockerPos[i] = -1;
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (Cross(points[i] - points[prev[i]], points[next[i]] - points[i]) <= BlockerCrossTolerance)
                 {
-                    int ia = remaining[(i + remaining.Count - 1) % remaining.Count];
-                    int ib = remaining[i];
-                    int ic = remaining[(i + 1) % remaining.Count];
-                    if (!IsEar(points, remaining, ia, ib, ic)) continue;
-                    triangles.Add(new Triangle { A = ia, B = ib, C = ic });
-                    remaining.RemoveAt(i);
-                    clipped = true;
-                    break;
-                }
-                if (!clipped)
-                {
-                    // Not a simple polygon (self-intersecting or degenerate): clip the most convex
-                    // corner and go on, as there is no exact answer.
-                    int best = 0;
-                    float bestCross = float.NegativeInfinity;
-                    for (int i = 0; i < remaining.Count; i++)
-                    {
-                        var a = points[remaining[(i + remaining.Count - 1) % remaining.Count]];
-                        var b = points[remaining[i]];
-                        var c = points[remaining[(i + 1) % remaining.Count]];
-                        float cross = Cross(b - a, c - b);
-                        if (cross > bestCross) { bestCross = cross; best = i; }
-                    }
-                    int ja = remaining[(best + remaining.Count - 1) % remaining.Count];
-                    int jc = remaining[(best + 1) % remaining.Count];
-                    if (bestCross > 0f) triangles.Add(new Triangle { A = ja, B = remaining[best], C = jc });
-                    remaining.RemoveAt(best);
+                    blockerPos[i] = blockerCount;
+                    blockers[blockerCount++] = i;
                 }
             }
-            if (remaining.Count == 3)
+
+            void RemoveBlocker(int v)
             {
-                var a = points[remaining[0]];
-                var b = points[remaining[1]];
-                var c = points[remaining[2]];
-                if (Cross(b - a, c - b) > 0f)
-                    triangles.Add(new Triangle { A = remaining[0], B = remaining[1], C = remaining[2] });
+                int pos = blockerPos[v];
+                if (pos < 0) return;
+                int last = blockers[--blockerCount];
+                blockers[pos] = last;
+                blockerPos[last] = pos;
+                blockerPos[v] = -1;
+            }
+
+            void UpdateBlocker(int v)
+            {
+                bool isBlocker = Cross(points[v] - points[prev[v]], points[next[v]] - points[v]) <= BlockerCrossTolerance;
+                if (isBlocker)
+                {
+                    if (blockerPos[v] < 0)
+                    {
+                        blockerPos[v] = blockerCount;
+                        blockers[blockerCount++] = v;
+                    }
+                }
+                else
+                {
+                    RemoveBlocker(v);
+                }
+            }
+
+            int remaining = n;
+            int cursor = 0;
+            int noClipSteps = 0;
+            while (remaining > 3)
+            {
+                int ib = cursor;
+                int ia = prev[ib];
+                int ic = next[ib];
+                if (IsEarWithBlockers(points, blockers, blockerCount, ia, ib, ic))
+                {
+                    triangles.Add(new Triangle { A = ia, B = ib, C = ic });
+                    RemoveBlocker(ib);
+                    next[ia] = ic;
+                    prev[ic] = ia;
+                    remaining--;
+                    UpdateBlocker(ia);
+                    UpdateBlocker(ic);
+                    cursor = ic;
+                    noClipSteps = 0;
+                    continue;
+                }
+
+                cursor = ic;
+                if (++noClipSteps < remaining) continue;
+
+                // Not a simple polygon (self-intersecting or degenerate): clip the most convex
+                // corner and go on, as there is no exact answer.
+                int best = cursor;
+                float bestCross = float.NegativeInfinity;
+                int walk = cursor;
+                for (int k = 0; k < remaining; k++)
+                {
+                    int wa = prev[walk];
+                    int wc = next[walk];
+                    float cross = Cross(points[walk] - points[wa], points[wc] - points[walk]);
+                    if (cross > bestCross) { bestCross = cross; best = walk; }
+                    walk = wc;
+                }
+                int ja = prev[best];
+                int jc = next[best];
+                if (bestCross > 0f) triangles.Add(new Triangle { A = ja, B = best, C = jc });
+                RemoveBlocker(best);
+                next[ja] = jc;
+                prev[jc] = ja;
+                remaining--;
+                UpdateBlocker(ja);
+                UpdateBlocker(jc);
+                cursor = jc;
+                noClipSteps = 0;
+            }
+
+            if (remaining == 3)
+            {
+                int ia = cursor;
+                int ib = next[ia];
+                int ic = next[ib];
+                if (Cross(points[ib] - points[ia], points[ic] - points[ib]) > 0f)
+                    triangles.Add(new Triangle { A = ia, B = ib, C = ic });
             }
             return triangles;
         }
 
-        static bool IsEar(List<V> points, List<int> remaining, int ia, int ib, int ic)
+        static bool IsEarWithBlockers(List<V> points, int[] blockers, int blockerCount, int ia, int ib, int ic)
         {
             var a = points[ia];
             var b = points[ib];
             var c = points[ic];
-            if (Cross(b - a, c - b) <= 0f) return false;
-            foreach (var j in remaining)
+            var ab = b - a;
+            var bc = c - b;
+            if (Cross(ab, bc) <= 0f) return false;
+            var ca = a - c;
+
+            float minX = MathF.Min(a.X, MathF.Min(b.X, c.X));
+            float maxX = MathF.Max(a.X, MathF.Max(b.X, c.X));
+            float minY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y));
+            float maxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
+
+            for (int k = 0; k < blockerCount; k++)
             {
+                int j = blockers[k];
                 if (j == ia || j == ib || j == ic) continue;
                 var p = points[j];
+                if (p.X < minX || p.X > maxX || p.Y < minY || p.Y > maxY) continue;
                 if (p == a || p == b || p == c) continue;
-                if (Cross(b - a, p - a) >= 0f && Cross(c - b, p - b) >= 0f && Cross(a - c, p - c) >= 0f) return false;
+                if (Cross(ab, p - a) >= 0f && Cross(bc, p - b) >= 0f && Cross(ca, p - c) >= 0f) return false;
             }
             return true;
         }
@@ -185,8 +317,8 @@ namespace Unbound.Runtime
         internal static List<List<V>> TilePieces(IReadOnlyList<V> outline)
         {
             var result = new List<List<V>>();
+            if (outline == null || outline.Count < 3) return result;
             var points = new List<V>(outline);
-            if (points.Count < 3) return result;
             if (points.Count <= MaxVertices && (IsConvex(points) || IsConvexClockwise(points)))
             {
                 if (SignedArea(points) < 0f) points.Reverse();
@@ -194,67 +326,140 @@ namespace Unbound.Runtime
                 return result;
             }
             var triangles = WalkingEars(points);
-            var polygons = new List<List<int>>();
-            for (int i = triangles.Count - 1; i >= 0; i--) polygons.Add(new List<int> { triangles[i].A, triangles[i].B, triangles[i].C });
-            Merge(points, polygons);
-            foreach (var polygon in polygons)
-            {
-                var piece = new List<V>(polygon.Count);
-                foreach (var i in polygon) piece.Add(points[i]);
-                result.Add(piece);
-            }
+            if (triangles.Count == 0) return result;
+            MergeAndEmit(points, triangles, reverseOrder: true, result);
             return result;
         }
 
         static bool IsConvexClockwise(List<V> points)
         {
-            for (int i = 0; i < points.Count; i++)
+            int n = points.Count;
+            for (int i = 0; i < n; i++)
             {
                 var a = points[i];
-                var b = points[(i + 1) % points.Count];
-                var c = points[(i + 2) % points.Count];
+                var b = points[i + 1 < n ? i + 1 : i + 1 - n];
+                var c = points[i + 2 < n ? i + 2 : i + 2 - n];
                 if (Cross(b - a, c - b) > 1e-9f) return false;
             }
             return true;
         }
 
+        /// <summary>Preserves the exact walking ear order of Unity's triangulation while removing
+        /// O(N) array shifts (doubly-linked ring) and pruning point-in-triangle tests via AABB +
+        /// reflex/collinear blockers.</summary>
         static List<Triangle> WalkingEars(List<V> points)
         {
-            var triangles = new List<Triangle>();
             int n = points.Count;
-            var index = new int[n];
+            var triangles = new List<Triangle>(Math.Max(0, n - 2));
+            if (n < 3) return triangles;
+
             bool ccw = SignedArea(points) > 0f;
-            for (int i = 0; i < n; i++) index[i] = ccw ? i : n - 1 - i;
-            int nv = n, count = 2 * nv;
-            for (int v = nv - 1; nv > 2;)
+            var vert = new int[n];
+            var prev = new int[n];
+            var next = new int[n];
+            var blockers = new int[n];
+            var blockerPos = new int[n];
+            int blockerCount = 0;
+
+            for (int i = 0; i < n; i++)
+            {
+                vert[i] = ccw ? i : n - 1 - i;
+                prev[i] = i == 0 ? n - 1 : i - 1;
+                next[i] = i == n - 1 ? 0 : i + 1;
+                blockerPos[i] = -1;
+            }
+            for (int i = 0; i < n; i++)
+            {
+                var pa = points[vert[prev[i]]];
+                var pb = points[vert[i]];
+                var pc = points[vert[next[i]]];
+                if (Cross(pb - pa, pc - pb) <= BlockerCrossTolerance)
+                {
+                    blockerPos[i] = blockerCount;
+                    blockers[blockerCount++] = i;
+                }
+            }
+
+            void RemoveBlocker(int node)
+            {
+                int pos = blockerPos[node];
+                if (pos < 0) return;
+                int last = blockers[--blockerCount];
+                blockers[pos] = last;
+                blockerPos[last] = pos;
+                blockerPos[node] = -1;
+            }
+
+            void UpdateBlocker(int node)
+            {
+                var pa = points[vert[prev[node]]];
+                var pb = points[vert[node]];
+                var pc = points[vert[next[node]]];
+                bool isBlocker = Cross(pb - pa, pc - pb) <= BlockerCrossTolerance;
+                if (isBlocker)
+                {
+                    if (blockerPos[node] < 0)
+                    {
+                        blockerPos[node] = blockerCount;
+                        blockers[blockerCount++] = node;
+                    }
+                }
+                else
+                {
+                    RemoveBlocker(node);
+                }
+            }
+
+            int nv = n;
+            int count = 2 * nv;
+            // Start with u = last node (n - 1), v = 0, w = 1 — identical to array-shift walker.
+            int u = n - 1;
+            while (nv > 2)
             {
                 if (count-- <= 0) break;
-                int u = v;
-                if (nv <= u) u = 0;
-                v = u + 1;
-                if (nv <= v) v = 0;
-                int w = v + 1;
-                if (nv <= w) w = 0;
-                if (!IsWalkingEar(points, index, nv, u, v, w)) continue;
-                triangles.Add(new Triangle { A = index[u], B = index[v], C = index[w] });
-                for (int s = v; s + 1 < nv; s++) index[s] = index[s + 1];
+                int v = next[u];
+                int w = next[v];
+                if (!IsWalkingEar(points, vert, blockers, blockerCount, u, v, w))
+                {
+                    u = v;
+                    continue;
+                }
+                triangles.Add(new Triangle { A = vert[u], B = vert[v], C = vert[w] });
+                RemoveBlocker(v);
+                next[u] = w;
+                prev[w] = u;
                 nv--;
+                UpdateBlocker(u);
+                UpdateBlocker(w);
+                // After removing v, the next iteration's u is w (matching the left-shifted index).
+                u = w;
                 count = 2 * nv;
             }
             return triangles;
         }
 
-        static bool IsWalkingEar(List<V> points, int[] index, int n, int u, int v, int w)
+        static bool IsWalkingEar(List<V> points, int[] vert, int[] blockers, int blockerCount, int u, int v, int w)
         {
-            var a = points[index[u]];
-            var b = points[index[v]];
-            var c = points[index[w]];
-            if (Cross(b - a, c - a) < 1e-10f) return false;
-            for (int p = 0; p < n; p++)
+            var a = points[vert[u]];
+            var b = points[vert[v]];
+            var c = points[vert[w]];
+            var ab = b - a;
+            if (Cross(ab, c - a) < 1e-10f) return false;
+            var bc = c - b;
+            var ca = a - c;
+
+            float minX = MathF.Min(a.X, MathF.Min(b.X, c.X));
+            float maxX = MathF.Max(a.X, MathF.Max(b.X, c.X));
+            float minY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y));
+            float maxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
+
+            for (int k = 0; k < blockerCount; k++)
             {
+                int p = blockers[k];
                 if (p == u || p == v || p == w) continue;
-                var q = points[index[p]];
-                if (Cross(b - a, q - a) > 0f && Cross(c - b, q - b) > 0f && Cross(a - c, q - c) > 0f) return false;
+                var q = points[vert[p]];
+                if (q.X <= minX || q.X >= maxX || q.Y <= minY || q.Y >= maxY) continue;
+                if (Cross(ab, q - a) > 0f && Cross(bc, q - b) > 0f && Cross(ca, q - c) > 0f) return false;
             }
             return true;
         }
@@ -264,32 +469,43 @@ namespace Unbound.Runtime
         internal static List<List<V>> ConvexPiecesWithHoles(List<List<V>> paths)
         {
             var outers = new List<List<V>>();
+            var outerAreas = new List<float>();
             var holes = new List<List<V>>();
             foreach (var path in paths)
             {
                 if (path.Count < 3) continue;
-                (SignedArea(path) >= 0f ? outers : holes).Add(new List<V>(path));
+                float area = SignedArea(path);
+                if (area >= 0f)
+                {
+                    outers.Add(new List<V>(path));
+                    outerAreas.Add(area);
+                }
+                else
+                {
+                    holes.Add(new List<V>(path));
+                }
             }
-            var owned = new List<List<V>>[outers.Count];
-            for (int i = 0; i < outers.Count; i++) owned[i] = new List<List<V>>();
+            var owned = new List<(List<V> Hole, float MaxX)>[outers.Count];
+            for (int i = 0; i < outers.Count; i++) owned[i] = new List<(List<V>, float)>();
             foreach (var hole in holes)
             {
                 int best = -1;
                 float bestArea = float.MaxValue;
+                var sample = hole[0];
                 for (int i = 0; i < outers.Count; i++)
                 {
-                    float area = SignedArea(outers[i]);
-                    if (area < bestArea && Contains(outers[i], hole[0])) { best = i; bestArea = area; }
+                    float area = outerAreas[i];
+                    if (area < bestArea && Contains(outers[i], sample)) { best = i; bestArea = area; }
                 }
-                if (best >= 0) owned[best].Add(hole);
+                if (best >= 0) owned[best].Add((hole, MaxX(hole)));
             }
             var result = new List<List<V>>();
             for (int i = 0; i < outers.Count; i++)
             {
                 var polygon = outers[i];
                 // Holes from the rightmost in.
-                owned[i].Sort((a, b) => MaxX(b).CompareTo(MaxX(a)));
-                foreach (var hole in owned[i]) polygon = Bridge(polygon, hole);
+                owned[i].Sort((a, b) => b.MaxX.CompareTo(a.MaxX));
+                foreach (var entry in owned[i]) polygon = Bridge(polygon, entry.Hole);
                 result.AddRange(TilePieces(polygon));
             }
             return result;
@@ -298,7 +514,7 @@ namespace Unbound.Runtime
         static float MaxX(List<V> path)
         {
             float x = float.MinValue;
-            foreach (var p in path) x = Math.Max(x, p.X);
+            for (int i = 0; i < path.Count; i++) x = MathF.Max(x, path[i].X);
             return x;
         }
 
@@ -343,56 +559,194 @@ namespace Unbound.Runtime
 
         static bool Crosses(V a, V b, List<V> path)
         {
-            for (int i = 0; i < path.Count; i++)
+            var ab = b - a;
+            int n = path.Count;
+            for (int i = 0; i < n; i++)
             {
                 var c = path[i];
-                var d = path[(i + 1) % path.Count];
+                var d = path[i + 1 < n ? i + 1 : 0];
                 if (c == a || c == b || d == a || d == b) continue;
-                float d1 = Cross(b - a, c - a), d2 = Cross(b - a, d - a);
-                float d3 = Cross(d - c, a - c), d4 = Cross(d - c, b - c);
-                if (((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f)) && ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f))) return true;
+                float d1 = Cross(ab, c - a), d2 = Cross(ab, d - a);
+                if (!((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f))) continue;
+                var cd = d - c;
+                float d3 = Cross(cd, a - c), d4 = Cross(cd, b - c);
+                if ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f)) return true;
             }
             return false;
         }
 
-        /// <summary>Merges polygons across shared diagonals while they stay convex and small enough.</summary>
-        static void Merge(List<V> points, List<List<int>> polygons)
+        static int HashEdge(int u, int v)
         {
-            bool merged = true;
-            while (merged)
+            unchecked
             {
-                merged = false;
-                for (int i = 0; i < polygons.Count && !merged; i++)
-                {
-                    for (int j = i + 1; j < polygons.Count && !merged; j++)
-                    {
-                        var joined = Join(polygons[i], polygons[j]);
-                        if (joined == null || joined.Count > MaxVertices || !IsConvex(points, joined)) continue;
-                        polygons[i] = joined;
-                        polygons.RemoveAt(j);
-                        merged = true;
-                    }
-                }
+                uint h = (uint)u * 2654435761u ^ ((uint)v * 2246822519u);
+                h ^= h >> 16;
+                return (int)h;
             }
         }
 
-        /// <summary>Two counter-clockwise polygons sharing an edge (u→v in one, v→u in the other) as one.</summary>
-        static List<int> Join(List<int> p, List<int> q)
+        static int FindEdge(int[] polyVert, int off, int count, int u, int v)
         {
-            for (int i = 0; i < p.Count; i++)
+            for (int k = 0; k < count; k++)
             {
-                int u = p[i], v = p[(i + 1) % p.Count];
-                for (int j = 0; j < q.Count; j++)
+                if (polyVert[off + k] == u && polyVert[off + (k + 1 == count ? 0 : k + 1)] == v)
+                    return k;
+            }
+            return -1;
+        }
+
+        /// <summary>Merges triangles across shared diagonals while they stay convex and within
+        /// <see cref="MaxVertices"/> vertices, using flat fixed-stride polygon storage and a
+        /// directed half-edge hash table (O(N) amortized, zero per-polygon list allocations) while
+        /// preserving exact greedy merge order.</summary>
+        static void MergeAndEmit(List<V> points, List<Triangle> triangles, bool reverseOrder, List<List<V>> result)
+        {
+            int polyCount = triangles.Count;
+            if (polyCount == 1)
+            {
+                var t = triangles[0];
+                result.Add(new List<V>(3) { points[t.A], points[t.B], points[t.C] });
+                return;
+            }
+
+            var polyVert = new int[polyCount * MaxVertices];
+            var polyEdge = new int[polyCount * MaxVertices];
+            var polyLen = new int[polyCount];
+
+            int totalEdges = polyCount * 3;
+            int bucketSize = 16;
+            while (bucketSize < totalEdges * 2) bucketSize <<= 1;
+            int mask = bucketSize - 1;
+
+            var bucketHead = new int[bucketSize];
+            Array.Fill(bucketHead, -1);
+            var edgeU = new int[totalEdges];
+            var edgeV = new int[totalEdges];
+            var edgePoly = new int[totalEdges];
+            var edgeNext = new int[totalEdges];
+
+            int edgeCursor = 0;
+            for (int i = 0; i < polyCount; i++)
+            {
+                var t = triangles[reverseOrder ? polyCount - 1 - i : i];
+                int off = i * MaxVertices;
+                polyVert[off] = t.A;
+                polyVert[off + 1] = t.B;
+                polyVert[off + 2] = t.C;
+                polyLen[i] = 3;
+
+                for (int k = 0; k < 3; k++)
                 {
-                    if (q[j] != v || q[(j + 1) % q.Count] != u) continue;
-                    var result = new List<int>(p.Count + q.Count - 2);
-                    // p from v around to u, then q's vertices strictly between u and v.
-                    for (int k = 0; k < p.Count; k++) result.Add(p[(i + 1 + k) % p.Count]);
-                    for (int k = 2; k < q.Count; k++) result.Add(q[(j + k) % q.Count]);
-                    return result;
+                    int u = polyVert[off + k];
+                    int v = polyVert[off + (k == 2 ? 0 : k + 1)];
+                    int e = edgeCursor++;
+                    edgeU[e] = u;
+                    edgeV[e] = v;
+                    edgePoly[e] = i;
+                    int h = HashEdge(u, v) & mask;
+                    edgeNext[e] = bucketHead[h];
+                    bucketHead[h] = e;
+                    polyEdge[off + k] = e;
                 }
             }
-            return null;
+
+            Span<int> mergedV = stackalloc int[MaxVertices];
+            Span<int> mergedE = stackalloc int[MaxVertices];
+
+            for (int i = 0; i < polyCount; i++)
+            {
+                if (polyLen[i] == 0) continue;
+                int pOff = i * MaxVertices;
+                while (true)
+                {
+                    int pc = polyLen[i];
+                    if (pc >= MaxVertices) break;
+
+                    int bestJ = int.MaxValue;
+                    int bestEi = -1;
+                    int bestEj = -1;
+
+                    for (int ei = 0; ei < pc; ei++)
+                    {
+                        int u = polyVert[pOff + ei];
+                        int v = polyVert[pOff + (ei + 1 == pc ? 0 : ei + 1)];
+                        int h = HashEdge(v, u) & mask;
+                        for (int e = bucketHead[h]; e >= 0; e = edgeNext[e])
+                        {
+                            if (edgeU[e] != v || edgeV[e] != u) continue;
+                            int j = edgePoly[e];
+                            if (j <= i || j >= bestJ) continue;
+                            int qc = polyLen[j];
+                            if (qc == 0 || pc + qc - 2 > MaxVertices) continue;
+                            int qOff = j * MaxVertices;
+                            int ej = FindEdge(polyVert, qOff, qc, v, u);
+                            if (ej < 0) continue;
+
+                            // Both polygons are already convex; only the two corners at v and u can become reflex.
+                            int pPrevU = polyVert[pOff + (ei == 0 ? pc - 1 : ei - 1)];
+                            int pNextV = polyVert[pOff + (ei + 2 >= pc ? ei + 2 - pc : ei + 2)];
+                            int qPrevV = polyVert[qOff + (ej == 0 ? qc - 1 : ej - 1)];
+                            int qNextU = polyVert[qOff + (ej + 2 >= qc ? ej + 2 - qc : ej + 2)];
+                            if (Cross(points[v] - points[qPrevV], points[pNextV] - points[v]) < ConvexTolerance) continue;
+                            if (Cross(points[u] - points[pPrevU], points[qNextU] - points[u]) < ConvexTolerance) continue;
+
+                            bestJ = j;
+                            bestEi = ei;
+                            bestEj = ej;
+                        }
+                    }
+
+                    if (bestJ == int.MaxValue) break;
+
+                    int mj = bestJ;
+                    int mqOff = mj * MaxVertices;
+                    int mqc = polyLen[mj];
+
+                    // Retire the two shared interior half-edges.
+                    edgePoly[polyEdge[pOff + bestEi]] = -1;
+                    edgePoly[polyEdge[mqOff + bestEj]] = -1;
+
+                    int outCount = 0;
+                    for (int k = 0; k < pc; k++)
+                    {
+                        int pk = bestEi + 1 + k;
+                        if (pk >= pc) pk -= pc;
+                        mergedV[outCount] = polyVert[pOff + pk];
+                        mergedE[outCount] = k < pc - 1
+                            ? polyEdge[pOff + pk]
+                            : polyEdge[mqOff + (bestEj + 1 == mqc ? 0 : bestEj + 1)];
+                        outCount++;
+                    }
+                    for (int k = 2; k < mqc; k++)
+                    {
+                        int qk = bestEj + k;
+                        if (qk >= mqc) qk -= mqc;
+                        mergedV[outCount] = polyVert[mqOff + qk];
+                        mergedE[outCount] = polyEdge[mqOff + qk];
+                        outCount++;
+                    }
+
+                    for (int k = 0; k < outCount; k++)
+                    {
+                        polyVert[pOff + k] = mergedV[k];
+                        int e = mergedE[k];
+                        polyEdge[pOff + k] = e;
+                        edgePoly[e] = i;
+                    }
+                    polyLen[i] = outCount;
+                    polyLen[mj] = 0;
+                }
+            }
+
+            for (int i = 0; i < polyCount; i++)
+            {
+                int len = polyLen[i];
+                if (len == 0) continue;
+                int off = i * MaxVertices;
+                var piece = new List<V>(len);
+                for (int k = 0; k < len; k++) piece.Add(points[polyVert[off + k]]);
+                result.Add(piece);
+            }
         }
     }
 }
