@@ -592,17 +592,28 @@ namespace UnityEngine
             if (m_Transform != null && !m_IsPrefabAsset)
                 CanvasSystem.NotifyGameObjectActiveChanged(this);
             if (EditorHooks.IsEditorLoaded) EditorHooks.Current.MarkObjectDirty(this);
+            bool inActiveHierarchy = IsInActiveParentHierarchy();
+            // Deactivating an object already inactive in its hierarchy (e.g., a child deactivating
+            // during an ancestor's SetActive(false) or DestroyImmediate, or a prefab asset) only
+            // updates activeSelf without re-entering deactivation.
+            if (!value && !inActiveHierarchy) return;
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
                 Debug.LogError("GameObject is already being activated or deactivated.", this);
                 return;
             }
+            if (!inActiveHierarchy) return;
+            Lifecycle.OnHierarchyActiveChanged(this, value);
+        }
+
+        bool IsInActiveParentHierarchy()
+        {
             var t = m_Transform;
-            if (m_IsPrefabAsset || m_AwaitingSceneAwake || t == null) return;
+            if (m_IsPrefabAsset || m_AwaitingSceneAwake || t == null) return false;
             for (var p = t.m_Parent; p != null; p = p.m_Parent)
                 if (!p.m_GameObject.m_IsActive || p.m_GameObject.m_AwaitingSceneAwake)
-                    return;
-            Lifecycle.OnHierarchyActiveChanged(this, value);
+                    return false;
+            return true;
         }
 
         [Obsolete("gameObject.SetActiveRecursively() is obsolete. Use GameObject.SetActive(), which is now inherited by children.")]

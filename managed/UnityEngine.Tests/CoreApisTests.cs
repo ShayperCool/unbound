@@ -434,6 +434,106 @@ MonoBehaviour:
             Assert.Equal(Compat.DestroyPhasesMeasured ? false : true, d1ActiveSelfInDisable);
         }
 
+        sealed class DeactivateSelfOnInvisible : MonoBehaviour
+        {
+            internal int InvisibleCount;
+            internal bool DeactivateSelf;
+            internal bool ReactivateAfterDeactivate;
+
+            void OnBecameInvisible()
+            {
+                InvisibleCount++;
+                if (DeactivateSelf) gameObject.SetActive(false);
+                if (ReactivateAfterDeactivate) gameObject.SetActive(true);
+            }
+        }
+
+        [Fact]
+        public void SetActiveFalseOnChildDuringParentDeactivationOrDestroy_DoesNotLogReentrancyError()
+        {
+            var logs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new CapturingLogHandler(logs);
+            GameObject parent = null;
+            GameObject child = null;
+            GameObject destroyParent = null;
+            GameObject enableRoot = null;
+            try
+            {
+                // 1. Child with visible Renderer calling SetActive(false) from OnBecameInvisible
+                //    during parent.SetActive(false): ancestor is already inactive, so no error.
+                parent = new GameObject("parent-vis");
+                child = new GameObject("child-vis");
+                child.transform.SetParent(parent.transform, false);
+                var renderer = child.AddComponent<MeshRenderer>();
+                var listener = child.AddComponent<DeactivateSelfOnInvisible>();
+                listener.DeactivateSelf = true;
+                renderer.SetVisible(true);
+
+                parent.SetActive(false);
+
+                Assert.Equal(1, listener.InvisibleCount);
+                Assert.False(child.activeSelf);
+                Assert.DoesNotContain(logs, m => m.Contains("GameObject is already being activated or deactivated."));
+
+                // 2. Same pattern during DestroyImmediate(parent): 0 errors.
+                destroyParent = new GameObject("parent-destroy-vis");
+                var destroyChild = new GameObject("child-destroy-vis");
+                destroyChild.transform.SetParent(destroyParent.transform, false);
+                var destroyRenderer = destroyChild.AddComponent<MeshRenderer>();
+                var destroyListener = destroyChild.AddComponent<DeactivateSelfOnInvisible>();
+                destroyListener.DeactivateSelf = true;
+                destroyRenderer.SetVisible(true);
+
+                Object.DestroyImmediate(destroyParent);
+                destroyParent = null;
+
+                Assert.Equal(1, destroyListener.InvisibleCount);
+                Assert.DoesNotContain(logs, m => m.Contains("GameObject is already being activated or deactivated."));
+
+                // 3. Negative control: deactivating then re-activating the child inside its
+                //    OnBecameInvisible during parent.SetActive(false) still logs the re-entrancy error.
+                child.SetActive(true);
+                parent.SetActive(true);
+                renderer.SetVisible(true);
+                listener.ReactivateAfterDeactivate = true;
+                parent.SetActive(false);
+                if (Compat.DestroyPhasesMeasured)
+                {
+                    Assert.Contains(logs, m => m.Contains("GameObject is already being activated or deactivated."));
+                    Assert.True(child.activeSelf);
+                }
+
+                // 4. Negative control: SetActive(false) inside a re-activation OnEnable (already
+                //    awakened, active in hierarchy) still logs the re-entrancy error.
+                logs.Clear();
+                enableRoot = new GameObject("enable-reent-root");
+                enableRoot.AddComponent<RecordsActivation>();
+                enableRoot.SetActive(false);
+                bool hitEnable = false;
+                RecordsActivation.Hook = (rec, cb) =>
+                {
+                    if (cb == "OnEnable" && ReferenceEquals(rec.gameObject, enableRoot) && !hitEnable)
+                    {
+                        hitEnable = true;
+                        enableRoot.SetActive(false);
+                    }
+                };
+                enableRoot.SetActive(true);
+                Assert.True(hitEnable);
+                if (Compat.DestroyPhasesMeasured)
+                    Assert.Contains(logs, m => m.Contains("GameObject is already being activated or deactivated."));
+            }
+            finally
+            {
+                RecordsActivation.Hook = null;
+                Debug.unityLogger.logHandler = prevHandler;
+                if (parent != null) Object.DestroyImmediate(parent);
+                if (destroyParent != null) Object.DestroyImmediate(destroyParent);
+                if (enableRoot != null) Object.DestroyImmediate(enableRoot);
+            }
+        }
+
         sealed class CapturingLogHandler : ILogHandler
         {
             readonly List<string> m_Logs;
