@@ -526,10 +526,10 @@ namespace Unbound.Runtime
                 try
                 {
                     RunEvent(camera, CameraEvent.BeforeForwardAlpha, sceneTarget);
-                    // Built-in Forward RP does not support transparent-queue renderers (> 2500)
+                    // Built-in Forward RP does not support transparent-queue renderers (> GeometryLast)
                     // receiving real-time shadows; they do not populate _CameraDepthTexture.
                     if (!(!deferred && !vertexLit && context.BuiltinVisibleCount >= 0
-                        && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, 2501, int.MaxValue, false)))
+                        && TryDrawBuiltinForwardRangeNative(camera, context, context.BuiltinVisibleSlots, context.BuiltinVisibleCount, (int)RenderQueue.GeometryLast + 1, int.MaxValue, false)))
                     {
                         if (s_DeferredBuiltinItemsPending)
                         {

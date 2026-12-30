@@ -404,7 +404,47 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(shader);
                 }
 
-                // 2. Unity-serialized class 72 fallback document with variants[].kernels[].name (no m_Script).
+                // 2. Standalone player mode: m_File stays the Unity asset path for shaders.ushader
+                //    lookup, and packed shader headers supply kernels when m_Script relies on
+                //    #include_with_pragmas whose include file is not present on disk.
+                bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+                var prevPackedLookup = BuiltinShaders.PackedSourceLookup;
+                try
+                {
+                    ProjectInfo.IsAndroidPlayer = true;
+                    Assert.True(ProjectInfo.IsStandalonePlayer);
+                    BuiltinShaders.PackedSourceLookup = p =>
+                        p == "Assets/Shaders/IncludedCompute.compute"
+                            ? "#pragma kernel PrecompiledKernelA\n#pragma kernel PrecompiledKernelB\n"
+                            : null;
+
+                    var standaloneBody = YNode.MakeMap(
+                        ("m_Name", YNode.MakeScalar("IncludedCompute")),
+                        ("m_Script", YNode.MakeScalar("#include_with_pragmas \"MissingHeader.hlsl\"\n")),
+                        ("m_UnboundSourcePath", YNode.MakeScalar("Assets/Shaders/IncludedCompute.compute"))
+                    );
+                    var standaloneShader = (ComputeShader)Activator.CreateInstance(typeof(ComputeShader), nonPublic: true)!;
+                    try
+                    {
+                        standaloneShader.ReadSerialized(standaloneBody, null);
+                        Assert.Equal("Assets/Shaders/IncludedCompute.compute", standaloneShader.m_File);
+                        Assert.True(standaloneShader.HasKernel("PrecompiledKernelA"));
+                        Assert.Equal(0, standaloneShader.FindKernel("PrecompiledKernelA"));
+                        Assert.True(standaloneShader.HasKernel("PrecompiledKernelB"));
+                        Assert.Equal(1, standaloneShader.FindKernel("PrecompiledKernelB"));
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(standaloneShader);
+                    }
+                }
+                finally
+                {
+                    ProjectInfo.IsAndroidPlayer = prevAndroid;
+                    BuiltinShaders.PackedSourceLookup = prevPackedLookup;
+                }
+
+                // 3. Unity-serialized class 72 fallback document with variants[].kernels[].name (no m_Script).
                 using var unityJson = System.Text.Json.JsonDocument.Parse(
                     "{\"m_Name\":\"CompiledCompute\",\"variants\":[{\"kernels\":[{\"name\":\"VariantKernelA\"},{\"name\":\"VariantKernelB\"}]}]}");
                 var unityBody = YNode.FromJson(unityJson.RootElement);

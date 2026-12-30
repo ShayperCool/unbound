@@ -386,9 +386,11 @@ pub(super) fn emit_sorted_segments(
                 target_kw_bits |= sl.keyword_bits;
             }
         }
+        // Built-in Forward RP opaque cutoff (`UnityEngine.Rendering.RenderQueue.GeometryLast`).
+        const BUILTIN_OPAQUE_QUEUE_MAX: i32 = 2500;
         if is_builtin_forward
             && builtin_lights.screen_shadows
-            && head.queue <= 2500
+            && head.queue <= BUILTIN_OPAQUE_QUEUE_MAX
             && (head.flags & ENTRY_FLAG_IS_LIT) != 0
             && (head.flags & ENTRY_FLAG_RECEIVES_SHADOWS) != 0
         {

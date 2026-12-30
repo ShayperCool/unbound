@@ -900,10 +900,10 @@ namespace Unbound.Runtime
             bool otherBase = meshLike && main != null && (main.cullingMask & (1 << layer)) == 0;
             var vertexKind = ClassifyVertexLit(item.Material.shader);
             bool lit = meshLike && (ForwardLights.Any || vertexKind != VertexLitKind.None || otherBase);
-            // The main light's screen-space shadows reach opaque-queue renderers (<= 2500) that
-            // receive shadows. Built-in Forward RP does not apply real-time shadows to transparent-
-            // queue renderers (> 2500), which do not populate _CameraDepthTexture.
-            string shadowKeyword = s_ScreenShadows && item.Queue <= 2500 && !otherBase && meshLike && ReceivesShadows(item) ? "SHADOWS_SCREEN" : null;
+            // The main light's screen-space shadows reach opaque-queue renderers (<= GeometryLast)
+            // that receive shadows. Built-in Forward RP does not apply real-time shadows to
+            // transparent-queue renderers (> GeometryLast), which do not populate _CameraDepthTexture.
+            string shadowKeyword = s_ScreenShadows && item.Queue <= (int)RenderQueue.GeometryLast && !otherBase && meshLike && ReceivesShadows(item) ? "SHADOWS_SCREEN" : null;
             if (!lit)
             {
                 bool mixedMain = meshLike && !otherBase && (BakedLighting.MixesShadowmask(main) || BakedLighting.MixesSubtractive(main));
@@ -1019,7 +1019,7 @@ namespace Unbound.Runtime
             if (s_ObjectLights.Pixel.Count == 0) return;
             int addPass = ForwardAddPass(item.Material.shader);
             if (addPass < 0 || item.Material.PassDisabled("ForwardAdd")) return;
-            bool receives = item.Queue <= 2500 && ReceivesShadows(item);
+            bool receives = item.Queue <= (int)RenderQueue.GeometryLast && ReceivesShadows(item);
             var addProperties = s_ForwardAddExtra;
             for (int p = 0; p < s_ObjectLights.Pixel.Count; p++)
             {

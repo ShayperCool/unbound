@@ -167,17 +167,37 @@ fn is_editor_prefab_link_key(key: &str) -> bool {
             | "m_PrefabAsset"
             | "m_PrefabParentObject"
             | "m_PrefabInternal"
-            | "m_SourcePrefab"
             | "m_UnboundAddedComponentLayers"
             | "m_UnboundModificationLayers"
     )
 }
 
-/// Strips editor-only prefab bookkeeping fields from a document body prior to AssetBundle
-/// dependency remapping and binary serialization.
+/// Strips top-level editor-only prefab bookkeeping fields from a document body prior to
+/// AssetBundle dependency remapping and binary serialization.
 fn strip_editor_prefab_links(value: &mut Value) {
     if let Value::Map(map) = value {
         map.0.retain(|(k, _)| !is_editor_prefab_link_key(k));
+    }
+}
+
+/// Extracts PPtr references from a document body while skipping top-level editor-only prefab
+/// provenance keys (matching [`strip_editor_prefab_links`]). Nested user fields with the same
+/// names remain intact.
+fn extract_doc_pptr_refs(
+    source_local_id: i64,
+    owner_guid: &str,
+    body: &Value,
+    out: &mut Vec<InspectedRef>,
+) {
+    if let Value::Map(map) = body {
+        for (k, v) in &map.0 {
+            if is_editor_prefab_link_key(k) {
+                continue;
+            }
+            extract_pptr_refs(source_local_id, owner_guid, v, out);
+        }
+    } else {
+        extract_pptr_refs(source_local_id, owner_guid, body, out);
     }
 }
 
@@ -220,10 +240,7 @@ fn extract_pptr_refs(
                 }
                 return;
             }
-            for (k, v) in &map.0 {
-                if is_editor_prefab_link_key(k) {
-                    continue;
-                }
+            for (_, v) in &map.0 {
                 extract_pptr_refs(source_local_id, owner_guid, v, out);
             }
         }
@@ -476,7 +493,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     }
                     continue;
                 }
-                extract_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
+                extract_doc_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
                 if is_scene {
                     continue;
                 }
@@ -614,7 +631,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
         {
             let mut has_main = false;
             for doc in &docs {
-                extract_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
+                extract_doc_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
                 let is_main = !has_main && doc.class_id == 1;
                 if is_main {
                     has_main = true;
@@ -1815,7 +1832,7 @@ fn inspect_builtin_resource(unity_data: &Path, guid: &str) -> InspectAssetRespon
     // -> its Texture2D) while skipping multi-megabyte compiled shader blobs.
     if let Ok(docs) = file.documents_with_object_filter(builtin_external_guid, |cid, _| cid != 48) {
         for doc in &docs {
-            extract_pptr_refs(doc.file_id, guid, &doc.body, &mut references);
+            extract_doc_pptr_refs(doc.file_id, guid, &doc.body, &mut references);
         }
     }
     InspectAssetResponse {
@@ -5658,6 +5675,8 @@ mod tests {
 
         let source_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let runtime_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let user_source_prefab_guid = "dddddddddddddddddddddddddddddddd";
+        let nested_prefab_asset_guid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         let container_guid = "cccccccccccccccccccccccccccccccc";
 
         let simple_prefab = |name: &str| {
@@ -5665,37 +5684,30 @@ mod tests {
                 "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100000\nGameObject:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_Component:\n  - component: {{fileID: 400000}}\n  m_Layer: 0\n  m_Name: {name}\n  m_IsActive: 1\n--- !u!4 &400000\nTransform:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_GameObject: {{fileID: 100000}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n"
             )
         };
-        fs::write(
-            assets.join("NestedSource.prefab"),
-            simple_prefab("NestedSource"),
-        )
-        .unwrap();
-        fs::write(
-            assets.join("NestedSource.prefab.meta"),
-            format!("fileFormatVersion: 2\nguid: {source_guid}\n"),
-        )
-        .unwrap();
-
-        fs::write(
-            assets.join("RuntimeTarget.prefab"),
-            simple_prefab("RuntimeTarget"),
-        )
-        .unwrap();
-        fs::write(
-            assets.join("RuntimeTarget.prefab.meta"),
-            format!("fileFormatVersion: 2\nguid: {runtime_guid}\n"),
-        )
-        .unwrap();
+        for (name, guid) in [
+            ("NestedSource", source_guid),
+            ("RuntimeTarget", runtime_guid),
+            ("UserSourcePrefabTarget", user_source_prefab_guid),
+            ("NestedStructTarget", nested_prefab_asset_guid),
+        ] {
+            fs::write(assets.join(format!("{name}.prefab")), simple_prefab(name)).unwrap();
+            fs::write(
+                assets.join(format!("{name}.prefab.meta")),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        }
 
         // Container prefab has:
         // 1) An editor-only PrefabInstance referencing NestedSource (which flattens inline,
         //    leaving m_CorrespondingSourceObject / m_PrefabInstance / m_PrefabAsset provenance),
-        // 2) A MonoBehaviour with a real serialized runtime reference to RuntimeTarget.
+        // 2) A MonoBehaviour with real serialized runtime references: a regular field, a user
+        //    field named `m_SourcePrefab`, and a nested struct field named `m_PrefabAsset`.
         let container_yaml = format!(
             "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
 --- !u!1 &100001\nGameObject:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 100000, guid: {source_guid}, type: 3}}\n  m_PrefabInstance: {{fileID: 900001}}\n  m_PrefabAsset: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_UnboundAddedComponentLayers:\n  - guid: {source_guid}\n    fileID: 100000\n  m_Component:\n  - component: {{fileID: 400001}}\n  - component: {{fileID: 11400001}}\n  m_Layer: 0\n  m_Name: Container\n  m_IsActive: 1\n\
 --- !u!4 &400001\nTransform:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 400000, guid: {source_guid}, type: 3}}\n  m_PrefabInstance: {{fileID: 900001}}\n  m_PrefabAsset: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_GameObject: {{fileID: 100001}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n\
---- !u!114 &11400001\nMonoBehaviour:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_GameObject: {{fileID: 100001}}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n  m_Script: {{fileID: 0}}\n  m_Name: \n  m_EditorClassIdentifier: \n  runtimeTarget: {{fileID: 100000, guid: {runtime_guid}, type: 3}}\n\
+--- !u!114 &11400001\nMonoBehaviour:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_GameObject: {{fileID: 100001}}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n  m_Script: {{fileID: 0}}\n  m_Name: \n  m_EditorClassIdentifier: \n  runtimeTarget: {{fileID: 100000, guid: {runtime_guid}, type: 3}}\n  m_SourcePrefab: {{fileID: 100000, guid: {user_source_prefab_guid}, type: 3}}\n  nested:\n    m_PrefabAsset: {{fileID: 100000, guid: {nested_prefab_asset_guid}, type: 3}}\n\
 --- !u!1001 &900001\nPrefabInstance:\n  m_ObjectHideFlags: 0\n  m_SourcePrefab: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_Modification:\n    m_TransformParent: {{fileID: 400001}}\n    m_Modifications: []\n"
         );
         fs::write(assets.join("Container.prefab"), container_yaml).unwrap();
@@ -5719,14 +5731,20 @@ mod tests {
             "editor-only prefab provenance links must not create a bundle dependency on {source_guid}: {:?}",
             inspect_resp.references
         );
-        assert!(
-            inspect_resp
-                .references
-                .iter()
-                .any(|r| r.target_guid.eq_ignore_ascii_case(runtime_guid)),
-            "explicit serialized runtime reference to {runtime_guid} must be preserved: {:?}",
-            inspect_resp.references
-        );
+        for (label, expected_guid) in [
+            ("runtimeTarget", runtime_guid),
+            ("MonoBehaviour.m_SourcePrefab", user_source_prefab_guid),
+            ("nested.m_PrefabAsset", nested_prefab_asset_guid),
+        ] {
+            assert!(
+                inspect_resp
+                    .references
+                    .iter()
+                    .any(|r| r.target_guid.eq_ignore_ascii_case(expected_guid)),
+                "explicit serialized runtime reference {label} ({expected_guid}) must be preserved: {:?}",
+                inspect_resp.references
+            );
+        }
 
         let out_dir = dir.join("out_bundle");
         let write_req = serde_json::json!({
@@ -5745,6 +5763,8 @@ mod tests {
                 { "guid": container_guid, "localId": 400001, "internalFileName": "archive:/CAB-container/CAB-container", "serializationIndex": 2 },
                 { "guid": container_guid, "localId": 11400001, "internalFileName": "archive:/CAB-container/CAB-container", "serializationIndex": 3 },
                 { "guid": runtime_guid, "localId": 100000, "internalFileName": "archive:/CAB-runtime/CAB-runtime", "serializationIndex": 10 },
+                { "guid": user_source_prefab_guid, "localId": 100000, "internalFileName": "archive:/CAB-usersrc/CAB-usersrc", "serializationIndex": 11 },
+                { "guid": nested_prefab_asset_guid, "localId": 100000, "internalFileName": "archive:/CAB-nested/CAB-nested", "serializationIndex": 12 },
                 { "guid": source_guid, "localId": 100000, "internalFileName": "archive:/CAB-remote/CAB-remote", "serializationIndex": 20 }
             ],
             "scripts": {},
@@ -5781,17 +5801,28 @@ mod tests {
             "serialized bundle must not reference remote source prefab external: {:?}",
             externals
         );
-        assert!(
-            externals.iter().any(|e| e.path.contains("CAB-runtime")),
-            "serialized bundle must keep runtime external reference: {:?}",
-            externals
-        );
+        for expected_ext in ["CAB-runtime", "CAB-usersrc", "CAB-nested"] {
+            assert!(
+                externals.iter().any(|e| e.path.contains(expected_ext)),
+                "serialized bundle must keep runtime external reference {expected_ext}: {:?}",
+                externals
+            );
+        }
         let docs = reopened.documents("CAB-container").unwrap();
         let go_doc = docs.iter().find(|d| d.class_id == 1).unwrap();
         assert!(go_doc.body.get("m_CorrespondingSourceObject").is_none());
         assert!(go_doc.body.get("m_PrefabInstance").is_none());
         assert!(go_doc.body.get("m_PrefabAsset").is_none());
         assert!(go_doc.body.get("m_UnboundAddedComponentLayers").is_none());
+        let mb_doc = docs.iter().find(|d| d.class_id == 114).unwrap();
+        assert!(mb_doc.body.get("m_SourcePrefab").is_some());
+        assert!(
+            mb_doc
+                .body
+                .get("nested")
+                .and_then(|n| n.get("m_PrefabAsset"))
+                .is_some()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

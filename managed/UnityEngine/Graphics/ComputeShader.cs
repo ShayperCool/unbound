@@ -599,14 +599,22 @@ namespace UnityEngine
                     {
                         fileKey = info.File;
                     }
-                    else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                    else
                     {
-                        try
+                        foreach (var root in new[] { ProjectInfo.ProjectPath, ProjectInfo.ProjectRootPath })
                         {
-                            string candidate = Path.Combine(ProjectInfo.ProjectPath, sourcePath);
-                            if (File.Exists(candidate)) fileKey = candidate;
+                            if (string.IsNullOrEmpty(root)) continue;
+                            try
+                            {
+                                string candidate = Path.Combine(root, sourcePath);
+                                if (File.Exists(candidate))
+                                {
+                                    fileKey = candidate;
+                                    break;
+                                }
+                            }
+                            catch (Exception) { }
                         }
-                        catch (Exception) { }
                     }
                 }
             }
@@ -625,6 +633,14 @@ namespace UnityEngine
             }
 
             string[] kernels = ParseKernels(source, fileKey);
+            if (kernels.Length == 0 && !string.IsNullOrEmpty(sourcePath))
+            {
+                // Standalone players precompile `#include_with_pragmas` kernels into packed
+                // shader headers keyed by Unity asset path when include files are not on disk.
+                string headerSource = BuiltinShaders.Source(sourcePath);
+                if (!string.IsNullOrEmpty(headerSource))
+                    kernels = ParseKernels(headerSource, fileKey);
+            }
             if (kernels.Length == 0)
                 kernels = ParseSerializedVariantKernels(body);
 

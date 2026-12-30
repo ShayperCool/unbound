@@ -551,9 +551,19 @@ namespace UnityEngine.Tests
                 Assert.Null(FrameBuilder.ScreenShadowMaskForTests);
                 FrameBuilder.ReleaseShadowTemporariesForTests();
 
-                // 6. Built-in Forward RP transparent render queues (> 2500) must NOT enable
-                //    SHADOWS_SCREEN even when receiveShadows is true (transparent geometry does
-                //    not write _CameraDepthTexture). Opaque queue (<= 2500) control MUST enable it.
+                // 6. Built-in Forward RP transparent render queues (> GeometryLast / 2500) must NOT
+                //    enable SHADOWS_SCREEN or ForwardAdd SHADOWS_DEPTH even when receiveShadows is
+                //    true (transparent geometry does not write _CameraDepthTexture). Exact boundary
+                //    control: Queue == 2500 enables both; Queue == 2501 and 3001 enable neither.
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{},\"passes\":["
+                    + "{\"name\":\"\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":true},"
+                    + "{\"name\":\"\",\"tags\":{\"LightMode\":\"ForwardAdd\"},\"lighting\":true}"
+                    + "]}";
+                _ = ShaderPassInfo.Of(shader);
+
                 QualitySettings.shadows = ShadowQuality.All;
                 QualitySettings.shadowDistance = 50f;
                 cam.orthographic = false;
@@ -565,20 +575,25 @@ namespace UnityEngine.Tests
                 Assert.True(FrameBuilder.HasScreenShadowsForTests);
 
                 var opaqueItem = drawItem;
-                opaqueItem.Queue = 2000;
+                opaqueItem.Queue = (int)RenderQueue.GeometryLast;
                 GfxStream.Flush();
                 int startOpaque = GfxStream.RecordedLength;
                 FrameBuilder.EmitItemsForTests(opaqueItem, Matrix4x4.identity);
                 var kwsOpaque = ParseStreamKeywords(GfxStream.CopyForTests(startOpaque), nameTable);
                 Assert.Contains(("SHADOWS_SCREEN", true), kwsOpaque);
+                Assert.Contains(("SHADOWS_DEPTH", true), kwsOpaque);
 
-                var transparentItem = drawItem;
-                transparentItem.Queue = 3001;
-                GfxStream.Flush();
-                int startTrans = GfxStream.RecordedLength;
-                FrameBuilder.EmitItemsForTests(transparentItem, Matrix4x4.identity);
-                var kwsTrans = ParseStreamKeywords(GfxStream.CopyForTests(startTrans), nameTable);
-                Assert.DoesNotContain(("SHADOWS_SCREEN", true), kwsTrans);
+                foreach (int transparentQueue in new[] { (int)RenderQueue.GeometryLast + 1, 3001 })
+                {
+                    var transparentItem = drawItem;
+                    transparentItem.Queue = transparentQueue;
+                    GfxStream.Flush();
+                    int startTrans = GfxStream.RecordedLength;
+                    FrameBuilder.EmitItemsForTests(transparentItem, Matrix4x4.identity);
+                    var kwsTrans = ParseStreamKeywords(GfxStream.CopyForTests(startTrans), nameTable);
+                    Assert.DoesNotContain(("SHADOWS_SCREEN", true), kwsTrans);
+                    Assert.DoesNotContain(("SHADOWS_DEPTH", true), kwsTrans);
+                }
                 FrameBuilder.ReleaseShadowTemporariesForTests();
             }
             finally
