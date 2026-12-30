@@ -1829,8 +1829,14 @@ impl PrecompiledShaderIndex {
             if governed_by_pragma {
                 continue;
             }
+            // Only retain un-governed keywords that actually appear in this program's bundled
+            // variants. Keywords declared by `#pragma multi_compile_instancing` / `multi_compile`
+            // are already selected by `pragmas.select` above, whereas keywords stripped by
+            // `ShaderCompiler::compile` (such as `PROCEDURAL_INSTANCING_ON` on passes without a
+            // procedural-instancing variant or stale `INSTANCING_ON` on non-instanced shaders)
+            // must not force a spurious bundle fallback warning.
             let keep = match known {
-                Some(kset) => kset.contains(kw) || is_instancing_mode_keyword(kw),
+                Some(kset) => kset.contains(kw),
                 None => true,
             };
             if keep {
@@ -5217,5 +5223,239 @@ mod tests {
                 vec!["multi_compile", "_", "BAZ"],
             ]
         );
+    }
+
+    #[test]
+    fn bundle_lookup_strips_unbundled_procedural_instancing_and_matches_shadow_mixing_variants() {
+        let particle_src = r#"Shader "Test/ParticlesStandardUnlit" {
+            SubShader {
+                Pass {
+                    Name "ShadowCaster"
+                    Tags { "LightMode"="ShadowCaster" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_shadowcaster
+                    #pragma multi_compile_instancing
+                    #pragma instancing_options procedural:vertInstancingSetup
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 0; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let particle_stripped = strip_shaderlab_for_bundle(particle_src);
+        let particle_parsed =
+            shaderlab::ShaderLab::parse(&particle_stripped).expect("parse particle");
+        let particle_prog_raw = particle_parsed.subshaders[0].passes[0]
+            .program
+            .as_ref()
+            .expect("particle program");
+        let particle_key = qualify_program_key(
+            extract_precompiled_key(&particle_prog_raw.code).expect("particle key"),
+            Some("ShadowCaster"),
+        );
+
+        let std_src = r#"Shader "Test/StandardLike" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_fwdbase
+                    #pragma shader_feature_local _GLOSSYREFLECTIONS_OFF
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let std_stripped = strip_shaderlab_for_bundle(std_src);
+        let std_parsed = shaderlab::ShaderLab::parse(&std_stripped).expect("parse std");
+        let std_prog_raw = std_parsed.subshaders[0].passes[0]
+            .program
+            .as_ref()
+            .expect("std program");
+        let std_key = qualify_program_key(
+            extract_precompiled_key(&std_prog_raw.code).expect("std key"),
+            Some("ForwardBase"),
+        );
+
+        let shadow_depth_v = dummy_compiled("particle_shadow_depth", &["SHADOWS_DEPTH"]);
+        let std_mixed_v = dummy_compiled(
+            "std_mixed_shadow",
+            &[
+                "DIRECTIONAL",
+                "LIGHTMAP_SHADOW_MIXING",
+                "LIGHTPROBE_SH",
+                "SHADOWS_SCREEN",
+                "_GLOSSYREFLECTIONS_OFF",
+            ],
+        );
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                PackedShaderEntry {
+                    name: "Test/ParticlesStandardUnlit".into(),
+                    guid: None,
+                    virtual_path: "precompiled/ParticlesStandardUnlit.shader".into(),
+                    stripped_shaderlab: particle_stripped.clone(),
+                },
+                PackedShaderEntry {
+                    name: "Test/StandardLike".into(),
+                    guid: None,
+                    virtual_path: "precompiled/StandardLike.shader".into(),
+                    stripped_shaderlab: std_stripped,
+                },
+            ],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/ParticlesStandardUnlit".into(),
+                    program_key: particle_key.clone(),
+                    keywords: vec!["SHADOWS_DEPTH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: shadow_depth_v.clone(),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/StandardLike".into(),
+                    program_key: std_key,
+                    keywords: vec![
+                        "DIRECTIONAL".into(),
+                        "LIGHTMAP_SHADOW_MIXING".into(),
+                        "LIGHTPROBE_SH".into(),
+                        "SHADOWS_SCREEN".into(),
+                        "_GLOSSYREFLECTIONS_OFF".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: std_mixed_v.clone(),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+        let particle_prog = Program {
+            cg: particle_prog_raw.cg,
+            source: particle_prog_raw.code.clone(),
+            file: PathBuf::from("precompiled/ParticlesStandardUnlit.shader"),
+            light_mode: Some("ShadowCaster".into()),
+        };
+        let std_prog = Program {
+            cg: std_prog_raw.cg,
+            source: std_prog_raw.code.clone(),
+            file: PathBuf::from("precompiled/StandardLike.shader"),
+            light_mode: Some("ForwardBase".into()),
+        };
+
+        // 1. Stale material keyword `PROCEDURAL_INSTANCING_ON` on a pass whose bundled variants do
+        //    not include procedural instancing must match `[SHADOWS_DEPTH]` exactly with ZERO
+        //    fallback warnings (matching desktop `ShaderCompiler::compile` via `Pragmas::select`).
+        let got_particle = index
+            .lookup_graphics(
+                "Test/ParticlesStandardUnlit",
+                &particle_prog,
+                &["PROCEDURAL_INSTANCING_ON".into(), "SHADOWS_DEPTH".into()],
+                false,
+                &[],
+            )
+            .expect("particle shadow variant");
+        assert_eq!(*got_particle, shadow_depth_v);
+        assert!(
+            index.warned_fallbacks.lock().unwrap().is_empty(),
+            "unbundled PROCEDURAL_INSTANCING_ON must not trigger a fallback warning; got {:?}",
+            index.warned_fallbacks.lock().unwrap()
+        );
+
+        // 2. ForwardBase with `LIGHTMAP_SHADOW_MIXING`, `SHADOWS_SCREEN`, and
+        //    `_GLOSSYREFLECTIONS_OFF` resolves mandatory `DIRECTIONAL` + `LIGHTPROBE_SH` and
+        //    matches exactly with zero fallback warnings.
+        let got_std = index
+            .lookup_graphics(
+                "Test/StandardLike",
+                &std_prog,
+                &[
+                    "LIGHTMAP_SHADOW_MIXING".into(),
+                    "SHADOWS_SCREEN".into(),
+                    "_GLOSSYREFLECTIONS_OFF".into(),
+                ],
+                false,
+                &[],
+            )
+            .expect("standard shadow mixing variant");
+        assert_eq!(*got_std, std_mixed_v);
+        assert!(
+            index.warned_fallbacks.lock().unwrap().is_empty(),
+            "ForwardBase LIGHTMAP_SHADOW_MIXING + _GLOSSYREFLECTIONS_OFF must match with zero fallback warnings"
+        );
+
+        // 3. Control: missing declared `#pragma multi_compile_instancing` variant (`INSTANCING_ON`)
+        //    still logs a genuine fallback warning.
+        let _ = index
+            .lookup_graphics(
+                "Test/ParticlesStandardUnlit",
+                &particle_prog,
+                &["INSTANCING_ON".into(), "SHADOWS_DEPTH".into()],
+                false,
+                &[],
+            )
+            .expect("fallback to non-instanced shadow depth");
+        assert_eq!(
+            index.warned_fallbacks.lock().unwrap().len(),
+            1,
+            "genuine missing INSTANCING_ON variant declared by multi_compile_instancing must still warn"
+        );
+
+        // 4. Control: when a bundle explicitly includes a `PROCEDURAL_INSTANCING_ON` variant,
+        //    requesting it still resolves to the procedural variant.
+        let proc_v = dummy_compiled(
+            "particle_procedural_shadow_depth",
+            &["PROCEDURAL_INSTANCING_ON", "SHADOWS_DEPTH"],
+        );
+        let bundle_with_proc = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/ParticlesStandardUnlit".into(),
+                guid: None,
+                virtual_path: "precompiled/ParticlesStandardUnlit.shader".into(),
+                stripped_shaderlab: particle_stripped,
+            }],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/ParticlesStandardUnlit".into(),
+                    program_key: particle_key.clone(),
+                    keywords: vec!["SHADOWS_DEPTH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: shadow_depth_v,
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/ParticlesStandardUnlit".into(),
+                    program_key: particle_key,
+                    keywords: vec!["PROCEDURAL_INSTANCING_ON".into(), "SHADOWS_DEPTH".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: proc_v.clone(),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+        let proc_index = PrecompiledShaderIndex::from_bundle(bundle_with_proc);
+        let got_proc = proc_index
+            .lookup_graphics(
+                "Test/ParticlesStandardUnlit",
+                &particle_prog,
+                &["PROCEDURAL_INSTANCING_ON".into(), "SHADOWS_DEPTH".into()],
+                false,
+                &[],
+            )
+            .expect("bundled procedural variant");
+        assert_eq!(*got_proc, proc_v);
+        assert!(proc_index.warned_fallbacks.lock().unwrap().is_empty());
     }
 }
