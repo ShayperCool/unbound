@@ -153,6 +153,24 @@ def linux_dev_iteration(args, env):
     return True
 
 
+def build_directory(root, target, backend, args):
+    """Separate Cargo fingerprints, incremental state and OUT_DIR by compiler and source."""
+    options = iter(args)
+    for arg in options:
+        if arg == '--':
+            break
+        key, equal, value = arg.partition('=')
+        if key == '--manifest-path':
+            # A copy of the workspace can produce the same crate names and hashes.
+            # Keep its test binaries separate even with an explicit CARGO_TARGET_DIR.
+            manifest = (root/(value if equal else next(options, ''))).resolve()
+            if not manifest.is_relative_to(root):
+                identity = hashlib.sha256(os.fsencode(manifest)).hexdigest()[:16]
+                target = target/'external'/identity
+            break
+    return target/('build-forge' if backend == 'forge' else 'build')
+
+
 def environment(root, cache, backend, env, platform=None, cargo_args=()):
     plat = platform or sys.platform
     env = dict(env)
@@ -181,9 +199,7 @@ def environment(root, cache, backend, env, platform=None, cargo_args=()):
         if not forge_home:
             raise ValueError(f'{forge_reason}; pass --cache none to build with Cargo + LLVM')
 
-    # Keep Cargo's public output location. Each backend needs its own fingerprints,
-    # incremental state and OUT_DIR, even when both select the same compiler version.
-    env['CARGO_BUILD_BUILD_DIR'] = str(target/('build-forge' if backend == 'forge' else 'build'))
+    env['CARGO_BUILD_BUILD_DIR'] = str(build_directory(root, target, backend, cargo_args))
     if backend == 'forge':
         # Forge sets its own RUSTC_WRAPPER and caches C/C++ objects in FORGE_HOME/native-cache.
         env.pop('RUSTC_WRAPPER', None)

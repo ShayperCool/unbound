@@ -38,6 +38,23 @@ class BuildEnvironmentTests(unittest.TestCase):
         env, _ = build.environment(self.root, self.cache, 'none', {'CARGO_TARGET_DIR': 'own'})
         self.assertEqual(env['CARGO_TARGET_DIR'], str(self.root/'own'))
 
+    def test_external_manifest_copies_cannot_reuse_another_crates_test_binary(self):
+        # Cargo can assign two workspaces the same crate hash when name, version
+        # and relative source paths match, even if the tests have different bodies.
+        def intermediate(*args):
+            env, _ = build.environment(self.root, self.cache, 'none',
+                                        {'CARGO_TARGET_DIR': 'own'}, cargo_args=('test', *args))
+            self.assertEqual(Path(env['CARGO_TARGET_DIR']), self.root/'own')
+            return Path(env['CARGO_BUILD_BUILD_DIR'])
+
+        first = intermediate('--manifest-path', '../first/Cargo.toml')
+        second = intermediate('--manifest-path=../second/Cargo.toml')
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(first, intermediate())
+        self.assertEqual(first, intermediate('--manifest-path', str(self.root.parent/'first/Cargo.toml')))
+        self.assertEqual(intermediate(), intermediate('--manifest-path', 'crates/local/Cargo.toml'))
+        self.assertEqual(intermediate(), intermediate('--', '--manifest-path', '../first/Cargo.toml'))
+
     def test_target_ownership_rejects_another_checkout(self):
         build.claim_target(self.cache, self.root)
         with self.assertRaisesRegex(ValueError, 'another checkout'):

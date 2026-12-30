@@ -214,6 +214,8 @@ The default target is `$XDG_CACHE_HOME/unbound/builds/targets/<checkout-path-has
 or `~/.cache/unbound/builds/targets/<checkout-path-hash>`. Cargo intermediates go
 to that target's `build/` for LLVM and `build-forge/` for Forge. This isolates
 their fingerprints and incremental state even with the same rustc version.
+An external `--manifest-path` places those directories under
+`external/<manifest-path-hash>/` to isolate copies of the same workspace.
 An explicit `CARGO_TARGET_DIR` wins; an ownership marker rejects sharing it
 between checkouts. Use that environment variable rather than `--target-dir`,
 because `unbound-host` reads the variable for managed/native output placement.
