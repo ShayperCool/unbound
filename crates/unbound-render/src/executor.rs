@@ -36,7 +36,7 @@ mod targets;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_gpu;
+pub(crate) mod tests_gpu;
 #[cfg(test)]
 mod tests_perf;
 #[cfg(test)]

@@ -7901,3 +7901,851 @@ Shader "Tests/InPlaceTexApply" {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct ScopedTempDir(std::path::PathBuf);
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn write_skinned_rigid_root_rim_shaders(dir: &std::path::Path, prefix: &str) {
+    let subject_shader = format!(
+        r#"
+Shader "Tests/{prefix}SkinnedRigidRootRim" {{
+    SubShader {{
+        Pass {{
+            Cull Back ZWrite On ZTest LEqual
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 3.5
+            float4x4 unity_ObjectToWorld;
+            float4x4 unity_WorldToObject;
+            float4x4 unity_MatrixVP;
+            float4 _WorldSpaceCameraPos;
+
+            struct appdata {{
+                float4 vertex : POSITION;
+                float3 normal : NORMAL;
+                float4 uv3 : TEXCOORD3;
+            }};
+            struct v2f {{
+                float4 pos : SV_POSITION;
+                float3 worldPos : TEXCOORD0;
+                float3 worldN : TEXCOORD1;
+            }};
+
+            v2f vert(appdata v) {{
+                v2f o;
+                float4 wp = mul(unity_ObjectToWorld, v.vertex);
+                o.pos = mul(unity_MatrixVP, wp);
+                o.worldPos = wp.xyz;
+                float3 blendedLocalN = normalize(lerp(v.uv3.xyz, v.normal, 0.5));
+                o.worldN = normalize(mul(blendedLocalN, (float3x3)unity_WorldToObject));
+                return o;
+            }}
+
+            float4 frag(v2f i) : SV_Target {{
+                float3 n = normalize(i.worldN);
+                float3 vdir = normalize(_WorldSpaceCameraPos.xyz - i.worldPos);
+                float3 ldir = normalize(float3(0.35, 0.65, -0.67));
+                float ndotl = saturate(dot(n, ldir));
+                float rim = pow(1.0 - saturate(dot(n, vdir)), 2.5);
+                float3 col = float3(0.18, 0.42, 0.55) * (0.25 + 0.55 * ndotl) + float3(0.95, 0.98, 1.0) * rim;
+                return float4(saturate(col), 1.0);
+            }}
+            ENDHLSL
+        }}
+    }}
+}}"#
+    );
+
+    let ref_shader = format!(
+        r#"
+Shader "Tests/{prefix}SkinnedRigidRootRimRef" {{
+    SubShader {{
+        Pass {{
+            Cull Back ZWrite On ZTest LEqual
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 3.5
+            float4x4 unity_ObjectToWorld;
+            float4x4 unity_MatrixVP;
+            float4 _WorldSpaceCameraPos;
+
+            struct appdata {{
+                float4 vertex : POSITION;
+                float3 normal : NORMAL;
+                float4 uv3 : TEXCOORD3;
+            }};
+            struct v2f {{
+                float4 pos : SV_POSITION;
+                float3 worldPos : TEXCOORD0;
+                float3 worldN : TEXCOORD1;
+            }};
+
+            v2f vert(appdata v) {{
+                v2f o;
+                float4 wp = mul(unity_ObjectToWorld, v.vertex);
+                o.pos = mul(unity_MatrixVP, wp);
+                o.worldPos = wp.xyz;
+                // Exact Unity 6000.0.71f1 skinned normal in rigid root space:
+                // v.normal = S * n_rest, v.uv3 = n_rest, unity_ObjectToWorld = R_rigid.
+                float3 s = float3(0.8, 0.35, 0.8);
+                float3 blended = normalize(lerp(v.uv3.xyz, v.uv3.xyz * s, 0.5));
+                o.worldN = normalize(mul((float3x3)unity_ObjectToWorld, blended));
+                return o;
+            }}
+
+            float4 frag(v2f i) : SV_Target {{
+                float3 n = normalize(i.worldN);
+                float3 vdir = normalize(_WorldSpaceCameraPos.xyz - i.worldPos);
+                float3 ldir = normalize(float3(0.35, 0.65, -0.67));
+                float ndotl = saturate(dot(n, ldir));
+                float rim = pow(1.0 - saturate(dot(n, vdir)), 2.5);
+                float3 col = float3(0.18, 0.42, 0.55) * (0.25 + 0.55 * ndotl) + float3(0.95, 0.98, 1.0) * rim;
+                return float4(saturate(col), 1.0);
+            }}
+            ENDHLSL
+        }}
+    }}
+}}"#
+    );
+
+    std::fs::write(
+        dir.join(format!("{prefix}SkinnedRigidRootRim.shader")),
+        subject_shader,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{prefix}SkinnedRigidRootRimRef.shader")),
+        ref_shader,
+    )
+    .unwrap();
+}
+
+pub(crate) fn assert_skinned_unscaled_root_rim_and_winding_parity(
+    renderer: &mut UnityRenderer,
+    prefix: &str,
+    handle_base: u64,
+) {
+    let w = 64i32;
+    let h = 64i32;
+    let rt_h = handle_base;
+    let mat_subject = handle_base + 1;
+    let mat_ref = handle_base + 2;
+    let mesh_rigid = handle_base + 3;
+    let mesh_unscaled = handle_base + 4;
+    let mesh_mirrored = handle_base + 5;
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: w,
+            height: h,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 24,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_subject,
+        owned::Material {
+            shader: format!("Tests/{prefix}SkinnedRigidRootRim"),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_ref,
+        owned::Material {
+            shader: format!("Tests/{prefix}SkinnedRigidRootRimRef"),
+            ..Default::default()
+        },
+    ));
+
+    let build_hemisphere =
+        |pos_scale: [f32; 3], norm_scale: [f32; 3], max_theta: f32| -> owned::Mesh {
+            let rings = 16usize;
+            let segs = 24usize;
+            let mut positions = Vec::new();
+            let mut normals = Vec::new();
+            let mut uv3 = Vec::new();
+            let mut indices = Vec::new();
+            for r in 0..=rings {
+                let theta = (r as f32 / rings as f32) * max_theta;
+                let st = theta.sin();
+                let ct = theta.cos();
+                for s in 0..=segs {
+                    let phi = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                    let nx = st * phi.cos();
+                    let ny = st * phi.sin();
+                    let nz = -ct;
+                    positions.push(crate::protocol::Vector3 {
+                        x: nx * pos_scale[0],
+                        y: ny * pos_scale[1],
+                        z: nz * pos_scale[2],
+                    });
+                    normals.push(crate::protocol::Vector3 {
+                        x: nx * norm_scale[0],
+                        y: ny * norm_scale[1],
+                        z: nz * norm_scale[2],
+                    });
+                    uv3.push(crate::protocol::Vector4 {
+                        x: nx,
+                        y: ny,
+                        z: nz,
+                        w: 0.0,
+                    });
+                }
+            }
+            let stride = (segs + 1) as u32;
+            for r in 0..rings as u32 {
+                for s in 0..segs as u32 {
+                    let a = r * stride + s;
+                    let b = (r + 1) * stride + s;
+                    let c = (r + 1) * stride + (s + 1);
+                    let d = r * stride + (s + 1);
+                    // Unity left-handed front-face winding when viewed from -Z looking +Z.
+                    indices.extend_from_slice(&[a, c, b, a, d, c]);
+                }
+            }
+            let index_count = indices.len() as i32;
+            owned::Mesh {
+                positions,
+                normals,
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: [
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    uv3,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+                indices,
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            }
+        };
+
+    let scale = [0.8_f32, 0.35, 0.8];
+    let neg_scale = [-0.8_f32, 0.35, 0.8];
+    let rim_theta = std::f32::consts::FRAC_PI_2 * 0.92;
+    let front_cap_theta = std::f32::consts::FRAC_PI_2 * 0.5;
+    renderer.apply(Upload::UploadMesh(
+        mesh_rigid,
+        build_hemisphere(scale, scale, rim_theta),
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_unscaled,
+        build_hemisphere([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], rim_theta),
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_mirrored,
+        build_hemisphere(neg_scale, neg_scale, front_cap_theta),
+    ));
+
+    let rz = 25.0_f32.to_radians();
+    let rx = 18.0_f32.to_radians();
+    let (sz, cz) = rz.sin_cos();
+    let (sx, cx) = rx.sin_cos();
+    let r_col0 = [cz, sz, 0.0];
+    let r_col1 = [-sz * cx, cz * cx, sx];
+    let r_col2 = [sz * sx, -cz * sx, cx];
+    let rigid_model: [f32; 16] = [
+        r_col0[0], r_col0[1], r_col0[2], 0.0, r_col1[0], r_col1[1], r_col1[2], 0.0, r_col2[0],
+        r_col2[1], r_col2[2], 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let scaled_model: [f32; 16] = [
+        r_col0[0] * scale[0],
+        r_col0[1] * scale[0],
+        r_col0[2] * scale[0],
+        0.0,
+        r_col1[0] * scale[1],
+        r_col1[1] * scale[1],
+        r_col1[2] * scale[1],
+        0.0,
+        r_col2[0] * scale[2],
+        r_col2[1] * scale[2],
+        r_col2[2] * scale[2],
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
+
+    let cam_view: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -2.4, 1.0,
+    ];
+    let fov = 45.0_f32.to_radians();
+    let f = 1.0 / (fov * 0.5).tan();
+    let n = 0.1_f32;
+    let far = 20.0_f32;
+    let cam_proj: [f32; 16] = [
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -(far + n) / (far - n),
+        -1.0,
+        0.0,
+        0.0,
+        -(2.0 * far * n) / (far - n),
+        0.0,
+    ];
+
+    let render_case = |r: &mut UnityRenderer,
+                       mesh: u64,
+                       material: u64,
+                       model: [f32; 16],
+                       flip_winding: bool|
+     -> Vec<u8> {
+        let mut b = CommandBatch::new();
+        b.push(Command::BeginFrame {
+            screen_width: w,
+            screen_height: h,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b.push(Command::SetTarget {
+            color: rt_h,
+            depth: rt_h,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b.push(Command::Viewport([0.0, 0.0, w as f32, h as f32]));
+        b.push(Command::Clear {
+            flags: commands::clear::COLOR | commands::clear::DEPTH,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        b.push(Command::Camera {
+            view: cam_view,
+            projection: cam_proj,
+            clip_planes: Some([n, far]),
+            flags: 0,
+        });
+        b.push(Command::Draw(commands::Draw {
+            mesh,
+            submesh: 0,
+            material,
+            pass: 0,
+            model,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding,
+            raw_winding: false,
+        }));
+        b.push(Command::EndFrame);
+        r.execute(b);
+        r.read_pixels(rt_h, [0, 0, w, h], false).unwrap()
+    };
+
+    let diff_metrics = |a: &[u8], b: &[u8]| -> (f64, u8, f64) {
+        let mut sum = 0u64;
+        let mut max_px = 0u8;
+        let mut max_tile_mean = 0.0f64;
+        let wu = w as usize;
+        let hu = h as usize;
+        for i in (0..a.len()).step_by(4) {
+            for c in 0..3 {
+                let d = a[i + c].abs_diff(b[i + c]);
+                sum += d as u64;
+                max_px = max_px.max(d);
+            }
+        }
+        for ty in (0..hu).step_by(8) {
+            for tx in (0..wu).step_by(8) {
+                let mut tsum = 0u64;
+                let mut tcount = 0u64;
+                for y in ty..(ty + 8).min(hu) {
+                    for x in tx..(tx + 8).min(wu) {
+                        let idx = (y * wu + x) * 4;
+                        for c in 0..3 {
+                            tsum += a[idx + c].abs_diff(b[idx + c]) as u64;
+                            tcount += 1;
+                        }
+                    }
+                }
+                max_tile_mean = max_tile_mean.max(tsum as f64 / tcount.max(1) as f64);
+            }
+        }
+        (sum as f64 / ((wu * hu * 3) as f64), max_px, max_tile_mean)
+    };
+
+    let count_lit = |px: &[u8]| -> usize {
+        px.chunks_exact(4)
+            .filter(|c| c[0] > 8 || c[1] > 8 || c[2] > 8)
+            .count()
+    };
+
+    let ref_px = render_case(renderer, mesh_rigid, mat_ref, rigid_model, false);
+    let fixed_px = render_case(renderer, mesh_rigid, mat_subject, rigid_model, false);
+    let buggy_px = render_case(renderer, mesh_unscaled, mat_subject, scaled_model, false);
+
+    let ref_lit = count_lit(&ref_px);
+    assert!(
+        ref_lit > 400,
+        "{prefix}: hemisphere must cover substantial screen area (lit={ref_lit})"
+    );
+
+    let (fixed_mae, fixed_max, fixed_tile) = diff_metrics(&fixed_px, &ref_px);
+    assert!(
+        fixed_mae <= 0.5 && fixed_max <= 2 && fixed_tile <= 1.0,
+        "{prefix}: unscaled rigid-root skinned draw must match Unity 6000.0.71f1 normal/rim reference \
+         (mae={fixed_mae:.3}, max={fixed_max}, max_8x8_tile_mae={fixed_tile:.3})"
+    );
+
+    // Negative control: old scaled-model path diverges strongly along the rim (S^-1 inverse-transpose
+    // skews the blended normal and amplifies Fresnel brightening).
+    let (buggy_mae, buggy_max, buggy_tile) = diff_metrics(&buggy_px, &ref_px);
+    assert!(
+        buggy_max >= 25 && buggy_tile >= 8.0,
+        "{prefix}: scaled-model control must reproduce severe rim/normal divergence \
+         (mae={buggy_mae:.3}, max={buggy_max}, max_8x8_tile_mae={buggy_tile:.3})"
+    );
+
+    // Negative-scale mirrored rigid-root control:
+    // Use unrotated rigid model (`IDENTITY`) so every triangle on the front hemisphere faces the
+    // camera (`-Z`). `det(S) < 0` inverts triangle winding in rigid root space while
+    // `det(IDENTITY) > 0`, so `flip_winding = true` is required under `Cull Back`.
+    let mirrored_fixed_px = render_case(renderer, mesh_mirrored, mat_subject, IDENTITY, true);
+    let mirrored_culled_px = render_case(renderer, mesh_mirrored, mat_subject, IDENTITY, false);
+    let mirrored_lit = count_lit(&mirrored_fixed_px);
+    let culled_lit = count_lit(&mirrored_culled_px);
+    assert!(
+        mirrored_lit > 200,
+        "{prefix}: mirrored rigid-root skinned draw with flip_winding=true must be visible (lit={mirrored_lit})"
+    );
+    assert_eq!(
+        culled_lit, 0,
+        "{prefix}: negative control: mirrored rigid-root draw without flip_winding must be back-face culled"
+    );
+}
+
+/// Headless GPU pixel-readback regression for bone-skinned meshes under non-uniform and negative
+/// scale on the primary wgpu backend (Vulkan/Metal).
+#[test]
+fn skinned_unscaled_root_rigid_model_rim_and_winding_parity() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-skinned-rigid-root-rim-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = ScopedTempDir(dir.clone());
+
+    write_skinned_rigid_root_rim_shaders(&dir, "Vk");
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    assert_skinned_unscaled_root_rim_and_winding_parity(&mut renderer, "Vk", 9601);
+}
+
+/// Headless GPU pixel-readback regression verifying that an uncompressed RGBA32 UI sprite
+/// preserves crisp thin highlight arcs against dark borders bit-for-bit (`MAE == 0`,
+/// `max_tile_diff == 0`), whereas forcing ETC2_RGBA8 block compression introduces localized
+/// highlight-arc artefacts (`max_diff >= 15`) that can hide behind a low full-frame mean.
+#[test]
+#[cfg(feature = "desktop")]
+fn uncompressed_ui_sprite_vs_etc2_highlight_arc_pixel_parity() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-ui-sprite-etc2-arc-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = ScopedTempDir(dir.clone());
+
+    let shader_src = r#"
+Shader "Tests/UiSpriteBlit" {
+    Properties { _MainTex ("Tex", 2D) = "white" {} }
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.uv = float2(v.uv.x, 1.0 - v.uv.y); return o; }
+            float4 frag(v2f i) : SV_Target { return _MainTex.Sample(sampler_MainTex, i.uv); }
+            ENDHLSL
+        }
+    }
+}"#;
+    std::fs::write(dir.join("UiSpriteBlit.shader"), shader_src).unwrap();
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let w = 64u32;
+    let h = 64u32;
+    let mut src_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 + 0.5 - 32.0;
+            let dy = y as f32 + 0.5 - 32.0;
+            let r = (dx * dx + dy * dy).sqrt();
+            let angle = dy.atan2(dx);
+            let px = if r > 28.0 {
+                [0, 0, 0, 0]
+            } else if r > 24.5 {
+                [22, 18, 56, 255]
+            } else if (20.5..=23.5).contains(&r) && (-2.4..=-0.6).contains(&angle) {
+                [255, 252, 210, 255]
+            } else if (18.5..20.5).contains(&r) && (-2.4..=-0.6).contains(&angle) {
+                [255, 118, 12, 255]
+            } else {
+                [24, 152, 178, 255]
+            };
+            let idx = ((y * w + x) * 4) as usize;
+            src_rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+
+    let etc2_bytes = unbound_assets::texture::compress_etc2_rgba8(&src_rgba, w, h);
+
+    let rt_h = 9701u64;
+    let mesh_h = 9702u64;
+    let mat_uncomp = 9703u64;
+    let mat_etc2 = 9704u64;
+    let tex_uncomp = 9705u64;
+    let tex_etc2 = 9706u64;
+
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x, y| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: w as i32,
+            height: h as i32,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: [
+                vec![v4(0.0, 0.0), v4(2.0, 0.0), v4(0.0, 2.0)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+
+    let make_sprite_tex = |format: i32, data: Vec<u8>| owned::Texture {
+        width: w as i32,
+        height: h as i32,
+        format,
+        mip_count: 1,
+        data,
+        filter_mode: 0,
+        wrap_u: 1,
+        wrap_v: 1,
+        wrap_w: 1,
+        aniso_level: 1,
+        render_target: false,
+        random_write: false,
+        auto_generate_mips: false,
+        defer_mips: false,
+        retain_resolve: false,
+        bind_ms: false,
+        depth_compare: None,
+        samples: 1,
+        depth_bits: 0,
+        layers: 1,
+        dimension: 2,
+        logical: None,
+        screen_order: false,
+        blue_first: false,
+        packed: 0,
+    };
+
+    renderer.apply(Upload::UploadTexture(
+        tex_uncomp,
+        make_sprite_tex(0, src_rgba.clone()),
+    ));
+    renderer.apply(Upload::UploadTexture(
+        tex_etc2,
+        make_sprite_tex(47, etc2_bytes),
+    ));
+
+    for (mat, tex) in [(mat_uncomp, tex_uncomp), (mat_etc2, tex_etc2)] {
+        renderer.apply(Upload::UpdateMaterial(
+            mat,
+            owned::Material {
+                shader: "Tests/UiSpriteBlit".into(),
+                properties: vec![(
+                    PropName::from("_MainTex"),
+                    owned::PropertyValue::Texture {
+                        handle: tex,
+                        st: [1.0, 1.0, 0.0, 0.0],
+                    },
+                )],
+                ..Default::default()
+            },
+        ));
+    }
+
+    let draw_and_read = |r: &mut UnityRenderer, mat: u64| -> Vec<u8> {
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: w as i32,
+            screen_height: h as i32,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: rt_h,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, w as f32, h as f32]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Draw(commands::Draw {
+            mesh: mesh_h,
+            submesh: 0,
+            material: mat,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        }));
+        batch.push(Command::EndFrame);
+        r.execute(batch);
+        r.read_pixels(rt_h, [0, 0, w as i32, h as i32], false)
+            .unwrap()
+    };
+
+    let uncomp_px = draw_and_read(&mut renderer, mat_uncomp);
+    let etc2_px = draw_and_read(&mut renderer, mat_etc2);
+
+    let tile_stats = |rendered: &[u8], reference: &[u8]| -> (f64, u8, f64) {
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut sum = 0u64;
+        let mut max_diff = 0u8;
+        let mut max_tile_mae = 0.0f64;
+        for i in (0..rendered.len()).step_by(4) {
+            for c in 0..4 {
+                let d = rendered[i + c].abs_diff(reference[i + c]);
+                sum += d as u64;
+                max_diff = max_diff.max(d);
+            }
+        }
+        for ty in (0..hu).step_by(8) {
+            for tx in (0..wu).step_by(8) {
+                let mut tsum = 0u64;
+                let mut tcount = 0u64;
+                for y in ty..(ty + 8).min(hu) {
+                    for x in tx..(tx + 8).min(wu) {
+                        let idx = (y * wu + x) * 4;
+                        for c in 0..4 {
+                            tsum += rendered[idx + c].abs_diff(reference[idx + c]) as u64;
+                            tcount += 1;
+                        }
+                    }
+                }
+                max_tile_mae = max_tile_mae.max(tsum as f64 / tcount.max(1) as f64);
+            }
+        }
+        (sum as f64 / (wu * hu * 4) as f64, max_diff, max_tile_mae)
+    };
+
+    let (u_mae, u_max, u_tile) = tile_stats(&uncomp_px, &src_rgba);
+    assert_eq!(
+        u_max, 0,
+        "uncompressed UI sprite must render bit-for-bit exact (mae={u_mae:.4}, max={u_max}, tile={u_tile:.4})"
+    );
+
+    let (e_mae, e_max, e_tile) = tile_stats(&etc2_px, &src_rgba);
+    assert!(
+        e_max >= 15 && e_tile >= 2.0,
+        "ETC2_RGBA8 control must exhibit localized highlight-arc error (mae={e_mae:.4}, max={e_max}, tile={e_tile:.4})"
+    );
+}

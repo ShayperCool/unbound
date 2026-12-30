@@ -4865,3 +4865,81 @@ fn gl_gamma_direct_present_blit_preserves_exact_gamma_bytes() {
         srgb_pixels[0]
     );
 }
+
+/// Headless GLES/OpenGL pixel-readback regression sharing the exact setup and assertions of
+/// `skinned_unscaled_root_rigid_model_rim_and_winding_parity` on `wgpu::Backend::Gl`.
+#[test]
+fn gl_skinned_unscaled_root_rigid_model_rim_and_winding_parity() {
+    use crate::device::DeviceConventions;
+    use crate::executor::UnityRenderer;
+    use crate::materials::Resolver;
+    use crate::shaderlab::ShaderIndex;
+    use std::sync::{Arc, Mutex};
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+        .into_iter()
+        .find(|a| a.get_info().backend == wgpu::Backend::Gl)
+    else {
+        return;
+    };
+    let (device, queue) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gl skinned rigid root rim parity test"),
+            required_features: adapter.features(),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .expect("gl device");
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_gl_skinned_rigid_root_rim_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = TempDirGuard(dir.clone());
+
+    crate::executor::tests_gpu::write_skinned_rigid_root_rim_shaders(&dir, "Gl");
+
+    let resolver = Resolver::new(ShaderIndex::scan(&[dir.clone()]));
+    let compiled = crate::compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        includes: unbound_shaders::Includes::default(),
+        unity_version: 6000071,
+        platform_defines: vec!["SHADER_API_MOBILE".into()],
+        cache_dir: None,
+        device: unbound_graphics::GraphicsDevice::Vulkan,
+        opengl_shading_language: false,
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_graphics::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        true,
+        None,
+    );
+
+    crate::executor::tests_gpu::assert_skinned_unscaled_root_rim_and_winding_parity(
+        &mut renderer,
+        "Gl",
+        9801,
+    );
+}
