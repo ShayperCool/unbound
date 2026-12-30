@@ -364,5 +364,73 @@ namespace UnityEngine.Tests
                 Directory.Delete(root, recursive: true);
             }
         }
+
+        [Fact]
+        public void ClassCoverageClassifiesComputeShader72AsReadAndReadSerializedLoadsKernels()
+        {
+            Assert.True(AssetAdapters.HasReader(typeof(ComputeShader)));
+            Assert.Equal(typeof(ComputeShader), AssetAdapters.Reader(typeof(ComputeShader))?.DeclaringType);
+            Assert.Equal(ClassReading.Read, ClassCoverage.Classify(72, null).Reading);
+
+            string root = CreateTempRoot("serialized");
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            string prevProjectRoot = ProjectInfo.ProjectRootPath;
+            try
+            {
+                string src = "#pragma kernel CSMain\n#pragma kernel CSSecondary\n";
+                string fullPath = WriteFile(root, "Assets/Shaders/TestCompute.compute", src);
+                ProjectInfo.ProjectPath = root;
+                ProjectInfo.ProjectRootPath = root;
+
+                // 1. Unbound-synthesized class 72 bundle document with m_Name + m_Script + m_UnboundSourcePath.
+                var body = YNode.MakeMap(
+                    ("m_Name", YNode.MakeScalar("TestCompute")),
+                    ("m_Script", YNode.MakeScalar(src)),
+                    ("m_UnboundSourcePath", YNode.MakeScalar("Assets/Shaders/TestCompute.compute"))
+                );
+                var shader = (ComputeShader)Activator.CreateInstance(typeof(ComputeShader), nonPublic: true)!;
+                try
+                {
+                    shader.ReadSerialized(body, null);
+                    Assert.Equal("TestCompute", shader.name);
+                    Assert.True(shader.HasKernel("CSMain"));
+                    Assert.Equal(0, shader.FindKernel("CSMain"));
+                    Assert.True(shader.HasKernel("CSSecondary"));
+                    Assert.Equal(1, shader.FindKernel("CSSecondary"));
+                    Assert.Equal(fullPath, shader.m_File);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(shader);
+                }
+
+                // 2. Unity-serialized class 72 fallback document with variants[].kernels[].name (no m_Script).
+                using var unityJson = System.Text.Json.JsonDocument.Parse(
+                    "{\"m_Name\":\"CompiledCompute\",\"variants\":[{\"kernels\":[{\"name\":\"VariantKernelA\"},{\"name\":\"VariantKernelB\"}]}]}");
+                var unityBody = YNode.FromJson(unityJson.RootElement);
+
+                var unityShader = (ComputeShader)Activator.CreateInstance(typeof(ComputeShader), nonPublic: true)!;
+                try
+                {
+                    unityShader.ReadSerialized(unityBody, null);
+                    Assert.Equal("CompiledCompute", unityShader.name);
+                    Assert.True(unityShader.HasKernel("VariantKernelA"));
+                    Assert.Equal(0, unityShader.FindKernel("VariantKernelA"));
+                    Assert.True(unityShader.HasKernel("VariantKernelB"));
+                    Assert.Equal(1, unityShader.FindKernel("VariantKernelB"));
+                    Assert.False(unityShader.HasKernel("MissingKernel"));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(unityShader);
+                }
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ProjectRootPath = prevProjectRoot;
+                Directory.Delete(root, recursive: true);
+            }
+        }
     }
 }

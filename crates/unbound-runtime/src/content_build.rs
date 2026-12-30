@@ -53,7 +53,7 @@ struct InspectedObject {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+#[cfg_attr(test, derive(Debug, Deserialize))]
 #[serde(rename_all = "camelCase")]
 struct InspectedRef {
     source_local_id: i64,
@@ -157,6 +157,30 @@ fn is_model_ext(ext: &str) -> bool {
     unbound_assets::model::EXTENSIONS.contains(&ext)
 }
 
+/// Editor-only prefab bookkeeping keys that Unity omits from player and AssetBundle
+/// serialization, plus Unbound's internal prefab-flattening provenance annotations.
+fn is_editor_prefab_link_key(key: &str) -> bool {
+    matches!(
+        key,
+        "m_CorrespondingSourceObject"
+            | "m_PrefabInstance"
+            | "m_PrefabAsset"
+            | "m_PrefabParentObject"
+            | "m_PrefabInternal"
+            | "m_SourcePrefab"
+            | "m_UnboundAddedComponentLayers"
+            | "m_UnboundModificationLayers"
+    )
+}
+
+/// Strips editor-only prefab bookkeeping fields from a document body prior to AssetBundle
+/// dependency remapping and binary serialization.
+fn strip_editor_prefab_links(value: &mut Value) {
+    if let Value::Map(map) = value {
+        map.0.retain(|(k, _)| !is_editor_prefab_link_key(k));
+    }
+}
+
 fn extract_pptr_refs(
     source_local_id: i64,
     owner_guid: &str,
@@ -196,7 +220,10 @@ fn extract_pptr_refs(
                 }
                 return;
             }
-            for (_, v) in &map.0 {
+            for (k, v) in &map.0 {
+                if is_editor_prefab_link_key(k) {
+                    continue;
+                }
                 extract_pptr_refs(source_local_id, owner_guid, v, out);
             }
         }
@@ -441,7 +468,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     // baked inline into the built scene during `write_serialized`.
                     if let Value::Map(map) = &doc.body {
                         for (k, v) in &map.0 {
-                            if k == "m_LightingDataAsset" {
+                            if k == "m_LightingDataAsset" || is_editor_prefab_link_key(k) {
                                 continue;
                             }
                             extract_pptr_refs(doc.file_id, &guid, v, &mut references);
@@ -823,6 +850,7 @@ fn normalize_yaml_doc_for_bundle(
     res_s_internal: &str,
     res_s_buf: &mut Vec<u8>,
 ) {
+    strip_editor_prefab_links(&mut doc.body);
     let Value::Map(map) = &mut doc.body else {
         return;
     };
@@ -1864,6 +1892,33 @@ fn synthesize_shader_doc(file: &Path, is_shadergraph: bool) -> Result<Document> 
     Ok(build_shader_doc(file_id, &shader_name))
 }
 
+fn synthesize_compute_shader_doc(file: &Path, unity_asset_path: Option<&str>) -> Result<Document> {
+    let bytes =
+        fs::read(file).with_context(|| format!("reading compute shader {}", file.display()))?;
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ComputeShader");
+    let script_text = String::from_utf8_lossy(&bytes);
+    let mut fields = vec![
+        ("m_Name".to_string(), scalar(stem)),
+        ("m_Script".to_string(), scalar(script_text.as_ref())),
+    ];
+    if let Some(asset_path) = unity_asset_path.filter(|p| !p.is_empty()) {
+        fields.push((
+            "m_UnboundSourcePath".to_string(),
+            scalar(asset_path.replace('\\', "/")),
+        ));
+    }
+    Ok(Document {
+        class_id: 72,
+        file_id: 7_200_000,
+        stripped: false,
+        type_name: "ComputeShader".to_string(),
+        body: Value::Map(Map::from(fields)),
+    })
+}
+
 fn synthesize_text_doc(file: &Path, class_id: i32, type_name: &str) -> Result<Document> {
     let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("Asset");
@@ -2871,8 +2926,16 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                     .with_context(|| format!("synthesizing shadergraph {}", file.display()))?,
             ]
         } else if ext == "compute" {
+            let unity_path = Guid::parse(&guid)
+                .and_then(|g| s.db().by_guid(g).map(|asset| asset.path.clone()))
+                .or_else(|| {
+                    file.strip_prefix(&s.project_root)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .map(|p| p.replace('\\', "/"))
+                });
             vec![
-                synthesize_text_doc(&file, 72, "ComputeShader")
+                synthesize_compute_shader_doc(&file, unity_path.as_deref())
                     .with_context(|| format!("synthesizing compute shader {}", file.display()))?,
             ]
         } else if ext == "ttf" || ext == "otf" {
@@ -3009,6 +3072,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             .cloned()
         {
             doc.file_id = obj.serialization_index;
+            strip_editor_prefab_links(&mut doc.body);
             remap.owner_guid = g;
             remap.remap_value(&mut doc.body);
             out_docs.push(doc);
@@ -5582,5 +5646,218 @@ mod tests {
             }
         }
         fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn sbp_prefab_strips_editor_prefab_links_and_preserves_runtime_refs() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_sbp_prefab_links_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let source_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let runtime_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let container_guid = "cccccccccccccccccccccccccccccccc";
+
+        let simple_prefab = |name: &str| {
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100000\nGameObject:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_Component:\n  - component: {{fileID: 400000}}\n  m_Layer: 0\n  m_Name: {name}\n  m_IsActive: 1\n--- !u!4 &400000\nTransform:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_GameObject: {{fileID: 100000}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n"
+            )
+        };
+        fs::write(
+            assets.join("NestedSource.prefab"),
+            simple_prefab("NestedSource"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("NestedSource.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {source_guid}\n"),
+        )
+        .unwrap();
+
+        fs::write(
+            assets.join("RuntimeTarget.prefab"),
+            simple_prefab("RuntimeTarget"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join("RuntimeTarget.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {runtime_guid}\n"),
+        )
+        .unwrap();
+
+        // Container prefab has:
+        // 1) An editor-only PrefabInstance referencing NestedSource (which flattens inline,
+        //    leaving m_CorrespondingSourceObject / m_PrefabInstance / m_PrefabAsset provenance),
+        // 2) A MonoBehaviour with a real serialized runtime reference to RuntimeTarget.
+        let container_yaml = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1 &100001\nGameObject:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 100000, guid: {source_guid}, type: 3}}\n  m_PrefabInstance: {{fileID: 900001}}\n  m_PrefabAsset: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_UnboundAddedComponentLayers:\n  - guid: {source_guid}\n    fileID: 100000\n  m_Component:\n  - component: {{fileID: 400001}}\n  - component: {{fileID: 11400001}}\n  m_Layer: 0\n  m_Name: Container\n  m_IsActive: 1\n\
+--- !u!4 &400001\nTransform:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 400000, guid: {source_guid}, type: 3}}\n  m_PrefabInstance: {{fileID: 900001}}\n  m_PrefabAsset: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_GameObject: {{fileID: 100001}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalScale: {{x: 1, y: 1, z: 1}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n\
+--- !u!114 &11400001\nMonoBehaviour:\n  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {{fileID: 0}}\n  m_PrefabInstance: {{fileID: 0}}\n  m_PrefabAsset: {{fileID: 0}}\n  m_GameObject: {{fileID: 100001}}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n  m_Script: {{fileID: 0}}\n  m_Name: \n  m_EditorClassIdentifier: \n  runtimeTarget: {{fileID: 100000, guid: {runtime_guid}, type: 3}}\n\
+--- !u!1001 &900001\nPrefabInstance:\n  m_ObjectHideFlags: 0\n  m_SourcePrefab: {{fileID: 100100000, guid: {source_guid}, type: 3}}\n  m_Modification:\n    m_TransformParent: {{fileID: 400001}}\n    m_Modifications: []\n"
+        );
+        fs::write(assets.join("Container.prefab"), container_yaml).unwrap();
+        fs::write(
+            assets.join("Container.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {container_guid}\n"),
+        )
+        .unwrap();
+
+        let state = crate::state::test_runtime_state(&dir, false);
+        let inspect_req = serde_json::json!({ "guid": container_guid });
+        let inspect_resp: InspectAssetResponse =
+            serde_json::from_str(&inspect_asset(&state, &inspect_req.to_string()).unwrap())
+                .unwrap();
+
+        assert!(
+            !inspect_resp
+                .references
+                .iter()
+                .any(|r| r.target_guid.eq_ignore_ascii_case(source_guid)),
+            "editor-only prefab provenance links must not create a bundle dependency on {source_guid}: {:?}",
+            inspect_resp.references
+        );
+        assert!(
+            inspect_resp
+                .references
+                .iter()
+                .any(|r| r.target_guid.eq_ignore_ascii_case(runtime_guid)),
+            "explicit serialized runtime reference to {runtime_guid} must be preserved: {:?}",
+            inspect_resp.references
+        );
+
+        let out_dir = dir.join("out_bundle");
+        let write_req = serde_json::json!({
+            "fileName": "CAB-container",
+            "internalName": "archive:/CAB-container/CAB-container",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "serializeObjects": [
+                { "guid": container_guid, "localId": 100001, "serializationIndex": 1 },
+                { "guid": container_guid, "localId": 400001, "serializationIndex": 2 },
+                { "guid": container_guid, "localId": 11400001, "serializationIndex": 3 }
+            ],
+            "referenceMap": [
+                { "guid": container_guid, "localId": 100001, "internalFileName": "archive:/CAB-container/CAB-container", "serializationIndex": 1 },
+                { "guid": container_guid, "localId": 400001, "internalFileName": "archive:/CAB-container/CAB-container", "serializationIndex": 2 },
+                { "guid": container_guid, "localId": 11400001, "internalFileName": "archive:/CAB-container/CAB-container", "serializationIndex": 3 },
+                { "guid": runtime_guid, "localId": 100000, "internalFileName": "archive:/CAB-runtime/CAB-runtime", "serializationIndex": 10 },
+                { "guid": source_guid, "localId": 100000, "internalFileName": "archive:/CAB-remote/CAB-remote", "serializationIndex": 20 }
+            ],
+            "scripts": {},
+            "bundleInfo": {
+                "bundleName": "container.bundle",
+                "isSceneBundle": false,
+                "assets": [{
+                    "address": "Assets/Container.prefab",
+                    "mainAssetIndex": 1,
+                    "preloadIndices": [1, 2, 3],
+                    "includedIndices": [1, 2, 3]
+                }]
+            }
+        });
+        let resp_val: serde_json::Value =
+            serde_json::from_str(&write_serialized(&state, &write_req.to_string()).unwrap())
+                .unwrap();
+        let ser_path = PathBuf::from(resp_val["resourceFiles"][0]["fileName"].as_str().unwrap());
+        let ser_bytes = fs::read(&ser_path).unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![BundleFile {
+                path: "CAB-container".to_string(),
+                flags: NODE_SERIALIZED,
+                data: ser_bytes,
+            }],
+        };
+        let (packed, _) = bundle.write_with_compression(3, false).unwrap();
+        let reopened = Bundle::parse(&packed).unwrap();
+        let ser_file = reopened.serialized_files().next().unwrap();
+        let externals = unbound_assets::serialized_writer::raw_externals(&ser_file.data).unwrap();
+        assert!(
+            !externals.iter().any(|e| e.path.contains("CAB-remote")),
+            "serialized bundle must not reference remote source prefab external: {:?}",
+            externals
+        );
+        assert!(
+            externals.iter().any(|e| e.path.contains("CAB-runtime")),
+            "serialized bundle must keep runtime external reference: {:?}",
+            externals
+        );
+        let docs = reopened.documents("CAB-container").unwrap();
+        let go_doc = docs.iter().find(|d| d.class_id == 1).unwrap();
+        assert!(go_doc.body.get("m_CorrespondingSourceObject").is_none());
+        assert!(go_doc.body.get("m_PrefabInstance").is_none());
+        assert!(go_doc.body.get("m_PrefabAsset").is_none());
+        assert!(go_doc.body.get("m_UnboundAddedComponentLayers").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbp_compute_shader_round_trips_class_72_with_source_and_path() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_sbp_compute_shader_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let compute_src = "#pragma kernel CSMain\nRWTexture2D<float4> Result;\n[numthreads(8,8,1)]\nvoid CSMain(uint3 id : SV_DispatchThreadID) { Result[id.xy] = float4(1, 0, 0, 1); }\n";
+        let compute_path = dir.join("FillRed.compute");
+        fs::write(&compute_path, compute_src).unwrap();
+
+        let doc =
+            synthesize_compute_shader_doc(&compute_path, Some("Assets/Shaders/FillRed.compute"))
+                .unwrap();
+        assert_eq!(doc.class_id, 72);
+        assert_eq!(doc.file_id, 7_200_000);
+        assert_eq!(
+            doc.body.get("m_Name").and_then(Value::as_str),
+            Some("FillRed")
+        );
+        assert_eq!(
+            doc.body.get("m_Script").and_then(Value::as_str),
+            Some(compute_src)
+        );
+        assert_eq!(
+            doc.body.get("m_UnboundSourcePath").and_then(Value::as_str),
+            Some("Assets/Shaders/FillRed.compute")
+        );
+
+        let written =
+            write_serialized_file("6000.0.71f1", BUILD_TARGET_ANDROID, &[doc], &[]).unwrap();
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![BundleFile {
+                path: "CAB-compute".to_string(),
+                flags: NODE_SERIALIZED,
+                data: written.bytes,
+            }],
+        };
+        let (packed, _) = bundle.write_with_compression(3, false).unwrap();
+        let reopened = Bundle::parse(&packed).unwrap();
+        let docs = reopened.documents("CAB-compute").unwrap();
+        let restored = docs
+            .iter()
+            .find(|d| d.class_id == 72)
+            .expect("ComputeShader (class 72) doc in reopened bundle");
+        assert_eq!(
+            restored.body.get("m_Name").and_then(Value::as_str),
+            Some("FillRed")
+        );
+        assert_eq!(
+            restored.body.get("m_Script").and_then(Value::as_str),
+            Some(compute_src)
+        );
+        assert_eq!(
+            restored
+                .body
+                .get("m_UnboundSourcePath")
+                .and_then(Value::as_str),
+            Some("Assets/Shaders/FillRed.compute")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

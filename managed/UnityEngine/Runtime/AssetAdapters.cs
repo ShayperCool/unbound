@@ -114,8 +114,10 @@ namespace Unbound.Runtime
             Read<RuntimeAnimatorTransition>((a, b, r) => a.ReadSerialized(b, r));
             Read<RuntimeBlendTree>((a, b, r) => a.ReadSerialized(b, r));
 
-            // Cloned only: loaded from their compiled forms.
+            Read<ComputeShader>((a, b, r) => a.ReadSerialized(b, r));
             Clone<ComputeShader>(a => a.CloneObject());
+
+            // Cloned only: loaded from their compiled forms.
             Clone<Shader>(a => a.CloneObject());
         }
 

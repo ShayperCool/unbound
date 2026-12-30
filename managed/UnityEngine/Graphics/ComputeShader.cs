@@ -576,6 +576,87 @@ namespace UnityEngine
             return shader;
         }
 
+        internal void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            string serializedName = body.Str("m_Name");
+            if (!string.IsNullOrEmpty(serializedName))
+                m_Name = serializedName;
+
+            string sourcePath = body.Str("m_UnboundSourcePath");
+            if (!string.IsNullOrEmpty(sourcePath) && sourcePath.IndexOf('\\') >= 0)
+                sourcePath = sourcePath.Replace('\\', '/');
+
+            string fileKey = null;
+            if (!string.IsNullOrEmpty(sourcePath))
+            {
+                fileKey = sourcePath;
+                if (!ProjectInfo.IsStandalonePlayer)
+                {
+                    if ((Native.IsReady || Native.CallOverride != null)
+                        && AssetDatabaseRuntime.TryInfoByPath(sourcePath, out var info)
+                        && !string.IsNullOrEmpty(info?.File)
+                        && File.Exists(info.File))
+                    {
+                        fileKey = info.File;
+                    }
+                    else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                    {
+                        try
+                        {
+                            string candidate = Path.Combine(ProjectInfo.ProjectPath, sourcePath);
+                            if (File.Exists(candidate)) fileKey = candidate;
+                        }
+                        catch (Exception) { }
+                    }
+                }
+            }
+            else if (!string.IsNullOrEmpty(m_Name))
+            {
+                fileKey = m_Name;
+            }
+
+            string source = body.Str("m_Script");
+            if (string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(sourcePath))
+                source = BuiltinShaders.Source(sourcePath) ?? "";
+            if (string.IsNullOrEmpty(source) && !string.IsNullOrEmpty(fileKey) && File.Exists(fileKey))
+            {
+                try { source = File.ReadAllText(fileKey); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+
+            string[] kernels = ParseKernels(source, fileKey);
+            if (kernels.Length == 0)
+                kernels = ParseSerializedVariantKernels(body);
+
+            m_File = fileKey;
+            m_Kernels = kernels;
+            m_Values.Clear();
+            m_Bound.Clear();
+            m_Keywords.Clear();
+            m_Threads.Clear();
+            ResetCachedMessages();
+        }
+
+        static string[] ParseSerializedVariantKernels(YNode body)
+        {
+            var variants = body.Get("variants");
+            if (variants == null) return Array.Empty<string>();
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var variant in variants.Seq())
+            {
+                var kernels = variant.Get("kernels");
+                if (kernels == null) continue;
+                foreach (var kernel in kernels.Seq())
+                {
+                    var name = kernel.Str("name");
+                    if (!string.IsNullOrEmpty(name) && seen.Add(name))
+                        names.Add(name);
+                }
+            }
+            return names.Count == 0 ? Array.Empty<string>() : names.ToArray();
+        }
+
         internal bool ReloadImported(string assetName)
         {
             if (string.IsNullOrEmpty(m_File) || !File.Exists(m_File)) return false;
