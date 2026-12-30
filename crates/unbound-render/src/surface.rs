@@ -30,6 +30,10 @@ pub struct SurfacePresenter {
     overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
     prefer_srgb: bool,
+    /// Tracks whether `present_frame_direct` already checked surface capabilities for a given
+    /// `frame_is_srgb` parity so drivers without matching sRGB/non-sRGB formats do not call
+    /// `get_capabilities` on every frame.
+    srgb_reconfigure_attempted_for: Option<bool>,
     surface_dirty: bool,
     is_gles: bool,
     last_presented_frame: Option<u64>,
@@ -103,6 +107,7 @@ impl SurfacePresenter {
             overlay_format,
             present_mode,
             prefer_srgb,
+            srgb_reconfigure_attempted_for: None,
             surface_dirty: false,
             is_gles,
             last_presented_frame: None,
@@ -166,6 +171,7 @@ impl SurfacePresenter {
     pub fn suspend_surface(&mut self) {
         self.surface = None;
         self.surface_dirty = false;
+        self.srgb_reconfigure_attempted_for = None;
         self.present_groups = [None, None, None];
     }
 
@@ -189,6 +195,7 @@ impl SurfacePresenter {
         self.view_format = view_format;
         self.overlay_format = overlay_format;
         self.surface_dirty = false;
+        self.srgb_reconfigure_attempted_for = None;
         self.present_groups = [None, None, None];
         Ok(())
     }
@@ -219,7 +226,10 @@ impl SurfacePresenter {
             // `Rgba8Unorm`, Linear = `Rgba8UnormSrgb`) so GLES 3.0 `glBlitFramebuffer` preserves
             // exact display bytes without triggering `DirectPresentResult::Fallback`.
             let frame_is_srgb = frame.color.texture().format().is_srgb();
-            if frame_is_srgb != self.config.format.is_srgb() {
+            if frame_is_srgb != self.config.format.is_srgb()
+                && self.srgb_reconfigure_attempted_for != Some(frame_is_srgb)
+            {
+                self.srgb_reconfigure_attempted_for = Some(frame_is_srgb);
                 let caps = surface.get_capabilities(&self.adapter);
                 if let Ok(matching) =
                     select_surface_format_for_color_space(&caps.formats, frame_is_srgb)

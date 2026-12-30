@@ -1262,6 +1262,7 @@ namespace UnityEngine
         {
             if (!Readable("normals")) return;
             EnsureModelLoaded();
+            EnsureNativeSkinReadback();
             if (value.Length == 0) { AdoptNormalsCore(null); return; }
             if (value.Length != m_Vertices.Length)
             {
@@ -1284,6 +1285,7 @@ namespace UnityEngine
         void AdoptNormalsCore(Vector3[] value)
         {
             EnsureModelLoaded();
+            EnsureNativeSkinReadback();
             bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length)
                 && (value == null || value.Length == m_Vertices.Length);
             m_Normals = value; m_PositionsVersion++; InvalidatePackedChannel(VertexAttribute.Normal); Changed(indices: false, positionsChanged: false);
@@ -1305,6 +1307,7 @@ namespace UnityEngine
         {
             if (!Readable("tangents")) return;
             EnsureModelLoaded();
+            EnsureNativeSkinReadback();
             if (value.Length == 0) { AdoptTangentsCore(null); return; }
             if (value.Length != m_Vertices.Length)
             {
@@ -1327,6 +1330,7 @@ namespace UnityEngine
         void AdoptTangentsCore(Vector4[] value)
         {
             EnsureModelLoaded();
+            EnsureNativeSkinReadback();
             bool canPartial = CanPreserveDeformedOnly(m_Vertices.Length)
                 && (value == null || value.Length == m_Vertices.Length);
             m_Tangents = value; InvalidatePackedChannel(VertexAttribute.Tangent); Changed(indices: false, positionsChanged: false);

@@ -69,6 +69,7 @@ pub struct GlesPretranslatedProgram {
     pub fragment_without_depth: Option<GlesPretranslatedStage>,
 }
 
+#[cfg(feature = "compile")]
 fn is_safe_glsl_ident(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }

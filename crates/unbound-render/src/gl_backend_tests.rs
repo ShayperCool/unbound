@@ -4330,7 +4330,40 @@ fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
     let ref_pixels = render_with_modules(&naga_mod, &naga_mod, "vs", "fs", &layout);
     assert_eq!(ref_pixels[0], [128, 64, 191, 255]);
 
-    // 2. Pre-translated GLSL passthrough bypasses Naga and produces bit-exact pixels.
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pretranslate ubo bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let ubo_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pretranslate ubo"),
+        contents: bytemuck::cast_slice(&[0.5019608f32, 0.2509804, 0.7490196, 1.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let ubo_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pretranslate ubo bg"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ubo_buf.as_entire_binding(),
+        }],
+    });
+    let ubo_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("pretranslate ubo layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+
+    // 2. Pre-translated GLSL passthrough with `needs_binding_remap: true` (UBO without explicit
+    // `layout(binding = 0)`) bypasses Naga, remaps the UBO block, and produces bit-exact pixels.
     let vs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
         glsl: "#version 450 core\nvoid main() {\n    vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);\n    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);\n}\n".to_string(),
         glsl_version: 450,
@@ -4342,11 +4375,15 @@ fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
         clip_distance_count: 0,
     };
     let fs_stage = unbound_shaders::gles_pretranslate::GlesPretranslatedStage {
-        glsl: "#version 450 core\nlayout(location = 0) out vec4 _fs2p_location0;\nvoid main() {\n    _fs2p_location0 = vec4(0.5019608, 0.2509804, 0.7490196, 1.0);\n}\n".to_string(),
+        glsl: "#version 450 core\nlayout(std140) uniform TintBlock { vec4 tint; };\nlayout(location = 0) out vec4 _fs2p_location0;\nvoid main() {\n    _fs2p_location0 = tint;\n}\n".to_string(),
         glsl_version: 450,
         writer_flags: 0,
-        needs_binding_remap: false,
-        name_bindings: Vec::new(),
+        needs_binding_remap: true,
+        name_bindings: vec![unbound_shaders::gles_pretranslate::GlesBindingRef {
+            name: "TintBlock".to_string(),
+            register: unbound_shaders::gles_pretranslate::GLES_REGISTER_UNIFORM_BUFFER,
+            slot: 0,
+        }],
         sampler_pairs: Vec::new(),
         varyings: Vec::new(),
         clip_distance_count: 0,
@@ -4383,7 +4420,7 @@ fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
     };
     // Batch-precompile via the 2-phase pipelined GL link path first.
     let precompiled = device.precompile_gles_programs(&[wgpu::GlesProgramPrecompile {
-        layout: &layout,
+        layout: &ubo_layout,
         vertex: &vs_pre,
         vertex_entry: "vs",
         fragment: Some(&fs_pre),
@@ -4394,7 +4431,62 @@ fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
         precompiled, 1,
         "pipelined precompile_gles_programs should link the pre-translated program"
     );
-    let pre_pixels = render_with_modules(&vs_pre, &fs_pre, "vs", "fs", &layout);
+    let pre_pixels = {
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pretranslate parity ubo"),
+            layout: Some(&ubo_layout),
+            vertex: wgpu::VertexState {
+                module: &vs_pre,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs_pre,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let target = texture(
+            &device,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &ubo_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        read(&device, &queue, &target)
+    };
     let hits_after = unsafe {
         device
             .as_hal::<Gles>()
@@ -4406,22 +4498,127 @@ fn gl_pretranslated_glsl_batched_precompile_and_ugsl_cache_match_naga_pixels() {
     );
     assert_eq!(
         pre_pixels, ref_pixels,
-        "pre-translated GLSL passthrough must produce bit-exact pixels matching Naga WGSL"
+        "pre-translated GLSL passthrough with needs_binding_remap must produce bit-exact pixels matching Naga WGSL"
     );
 
-    // 3. Verify the .ugsl translated-GLSL disk cache wrote entries for the cold Naga compile.
+    // 3. Flush async disk writer, verify `.ugsl` entries exist on disk, remove `.ugpb` binaries
+    // to simulate `GL_NUM_PROGRAM_BINARY_FORMATS == 0`, and verify a fresh GL device hits `.ugsl`
+    // (`glsl_disk_cache_hits >= 2`) and renders bit-exact pixels.
+    crate::gles_program_cache::flush_device(&device);
     let cache_dir = tmp_root.join("gl-program-cache");
-    let ugsl_count = std::fs::read_dir(&cache_dir)
-        .ok()
-        .into_iter()
-        .flatten()
+    let mut ugsl_count = 0usize;
+    for entry in std::fs::read_dir(&cache_dir)
+        .expect("cache dir exists")
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ugsl"))
-        .count();
+    {
+        let path = entry.path();
+        match path.extension().and_then(|s| s.to_str()) {
+            Some("ugsl") => ugsl_count += 1,
+            Some("ugpb") => {
+                let _ = std::fs::remove_file(&path);
+            }
+            _ => {}
+        }
+    }
     assert!(
         ugsl_count >= 2,
         "cold WGSL compile must persist translated GLSL .ugsl cache entries (found {ugsl_count})"
     );
+
+    drop(ubo_bg);
+    drop(ubo_buf);
+    drop(bgl);
+    drop(ubo_layout);
+    drop(vs_pre);
+    drop(fs_pre);
+    drop(naga_mod);
+    drop(layout);
+    drop(queue);
+    drop(device);
+
+    if let Some((device2, queue2)) = gl_device() {
+        let _ = crate::gles_program_cache::configure_device(&device2, Some(&tmp_root));
+        let disk_hits_before = unsafe {
+            device2
+                .as_hal::<Gles>()
+                .map_or(0, |hal| hal.glsl_disk_cache_hits())
+        };
+        let layout2 = device2.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("empty2"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let naga_mod2 = device2.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("naga warm"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline2 = device2.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ugsl warm parity"),
+            layout: Some(&layout2),
+            vertex: wgpu::VertexState {
+                module: &naga_mod2,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &naga_mod2,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let target2 = texture(
+            &device2,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let view2 = target2.create_view(&Default::default());
+        let mut encoder2 = device2.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder2.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view2,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline2);
+            pass.draw(0..3, 0..1);
+        }
+        queue2.submit([encoder2.finish()]);
+        let warm_pixels = read(&device2, &queue2, &target2);
+        let disk_hits_after = unsafe {
+            device2
+                .as_hal::<Gles>()
+                .map_or(0, |hal| hal.glsl_disk_cache_hits())
+        };
+        assert!(
+            disk_hits_after >= disk_hits_before + 2,
+            "warm WGSL compile on fresh device must hit .ugsl disk cache (before={disk_hits_before}, after={disk_hits_after})"
+        );
+        assert_eq!(
+            warm_pixels, ref_pixels,
+            "warm .ugsl disk cache hit must produce bit-exact pixels matching cold Naga WGSL"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }

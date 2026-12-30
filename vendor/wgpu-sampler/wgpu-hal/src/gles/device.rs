@@ -23,6 +23,24 @@ type ShaderStage<'a> = (
 );
 type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
 
+/// In-flight GLES program produced by [`super::Device::begin_program_link`] and finalized by
+/// [`super::Device::finish_program_link`].
+struct SubmittedProgram {
+    program: glow::Program,
+    has_stages: wgt::ShaderStages,
+    shaders_to_delete:
+        ArrayVec<(glow::Shader, naga::ShaderStage), { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    name_binding_map: NameBindingMap,
+    immediates_items:
+        ArrayVec<Vec<naga::back::glsl::ImmediateItem>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    sampler_map: super::SamplerBindMap,
+    clip_distance_count: u32,
+    needs_binding_remap: bool,
+    loaded_from_binary_cache: bool,
+    #[cfg(native)]
+    binary_cache_target: Option<(Arc<super::program_cache::ProgramBinaryCache>, [u8; 16])>,
+}
+
 struct CompilationContext<'a> {
     layout: &'a super::PipelineLayout,
     sampler_map: &'a mut super::SamplerBindMap,
@@ -687,14 +705,18 @@ impl super::Device {
         buf
     }
 
-    unsafe fn create_program<'a>(
+    /// Unbound: Phase 1 of program creation — prepares stage GLSL (via pre-translated passthrough,
+    /// `.ugsl` disk cache, or Naga), attempts `.ugpb` program binary cache hits, binds varying
+    /// locations, and submits `glCompileShader` + `glLinkProgram` without blocking on
+    /// `GL_LINK_STATUS`. Shared by `create_program` and batched `precompile_graphics_programs`.
+    unsafe fn begin_program_link<'a>(
         gl: &glow::Context,
-        shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+        shared: &super::AdapterShared,
+        shaders: &[ShaderStage<'a>],
         layout: &super::PipelineLayout,
         #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
-        shared: &super::AdapterShared,
-    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+    ) -> Result<SubmittedProgram, crate::PipelineError> {
         let glsl_version = match shared.shading_language_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
             naga::back::glsl::Version::Desktop(version) => format!("{version}"),
@@ -721,7 +743,7 @@ impl super::Device {
             { crate::MAX_CONCURRENT_SHADER_STAGES },
         > = ArrayVec::new();
 
-        for &(naga_stage, stage) in &shaders {
+        for &(naga_stage, stage) in shaders {
             has_stages |= map_naga_stage(naga_stage);
             let pc_item = {
                 immediates_items.push(Vec::new());
@@ -813,6 +835,10 @@ impl super::Device {
         #[cfg(not(native))]
         let loaded_from_binary_cache = false;
 
+        let mut shaders_to_delete: ArrayVec<
+            (glow::Shader, naga::ShaderStage),
+            { crate::MAX_CONCURRENT_SHADER_STAGES },
+        > = ArrayVec::new();
         if !loaded_from_binary_cache {
             for (naga_stage, loc, name) in &varying_bindings {
                 match naga_stage {
@@ -828,10 +854,6 @@ impl super::Device {
 
             // Unbound: submit all stage compilations before linking so drivers with background
             // shader compiler threads overlap VS + FS compilation and synchronize once at link.
-            let mut shaders_to_delete: ArrayVec<
-                (glow::Shader, naga::ShaderStage),
-                { crate::MAX_CONCURRENT_SHADER_STAGES },
-            > = ArrayVec::new();
             for (naga_stage, source, stage_label) in &prepared_stages {
                 let shader =
                     unsafe { Self::submit_shader_compile(gl, source, *naga_stage, *stage_label) };
@@ -846,11 +868,39 @@ impl super::Device {
                 unsafe { gl.program_binary_retrievable_hint(program, true) };
             }
             unsafe { gl.link_program(program) };
+        }
 
+        Ok(SubmittedProgram {
+            program,
+            has_stages,
+            shaders_to_delete,
+            name_binding_map,
+            immediates_items,
+            sampler_map,
+            clip_distance_count,
+            needs_binding_remap,
+            loaded_from_binary_cache,
+            #[cfg(native)]
+            binary_cache_target,
+        })
+    }
+
+    /// Unbound: Phase 2 of program creation — checks `GL_LINK_STATUS`, cleans up shader objects,
+    /// stores `.ugpb` binaries, remaps bindings when required, collects immediate & first-instance
+    /// uniform locations, and wraps the linked program in [`super::PipelineInner`].
+    unsafe fn finish_program_link(
+        gl: &glow::Context,
+        shared: &super::AdapterShared,
+        submitted: SubmittedProgram,
+    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        let private_caps = shared.private_caps;
+        let program = submitted.program;
+
+        if !submitted.loaded_from_binary_cache {
             let linked_ok = unsafe { gl.get_program_link_status(program) };
             if !linked_ok {
                 let mut compile_err = None;
-                for &(shader, naga_stage) in shaders_to_delete.iter() {
+                for &(shader, naga_stage) in submitted.shaders_to_delete.iter() {
                     if !unsafe { gl.get_shader_compile_status(shader) } {
                         let msg = unsafe { gl.get_shader_info_log(shader) };
                         log::error!("\tShader compilation failed: {msg}");
@@ -866,7 +916,7 @@ impl super::Device {
                 } else {
                     None
                 };
-                for (shader, _) in shaders_to_delete {
+                for (shader, _) in submitted.shaders_to_delete {
                     unsafe { gl.delete_shader(shader) };
                 }
                 unsafe { gl.delete_program(program) };
@@ -874,12 +924,12 @@ impl super::Device {
                     return Err(err);
                 }
                 return Err(crate::PipelineError::Linkage(
-                    has_stages,
+                    submitted.has_stages,
                     link_msg.unwrap_or_default(),
                 ));
             }
 
-            for (shader, _) in shaders_to_delete {
+            for (shader, _) in submitted.shaders_to_delete {
                 unsafe { gl.delete_shader(shader) };
             }
 
@@ -892,7 +942,7 @@ impl super::Device {
             }
 
             #[cfg(native)]
-            if let Some((cache, key)) = binary_cache_target {
+            if let Some((cache, key)) = submitted.binary_cache_target {
                 if let Some(binary) = unsafe { gl.get_program_binary(program) } {
                     if !binary.buffer.is_empty() {
                         cache.store(key, binary);
@@ -901,12 +951,13 @@ impl super::Device {
             }
         }
 
-        if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) || needs_binding_remap
+        if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT)
+            || submitted.needs_binding_remap
         {
             // This remapping is needed when explicit `layout(binding = N)` qualifiers are absent
             // from the shader source (GLES 3.00 / pre-translated ES 3.00 shaders on ES 3.1+).
             unsafe { gl.use_program(Some(program)) };
-            for (ref name, (register, slot)) in name_binding_map {
+            for (ref name, (register, slot)) in submitted.name_binding_map {
                 log::trace!("Get binding {name:?} from program {program:?}");
                 match register {
                     super::BindingRegister::UniformBuffers => {
@@ -920,6 +971,7 @@ impl super::Device {
                             let index = unsafe { gl.get_shader_storage_block_index(program, name) }
                                 .unwrap();
                             log::error!("Unable to re-map shader storage block {name} to {index}");
+                            unsafe { gl.delete_program(program) };
                             return Err(crate::DeviceError::Lost.into());
                         }
                     }
@@ -932,8 +984,7 @@ impl super::Device {
         }
 
         let mut uniforms = ArrayVec::new();
-
-        for stage_items in immediates_items {
+        for stage_items in submitted.immediates_items {
             for item in stage_items {
                 let location = unsafe { gl.get_uniform_location(program, &item.access_path) };
 
@@ -956,7 +1007,7 @@ impl super::Device {
             }
         }
 
-        let first_instance_location = if has_stages.contains(wgt::ShaderStages::VERTEX) {
+        let first_instance_location = if submitted.has_stages.contains(wgt::ShaderStages::VERTEX) {
             // If this returns none (the uniform isn't active), that's fine, we just won't set it.
             unsafe { gl.get_uniform_location(program, naga::back::glsl::FIRST_INSTANCE_BINDING) }
         } else {
@@ -965,12 +1016,26 @@ impl super::Device {
 
         Ok(Arc::new(super::PipelineInner {
             program,
-            sampler_map,
+            sampler_map: submitted.sampler_map,
             first_instance_location,
             immediates_descs: uniforms,
-            clip_distance_count,
+            clip_distance_count: submitted.clip_distance_count,
             cached: true,
         }))
+    }
+
+    unsafe fn create_program<'a>(
+        gl: &glow::Context,
+        shaders: ArrayVec<ShaderStage<'a>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+        layout: &super::PipelineLayout,
+        #[cfg_attr(target_arch = "wasm32", allow(unused))] label: Option<&str>,
+        multiview_mask: Option<NonZeroU32>,
+        shared: &super::AdapterShared,
+    ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        let submitted = unsafe {
+            Self::begin_program_link(gl, shared, &shaders, layout, label, multiview_mask)?
+        };
+        unsafe { Self::finish_program_link(gl, shared, submitted) }
     }
 
     /// Unbound: batch-precompiles and links cold graphics programs into `program_cache`,
@@ -985,39 +1050,13 @@ impl super::Device {
             return 0;
         }
         let gl = &self.shared.context.lock();
-        let private_caps = self.shared.private_caps;
-        let glsl_version = match self.shared.shading_language_version {
-            naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
-            naga::back::glsl::Version::Desktop(version) => format!("{version}"),
-        };
         let empty_constants = naga::back::PipelineConstants::default();
 
-        struct PendingProgram {
-            cache_key: super::ProgramCacheKey,
-            program: glow::Program,
-            has_stages: wgt::ShaderStages,
-            shaders_to_delete: ArrayVec<
-                (glow::Shader, naga::ShaderStage),
-                { crate::MAX_CONCURRENT_SHADER_STAGES },
-            >,
-            name_binding_map: NameBindingMap,
-            immediates_items: ArrayVec<
-                Vec<naga::back::glsl::ImmediateItem>,
-                { crate::MAX_CONCURRENT_SHADER_STAGES },
-            >,
-            sampler_map: super::SamplerBindMap,
-            clip_distance_count: u32,
-            needs_binding_remap: bool,
-            loaded_from_binary_cache: bool,
-            #[cfg(native)]
-            binary_cache_target: Option<(Arc<super::program_cache::ProgramBinaryCache>, [u8; 16])>,
-        }
+        let mut pending: Vec<(super::ProgramCacheKey, SubmittedProgram)> = Vec::new();
+        let mut seen_keys: naga::FastHashSet<super::ProgramCacheKey> = Default::default();
 
-        let mut pending: Vec<PendingProgram> = Vec::new();
-        let mut seen_keys: Vec<super::ProgramCacheKey> = Vec::new();
-
-        // Phase 1: check program_cache, translate/load GLSL, attempt binary cache hits, and submit
-        // all `glCompileShader` + `glLinkProgram` calls without waiting on `GL_LINK_STATUS`.
+        // Phase 1: check program_cache, deduplicate in O(1), translate/load GLSL, attempt binary
+        // cache hits, and submit all `glCompileShader` + `glLinkProgram` calls without waiting.
         for req in requests {
             let group_to_binding_to_slot = req
                 .layout
@@ -1047,29 +1086,12 @@ impl super::Device {
                 stages: program_stages,
                 group_to_binding_to_slot,
             };
-            {
-                let cache = self.shared.program_cache.lock();
-                if cache.contains_key(&cache_key) {
-                    continue;
-                }
-            }
-            if seen_keys.contains(&cache_key) {
+            if self.shared.program_cache.lock().contains_key(&cache_key) {
                 continue;
             }
-            seen_keys.push(super::ProgramCacheKey {
-                stages: cache_key
-                    .stages
-                    .iter()
-                    .map(|s| super::ProgramStage {
-                        naga_stage: s.naga_stage,
-                        shader_id: s.shader_id,
-                        entry_point: s.entry_point.clone(),
-                        zero_initialize_workgroup_memory: s.zero_initialize_workgroup_memory,
-                        constant_hash: s.constant_hash.clone(),
-                    })
-                    .collect(),
-                group_to_binding_to_slot: cache_key.group_to_binding_to_slot.clone(),
-            });
+            if !seen_keys.insert(cache_key.clone()) {
+                continue;
+            }
 
             let vs_stage = crate::ProgrammableStage {
                 module: req.vertex_module,
@@ -1086,298 +1108,31 @@ impl super::Device {
                 }),
                 _ => None,
             };
-
-            let program = unsafe { gl.create_program() }.unwrap();
-            #[cfg(native)]
-            if let Some(label) = req.label {
-                if private_caps.contains(PrivateCapabilities::DEBUG_FNS) {
-                    unsafe { gl.object_label(glow::PROGRAM, program.0.get(), Some(label)) };
-                }
-            }
-
-            let mut name_binding_map = NameBindingMap::default();
-            let mut immediates_items =
-                ArrayVec::<_, { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
-            let mut sampler_map = [None; super::MAX_TEXTURE_SLOTS];
-            let mut has_stages = wgt::ShaderStages::empty();
-            let mut clip_distance_count = 0;
-            let mut varying_bindings: Vec<(naga::ShaderStage, u32, String)> = Vec::new();
-            let mut needs_binding_remap = false;
-            let mut prepared_stages: ArrayVec<
-                (naga::ShaderStage, Cow<'_, str>, Option<&str>),
-                { crate::MAX_CONCURRENT_SHADER_STAGES },
-            > = ArrayVec::new();
-
-            let mut stage_err = None;
-            let mut stage_list: ArrayVec<
-                (
-                    naga::ShaderStage,
-                    &crate::ProgrammableStage<'_, super::ShaderModule>,
-                ),
-                { crate::MAX_CONCURRENT_SHADER_STAGES },
-            > = ArrayVec::new();
+            let mut stage_list: ArrayVec<ShaderStage<'_>, { crate::MAX_CONCURRENT_SHADER_STAGES }> =
+                ArrayVec::new();
             stage_list.push((naga::ShaderStage::Vertex, &vs_stage));
             if let Some(ref fs) = fs_stage {
                 stage_list.push((naga::ShaderStage::Fragment, fs));
             }
 
-            for &(naga_stage, stage) in &stage_list {
-                has_stages |= map_naga_stage(naga_stage);
-                immediates_items.push(Vec::new());
-                let pc_item = immediates_items.last_mut().unwrap();
-                let context = CompilationContext {
-                    layout: req.layout,
-                    sampler_map: &mut sampler_map,
-                    name_binding_map: &mut name_binding_map,
-                    immediates_items: pc_item,
-                    multiview_mask: None,
-                    clip_distance_count: &mut clip_distance_count,
-                    varying_bindings: &mut varying_bindings,
-                    needs_binding_remap: &mut needs_binding_remap,
-                };
-                match Self::generate_shader_source(gl, &self.shared, naga_stage, stage, context) {
-                    Ok(src) => {
-                        prepared_stages.push((naga_stage, src, stage.module.label.as_deref()));
-                    }
-                    Err(err) => {
-                        stage_err = Some(err);
-                        break;
-                    }
+            match unsafe {
+                Self::begin_program_link(gl, &self.shared, &stage_list, req.layout, req.label, None)
+            } {
+                Ok(submitted) => pending.push((cache_key, submitted)),
+                Err(err) => {
+                    self.shared.program_cache.lock().insert(cache_key, Err(err));
                 }
             }
-            if let Some(err) = stage_err {
-                unsafe { gl.delete_program(program) };
-                self.shared.program_cache.lock().insert(cache_key, Err(err));
-                continue;
-            }
-
-            if has_stages == wgt::ShaderStages::VERTEX {
-                let shader_src = format!("#version {glsl_version}\n void main(void) {{}}");
-                prepared_stages.push((
-                    naga::ShaderStage::Fragment,
-                    Cow::Owned(shader_src),
-                    Some("(wgpu internal) dummy fragment shader"),
-                ));
-            }
-
-            #[cfg(native)]
-            let mut binary_cache_target = None;
-            #[cfg(native)]
-            let mut loaded_from_binary_cache = false;
-            #[cfg(native)]
-            if self.shared.supports_program_binary {
-                let cache_opt = self.shared.program_binary_cache.lock().clone();
-                if let Some(cache) = cache_opt {
-                    let mut stage_refs: ArrayVec<
-                        (u32, &str),
-                        { crate::MAX_CONCURRENT_SHADER_STAGES },
-                    > = ArrayVec::new();
-                    for (st, src, _) in &prepared_stages {
-                        stage_refs.push((Self::gl_shader_target(*st), src.as_ref()));
-                    }
-                    let mut varying_refs: Vec<(u32, u32, &str)> = varying_bindings
-                        .iter()
-                        .map(|(st, loc, name)| (Self::gl_shader_target(*st), *loc, name.as_str()))
-                        .collect();
-                    varying_refs.sort_unstable();
-                    let key = super::program_cache::compute_program_key(
-                        &self.shared.program_binary_driver_key,
-                        &stage_refs,
-                        &varying_refs,
-                    );
-                    if let Some(binary) = cache.load(&key) {
-                        unsafe { gl.program_binary(program, &binary) };
-                        if unsafe { gl.get_program_link_status(program) } {
-                            loaded_from_binary_cache = true;
-                        } else {
-                            for _ in 0..8 {
-                                if unsafe { gl.get_error() } == glow::NO_ERROR {
-                                    break;
-                                }
-                            }
-                            cache.invalidate(&key);
-                        }
-                    }
-                    if !loaded_from_binary_cache {
-                        binary_cache_target = Some((cache, key));
-                    }
-                }
-            }
-            #[cfg(not(native))]
-            let loaded_from_binary_cache = false;
-
-            let mut shaders_to_delete = ArrayVec::new();
-            if !loaded_from_binary_cache {
-                for (naga_stage, loc, name) in &varying_bindings {
-                    match naga_stage {
-                        naga::ShaderStage::Vertex => {
-                            unsafe { gl.bind_attrib_location(program, *loc, name) };
-                        }
-                        naga::ShaderStage::Fragment => {
-                            unsafe { gl.bind_frag_data_location(program, *loc, name) };
-                        }
-                        _ => {}
-                    }
-                }
-                for (naga_stage, source, stage_label) in &prepared_stages {
-                    let shader = unsafe {
-                        Self::submit_shader_compile(gl, source, *naga_stage, *stage_label)
-                    };
-                    shaders_to_delete.push((shader, *naga_stage));
-                }
-                for &(shader, _) in &shaders_to_delete {
-                    unsafe { gl.attach_shader(program, shader) };
-                }
-                #[cfg(native)]
-                if binary_cache_target.is_some() {
-                    unsafe { gl.program_binary_retrievable_hint(program, true) };
-                }
-                unsafe { gl.link_program(program) };
-            }
-
-            pending.push(PendingProgram {
-                cache_key,
-                program,
-                has_stages,
-                shaders_to_delete,
-                name_binding_map,
-                immediates_items,
-                sampler_map,
-                clip_distance_count,
-                needs_binding_remap,
-                loaded_from_binary_cache,
-                #[cfg(native)]
-                binary_cache_target,
-            });
         }
 
         // Phase 2: finalize all submitted programs (check link status, remap bindings, cache).
         let mut compiled_count = 0usize;
-        for entry in pending {
-            let program = entry.program;
-            if !entry.loaded_from_binary_cache {
-                let linked_ok = unsafe { gl.get_program_link_status(program) };
-                if !linked_ok {
-                    let mut compile_err = None;
-                    for &(shader, naga_stage) in &entry.shaders_to_delete {
-                        if !unsafe { gl.get_shader_compile_status(shader) } {
-                            let msg = unsafe { gl.get_shader_info_log(shader) };
-                            log::error!("\tShader compilation failed: {msg}");
-                            compile_err = Some(crate::PipelineError::Linkage(
-                                map_naga_stage(naga_stage),
-                                msg,
-                            ));
-                            break;
-                        }
-                    }
-                    let link_msg = if compile_err.is_none() {
-                        Some(unsafe { gl.get_program_info_log(program) })
-                    } else {
-                        None
-                    };
-                    for (shader, _) in entry.shaders_to_delete {
-                        unsafe { gl.delete_shader(shader) };
-                    }
-                    unsafe { gl.delete_program(program) };
-                    let err = compile_err.unwrap_or_else(|| {
-                        crate::PipelineError::Linkage(
-                            entry.has_stages,
-                            link_msg.unwrap_or_default(),
-                        )
-                    });
-                    self.shared
-                        .program_cache
-                        .lock()
-                        .insert(entry.cache_key, Err(err));
-                    continue;
-                }
-                for (shader, _) in entry.shaders_to_delete {
-                    unsafe { gl.delete_shader(shader) };
-                }
-                #[cfg(native)]
-                if let Some((cache, key)) = entry.binary_cache_target {
-                    if let Some(binary) = unsafe { gl.get_program_binary(program) } {
-                        if !binary.buffer.is_empty() {
-                            cache.store(key, binary);
-                        }
-                    }
-                }
+        for (cache_key, submitted) in pending {
+            let result = unsafe { Self::finish_program_link(gl, &self.shared, submitted) };
+            if result.is_ok() {
+                compiled_count += 1;
             }
-
-            if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT)
-                || entry.needs_binding_remap
-            {
-                unsafe { gl.use_program(Some(program)) };
-                let mut remap_err = None;
-                for (ref name, (register, slot)) in entry.name_binding_map {
-                    match register {
-                        super::BindingRegister::UniformBuffers => {
-                            if let Some(index) =
-                                unsafe { gl.get_uniform_block_index(program, name) }
-                            {
-                                unsafe { gl.uniform_block_binding(program, index, slot as _) };
-                            }
-                        }
-                        super::BindingRegister::StorageBuffers => {
-                            if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
-                                remap_err =
-                                    Some(crate::PipelineError::from(crate::DeviceError::Lost));
-                                break;
-                            }
-                        }
-                        super::BindingRegister::Textures | super::BindingRegister::Images => {
-                            let location = unsafe { gl.get_uniform_location(program, name) };
-                            unsafe { gl.uniform_1_i32(location.as_ref(), slot as _) };
-                        }
-                    }
-                }
-                if let Some(err) = remap_err {
-                    unsafe { gl.delete_program(program) };
-                    self.shared
-                        .program_cache
-                        .lock()
-                        .insert(entry.cache_key, Err(err));
-                    continue;
-                }
-            }
-
-            let mut uniforms = ArrayVec::new();
-            for stage_items in entry.immediates_items {
-                for item in stage_items {
-                    if let Some(location) =
-                        unsafe { gl.get_uniform_location(program, &item.access_path) }
-                    {
-                        uniforms.push(super::ImmediateDesc {
-                            location,
-                            offset: item.offset,
-                            size_bytes: item.size_bytes,
-                            ty: item.ty,
-                        });
-                    }
-                }
-            }
-
-            let first_instance_location = if entry.has_stages.contains(wgt::ShaderStages::VERTEX) {
-                unsafe {
-                    gl.get_uniform_location(program, naga::back::glsl::FIRST_INSTANCE_BINDING)
-                }
-            } else {
-                None
-            };
-
-            let inner = Arc::new(super::PipelineInner {
-                program,
-                sampler_map: entry.sampler_map,
-                first_instance_location,
-                immediates_descs: uniforms,
-                clip_distance_count: entry.clip_distance_count,
-                cached: true,
-            });
-            self.shared
-                .program_cache
-                .lock()
-                .insert(entry.cache_key, Ok(inner));
-            compiled_count += 1;
+            self.shared.program_cache.lock().insert(cache_key, result);
         }
         compiled_count
     }
