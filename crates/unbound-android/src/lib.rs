@@ -235,6 +235,7 @@ mod app_loop {
                             stats.cleared_editor_resources,
                         ));
                         crate::managed_host::dispatch_lifecycle(3, 0, None);
+                        crate::managed_host::purge_native_allocator();
                     }
                     jni_bridge::AndroidLifecycleEvent::TrimMemory(level)
                         if crate::should_trim_for_memory_level(level) =>
@@ -249,6 +250,7 @@ mod app_loop {
                             stats.cleared_editor_resources,
                         ));
                         crate::managed_host::dispatch_lifecycle(5, level, None);
+                        crate::managed_host::purge_native_allocator();
                     }
                     jni_bridge::AndroidLifecycleEvent::NewIntent { ref data_uri, .. }
                         if !data_uri.is_empty() =>

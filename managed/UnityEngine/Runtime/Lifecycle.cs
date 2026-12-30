@@ -409,6 +409,7 @@ namespace Unbound.Runtime
                 });
                 CompactRemoved();
                 m_Removed = 0;
+                m_CompactPending = false;
                 if (m_PendingAdds != null)
                 {
                     uint flag = m_Flag;
@@ -450,16 +451,28 @@ namespace Unbound.Runtime
             }
             s_PendingStartRemoved++;
             if (s_PendingStartRemoved >= 256 && s_PendingStartRemoved * 2 >= s_PendingStart.Count)
+                CompactPendingStart();
+        }
+
+        static void CompactPendingStart()
+        {
+            if (s_PendingStartSet.Count == 0)
+            {
+                s_PendingStart.Clear();
+            }
+            else
             {
                 int write = 0;
                 for (int i = 0; i < s_PendingStart.Count; i++)
                 {
                     var item = s_PendingStart[i];
-                    if ((item.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0) s_PendingStart[write++] = item;
+                    if ((item.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0)
+                        s_PendingStart[write++] = item;
                 }
-                if (write < s_PendingStart.Count) s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
-                s_PendingStartRemoved = 0;
+                if (write < s_PendingStart.Count)
+                    s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
             }
+            s_PendingStartRemoved = 0;
         }
 
         /// <summary>The enabled behaviours with OnGUI, in the order they were enabled.</summary>
@@ -478,25 +491,7 @@ namespace Unbound.Runtime
             s_LateUpdate.CompactIfIdle();
             s_FixedUpdate.CompactIfIdle();
             if (s_PendingStartRemoved > 0)
-            {
-                if (s_PendingStartSet.Count == 0)
-                {
-                    s_PendingStart.Clear();
-                }
-                else
-                {
-                    int write = 0;
-                    for (int i = 0; i < s_PendingStart.Count; i++)
-                    {
-                        var item = s_PendingStart[i];
-                        if ((item.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0)
-                            s_PendingStart[write++] = item;
-                    }
-                    if (write < s_PendingStart.Count)
-                        s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
-                }
-                s_PendingStartRemoved = 0;
-            }
+                CompactPendingStart();
         }
 
         // ------------------------------------------------------------------ entry points

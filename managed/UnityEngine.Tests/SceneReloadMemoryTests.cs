@@ -565,9 +565,146 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class ReentrantCompactBehaviour : MonoBehaviour
+        {
+            public Action OnUpdate;
+            public byte[] Payload;
+
+            void Update() => OnUpdate?.Invoke();
+        }
+
+        sealed class PendingStartBehaviour : MonoBehaviour
+        {
+            public byte[] Payload;
+            public int StartCount;
+
+            void Start() => StartCount++;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference<ReentrantCompactBehaviour> Behaviour, WeakReference<byte[]> Payload) SpawnReentrantCompactTicker()
+        {
+            var go = new GameObject("ReentrantCompactVictim");
+            var mb = go.AddComponent<ReentrantCompactBehaviour>();
+            var payload = new byte[128 * 1024];
+            payload[0] = 7;
+            mb.Payload = payload;
+            mb.OnUpdate = () =>
+            {
+                Object.DestroyImmediate(go);
+                Lifecycle.CompactRemoved();
+            };
+            go.SetActive(true);
+            return (new WeakReference<ReentrantCompactBehaviour>(mb), new WeakReference<byte[]>(payload));
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference<PendingStartBehaviour> Behaviour, WeakReference<byte[]> Payload) SpawnAndDestroyPendingStartVictim()
+        {
+            var go = new GameObject("PendingStartVictim");
+            var mb = go.AddComponent<PendingStartBehaviour>();
+            var payload = new byte[128 * 1024];
+            payload[0] = 9;
+            mb.Payload = payload;
+            go.SetActive(true);
+            Object.DestroyImmediate(go);
+            return (new WeakReference<PendingStartBehaviour>(mb), new WeakReference<byte[]>(payload));
+        }
+
+        [Fact]
+        public void Lifecycle_CompactRemoved_ReentrantInsideUpdate_DefersCompactionAndPreservesPersistentBehaviour()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            GameObject persistentGo = null;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                persistentGo = new GameObject("PersistentReentrantControl");
+                var persistent = persistentGo.AddComponent<ReloadTickerBehaviour>();
+                persistentGo.SetActive(true);
+
+                var victimRefs = SpawnReentrantCompactTicker();
+
+                // Running Update invokes DestroyImmediate + Lifecycle.CompactRemoved() while
+                // m_RunningDepth > 0; compaction must defer safely to FlushPendingAndCompact()
+                // without skipping the persistent behaviour or pinning the victim afterwards.
+                Lifecycle.RunUpdate();
+                Assert.Equal(1, persistent.UpdateCount);
+
+                ObjectRegistry.Compact();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+                Assert.False(victimRefs.Behaviour.TryGetTarget(out _), "Reentrant CompactRemoved must release destroyed Update behaviour once RunUpdate finishes");
+                Assert.False(victimRefs.Payload.TryGetTarget(out _), "Reentrant CompactRemoved must release destroyed Update behaviour payload");
+
+                // Control: persistent behaviour keeps ticking cleanly on the next frame.
+                Lifecycle.RunUpdate();
+                Assert.Equal(2, persistent.UpdateCount);
+            }
+            finally
+            {
+                if (persistentGo is not null && !persistentGo.m_Destroyed) Object.DestroyImmediate(persistentGo);
+                Lifecycle.CompactRemoved();
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void Lifecycle_CompactRemoved_CompactsPendingStartWhilePreservingUnstartedPersistentBehaviour()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            GameObject persistentGo = null;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                // Control: an unstarted persistent behaviour keeps s_PendingStartSet non-empty.
+                persistentGo = new GameObject("UnstartedPersistentControl");
+                var persistent = persistentGo.AddComponent<PendingStartBehaviour>();
+                persistentGo.SetActive(true);
+
+                var victimRefs = SpawnAndDestroyPendingStartVictim();
+
+                Lifecycle.CompactRemoved();
+                ObjectRegistry.Compact();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+
+                Assert.False(victimRefs.Behaviour.TryGetTarget(out _), "Destroyed unstarted MonoBehaviour must not stay pinned in s_PendingStart after CompactRemoved");
+                Assert.False(victimRefs.Payload.TryGetTarget(out _), "Destroyed unstarted MonoBehaviour payload must not stay pinned");
+
+                // Control: the unstarted persistent behaviour still receives Start once.
+                Lifecycle.RunPendingStarts();
+                Assert.Equal(1, persistent.StartCount);
+            }
+            finally
+            {
+                if (persistentGo is not null && !persistentGo.m_Destroyed) Object.DestroyImmediate(persistentGo);
+                Lifecycle.CompactRemoved();
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
         [Fact]
         public void UnloadUnusedAssetsInternal_CompactsTransformPendingDirtyAndReleasesIdleTemporaryRenderTextures()
         {
+            Assert.True(EditorHooks.IsEditorLoaded, "Precondition: EditorHooks must be active so Transform.QueuePendingDirty records dirty IDs");
             var pendingIdsField = typeof(Transform).GetField(
                 "s_PendingDirtyIds",
                 BindingFlags.NonPublic | BindingFlags.Static);
@@ -584,6 +721,10 @@ namespace UnityEngine.Tests
                 int liveId = liveGo.transform.GetInstanceID();
                 int deadId = deadGo.transform.GetInstanceID();
 
+                var pendingIdsBefore = (List<int>)pendingIdsField.GetValue(null);
+                Assert.Contains(liveId, pendingIdsBefore);
+                Assert.Contains(deadId, pendingIdsBefore);
+
                 Object.DestroyImmediate(deadGo);
                 RenderTexture.ReleaseTemporary(idleRt);
 
@@ -591,6 +732,7 @@ namespace UnityEngine.Tests
 
                 var pendingIds = (List<int>)pendingIdsField.GetValue(null);
                 Assert.DoesNotContain(deadId, pendingIds);
+                Assert.Contains(liveId, pendingIds);
                 Assert.True(idleRt.m_Destroyed, "Idle temporary RenderTexture must be released on UnloadUnusedAssetsInternal");
                 Assert.False(activeRt.m_Destroyed, "Control: in-use temporary RenderTexture must remain live");
                 // Control: live transform remains intact.
@@ -634,10 +776,16 @@ namespace UnityEngine.Tests
                 Resources.UnloadUnusedAssetsNow(forceGc: false);
                 Assert.Equal(0, trimCalls);
 
-                // Mobile runtime evicts native decode/document caches even with zero opened bundles.
+                // Android runtime evicts native decode/document caches even with zero opened bundles.
                 ProjectInfo.IsAndroidPlayer = true;
                 Resources.UnloadUnusedAssetsNow(forceGc: false);
                 Assert.Equal(1, trimCalls);
+
+                // iOS runtime evicts native decode/document caches even with zero opened bundles.
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = true;
+                Resources.UnloadUnusedAssetsNow(forceGc: false);
+                Assert.Equal(2, trimCalls);
             }
             finally
             {

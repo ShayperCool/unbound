@@ -664,18 +664,29 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
 }
 
 /// Asks the platform allocator to return freed pages promptly to the OS after bulk native cache
-/// eviction so Android Scudo / Linux glibc RSS/PSS drops immediately instead of retaining freed
-/// pages in thread/secondary caches.
-fn purge_native_allocator() {
+/// eviction or memory-pressure cleanup so Android Scudo / Linux glibc RSS/PSS drops immediately
+/// instead of retaining freed pages in thread/secondary caches.
+pub(crate) fn purge_native_allocator() {
     #[cfg(target_os = "android")]
     {
         // Bionic `<malloc.h>`: `M_PURGE = -101` (supported on Android 9+ / Scudo & jemalloc).
+        // `mallopt` was introduced in Android API 26 (`__INTRODUCED_IN(26)`), whereas Unbound
+        // links Android builds against API 24, so resolve it dynamically via `dlsym`.
         const M_PURGE: std::ffi::c_int = -101;
-        unsafe extern "C" {
-            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        unsafe {
-            let _ = mallopt(M_PURGE, 0);
+        type MalloptFn = unsafe extern "C" fn(std::ffi::c_int, std::ffi::c_int) -> std::ffi::c_int;
+        static MALLOPT_FN: OnceLock<Option<MalloptFn>> = OnceLock::new();
+        let mallopt_fn = *MALLOPT_FN.get_or_init(|| unsafe {
+            let sym = libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr());
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut std::ffi::c_void, MalloptFn>(sym))
+            }
+        });
+        if let Some(mallopt) = mallopt_fn {
+            unsafe {
+                let _ = mallopt(M_PURGE, 0);
+            }
         }
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -691,10 +702,13 @@ fn purge_native_allocator() {
 
 pub(crate) fn trim_caches_rpc_reply() -> String {
     let stats = trim_native_caches();
+    let remaining_block_cache_bytes = stats
+        .cleared_bundle_block_cache_bytes
+        .saturating_sub(stats.cleared_open_bundle_bytes);
     serde_json::json!({
         "freedBytes": stats.freed_bytes,
         "openBundleBytes": stats.cleared_open_bundle_bytes,
-        "blockCacheBytes": stats.cleared_bundle_block_cache_bytes,
+        "blockCacheBytes": remaining_block_cache_bytes,
         "udocpackBytes": stats.cleared_udocpack_bytes,
         "umeshBytes": stats.cleared_umesh_bytes,
         "spriteTexelBytes": stats.cleared_sprite_texel_bytes,

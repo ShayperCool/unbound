@@ -216,6 +216,13 @@ public static unsafe class PlayerEntry
     {
         try
         {
+            if (s_SceneHookInstalled)
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+                s_SceneHookInstalled = false;
+            }
+            s_PendingPostFirstFrameCleanup = false;
+            s_PendingPostSceneLoadCleanup = false;
             StandaloneHostRuntime.ShutdownEngine();
         }
         catch (Exception e)
