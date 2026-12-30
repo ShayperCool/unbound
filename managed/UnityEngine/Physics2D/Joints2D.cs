@@ -158,12 +158,17 @@ namespace UnityEngine
         internal override void ConnectionChanged()
         {
             if (!UsesReferenceAngle || m_GameObject == null) return;
-            var own = attachedRigidbody?.Body;
+            var ownRb = attachedRigidbody;
+            var own = ownRb?.Body;
             var other = m_ConnectedBody != null ? m_ConnectedBody.Body : null;
+            float ownAngle = 0f;
+            if (own != null) ownAngle = own.GetAngle();
+            else if (ownRb != null) W.PoseOf(ownRb.transform, out _, out ownAngle);
+            else W.PoseOf(m_GameObject.transform, out _, out ownAngle);
             float otherAngle = 0f;
             if (other != null) otherAngle = other.GetAngle();
             else if (m_ConnectedBody != null) W.PoseOf(m_ConnectedBody.transform, out _, out otherAngle);
-            m_ReferenceAngle = otherAngle - (own?.GetAngle() ?? 0f);
+            m_ReferenceAngle = otherAngle - ownAngle;
             m_ReferenceConfigured = true;
         }
         internal override void OnEngineEnable()

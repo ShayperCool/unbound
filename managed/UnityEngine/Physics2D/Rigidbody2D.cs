@@ -92,6 +92,20 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>The body with any pending collider/shape mutations and mass updates applied
+        /// (O(1) no-op when the scene is clean and mass is current).</summary>
+        Body BodyWithMass()
+        {
+            if (m_Registered)
+            {
+                if (m_Body == null) W.Flush();
+                else W.FlushIfDirty(this);
+            }
+            var body = m_Body;
+            if (body != null && m_MassDirty) ApplyMass();
+            return body;
+        }
+
         void Changed()
         {
             if (m_Registered) W.MarkBodyDirty(this);
@@ -458,12 +472,9 @@ namespace UnityEngine
             {
                 if (m_UseAutoMass)
                 {
-                    var body = Body;
+                    var body = BodyWithMass();
                     if (body != null && body.BodyType == BodyType.DynamicBody)
-                    {
-                        if (m_MassDirty) ApplyMass();
                         return body.Mass;
-                    }
                 }
                 return m_Mass;
             }
@@ -482,16 +493,19 @@ namespace UnityEngine
         void MassChanged()
         {
             m_MassDirty = true;
-            if (m_Body != null) ApplyMass();
+            if (m_Body != null)
+            {
+                W.FlushIfDirty(this);
+                if (m_Body != null && m_MassDirty) ApplyMass();
+            }
         }
 
         public Vector2 centerOfMass
         {
             get
             {
-                var body = Body;
+                var body = BodyWithMass();
                 if (body == null) return m_CustomCenterOfMass ?? Vector2.zero;
-                if (m_MassDirty) ApplyMass();
                 return W.ToUnity(body.GetLocalCenter());
             }
             set
@@ -505,9 +519,8 @@ namespace UnityEngine
         {
             get
             {
-                var body = Body;
+                var body = BodyWithMass();
                 if (body == null) return position;
-                if (m_MassDirty) ApplyMass();
                 return W.ToUnity(body.GetWorldCenter());
             }
         }
@@ -516,10 +529,9 @@ namespace UnityEngine
         {
             get
             {
-                var body = Body;
+                var body = BodyWithMass();
                 if (body == null) return m_CustomInertia ?? m_PendingInertia;
                 if (body.BodyType != BodyType.DynamicBody) return m_CustomInertia ?? 0f;
-                if (m_MassDirty) ApplyMass();
                 return body.Inertia - body.Mass * body.GetLocalCenter().LengthSquared();
             }
             set
@@ -740,7 +752,7 @@ namespace UnityEngine
 
         public void AddForce(Vector2 force, ForceMode2D mode = ForceMode2D.Force)
         {
-            var body = Body;
+            var body = BodyWithMass();
             if (body == null || body.BodyType != BodyType.DynamicBody) return;
             if (mode == ForceMode2D.Impulse) body.ApplyLinearImpulseToCenter(W.ToB2(force), true);
             else body.ApplyForceToCenter(W.ToB2(force), true);
@@ -762,9 +774,8 @@ namespace UnityEngine
 
         public void AddForceAtPosition(Vector2 force, Vector2 position, ForceMode2D mode)
         {
-            var body = Body;
+            var body = BodyWithMass();
             if (body == null || body.BodyType != BodyType.DynamicBody) return;
-            if (m_MassDirty) ApplyMass();
             if (mode == ForceMode2D.Impulse) body.ApplyLinearImpulse(W.ToB2(force), W.ToB2(position), true);
             else body.ApplyForce(W.ToB2(force), W.ToB2(position), true);
         }
@@ -773,7 +784,7 @@ namespace UnityEngine
 
         public void AddTorque(float torque, ForceMode2D mode)
         {
-            var body = Body;
+            var body = BodyWithMass();
             if (body == null || body.BodyType != BodyType.DynamicBody) return;
             if (mode == ForceMode2D.Impulse) body.ApplyAngularImpulse(torque, true);
             else body.ApplyTorque(torque, true);
@@ -811,17 +822,15 @@ namespace UnityEngine
 
         public Vector2 GetPointVelocity(Vector2 point)
         {
-            var body = Body;
+            var body = BodyWithMass();
             if (body == null) return m_PendingVelocity;
-            if (m_MassDirty) ApplyMass();
             return W.ToUnity(body.GetLinearVelocityFromWorldPoint(W.ToB2(point)));
         }
 
         public Vector2 GetRelativePointVelocity(Vector2 relativePoint)
         {
-            var body = Body;
+            var body = BodyWithMass();
             if (body == null) return m_PendingVelocity;
-            if (m_MassDirty) ApplyMass();
             return W.ToUnity(body.GetLinearVelocityFromLocalPoint(W.ToB2(relativePoint)));
         }
 

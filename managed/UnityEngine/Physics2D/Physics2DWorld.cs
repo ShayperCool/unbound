@@ -589,6 +589,20 @@ namespace Unbound.Runtime
                 using (Enter(s_Locals[i])) FlushCurrent();
         }
 
+        /// <summary>Fast-path flush for callers that depend on current fixtures/mass: no work when
+        /// the body's physics scene has no pending structural or membership changes.</summary>
+        internal static void FlushIfDirty(Rigidbody2D rb)
+        {
+            if (s_MembershipPending)
+            {
+                Flush();
+                return;
+            }
+            var space = rb.m_Space ?? s_Default;
+            if (!space.StructureDirty || space.World == null || s_Stepping) return;
+            using (Enter(space)) FlushCurrent();
+        }
+
         static void FlushCurrent()
         {
             if (!s_StructureDirty || s_World == null) return;

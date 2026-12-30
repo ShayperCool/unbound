@@ -986,5 +986,102 @@ Physics2DSettings:
             Assert.True(freshB.transform.position.y < 10f);
         }
 
+        [Fact]
+        public void AddForceAndTorqueFlushPendingAutoMassAndColliderSizeChanges()
+        {
+            Physics2D.gravity = Vector2.zero;
+            var go = Make("autoMassBox", Vector2.zero);
+            var rb = go.AddComponent<Rigidbody2D>();
+            rb.linearDamping = 0f;
+            rb.angularDamping = 0f;
+            var box = go.AddComponent<BoxCollider2D>();
+            box.size = new Vector2(1f, 1f);
+            box.density = 1f;
+
+            // Create the native body first so subsequent mutations run on an existing body.
+            Physics2D.Simulate(Dt);
+
+            rb.useAutoMass = true;
+            box.density = 4f;
+            box.size = new Vector2(2f, 2f);
+
+            // Apply impulses immediately without stepping or querying mass first.
+            rb.AddForce(new Vector2(16f, 0f), ForceMode2D.Impulse);
+            rb.AddTorque(16f, ForceMode2D.Impulse);
+
+            // Area = 4, density = 4 => mass = 16; box inertia = m*(w^2 + h^2)/12 = 16*8/12 = 32/3.
+            float expectedMass = 16f;
+            float expectedInertia = expectedMass * (2f * 2f + 2f * 2f) / 12f;
+            float expectedAngularVel = (16f / expectedInertia) * Mathf.Rad2Deg;
+
+            Assert.Equal(expectedMass, rb.mass, 3);
+            Assert.Equal(expectedInertia, rb.inertia, 2);
+            Assert.Equal(1f, rb.linearVelocity.x, 3);
+            Assert.Equal(expectedAngularVel, rb.angularVelocity, 1);
+
+            Physics2D.Simulate(Dt);
+            Assert.Equal(1f, rb.linearVelocity.x, 3);
+            Assert.Equal(expectedAngularVel, rb.angularVelocity, 1);
+
+            // Control: mutating collider offset flushes centerOfMass so an impulse at the new
+            // world center of mass produces linear velocity with zero angular velocity.
+            var offsetGo = Make("offsetBox", new Vector2(20f, 0f));
+            var offsetRb = offsetGo.AddComponent<Rigidbody2D>();
+            offsetRb.linearDamping = 0f;
+            offsetRb.angularDamping = 0f;
+            var offsetBox = offsetGo.AddComponent<BoxCollider2D>();
+            offsetBox.size = new Vector2(2f, 2f);
+            Physics2D.Simulate(Dt);
+
+            offsetBox.offset = new Vector2(1.5f, 0f);
+            Assert.Equal(1.5f, offsetRb.centerOfMass.x, 3);
+            Assert.Equal(21.5f, offsetRb.worldCenterOfMass.x, 3);
+            offsetRb.AddForceAtPosition(new Vector2(0f, 10f), new Vector2(21.5f, 0f), ForceMode2D.Impulse);
+            Assert.Equal(0f, offsetRb.angularVelocity, 3);
+            Assert.Equal(10f, offsetRb.linearVelocity.y, 3);
+        }
+
+        [Fact]
+        public void AnchoredJoint2DConnectedBodyAssignmentPreservesInactiveTransformRotation()
+        {
+            Physics2D.gravity = Vector2.zero;
+
+            var parent = Make("hingeParent", Vector2.zero);
+            parent.transform.rotation = Quaternion.Euler(0f, 0f, 30f);
+            var parentRb = parent.AddComponent<Rigidbody2D>();
+            parentRb.bodyType = RigidbodyType2D.Kinematic;
+
+            // Child is inactive when connectedBody is assigned, so its native body does not exist yet.
+            var child = Make("hingeChildRotated", Vector2.zero);
+            child.SetActive(false);
+            child.transform.rotation = Quaternion.Euler(0f, 0f, 120f);
+            var childRb = child.AddComponent<Rigidbody2D>();
+            childRb.linearDamping = 0f;
+            childRb.angularDamping = 0f;
+            var hinge = child.AddComponent<HingeJoint2D>();
+            hinge.connectedBody = parentRb;
+
+            child.SetActive(true);
+            Run(5);
+
+            // referenceAngle = connectedAngle - ownAngle = 30 - 120 = -90 deg; jointAngle stays 0.
+            Assert.Equal(-90f, hinge.referenceAngle, 2);
+            Assert.Equal(0f, hinge.jointAngle, 2);
+
+            // Control: an unrotated inactive child gets referenceAngle = 30 - 0 = +30 deg.
+            var childZero = Make("hingeChildZero", Vector2.zero);
+            childZero.SetActive(false);
+            childZero.transform.rotation = Quaternion.identity;
+            childZero.AddComponent<Rigidbody2D>();
+            var hingeZero = childZero.AddComponent<HingeJoint2D>();
+            hingeZero.connectedBody = parentRb;
+
+            childZero.SetActive(true);
+            Run(5);
+
+            Assert.Equal(30f, hingeZero.referenceAngle, 2);
+            Assert.Equal(0f, hingeZero.jointAngle, 2);
+        }
+
     }
 }
