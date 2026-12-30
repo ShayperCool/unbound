@@ -6739,6 +6739,20 @@ fn encode_resized_jpeg_opaque(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Computes the compressed size of `raw` under standard ZIP DEFLATE (level 6),
+/// matching how `apk_pack` stores `.utex` entries inside Android APKs.
+fn deflate_size_for_apk(raw: &[u8]) -> usize {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    if enc.write_all(raw).is_ok()
+        && let Ok(out) = enc.finish()
+    {
+        return out.len();
+    }
+    raw.len()
+}
+
 /// Host-compresses and downscales eligible packed Android textures:
 /// - Applies Android `nPOTScale` (for non-UI textures) and `maxTextureSize` downscaling for all 2D
 ///   textures, matching `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true` so
@@ -6746,11 +6760,12 @@ fn encode_resized_jpeg_opaque(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 ///   power-of-two block-compressible textures.
 /// - Encodes eligible non-readable, non-uncompressed textures into GPU-aligned ETC2 (`Etc2Rgb8`
 ///   4 bpp for opaque/normal maps/`AlphaSource::None`, `Etc2Rgba8` 8 bpp for alpha) or ASTC
-///   (`Astc4x4`/`Astc6x6`/`Astc8x8`) `.utex` containers wrapped with LZ4 `UTZ1` envelopes whenever
-///   compression shrinks the payload.
+///   (`Astc4x4`/`Astc6x6`/`Astc8x8`) raw `.utex` containers (stored DEFLATE-compressed inside the
+///   APK zip without redundant LZ4 `UTZ1` pre-wrapping, which shrinks APK size and removes
+///   runtime LZ4 decode overhead).
 /// - Packs baked/data textures (normal maps, lightmaps, shadowmasks, cookies, single-channel) and
 ///   large non-JPEG uncompressed/`isReadable`/non-4×4 textures (>= 256 KiB or >= 512 px) into
-///   lossless `UTZ1`-wrapped `Rgba8` `.utex` so oversized raw `.png` files never leak into the APK
+///   lossless raw `Rgba8` `.utex` so oversized raw `.png` files never leak into the APK
 ///   or stall on-device PNG decoding.
 /// - Small downscaled non-block-aligned / uncompressed sprites stay compact `.resized.png`/`.resized.jpg`.
 ///
@@ -6970,13 +6985,14 @@ pub fn compress_android_textures_incremental(
                     &out_subs,
                 ) {
                     Ok(b) => {
-                        let packed = unbound_bundle::utex::compress_envelope(b);
+                        // Emit raw `UTEX` for Android APKs so APK ZIP DEFLATE compresses once
+                        // without `DEFLATE(UTZ1(UTEX))` double-compression or a runtime LZ4 pass.
                         let rgba_len = (tw as usize) * (th as usize) * 8 * (layer_count as usize);
-                        let packed_len = packed.len();
+                        let packed_len = b.len();
                         *encoded_stats = Some((rgba_len as u64, packed_len as u64));
                         total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                         total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
-                        return Some(EncodedTex::Utex(packed));
+                        return Some(EncodedTex::Utex(b));
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -6999,13 +7015,12 @@ pub fn compress_android_textures_incremental(
                 &flat_subs,
             ) {
                 Ok((b, _)) => {
-                    let packed = unbound_bundle::utex::compress_envelope(b);
                     let rgba_len = (tw as usize) * (th as usize) * 8 * (layer_count as usize);
-                    let packed_len = packed.len();
+                    let packed_len = b.len();
                     *encoded_stats = Some((rgba_len as u64, packed_len as u64));
                     total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                     total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
-                    Some(EncodedTex::Utex(packed))
+                    Some(EncodedTex::Utex(b))
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -7118,13 +7133,12 @@ pub fn compress_android_textures_incremental(
                 &subs,
             ) {
                 Ok(b) => {
-                    let packed = unbound_bundle::utex::compress_envelope(b);
-                    let packed_len = packed.len();
+                    let packed_len = b.len();
                     let rgba_len = (tw as usize) * (th as usize) * 4 * (layer_count as usize);
                     *encoded_stats = Some((rgba_len as u64, packed_len as u64));
                     total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                     total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
-                    Some(EncodedTex::Utex(packed))
+                    Some(EncodedTex::Utex(b))
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -7516,12 +7530,11 @@ pub fn compress_android_textures_incremental(
                         &blocks,
                     ) {
                         Ok(b) => {
-                            let packed = unbound_bundle::utex::compress_envelope(b);
-                            let comp_len = packed.len();
+                            let comp_len = b.len();
                             encoded_stats = Some((rgba_len as u64, comp_len as u64));
                             total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                             total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                            Some(EncodedTex::Utex(packed))
+                            Some(EncodedTex::Utex(b))
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -7586,16 +7599,19 @@ pub fn compress_android_textures_incremental(
                         &blocks,
                     ) {
                         Ok(b) => {
-                            let packed = unbound_bundle::utex::compress_envelope(b);
+                            // Compare against APK-compressed (DEFLATE) size because `.utex` is
+                            // DEFLATEd inside the APK while `.png` is stored uncompressed in
+                            // `noCompress`.
+                            let apk_len = deflate_size_for_apk(&b);
                             if force_baked
                                 || reference_len >= OVERSIZED_PNG_BUDGET_BYTES
-                                || packed.len() < reference_len
+                                || apk_len < reference_len
                             {
-                                let comp_len = packed.len();
+                                let comp_len = b.len();
                                 encoded_stats = Some((rgba_len as u64, comp_len as u64));
                                 total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                                 total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                                Some(EncodedTex::Utex(packed))
+                                Some(EncodedTex::Utex(b))
                             } else {
                                 fallback_png
                                     .map(EncodedTex::ResizedPng)
@@ -7681,20 +7697,20 @@ pub fn compress_android_textures_incremental(
                         &mip_subs,
                     ) {
                         Ok(b) => {
-                            let packed = unbound_bundle::utex::compress_envelope(b);
                             // Always pack baked/data textures (normal maps, etc.) and textures
-                            // meeting the 512 KiB oversized-PNG budget or shrinking under UTZ1;
-                            // keep smaller compact PNGs for detailed < 512 KiB isReadable/uncompressed
-                            // textures so APK size never regresses.
+                            // meeting the 512 KiB oversized-PNG budget or shrinking under APK
+                            // DEFLATE; keep smaller compact PNGs for detailed < 512 KiB
+                            // isReadable/uncompressed textures so APK size never regresses.
+                            let apk_len = deflate_size_for_apk(&b);
                             if force_baked
                                 || reference_len >= OVERSIZED_PNG_BUDGET_BYTES
-                                || packed.len() < reference_len
+                                || apk_len < reference_len
                             {
-                                let comp_len = packed.len();
+                                let comp_len = b.len();
                                 encoded_stats = Some((rgba_len as u64, comp_len as u64));
                                 total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                                 total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                                Some(EncodedTex::Utex(packed))
+                                Some(EncodedTex::Utex(b))
                             } else {
                                 fallback_png
                                     .map(EncodedTex::ResizedPng)
@@ -13958,13 +13974,13 @@ mod tests {
         )
         .unwrap();
 
-        // 1) NPOT normal map -> 64x64 linear Etc2Rgb8 .utex (UTZ1 wrapped).
+        // 1) NPOT normal map -> 64x64 linear Etc2Rgb8 raw .utex (compressed once by APK DEFLATE).
         assert_eq!(
             asset_index[0].pack_path,
             "assets/Assets/Brick_Normal.png.utex"
         );
         let b0 = fs::read(&sources["assets/Assets/Brick_Normal.png.utex"]).unwrap();
-        assert_eq!(&b0[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
+        assert_eq!(&b0[..4], unbound_bundle::utex::UTEX_MAGIC);
         let d0 = unbound_bundle::utex::decode(&b0).unwrap();
         assert_eq!((d0.width, d0.height), (64, 64));
         assert_eq!(d0.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
@@ -13990,30 +14006,30 @@ mod tests {
             "expected converted tangent-space normal with high Z/blue channel, got {sample_px:?}"
         );
 
-        // 3) Uncompressed normal map -> lossless UTZ1 Rgba8 .utex (never raw .png!).
+        // 3) Uncompressed normal map -> lossless raw Rgba8 .utex (never raw .png!).
         assert_eq!(
             asset_index[2].pack_path,
             "assets/Assets/Baked_Normal.png.utex"
         );
         let b2 = fs::read(&sources["assets/Assets/Baked_Normal.png.utex"]).unwrap();
-        assert_eq!(&b2[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
-        assert!(b2.len() < 64 * 64 * 4);
+        assert_eq!(&b2[..4], unbound_bundle::utex::UTEX_MAGIC);
+        assert!(deflate_size_for_apk(&b2) < 64 * 64 * 4);
         let d2 = unbound_bundle::utex::decode(&b2).unwrap();
         assert_eq!((d2.width, d2.height), (64, 64));
         assert_eq!(d2.format, unbound_bundle::utex::UtexFormat::Rgba8);
         assert!(!d2.srgb);
         assert_eq!(&d2.blocks()[0..4], &[140, 120, 250, 255]);
 
-        // 4a) Large uncompressed isReadable TGA (>= 1 MiB) -> lossless UTZ1 Rgba8 .utex with exact pixels.
+        // 4a) Large uncompressed isReadable TGA (>= 1 MiB) -> lossless raw Rgba8 .utex with exact pixels.
         assert_eq!(
             asset_index[3].pack_path,
             "assets/Assets/ReadableBig.tga.utex"
         );
         let b3 = fs::read(&sources["assets/Assets/ReadableBig.tga.utex"]).unwrap();
-        assert_eq!(&b3[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
+        assert_eq!(&b3[..4], unbound_bundle::utex::UTEX_MAGIC);
         assert!(
-            b3.len() < 512 * 512 * 4 / 10,
-            "UTZ1 should shrink uniform 512x512 RGBA8 dramatically"
+            deflate_size_for_apk(&b3) < 512 * 512 * 4 / 10,
+            "APK DEFLATE should shrink uniform 512x512 RGBA8 dramatically"
         );
         let d3 = unbound_bundle::utex::decode(&b3).unwrap();
         assert_eq!((d3.width, d3.height), (512, 512));
@@ -17158,10 +17174,10 @@ mod tests {
         let splash_dec = unbound_bundle::utex::decode(&splash_utex).unwrap();
         assert_eq!((splash_dec.width, splash_dec.height), (755, 1013));
         assert_eq!(splash_dec.format, UtexFormat::Etc2Rgb8);
+        let splash_deflated = deflate_size_for_apk(&splash_utex);
         assert!(
-            splash_utex.len() * 100 < splash_png_len * 45,
-            "NPOT Etc2Rgb8 SplashScreen must shrink PNG by >55% ({} vs {splash_png_len})",
-            splash_utex.len()
+            splash_deflated * 100 < splash_png_len * 45,
+            "NPOT Etc2Rgb8 SplashScreen must shrink PNG by >55% in APK ({splash_deflated} vs {splash_png_len})"
         );
         // Verify Sprite metadata matches exact logical dimensions (no UV/PPU drift).
         let splash_sprite = &asset_index[0].texture.as_ref().unwrap().sprites[0];
@@ -17178,10 +17194,10 @@ mod tests {
         let panel_dec = unbound_bundle::utex::decode(&panel_utex).unwrap();
         assert_eq!((panel_dec.width, panel_dec.height), (301, 151));
         assert_eq!(panel_dec.format, UtexFormat::Etc2Rgba8);
+        let panel_deflated = deflate_size_for_apk(&panel_utex);
         assert!(
-            panel_utex.len() < ui_panel_png_len,
-            "NPOT Etc2Rgba8 DetailPanel must shrink PNG ({} vs {ui_panel_png_len})",
-            panel_utex.len()
+            panel_deflated < ui_panel_png_len,
+            "NPOT Etc2Rgba8 DetailPanel must shrink PNG in APK ({panel_deflated} vs {ui_panel_png_len})"
         );
         let panel_rgba = unbound_bundle::utex::decode_to_rgba8(
             panel_dec.format,
@@ -17211,10 +17227,10 @@ mod tests {
         let astc_dec = unbound_bundle::utex::decode(&astc_utex).unwrap();
         assert_eq!((astc_dec.width, astc_dec.height), (251, 181));
         assert_eq!(astc_dec.format, UtexFormat::Astc6x6);
+        let astc_deflated = deflate_size_for_apk(&astc_utex);
         assert!(
-            astc_utex.len() * 100 < astc_png_len * 35,
-            "NPOT Astc6x6 override must shrink PNG by >65% ({} vs {astc_png_len})",
-            astc_utex.len()
+            astc_deflated * 100 < astc_png_len * 35,
+            "NPOT Astc6x6 override must shrink PNG by >65% in APK ({astc_deflated} vs {astc_png_len})"
         );
 
         // 4) ThinBar (4x256) -> GPU-aligned Etc2Rgb8 `.utex`.
