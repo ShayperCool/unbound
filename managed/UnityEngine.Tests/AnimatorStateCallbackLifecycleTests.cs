@@ -47,6 +47,27 @@ namespace UnityEngine.Tests
         }
     }
 
+    public sealed class LifecycleMoveIkProbeBehaviour : StateMachineBehaviour
+    {
+        public static List<string> Log = new List<string>();
+        public static Action<Animator, string> OnMoveAction;
+        public static Action<Animator, string> OnIkAction;
+
+        public string Tag;
+
+        public override void OnStateMove(Animator animator, AnimatorStateInfo stateInfo, int layerIndex)
+        {
+            Log.Add($"move:{Tag}");
+            OnMoveAction?.Invoke(animator, Tag);
+        }
+
+        public override void OnStateIK(Animator animator, AnimatorStateInfo stateInfo, int layerIndex)
+        {
+            Log.Add($"ik:{Tag}");
+            OnIkAction?.Invoke(animator, Tag);
+        }
+    }
+
     public sealed class LifecycleEventReceiver : MonoBehaviour
     {
         public Action<GameObject> OnTrigger;
@@ -70,6 +91,9 @@ namespace UnityEngine.Tests
             LifecycleProbeBehaviour.OnEnterAction = null;
             LifecycleProbeBehaviour.OnUpdateAction = null;
             LifecycleProbeBehaviour.OnExitAction = null;
+            LifecycleMoveIkProbeBehaviour.Log = new List<string>();
+            LifecycleMoveIkProbeBehaviour.OnMoveAction = null;
+            LifecycleMoveIkProbeBehaviour.OnIkAction = null;
             Application.logMessageReceived += OnLog;
         }
 
@@ -85,6 +109,8 @@ namespace UnityEngine.Tests
             LifecycleProbeBehaviour.OnEnterAction = null;
             LifecycleProbeBehaviour.OnUpdateAction = null;
             LifecycleProbeBehaviour.OnExitAction = null;
+            LifecycleMoveIkProbeBehaviour.OnMoveAction = null;
+            LifecycleMoveIkProbeBehaviour.OnIkAction = null;
             for (int i = 0; i < m_Made.Count; i++)
                 if (m_Made[i] != null && !m_Made[i].m_Destroyed)
                     UnityEngine.Object.DestroyImmediate(m_Made[i]);
@@ -359,6 +385,126 @@ namespace UnityEngine.Tests
             anim.Play("StateB", 0, 0f);
             anim.Update(0.05f);
             Assert.Equal(new[] { "exit:A", "enter:B" }, LifecycleProbeBehaviour.Log);
+        }
+
+        [Fact]
+        public void KeepAnimatorStateOnDisableAnimationEventDeactivateOnEntryStillFiresUpdateAfterReactivation()
+        {
+            // AnimationEvent deactivates the GO on the very first tick where StateA enters
+            // (EnteredThisUpdate == true, Fresh == true). Step flags must still be cleared so
+            // after reactivation under keepAnimatorStateOnDisable = true, OnStateUpdate fires.
+            var ev = new AnimationEvent { time = 0.05f, functionName = "TriggerDeactivate" };
+            var (go, anim, _, _, _) = BuildTwoStateSetup(
+                (stateA, _) => stateA.Behaviours.Add(MakeProbe("A")),
+                clipAEvents: new[] { ev },
+                addExitTimeTransition: false);
+            anim.keepAnimatorStateOnDisable = true;
+
+            var recv = go.AddComponent<LifecycleEventReceiver>();
+            bool triggered = false;
+            recv.OnTrigger = target =>
+            {
+                if (!triggered)
+                {
+                    triggered = true;
+                    target.SetActive(false);
+                }
+            };
+
+            anim.Update(0.1f);
+            Assert.True(triggered);
+            Assert.False(go.activeInHierarchy);
+            Assert.Empty(LifecycleProbeBehaviour.Log);
+
+            // Reactivate and advance: StateA must receive OnStateUpdate (not be skipped by stale EnteredThisUpdate).
+            go.SetActive(true);
+            anim.Update(0.05f);
+            Assert.Contains("update:A", LifecycleProbeBehaviour.Log);
+        }
+
+        [Theory]
+        [InlineData("deactivate")]
+        [InlineData("destroyAnimator")]
+        [InlineData("destroyGo")]
+        [InlineData("rebind")]
+        public void OnStateMoveDeactivateDestroyOrRebindSuppressesSubsequentMovesAndPoseWrite(string mode)
+        {
+            var m1 = ScriptableObject.CreateInstance<LifecycleMoveIkProbeBehaviour>();
+            m1.Tag = "M1";
+            var m2 = ScriptableObject.CreateInstance<LifecycleMoveIkProbeBehaviour>();
+            m2.Tag = "M2";
+            m_Made.Add(m1);
+            m_Made.Add(m2);
+
+            var (go, anim, _, _, _) = BuildTwoStateSetup(
+                (stateA, _) =>
+                {
+                    stateA.Behaviours.Add(m1);
+                    stateA.Behaviours.Add(m2);
+                },
+                addExitTimeTransition: false);
+
+            LifecycleMoveIkProbeBehaviour.OnMoveAction = (a, tag) =>
+            {
+                if (tag != "M1") return;
+                switch (mode)
+                {
+                    case "deactivate": a.gameObject.SetActive(false); break;
+                    case "destroyAnimator": UnityEngine.Object.DestroyImmediate(a); break;
+                    case "destroyGo": UnityEngine.Object.DestroyImmediate(a.gameObject); break;
+                    case "rebind": a.Rebind(); break;
+                }
+            };
+
+            // ClipA animates m_LocalPosition.x from 0 -> 1 over 0.5s.
+            // On rebind, defaults reset localPosition.x back to 0 and WritePose must not overwrite it to 0.5.
+            anim.Update(0.25f);
+
+            Assert.Equal(new[] { "move:M1" }, LifecycleMoveIkProbeBehaviour.Log);
+            Assert.Empty(m_ErrorLogs);
+            if (mode == "rebind")
+                Assert.InRange(go.transform.localPosition.x, -1e-4f, 1e-4f);
+        }
+
+        [Theory]
+        [InlineData("deactivate")]
+        [InlineData("destroyAnimator")]
+        [InlineData("rebind")]
+        public void OnStateIKDeactivateDestroyOrRebindSuppressesSubsequentIKCallbacks(string mode)
+        {
+            var k1 = ScriptableObject.CreateInstance<LifecycleMoveIkProbeBehaviour>();
+            k1.Tag = "K1";
+            var k2 = ScriptableObject.CreateInstance<LifecycleMoveIkProbeBehaviour>();
+            k2.Tag = "K2";
+            m_Made.Add(k1);
+            m_Made.Add(k2);
+
+            var (_, anim, _, _, _) = BuildTwoStateSetup(
+                (stateA, _) =>
+                {
+                    stateA.Behaviours.Add(k1);
+                    stateA.Behaviours.Add(k2);
+                },
+                addExitTimeTransition: false);
+
+            anim.Update(0.1f);
+            LifecycleMoveIkProbeBehaviour.Log.Clear();
+
+            LifecycleMoveIkProbeBehaviour.OnIkAction = (a, tag) =>
+            {
+                if (tag != "K1") return;
+                switch (mode)
+                {
+                    case "deactivate": a.gameObject.SetActive(false); break;
+                    case "destroyAnimator": UnityEngine.Object.DestroyImmediate(a); break;
+                    case "rebind": a.Rebind(); break;
+                }
+            };
+
+            anim.m_Player.InvokeStateIK(anim, 0);
+
+            Assert.Equal(new[] { "ik:K1" }, LifecycleMoveIkProbeBehaviour.Log);
+            Assert.Empty(m_ErrorLogs);
         }
     }
 }

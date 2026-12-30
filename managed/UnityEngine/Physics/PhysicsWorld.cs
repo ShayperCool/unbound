@@ -811,10 +811,10 @@ namespace Unbound.Runtime
                 half = Vector3.Max(half, new Vector3(1e-4f, 1e-4f, 1e-4f));
                 B3.ua3_shape_update_box(c.m_Shape, ShapeDefOf(c, c.m_AttachedBody), matrix.MultiplyPoint3x4(box.m_Center), Collider.AxisRotation(matrix), half);
                 if (c.m_AttachedBody != null)
-            {
-                c.m_AttachedBody.m_MassDirty = true;
-                NotifyMassDirty();
-            }
+                {
+                    c.m_AttachedBody.m_MassDirty = true;
+                    NotifyMassDirty();
+                }
                 c.m_GeometryDirty = false;
                 return;
             }
@@ -1122,10 +1122,10 @@ namespace Unbound.Runtime
                 B3.ua3_shape_destroy(c.m_Shape, 0);
                 c.m_Shape = 0;
                 if (c.m_AttachedBody != null)
-            {
-                c.m_AttachedBody.m_MassDirty = true;
-                NotifyMassDirty();
-            }
+                {
+                    c.m_AttachedBody.m_MassDirty = true;
+                    NotifyMassDirty();
+                }
             }
             if (c.m_HeightFieldData != IntPtr.Zero)
             {
@@ -1284,7 +1284,7 @@ namespace Unbound.Runtime
             if (rb != null)
             {
                 rb.m_MassDirty = true;
-            NotifyMassDirty();
+                NotifyMassDirty();
                 if (c.m_Shape != 0 && !rb.m_IsKinematic) B3.ua3_body_set_awake(body, 1);
             }
         }

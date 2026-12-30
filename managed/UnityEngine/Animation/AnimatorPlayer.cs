@@ -588,18 +588,24 @@ namespace Unbound.Runtime
             if (!CanDispatchCallbacks())
             {
                 m_Callbacks.Clear();
+                ClearStepFlags();
                 return;
             }
             OrderCallbacks();
+            ClearStepFlags();
+            // With pending playable outputs, their clip events fire first (6000.0.71f1,
+            // tests/projects/animcallbacks): AnimationOutputs.RunPending runs these afterwards.
+            if (DeferOutput && m_AutomaticUpdate && AnimationPhases.Split) return;
+            RunCallbacks();
+        }
+
+        void ClearStepFlags()
+        {
             foreach (var layer in Layers)
             {
                 if (layer.Current != null) { layer.Current.Fresh = false; layer.Current.EnteredThisUpdate = false; }
                 if (layer.Next != null) { layer.Next.Fresh = false; layer.Next.EnteredThisUpdate = false; }
             }
-            // With pending playable outputs, their clip events fire first (6000.0.71f1,
-            // tests/projects/animcallbacks): AnimationOutputs.RunPending runs these afterwards.
-            if (DeferOutput && m_AutomaticUpdate && AnimationPhases.Split) return;
-            RunCallbacks();
         }
 
         /// <summary>The state callbacks an update with pending playable outputs held back.</summary>
@@ -1356,6 +1362,7 @@ namespace Unbound.Runtime
                 return;
             }
             ProcessRootMotion();
+            if (Attached && !CanDispatchCallbacks()) return;
             WritePose(count, SkipWrites);
         }
 

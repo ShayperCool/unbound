@@ -838,7 +838,7 @@ namespace Unbound.Runtime
             if (rb != null)
             {
                 rb.m_MassDirty = true;
-            NotifyMassDirty();
+                NotifyMassDirty();
                 // A new shape on a sleeping body must not stay unnoticed.
                 if (c.m_Fixtures.Count > 0 && rb.m_SleepingMode != RigidbodySleepMode2D.StartAsleep) body.IsAwake = true;
             }

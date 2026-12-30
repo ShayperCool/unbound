@@ -421,13 +421,15 @@ namespace Unbound.Runtime
 
         internal void ProcessRootMotion()
         {
-            if (!Attached) return;
+            if (!Attached || !CanDispatchCallbacks()) return;
             var animator = m_Animator;
             animator.m_RootMotionReady = true;
             try
             {
                 MoveCallbacks.Invoke(animator);
+                if (!CanDispatchCallbacks()) return;
                 if (m_CallbacksStarted) InvokeStateMoves(animator);
+                if (!CanDispatchCallbacks()) return;
                 if (animator.m_ApplyRootMotion && !m_HasMonoMove && !m_HasStateMove) animator.ApplyBuiltinRootMotion();
                 // API setters inside movement callbacks do not write the generic root pose.
                 animator.CaptureRootMotionPose();
