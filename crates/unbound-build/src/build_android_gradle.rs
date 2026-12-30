@@ -5025,6 +5025,8 @@ pub fn invoke_gradle_build(
     // In no-NDK release builds (e.g. precompiled PlaybackEngine), AGP's `stripReleaseDebugSymbols`
     // silently skips stripping `.so` libraries merged from `.aar`/Maven plugins. Strip any
     // remaining debug/symtab sections from `lib/*/*.so` in pure Rust, then zipalign and re-sign.
+    // AABs (`build_aab`) skip this APK zip post-pass because staged `.so`s are already stripped via
+    // `strip_planned_release_elfs`, while bundle archives use `base/lib/*/*.so` + `jarsigner`.
     let mut stripped_and_resigned = false;
     if release
         && !build_aab

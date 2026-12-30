@@ -110,9 +110,7 @@ _SOFTWARE_GPU_RE = re.compile(
 )
 _SIZE_STR_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$")
 _DEX_NAME_RE = re.compile(r"^(?:dex/)?classes\d*\.dex$", re.IGNORECASE)
-_BUNDLE_NAME_CHARS = frozenset(
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
-)
+_BUNDLE_STOP_BYTES = frozenset(b'/\\"\'\x00\r\n\t<>|?*')
 _DEBUG_SECTION_PREFIXES = (".debug_", ".zdebug_", ".gnu.debuglto_")
 
 
@@ -181,8 +179,47 @@ def _elf_find_strippable_sections(data: bytes) -> list[str]:
     return sorted(found)
 
 
-def _extract_catalog_bundle_names(data: bytes) -> set[str]:
-    """Extract lowercase `.bundle` basenames referenced by an Addressables catalog in O(N)."""
+def _extract_settings_active_catalog_names(data: bytes) -> set[str]:
+    """Return lowercase catalog basenames listed in Addressables `settings.json`."""
+    try:
+        parsed = json.loads(data.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return set()
+    if not isinstance(parsed, dict):
+        return set()
+    locations = parsed.get("m_CatalogLocations")
+    if not isinstance(locations, list):
+        return set()
+    out: set[str] = set()
+    for loc in locations:
+        if not isinstance(loc, dict):
+            continue
+        internal_id = loc.get("m_InternalId")
+        if not isinstance(internal_id, str) or not internal_id:
+            continue
+        base = internal_id.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        if base.endswith((".bin", ".json")):
+            out.add(base)
+    return out
+
+
+def _extract_catalog_bundle_names(data: bytes, *, is_json: bool = False) -> set[str]:
+    """Extract lowercase `.bundle` basenames referenced by an Addressables catalog in strict O(N)."""
+    if is_json:
+        try:
+            parsed = json.loads(data.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("m_InternalIds"), list):
+            out_json: set[str] = set()
+            for item in parsed["m_InternalIds"]:
+                if not isinstance(item, str):
+                    continue
+                base = item.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+                if base.endswith(".bundle") and len(base) > len(".bundle"):
+                    out_json.add(base)
+            return out_json
+
     out: set[str] = set()
     needle = b".bundle"
     nlen = len(needle)
@@ -192,10 +229,16 @@ def _extract_catalog_bundle_names(data: bytes) -> set[str]:
         if idx < 0:
             break
         start = idx
-        while start > 0 and data[start - 1] in _BUNDLE_NAME_CHARS:
+        # Bound backward scan by `pos` so every byte is visited at most once (strict O(N)).
+        while start > pos:
+            b = data[start - 1]
+            if b < 0x20 or b >= 0x7F or b in _BUNDLE_STOP_BYTES:
+                break
             start -= 1
         if start < idx:
-            out.add(data[start : idx + nlen].decode("ascii", errors="ignore").lower())
+            candidate = data[start : idx + nlen].decode("ascii", errors="ignore").strip().lower()
+            if candidate.endswith(".bundle") and len(candidate) > nlen:
+                out.add(candidate)
         pos = idx + nlen
     return out
 
@@ -352,7 +395,8 @@ def inspect_apk(
     addressables = _new_bucket()
     addressables_bundle_count = 0
     addressables_bundle_entries: list[dict[str, Any]] = []
-    addressables_catalog_refs: set[str] = set()
+    addressables_catalog_files: dict[str, set[str]] = {}
+    addressables_settings_catalogs: set[str] = set()
     unstripped_native_libs = _new_bucket()
     unstripped_native_entries: list[dict[str, Any]] = []
 
@@ -394,12 +438,22 @@ def inspect_apk(
                             "compressed_bytes": comp,
                             "raw_bytes": raw,
                         })
+                    elif basename_lower == "settings.json":
+                        try:
+                            addressables_settings_catalogs.update(
+                                _extract_settings_active_catalog_names(zf.read(info))
+                            )
+                        except (OSError, zipfile.BadZipFile, RuntimeError):
+                            pass
                     elif basename_lower.startswith("catalog") and basename_lower.endswith(
                         (".bin", ".json")
                     ):
                         try:
-                            addressables_catalog_refs.update(
-                                _extract_catalog_bundle_names(zf.read(info))
+                            refs = _extract_catalog_bundle_names(
+                                zf.read(info), is_json=basename_lower.endswith(".json")
+                            )
+                            addressables_catalog_files.setdefault(basename_lower, set()).update(
+                                refs
                             )
                         except (OSError, zipfile.BadZipFile, RuntimeError):
                             pass
@@ -581,6 +635,20 @@ def inspect_apk(
     raw_audio_entries.sort(key=lambda e: (-e["raw_bytes"], e["path"]))
     oversized_png_entries.sort(key=lambda e: (-e["raw_bytes"], e["path"]))
     unstripped_native_entries.sort(key=lambda e: (-e["compressed_bytes"], e["path"]))
+
+    addressables_catalog_refs: set[str] = set()
+    if addressables_settings_catalogs:
+        matched_active = False
+        for cat_name in addressables_settings_catalogs:
+            if cat_name in addressables_catalog_files:
+                addressables_catalog_refs.update(addressables_catalog_files[cat_name])
+                matched_active = True
+        if not matched_active:
+            for refs in addressables_catalog_files.values():
+                addressables_catalog_refs.update(refs)
+    else:
+        for refs in addressables_catalog_files.values():
+            addressables_catalog_refs.update(refs)
 
     addressables_orphan_bundles = _new_bucket()
     addressables_orphan_entries: list[dict[str, Any]] = []

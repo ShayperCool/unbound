@@ -8864,7 +8864,7 @@ fn collect_addressables_files(
         (unbound_lib_aa, true)
     } else if android_aa.join("settings.json").is_file() {
         (android_aa, true)
-    } else if lib_aa.is_dir() {
+    } else if lib_aa.join("settings.json").is_file() {
         (lib_aa, true)
     } else if streaming_aa.is_dir() {
         (streaming_aa, false)
@@ -10908,6 +10908,70 @@ mod tests {
         assert!(packed2.iter().any(|p| p.contains("lib_newhash.bundle")));
         assert_eq!(index2.len(), 1);
         assert!(index2[0].pack_path.ends_with("Audio/Init.bnk"));
+
+        // Case 3 (control): Another platform's Library/com.unity.addressables/aa/iOS/ (no Android
+        // or root settings.json) must NOT purge or override valid Assets/StreamingAssets/aa/.
+        let dir3 = std::env::temp_dir().join(format!(
+            "unbound_android_aa_other_platform_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir3);
+        let sa_aa3 = dir3.join("Assets/StreamingAssets/aa/Android");
+        fs::create_dir_all(&sa_aa3).unwrap();
+        fs::write(
+            dir3.join("Assets/StreamingAssets/aa/settings.json"),
+            b"sa-android",
+        )
+        .unwrap();
+        fs::write(sa_aa3.join("valid_android.bundle"), b"valid-android").unwrap();
+        let ios_lib_aa = dir3.join("Library/com.unity.addressables/aa/iOS");
+        fs::create_dir_all(&ios_lib_aa).unwrap();
+        fs::write(ios_lib_aa.join("settings.json"), b"ios-only").unwrap();
+        fs::write(ios_lib_aa.join("ios_only.bundle"), b"ios-bytes").unwrap();
+
+        let stage3 = dir3.join("stage3");
+        let mut sync3 = SurgicalSync::open(&stage3, ".unbound-stage-manifest.json").unwrap();
+        sync3
+            .add_file(
+                "assets/aa/settings.json",
+                &dir3.join("Assets/StreamingAssets/aa/settings.json"),
+            )
+            .unwrap();
+        sync3
+            .add_file(
+                "assets/aa/Android/valid_android.bundle",
+                &sa_aa3.join("valid_android.bundle"),
+            )
+            .unwrap();
+        let mut packed3 = vec![
+            "assets/Assets/StreamingAssets/aa/settings.json".to_string(),
+            "assets/Assets/StreamingAssets/aa/Android/valid_android.bundle".to_string(),
+        ];
+        let mut index3 = vec![make_stale_index_entry("aa/Android/valid_android.bundle")];
+
+        let count3 = stage_addressables_into_sync(
+            &dir3,
+            &dir3.join("Library/Unbound"),
+            &mut sync3,
+            &mut packed3,
+            &mut index3,
+        )
+        .unwrap();
+        sync3.commit(&[]).unwrap();
+
+        assert_eq!(count3, 2);
+        assert_eq!(
+            fs::read(stage3.join("assets/aa/settings.json")).unwrap(),
+            b"sa-android"
+        );
+        assert!(
+            stage3
+                .join("assets/aa/Android/valid_android.bundle")
+                .is_file()
+        );
+        assert!(!stage3.join("assets/aa/iOS/ios_only.bundle").exists());
+        assert_eq!(index3.len(), 1);
+        let _ = fs::remove_dir_all(&dir3);
 
         let _ = fs::remove_dir_all(&dir);
     }

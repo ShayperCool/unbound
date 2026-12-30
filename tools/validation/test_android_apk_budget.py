@@ -76,6 +76,55 @@ def _make_minimal_elf64_dyn(*, with_debug: bool = False, with_symtab: bool = Fal
     return bytes(buf)
 
 
+def _make_minimal_elf32_dyn(*, with_debug: bool, with_symtab: bool) -> bytes:
+    """Build a minimal little-endian ELF32 ET_DYN shared library for budget tests."""
+    buf = bytearray(52)
+    buf[0:4] = b"\x7fELF"
+    buf[4] = 1  # ELFCLASS32
+    buf[5] = 1  # ELFDATA2LSB
+    buf[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHI", buf, 16, 3, 40, 1)  # ET_DYN, EM_ARM
+    struct.pack_into("<HH", buf, 40, 52, 0)  # e_ehsize, e_phentsize
+    struct.pack_into("<H", buf, 46, 40)  # e_shentsize
+
+    shstr = bytearray(b"\x00")
+
+    def add_name(name: str) -> int:
+        off = len(shstr)
+        shstr.extend(name.encode("ascii") + b"\x00")
+        return off
+
+    sections: list[tuple[int, int, int, int, int]] = [(0, 0, 0, 0, 0)]
+    text_off = len(buf)
+    buf.extend(b"\x00" * 64)
+    sections.append((add_name(".text"), 1, 0x6, text_off, 64))
+    if with_debug:
+        dbg_off = len(buf)
+        buf.extend(b"\xaa" * 256)
+        sections.append((add_name(".debug_line"), 1, 0, dbg_off, 256))
+    if with_symtab:
+        sym_off = len(buf)
+        buf.extend(b"\x55" * 128)
+        sections.append((add_name(".symtab"), 2, 0, sym_off, 128))
+
+    shstr_name = add_name(".shstrtab")
+    shstr_off = len(buf)
+    buf.extend(shstr)
+    shstr_idx = len(sections)
+    sections.append((shstr_name, 3, 0, shstr_off, len(shstr)))
+
+    while len(buf) % 4:
+        buf.append(0)
+    shoff = len(buf)
+    for sh_name, sh_type, sh_flags, sh_offset, sh_size in sections:
+        buf.extend(
+            struct.pack("<IIIIIIIIII", sh_name, sh_type, sh_flags, 0, sh_offset, sh_size, 0, 0, 1, 0)
+        )
+    struct.pack_into("<I", buf, 32, shoff)
+    struct.pack_into("<HH", buf, 48, len(sections), shstr_idx)
+    return bytes(buf)
+
+
 def _write_apk(path: Path, entries: list[tuple[str, bytes, int]]) -> Path:
     """Write a synthetic APK zip archive from `(arcname, data, compress_type)` tuples."""
     with zipfile.ZipFile(path, "w") as zf:
@@ -373,14 +422,20 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         res_ok = guard.evaluate_apk_budget(insp_ok, profile="commercial")
         self.assertTrue(res_ok["passed"], res_ok["violations"])
 
+        # ELF32 (armeabi-v7a) path coverage: unstripped fails, stripped passes.
+        elf32_bad = _make_minimal_elf32_dyn(with_debug=True, with_symtab=True)
+        elf32_ok = _make_minimal_elf32_dyn(with_debug=False, with_symtab=False)
+        self.assertEqual(guard._elf_find_strippable_sections(elf32_bad), [".debug_line", ".symtab"])
+        self.assertEqual(guard._elf_find_strippable_sections(elf32_ok), [])
+
     def test_orphan_addressables_bundles_fail_while_catalog_referenced_pass(self) -> None:
-        catalog_bytes = b'{"m_InternalIds":["{RuntimePath}/Android/group_active_1111.bundle"]}'
+        catalog_bytes = b'{"m_InternalIds":["{RuntimePath}/Android/group_active (1).bundle"]}'
         apk_orphan = _write_apk(
             self.root / "orphan_aa.apk",
             [
                 ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
                 ("assets/aa/catalog.json", catalog_bytes, zipfile.ZIP_DEFLATED),
-                ("assets/aa/Android/group_active_1111.bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_active (1).bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
                 ("assets/aa/Android/group_stale_9999.bundle", b"S" * 8192, zipfile.ZIP_DEFLATED),
             ],
         )
@@ -394,12 +449,43 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         self.assertFalse(res_orphan["passed"])
         self.assertIn("ORPHAN_ADDRESSABLES_BUNDLES", {v["code"] for v in res_orphan["violations"]})
 
+        # Active catalog selected via settings.json must NOT be masked by a stale second catalog,
+        # and binary catalogs with spaces/parentheses in bundle names must extract cleanly.
+        settings_bytes = json.dumps({
+            "m_CatalogLocations": [
+                {"m_InternalId": "{RuntimePath}/catalog_new.bin"}
+            ]
+        }).encode("utf-8")
+        fresh_bin_catalog = b"\x00\x01/Android/group_active (1).bundle\x00\x02"
+        stale_json_catalog = b'{"m_InternalIds":["{RuntimePath}/Android/group_stale_9999.bundle"]}'
+        apk_dual_cat = _write_apk(
+            self.root / "dual_catalog_aa.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("assets/aa/settings.json", settings_bytes, zipfile.ZIP_DEFLATED),
+                ("assets/aa/catalog_new.bin", fresh_bin_catalog, zipfile.ZIP_DEFLATED),
+                ("assets/aa/catalog_old.json", stale_json_catalog, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_active (1).bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_stale_9999.bundle", b"S" * 8192, zipfile.ZIP_DEFLATED),
+            ],
+        )
+        insp_dual = guard.inspect_apk(apk_dual_cat)
+        self.assertEqual(insp_dual["addressables_orphan_bundles"]["count"], 1)
+        self.assertEqual(
+            insp_dual["addressables_orphan_bundles"]["entries"][0]["path"],
+            "assets/aa/Android/group_stale_9999.bundle",
+        )
+        res_dual = guard.evaluate_apk_budget(insp_dual, profile="commercial")
+        self.assertFalse(res_dual["passed"])
+        self.assertIn("ORPHAN_ADDRESSABLES_BUNDLES", {v["code"] for v in res_dual["violations"]})
+
         apk_clean = _write_apk(
             self.root / "clean_aa.apk",
             [
                 ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
-                ("assets/aa/catalog.json", catalog_bytes, zipfile.ZIP_DEFLATED),
-                ("assets/aa/Android/group_active_1111.bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
+                ("assets/aa/settings.json", settings_bytes, zipfile.ZIP_DEFLATED),
+                ("assets/aa/catalog_new.bin", fresh_bin_catalog, zipfile.ZIP_DEFLATED),
+                ("assets/aa/Android/group_active (1).bundle", b"A" * 4096, zipfile.ZIP_DEFLATED),
             ],
         )
         insp_clean = guard.inspect_apk(apk_clean)

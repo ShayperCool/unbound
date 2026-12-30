@@ -43,7 +43,10 @@ const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
+const SHT_GROUP: u32 = 17;
 const SHT_SYMTAB_SHNDX: u32 = 18;
+const SHT_ANDROID_REL: u32 = 0x6000_0001;
+const SHT_ANDROID_RELA: u32 = 0x6000_0002;
 
 const SHF_ALLOC: u64 = 0x2;
 const SHF_INFO_LINK: u64 = 0x40;
@@ -278,7 +281,11 @@ fn is_debug_section_name(name: &str) -> bool {
 }
 
 fn sh_info_is_section_index(sh: &SectionHeader) -> bool {
-    (sh.sh_flags & SHF_INFO_LINK) != 0 || matches!(sh.sh_type, SHT_REL | SHT_RELA)
+    (sh.sh_flags & SHF_INFO_LINK) != 0
+        || matches!(
+            sh.sh_type,
+            SHT_REL | SHT_RELA | SHT_ANDROID_REL | SHT_ANDROID_RELA
+        )
 }
 
 fn compute_drop_mask(bytes: &[u8], elf: &ParsedElf) -> Option<Vec<bool>> {
@@ -314,13 +321,15 @@ fn compute_drop_mask(bytes: &[u8], elf: &ParsedElf) -> Option<Vec<bool>> {
         }
     }
 
-    // Drop any non-alloc SHT_REL/SHT_RELA whose target section is being dropped.
+    // Drop any non-alloc relocation section whose target section is being dropped.
     for (idx, sh) in elf.shdrs.iter().enumerate() {
         if idx == 0 || idx == shstr_idx || (sh.sh_flags & SHF_ALLOC) != 0 || drop_mask[idx] {
             continue;
         }
-        if matches!(sh.sh_type, SHT_REL | SHT_RELA)
-            && let Ok(target) = usize::try_from(sh.sh_info)
+        if matches!(
+            sh.sh_type,
+            SHT_REL | SHT_RELA | SHT_ANDROID_REL | SHT_ANDROID_RELA
+        ) && let Ok(target) = usize::try_from(sh.sh_info)
             && target < n
             && drop_mask[target]
         {
@@ -362,6 +371,17 @@ fn compute_drop_mask(bytes: &[u8], elf: &ParsedElf) -> Option<Vec<bool>> {
         if !changed {
             break;
         }
+    }
+
+    // Refuse to strip if any kept section is an SHT_GROUP, whose payload embeds raw section
+    // indices that would be invalidated by section-header compaction.
+    if elf
+        .shdrs
+        .iter()
+        .enumerate()
+        .any(|(idx, sh)| !drop_mask[idx] && sh.sh_type == SHT_GROUP)
+    {
+        return None;
     }
 
     Some(drop_mask)
@@ -1351,5 +1371,258 @@ mod tests {
         assert!(!dst_apk_2.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remaps_android_rela_sh_info_and_handles_sht_group_and_kept_symtab_links() {
+        let build_custom_elf64 = |extra_shdr_kind: &str| -> Vec<u8> {
+            let mut buf = vec![0u8; 64 + 56];
+            buf[0..4].copy_from_slice(ELF_MAGIC);
+            buf[4] = ELFCLASS64;
+            buf[5] = ELFDATA2LSB;
+            buf[6] = 1;
+            write_u16_le(&mut buf, 16, ET_DYN);
+            write_u16_le(&mut buf, 18, 183);
+            write_u32_le(&mut buf, 20, 1);
+            write_u64_le(&mut buf, 32, 64);
+            write_u16_le(&mut buf, 52, 64);
+            write_u16_le(&mut buf, 54, 56);
+            write_u16_le(&mut buf, 56, 1);
+            write_u16_le(&mut buf, 58, 64);
+
+            let text_off = 0x100usize;
+            buf.resize(text_off, 0);
+            buf.extend_from_slice(&[0xc0, 0x03, 0x5f, 0xd6].repeat(64));
+            let load_end = buf.len() as u64;
+            write_u32_le(&mut buf, 64, 1); // PT_LOAD
+            write_u32_le(&mut buf, 68, 5);
+            write_u64_le(&mut buf, 72, 0);
+            write_u64_le(&mut buf, 80, 0);
+            write_u64_le(&mut buf, 88, 0);
+            write_u64_le(&mut buf, 96, load_end);
+            write_u64_le(&mut buf, 104, load_end);
+            write_u64_le(&mut buf, 112, 0x1000);
+
+            let mut shstrtab = vec![0u8];
+            let mut add_name = |name: &str| -> u32 {
+                let off = shstrtab.len() as u32;
+                shstrtab.extend_from_slice(name.as_bytes());
+                shstrtab.push(0);
+                off
+            };
+
+            let mut shdrs: Vec<SectionHeader> = vec![SectionHeader {
+                sh_name: 0,
+                sh_type: SHT_NULL,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: 0,
+                sh_size: 0,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 0,
+                sh_entsize: 0,
+            }];
+
+            // Section 1: .debug_info (dropped) precedes kept sections to force index remapping.
+            let dbg_off = if extra_shdr_kind == "overlap_pt_load" {
+                0x80u64 // inside PT_LOAD [0..load_end]
+            } else {
+                let o = buf.len() as u64;
+                buf.extend_from_slice(&vec![0xab; 512]);
+                o
+            };
+            shdrs.push(SectionHeader {
+                sh_name: add_name(".debug_info"),
+                sh_type: 1,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: dbg_off,
+                sh_size: 512.min(load_end - dbg_off),
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            });
+
+            // Section 2: .text (kept, SHF_ALLOC) — shifts from index 2 to index 1 after drop.
+            shdrs.push(SectionHeader {
+                sh_name: add_name(".text"),
+                sh_type: 1,
+                sh_flags: SHF_ALLOC | 0x4,
+                sh_addr: text_off as u64,
+                sh_offset: text_off as u64,
+                sh_size: 256,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+            });
+
+            // Section 3: .strtab, Section 4: .symtab
+            let str_off = buf.len() as u64;
+            let str_data = b"\0func\0";
+            buf.extend_from_slice(str_data);
+            shdrs.push(SectionHeader {
+                sh_name: add_name(".strtab"),
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: str_off,
+                sh_size: str_data.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            });
+            let sym_off = buf.len() as u64;
+            buf.extend_from_slice(&[0u8; 48]);
+            shdrs.push(SectionHeader {
+                sh_name: add_name(".symtab"),
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: sym_off,
+                sh_size: 48,
+                sh_link: 3,
+                sh_info: 0,
+                sh_addralign: 8,
+                sh_entsize: 24,
+            });
+
+            match extra_shdr_kind {
+                "android_rela" => {
+                    // Kept non-alloc SHT_ANDROID_RELA referencing .text (old idx 2 -> new idx 1)
+                    // without SHF_INFO_LINK set.
+                    let off = buf.len() as u64;
+                    buf.extend_from_slice(b"APS2\x00\x00\x00\x00");
+                    shdrs.push(SectionHeader {
+                        sh_name: add_name(".rela.text"),
+                        sh_type: SHT_ANDROID_RELA,
+                        sh_flags: 0,
+                        sh_addr: 0,
+                        sh_offset: off,
+                        sh_size: 8,
+                        sh_link: 0,
+                        sh_info: 2,
+                        sh_addralign: 8,
+                        sh_entsize: 1,
+                    });
+                }
+                "kept_links_symtab" => {
+                    // Kept .note section whose sh_link points to .symtab (idx 4), which must
+                    // transitively un-drop both .symtab (idx 4) and .strtab (idx 3).
+                    let off = buf.len() as u64;
+                    buf.extend_from_slice(b"NOTE1234");
+                    shdrs.push(SectionHeader {
+                        sh_name: add_name(".note.custom"),
+                        sh_type: 7,
+                        sh_flags: 0,
+                        sh_addr: 0,
+                        sh_offset: off,
+                        sh_size: 8,
+                        sh_link: 4,
+                        sh_info: 0,
+                        sh_addralign: 4,
+                        sh_entsize: 0,
+                    });
+                }
+                "sht_group" => {
+                    let off = buf.len() as u64;
+                    buf.extend_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+                    shdrs.push(SectionHeader {
+                        sh_name: add_name(".group"),
+                        sh_type: SHT_GROUP,
+                        sh_flags: 0,
+                        sh_addr: 0,
+                        sh_offset: off,
+                        sh_size: 8,
+                        sh_link: 0,
+                        sh_info: 0,
+                        sh_addralign: 4,
+                        sh_entsize: 4,
+                    });
+                }
+                _ => {}
+            }
+
+            let shstr_name = add_name(".shstrtab");
+            let shstr_off = buf.len() as u64;
+            buf.extend_from_slice(&shstrtab);
+            let shstrndx = shdrs.len() as u16;
+            shdrs.push(SectionHeader {
+                sh_name: shstr_name,
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_offset: shstr_off,
+                sh_size: shstrtab.len() as u64,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+            });
+
+            while !buf.len().is_multiple_of(8) {
+                buf.push(0);
+            }
+            let shoff = buf.len() as u64;
+            for sh in &shdrs {
+                let mut e = [0u8; 64];
+                write_u32_le(&mut e, 0, sh.sh_name);
+                write_u32_le(&mut e, 4, sh.sh_type);
+                write_u64_le(&mut e, 8, sh.sh_flags);
+                write_u64_le(&mut e, 16, sh.sh_addr);
+                write_u64_le(&mut e, 24, sh.sh_offset);
+                write_u64_le(&mut e, 32, sh.sh_size);
+                write_u32_le(&mut e, 40, sh.sh_link);
+                write_u32_le(&mut e, 44, sh.sh_info);
+                write_u64_le(&mut e, 48, sh.sh_addralign);
+                write_u64_le(&mut e, 56, sh.sh_entsize);
+                buf.extend_from_slice(&e);
+            }
+            write_u64_le(&mut buf, 40, shoff);
+            write_u16_le(&mut buf, 60, shdrs.len() as u16);
+            write_u16_le(&mut buf, 62, shstrndx);
+            buf
+        };
+
+        // 1) SHT_ANDROID_RELA sh_info remaps old .text index 2 -> new index 1.
+        let android_rela = build_custom_elf64("android_rela");
+        let stripped = strip_elf_shared_library(&android_rela).expect("should strip");
+        let parsed = parse_elf_shared(&stripped).unwrap();
+        let rela_sh = parsed
+            .shdrs
+            .iter()
+            .find(|s| s.sh_type == SHT_ANDROID_RELA)
+            .expect("SHT_ANDROID_RELA kept");
+        assert_eq!(
+            rela_sh.sh_info, 1,
+            "SHT_ANDROID_RELA sh_info must remap 2 -> 1"
+        );
+
+        // 2) Kept section linking to .symtab transitively un-drops .symtab and .strtab.
+        let linked = build_custom_elf64("kept_links_symtab");
+        let stripped_linked =
+            strip_elf_shared_library(&linked).expect("should still drop .debug_info");
+        let parsed_linked = parse_elf_shared(&stripped_linked).unwrap();
+        assert!(parsed_linked.shdrs.iter().any(|s| s.sh_type == SHT_SYMTAB));
+        let note_sh = parsed_linked
+            .shdrs
+            .iter()
+            .find(|s| s.sh_type == 7)
+            .expect(".note.custom kept");
+        assert_eq!(
+            parsed_linked.shdrs[note_sh.sh_link as usize].sh_type,
+            SHT_SYMTAB
+        );
+
+        // 3) Kept SHT_GROUP must cause safe refusal (None).
+        let with_group = build_custom_elf64("sht_group");
+        assert!(strip_elf_shared_library(&with_group).is_none());
+
+        // 4) Dropped section overlapping PT_LOAD (sh_offset < alloc_end) must refuse (None).
+        let overlapping = build_custom_elf64("overlap_pt_load");
+        assert!(strip_elf_shared_library(&overlapping).is_none());
     }
 }
