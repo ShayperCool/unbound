@@ -578,15 +578,15 @@ namespace Unbound.Runtime.Jobs
                 if (depCount == 0) return default;
                 if (depCount == 1) return dependencies[0].Handle;
                 var combined = RentCombineRecord(depCount);
-                combined.ChainDepth = 0;
-                combined.ChainId = Interlocked.Increment(ref s_NextChainId);
-                var combinedDeps = combined.Dependencies;
-                if (combinedDeps.Capacity < depCount)
-                    combinedDeps.Capacity = depCount;
-                for (int i = 0; i < depCount; i++) combinedDeps.Add(dependencies[i]);
-                dependencies.Clear();
                 try
                 {
+                    combined.ChainDepth = 0;
+                    combined.ChainId = Interlocked.Increment(ref s_NextChainId);
+                    var combinedDeps = combined.Dependencies;
+                    if (combinedDeps.Capacity < depCount)
+                        combinedDeps.Capacity = depCount;
+                    for (int i = 0; i < depCount; i++) combinedDeps.Add(dependencies[i]);
+                    dependencies.Clear();
                     if (depCount <= CombineSmallThreshold)
                     {
                         ulong* ids = stackalloc ulong[depCount];
@@ -848,23 +848,26 @@ namespace Unbound.Runtime.Jobs
                             }
                         }
                     }
-                    if (!pooled && PlayerLoopDriver.IsMainThread)
+                    else
                     {
-                        var local = t_MainRecordPool ??= new Stack<JobRecord>(128);
-                        if (local.Count < MaxPooledRecords)
+                        if (PlayerLoopDriver.IsMainThread)
                         {
-                            local.Push(cur);
-                            pooled = true;
-                        }
-                    }
-                    if (!pooled)
-                    {
-                        lock (s_RecordPoolLock)
-                        {
-                            if (s_RecordPool.Count < MaxPooledRecords)
+                            var local = t_MainRecordPool ??= new Stack<JobRecord>(128);
+                            if (local.Count < MaxPooledRecords)
                             {
-                                s_RecordPool.Push(cur);
+                                local.Push(cur);
                                 pooled = true;
+                            }
+                        }
+                        if (!pooled)
+                        {
+                            lock (s_RecordPoolLock)
+                            {
+                                if (s_RecordPool.Count < MaxPooledRecords)
+                                {
+                                    s_RecordPool.Push(cur);
+                                    pooled = true;
+                                }
                             }
                         }
                     }
