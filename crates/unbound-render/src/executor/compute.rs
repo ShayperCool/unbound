@@ -31,6 +31,6 @@ pub(crate) use self::wgsl::emulate_unsupported_rw_storage_textures;
 
 pub(super) use self::bindings::BindingCache;
 pub(super) use self::dispatch::{encode_batch, encode_copy};
-pub(super) use self::formats::collect_dispatch_formats;
+pub(super) use self::formats::{collect_dispatch_formats, specialize_precompiled_kernel_formats};
 pub(super) use self::pipeline::build_kernel_gpu;
 pub(super) use self::types::{COUNTER_SUFFIX, KernelCache, KernelKey, KernelLookup, RwReadCopyOp};

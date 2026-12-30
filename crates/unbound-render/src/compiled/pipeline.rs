@@ -734,6 +734,47 @@ impl CompiledPrograms {
             .and_then(Option::as_ref)
     }
 
+    /// Prunes requested keywords down to those declared in the precompiled shader bundle for
+    /// `shader` (while preserving instancing-mode keywords), returning `Some(pruned)` only when
+    /// at least one keyword was removed.
+    pub(crate) fn prune_precompiled_keywords(
+        &mut self,
+        shader: &str,
+        keywords: &[String],
+    ) -> Option<Vec<String>> {
+        if self.precompiled.is_none() || keywords.is_empty() {
+            return None;
+        }
+        let known = self.precompiled_known_keywords(shader)?;
+        let mut pruned: Option<Vec<String>> = None;
+        for (idx, kw) in keywords.iter().enumerate() {
+            let keep = known.contains(kw.as_str())
+                || kw == "INSTANCING_ON"
+                || kw == "PROCEDURAL_INSTANCING_ON";
+            if !keep {
+                if pruned.is_none() {
+                    let mut v = Vec::with_capacity(keywords.len().saturating_sub(1));
+                    v.extend(keywords[..idx].iter().cloned());
+                    pruned = Some(v);
+                }
+            } else if let Some(v) = pruned.as_mut() {
+                v.push(kw.clone());
+            }
+        }
+        pruned
+    }
+
+    /// Aliases a raw requested [`crate::async_shader::VariantKey`] to an already-installed
+    /// program `id` (used when precompiled keyword pruning matches an existing cached variant).
+    pub(crate) fn alias_pruned_variant(
+        &mut self,
+        raw_key: crate::async_shader::VariantKey,
+        id: u32,
+    ) {
+        self.variant_cache.insert(raw_key, id);
+        self.dedup_stats.pruned_cache_hits += 1;
+    }
+
     /// The variant of a pass's program a material with `keywords` draws with (compiled on first
     /// use), or `None` when it does not compile (the reason is logged once).
     pub fn variant(
@@ -1375,16 +1416,27 @@ impl CompiledPrograms {
     }
 
     /// Installs a variant compilation outcome produced by scoped parallel batch pre-compilation.
-    #[cfg(feature = "runtime-shader-compile")]
     pub(crate) fn install_precompiled_variant(
         &mut self,
         key: crate::async_shader::VariantKey,
+        pruned_key: Option<crate::async_shader::VariantKey>,
+        extra_aliases: Vec<crate::async_shader::VariantKey>,
+        from_bundle: bool,
         shader: &str,
         result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String>,
     ) {
+        if from_bundle {
+            self.dedup_stats.bundle_lookups += 1;
+        }
         match result {
             Ok((gpu, failed_psos)) => {
                 let id = self.merge_or_install_program_gpu(key, gpu);
+                if from_bundle && let Some(pk) = pruned_key {
+                    self.variant_cache.insert(pk, id);
+                }
+                for alias in extra_aliases {
+                    self.variant_cache.insert(alias, id);
+                }
                 for (pk, reason) in failed_psos {
                     self.failed_pipelines.entry((id, pk)).or_insert(reason);
                 }
@@ -1400,6 +1452,9 @@ impl CompiledPrograms {
                         }
                     );
                     self.failed.insert(key);
+                }
+                for alias in extra_aliases {
+                    self.failed.insert(alias);
                 }
             }
         }

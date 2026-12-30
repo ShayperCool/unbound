@@ -9,20 +9,16 @@
 //! and pipeline state creation) before handing the populated caches back to `execute`.
 
 use super::*;
-#[cfg(feature = "runtime-shader-compile")]
 use crate::async_shader::VariantKey;
-#[cfg(feature = "runtime-shader-compile")]
 use crate::compiled::{Depthless, ProgramGpu, PsoBuildInputs};
-#[cfg(feature = "runtime-shader-compile")]
 use crate::executor::compute::{KernelGpu, KernelKey, KernelLookup};
-#[cfg(feature = "runtime-shader-compile")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use unbound_shaders::Program;
 #[cfg(feature = "runtime-shader-compile")]
-use unbound_shaders::{Program, ShaderCompiler, compute::ComputeProgram};
+use unbound_shaders::{ShaderCompiler, compute::ComputeProgram};
 
 /// Copy-only summary of a bound render target sufficient to compute [`PipelineKey`] without
 /// allocating `Arc<Target>` or `wgpu::TextureView`s during the pre-compilation scan.
-#[cfg(feature = "runtime-shader-compile")]
 #[derive(Clone, Copy)]
 struct ScanTarget {
     width: u32,
@@ -39,7 +35,6 @@ struct ScanTarget {
     format_id: Option<u32>,
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 impl ScanTarget {
     fn from_target(t: &Target) -> Self {
         let mut extra_alpha_one = [false; 7];
@@ -81,35 +76,32 @@ impl ScanTarget {
     }
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 struct VariantPrecompileJob {
     key: VariantKey,
+    pruned_key: Option<VariantKey>,
+    extra_aliases: Vec<VariantKey>,
     shader: String,
     source: Program,
     pipeline_keys: Vec<PipelineKey>,
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 struct PipelinePrecompileJob {
     program_id: u32,
     key: PipelineKey,
     inputs: PsoBuildInputs,
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 enum PrecompileJob {
     Compute(KernelKey),
     Variant(Box<VariantPrecompileJob>),
     Pipeline(Box<PipelinePrecompileJob>),
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 type PipelineBuildOutcome = Result<
     (wgpu::RenderPipeline, Option<Result<Depthless, String>>),
     (String, Option<Result<Depthless, String>>),
 >;
 
-#[cfg(feature = "runtime-shader-compile")]
 enum PrecompileOutcome {
     Compute {
         key: KernelKey,
@@ -117,6 +109,9 @@ enum PrecompileOutcome {
     },
     Variant {
         key: VariantKey,
+        pruned_key: Option<VariantKey>,
+        extra_aliases: Vec<VariantKey>,
+        from_bundle: bool,
         shader: String,
         result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String>,
     },
@@ -127,7 +122,6 @@ enum PrecompileOutcome {
     },
 }
 
-#[cfg(feature = "runtime-shader-compile")]
 struct ScanState<'a> {
     color_space: i32,
     screen_size: (u32, u32),
@@ -163,29 +157,33 @@ struct ScanState<'a> {
 impl UnityRenderer {
     /// Pre-compiles cold compute kernels, synchronous graphics shader variants, and render
     /// pipelines referenced by `batch` in parallel before executing the batch.
-    #[cfg(not(feature = "runtime-shader-compile"))]
-    pub(super) fn precompile_batch(&mut self, _batch: &CommandBatch) {}
-
-    /// Pre-compiles cold compute kernels, synchronous graphics shader variants, and render
-    /// pipelines referenced by `batch` in parallel before executing the batch.
-    #[cfg(feature = "runtime-shader-compile")]
+    ///
+    /// Runs on both runtime-compiler builds and precompiled `shaders.ushader` bundles (desktop
+    /// standalone, Android Vulkan/GLES3, iOS Metal). On backends that forbid off-thread pipeline
+    /// creation (OpenGL / GLES3), worker threads still run bundle decompression, Naga WGSL parsing
+    /// and validation, and bind-group/pipeline-layout construction in parallel via
+    /// [`compiled::build_program_gpu`] (which makes zero GL calls), leaving only GLSL codegen and
+    /// driver linking to the render thread.
     pub(super) fn precompile_batch(&mut self, batch: &CommandBatch) {
-        if batch.is_empty()
-            || self.gpu.is_gles
-            || !self.shaders.compiled.worker_gpu_create_allowed()
-            || self.shaders.compiled.precompiled().is_some()
-            || self.shaders.compiled.worker_settings().is_none()
-        {
+        if batch.is_empty() {
             return;
         }
+        let precompiled = self.shaders.compiled.precompiled().cloned();
+        #[cfg(feature = "runtime-shader-compile")]
+        let worker_settings = self.shaders.compiled.worker_settings().cloned();
+        #[cfg(not(feature = "runtime-shader-compile"))]
+        let worker_settings: Option<()> = None;
 
-        let jobs = self.collect_precompile_jobs(batch);
+        if precompiled.is_none() && worker_settings.is_none() {
+            return;
+        }
+        let build_pso_on_worker =
+            !self.gpu.is_gles && self.shaders.compiled.worker_gpu_create_allowed();
+
+        let jobs = self.collect_precompile_jobs(batch, build_pso_on_worker);
         if jobs.len() < 2 {
             return;
         }
-        let Some(worker_settings) = self.shaders.compiled.worker_settings().cloned() else {
-            return;
-        };
 
         let max_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
@@ -200,6 +198,7 @@ impl UnityRenderer {
         let pipeline_cache = self.gpu.pipeline_cache.as_deref();
 
         let worker_fn = || -> Vec<(usize, PrecompileOutcome)> {
+            #[cfg(feature = "runtime-shader-compile")]
             let mut local_compiler: Option<Result<ShaderCompiler, String>> = None;
             let mut local_native_placeholder: Option<wgpu::ShaderModule> = None;
             let mut out = Vec::new();
@@ -210,112 +209,175 @@ impl UnityRenderer {
                 };
                 let outcome = match job {
                     PrecompileJob::Compute(key) => {
-                        let compiler = local_compiler.get_or_insert_with(|| {
-                            ShaderCompiler::new(worker_settings.clone())
-                                .map_err(|e| format!("{e:#}"))
-                        });
-                        let result = match compiler {
-                            Ok(compiler) => std::fs::read_to_string(&key.file)
-                                .map_err(|e| format!("reading {}: {e}", key.file))
-                                .and_then(|source| {
-                                    let program = ComputeProgram {
-                                        file: key.file.clone().into(),
-                                        source,
-                                    };
-                                    compiler
-                                        .compile_kernel(
-                                            &program,
-                                            &key.kernel,
-                                            &key.keywords,
-                                            &key.formats,
-                                        )
-                                        .map_err(|e| format!("{e:#}"))
-                                })
-                                .and_then(|compiled| {
-                                    compute::build_kernel_gpu(
-                                        &device,
-                                        storage_caps,
-                                        pipeline_cache,
-                                        &key.file,
-                                        &key.kernel,
-                                        compiled,
-                                    )
-                                }),
-                            Err(err) => Err(err.clone()),
+                        let compiled_res = if let Some(bundle) = precompiled.as_deref()
+                            && let Some(hit) = compute::lookup_precompiled_compute_kernel(
+                                bundle,
+                                &key.file,
+                                &key.kernel,
+                                &key.keywords,
+                            ) {
+                            Ok(compute::specialize_precompiled_kernel_formats(
+                                hit,
+                                &key.formats,
+                            ))
+                        } else {
+                            #[cfg(feature = "runtime-shader-compile")]
+                            {
+                                if let Some(settings) = worker_settings.as_ref() {
+                                    let compiler = local_compiler.get_or_insert_with(|| {
+                                        ShaderCompiler::new(settings.clone())
+                                            .map_err(|e| format!("{e:#}"))
+                                    });
+                                    match compiler {
+                                        Ok(compiler) => std::fs::read_to_string(&key.file)
+                                            .map_err(|e| format!("reading {}: {e}", key.file))
+                                            .and_then(|source| {
+                                                let program = ComputeProgram {
+                                                    file: key.file.clone().into(),
+                                                    source,
+                                                };
+                                                compiler
+                                                    .compile_kernel(
+                                                        &program,
+                                                        &key.kernel,
+                                                        &key.keywords,
+                                                        &key.formats,
+                                                    )
+                                                    .map_err(|e| format!("{e:#}"))
+                                            }),
+                                        Err(err) => Err(err.clone()),
+                                    }
+                                } else {
+                                    Err(format!(
+                                        "precompiled compute kernel `{}`::{} not found in bundle",
+                                        key.file, key.kernel
+                                    ))
+                                }
+                            }
+                            #[cfg(not(feature = "runtime-shader-compile"))]
+                            {
+                                Err(format!(
+                                    "precompiled compute kernel `{}`::{} not found in bundle",
+                                    key.file, key.kernel
+                                ))
+                            }
                         };
+                        let result = compiled_res.and_then(|compiled| {
+                            compute::build_kernel_gpu(
+                                &device,
+                                storage_caps,
+                                pipeline_cache,
+                                &key.file,
+                                &key.kernel,
+                                compiled,
+                            )
+                        });
                         PrecompileOutcome::Compute {
                             key: key.clone(),
                             result,
                         }
                     }
                     PrecompileJob::Variant(vjob) => {
-                        let compiler = local_compiler.get_or_insert_with(|| {
-                            ShaderCompiler::new(worker_settings.clone())
-                                .map_err(|e| format!("{e:#}"))
-                        });
-                        let result = match compiler {
-                            Ok(compiler) => compiler
-                                .compile_with_uav_formats(
-                                    &vjob.source,
-                                    &vjob.key.keywords,
-                                    vjob.key.linear,
-                                    &vjob.key.uav_formats,
-                                )
-                                .map_err(|e| format!("{e:#}"))
-                                .and_then(|program| {
-                                    let mut gpu = compiled::build_program_gpu(
+                        let lookup_kws = vjob
+                            .pruned_key
+                            .as_ref()
+                            .map_or(vjob.key.keywords.as_slice(), |pk| pk.keywords.as_slice());
+                        let mut from_bundle = false;
+                        let compiled_res = if let Some(bundle) = precompiled.as_deref()
+                            && let Some(hit) = bundle.lookup_graphics(
+                                &vjob.shader,
+                                &vjob.source,
+                                lookup_kws,
+                                vjob.key.linear,
+                                &vjob.key.uav_formats,
+                            ) {
+                            from_bundle = true;
+                            Ok(hit)
+                        } else {
+                            #[cfg(feature = "runtime-shader-compile")]
+                            {
+                                if let Some(settings) = worker_settings.as_ref() {
+                                    let compiler = local_compiler.get_or_insert_with(|| {
+                                        ShaderCompiler::new(settings.clone())
+                                            .map_err(|e| format!("{e:#}"))
+                                    });
+                                    match compiler {
+                                        Ok(compiler) => compiler
+                                            .compile_with_uav_formats(
+                                                &vjob.source,
+                                                &vjob.key.keywords,
+                                                vjob.key.linear,
+                                                &vjob.key.uav_formats,
+                                            )
+                                            .map_err(|e| format!("{e:#}")),
+                                        Err(err) => Err(err.clone()),
+                                    }
+                                } else {
+                                    Err("no precompiled variant in bundle".to_string())
+                                }
+                            }
+                            #[cfg(not(feature = "runtime-shader-compile"))]
+                            {
+                                Err("no precompiled variant in bundle".to_string())
+                            }
+                        };
+                        let result = compiled_res.and_then(|program| {
+                            let mut gpu = compiled::build_program_gpu(
+                                &device,
+                                storage_caps,
+                                &vjob.shader,
+                                program,
+                                vjob.key.linear,
+                                &main_texture_layout,
+                                &mut local_native_placeholder,
+                            )?;
+                            let mut failed_psos = Vec::new();
+                            if build_pso_on_worker {
+                                for &raw_pk in &vjob.pipeline_keys {
+                                    let pk = gpu.canonicalize_pipeline_key(raw_pk);
+                                    if gpu.pipelines.contains_key(&pk) {
+                                        continue;
+                                    }
+                                    match compiled::build_render_pipeline_for_program(
                                         &device,
-                                        storage_caps,
-                                        &vjob.shader,
-                                        program,
-                                        vjob.key.linear,
-                                        &main_texture_layout,
-                                        &mut local_native_placeholder,
-                                    )?;
-                                    let mut failed_psos = Vec::new();
-                                    for &raw_pk in &vjob.pipeline_keys {
-                                        let pk = gpu.canonicalize_pipeline_key(raw_pk);
-                                        if gpu.pipelines.contains_key(&pk) {
-                                            continue;
+                                        &gpu.shader,
+                                        &gpu.layout,
+                                        &gpu.vertex,
+                                        &gpu.fragment,
+                                        gpu.fragment_meta,
+                                        &gpu.program,
+                                        gpu.vertex_stream_mask,
+                                        gpu.native_stages.as_ref(),
+                                        gpu.depthless.as_ref(),
+                                        pk,
+                                        pipeline_cache,
+                                    ) {
+                                        Ok((pipeline, depthless)) => {
+                                            if gpu.depthless.is_none()
+                                                && let Some(d) = depthless
+                                            {
+                                                gpu.depthless = Some(d);
+                                            }
+                                            gpu.pipelines.entry(pk).or_insert(pipeline);
                                         }
-                                        match compiled::build_render_pipeline_for_program(
-                                            &device,
-                                            &gpu.shader,
-                                            &gpu.layout,
-                                            &gpu.vertex,
-                                            &gpu.fragment,
-                                            gpu.fragment_meta,
-                                            &gpu.program,
-                                            gpu.vertex_stream_mask,
-                                            gpu.native_stages.as_ref(),
-                                            gpu.depthless.as_ref(),
-                                            pk,
-                                            pipeline_cache,
-                                        ) {
-                                            Ok((pipeline, depthless)) => {
-                                                if gpu.depthless.is_none()
-                                                    && let Some(d) = depthless
-                                                {
-                                                    gpu.depthless = Some(d);
-                                                }
-                                                gpu.pipelines.entry(pk).or_insert(pipeline);
+                                        Err((reason, depthless)) => {
+                                            if gpu.depthless.is_none()
+                                                && let Some(d) = depthless
+                                            {
+                                                gpu.depthless = Some(d);
                                             }
-                                            Err((reason, depthless)) => {
-                                                if gpu.depthless.is_none()
-                                                    && let Some(d) = depthless
-                                                {
-                                                    gpu.depthless = Some(d);
-                                                }
-                                                failed_psos.push((pk, reason));
-                                            }
+                                            failed_psos.push((pk, reason));
                                         }
                                     }
-                                    Ok((gpu, failed_psos))
-                                }),
-                            Err(err) => Err(err.clone()),
-                        };
+                                }
+                            }
+                            Ok((gpu, failed_psos))
+                        });
                         PrecompileOutcome::Variant {
                             key: vjob.key.clone(),
+                            pruned_key: vjob.pruned_key.clone(),
+                            extra_aliases: vjob.extra_aliases.clone(),
+                            from_bundle,
                             shader: vjob.shader.clone(),
                             result,
                         }
@@ -376,12 +438,20 @@ impl UnityRenderer {
                 }
                 PrecompileOutcome::Variant {
                     key,
+                    pruned_key,
+                    extra_aliases,
+                    from_bundle,
                     shader,
                     result,
                 } => {
-                    self.shaders
-                        .compiled
-                        .install_precompiled_variant(key, &shader, result);
+                    self.shaders.compiled.install_precompiled_variant(
+                        key,
+                        pruned_key,
+                        extra_aliases,
+                        from_bundle,
+                        &shader,
+                        result,
+                    );
                 }
                 PrecompileOutcome::Pipeline {
                     program_id,
@@ -396,8 +466,11 @@ impl UnityRenderer {
         }
     }
 
-    #[cfg(feature = "runtime-shader-compile")]
-    fn collect_precompile_jobs(&mut self, batch: &CommandBatch) -> Vec<PrecompileJob> {
+    fn collect_precompile_jobs(
+        &mut self,
+        batch: &CommandBatch,
+        build_pso_on_worker: bool,
+    ) -> Vec<PrecompileJob> {
         let async_enabled = self.shaders.compiled.async_compilation_enabled();
         let mut formats = std::mem::take(&mut self.shaders.compute_bindings.formats);
         let mut sim_keywords = std::mem::take(&mut self.batch.precompile_keywords);
@@ -615,6 +688,9 @@ impl UnityRenderer {
                     scan.draw_index_range = (vals.len() >= 2).then_some((vals[0], vals[1]));
                 }
                 Command::Dispatch(d) => {
+                    if !build_pso_on_worker {
+                        continue;
+                    }
                     let keywords = batch.names(d.keywords);
                     let properties = batch.properties(d.properties);
                     compute::collect_dispatch_formats(
@@ -887,7 +963,9 @@ impl UnityRenderer {
                                     continue;
                                 }
                                 if let Some(prog_id) = prog_opt {
-                                    if !self.shaders.compiled.has_pipeline(prog_id, &pk) {
+                                    if build_pso_on_worker
+                                        && !self.shaders.compiled.has_pipeline(prog_id, &pk)
+                                    {
                                         all_passes_warm = false;
                                         if seen_pipelines.insert((prog_id, pk))
                                             && let Some(inputs) =
@@ -960,10 +1038,31 @@ impl UnityRenderer {
                             linear,
                             &uav_formats,
                         );
-                        match self.shaders.compiled.variant_lookup_cached(&variant_key) {
+                        let pruned_key = self
+                            .shaders
+                            .compiled
+                            .prune_precompiled_keywords(&resolved.shader, &keywords)
+                            .map(|pkw| {
+                                VariantKey::from_hash(pass.program_hash, &pkw, linear, &uav_formats)
+                            });
+                        let cached = match self.shaders.compiled.variant_lookup_cached(&variant_key)
+                        {
+                            Some(hit) => Some(hit),
+                            None => pruned_key.as_ref().and_then(|pk_var| {
+                                let hit = self.shaders.compiled.variant_lookup_cached(pk_var)?;
+                                if let Ok(prog_id) = hit {
+                                    self.shaders
+                                        .compiled
+                                        .alias_pruned_variant(variant_key.clone(), prog_id);
+                                }
+                                Some(hit)
+                            }),
+                        };
+                        match cached {
                             Some(Err(())) => continue,
                             Some(Ok(prog_id)) => {
-                                if !self.shaders.compiled.has_pipeline(prog_id, &pk)
+                                if build_pso_on_worker
+                                    && !self.shaders.compiled.has_pipeline(prog_id, &pk)
                                     && seen_pipelines.insert((prog_id, pk))
                                     && let Some(inputs) =
                                         self.shaders.compiled.clone_pso_inputs(prog_id)
@@ -978,21 +1077,34 @@ impl UnityRenderer {
                                 }
                             }
                             None => {
-                                if let Some(&job_idx) = seen_variants.get(&variant_key) {
-                                    if let PrecompileJob::Variant(ref mut vjob) = jobs[job_idx]
-                                        && !vjob.pipeline_keys.contains(&pk)
-                                    {
-                                        vjob.pipeline_keys.push(pk);
+                                let dedup_key = pruned_key.as_ref().unwrap_or(&variant_key);
+                                if let Some(&job_idx) = seen_variants.get(dedup_key) {
+                                    if let PrecompileJob::Variant(ref mut vjob) = jobs[job_idx] {
+                                        if variant_key != vjob.key
+                                            && !vjob.extra_aliases.contains(&variant_key)
+                                        {
+                                            vjob.extra_aliases.push(variant_key);
+                                        }
+                                        if build_pso_on_worker && !vjob.pipeline_keys.contains(&pk)
+                                        {
+                                            vjob.pipeline_keys.push(pk);
+                                        }
                                     }
                                 } else {
                                     let job_idx = jobs.len();
-                                    seen_variants.insert(variant_key.clone(), job_idx);
+                                    seen_variants.insert(dedup_key.clone(), job_idx);
                                     jobs.push(PrecompileJob::Variant(Box::new(
                                         VariantPrecompileJob {
                                             key: variant_key,
+                                            pruned_key,
+                                            extra_aliases: Vec::new(),
                                             shader: resolved.shader.clone(),
                                             source: pass.program.clone(),
-                                            pipeline_keys: vec![pk],
+                                            pipeline_keys: if build_pso_on_worker {
+                                                vec![pk]
+                                            } else {
+                                                Vec::new()
+                                            },
                                         },
                                     )));
                                 }
@@ -1016,7 +1128,6 @@ impl UnityRenderer {
         jobs
     }
 
-    #[cfg(feature = "runtime-shader-compile")]
     fn scan_resolve_single_target(
         &self,
         scan: &ScanState<'_>,
@@ -1148,7 +1259,6 @@ impl UnityRenderer {
         Some(target)
     }
 
-    #[cfg(feature = "runtime-shader-compile")]
     fn scan_resolve_target(
         &self,
         scan: &ScanState<'_>,
@@ -1211,7 +1321,6 @@ impl UnityRenderer {
         Some(target)
     }
 
-    #[cfg(feature = "runtime-shader-compile")]
     #[allow(clippy::too_many_arguments)]
     fn scan_pipeline_key(
         &self,
@@ -1330,7 +1439,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             properties: empty_props,
         }));
 
-        let jobs_before = renderer.collect_precompile_jobs(&batch);
+        let jobs_before = renderer.collect_precompile_jobs(&batch, true);
         assert_eq!(
             jobs_before.len(),
             2,
@@ -1343,7 +1452,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             "both compute kernels must be installed in cache"
         );
 
-        let jobs_after = renderer.collect_precompile_jobs(&batch);
+        let jobs_after = renderer.collect_precompile_jobs(&batch, true);
         assert!(
             jobs_after.is_empty(),
             "warm batch scan must emit zero precompile jobs"
@@ -1520,7 +1629,7 @@ Shader "Test/PrecompileB" {
         }));
         batch.push(Command::EndFrame);
 
-        let jobs_before = renderer.collect_precompile_jobs(&batch);
+        let jobs_before = renderer.collect_precompile_jobs(&batch, true);
         assert_eq!(
             jobs_before.len(),
             3,
@@ -1529,7 +1638,7 @@ Shader "Test/PrecompileB" {
 
         renderer.precompile_batch(&batch);
 
-        let jobs_after = renderer.collect_precompile_jobs(&batch);
+        let jobs_after = renderer.collect_precompile_jobs(&batch, true);
         assert!(
             jobs_after.is_empty(),
             "warm batch scan after precompile must emit zero variant or pipeline jobs"
@@ -1709,7 +1818,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             .compiled
             .set_async_enabled_override(Some(Arc::clone(&async_on)));
 
-        let async_jobs_skipped = renderer.collect_precompile_jobs(&guard_batch);
+        let async_jobs_skipped = renderer.collect_precompile_jobs(&guard_batch, true);
         assert_eq!(
             async_jobs_skipped.len(),
             1,
@@ -1759,7 +1868,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         }));
         async_sync_batch.push(Command::EndFrame);
 
-        let async_jobs_both = renderer.collect_precompile_jobs(&async_sync_batch);
+        let async_jobs_both = renderer.collect_precompile_jobs(&async_sync_batch, true);
         assert_eq!(
             async_jobs_both.len(),
             2,
@@ -1832,7 +1941,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         }));
         pso_batch.push(Command::EndFrame);
 
-        let pso_jobs = renderer.collect_precompile_jobs(&pso_batch);
+        let pso_jobs = renderer.collect_precompile_jobs(&pso_batch, true);
         assert_eq!(pso_jobs.len(), 2, "expected 2 cold Pipeline jobs");
         assert!(
             pso_jobs
@@ -1850,7 +1959,9 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             "both cold PSOs must be installed alongside the initial PSO"
         );
         assert!(
-            renderer.collect_precompile_jobs(&pso_batch).is_empty(),
+            renderer
+                .collect_precompile_jobs(&pso_batch, true)
+                .is_empty(),
             "warm PSO batch must emit zero jobs"
         );
 
@@ -2055,5 +2166,248 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             renderer.state.target.as_ref().unwrap().extra_formats(),
             "scan_resolve_target MRT extra formats must match execute.rs"
         );
+    }
+
+    #[test]
+    fn parallel_batch_precompile_works_for_precompiled_bundle_and_gles_cpu_mode() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        let make_compiled = |rgb: &str| {
+            unbound_shaders::Compiled {
+            vertex: "@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }".into(),
+            fragment: format!("@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>({rgb}, 1.0); }}"),
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            main_texture: false,
+            extra_vertex_inputs: false,
+            vertex_inputs: true,
+            framebuffer_fetch: 0,
+            keywords: Vec::new(),
+            fragment_without_depth: None,
+            native_fragment_outputs: 1,
+            native_fragment_output_kinds: Vec::new(),
+            native_stages: None,
+        }
+        };
+        let shader_a_src = "Shader \"Test/BundledA\" { SubShader { Pass { HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_a\nENDHLSL } } }";
+        let shader_b_src = "Shader \"Test/BundledB\" { SubShader { Pass { HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_b\nENDHLSL } } }";
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/BundledA".into(),
+                    guid: None,
+                    virtual_path: "precompiled/BundledA.shader".into(),
+                    stripped_shaderlab: shader_a_src.into(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/BundledB".into(),
+                    guid: None,
+                    virtual_path: "precompiled/BundledB.shader".into(),
+                    stripped_shaderlab: shader_b_src.into(),
+                },
+            ],
+            variants: vec![
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/BundledA".into(),
+                    program_key: "pk_a".into(),
+                    keywords: Vec::new(),
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("1.0, 0.0, 0.0"),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/BundledB".into(),
+                    program_key: "pk_b".into(),
+                    keywords: Vec::new(),
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.0, 1.0, 0.0"),
+                },
+            ],
+            compute_kernels: Vec::new(),
+        };
+        let precompiled =
+            Arc::new(unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle));
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precompile-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("BundledA.shader"), shader_a_src).expect("write BundledA");
+        std::fs::write(dir.join("BundledB.shader"), shader_b_src).expect("write BundledB");
+        renderer.shaders.resolver =
+            Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+        renderer.apply(Upload::UploadMesh(
+            1,
+            owned::Mesh {
+                positions: vec![
+                    crate::protocol::Vector3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 0.0,
+                        y: 1.0,
+                        z: 0.0,
+                    },
+                ],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: std::array::from_fn(|_| Vec::new()),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            20,
+            owned::Material {
+                shader: "Test/BundledA".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            21,
+            owned::Material {
+                shader: "Test/BundledB".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+
+        let build_batch = || {
+            let mut batch = CommandBatch::new();
+            let empty_targets = batch.push_targets(&[]);
+            let empty_props = batch.push_properties(std::iter::empty());
+            batch.push(Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            });
+            batch.push(Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: empty_targets,
+            });
+            batch.push(Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 20,
+                main_texture: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                pass: -1,
+                properties: empty_props,
+            }));
+            batch.push(Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 21,
+                main_texture: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                pass: -1,
+                properties: empty_props,
+            }));
+            batch.push(Command::EndFrame);
+            batch
+        };
+
+        // Case 1: Precompiled-only bundle (no runtime compiler!) with worker PSO creation allowed.
+        if !renderer.gpu.is_gles {
+            renderer.shaders.compiled = compiled::CompiledPrograms::new(None)
+                .with_precompiled(precompiled.clone())
+                .with_worker_gpu_create(true);
+            let batch = build_batch();
+            assert_eq!(
+                renderer.collect_precompile_jobs(&batch, true).len(),
+                2,
+                "precompiled bundle must discover 2 cold variant jobs"
+            );
+            renderer.precompile_batch(&batch);
+            assert_eq!(
+                renderer.shaders.compiled.prepared_counts("Test/BundledA"),
+                (1, 1),
+                "BundledA program and PSO must be precompiled in parallel"
+            );
+            assert_eq!(
+                renderer.shaders.compiled.prepared_counts("Test/BundledB"),
+                (1, 1),
+                "BundledB program and PSO must be precompiled in parallel"
+            );
+            assert!(
+                renderer.collect_precompile_jobs(&batch, true).is_empty(),
+                "warm precompiled bundle scan must emit zero jobs"
+            );
+        }
+
+        // Case 2: GLES/CPU-only mode (`worker_gpu_create_allowed = false`): must still build
+        // ProgramGpu modules in parallel without building PSOs off-thread!
+        renderer.shaders.compiled = compiled::CompiledPrograms::new(None)
+            .with_precompiled(precompiled)
+            .with_worker_gpu_create(false);
+        let batch = build_batch();
+        assert_eq!(
+            renderer.collect_precompile_jobs(&batch, false).len(),
+            2,
+            "GLES CPU-only mode must discover 2 cold variant jobs"
+        );
+        renderer.precompile_batch(&batch);
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/BundledA"),
+            (1, 0),
+            "GLES CPU-only precompile must build ProgramGpu module without off-thread PSO"
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/BundledB"),
+            (1, 0),
+            "GLES CPU-only precompile must build ProgramGpu module without off-thread PSO"
+        );
+        assert!(
+            renderer.collect_precompile_jobs(&batch, false).is_empty(),
+            "warm GLES CPU-only scan must emit zero jobs"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

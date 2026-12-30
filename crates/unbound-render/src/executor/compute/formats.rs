@@ -100,7 +100,7 @@ pub(crate) fn wgsl_storage_format_keyword(name: &str) -> Option<&'static str> {
 
 /// Specializes storage texture formats in a precompiled WGSL compute kernel to match the actual
 /// bound `RenderTexture` formats on this dispatch without requiring a runtime HLSL recompile.
-pub(super) fn specialize_precompiled_kernel_formats(
+pub(in crate::executor) fn specialize_precompiled_kernel_formats(
     kernel: Arc<CompiledKernel>,
     formats: &[(String, String)],
 ) -> Arc<CompiledKernel> {

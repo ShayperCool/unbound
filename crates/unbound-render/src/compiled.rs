@@ -11,7 +11,6 @@ mod uniform_eval;
 mod uniform_push;
 
 use bindings::*;
-#[cfg(feature = "runtime-shader-compile")]
 pub(crate) use pipeline::build_program_gpu;
 use pipeline::*;
 pub(crate) use pipeline::{PsoBuildInputs, build_render_pipeline_for_program};

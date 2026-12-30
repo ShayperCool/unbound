@@ -1098,7 +1098,6 @@ struct DrawBatchAndStagingState {
     /// Reusable keyword scratch buffer for cold shader variant lookups in `plan_draw`.
     variant_keywords_scratch: Vec<String>,
     /// Reusable simulated keyword list for zero-allocation batch pre-compilation scanning.
-    #[cfg(feature = "runtime-shader-compile")]
     precompile_keywords: Vec<PropName>,
     /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
     instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
