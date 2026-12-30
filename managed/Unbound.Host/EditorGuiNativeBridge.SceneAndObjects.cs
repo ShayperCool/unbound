@@ -12,6 +12,8 @@ using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
 using EditModeView = Unbound.Editor.EditModeView;
 using EditorSession = Unbound.Editor.EditorSession;
+using TransformAuthoring = Unbound.Editor.TransformAuthoring;
+using TransformSetSpec = Unbound.Editor.TransformSetSpec;
 
 namespace Unbound.Host;
 
@@ -34,15 +36,23 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("invalid_operation", $"Project path is not set for '{opName}'.");
     }
 
-    static string EffectiveGuiUndoName(string? explicitName, string defaultName) =>
+    static bool HasAnyExplicitUndoGroup =>
+        s_GuiUndoGroup.HasValue || Unbound.Mcp.EditMcpBridge.HasExplicitUndoGroup;
+
+    static string? ActiveExplicitUndoGroupName =>
         !string.IsNullOrEmpty(s_GuiUndoGroupName)
             ? s_GuiUndoGroupName
+            : Unbound.Mcp.EditMcpBridge.ExplicitUndoGroupName;
+
+    static string EffectiveGuiUndoName(string? explicitName, string defaultName) =>
+        !string.IsNullOrEmpty(ActiveExplicitUndoGroupName)
+            ? ActiveExplicitUndoGroupName!
             : (!string.IsNullOrEmpty(explicitName) ? explicitName : defaultName);
 
     static int BeginGuiUndo(string? explicitName, string defaultName)
     {
         string groupName = EffectiveGuiUndoName(explicitName, defaultName);
-        if (!s_GuiUndoGroup.HasValue)
+        if (!HasAnyExplicitUndoGroup)
         {
             Undo.IncrementCurrentGroup();
             Undo.SetCurrentGroupName(groupName);
@@ -52,7 +62,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static void EndGuiUndo(int group)
     {
-        if (!s_GuiUndoGroup.HasValue)
+        if (!HasAnyExplicitUndoGroup)
             Undo.CollapseUndoOperations(group);
     }
 
@@ -71,6 +81,15 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         if (string.IsNullOrEmpty(handle))
             throw new GuiOpError("invalid_argument", $"Missing required handle '{paramName}'.");
+        if (handle.StartsWith("GlobalObjectId_V1-", StringComparison.Ordinal))
+        {
+            if (!GlobalObjectId.TryParse(handle, out var gid))
+                throw new GuiOpError("invalid_argument", $"Invalid GlobalObjectId '{handle}'.");
+            var resolved = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(gid);
+            if (resolved == null || resolved.m_Destroyed)
+                throw new GuiOpError("stale_object_handle", $"Object for GlobalObjectId '{handle}' does not exist or was destroyed.");
+            return resolved;
+        }
         Object? obj = null;
         string? expectedPrefix = null;
         var parts = handle.Split(':');
@@ -80,7 +99,7 @@ public static unsafe partial class EditorGuiNativeBridge
             && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int id))
         {
             if (gen != EditorSession.SessionGeneration)
-                throw new GuiOpError("stale_handle", $"Handle '{handle}' is from an older session generation.");
+                throw new GuiOpError("stale_object_handle", $"Handle '{handle}' is from an older session generation.");
             expectedPrefix = parts[0];
             obj = ObjectRegistry.FindById(id);
         }
@@ -1257,8 +1276,6 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpTransformSet(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
-        if (IsObjectInReadOnlyPrefabStage(go))
-            throw new GuiOpError("read_only", "Cannot edit Transform inside a read-only Model Asset preview.");
         string space = ReadUtf8(req, ref pos);
         Vector3? position = ReadOptVec3(req, ref pos);
         Vector3? localPosition = ReadOptVec3(req, ref pos);
@@ -1277,6 +1294,16 @@ public static unsafe partial class EditorGuiNativeBridge
             scaleMask = ReadU8(req, ref pos);
         }
 
+        Quaternion? rotation = null;
+        Quaternion? localRotation = null;
+        bool returnResult = false;
+        if (pos < req.Length)
+        {
+            rotation = ReadOptQuat(req, ref pos);
+            localRotation = ReadOptQuat(req, ref pos);
+            returnResult = ReadBool(req, ref pos);
+        }
+
         var targets = new List<GameObject>(1 + (extraIds?.Count ?? 0)) { go };
         if (extraIds != null)
         {
@@ -1284,52 +1311,52 @@ public static unsafe partial class EditorGuiNativeBridge
             for (int i = 0; i < extraIds.Count; i++)
             {
                 var other = RequireGameObjectHandle(extraIds[i], "extraIds");
-                if (IsObjectInReadOnlyPrefabStage(other))
-                    throw new GuiOpError("read_only", "Cannot edit Transform inside a read-only Model Asset preview.");
                 if (seenIds.Add(other.GetInstanceID()))
                     targets.Add(other);
             }
         }
 
-        static Vector3 MergeAxis(Vector3 cur, Vector3 next, byte mask) => new Vector3(
-            (mask & 1) != 0 ? next.x : cur.x,
-            (mask & 2) != 0 ? next.y : cur.y,
-            (mask & 4) != 0 ? next.z : cur.z);
+        var spec = new TransformSetSpec(
+            space: space,
+            position: position,
+            localPosition: localPosition,
+            rotation: rotation,
+            localRotation: localRotation,
+            eulerAngles: eulerAngles,
+            localEulerAngles: localEulerAngles,
+            localScale: localScale,
+            posMask: posMask,
+            rotMask: rotMask,
+            scaleMask: scaleMask,
+            undoGroupName: undoName);
 
-        bool localDefault = !string.Equals(space, "world", StringComparison.OrdinalIgnoreCase);
-        int undoGroup = BeginGuiUndo(undoName, "Transform Set");
-        try
+        TransformAuthoring.Apply(
+            targets,
+            in spec,
+            HasAnyExplicitUndoGroup,
+            ActiveExplicitUndoGroupName,
+            static (code, msg) => new GuiOpError(code, msg));
+
+        if (!returnResult)
+            return null;
+
+        var primaryT = go.transform;
+        return BinVal.Obj(new Dictionary<string, BinVal>
         {
-            string effUndo = EffectiveGuiUndoName(undoName, "Transform Set");
-            for (int i = 0; i < targets.Count; i++)
-            {
-                var t = targets[i].transform;
-                Undo.RecordObject(t, effUndo);
-                if (position.HasValue)
-                {
-                    if (localDefault) t.localPosition = MergeAxis(t.localPosition, position.Value, posMask);
-                    else t.position = MergeAxis(t.position, position.Value, posMask);
-                }
-                if (localPosition.HasValue)
-                    t.localPosition = MergeAxis(t.localPosition, localPosition.Value, posMask);
-                if (eulerAngles.HasValue)
-                {
-                    if (localDefault) t.localEulerAngles = MergeAxis(t.localEulerAngles, eulerAngles.Value, rotMask);
-                    else t.eulerAngles = MergeAxis(t.eulerAngles, eulerAngles.Value, rotMask);
-                }
-                if (localEulerAngles.HasValue)
-                    t.localEulerAngles = MergeAxis(t.localEulerAngles, localEulerAngles.Value, rotMask);
-                if (localScale.HasValue)
-                    t.localScale = MergeAxis(t.localScale, localScale.Value, scaleMask);
-            }
-        }
-        finally { EndGuiUndo(undoGroup); }
-        for (int i = 0; i < targets.Count; i++)
-        {
-            PrefabUtility.RecordPrefabInstancePropertyModifications(targets[i].transform);
-            MarkObjectSceneDirty(targets[i]);
-        }
-        return null;
+            ["id"] = BinVal.Str(MakeObjectHandle(go)),
+            ["transformId"] = BinVal.Str(MakeObjectHandle(primaryT)),
+            ["position"] = Vec3Arr(primaryT.position),
+            ["localPosition"] = Vec3Arr(primaryT.localPosition),
+            ["rotation"] = QuatArr(primaryT.rotation),
+            ["localRotation"] = QuatArr(primaryT.localRotation),
+            ["eulerAngles"] = Vec3Arr(primaryT.eulerAngles),
+            ["localEulerAngles"] = Vec3Arr(primaryT.localEulerAngles),
+            ["localScale"] = Vec3Arr(primaryT.localScale),
+            ["lossyScale"] = Vec3Arr(primaryT.lossyScale),
+            ["forward"] = Vec3Arr(primaryT.forward),
+            ["up"] = Vec3Arr(primaryT.up),
+            ["right"] = Vec3Arr(primaryT.right),
+        });
     }
 
     static BinVal? OpComponentAdd(ReadOnlySpan<byte> req, ref int pos)

@@ -1,8 +1,8 @@
 use super::{
     gui_commands::encode_project_settings_get,
-    gui_encode::encode_native_gui_command,
+    gui_encode::{encode_native_gui_command, encode_transform_set_op, parse_mcp_transform_set},
     gui_parsers::convert_native_scene,
-    mcp::ack_compile_completion,
+    mcp::{ack_compile_completion, apply_mcp_tool_gui_revisions},
     resolve_edit_frame_limit,
     session::{
         apply_atomic_play_state_transition, apply_prewarm_phase, claim_queued_mcp_command,
@@ -286,6 +286,18 @@ fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry
     let (tx, rx) = mpsc::channel();
     let router = Arc::new(Router::new(Arc::clone(&shared), tx));
 
+    let parse_error_code = |raw: &str| -> String {
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid JSON-RPC response");
+        assert_eq!(
+            v["result"]["isError"], true,
+            "expected error response: {raw}"
+        );
+        let inner: serde_json::Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("valid inner error JSON");
+        inner["code"].as_str().unwrap().to_string()
+    };
+
     // 1. Timed-out command stays in queue until resumed drain.
     let timed_out_resp = router
         .handle_message_for_session(
@@ -293,7 +305,7 @@ fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gameobject_create","arguments":{"name":"G","timeoutMs":25}}}"#,
         )
         .unwrap();
-    assert!(timed_out_resp.contains("\"timeout\""));
+    assert_eq!(parse_error_code(&timed_out_resp), "timeout");
 
     // 2. Cancelled command stays in queue until resumed drain.
     let r_cancel = Arc::clone(&router);
@@ -315,7 +327,10 @@ fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry
             )
             .is_none()
     );
-    assert!(cancel_thread.join().unwrap().contains("\"cancelled\""));
+    assert_eq!(
+        parse_error_code(&cancel_thread.join().unwrap()),
+        "cancelled"
+    );
 
     // 3. Valid retry command.
     let r_retry = Arc::clone(&router);
@@ -339,7 +354,9 @@ fn edit_session_claim_gate_skips_expired_and_cancelled_commands_and_claims_retry
     assert!(claim_queued_mcp_command(&retry_cmd));
     assert_eq!(retry_cmd.state(), CommandState::Claimed);
     retry_cmd.send_result(ToolOutput::Json(serde_json::json!({ "name": "G" })));
-    assert!(retry_thread.join().unwrap().contains("\"isError\":false"));
+    let retry_resp: serde_json::Value =
+        serde_json::from_str(&retry_thread.join().unwrap()).unwrap();
+    assert_eq!(retry_resp["result"]["isError"], false);
 }
 
 #[test]
@@ -474,4 +491,145 @@ fn pending_change_accumulator_preserves_events_across_play_pause_mid_compile_err
         ack_compile_completion(&mut acc, on_exit.snapshot, true, false);
         assert!(acc.is_empty());
     }
+}
+
+#[test]
+fn script_create_and_transform_set_bump_gui_revisions_even_without_watcher() {
+    let bridge = unbound_editor_ui::EditorBridge::new(std::sync::Arc::new(SharedState::new()));
+    let asset0 = bridge.asset_revision();
+    let mut0 = bridge.mutation_revision();
+    let insp0 = bridge.inspector_revision();
+
+    // Failed script_create must not bump asset revision.
+    apply_mcp_tool_gui_revisions(&bridge, "script_create", false);
+    assert_eq!(bridge.asset_revision(), asset0);
+    assert_eq!(bridge.mutation_revision(), mut0);
+    assert_eq!(bridge.inspector_revision(), insp0);
+
+    // Successful script_create must bump asset revision even with watcher disabled.
+    apply_mcp_tool_gui_revisions(&bridge, "script_create", true);
+    assert_eq!(bridge.asset_revision(), asset0 + 1);
+    assert_eq!(bridge.mutation_revision(), mut0);
+    assert_eq!(bridge.inspector_revision(), insp0);
+
+    // Failed transform_set bumps nothing; successful transform_set bumps inspector revision only.
+    apply_mcp_tool_gui_revisions(&bridge, "transform_set", false);
+    assert_eq!(bridge.inspector_revision(), insp0);
+    apply_mcp_tool_gui_revisions(&bridge, "transform_set", true);
+    assert_eq!(bridge.inspector_revision(), insp0 + 1);
+    assert_eq!(bridge.mutation_revision(), mut0);
+    assert_eq!(bridge.asset_revision(), asset0 + 1);
+}
+
+#[test]
+fn mcp_transform_set_parses_and_encodes_same_binary_op_as_gui() {
+    use serde_json::json;
+
+    // 1. Single-target GUI vs MCP binary wire layout parity (identical bytes except trailing return_result).
+    let (gui_op, gui_bytes) = encode_native_gui_command(&NativeGuiCommand::TransformSet {
+        id: "go:1:42".into(),
+        space: "world".into(),
+        position: Some([1.5, 2.5, -3.5]),
+        local_position: None,
+        euler_angles: Some([10.0, 20.0, 30.0]),
+        local_euler_angles: None,
+        local_scale: Some([2.0, 2.0, 2.0]),
+        undo_group_name: Some("Move Hero".into()),
+    });
+    let mcp_parsed = parse_mcp_transform_set(&json!({
+        "id": "go:1:42",
+        "space": "WORLD",
+        "position": [1.5, 2.5, -3.5],
+        "eulerAngles": { "x": 10.0, "y": 20.0, "z": 30.0 },
+        "localScale": [2.0, 2.0, 2.0],
+        "undoGroupName": "Move Hero"
+    }))
+    .expect("valid MCP transform_set");
+    let (mcp_op, mcp_bytes) = encode_transform_set_op(&mcp_parsed);
+    assert_eq!(gui_op, GuiOpCode::TransformSet);
+    assert_eq!(mcp_op, GuiOpCode::TransformSet);
+    assert_eq!(gui_bytes.len(), mcp_bytes.len());
+    assert_eq!(
+        &gui_bytes[..gui_bytes.len() - 1],
+        &mcp_bytes[..mcp_bytes.len() - 1]
+    );
+    assert_eq!(*gui_bytes.last().unwrap(), 0); // GUI skips result payload
+    assert_eq!(*mcp_bytes.last().unwrap(), 1); // MCP returns transform summary
+
+    // 2. Multi-target + axis masks GUI vs MCP parity.
+    let (gui_multi_op, gui_multi_bytes) =
+        encode_native_gui_command(&NativeGuiCommand::MultiTransformSet {
+            ids: vec!["go:1:10".into(), "go:1:11".into(), "go:1:12".into()],
+            space: "local".into(),
+            local_position: Some([7.0, 0.0, 0.0]),
+            pos_mask: 1,
+            local_euler_angles: Some([0.0, 45.0, 0.0]),
+            rot_mask: 2,
+            local_scale: Some([1.0, 1.0, 3.0]),
+            scale_mask: 4,
+            undo_group_name: None,
+        });
+    let mcp_multi = parse_mcp_transform_set(&json!({
+        "id": "go:1:10",
+        "extraIds": ["go:1:11", "go:1:12"],
+        "localPosition": [7.0, 0.0, 0.0],
+        "posMask": 1,
+        "localEulerAngles": [0.0, 45.0, 0.0],
+        "rotMask": 2,
+        "localScale": [1.0, 1.0, 3.0],
+        "scaleMask": 4
+    }))
+    .expect("valid multi MCP transform_set");
+    let (mcp_multi_op, mcp_multi_bytes) = encode_transform_set_op(&mcp_multi);
+    assert_eq!(gui_multi_op, mcp_multi_op);
+    assert_eq!(
+        &gui_multi_bytes[..gui_multi_bytes.len() - 1],
+        &mcp_multi_bytes[..mcp_multi_bytes.len() - 1]
+    );
+
+    // 3. Quaternions (array + object with default w=1).
+    let quat_op = parse_mcp_transform_set(&json!({
+        "id": "go:1:5",
+        "rotation": [0.0, 0.70710677, 0.0, 0.70710677],
+        "localRotation": { "x": 0.0, "y": 0.0, "z": 0.0 }
+    }))
+    .expect("quaternion parse");
+    assert_eq!(quat_op.rotation, Some([0.0, 0.70710677, 0.0, 0.70710677]));
+    assert_eq!(quat_op.local_rotation, Some([0.0, 0.0, 0.0, 1.0]));
+
+    // 4. Error semantics match MCP contract.
+    assert_eq!(
+        parse_mcp_transform_set(&json!({})).unwrap_err().0,
+        "invalid_argument"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "space": "screen" }))
+            .unwrap_err()
+            .0,
+        "invalid_argument"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "posMask": 8 }))
+            .unwrap_err()
+            .0,
+        "invalid_argument"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "position": [1.0, 2.0] }))
+            .unwrap_err()
+            .0,
+        "type_mismatch"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "rotation": [1.0, "bad", 0.0, 1.0] }))
+            .unwrap_err()
+            .0,
+        "type_mismatch"
+    );
+    assert_eq!(
+        parse_mcp_transform_set(&json!({ "id": "go:1:5", "extraIds": ["go:1:6", ""] }))
+            .unwrap_err()
+            .0,
+        "invalid_argument"
+    );
 }

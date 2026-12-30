@@ -18,10 +18,15 @@ namespace Unbound.Mcp
     using EditorGuiStream = Unbound.Editor.EditorGuiStream;
     using EditorSession = Unbound.Editor.EditorSession;
     using EditModeView = Unbound.Editor.EditModeView;
+    using TransformAuthoring = Unbound.Editor.TransformAuthoring;
+    using TransformSetSpec = Unbound.Editor.TransformSetSpec;
     internal static partial class EditMcpBridge
     {
         static int? s_ExplicitUndoGroup;
         static string s_ExplicitUndoGroupName;
+
+        internal static bool HasExplicitUndoGroup => s_ExplicitUndoGroup.HasValue;
+        internal static string ExplicitUndoGroupName => s_ExplicitUndoGroupName;
 
         static string EffectiveUndoName(JsonElement args, string defaultName) =>
             !string.IsNullOrEmpty(s_ExplicitUndoGroupName)
@@ -217,20 +222,62 @@ namespace Unbound.Mcp
             };
         }
 
-        static JsonNode HandleTransformSet(JsonElement args)
+        /// <summary>
+        /// Thin adapter used only for <c>batch_execute</c> sub-operations targeting <c>transform_set</c>;
+        /// delegates directly to the shared <see cref="TransformAuthoring"/> core used by
+        /// <c>EditorGuiNativeBridge.OpTransformSet</c>. Top-level MCP <c>transform_set</c> calls are
+        /// parsed in Rust and routed directly over binary FFI (<c>GuiOpCode::TransformSet</c>).
+        /// </summary>
+        static JsonNode DispatchSharedTransformSet(JsonElement args)
         {
             var go = RequireGameObject(RequireString(args, "id"));
-            var t = go.transform;
-            string space = GetString(args, "space", "local")?.ToLowerInvariant() ?? "local";
-            if (space != "local" && space != "world")
-                throw new McpError("invalid_argument", $"Parameter 'space' must be 'local' or 'world', got '{space}'.");
+            var targets = new List<GameObject> { go };
+            if (TryProp(args, "extraIds", out var extraEl) && extraEl.ValueKind != JsonValueKind.Null)
+            {
+                if (extraEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("invalid_argument", "Parameter 'extraIds' must be an array of strings.");
+                var seenIds = new HashSet<int> { go.GetInstanceID() };
+                for (int i = 0; i < extraEl.GetArrayLength(); i++)
+                {
+                    if (extraEl[i].ValueKind != JsonValueKind.String || string.IsNullOrEmpty(extraEl[i].GetString()))
+                        throw new McpError("invalid_argument", "Each entry in 'extraIds' must be a non-empty string.");
+                    var other = RequireGameObject(extraEl[i].GetString(), "extraIds");
+                    if (seenIds.Add(other.GetInstanceID()))
+                        targets.Add(other);
+                }
+            }
 
-            int undoGroup = BeginToolUndo(args, "Transform Set");
-            Undo.RecordObject(t, "Transform Set");
-            ApplyOptionalTransform(t, args, localByDefault: space == "local");
-            EndToolUndo(undoGroup);
-            PrefabUtility.RecordPrefabInstancePropertyModifications(t);
-            MarkObjectSceneDirty(go);
+            static byte ParseMask(JsonElement a, string name)
+            {
+                int? m = GetInt(a, name);
+                if (!m.HasValue) return 7;
+                if (m.Value < 0 || m.Value > 7)
+                    throw new McpError("invalid_argument", $"Parameter '{name}' must be an integer in 0..=7.");
+                return (byte)m.Value;
+            }
+
+            var parsed = ParseOptionalTransform(args);
+            var spec = new TransformSetSpec(
+                space: GetString(args, "space", "local"),
+                position: parsed.Position,
+                localPosition: parsed.LocalPosition,
+                rotation: parsed.Rotation,
+                localRotation: parsed.LocalRotation,
+                eulerAngles: parsed.EulerAngles,
+                localEulerAngles: parsed.LocalEulerAngles,
+                localScale: parsed.LocalScale,
+                posMask: ParseMask(args, "posMask"),
+                rotMask: ParseMask(args, "rotMask"),
+                scaleMask: ParseMask(args, "scaleMask"),
+                undoGroupName: GetString(args, "undoGroupName"));
+
+            TransformAuthoring.Apply(
+                targets,
+                in spec,
+                s_ExplicitUndoGroup.HasValue,
+                s_ExplicitUndoGroupName,
+                static (code, msg) => new McpError(code, msg));
+
             return HandleTransformGet(args);
         }
 

@@ -1,13 +1,18 @@
-use super::{EditSession, PendingOp};
+use super::{
+    EditSession, PendingOp,
+    gui_encode::{encode_transform_set_op, parse_mcp_transform_set},
+};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     sync::mpsc::SyncSender,
     time::{Duration, Instant},
 };
+use unbound_editor_ui::EditorBridge;
 use unbound_mcp::{
     CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, SessionPhase, ToolOutput,
 };
+use unbound_runtime::editor_gui_ffi::NativeOpResponse;
 
 impl EditSession {
     pub(super) fn handle_command(&mut self, cmd: McpCommand) {
@@ -50,6 +55,13 @@ impl EditSession {
             "script_create" => {
                 let out = self.handle_script_create(&arguments);
                 self.sync_status_from_managed();
+                self.apply_post_tool_revisions(&tool, &out);
+                let _ = reply.send(out);
+            }
+            "transform_set" => {
+                let out = self.handle_transform_set(&arguments);
+                self.sync_status_from_managed();
+                self.apply_post_tool_revisions(&tool, &out);
                 let _ = reply.send(out);
             }
             "asset_references_find" => {
@@ -89,78 +101,8 @@ impl EditSession {
             }
             _ => {
                 let out = self.exec_managed_tool(&tool, &arguments);
-                let is_inspector_only_mutation = matches!(
-                    tool.as_str(),
-                    "transform_set"
-                        | "rect_transform_set"
-                        | "property_set"
-                        | "material_set"
-                        | "light_configure"
-                        | "camera_configure"
-                        | "audio_source_set"
-                        | "collider_configure"
-                        | "rigidbody_configure"
-                        | "particle_system_set"
-                        | "component_copy_values"
-                        | "asset_property_set"
-                );
-                let is_structural_mutation = matches!(
-                    tool.as_str(),
-                    "play_pause"
-                        | "play_resume"
-                        | "scene_new"
-                        | "scene_open"
-                        | "scene_close"
-                        | "scene_set_active"
-                        | "scene_save"
-                        | "scene_save_as"
-                        | "scene_save_all"
-                        | "editor_selection_set"
-                        | "undo"
-                        | "redo"
-                        | "gameobject_create"
-                        | "gameobject_delete"
-                        | "gameobject_duplicate"
-                        | "gameobject_modify"
-                        | "component_add"
-                        | "component_remove"
-                        | "component_set_enabled"
-                        | "component_reorder"
-                        | "prefab_instantiate"
-                        | "prefab_create"
-                        | "importer_set"
-                        | "project_settings_set"
-                        | "sprite_slice_set"
-                        | "batch_execute"
-                        | "ui_create"
-                        | "render_settings_set"
-                        | "tilemap_create"
-                        | "tilemap_set_tiles"
-                        | "physics_settings_set"
-                        | "asmdef_create"
-                        | "tags_layers_set"
-                        | "build_settings_set"
-                        | "quality_settings_set"
-                        | "player_settings_set"
-                        | "audio_import_set"
-                        | "prefab_override_apply"
-                        | "prefab_override_revert"
-                        | "prefab_unpack"
-                        | "navmesh_bake"
-                        | "navmesh_clear"
-                        | "navmesh_settings_set"
-                        | "scriptable_object_create"
-                        | "scriptable_object_set"
-                        | "material_create"
-                        | "undo_redo"
-                        | "terrain_create"
-                        | "terrain_heights_set"
-                        | "terrain_layers_set"
-                        | "physics_material_create"
-                        | "sprite_atlas_create"
-                        | "sprite_atlas_configure"
-                );
-                let is_scene_mutation = is_structural_mutation || is_inspector_only_mutation;
+                let is_scene_mutation =
+                    is_structural_mcp_mutation(&tool) || is_inspector_only_mcp_mutation(&tool);
                 let is_status_sync_only =
                     matches!(
                         tool.as_str(),
@@ -177,37 +119,33 @@ impl EditSession {
                 if is_scene_mutation || is_status_sync_only {
                     self.sync_status_from_managed();
                 }
-                if let Some(bridge) = self.gui_bridge.as_ref() {
-                    if is_structural_mutation {
-                        bridge.bump_mutation_revision();
-                    } else if is_inspector_only_mutation {
-                        bridge.bump_inspector_revision();
-                    }
-                }
-                if matches!(
-                    tool.as_str(),
-                    "asset_create"
-                        | "asset_copy"
-                        | "asset_move"
-                        | "asset_delete"
-                        | "asset_refresh"
-                        | "asset_reimport"
-                        | "prefab_create"
-                        | "animator_controller_create"
-                        | "script_create"
-                        | "scriptable_object_create"
-                        | "sprite_atlas_create"
-                        | "sprite_atlas_configure"
-                        | "physics_material_create"
-                        | "material_create"
-                        | "terrain_create"
-                        | "asmdef_create"
-                ) && let Some(bridge) = self.gui_bridge.as_ref()
-                {
-                    bridge.bump_asset_revision();
-                }
+                self.apply_post_tool_revisions(&tool, &out);
                 let _ = reply.send(out);
             }
+        }
+    }
+
+    fn handle_transform_set(&self, arguments: &Value) -> ToolOutput {
+        let op = match parse_mcp_transform_set(arguments) {
+            Ok(op) => op,
+            Err((code, msg)) => return self.error_out(code, &msg),
+        };
+        let (opcode, payload) = encode_transform_set_op(&op);
+        let ffi = match self.game.editor_gui_ffi() {
+            Ok(ffi) => ffi,
+            Err(err) => return self.error_out("managed_bridge_error", &format!("{err:#}")),
+        };
+        match ffi.execute_op(opcode, &payload) {
+            Ok(NativeOpResponse::Ok(val)) => ToolOutput::Json(val),
+            Ok(NativeOpResponse::Err { code, message }) => self.error_out(&code, &message),
+            Err(err) => self.error_out("managed_bridge_error", &format!("{err:#}")),
+        }
+    }
+
+    fn apply_post_tool_revisions(&self, tool: &str, out: &ToolOutput) {
+        if let Some(bridge) = self.gui_bridge.as_ref() {
+            let succeeded = !matches!(out, ToolOutput::Error { .. });
+            apply_mcp_tool_gui_revisions(bridge, tool, succeeded);
         }
     }
 
@@ -700,5 +638,122 @@ pub(super) fn ack_compile_completion(
         pending_changes.record_requests(false, true);
     } else {
         pending_changes.ack_compile(compile_snapshot, reload);
+    }
+}
+
+fn is_inspector_only_mcp_mutation(tool: &str) -> bool {
+    matches!(
+        tool,
+        "transform_set"
+            | "rect_transform_set"
+            | "property_set"
+            | "material_set"
+            | "light_configure"
+            | "camera_configure"
+            | "audio_source_set"
+            | "collider_configure"
+            | "rigidbody_configure"
+            | "particle_system_set"
+            | "component_copy_values"
+            | "asset_property_set"
+    )
+}
+
+fn is_structural_mcp_mutation(tool: &str) -> bool {
+    matches!(
+        tool,
+        "play_pause"
+            | "play_resume"
+            | "scene_new"
+            | "scene_open"
+            | "scene_close"
+            | "scene_set_active"
+            | "scene_save"
+            | "scene_save_as"
+            | "scene_save_all"
+            | "editor_selection_set"
+            | "undo"
+            | "redo"
+            | "gameobject_create"
+            | "gameobject_delete"
+            | "gameobject_duplicate"
+            | "gameobject_modify"
+            | "component_add"
+            | "component_remove"
+            | "component_set_enabled"
+            | "component_reorder"
+            | "prefab_instantiate"
+            | "prefab_create"
+            | "importer_set"
+            | "project_settings_set"
+            | "sprite_slice_set"
+            | "batch_execute"
+            | "ui_create"
+            | "render_settings_set"
+            | "tilemap_create"
+            | "tilemap_set_tiles"
+            | "physics_settings_set"
+            | "asmdef_create"
+            | "tags_layers_set"
+            | "build_settings_set"
+            | "quality_settings_set"
+            | "player_settings_set"
+            | "audio_import_set"
+            | "prefab_override_apply"
+            | "prefab_override_revert"
+            | "prefab_unpack"
+            | "navmesh_bake"
+            | "navmesh_clear"
+            | "navmesh_settings_set"
+            | "scriptable_object_create"
+            | "scriptable_object_set"
+            | "material_create"
+            | "undo_redo"
+            | "terrain_create"
+            | "terrain_heights_set"
+            | "terrain_layers_set"
+            | "physics_material_create"
+            | "sprite_atlas_create"
+            | "sprite_atlas_configure"
+    )
+}
+
+fn is_asset_mutating_mcp_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "asset_create"
+            | "asset_copy"
+            | "asset_move"
+            | "asset_delete"
+            | "asset_refresh"
+            | "asset_reimport"
+            | "prefab_create"
+            | "animator_controller_create"
+            | "script_create"
+            | "scriptable_object_create"
+            | "sprite_atlas_create"
+            | "sprite_atlas_configure"
+            | "physics_material_create"
+            | "material_create"
+            | "terrain_create"
+            | "asmdef_create"
+    )
+}
+
+/// Applies the unified post-tool Editor GUI revision bumps (hierarchy/mutation, inspector, and
+/// project asset browser) for all MCP tools — including Rust-intercepted tools such as
+/// `script_create` and `transform_set` so open panels refresh reliably even when file watching
+/// is disabled.
+pub(super) fn apply_mcp_tool_gui_revisions(bridge: &EditorBridge, tool: &str, succeeded: bool) {
+    if !succeeded {
+        return;
+    }
+    if is_structural_mcp_mutation(tool) {
+        bridge.bump_mutation_revision();
+    } else if is_inspector_only_mcp_mutation(tool) {
+        bridge.bump_inspector_revision();
+    }
+    if is_asset_mutating_mcp_tool(tool) {
+        bridge.bump_asset_revision();
     }
 }

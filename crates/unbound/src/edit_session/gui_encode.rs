@@ -2,6 +2,299 @@ use serde_json::{Value, json};
 use unbound_editor_ui::NativeGuiCommand;
 use unbound_runtime::editor_gui_ffi::{BinOpWriter, GuiOpCode, encode_ubi1};
 
+/// Strongly typed `TransformSet` command shared by both the Editor GUI (`NativeGuiCommand`)
+/// and the external MCP `transform_set` boundary, encoded into the single `GuiOpCode::TransformSet`
+/// binary FFI payload.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TransformSetOp {
+    pub id: String,
+    pub extra_ids: Vec<String>,
+    pub space: String,
+    pub position: Option<[f32; 3]>,
+    pub local_position: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub local_rotation: Option<[f32; 4]>,
+    pub euler_angles: Option<[f32; 3]>,
+    pub local_euler_angles: Option<[f32; 3]>,
+    pub local_scale: Option<[f32; 3]>,
+    pub pos_mask: u8,
+    pub rot_mask: u8,
+    pub scale_mask: u8,
+    pub undo_group_name: Option<String>,
+    pub return_result: bool,
+}
+
+/// Encodes a typed [`TransformSetOp`] into the unified `GuiOpCode::TransformSet` binary payload.
+pub(super) fn encode_transform_set_op(op: &TransformSetOp) -> (GuiOpCode, Vec<u8>) {
+    let mut w = BinOpWriter::new();
+    w.write_str(&op.id)
+        .write_str(&op.space)
+        .write_opt_vec3(op.position)
+        .write_opt_vec3(op.local_position)
+        .write_opt_vec3(op.euler_angles)
+        .write_opt_vec3(op.local_euler_angles)
+        .write_opt_vec3(op.local_scale)
+        .write_opt_str(op.undo_group_name.as_deref())
+        .write_str_slice(&op.extra_ids)
+        .write_u8(op.pos_mask)
+        .write_u8(op.rot_mask)
+        .write_u8(op.scale_mask)
+        .write_opt_quat(op.rotation)
+        .write_opt_quat(op.local_rotation)
+        .write_bool(op.return_result);
+    (GuiOpCode::TransformSet, w.finish())
+}
+
+/// Parses external MCP `transform_set` JSON arguments at the Rust MCP boundary into the shared
+/// typed [`TransformSetOp`] executed over binary FFI (`GuiOpCode::TransformSet`).
+pub(super) fn parse_mcp_transform_set(
+    args: &Value,
+) -> Result<TransformSetOp, (&'static str, String)> {
+    let obj = args.as_object().ok_or((
+        "invalid_argument",
+        "transform_set requires a JSON object arguments payload.".to_string(),
+    ))?;
+
+    let id = match obj.get("id") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::Null) | None => {
+            return Err((
+                "invalid_argument",
+                "Missing required string parameter 'id'.".to_string(),
+            ));
+        }
+        Some(Value::String(_)) => {
+            return Err((
+                "invalid_argument",
+                "Missing required string parameter 'id'.".to_string(),
+            ));
+        }
+        Some(_) => {
+            return Err((
+                "invalid_argument",
+                "Parameter 'id' must be a string.".to_string(),
+            ));
+        }
+    };
+
+    let extra_ids = match obj.get("extraIds") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str().filter(|s| !s.is_empty()) else {
+                    return Err((
+                        "invalid_argument",
+                        "Each entry in 'extraIds' must be a non-empty string.".to_string(),
+                    ));
+                };
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return Err((
+                "invalid_argument",
+                "Parameter 'extraIds' must be an array of strings.".to_string(),
+            ));
+        }
+    };
+
+    let space = match obj.get("space") {
+        None | Some(Value::Null) => "local".to_string(),
+        Some(Value::String(s)) => {
+            let lower = s.to_ascii_lowercase();
+            if lower != "local" && lower != "world" {
+                return Err((
+                    "invalid_argument",
+                    format!("Parameter 'space' must be 'local' or 'world', got '{s}'."),
+                ));
+            }
+            lower
+        }
+        Some(_) => {
+            return Err((
+                "invalid_argument",
+                "Parameter 'space' must be a string.".to_string(),
+            ));
+        }
+    };
+
+    let position = parse_opt_vec3(obj.get("position"), "position")?;
+    let local_position = parse_opt_vec3(obj.get("localPosition"), "localPosition")?;
+    let rotation = parse_opt_quat(obj.get("rotation"), "rotation")?;
+    let local_rotation = parse_opt_quat(obj.get("localRotation"), "localRotation")?;
+    let euler_angles = parse_opt_vec3(obj.get("eulerAngles"), "eulerAngles")?;
+    let local_euler_angles = parse_opt_vec3(obj.get("localEulerAngles"), "localEulerAngles")?;
+    let local_scale = parse_opt_vec3(obj.get("localScale"), "localScale")?;
+    let pos_mask = parse_axis_mask(obj.get("posMask"), "posMask")?;
+    let rot_mask = parse_axis_mask(obj.get("rotMask"), "rotMask")?;
+    let scale_mask = parse_axis_mask(obj.get("scaleMask"), "scaleMask")?;
+
+    let undo_group_name = match obj.get("undoGroupName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err((
+                "invalid_argument",
+                "Parameter 'undoGroupName' must be a string.".to_string(),
+            ));
+        }
+    };
+
+    Ok(TransformSetOp {
+        id,
+        extra_ids,
+        space,
+        position,
+        local_position,
+        rotation,
+        local_rotation,
+        euler_angles,
+        local_euler_angles,
+        local_scale,
+        pos_mask,
+        rot_mask,
+        scale_mask,
+        undo_group_name,
+        return_result: true,
+    })
+}
+
+fn parse_finite_f32(val: &Value, label: &str) -> Result<f32, (&'static str, String)> {
+    let Some(n) = val.as_f64() else {
+        return Err((
+            "type_mismatch",
+            format!("Expected finite numeric value in '{label}'."),
+        ));
+    };
+    let f = n as f32;
+    if !f.is_finite() {
+        return Err((
+            "type_mismatch",
+            format!("Expected finite numeric value in '{label}'."),
+        ));
+    }
+    Ok(f)
+}
+
+fn parse_opt_field_f32(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    default: f32,
+) -> Result<f32, (&'static str, String)> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_f64() else {
+                return Err((
+                    "invalid_argument",
+                    format!("Parameter '{key}' must be a finite number."),
+                ));
+            };
+            let f = n as f32;
+            if !f.is_finite() {
+                return Err((
+                    "invalid_argument",
+                    format!("Parameter '{key}' must be a finite number."),
+                ));
+            }
+            Ok(f)
+        }
+    }
+}
+
+fn parse_opt_vec3(
+    val: Option<&Value>,
+    label: &str,
+) -> Result<Option<[f32; 3]>, (&'static str, String)> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 3 {
+            return Err((
+                "type_mismatch",
+                format!("'{label}' must be [x, y, z] or {{x, y, z}}."),
+            ));
+        }
+        return Ok(Some([
+            parse_finite_f32(&arr[0], label)?,
+            parse_finite_f32(&arr[1], label)?,
+            parse_finite_f32(&arr[2], label)?,
+        ]));
+    }
+    if let Some(map) = v.as_object() {
+        return Ok(Some([
+            parse_opt_field_f32(map, "x", 0.0)?,
+            parse_opt_field_f32(map, "y", 0.0)?,
+            parse_opt_field_f32(map, "z", 0.0)?,
+        ]));
+    }
+    Err((
+        "type_mismatch",
+        format!("'{label}' must be [x, y, z] or {{x, y, z}}."),
+    ))
+}
+
+fn parse_opt_quat(
+    val: Option<&Value>,
+    label: &str,
+) -> Result<Option<[f32; 4]>, (&'static str, String)> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 4 {
+            return Err((
+                "type_mismatch",
+                format!("'{label}' must be [x, y, z, w] or {{x, y, z, w}}."),
+            ));
+        }
+        return Ok(Some([
+            parse_finite_f32(&arr[0], label)?,
+            parse_finite_f32(&arr[1], label)?,
+            parse_finite_f32(&arr[2], label)?,
+            parse_finite_f32(&arr[3], label)?,
+        ]));
+    }
+    if let Some(map) = v.as_object() {
+        return Ok(Some([
+            parse_opt_field_f32(map, "x", 0.0)?,
+            parse_opt_field_f32(map, "y", 0.0)?,
+            parse_opt_field_f32(map, "z", 0.0)?,
+            parse_opt_field_f32(map, "w", 1.0)?,
+        ]));
+    }
+    Err((
+        "type_mismatch",
+        format!("'{label}' must be [x, y, z, w] or {{x, y, z, w}}."),
+    ))
+}
+
+fn parse_axis_mask(val: Option<&Value>, label: &str) -> Result<u8, (&'static str, String)> {
+    match val {
+        None | Some(Value::Null) => Ok(7),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(m) if m <= 7 => Ok(m as u8),
+            _ => Err((
+                "invalid_argument",
+                format!("Parameter '{label}' must be an integer in 0..=7."),
+            )),
+        },
+        Some(_) => Err((
+            "invalid_argument",
+            format!("Parameter '{label}' must be an integer in 0..=7."),
+        )),
+    }
+}
+
 pub(super) fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
     match cmd {
         NativeGuiCommand::PlayEnter {
@@ -211,18 +504,23 @@ pub(super) fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, V
             local_euler_angles,
             local_scale,
             undo_group_name,
-        } => {
-            let mut w = BinOpWriter::new();
-            w.write_str(id)
-                .write_str(space)
-                .write_opt_vec3(*position)
-                .write_opt_vec3(*local_position)
-                .write_opt_vec3(*euler_angles)
-                .write_opt_vec3(*local_euler_angles)
-                .write_opt_vec3(*local_scale)
-                .write_opt_str(undo_group_name.as_deref());
-            (GuiOpCode::TransformSet, w.finish())
-        }
+        } => encode_transform_set_op(&TransformSetOp {
+            id: id.clone(),
+            extra_ids: Vec::new(),
+            space: space.clone(),
+            position: *position,
+            local_position: *local_position,
+            rotation: None,
+            local_rotation: None,
+            euler_angles: *euler_angles,
+            local_euler_angles: *local_euler_angles,
+            local_scale: *local_scale,
+            pos_mask: 7,
+            rot_mask: 7,
+            scale_mask: 7,
+            undo_group_name: undo_group_name.clone(),
+            return_result: false,
+        }),
         NativeGuiCommand::ComponentAdd {
             game_object_id,
             type_name,
@@ -300,22 +598,29 @@ pub(super) fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, V
             scale_mask,
             undo_group_name,
         } => {
-            let mut w = BinOpWriter::new();
-            let first = ids.first().map(String::as_str).unwrap_or("");
-            let extra = if ids.len() > 1 { &ids[1..] } else { &[] };
-            w.write_str(first)
-                .write_str(space)
-                .write_opt_vec3(None)
-                .write_opt_vec3(*local_position)
-                .write_opt_vec3(None)
-                .write_opt_vec3(*local_euler_angles)
-                .write_opt_vec3(*local_scale)
-                .write_opt_str(undo_group_name.as_deref())
-                .write_str_slice(extra)
-                .write_u8(*pos_mask)
-                .write_u8(*rot_mask)
-                .write_u8(*scale_mask);
-            (GuiOpCode::TransformSet, w.finish())
+            let first = ids.first().cloned().unwrap_or_default();
+            let extra = if ids.len() > 1 {
+                ids[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            encode_transform_set_op(&TransformSetOp {
+                id: first,
+                extra_ids: extra,
+                space: space.clone(),
+                position: None,
+                local_position: *local_position,
+                rotation: None,
+                local_rotation: None,
+                euler_angles: None,
+                local_euler_angles: *local_euler_angles,
+                local_scale: *local_scale,
+                pos_mask: *pos_mask,
+                rot_mask: *rot_mask,
+                scale_mask: *scale_mask,
+                undo_group_name: undo_group_name.clone(),
+                return_result: false,
+            })
         }
         NativeGuiCommand::MultiComponentAdd {
             game_object_ids,
