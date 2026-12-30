@@ -1714,19 +1714,24 @@ pub(crate) fn build_android_with_runtime(
     // 4b. Stage Addressables & BuildPlayerProcessor additional StreamingAssets at Unity's APK
     //     root `assets/<rel>` (or `assets/unbound/assets/Assets/StreamingAssets/<rel>` when
     //     `<rel>` collides with the reserved `unbound` namespace) with zero duplication.
-    let mut addressables_count = stage_additional_android_streaming_assets_into_sync(
-        &additional_streaming_assets,
-        &mut stage_sync,
-        &mut packed_assets,
-    )?;
-    if !stage_sync.has_planned(&android_stage_rel_for_pack_path(
-        "assets/Assets/StreamingAssets/aa/settings.json",
-    )) {
+    //     When fresh Addressables (`aa/settings.json`) are staged from build callbacks or from
+    //     `Library/com.unity.addressables/aa`, purge any pre-existing stale
+    //     `Assets/StreamingAssets/aa/` files first so obsolete bundle hashes never accumulate
+    //     alongside the fresh catalog.
+    let (mut addressables_count, staged_fresh_addressables) =
+        stage_additional_android_streaming_assets_into_sync(
+            &additional_streaming_assets,
+            &mut stage_sync,
+            &mut packed_assets,
+            &mut asset_index,
+        )?;
+    if !staged_fresh_addressables {
         addressables_count += stage_addressables_into_sync(
             &project.root,
             &project.unbound_dir(),
             &mut stage_sync,
             &mut packed_assets,
+            &mut asset_index,
         )?;
     }
     if addressables_count > 0 {
@@ -8799,15 +8804,38 @@ pub(crate) fn android_stage_rel_for_pack_path(pack_rel: &str) -> String {
     }
 }
 
+fn purge_staged_addressables_aa(
+    stage_sync: &mut SurgicalSync,
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut Vec<PackedAssetEntry>,
+) -> usize {
+    let removed = stage_sync.remove_prefix("assets/aa");
+    packed_assets.retain(|p| !p.starts_with("assets/Assets/StreamingAssets/aa/"));
+    asset_index.retain(|e| !e.pack_path.starts_with("assets/Assets/StreamingAssets/aa/"));
+    removed
+}
+
 fn stage_additional_android_streaming_assets_into_sync(
     entries: &[crate::build_callbacks::AdditionalStreamingAsset],
     stage_sync: &mut SurgicalSync,
     packed_assets: &mut Vec<String>,
-) -> Result<usize> {
+    asset_index: &mut Vec<PackedAssetEntry>,
+) -> Result<(usize, bool)> {
     if entries.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let collected = collect_additional_streaming_assets_rel(entries);
+    let replaces_addressables = collected
+        .iter()
+        .any(|(rel, _)| rel.eq_ignore_ascii_case("aa/settings.json"));
+    if replaces_addressables {
+        let purged = purge_staged_addressables_aa(stage_sync, packed_assets, asset_index);
+        if purged > 0 {
+            println!(
+                "Replaced {purged} pre-existing StreamingAssets/aa/ file(s) with fresh Addressables build output"
+            );
+        }
+    }
     let mut existing: BTreeSet<String> = packed_assets.iter().cloned().collect();
     let mut staged = 0usize;
     for (rel_under_sa, src_path) in collected {
@@ -8822,42 +8850,59 @@ fn stage_additional_android_streaming_assets_into_sync(
     if staged > 0 {
         packed_assets.sort();
     }
-    Ok(staged)
+    Ok((staged, replaces_addressables))
 }
 
 fn collect_addressables_files(
     project_root: &Path,
     unbound_dir: &Path,
-) -> Result<Vec<(String, PathBuf)>> {
+) -> Result<(Vec<(String, PathBuf)>, bool)> {
     let unbound_android_aa = unbound_dir.join("Library/com.unity.addressables/aa/Android");
+    let unbound_lib_aa = unbound_dir.join("Library/com.unity.addressables/aa");
     let android_aa = project_root.join("Library/com.unity.addressables/aa/Android");
     let lib_aa = project_root.join("Library/com.unity.addressables/aa");
     let streaming_aa = project_root.join("Assets/StreamingAssets/aa");
-    let src_root = if unbound_android_aa.join("settings.json").is_file() {
-        unbound_android_aa
+    let (src_root, from_library) = if unbound_android_aa.join("settings.json").is_file() {
+        (unbound_android_aa, true)
+    } else if unbound_lib_aa.join("settings.json").is_file() {
+        (unbound_lib_aa, true)
     } else if android_aa.join("settings.json").is_file() {
-        android_aa
+        (android_aa, true)
     } else if lib_aa.is_dir() {
-        lib_aa
+        (lib_aa, true)
     } else if streaming_aa.is_dir() {
-        streaming_aa
+        (streaming_aa, false)
     } else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
-    collect_addressables_files_from_root(&src_root)
+    Ok((
+        collect_addressables_files_from_root(&src_root)?,
+        from_library,
+    ))
 }
 
 /// Schedules prebuilt Addressables data into `stage_sync` at Unity's APK root `assets/aa/...`
 /// while preserving `assets/Assets/StreamingAssets/aa/...` entries in `packed_assets`.
+/// When staging from `Library/com.unity.addressables/aa`, replaces any stale pre-staged
+/// `Assets/StreamingAssets/aa/` entries so obsolete bundle hashes are never left behind.
 fn stage_addressables_into_sync(
     project_root: &Path,
     unbound_dir: &Path,
     stage_sync: &mut SurgicalSync,
     packed_assets: &mut Vec<String>,
+    asset_index: &mut Vec<PackedAssetEntry>,
 ) -> Result<usize> {
-    let files = collect_addressables_files(project_root, unbound_dir)?;
+    let (files, from_library) = collect_addressables_files(project_root, unbound_dir)?;
     if files.is_empty() {
         return Ok(0);
+    }
+    if from_library {
+        let purged = purge_staged_addressables_aa(stage_sync, packed_assets, asset_index);
+        if purged > 0 {
+            println!(
+                "Replaced {purged} pre-existing StreamingAssets/aa/ file(s) with Library Addressables output"
+            );
+        }
     }
     let mut existing: BTreeSet<String> = packed_assets.iter().cloned().collect();
     let count = files.len();
@@ -10526,12 +10571,14 @@ mod tests {
         let assets_stage = stage_dir.join("assets");
         let unbound_assets = assets_stage.join("unbound");
         let mut packed_assets = Vec::new();
+        let mut asset_index = Vec::new();
         let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
         let count = stage_addressables_into_sync(
             &dir,
             &dir.join("Library/Unbound"),
             &mut sync,
             &mut packed_assets,
+            &mut asset_index,
         )
         .unwrap();
         sync.commit(&[]).unwrap();
@@ -10593,6 +10640,7 @@ mod tests {
         let assets_stage = stage_dir.join("assets");
         let unbound_assets = assets_stage.join("unbound");
         let mut packed_assets = Vec::new();
+        let mut asset_index = Vec::new();
         let entries = vec![
             crate::build_callbacks::AdditionalStreamingAsset {
                 source_path: aa_src,
@@ -10608,12 +10656,14 @@ mod tests {
             },
         ];
         let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
-        let count = stage_additional_android_streaming_assets_into_sync(
+        let (count, replaced_aa) = stage_additional_android_streaming_assets_into_sync(
             &entries,
             &mut sync,
             &mut packed_assets,
+            &mut asset_index,
         )
         .unwrap();
+        assert!(!replaced_aa);
         // Engine files written at reserved `assets/unbound/` must never be clobbered.
         sync.add_bytes(
             "assets/unbound/manifest.json",
@@ -10686,6 +10736,183 @@ mod tests {
                 "non-normal segment in manifest pack_path: {p}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_addressables_purges_stale_streaming_assets_aa_while_preserving_other_streaming_assets()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_aa_purge_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Pre-existing stale StreamingAssets/aa/ plus an unrelated StreamingAssets/Audio/Init.bnk.
+        let stale_aa = dir.join("Assets/StreamingAssets/aa/Android");
+        fs::create_dir_all(&stale_aa).unwrap();
+        fs::write(dir.join("Assets/StreamingAssets/aa/settings.json"), b"old").unwrap();
+        fs::write(stale_aa.join("stale_oldhash.bundle"), b"stale-bytes").unwrap();
+        fs::create_dir_all(dir.join("Assets/StreamingAssets/Audio")).unwrap();
+        let audio_bnk = dir.join("Assets/StreamingAssets/Audio/Init.bnk");
+        fs::write(&audio_bnk, b"BKHD-keep").unwrap();
+
+        let make_stale_index_entry = |rel: &str| PackedAssetEntry {
+            guid: "00000000000000000000000000000001".into(),
+            unity_path: format!("Assets/StreamingAssets/{rel}"),
+            pack_path: format!("assets/Assets/StreamingAssets/{rel}"),
+            kind: "binary".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+            audio: None,
+        };
+
+        // Case 1: Fresh Addressables arrive via BuildPlayerProcessor AdditionalStreamingAsset.
+        let fresh_callback_aa = dir.join("callback_aa");
+        fs::create_dir_all(fresh_callback_aa.join("Android")).unwrap();
+        fs::write(fresh_callback_aa.join("settings.json"), b"fresh-cb").unwrap();
+        fs::write(
+            fresh_callback_aa.join("Android/fresh_newhash.bundle"),
+            b"fresh-cb-bundle",
+        )
+        .unwrap();
+
+        let stage1 = dir.join("stage1");
+        let mut sync1 = SurgicalSync::open(&stage1, ".unbound-stage-manifest.json").unwrap();
+        sync1
+            .add_file(
+                "assets/aa/settings.json",
+                &dir.join("Assets/StreamingAssets/aa/settings.json"),
+            )
+            .unwrap();
+        sync1
+            .add_file(
+                "assets/aa/Android/stale_oldhash.bundle",
+                &stale_aa.join("stale_oldhash.bundle"),
+            )
+            .unwrap();
+        sync1.add_file("assets/Audio/Init.bnk", &audio_bnk).unwrap();
+        let mut packed1 = vec![
+            "assets/Assets/StreamingAssets/aa/settings.json".to_string(),
+            "assets/Assets/StreamingAssets/aa/Android/stale_oldhash.bundle".to_string(),
+            "assets/Assets/StreamingAssets/Audio/Init.bnk".to_string(),
+        ];
+        let mut index1 = vec![
+            make_stale_index_entry("aa/Android/stale_oldhash.bundle"),
+            make_stale_index_entry("Audio/Init.bnk"),
+        ];
+
+        let (count1, replaced1) = stage_additional_android_streaming_assets_into_sync(
+            &[crate::build_callbacks::AdditionalStreamingAsset {
+                source_path: fresh_callback_aa,
+                target_relative_path: "aa".into(),
+            }],
+            &mut sync1,
+            &mut packed1,
+            &mut index1,
+        )
+        .unwrap();
+        sync1.commit(&[]).unwrap();
+
+        assert_eq!(count1, 2);
+        assert!(replaced1);
+        assert_eq!(
+            fs::read(stage1.join("assets/aa/settings.json")).unwrap(),
+            b"fresh-cb"
+        );
+        assert!(
+            stage1
+                .join("assets/aa/Android/fresh_newhash.bundle")
+                .is_file()
+        );
+        assert!(
+            !stage1
+                .join("assets/aa/Android/stale_oldhash.bundle")
+                .exists(),
+            "stale orphan bundle from Assets/StreamingAssets/aa must be purged"
+        );
+        assert_eq!(
+            fs::read(stage1.join("assets/Audio/Init.bnk")).unwrap(),
+            b"BKHD-keep"
+        );
+        assert!(!packed1.iter().any(|p| p.contains("stale_oldhash.bundle")));
+        assert!(packed1.iter().any(|p| p.contains("fresh_newhash.bundle")));
+        assert!(packed1.iter().any(|p| p.ends_with("Audio/Init.bnk")));
+        assert_eq!(index1.len(), 1);
+        assert!(index1[0].pack_path.ends_with("Audio/Init.bnk"));
+
+        // Case 2: Fresh Addressables live in Library/com.unity.addressables/aa/Android/.
+        let lib_aa = dir.join("Library/Unbound/Library/com.unity.addressables/aa/Android");
+        fs::create_dir_all(lib_aa.join("Android")).unwrap();
+        fs::write(lib_aa.join("settings.json"), b"fresh-lib").unwrap();
+        fs::write(
+            lib_aa.join("Android/lib_newhash.bundle"),
+            b"fresh-lib-bundle",
+        )
+        .unwrap();
+
+        let stage2 = dir.join("stage2");
+        let mut sync2 = SurgicalSync::open(&stage2, ".unbound-stage-manifest.json").unwrap();
+        sync2
+            .add_file(
+                "assets/aa/settings.json",
+                &dir.join("Assets/StreamingAssets/aa/settings.json"),
+            )
+            .unwrap();
+        sync2
+            .add_file(
+                "assets/aa/Android/stale_oldhash.bundle",
+                &stale_aa.join("stale_oldhash.bundle"),
+            )
+            .unwrap();
+        sync2.add_file("assets/Audio/Init.bnk", &audio_bnk).unwrap();
+        let mut packed2 = vec![
+            "assets/Assets/StreamingAssets/aa/settings.json".to_string(),
+            "assets/Assets/StreamingAssets/aa/Android/stale_oldhash.bundle".to_string(),
+            "assets/Assets/StreamingAssets/Audio/Init.bnk".to_string(),
+        ];
+        let mut index2 = vec![
+            make_stale_index_entry("aa/Android/stale_oldhash.bundle"),
+            make_stale_index_entry("Audio/Init.bnk"),
+        ];
+
+        let count2 = stage_addressables_into_sync(
+            &dir,
+            &dir.join("Library/Unbound"),
+            &mut sync2,
+            &mut packed2,
+            &mut index2,
+        )
+        .unwrap();
+        sync2.commit(&[]).unwrap();
+
+        assert_eq!(count2, 2);
+        assert_eq!(
+            fs::read(stage2.join("assets/aa/settings.json")).unwrap(),
+            b"fresh-lib"
+        );
+        assert!(
+            stage2
+                .join("assets/aa/Android/lib_newhash.bundle")
+                .is_file()
+        );
+        assert!(
+            !stage2
+                .join("assets/aa/Android/stale_oldhash.bundle")
+                .exists(),
+            "stale orphan bundle must be purged when staging Library Addressables"
+        );
+        assert_eq!(
+            fs::read(stage2.join("assets/Audio/Init.bnk")).unwrap(),
+            b"BKHD-keep"
+        );
+        assert!(!packed2.iter().any(|p| p.contains("stale_oldhash.bundle")));
+        assert!(packed2.iter().any(|p| p.contains("lib_newhash.bundle")));
+        assert_eq!(index2.len(), 1);
+        assert!(index2[0].pack_path.ends_with("Audio/Init.bnk"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
