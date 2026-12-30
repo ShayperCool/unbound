@@ -734,6 +734,7 @@ class LandTrain:
 
     def run(self, worktree, branch, probes, full):
         self.worktree = Path(worktree)
+        self.api.validate_probes(self.worktree, probes)
         head = self.git('rev-parse', 'HEAD')
         if self.ancestor(head, 'main'):
             self.api.die(2, 'nothing to land: the branch has no commits beyond main')

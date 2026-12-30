@@ -15,6 +15,10 @@ Conflicts reject only their branch. A failed train is bisected to land the passi
 each caller waits for its own result and receives its gate log. A single queued branch keeps
 its original worktree and warm build target.
 
+Before queueing and again on the candidate tree, --probe checks shell syntax, simple
+command names, literal Python/shell script paths and literal suite selections. Compound
+commands, expansions and build outputs are left to the actual probe after the build.
+
 
 Gate:
   - the oracle guard (tools/agents/oracle_guard.py);
@@ -161,6 +165,10 @@ def tail(log, lines=30):
     return '\n'.join(text[-lines:])
 
 
+PYTHON = re.compile(r'python(?:3(?:\.\d+)?)?')
+PYTHON_FLAGS = ('-u', '-B', '-I', '-E', '-s', '-S', '-q', '-O', '-OO')
+
+
 def suite_arguments(command):
     """Recognize a simple suite invocation; mentioning it in another command is no coverage."""
     try:
@@ -171,9 +179,9 @@ def suite_arguments(command):
         return None
     if argv and argv[0] == 'tools/agents/suite.py':
         return argv[1:]
-    if argv and re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(argv[0]).name):
+    if argv and PYTHON.fullmatch(Path(argv[0]).name):
         index = 1
-        while index < len(argv) and argv[index] in ('-u', '-B', '-I', '-E', '-s', '-S', '-q', '-O', '-OO'):
+        while index < len(argv) and argv[index] in PYTHON_FLAGS:
             index += 1
         if index < len(argv) and argv[index] == 'tools/agents/suite.py':
             return argv[index+1:]
@@ -194,6 +202,56 @@ def suite_coverage(command, fallback_release):
     if unknown or args.list or args.promote or not args.only:
         return set()
     return {(name, args.release or fallback_release) for name in args.only.split(',')}
+
+
+def simple_command(command):
+    """Only inspect literal, standalone invocations. Never evaluate shell expressions."""
+    if any(c in command for c in '\n|&;()<>`'):
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return []
+
+
+def validate_probes(worktree, probes, environment=None):
+    """Catch mistakes before waiting for a train or building a candidate."""
+    def literal(word):
+        return not any(c in word for c in '$~*?[') and not Path(word).is_relative_to('target')
+
+    for index, command in enumerate(probes, 1):
+        label = f'--probe {index} ({command!r})'
+        if not any(line.strip() and not line.lstrip().startswith('#') for line in command.splitlines()):
+            die(2, f'{label}: empty command')
+        syntax = subprocess.run(['/bin/sh', '-n', '-c', command], cwd=worktree, env=environment,
+                                capture_output=True, text=True)
+        if syntax.returncode:
+            die(2, f'{label}: {syntax.stderr.strip()}')
+        argv = simple_command(command)
+        while argv and re.match(r'(?!PATH=)[A-Za-z_][A-Za-z_0-9]*=', argv[0]):
+            argv = argv[1:]
+        if not argv or '=' in argv[0] or not literal(argv[0]):
+            continue
+        # Ask the same shell used at execution so builtins and PATH work alike.
+        if subprocess.run(['/bin/sh', '-c', 'command -v -- "$1"', 'sh', argv[0]],
+                          cwd=worktree, env=environment, capture_output=True).returncode:
+            die(2, f'{label}: command not found: {argv[0]}')
+        interpreter = Path(argv[0]).name
+        python = PYTHON.fullmatch(interpreter)
+        if python or interpreter in ('sh', 'bash', 'dash'):
+            args = argv[1:]
+            while python and args and args[0] in (*PYTHON_FLAGS, '-W', '-X'):
+                skip = 2 if args[0] in ('-W', '-X') else 1
+                args = args[skip:]
+            if args and args[0] == '--':
+                args = args[1:]
+            if args and not args[0].startswith('-') and literal(args[0]):
+                path = worktree/args[0]
+                if not path.is_file() and not (python and (path/'__main__.py').is_file()):
+                    die(2, f'{label}: no script at {path}')
+        for name, _ in suite_coverage(command, ''):
+            if literal(name) and not (worktree/'tests/projects'/name/'Reference').is_dir():
+                die(2, f'{label}: no probe with a Reference/ directory: {name}')
 
 
 def candidate_recipes(worktree, requested):
@@ -1186,6 +1244,7 @@ def stamp_path(tree, probes, full, root, *, base=None, changed=(), crates=(), re
 
 def run_gate(worktree, base, probes, full, branch, priority=False, *, log=None, changed=None,
              crates=None, releases=None, environment=None, automatic=None, probe_owners=None, postland=()):
+    validate_probes(worktree, probes, environment)
     tree = git('rev-parse', 'HEAD^{tree}', cwd=worktree)
     base = git('rev-parse', base, cwd=worktree)
     if changed is None:

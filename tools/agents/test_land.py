@@ -647,6 +647,36 @@ raise SystemExit(int(code))
         step.assert_not_called()
 
 
+class ProbePreflightTests(unittest.TestCase):
+    def test_invalid_explicit_commands_fail_before_build_or_cache_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'tools/agents').mkdir(parents=True)
+            (root/'tools/agents/suite.py').touch()
+            for probe in ('', '# comment', 'python3 "oops', 'bogus-executable-missing',
+                          'python3 tests/projects/lighting/run.py gate --release "$UNBOUND_PROBE_UNITY_VERSION"',
+                          'bash "missing script.sh"', 'UNBOUND_OFFLINE=1 python3 -B -W ignore -- missing.py',
+                          'python3 tools/agents/suite.py --only absent'):
+                errors = io.StringIO()
+                with self.subTest(probe=probe), mock.patch.object(land, 'git') as git, \
+                     contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                    land.run_gate(root, 'main', [probe], False, 'control')
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn('--probe', errors.getvalue())
+                git.assert_not_called()
+
+    def test_shell_and_generated_inputs_are_left_to_the_real_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'script name.py').write_text('raise SystemExit(1)')
+            land.validate_probes(root, [
+                'python3 -B "script name.py"', 'python3 -m unittest discover', 'python3 -c "print(1)"',
+                'true', 'cd tests && python3 relative.py', '"$UNBOUND" doctor',
+                'python3 "$WORK/generated.py"', './target/release/unbound --version',
+                'python3 script*.py', 'echo $(touch marker)', 'echo missing.py > marker'])
+            self.assertFalse((root/'marker').exists())
+
+
 class GateCacheTests(unittest.TestCase):
     def test_base_and_union_coverage_change_the_pass_key(self):
         root = Path('/tmp/train-key-control')
@@ -772,6 +802,9 @@ class TrainIntegrationTests(unittest.TestCase):
         self.events = self.root/'events.jsonl'
         self.caller = self.root/'caller.py'
         self.caller.write_text(TRAIN_CALLER)
+        # The fake gate handles these commands in-process, after normal command validation.
+        for name in ('probe-a', 'probe-b', 'probe-common'):
+            (self.root/name).symlink_to(shutil.which('true'))
         self.children = []
         self.addCleanup(self.stop_children)
         self.git('init', '-q', '-b', 'main')
@@ -820,6 +853,7 @@ class TrainIntegrationTests(unittest.TestCase):
         log = self.root/(path.name+'.log')
         stream = log.open('w')
         env = dict(os.environ, UNBOUND_LAND_NO_PUSH='1', **(extra_env or {}))
+        env['PATH'] = str(self.root)+os.pathsep+env['PATH']
         if real_push:
             env.pop('UNBOUND_LAND_NO_PUSH', None)
             env['TRAIN_REAL_PUSH'] = '1'
@@ -880,6 +914,14 @@ class TrainIntegrationTests(unittest.TestCase):
         with (self.state/'land.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
+
+    def test_missing_script_rejected_before_joining_or_blocking_the_train(self):
+        branch = self.branch('first', {'a.txt': 'ok'})
+        code, log = self.finish([self.start(branch, ['python3 tests/projects/lighting/run.py gate'])])[0]
+        self.assertEqual(code, 2, log)
+        self.assertIn('tests/projects/lighting/run.py', log)
+        self.assertFalse((self.state/'land-queue.json').exists())
+        self.assertEqual(self.gates(), [])
 
     def test_automatic_checks_union_each_branch_even_when_later_edits_revert_a_path(self):
         for name, crate in [('left', 'alpha'), ('right', 'beta')]:
