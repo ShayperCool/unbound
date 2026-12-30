@@ -592,11 +592,30 @@ fn read_leaf(type_name: &str, r: &mut Reader) -> Result<Value> {
     Ok(Value::Scalar(s))
 }
 
+const COMMON_STRINGS: &str = "AABB\0AnimationClip\0AnimationCurve\0AnimationState\0Array\0Base\0BitField\0bitset\0bool\0char\0ColorRGBA\0Component\0data\0deque\0double\0dynamic_array\0FastPropertyName\0first\0float\0Font\0GameObject\0Generic Mono\0GradientNEW\0GUID\0GUIStyle\0int\0list\0long long\0map\0Matrix4x4f\0MdFour\0MonoBehaviour\0MonoScript\0m_ByteSize\0m_Curve\0m_EditorClassIdentifier\0m_EditorHideFlags\0m_Enabled\0m_ExtensionPtr\0m_GameObject\0m_Index\0m_IsArray\0m_IsStatic\0m_MetaFlag\0m_Name\0m_ObjectHideFlags\0m_PrefabInternal\0m_PrefabParentObject\0m_Script\0m_StaticEditorFlags\0m_Type\0m_Version\0Object\0pair\0PPtr<Component>\0PPtr<GameObject>\0PPtr<Material>\0PPtr<MonoBehaviour>\0PPtr<MonoScript>\0PPtr<Object>\0PPtr<Prefab>\0PPtr<Sprite>\0PPtr<TextAsset>\0PPtr<Texture>\0PPtr<Texture2D>\0PPtr<Transform>\0Prefab\0Quaternionf\0Rectf\0RectInt\0RectOffset\0second\0set\0short\0size\0SInt16\0SInt32\0SInt64\0SInt8\0staticvector\0string\0TextAsset\0TextMesh\0Texture\0Texture2D\0Transform\0TypelessData\0UInt16\0UInt32\0UInt64\0UInt8\0unsigned int\0unsigned long long\0unsigned short\0vector\0Vector2f\0Vector3f\0Vector4f\0m_ScriptingClassIdentifier\0Gradient\0Type*\0int2_storage\0int3_storage\0BoundsInt\0m_CorrespondingSourceObject\0m_PrefabInstance\0m_PrefabAsset\0FileSize\0Hash128\0RenderingLayerMask\0";
+
 /// Unity's shared type tree strings, by offset (a name offset with the high bit set).
 pub fn common_string(offset: u32) -> &'static str {
-    const COMMON: &str = "AABB\0AnimationClip\0AnimationCurve\0AnimationState\0Array\0Base\0BitField\0bitset\0bool\0char\0ColorRGBA\0Component\0data\0deque\0double\0dynamic_array\0FastPropertyName\0first\0float\0Font\0GameObject\0Generic Mono\0GradientNEW\0GUID\0GUIStyle\0int\0list\0long long\0map\0Matrix4x4f\0MdFour\0MonoBehaviour\0MonoScript\0m_ByteSize\0m_Curve\0m_EditorClassIdentifier\0m_EditorHideFlags\0m_Enabled\0m_ExtensionPtr\0m_GameObject\0m_Index\0m_IsArray\0m_IsStatic\0m_MetaFlag\0m_Name\0m_ObjectHideFlags\0m_PrefabInternal\0m_PrefabParentObject\0m_Script\0m_StaticEditorFlags\0m_Type\0m_Version\0Object\0pair\0PPtr<Component>\0PPtr<GameObject>\0PPtr<Material>\0PPtr<MonoBehaviour>\0PPtr<MonoScript>\0PPtr<Object>\0PPtr<Prefab>\0PPtr<Sprite>\0PPtr<TextAsset>\0PPtr<Texture>\0PPtr<Texture2D>\0PPtr<Transform>\0Prefab\0Quaternionf\0Rectf\0RectInt\0RectOffset\0second\0set\0short\0size\0SInt16\0SInt32\0SInt64\0SInt8\0staticvector\0string\0TextAsset\0TextMesh\0Texture\0Texture2D\0Transform\0TypelessData\0UInt16\0UInt32\0UInt64\0UInt8\0unsigned int\0unsigned long long\0unsigned short\0vector\0Vector2f\0Vector3f\0Vector4f\0m_ScriptingClassIdentifier\0Gradient\0Type*\0int2_storage\0int3_storage\0BoundsInt\0m_CorrespondingSourceObject\0m_PrefabInstance\0m_PrefabAsset\0FileSize\0Hash128\0RenderingLayerMask\0";
-    let s = &COMMON[(offset as usize).min(COMMON.len())..];
+    let s = &COMMON_STRINGS[(offset as usize).min(COMMON_STRINGS.len())..];
     &s[..s.find('\0').unwrap_or(s.len())]
+}
+
+fn common_string_offset(name: &str) -> Option<u32> {
+    static TABLE: std::sync::OnceLock<FxHashMap<&'static str, u32>> = std::sync::OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        let mut m = FxHashMap::default();
+        let mut pos = 0usize;
+        while pos < COMMON_STRINGS.len() {
+            let rest = &COMMON_STRINGS[pos..];
+            let len = rest.find('\0').unwrap_or(rest.len());
+            if len > 0 {
+                m.insert(&rest[..len], pos as u32);
+            }
+            pos += len + 1;
+        }
+        m
+    });
+    map.get(name).copied()
 }
 
 /// Fast prefix check for whether a file of length `file_size` starting with `head` (up to 64
@@ -1014,8 +1033,12 @@ pub struct WrittenSerializedFile {
 enum FieldSchema {
     Null,
     Bool,
+    /// Canonical `i32` within `[-16_777_216, 16_777_216]` (exact in `f32`, serialized as `SInt32`).
+    SmallInt,
     SInt32,
     SInt64,
+    Float,
+    Double,
     String,
     TypelessData,
     PPtr,
@@ -1045,19 +1068,165 @@ fn ref_entry_type_key(map: &Map) -> Option<RefTypeKey> {
     }
 }
 
-fn merge_schema(a: FieldSchema, b: FieldSchema) -> FieldSchema {
+fn is_always_text_field(field_name: &str) -> bool {
+    matches!(
+        field_name,
+        "m_Name"
+            | "m_TagString"
+            | "path"
+            | "attribute"
+            | "m_Path"
+            | "first"
+            | "class"
+            | "ns"
+            | "asm"
+            | "m_Text"
+            | "m_Shader"
+            | "m_AssetName"
+            | "guid"
+            | "m_Tag"
+            | "m_AtlasTags"
+    )
+}
+
+fn allows_int_to_float_widening(class_id: i32, field_name: &str) -> bool {
+    if is_always_text_field(field_name) {
+        return false;
+    }
+    matches!(
+        field_name,
+        "x" | "y"
+            | "z"
+            | "w"
+            | "r"
+            | "g"
+            | "b"
+            | "a"
+            | "time"
+            | "inSlope"
+            | "outSlope"
+            | "inWeight"
+            | "outWeight"
+            | "scalar"
+            | "minScalar"
+            | "weight"
+            | "width"
+            | "height"
+            | "m_StartTime"
+            | "m_StopTime"
+            | "m_SampleRate"
+    ) || matches!(class_id, 74 | 198)
+}
+
+fn is_builtin_numeric_class(class_id: i32) -> bool {
+    matches!(
+        class_id,
+        4 | 21
+            | 23
+            | 28
+            | 33
+            | 43
+            | 54
+            | 64
+            | 65
+            | 74
+            | 82
+            | 83
+            | 89
+            | 90
+            | 91
+            | 95
+            | 108
+            | 111
+            | 120
+            | 128
+            | 135
+            | 136
+            | 137
+            | 198
+            | 199
+            | 212
+            | 213
+            | 222
+            | 223
+            | 224
+            | 225
+            | 687078895
+    )
+}
+
+fn is_hex_blob(s: &str) -> bool {
+    s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn infer_scalar_schema(class_id: i32, field_name: &str, s: &str) -> FieldSchema {
+    match field_name {
+        "image data" | "m_FontData" | "m_IndexBuffer" => return FieldSchema::TypelessData,
+        "_typelessdata" if is_hex_blob(s) => return FieldSchema::TypelessData,
+        "m_IsStreamedSceneAssetBundle" => return FieldSchema::Bool,
+        "m_PathFlags" | "preloadIndex" | "preloadSize" | "m_FileID" => return FieldSchema::SInt32,
+        "m_PathID" => return FieldSchema::SInt64,
+        _ => {}
+    }
+    if s.is_empty() || is_always_text_field(field_name) {
+        return FieldSchema::String;
+    }
+    let first = s.as_bytes()[0];
+    if !(first.is_ascii_digit() || first == b'-') {
+        return FieldSchema::String;
+    }
+    if let Ok(v) = s.parse::<i32>()
+        && v.to_string() == s
+    {
+        return if (-16_777_216..=16_777_216).contains(&v) {
+            FieldSchema::SmallInt
+        } else {
+            FieldSchema::SInt32
+        };
+    }
+    if let Ok(v) = s.parse::<i64>()
+        && v.to_string() == s
+    {
+        return FieldSchema::SInt64;
+    }
+    if let Ok(v) = s.parse::<f32>()
+        && v.is_finite()
+    {
+        if format!("{v:?}") == s {
+            return FieldSchema::Float;
+        }
+        // Built-in engine classes (e.g. AnimationClip curves, ParticleSystem curves, Transform)
+        // store numeric properties in single-precision floats even when YAML formatted tiny values
+        // in fixed-decimal or scientific notation (e.g. `1.23e-05` or `0.00000000000000027755576`).
+        if (is_builtin_numeric_class(class_id)
+            || allows_int_to_float_widening(class_id, field_name))
+            && (s.contains('.') || s.contains('e') || s.contains('E'))
+        {
+            return FieldSchema::Float;
+        }
+    }
+    if let Ok(v) = s.parse::<f64>()
+        && v.is_finite()
+        && format!("{v:?}") == s
+    {
+        return FieldSchema::Double;
+    }
+    FieldSchema::String
+}
+
+fn merge_schema(a: FieldSchema, b: FieldSchema, class_id: i32, field_name: &str) -> FieldSchema {
     use FieldSchema::*;
     if a == b {
         return a;
     }
     match (a, b) {
         (Null, other) | (other, Null) => other,
-        (Seq(ea), Seq(eb)) => Seq(Box::new(merge_schema(*ea, *eb))),
+        (Seq(ea), Seq(eb)) => Seq(Box::new(merge_schema(*ea, *eb, class_id, "data"))),
         (Map(mut ma), Map(mb)) => {
             for (k, vb) in mb {
                 if let Some((_, va)) = ma.iter_mut().find(|(ka, _)| ka == &k) {
                     let prev = std::mem::replace(va, Null);
-                    *va = merge_schema(prev, vb);
+                    *va = merge_schema(prev, vb, class_id, &k);
                 } else {
                     ma.push((k, vb));
                 }
@@ -1066,9 +1235,24 @@ fn merge_schema(a: FieldSchema, b: FieldSchema) -> FieldSchema {
         }
         (PPtr, Map(m)) | (Map(m), PPtr) => {
             let pptr_map = vec![("m_FileID".into(), SInt32), ("m_PathID".into(), SInt64)];
-            merge_schema(Map(pptr_map), Map(m))
+            merge_schema(Map(pptr_map), Map(m), class_id, field_name)
         }
-        (Bool | SInt32 | SInt64 | String, Bool | SInt32 | SInt64 | String) => String,
+        (SmallInt, SInt32) | (SInt32, SmallInt) => SInt32,
+        (SmallInt | SInt32, SInt64) | (SInt64, SmallInt | SInt32) => SInt64,
+        (SmallInt, Float) | (Float, SmallInt)
+            if allows_int_to_float_widening(class_id, field_name) =>
+        {
+            Float
+        }
+        (SmallInt | SInt32 | Float, Double) | (Double, SmallInt | SInt32 | Float)
+            if allows_int_to_float_widening(class_id, field_name) =>
+        {
+            Double
+        }
+        (
+            Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
+            Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
+        ) => String,
         // Preserve structured maps/seqs if mixed with a scalar/null fallback.
         (Map(m), _) | (_, Map(m)) => Map(m),
         (Seq(s), _) | (_, Seq(s)) => Seq(s),
@@ -1077,24 +1261,19 @@ fn merge_schema(a: FieldSchema, b: FieldSchema) -> FieldSchema {
 }
 
 fn infer_schema(
+    class_id: i32,
     field_name: &str,
     value: &Value,
     ref_schemas: &mut Vec<(RefTypeKey, FieldSchema)>,
 ) -> FieldSchema {
     match value {
         Value::Null => FieldSchema::Null,
-        Value::Scalar(_) => match field_name {
-            "image data" | "m_FontData" | "m_IndexBuffer" => FieldSchema::TypelessData,
-            "m_IsStreamedSceneAssetBundle" => FieldSchema::Bool,
-            "m_PathFlags" | "preloadIndex" | "preloadSize" | "m_FileID" => FieldSchema::SInt32,
-            "m_PathID" => FieldSchema::SInt64,
-            _ => FieldSchema::String,
-        },
+        Value::Scalar(s) => infer_scalar_schema(class_id, field_name, s),
         Value::Seq(items) => {
             let mut elem = FieldSchema::Null;
             for item in items {
-                let s = infer_schema("data", item, ref_schemas);
-                elem = merge_schema(elem, s);
+                let s = infer_schema(class_id, "data", item, ref_schemas);
+                elem = merge_schema(elem, s, class_id, "data");
             }
             if elem == FieldSchema::Null {
                 elem = FieldSchema::String;
@@ -1114,23 +1293,23 @@ fn infer_schema(
                     if let Some(ref key) = ref_key
                         && !key.0.is_empty()
                     {
-                        let data_schema = infer_schema("Base", v, ref_schemas);
+                        let data_schema = infer_schema(-2, "Base", v, ref_schemas);
                         if let Some((_, existing)) =
                             ref_schemas.iter_mut().find(|(rk, _)| rk == key)
                         {
                             let prev = std::mem::replace(existing, FieldSchema::Null);
-                            *existing = merge_schema(prev, data_schema);
+                            *existing = merge_schema(prev, data_schema, -2, "Base");
                         } else {
                             ref_schemas.push((key.clone(), data_schema));
                         }
                     }
                     FieldSchema::RefData
                 } else {
-                    infer_schema(k, v, ref_schemas)
+                    infer_schema(class_id, k, v, ref_schemas)
                 };
                 if let Some((_, existing)) = fields.iter_mut().find(|(ek, _)| ek == k) {
                     let prev = std::mem::replace(existing, FieldSchema::Null);
-                    *existing = merge_schema(prev, child);
+                    *existing = merge_schema(prev, child, class_id, k);
                 } else {
                     fields.push((k.clone(), child));
                 }
@@ -1194,7 +1373,7 @@ fn build_type_nodes(
                 meta_flag: ALIGN,
             });
         }
-        FieldSchema::SInt32 => {
+        FieldSchema::SmallInt | FieldSchema::SInt32 => {
             out.push(TypeNode {
                 level,
                 type_name: "SInt32".to_string(),
@@ -1207,6 +1386,24 @@ fn build_type_nodes(
             out.push(TypeNode {
                 level,
                 type_name: "SInt64".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 8,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::Float => {
+            out.push(TypeNode {
+                level,
+                type_name: "float".to_string(),
+                name: root_field_name.to_string(),
+                byte_size: 4,
+                meta_flag: 0,
+            });
+        }
+        FieldSchema::Double => {
+            out.push(TypeNode {
+                level,
+                type_name: "double".to_string(),
                 name: root_field_name.to_string(),
                 byte_size: 8,
                 meta_flag: 0,
@@ -1388,7 +1585,7 @@ fn write_value_by_schema(
             out.push(u8::from(b));
             align4(out);
         }
-        FieldSchema::SInt32 => {
+        FieldSchema::SmallInt | FieldSchema::SInt32 => {
             let v = match value {
                 Value::Scalar(s) => s.parse::<i32>().unwrap_or(0),
                 _ => 0,
@@ -1399,6 +1596,20 @@ fn write_value_by_schema(
             let v = match value {
                 Value::Scalar(s) => s.parse::<i64>().unwrap_or(0),
                 _ => 0,
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldSchema::Float => {
+            let v = match value {
+                Value::Scalar(s) => s.parse::<f32>().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        FieldSchema::Double => {
+            let v = match value {
+                Value::Scalar(s) => s.parse::<f64>().unwrap_or(0.0),
+                _ => 0.0,
             };
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -1481,6 +1692,19 @@ fn write_value_by_schema(
     }
 }
 
+fn normalize_schema_for_wire(schema: &mut FieldSchema) {
+    match schema {
+        FieldSchema::SmallInt => *schema = FieldSchema::SInt32,
+        FieldSchema::Seq(elem) => normalize_schema_for_wire(elem),
+        FieldSchema::Map(fields) => {
+            for (_, child) in fields {
+                normalize_schema_for_wire(child);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_type_entry(
     meta: &mut Vec<u8>,
     class_id: i32,
@@ -1502,18 +1726,31 @@ fn write_type_entry(
     }
     meta.extend_from_slice(&[0u8; 16]); // old_type_hash
 
-    // Build local string buffer for this type tree.
-    let mut strings = Vec::new();
-    let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(nodes.len());
-    let mut intern = |s: &str| -> u32 {
+    // Build deduplicated local string buffer for this type tree, preferring Unity's shared
+    // COMMON string table (high bit set) whenever a type or field name is present there.
+    fn intern_str<'a>(
+        s: &'a str,
+        strings: &mut Vec<u8>,
+        local: &mut FxHashMap<&'a str, u32>,
+    ) -> u32 {
+        if let Some(common_off) = common_string_offset(s) {
+            return 0x8000_0000 | common_off;
+        }
+        if let Some(&off) = local.get(s) {
+            return off;
+        }
         let off = strings.len() as u32;
         strings.extend_from_slice(s.as_bytes());
         strings.push(0);
+        local.insert(s, off);
         off
-    };
+    }
+    let mut strings = Vec::new();
+    let mut local_intern: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut offsets: Vec<(u32, u32)> = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let t_off = intern(&node.type_name);
-        let n_off = intern(&node.name);
+        let t_off = intern_str(&node.type_name, &mut strings, &mut local_intern);
+        let n_off = intern_str(&node.name, &mut strings, &mut local_intern);
         offsets.push((t_off, n_off));
     }
 
@@ -1629,12 +1866,16 @@ pub fn write_serialized_file(
 
     let mut ref_schemas: Vec<(RefTypeKey, FieldSchema)> = Vec::new();
     let mut doc_schemas: Vec<FieldSchema> = Vec::with_capacity(docs.len());
-    for body in &normalized_bodies {
-        let mut schema = infer_schema("Base", body, &mut ref_schemas);
+    for (doc, body) in docs.iter().zip(normalized_bodies.iter()) {
+        let mut schema = infer_schema(doc.class_id, "Base", body, &mut ref_schemas);
         if !matches!(schema, FieldSchema::Map(ref f) if !f.is_empty()) {
             schema = FieldSchema::Map(vec![("m_Name".to_string(), FieldSchema::String)]);
         }
+        normalize_schema_for_wire(&mut schema);
         doc_schemas.push(schema);
+    }
+    for (_, schema) in &mut ref_schemas {
+        normalize_schema_for_wire(schema);
     }
 
     // Deduplicate identical (class_id, type_name, schema) entries to keep metadata compact.
@@ -2287,6 +2528,141 @@ mod tests {
         assert_eq!(
             decoded[1].body.get("m_IndexBuffer").and_then(Value::as_str),
             Some("000001000200")
+        );
+    }
+
+    #[test]
+    fn write_serialized_file_encodes_numeric_curves_and_typelessdata_compactly_with_exact_string_preservation()
+     {
+        // AnimationClip with 100 keyframes (mix of integer "0", float "0.33333334", scientific
+        // notation "1.25e-5", and long fixed decimal) + MonoBehaviour with leading-zero strings
+        // ("00", "01", "-0") and mixed string array ["0", "0.5"] that must round-trip verbatim.
+        let mut keys = Vec::new();
+        for i in 0..100 {
+            let t = if i == 0 {
+                "0".to_string()
+            } else {
+                format!("{}", i as f32 / 30.0)
+            };
+            let v = if i == 0 {
+                "0.00000000000000027755576".to_string()
+            } else {
+                format!("{}", (i as f32 * 0.125).sin())
+            };
+            keys.push(Value::Map(Map::from(vec![
+                ("time".into(), Value::Scalar(t)),
+                (
+                    "value".into(),
+                    Value::Map(Map::from(vec![
+                        ("x".into(), Value::Scalar(v.clone())),
+                        ("y".into(), Value::Scalar("0".into())),
+                        ("z".into(), Value::Scalar("1.25e-5".into())),
+                        ("w".into(), Value::Scalar("1".into())),
+                    ])),
+                ),
+                ("weightedMode".into(), Value::Scalar("0".into())),
+            ])));
+        }
+        let clip_doc = unbound_yaml::Document {
+            class_id: 74,
+            file_id: 7400000,
+            stripped: false,
+            type_name: "AnimationClip".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("007".into())),
+                (
+                    "m_RotationCurves".into(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![
+                        ("path".into(), Value::Scalar("0".into())),
+                        (
+                            "curve".into(),
+                            Value::Map(Map::from(vec![("m_Curve".into(), Value::Seq(keys))])),
+                        ),
+                    ]))]),
+                ),
+            ])),
+        };
+        let mb_doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 11400000,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Config".into())),
+                ("code".into(), Value::Scalar("0012".into())),
+                ("negZero".into(), Value::Scalar("-0".into())),
+                (
+                    "labels".into(),
+                    Value::Seq(vec![Value::Scalar("0".into()), Value::Scalar("0.5".into())]),
+                ),
+                (
+                    "_typelessdata".into(),
+                    Value::Scalar("deadbeef01020304".into()),
+                ),
+            ])),
+        };
+
+        let written = write_serialized_file("6000.0.71f1", 13, &[clip_doc, mb_doc], &[])
+            .expect("write_serialized_file");
+        // Compact binary encoding: 100 keyframes * (6 * 4B) = ~2.4 KB vs >10 KB as ASCII strings.
+        assert!(
+            written.bytes.len() < 4_500,
+            "expected compact binary SerializedFile (<4.5 KB), got {} bytes",
+            written.bytes.len()
+        );
+
+        let sf = SerializedFile::parse(&written.bytes).expect("parse written");
+        let clip_nodes = &sf.types[0].1;
+        assert!(
+            clip_nodes
+                .iter()
+                .any(|n| n.name == "time" && n.type_name == "float"),
+            "expected binary float TypeNode for AnimationClip keyframe time"
+        );
+        assert!(
+            clip_nodes
+                .iter()
+                .any(|n| n.name == "weightedMode" && n.type_name == "SInt32"),
+            "expected binary SInt32 TypeNode for AnimationClip weightedMode"
+        );
+
+        let decoded = documents_with(&written.bytes, |ext| ext.path.clone()).expect("decode");
+        assert_eq!(
+            decoded[0].body.get("m_Name").and_then(Value::as_str),
+            Some("007")
+        );
+        assert_eq!(
+            decoded[0]
+                .body
+                .get("m_RotationCurves")
+                .and_then(Value::as_seq)
+                .and_then(|s| s.first())
+                .and_then(|c| c.get("path"))
+                .and_then(Value::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            decoded[1].body.get("code").and_then(Value::as_str),
+            Some("0012")
+        );
+        assert_eq!(
+            decoded[1].body.get("negZero").and_then(Value::as_str),
+            Some("-0")
+        );
+        let labels = decoded[1]
+            .body
+            .get("labels")
+            .and_then(Value::as_seq)
+            .expect("labels seq");
+        assert_eq!(
+            labels[0].as_str(),
+            Some("0"),
+            "MonoBehaviour string array element '0' must not widen to '0.0'"
+        );
+        assert_eq!(labels[1].as_str(), Some("0.5"));
+        assert_eq!(
+            decoded[1].body.get("_typelessdata").and_then(Value::as_str),
+            Some("deadbeef01020304")
         );
     }
 }
