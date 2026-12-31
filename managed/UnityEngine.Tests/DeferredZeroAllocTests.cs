@@ -838,5 +838,198 @@ namespace UnityEngine.Tests
             Assert.False(refs.Light.IsAlive, "Light retained by deferred scratch pool");
             Assert.False(refs.Cam.IsAlive, "Camera retained by deferred scratch pool");
         }
+
+        static float Upper3x3Det(in Matrix4x4 m) =>
+            m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+            - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+            + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20);
+
+        static List<(ulong Material, int Pass, Matrix4x4 Model, byte Flags, bool CullOffOverride)>
+            ReadDeferredDrawOps(ReadOnlySpan<byte> buf)
+        {
+            var draws = new List<(ulong, int, Matrix4x4, byte, bool)>();
+            bool cullOff = false;
+            int pos = 0;
+            while (pos < buf.Length)
+            {
+                byte op = buf[pos++];
+                switch (op)
+                {
+                    case 1: pos += 16; break; // BeginFrameOp
+                    case 2: break; // EndFrameOp
+                    case 3: pos += 24; break; // SetTargetOp
+                    case 4: pos += 25; break; // ClearOp
+                    case 5: pos += 16; break; // ViewportOp
+                    case 6: // CameraOp
+                    {
+                        uint flags = BitConverter.ToUInt32(buf.Slice(pos + 128, 4));
+                        pos += 132 + ((flags & 512) != 0 ? 8 : 0);
+                        break;
+                    }
+                    case 7: pos = SkipProp(buf, pos); break; // GlobalOp
+                    case 8: pos += 5; break; // KeywordOp
+                    case 9: // DrawOp
+                    {
+                        ulong mat = BitConverter.ToUInt64(buf.Slice(pos + 12, 8));
+                        int pass = BitConverter.ToInt32(buf.Slice(pos + 20, 4));
+                        var m = new Matrix4x4();
+                        int mPos = pos + 24;
+                        for (int i = 0; i < 16; i++)
+                            m[i] = BitConverter.ToSingle(buf.Slice(mPos + i * 4, 4));
+                        pos += 24 + 64 + 16 + 8;
+                        byte flags = buf[pos++];
+                        pos += 16;
+                        if ((flags & 128) != 0)
+                        {
+                            pos += 4;
+                        }
+                        else if ((flags & 32) == 0)
+                        {
+                            uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                            pos += 4;
+                            for (uint i = 0; i < n; i++) pos = SkipProp(buf, pos);
+                        }
+                        draws.Add((mat, pass, m, flags, cullOff));
+                        break;
+                    }
+                    case 10: pos += 56; break; // CopyTextureOp
+                    case 15: pos += 4; break; // RenderPipelineOp
+                    case 16: // PassTagsOp
+                    {
+                        uint n = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                        pos += 4 + (int)n * 4;
+                        break;
+                    }
+                    case 17: pos += 8; break; // DepthBiasOp
+                    case 18: // StateOverrideOp
+                    {
+                        byte has = buf[pos++];
+                        if (has != 0)
+                        {
+                            uint mask = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                            byte cull = buf[pos + 11];
+                            cullOff = (mask & 16u) != 0 && cull == (byte)CullMode.Off;
+                            pos += 35;
+                        }
+                        else
+                        {
+                            cullOff = false;
+                        }
+                        break;
+                    }
+                    case 19: pos += 1; break; // ColorSpaceOp
+                    case 20: pos += 1; break; // AnisotropyOp
+                    case 21: // SetTargetsOp
+                    {
+                        uint count = BitConverter.ToUInt32(buf.Slice(pos, 4));
+                        pos += 4 + (int)count * 8 + 16;
+                        break;
+                    }
+                    case 29: pos += 16; break; // CopyDepthOp
+                    case 33: pos += 16; break; // ResolveTextureOp
+                    case 35: pos += 8; break; // ScreenStandInOp
+                    case 38: pos += 16; break; // ResolveFramebufferOp
+                    case 39: pos += 4; break; // MipmapLimitOp
+                    case 40: pos += 10; break; // ShadowSamplingModeOp
+                    case 41: pos += 4; break; // DefaultRenderingLayerOp
+                    case 44: // DefineStringOp
+                    {
+                        uint len = BitConverter.ToUInt32(buf.Slice(pos + 4, 4));
+                        pos += 8 + (int)len;
+                        break;
+                    }
+                    default:
+                        throw new InvalidOperationException($"Unhandled GfxStream opcode {op} at offset {pos - 1}");
+                }
+            }
+            return draws;
+        }
+
+        static int SkipProp(ReadOnlySpan<byte> buf, int pos)
+        {
+            pos += 4;
+            byte kind = buf[pos++];
+            return kind switch
+            {
+                0 => pos + 4,
+                1 => pos + 16,
+                2 => pos + 8 + 16,
+                3 => pos + 4,
+                4 => pos + 64,
+                5 => pos + 8,
+                6 => pos + 8 + (int)BitConverter.ToUInt32(buf.Slice(pos + 4, 4)) * 4,
+                7 => pos + 12,
+                8 => pos + 12 + (int)BitConverter.ToUInt32(buf.Slice(pos + 8, 4)) * 4,
+                9 => pos + 4,
+                _ => throw new InvalidOperationException($"Unknown prop kind {kind}"),
+            };
+        }
+
+        [Fact]
+        public void DeferredFullscreenQuads_UseRawWindingAndDisableCullingForReflections_WhenCameraLooksAwayFromOrigin()
+        {
+            using var scope = new DeferredTestScope();
+            var rt = scope.Own(new RenderTexture(32, 32, 24, RenderTextureFormat.ARGBHalf));
+            rt.Create();
+
+            // Place the camera off-origin looking away from (0,0,0) so det(upper3x3((P * V)^-1)) < 0.
+            var camGo = scope.Own(new GameObject("AwayOriginDeferredCam"));
+            camGo.transform.position = new Vector3(-15.4f, 2.5f, 10.0f);
+            camGo.transform.rotation = Quaternion.Euler(33f, 225f, 0f);
+            var cam = camGo.AddComponent<Camera>();
+            cam.renderingPath = RenderingPath.DeferredShading;
+            cam.allowHDR = true;
+            cam.depthTextureMode = DepthTextureMode.MotionVectors;
+            cam.targetTexture = rt;
+
+            var dirGo = scope.Own(new GameObject("AwayOriginDirLight"));
+            dirGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+            var dirLight = dirGo.AddComponent<Light>();
+            dirLight.type = LightType.Directional;
+            dirLight.shadows = LightShadows.None;
+
+            var cube = scope.Own(new Cubemap(8, TextureFormat.RGBA32, false));
+            cube.Apply(false, false);
+            var probeGo = scope.Own(new GameObject("AwayOriginProbe"));
+            probeGo.transform.position = camGo.transform.position;
+            var probe = probeGo.AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Custom;
+            probe.customBakedTexture = cube;
+            probe.size = new Vector3(40f, 40f, 40f);
+
+            var invVp = (GL.GetGPUProjectionMatrix(cam.projectionMatrix, true) * cam.worldToCameraMatrix).inverseDoublePrecision;
+            Assert.True(Upper3x3Det(invVp) < 0f, $"Test setup must produce det(upper3x3((P*V)^-1)) < 0, got {Upper3x3Det(invVp)}");
+
+            Time.s_FrameCount++;
+            ReflectionProbe.BeginFrame();
+            cam.Render();
+            GfxStream.Flush();
+
+            ReflectionProbe.BeginFrame();
+            int start = GfxStream.RecordedLength;
+            cam.Render();
+            byte[] stream = GfxStream.CopyForTests(start);
+            GfxStream.Flush();
+
+            var draws = ReadDeferredDrawOps(stream);
+            int negDetQuads = 0;
+            int reflCullOffDraws = 0;
+            foreach (var d in draws)
+            {
+                if (Upper3x3Det(d.Model) < -1e-4f)
+                {
+                    negDetQuads++;
+                    Assert.True((d.Flags & 2) != 0,
+                        $"Clip-space fullscreen quad with negative upper-3x3 determinant (pass={d.Pass}) must set rawWinding flag");
+                    if (d.CullOffOverride)
+                        reflCullOffDraws++;
+                }
+            }
+
+            // At least reflection Pass 0 (probe), reflection Pass 1 (add), directional light View quad,
+            // and camera MotionVectors quad all use (P * V)^-1 with negative upper-3x3 determinant.
+            Assert.True(negDetQuads >= 3, $"Expected >=3 negative-determinant fullscreen quad draws, got {negDetQuads}");
+            Assert.True(reflCullOffDraws >= 2, $"Expected reflection Pass 0 and Pass 1 to disable culling, got {reflCullOffDraws}");
+        }
     }
 }

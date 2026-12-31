@@ -660,7 +660,7 @@ namespace Unbound.Runtime
             {
                 s_CollectorProperties.SetTexture(s_ShadowMapTextureId, shadowMap);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
-                GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, typedProperties: s_CollectorProperties);
+                GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, rawWinding: true, typedProperties: s_CollectorProperties);
             }
             finally
             {

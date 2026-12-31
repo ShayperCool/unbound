@@ -292,6 +292,12 @@ namespace Unbound.Runtime
                 GfxStream.GlobalTexture(s_CameraDepthTextureId, sampledHandle);
 
                 // The lights and reflections draw as quads over the view (Unity's global).
+                // `quadModel = (P * V)^-1` is projective: its upper-3x3 determinant flips sign
+                // whenever the camera looks away from the world origin, which would wrongly flag
+                // the clip-space fullscreen quad as a mirrored transform and backface-cull it
+                // unless `rawWinding: true` is passed (and `CullMode.Off` is set for reflections,
+                // whose built-in passes default to `Cull Back` and may also render under
+                // cubemap-face `invert_culling`).
                 GfxStream.GlobalFloat(s_LightAsQuad, 1f);
                 var quad = MotionQuad(context);
                 ulong quadMesh = quad.Sync();
@@ -313,7 +319,18 @@ namespace Unbound.Runtime
                 GfxStream.SetTarget(reflectionsHandle, GfxStream.NoTexture);
                 GfxStream.Viewport(viewport);
                 GfxStream.Clear(GfxStream.ClearColor, Color.clear);
-                if (reflectionsShading != null) DrawReflections(reflectionsShading, quadMesh, quadModel, scratch);
+                if (reflectionsShading != null)
+                {
+                    GfxStream.CullOverride(CullMode.Off);
+                    try
+                    {
+                        DrawReflections(reflectionsShading, quadMesh, quadModel, scratch);
+                    }
+                    finally
+                    {
+                        GfxStream.CullOverride(null);
+                    }
+                }
                 SetupCamera(lightHandle, viewport, CameraClearFlags.Nothing, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
                 GfxStream.SetTarget(lightHandle, GfxStream.NoTexture);
                 GfxStream.Viewport(viewport);
@@ -321,8 +338,16 @@ namespace Unbound.Runtime
                 if (reflectionsShading != null)
                 {
                     var add = hdr ? BlendCopy(ref s_ReflectionsAddHdr, reflectionsShading, src, dst) : BlendCopy(ref s_ReflectionsAddLdr, reflectionsShading, src, dst);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                    GfxStream.Draw(quadMesh, 0, add.Sync(), 1, quadModel, Color.white);
+                    GfxStream.CullOverride(CullMode.Off);
+                    try
+                    {
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
+                        GfxStream.Draw(quadMesh, 0, add.Sync(), 1, quadModel, Color.white, rawWinding: true);
+                    }
+                    finally
+                    {
+                        GfxStream.CullOverride(null);
+                    }
                 }
                 RunEvent(camera, CameraEvent.AfterReflections, light);
 
@@ -393,7 +418,7 @@ namespace Unbound.Runtime
                         {
                             GfxStream.StateOverride(s_LightStencil);
                             Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
-                            GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, extraProperties: properties);
+                            GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, rawWinding: true, extraProperties: properties);
                         }
                         else
                         {
@@ -525,7 +550,7 @@ namespace Unbound.Runtime
             {
                 // GfxStream.Draw resolves and serializes typedProperties immediately into the command
                 // stream before returning, so clearing and reusing reflectionProperties next draw is safe.
-                GfxStream.Draw(mesh, 0, material, 0, model, Color.white, typedProperties: reflectionProperties);
+                GfxStream.Draw(mesh, 0, material, 0, model, Color.white, rawWinding: true, typedProperties: reflectionProperties);
             }
             finally
             {

@@ -5104,3 +5104,284 @@ Shader "Test/GammaDiffuseAndSH" {
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn deferred_fullscreen_quad_raw_winding_not_culled_when_camera_looks_away_from_origin() {
+    // Mirrors `Hidden/Internal-DeferredReflections` Pass 0/1: default `Cull Back`, clip-space quad
+    // drawn with `model = (P * V)^-1` so `UnityObjectToClipPos(v) = P * V * model * v = v`.
+    // When the camera sits off-origin looking away from (0,0,0), `det(upper3x3((P * V)^-1)) < 0`.
+    // Without `raw_winding: true`, the executor treats the negative upper-3x3 determinant as a
+    // mirrored transform and flips front-face winding, backface-culling 100% of the quad.
+    let shader_src = r#"Shader "UnboundTest/DeferredQuadCullBack" {
+    SubShader {
+        Pass {
+            ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4x4 unity_ObjectToWorld;
+            float4x4 unity_MatrixVP;
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = mul(unity_MatrixVP, mul(unity_ObjectToWorld, float4(v.vertex.xyz, 1.0)));
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return float4(0.2, 0.6, 1.0, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "deferred_quad_raw_winding",
+        &[("DeferredQuadCullBack.shader", shader_src)],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    // Clip-space quad matching FrameBuilder.MotionQuad (`s_QuadPositions` + `s_QuadTriangles`),
+    // front-facing in CW (Unity's default front face under Y-flipped clip space).
+    use crate::protocol::{SubMeshPacket, Vector3};
+    let quad = owned::Mesh {
+        positions: vec![
+            Vector3 {
+                x: -1.0,
+                y: -1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: -1.0,
+                y: 1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: 1.0,
+                y: 1.0,
+                z: 0.5,
+            },
+            Vector3 {
+                x: 1.0,
+                y: -1.0,
+                z: 0.5,
+            },
+        ],
+        normals: vec![],
+        tangents: vec![],
+        colors: vec![],
+        uv: Default::default(),
+        indices: vec![0, 1, 2, 2, 3, 0],
+        submeshes: vec![SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            base_vertex: 0,
+            topology: 0,
+        }],
+        ..Default::default()
+    };
+    renderer.apply(Upload::UploadMesh(1, quad));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 32,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        1,
+        owned::Material {
+            shader: "UnboundTest/DeferredQuadCullBack".into(),
+            ..Default::default()
+        },
+    ));
+
+    // Off-origin camera looking away from world origin (0,0,0): eye = (-15, 3, 10), target = (-25, -3, 0).
+    let normalize = |v: [f64; 3]| -> [f64; 3] {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let eye = [-15.0_f64, 3.0, 10.0];
+    let target = [-25.0_f64, -3.0, 0.0];
+    let f = normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+    // Unity world space is left-handed (+X right = cross(+Y, +Z_fwd)), while Camera.worldToCameraMatrix
+    // maps into right-handed camera space (-Z forward), so det(view) = -1.
+    let s = normalize(cross([0.0, 1.0, 0.0], f));
+    let u = cross(f, s);
+    // Column-major Unity worldToCameraMatrix.
+    let view_d: [f64; 16] = [
+        s[0],
+        u[0],
+        -f[0],
+        0.0,
+        s[1],
+        u[1],
+        -f[1],
+        0.0,
+        s[2],
+        u[2],
+        -f[2],
+        0.0,
+        -dot(s, eye),
+        -dot(u, eye),
+        dot(f, eye),
+        1.0,
+    ];
+    let near = 0.1_f64;
+    let far = 100.0_f64;
+    let fy = 1.0 / (60.0_f64.to_radians() * 0.5).tan();
+    // Unity camera projection matrix (unflipped Y; the renderer applies target Y convention).
+    let proj_d: [f64; 16] = [
+        fy,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        fy,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -(far + near) / (far - near),
+        -1.0,
+        0.0,
+        0.0,
+        -(2.0 * far * near) / (far - near),
+        0.0,
+    ];
+    // Column-major 4x4 multiply: vp = proj * view.
+    let mut vp = [0.0_f64; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            vp[c * 4 + r] = (0..4).map(|k| proj_d[k * 4 + r] * view_d[c * 4 + k]).sum();
+        }
+    }
+    // Gauss-Jordan 4x4 inverse of column-major `vp`.
+    let mut a = [[0.0_f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = vp[c * 4 + r];
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for i in 0..4 {
+        let mut pivot = i;
+        for r in (i + 1)..4 {
+            if a[r][i].abs() > a[pivot][i].abs() {
+                pivot = r;
+            }
+        }
+        a.swap(i, pivot);
+        let div = a[i][i];
+        for c in 0..8 {
+            a[i][c] /= div;
+        }
+        for r in 0..4 {
+            if r != i {
+                let factor = a[r][i];
+                for c in 0..8 {
+                    a[r][c] -= factor * a[i][c];
+                }
+            }
+        }
+    }
+    let mut m = [0.0_f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            m[c * 4 + r] = a[r][4 + c] as f32;
+        }
+    }
+    let view: [f32; 16] = view_d.map(|v| v as f32);
+    let proj: [f32; 16] = proj_d.map(|v| v as f32);
+    let det3 = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2])
+        + m[8] * (m[1] * m[6] - m[5] * m[2]);
+    assert!(
+        det3 < -1e-4,
+        "test camera looking away from origin must yield det(upper3x3((P*V)^-1)) < 0, got {det3}"
+    );
+
+    let draw_with = |renderer: &mut UnityRenderer, raw_winding: bool| -> [u8; 4] {
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 32,
+                    screen_height: 32,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view,
+                    projection: proj,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material: 1,
+                    pass: 0,
+                    model: m,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        let px = renderer
+            .read_texture(30, 0, 0, [0, 0, 32, 32], TextureReadOptions::default())
+            .expect("read deferred quad target");
+        let center = (16 * 32 + 16) * 4;
+        [px[center], px[center + 1], px[center + 2], px[center + 3]]
+    };
+
+    let fixed_px = draw_with(&mut renderer, true);
+    let culled_px = draw_with(&mut renderer, false);
+    assert!(
+        (fixed_px[0] as i32 - 51).abs() <= 2
+            && (fixed_px[1] as i32 - 153).abs() <= 2
+            && (fixed_px[2] as i32 - 255).abs() <= 2,
+        "raw_winding=true must draw the clip-space quad ~(51,153,255), got {fixed_px:?}"
+    );
+    assert_eq!(
+        culled_px,
+        [0, 0, 0, 255],
+        "control: raw_winding=false on det3<0 inverse-VP quad must reproduce backface culling"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
