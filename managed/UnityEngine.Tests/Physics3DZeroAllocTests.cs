@@ -1070,7 +1070,7 @@ namespace UnityEngine.Tests
             {
                 if (subscribeContactEvent) Physics.ContactEvent -= handler;
                 SceneManager.SetActiveScene(prevActive);
-                if (localScene.IsValid()) SceneManager.UnloadSceneAsync(localScene);
+                SceneOperations.UnloadIfLoaded(localScene);
             }
         }
 
@@ -1266,7 +1266,7 @@ namespace UnityEngine.Tests
             finally
             {
                 SceneManager.SetActiveScene(prevActive);
-                if (localScene.IsValid()) SceneManager.UnloadSceneAsync(localScene);
+                SceneOperations.UnloadIfLoaded(localScene);
             }
         }
     }

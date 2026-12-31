@@ -29,7 +29,7 @@ namespace UnityEngine.Tests
                 if (m_Objects[i] != null) Object.DestroyImmediate(m_Objects[i]);
             m_Objects.Clear();
             for (int i = m_Scenes.Count - 1; i >= 0; i--)
-                if (m_Scenes[i].IsValid()) SceneManager.UnloadSceneAsync(m_Scenes[i]);
+                SceneOperations.UnloadIfLoaded(m_Scenes[i]);
             m_Scenes.Clear();
             PhysicsWorld.Flush();
             Physics.simulationMode = m_SavedSimMode;

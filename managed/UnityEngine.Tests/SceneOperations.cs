@@ -19,5 +19,14 @@ namespace UnityEngine.Tests
 
         /// <summary>Unloads <paramref name="scene"/> and waits for the unload.</summary>
         internal static void Unload(Scene scene) => Complete(SceneManager.UnloadSceneAsync(scene));
+
+        /// <summary>Unloads <paramref name="scene"/> if it is valid and loaded, waiting for the
+        /// async teardown to complete so local physics worlds are destroyed before the next test.</summary>
+        internal static void UnloadIfLoaded(Scene scene)
+        {
+            if (!scene.IsValid() || !scene.isLoaded) return;
+            var op = SceneManager.UnloadSceneAsync(scene);
+            if (op != null) Complete(op);
+        }
     }
 }

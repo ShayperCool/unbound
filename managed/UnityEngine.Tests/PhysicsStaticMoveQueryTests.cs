@@ -30,7 +30,7 @@ namespace UnityEngine.Tests
             if (m_Active.isLoaded && SceneManager.GetActiveScene() != m_Active) SceneManager.SetActiveScene(m_Active);
             foreach (var go in m_Made)
                 if (go != null) Object.DestroyImmediate(go);
-            if (m_Scene.isLoaded) SceneManager.UnloadSceneAsync(m_Scene);
+            SceneOperations.UnloadIfLoaded(m_Scene);
             Physics.simulationMode = m_Mode;
             Physics.autoSyncTransforms = m_AutoSync;
         }

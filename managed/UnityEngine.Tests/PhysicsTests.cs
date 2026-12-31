@@ -232,7 +232,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(localScene);
+                SceneOperations.UnloadIfLoaded(localScene);
             }
         }
 

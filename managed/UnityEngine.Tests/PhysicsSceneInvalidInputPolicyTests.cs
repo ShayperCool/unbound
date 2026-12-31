@@ -36,7 +36,7 @@ namespace UnityEngine.Tests
             try
             {
                 foreach (var scene in m_Scenes)
-                    if (scene.isLoaded) SceneManager.UnloadSceneAsync(scene);
+                    SceneOperations.UnloadIfLoaded(scene);
             }
             finally
             {

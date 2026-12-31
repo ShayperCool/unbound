@@ -59,7 +59,7 @@ namespace UnityEngine.Tests
             foreach (var go in m_Made)
                 if (go != null) Object.DestroyImmediate(go);
             foreach (var scene in m_Scenes)
-                if (scene.isLoaded) SceneManager.UnloadSceneAsync(scene);
+                SceneOperations.UnloadIfLoaded(scene);
             Physics.queriesHitTriggers = m_HitTriggers;
             Physics.autoSyncTransforms = m_AutoSync;
             Physics.simulationMode = m_Mode;

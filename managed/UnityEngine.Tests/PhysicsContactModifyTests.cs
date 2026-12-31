@@ -71,7 +71,7 @@ namespace UnityEngine.Tests
             foreach (var go in m_Made)
                 if (go != null) Object.DestroyImmediate(go);
             foreach (var scene in m_Scenes)
-                if (scene.isLoaded) SceneManager.UnloadSceneAsync(scene);
+                SceneOperations.UnloadIfLoaded(scene);
             Physics.gravity = m_Gravity;
             Physics.simulationMode = m_Mode;
         }

@@ -298,7 +298,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                SceneManager.UnloadSceneAsync(localScene);
+                SceneOperations.UnloadIfLoaded(localScene);
             }
         }
 

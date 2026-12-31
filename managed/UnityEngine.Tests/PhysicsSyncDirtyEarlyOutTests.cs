@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -10,6 +11,7 @@ namespace UnityEngine.Tests
     /// verifies unchanged scenes skip per-body/per-collider iteration and FFI work, while parent
     /// moves, child moves, rigidbody teleports, reparenting, enable/disable, SetActive, and layer
     /// changes still force a full sync.</summary>
+    [Collection("Physics")]
     public sealed class PhysicsSyncDirtyEarlyOutTests : IDisposable
     {
         const float Dt = 0.02f;
@@ -24,6 +26,9 @@ namespace UnityEngine.Tests
 
         public PhysicsSyncDirtyEarlyOutTests()
         {
+            // Drain any pending async scene unloads from prior tests so leaked local physics
+            // worlds (e.g. with TerrainColliders) do not force full syncs during early-out checks.
+            for (int pass = 0; pass < 16; pass++) SceneManagerInternal.ProcessPending();
             m_AutoSync3D = Physics.autoSyncTransforms;
             m_Mode3D = Physics.simulationMode;
             m_AutoSync2D = Physics2D.autoSyncTransforms;
