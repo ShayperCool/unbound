@@ -1364,6 +1364,11 @@ impl super::Device {
     pub fn owned_context(&self) -> OwnedAdapterContext {
         OwnedAdapterContext(Arc::clone(&self.shared))
     }
+
+    /// Unbound: invalidates GL shadow state mutated by direct-present (`present_texture_raw`).
+    pub fn on_present(&self) {
+        self.shared.on_present();
+    }
 }
 
 #[derive(Debug)]

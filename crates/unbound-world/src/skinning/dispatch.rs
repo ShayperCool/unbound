@@ -752,16 +752,34 @@ pub unsafe fn recalculate_normals_submesh(
     if out_normals.is_null() {
         return false;
     }
-    let normals = unsafe { std::slice::from_raw_parts_mut(out_normals, vcount) };
-    if (flags & RECALC_NORMALS_FLAG_CLEAR) != 0 {
-        normals.fill([0.0, 0.0, 0.0]);
-    }
-
     let icount = index_count as usize;
     if icount >= 3 {
         if positions.is_null() || indices.is_null() {
             return false;
         }
+        // Reject aliasing/overlapping `positions` and `out_normals` buffers before forming
+        // `&[[f32; 3]]` and `&mut [[f32; 3]]` slices.
+        let Some(byte_len) = vcount.checked_mul(std::mem::size_of::<[f32; 3]>()) else {
+            return false;
+        };
+        let p_start = positions as usize;
+        let n_start = out_normals as usize;
+        let Some(p_end) = p_start.checked_add(byte_len) else {
+            return false;
+        };
+        let Some(n_end) = n_start.checked_add(byte_len) else {
+            return false;
+        };
+        if p_start < n_end && n_start < p_end {
+            return false;
+        }
+    }
+    let normals = unsafe { std::slice::from_raw_parts_mut(out_normals, vcount) };
+    if (flags & RECALC_NORMALS_FLAG_CLEAR) != 0 {
+        normals.fill([0.0, 0.0, 0.0]);
+    }
+
+    if icount >= 3 {
         let verts = unsafe { std::slice::from_raw_parts(positions, vcount) };
         let idxs = unsafe { std::slice::from_raw_parts(indices, icount) };
         let base = base_vertex as i64;

@@ -1036,7 +1036,11 @@ namespace Unbound.Runtime
                 return false;
             if (vertexCount <= 0)
                 return true;
-            if (positions == null || outNormals == null || positions.Length < vertexCount || outNormals.Length < vertexCount)
+            if (positions == null
+                || outNormals == null
+                || ReferenceEquals(positions, outNormals)
+                || positions.Length < vertexCount
+                || outNormals.Length < vertexCount)
                 return false;
             uint flags = (clear ? RecalcNormalsFlagClear : 0u)
                 | (normalize ? RecalcNormalsFlagNormalize : 0u)

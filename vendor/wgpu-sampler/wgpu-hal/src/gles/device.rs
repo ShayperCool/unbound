@@ -1567,10 +1567,10 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
-        if buffer.drop_guard.is_none() {
-            if let Some(raw) = buffer.raw {
+        if let Some(raw) = buffer.raw {
+            self.shared.on_delete_buffer(raw);
+            if buffer.drop_guard.is_none() {
                 let gl = &self.shared.context.lock();
-                self.shared.on_delete_buffer(raw);
                 unsafe { gl.delete_buffer(raw) };
             }
         }
@@ -1931,6 +1931,9 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_texture(&self, texture: super::Texture) {
+        if let super::TextureInner::Texture { raw, .. } = texture.inner {
+            self.shared.on_delete_texture(raw);
+        }
         if texture.drop_guard.is_none() {
             let gl = &self.shared.context.lock();
             match texture.inner {
@@ -1939,7 +1942,6 @@ impl crate::Device for super::Device {
                 }
                 super::TextureInner::DefaultRenderbuffer => {}
                 super::TextureInner::Texture { raw, .. } => {
-                    self.shared.on_delete_texture(raw);
                     unsafe { gl.delete_texture(raw) };
                 }
                 #[cfg(webgl)]

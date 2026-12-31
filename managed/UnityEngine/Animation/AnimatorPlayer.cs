@@ -522,7 +522,7 @@ namespace Unbound.Runtime
                 // Bindings added since (a playable output's clip, an object rebound), or culled
                 // frames that skipped pose sampling, rebuild poses at the current state times.
                 bool sized = !m_PosesSkippedWhileCulled && Bindings.FloatCount == m_PosedFloats && Bindings.ObjectCount == m_PosedObjects;
-                WritePose(sized ? Layers.Length : BuildLayerPoses());
+                WritePose(sized ? Layers.Length : BuildLayerPosesWithRootClear());
             }
             finally
             {
@@ -1344,6 +1344,13 @@ namespace Unbound.Runtime
             && !Bindings.HasNonTransformOrHuman
             && RootDuringCull() == null;
 
+        int BuildLayerPosesWithRootClear()
+        {
+            int n = BuildLayerPoses();
+            ClearLayerRootWeights(n);
+            return n;
+        }
+
         void Evaluate()
         {
             // A later evaluation replaces a deferred write (an explicit update between the leaves).
@@ -1359,7 +1366,7 @@ namespace Unbound.Runtime
             {
                 if (skippedPose)
                 {
-                    count = BuildLayerPoses();
+                    count = BuildLayerPosesWithRootClear();
                     skippedPose = false;
                 }
                 m_DeferredPose ??= new Unbound.Runtime.Playables.AnimStream();
@@ -1384,7 +1391,7 @@ namespace Unbound.Runtime
             if (skippedPose)
             {
                 if (!SkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
-                    WritePose(BuildLayerPoses(), SkipWrites);
+                    WritePose(BuildLayerPosesWithRootClear(), SkipWrites);
                 return;
             }
             WritePose(count, SkipWrites);
@@ -1418,7 +1425,7 @@ namespace Unbound.Runtime
                 {
                     if (!m_PendingSkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
                     {
-                        m_PendingCount = BuildLayerPoses();
+                        m_PendingCount = BuildLayerPosesWithRootClear();
                         m_PendingSkippedPose = false;
                     }
                     else
@@ -1454,7 +1461,7 @@ namespace Unbound.Runtime
                 if (skippedPose)
                 {
                     if (!m_PendingSkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
-                        WritePose(BuildLayerPoses(), m_PendingSkipWrites);
+                        WritePose(BuildLayerPosesWithRootClear(), m_PendingSkipWrites);
                     return;
                 }
                 if (!composed)

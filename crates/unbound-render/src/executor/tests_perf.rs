@@ -1657,7 +1657,8 @@ fn hotpath_cache_invalidation_visual_parity_exhaustive() {
         "red base texture: {px_base:?}"
     );
 
-    // 1. UpdateMaterial (same shader): must invalidate precompile_warm & srp_cache immediately.
+    // 1. UpdateMaterial (same shader, uniform-only): must apply the new color immediately while
+    // keeping structural caches intact.
     renderer.apply(Upload::UpdateMaterial(
         mat_birp,
         make_birp_mat([0.2, 1.0, 1.0, 1.0], tex_main),
@@ -2916,12 +2917,34 @@ Shader "Test/UniformOnlySrp" {
     let px_red = run_draw(&mut renderer);
     assert_eq!(px_red, [255, 0, 0, 255], "initial red draw");
 
-    // Frame 2: uniform-only _Color update to blue MUST hit srp_cache (0 misses, 0 bg_creates)
-    // AND render blue immediately.
+    // Verify `srp_cache` does not hold extra `Arc<ResolvedMaterial>` clones so `Arc::make_mut`
+    // mutates in place with zero deep clones on subsequent uniform-only updates.
+    let resolved_ptr_before = {
+        let mat = renderer.resources.materials.get(&MAT).expect("material");
+        assert!(!mat.srp_cache.is_empty(), "frame 1 must populate srp_cache");
+        assert_eq!(
+            Arc::strong_count(&mat.resolved),
+            1,
+            "srp_cache must not bump ResolvedMaterial Arc strong_count"
+        );
+        Arc::as_ptr(&mat.resolved)
+    };
+
+    // Frame 2: uniform-only _Color update to blue MUST hit srp_cache (0 misses, 0 bg_creates),
+    // mutate `mat.resolved` in place without cloning, AND render blue immediately.
     renderer.apply(Upload::UpdateMaterial(
         MAT,
         make_mat([0.0, 0.0, 1.0, 1.0], TEX_WHITE, 15.0),
     ));
+    {
+        let mat = renderer.resources.materials.get(&MAT).expect("material");
+        assert_eq!(
+            Arc::as_ptr(&mat.resolved),
+            resolved_ptr_before,
+            "uniform-only UpdateMaterial must mutate ResolvedMaterial in place without deep-cloning"
+        );
+        assert_eq!(Arc::strong_count(&mat.resolved), 1);
+    }
     let px_blue = run_draw(&mut renderer);
     assert_eq!(
         px_blue,

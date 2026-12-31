@@ -720,6 +720,19 @@ impl GlStateCache {
         self.color_masks = [None; crate::MAX_COLOR_ATTACHMENTS];
         self.draw_fbo_bound = None;
         self.read_fbo_dirty = true;
+        #[cfg(webgl)]
+        {
+            self.viewport = None;
+            self.program = None;
+            self.active_texture_unit = None;
+            self.bound_textures[0] = None;
+            self.bound_samplers[0] = None;
+            self.depth_test = None;
+            self.stencil_test = None;
+            self.blend_enabled = [None; crate::MAX_COLOR_ATTACHMENTS];
+            self.cull_face_enabled = None;
+            self.draw_fbo_draw_buffers_count = None;
+        }
     }
 }
 
@@ -734,6 +747,11 @@ impl AdapterShared {
 
     pub(super) fn on_bind_texture(&self) {
         self.gl_state_cache.lock().invalidate_active_texture();
+    }
+
+    #[cfg(webgl)]
+    pub(super) fn on_bind_read_framebuffer(&self) {
+        self.gl_state_cache.lock().read_fbo_dirty = true;
     }
 
     pub(super) fn on_delete_texture(&self, raw: glow::Texture) {
@@ -844,10 +862,15 @@ impl VertexAttribCache {
         self.bound_array_buffer = None;
     }
 
-    pub(super) fn invalidate_attrib_pointer(&mut self, location: u32) {
-        if (location as usize) < self.attrib_pointers.len() {
-            self.attrib_pointers[location as usize] = None;
-        }
+    /// Invalidates all VAO slot-0 and `GL_ARRAY_BUFFER` shadow state clobbered by
+    /// `C::BufferBarrier(VERTEX)` calling `glBindBuffer(ARRAY_BUFFER, ...)` +
+    /// `glVertexAttribPointer(0, ...)` (which overwrites both GLES 3.0 `attrib_pointers[0]`
+    /// and GL 4.3 / GLES 3.1 `attrib_formats[0]` + `vertex_buffers[0]`).
+    pub(super) fn on_vertex_buffer_barrier(&mut self) {
+        self.bound_array_buffer = None;
+        self.attrib_pointers[0] = None;
+        self.attrib_formats[0] = None;
+        self.vertex_buffers[0] = None;
     }
 
     pub(super) fn on_delete_buffer(&mut self, raw: &glow::Buffer) {

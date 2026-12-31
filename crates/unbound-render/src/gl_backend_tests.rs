@@ -5226,3 +5226,276 @@ fn gl_state_shadow_cache_handles_resource_destroy_and_recreate() {
         "third draw after GL handle destroy/recreate must render blue"
     );
 }
+
+/// Regression test for `C::BufferBarrier(VERTEX)` invalidating VAO slot-0 format & vertex buffer
+/// shadow state (`attrib_formats[0]`, `vertex_buffers[0]`, `attrib_pointers[0]`, `bound_array_buffer`).
+///
+/// Runs two compute->render cycles reusing the exact same render pipeline and vertex buffer:
+/// - Pass 1: compute writes a full-screen triangle with green color into the `STORAGE | VERTEX`
+///   buffer, followed by a render pass drawing it.
+/// - Pass 2: compute overwrites the same buffer with a blue full-screen triangle; the barrier
+///   issues `glVertexAttribPointer(0, 1, GL_BYTE, ...)` between passes, so the second render pass
+///   MUST re-establish slot 0's format and vertex buffer binding and render blue (not garbage).
+#[test]
+fn gl_compute_vertex_buffer_barrier_preserves_slot0_format_and_binding() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+    if device.limits().max_compute_workgroups_per_dimension == 0
+        || device.limits().max_storage_buffers_per_shader_stage == 0
+    {
+        return;
+    }
+
+    let cs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("barrier_vb_cs"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            struct Vertex {
+                pos: vec4<f32>,
+                color: vec4<f32>,
+            };
+            @group(0) @binding(0) var<storage, read_write> verts: array<Vertex, 3>;
+            @group(0) @binding(1) var<uniform> fill_color: vec4<f32>;
+
+            @compute @workgroup_size(1)
+            fn main() {
+                verts[0] = Vertex(vec4<f32>(-1.0, -1.0, 0.0, 1.0), fill_color);
+                verts[1] = Vertex(vec4<f32>( 3.0, -1.0, 0.0, 1.0), fill_color);
+                verts[2] = Vertex(vec4<f32>(-1.0,  3.0, 0.0, 1.0), fill_color);
+            }
+            "#
+            .into(),
+        ),
+    });
+
+    let rs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("barrier_vb_rs"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            struct VsOut {
+                @builtin(position) pos: vec4<f32>,
+                @location(0) color: vec4<f32>,
+            };
+            @vertex
+            fn vs_main(@location(0) pos: vec4<f32>, @location(1) color: vec4<f32>) -> VsOut {
+                var o: VsOut;
+                o.pos = pos;
+                o.color = color;
+                return o;
+            }
+            @fragment
+            fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
+                return i.color;
+            }
+            "#
+            .into(),
+        ),
+    });
+
+    let cs_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("barrier_vb_cs_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let cs_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("barrier_vb_cs_pl"),
+        bind_group_layouts: &[Some(&cs_bgl)],
+        immediate_size: 0,
+    });
+    let cs_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("barrier_vb_cs_pipe"),
+        layout: Some(&cs_layout),
+        module: &cs_module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let rs_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("barrier_vb_rs_pl"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let rs_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("barrier_vb_rs_pipe"),
+        layout: Some(&rs_layout),
+        vertex: wgpu::VertexState {
+            module: &rs_module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 32,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 1,
+                    },
+                ],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &rs_module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("barrier_vb"),
+        size: 3 * 32,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    let ub = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("barrier_ub"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let cs_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("barrier_cs_bg"),
+        layout: &cs_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vb.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: ub.as_entire_binding(),
+            },
+        ],
+    });
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("barrier_rt"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("barrier_readback"),
+        size: 256 * 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let run_cycle = |color: [f32; 4]| -> [u8; 4] {
+        queue.write_buffer(&ub, 0, bytemuck::cast_slice(&color));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            cpass.set_pipeline(&cs_pipeline);
+            cpass.set_bind_group(0, &cs_bg, &[]);
+            cpass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&rs_pipeline);
+            rpass.set_vertex_buffer(0, vb.slice(..));
+            rpass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(4),
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = [data[0], data[1], data[2], data[3]];
+        drop(data);
+        readback.unmap();
+        px
+    };
+
+    assert_eq!(
+        run_cycle([0.0, 1.0, 0.0, 1.0]),
+        [0, 255, 0, 255],
+        "first compute->vertex draw must render green"
+    );
+    assert_eq!(
+        run_cycle([0.0, 0.0, 1.0, 1.0]),
+        [0, 0, 255, 255],
+        "second compute->vertex draw after BufferBarrier(VERTEX) must render blue, not stale/corrupted slot 0"
+    );
+}

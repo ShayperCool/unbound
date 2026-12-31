@@ -737,6 +737,30 @@ adds multi-second shader startup and scene-transition stalls on OpenGL ES 3 devi
     atomic background writes, 64 MiB oldest-mtime eviction, checksum validation, and automatic
     invalidation + source-compile fallback on corrupt or driver-rejected binaries.
 
+## Consolidated GLES `GlStateCache` and cross-pipeline vertex attribute deduplication
+
+`Queue::submit` previously re-acquired separate mutexes for vertex-attribute, FBO-attachment, and
+texture-parameter caches on every command and unconditionally re-emitted GL state calls across
+command buffers and render passes (`glUseProgram`, `glEnable`/`glDisable`, viewport/scissor/depth/
+stencil/blend/cull/polygon state, UBO/SSBO/texture/sampler/EBO bindings), while `CommandEncoder`
+emitted redundant `UnsetVertexAttribute`/`SetVertexAttribute` commands on GLES 3.0 whenever two
+pipelines shared identical attribute descriptors.
+
+- `wgpu-hal/src/gles/mod.rs`, `adapter.rs`, `device.rs`, `queue.rs`, `command.rs`, `egl.rs`, `web.rs`,
+  and `wgpu/src/api/device.rs`:
+  - Consolidates all GL context shadow state (`GlStateCache`) on `AdapterShared`, locked once per
+    `Queue::submit`, eliding redundant GL state/binding calls across commands, render passes, and
+    command buffers.
+  - Invalidates shadow entries on buffer/texture/sampler/program destruction (including resources
+    with external `drop_guard`s), `Device` binds, `BufferBarrier(VERTEX)` slot-0 clobbers, WebGL
+    surface `configure`/`unconfigure`, `Queue::present`, and `Device::present_gles_texture`
+    (`present_texture_raw`).
+  - Deduplicates GLES 3.0 `UnsetVertexAttribute`/`SetVertexAttribute` emissions in `CommandEncoder`
+    when switching between pipelines whose attribute descriptors match.
+  - Covered by unit and live GL GPU pixel-readback regression tests (including handle-recycle and
+    compute->vertex `BufferBarrier` tests) in `crates/unbound-render/src/gl_backend_tests.rs`.
+
+
 
 
 

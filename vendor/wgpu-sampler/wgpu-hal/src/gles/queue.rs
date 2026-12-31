@@ -1446,8 +1446,7 @@ impl super::Queue {
                 let mut flags = 0;
                 if usage.contains(wgt::BufferUses::VERTEX) {
                     flags |= glow::VERTEX_ATTRIB_ARRAY_BARRIER_BIT;
-                    state.vertex_attrib_cache.invalidate_array_buffer();
-                    state.vertex_attrib_cache.invalidate_attrib_pointer(0);
+                    state.vertex_attrib_cache.on_vertex_buffer_barrier();
                     unsafe { gl.bind_buffer(glow::ARRAY_BUFFER, Some(raw)) };
                     unsafe { gl.vertex_attrib_pointer_f32(0, 1, glow::BYTE, true, 0, 0) };
                 }

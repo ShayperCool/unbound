@@ -723,32 +723,21 @@ impl UnityRenderer {
                 self.batch.pending_buffer_handles.insert(h);
             }
         }
+        let resolved = &*mat.resolved;
         if cached.uniform_revision != mat_uniform_revision {
-            cached.resolved = Arc::clone(&mat.resolved);
             let refresh_lab = if cached.use_explicit_lab {
-                &cached
-                    .resolved
-                    .explicit_all
-                    .as_ref()
-                    .expect("explicit_all")
-                    .0
+                &resolved.explicit_all.as_ref().expect("explicit_all").0
             } else {
-                &cached.resolved.lab
+                &resolved.lab
             };
             let compiled = &self.shaders.compiled;
             let linear = cached.color_space == 1;
             let refreshed = mat.blocks.entry(id).or_insert_with(|| {
-                Arc::new(compiled.material_block(
-                    id,
-                    &cached.resolved.material,
-                    refresh_lab,
-                    linear,
-                ))
+                Arc::new(compiled.material_block(id, &resolved.material, refresh_lab, linear))
             });
             cached.block = Arc::clone(refreshed);
             cached.uniform_revision = mat_uniform_revision;
         }
-        let resolved = &*cached.resolved;
         let block = &*cached.block;
         let draw_lab = if cached.use_explicit_lab {
             &resolved.explicit_all.as_ref().expect("explicit_all").0
@@ -2820,7 +2809,6 @@ impl UnityRenderer {
                     index16: effective_index16,
                     color_unorm8: vertex_sections.color_unorm8,
                     winding_flip,
-                    resolved: resolved.clone(),
                     uniform_revision: self
                         .resources
                         .materials

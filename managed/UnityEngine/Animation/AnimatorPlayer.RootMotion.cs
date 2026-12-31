@@ -123,11 +123,28 @@ namespace Unbound.Runtime
             return method != null && method.DeclaringType != typeof(StateMachineBehaviour);
         });
 
+        bool m_RootMotionClearsGenericRoot;
+        int m_RootPosChannel = -1, m_RootRotChannel = -1, m_RootEulerChannel = -1;
+
+        void ClearLayerRootWeights(int count)
+        {
+            if (!m_RootMotionClearsGenericRoot) return;
+            for (int l = 0; l < count; l++)
+            {
+                var p = m_LayerPoses[l].AnimationPose;
+                ClearRootWeights(p.Weight, m_RootPosChannel, m_RootRotChannel, m_RootEulerChannel);
+                ClearRootWeights(p.Keep, m_RootPosChannel, m_RootRotChannel, m_RootEulerChannel);
+                ClearRootWeights(p.Fill, m_RootPosChannel, m_RootRotChannel, m_RootEulerChannel);
+                ClearRootWeights(p.Rest, m_RootPosChannel, m_RootRotChannel, m_RootEulerChannel);
+            }
+        }
+
         /// <summary>Generic root curves become a delta in the root's current frame. A registered
         /// MonoBehaviour callback requests deltas even while disabled and with applyRootMotion off.
         /// State move callbacks intercept the root pose too, but do not request deltas themselves.</summary>
         void ComputeRootMotion(int count)
         {
+            m_RootMotionClearsGenericRoot = false;
             if (!Attached) return;
             var animator = m_Animator;
             animator.CaptureRootMotionPose();
@@ -150,14 +167,11 @@ namespace Unbound.Runtime
                 KeepRootSteps(pos, rot, euler);
                 return;
             }
-            for (int l = 0; l < count; l++)
-            {
-                var p = m_LayerPoses[l].AnimationPose;
-                ClearRootWeights(p.Weight, pos, rot, euler);
-                ClearRootWeights(p.Keep, pos, rot, euler);
-                ClearRootWeights(p.Fill, pos, rot, euler);
-                ClearRootWeights(p.Rest, pos, rot, euler);
-            }
+            m_RootMotionClearsGenericRoot = true;
+            m_RootPosChannel = pos;
+            m_RootRotChannel = rot;
+            m_RootEulerChannel = euler;
+            ClearLayerRootWeights(count);
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove)
             {
                 KeepRootSteps(pos, rot, euler);

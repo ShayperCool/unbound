@@ -1072,7 +1072,7 @@ impl Device {
                     _ => return DirectPresentResult::Fallback,
                 };
                 let tex_format = tex.format;
-                return match unsafe {
+                let res = unsafe {
                     surf.present_texture_raw(
                         raw_tex,
                         tex_format,
@@ -1081,7 +1081,12 @@ impl Device {
                         dev.context(),
                         || drop(tex),
                     )
-                } {
+                };
+                // `present_texture_raw` mutates `SCISSOR_TEST`, `color_mask`, and FBO bindings
+                // directly on the EGL context (even on error paths after `make_current`), so
+                // invalidate the GL shadow cache unconditionally before returning.
+                dev.on_present();
+                return match res {
                     Ok(true) => DirectPresentResult::Presented,
                     Ok(false) => DirectPresentResult::Fallback,
                     Err(hal::SurfaceError::Lost) => DirectPresentResult::Lost,

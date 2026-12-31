@@ -837,6 +837,11 @@ pub(super) struct SrpMaterialCacheMap {
 }
 
 impl SrpMaterialCacheMap {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.hot.iter().all(Option::is_none) && self.entries.is_empty()
+    }
+
     #[inline]
     pub(super) fn get_mut(&mut self, key: &SrpCacheKey) -> Option<&mut SrpMaterialCache> {
         for slot in &mut self.hot {
@@ -1067,7 +1072,6 @@ pub(super) struct SrpMaterialCache {
     pub(super) index16: bool,
     pub(super) color_unorm8: bool,
     pub(super) winding_flip: bool,
-    pub(super) resolved: Arc<ResolvedMaterial>,
     pub(super) uniform_revision: u64,
     pub(super) id: u32,
     pub(super) bindings: Arc<SrpBindBundle>,

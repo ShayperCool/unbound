@@ -1022,6 +1022,9 @@ namespace UnityEngine.Tests
 
                 var root = new GameObject(name);
                 m_Objects.Add(root);
+                // Start at a non-zero offset so overwriting the root with raw clip values
+                // instead of applying accumulated root motion is immediately detectable.
+                root.transform.localPosition = new Vector3(10f, 0f, 0f);
                 var childGo = new GameObject("Child");
                 childGo.transform.SetParent(root.transform, false);
                 child = childGo.transform;
@@ -1039,10 +1042,10 @@ namespace UnityEngine.Tests
             var always = MakeActor("Always", AnimatorCullingMode.AlwaysAnimate, out var alwaysChild, out _, out var alwaysEvents);
             Assert.False(culledRenderer.isVisible);
 
-            // Initial update + 3 culled updates across the t=0.25 event.
+            // Initial update + culled updates spanning the t=0.25 event and a full clip loop (>1.0s).
             Tick(culled, 0f);
             Tick(always, 0f);
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 8; i++)
             {
                 Tick(culled, 0.15f);
                 Tick(always, 0.15f);
@@ -1052,11 +1055,14 @@ namespace UnityEngine.Tests
             Assert.Equal(1, culledEvents.Events);
             Assert.Equal(alwaysEvents.Events, culledEvents.Events);
             Near.Equal(always.transform.position, culled.transform.position, 1e-4f);
+            Assert.True(culled.transform.position.x > 14f, $"expected accumulated root motion past start offset, got {culled.transform.position}");
             Near.Equal(0f, culledChild.localPosition.y, 1e-5f);
-            Assert.True(alwaysChild.localPosition.y > 4f);
+            Assert.True(alwaysChild.localPosition.y > 1f);
 
-            // Becoming visible must rebuild the skipped pose to match the AlwaysAnimate control exactly.
+            // Becoming visible must rebuild the skipped pose to match the AlwaysAnimate control
+            // without overwriting accumulated root motion back to the raw clip curve value.
             MakeVisible(camera, culledRenderer);
+            Near.Equal(always.transform.position, culled.transform.position, 1e-4f);
             Near.Equal(alwaysChild.localPosition.y, culledChild.localPosition.y, 1e-4f);
         }
     }

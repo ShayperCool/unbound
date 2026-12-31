@@ -376,11 +376,13 @@ impl crate::Surface for Surface {
             let mut srgb_present_program = self.srgb_present_program.lock();
             if srgb_present_program.is_none() && config.format.is_srgb() {
                 *srgb_present_program = Some(unsafe { Self::create_srgb_present_program(gl) });
+                device.shared.on_bind_texture();
             }
         }
         {
             let mut texture = self.texture.lock();
             if let Some(texture) = texture.take() {
+                device.shared.on_delete_texture(texture);
                 unsafe { gl.delete_texture(texture) };
             }
 
@@ -390,6 +392,7 @@ impl crate::Surface for Surface {
             })?);
 
             let desc = device.shared.describe_texture_format(config.format);
+            device.shared.on_bind_texture();
             unsafe { gl.bind_texture(glow::TEXTURE_2D, *texture) };
             unsafe {
                 gl.tex_parameter_i32(
@@ -419,6 +422,7 @@ impl crate::Surface for Surface {
                 log::error!("Internal swapchain framebuffer creation failed: {error}");
                 crate::DeviceError::OutOfMemory
             })?;
+            device.shared.on_bind_read_framebuffer();
             unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer)) };
             unsafe {
                 gl.framebuffer_texture_2d(
@@ -453,6 +457,7 @@ impl crate::Surface for Surface {
             }
         }
         if let Some(renderbuffer) = self.texture.lock().take() {
+            device.shared.on_delete_texture(renderbuffer);
             unsafe { gl.delete_texture(renderbuffer) };
         }
     }

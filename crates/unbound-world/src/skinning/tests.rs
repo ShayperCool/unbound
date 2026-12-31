@@ -961,4 +961,41 @@ fn recalculate_normals_handles_multi_submesh_base_vertex_degenerate_nan_oob_and_
         out_par, out_seq,
         "parallel and single-thread normals must be bit-identical"
     );
+
+    // 3. Aliasing (`positions == out_normals`) and null-pointer error paths must return false
+    // without mutating `out_normals` even when `CLEAR` is requested.
+    let mut alias_buf = vec![[1.0_f32, 2.0, 3.0]; 3];
+    let tri_idx = [0i32, 1, 2];
+    assert!(!unsafe {
+        recalculate_normals_submesh(
+            3,
+            alias_buf.as_ptr(),
+            tri_idx.as_ptr(),
+            3,
+            0,
+            alias_buf.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR | RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+    assert_eq!(
+        alias_buf,
+        vec![[1.0_f32, 2.0, 3.0]; 3],
+        "aliasing error must not clear or mutate out_normals"
+    );
+    assert!(!unsafe {
+        recalculate_normals_submesh(
+            3,
+            std::ptr::null(),
+            tri_idx.as_ptr(),
+            3,
+            0,
+            alias_buf.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR,
+        )
+    });
+    assert_eq!(
+        alias_buf,
+        vec![[1.0_f32, 2.0, 3.0]; 3],
+        "null positions error must not clear out_normals"
+    );
 }
