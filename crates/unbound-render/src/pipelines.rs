@@ -1432,6 +1432,7 @@ mod tests {
 
     #[test]
     fn create_pipeline_catches_wgpu_validation_error_without_panicking() {
+        let _gpu_lock = crate::gpu_test_lock();
         let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::GL;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,

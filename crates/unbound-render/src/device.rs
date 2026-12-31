@@ -994,6 +994,7 @@ mod tests {
     #[test]
     fn gles_32bit_display_buffer_preserves_smooth_rgb8_gradient_without_rgb565_quantization() {
         use std::collections::HashSet;
+        let _gpu_lock = crate::gpu_test_lock();
         let _guard = GLES_COLOR_DEPTH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

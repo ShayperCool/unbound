@@ -256,6 +256,7 @@ textureStore(_Tex, vec2<i32>(0, 0), vec4<f32>(v, 0.0, 0.0, 1.0));
 
 #[test]
 fn storage_texture_caps_and_r32float_rw_emulation_gpu_roundtrip() {
+    let _gpu_lock = crate::gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
         crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -538,6 +539,7 @@ textureStore(_DstDepth, vec2<i32>(i32(params.dst_x + id.x), 0), vec4<f32>(min(a,
 
 #[test]
 fn build_program_gpu_rejects_unsupported_rw_storage_texture_without_panic() {
+    let _gpu_lock = crate::gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
         crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

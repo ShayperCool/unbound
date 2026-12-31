@@ -2151,6 +2151,7 @@ fn constant_buffer_non_zero_offset_slices_and_separates_cache_entries() {
 
 #[test]
 fn canonical_variant_fallback_does_not_leak_dangling_ptr_key_into_ids() {
+    let _gpu_lock = crate::gpu_test_lock();
     let instance = wgpu::Instance::default();
     let Some(adapter) =
         crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -2323,6 +2324,7 @@ fn canonical_variant_fallback_does_not_leak_dangling_ptr_key_into_ids() {
 
 #[test]
 fn try_push_dots_indirect_fast_matches_packed_visibility_and_invalidates_controls() {
+    let _gpu_lock = crate::gpu_test_lock();
     let instance = wgpu::Instance::default();
     let Ok(adapter) =
         crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

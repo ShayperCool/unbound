@@ -189,6 +189,7 @@ _ = a;
     assert_eq!(paired_non_filt_samp, vec![false, false]);
 
     // 2. Real GPU test on a device WITHOUT FLOAT32_FILTERABLE: gather + load R32Float.
+    let _gpu_lock = crate::gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
         crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
