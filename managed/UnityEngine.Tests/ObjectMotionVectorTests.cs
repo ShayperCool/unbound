@@ -265,13 +265,14 @@ namespace UnityEngine.Tests
         }
 
         /// <summary>The motion pass's view of a skinned renderer's draw this frame, its draw model
-        /// matrix (skin root local-to-world), and its deformed mesh (in skin root local space).</summary>
+        /// matrix (skin root rigid draw space under measured releases, or local-to-world when
+        /// unmeasured), and its deformed mesh in that space.</summary>
         static Mesh MotionDraw(SkinnedMeshRenderer skin, out bool moving, out Matrix4x4 previous, out Matrix4x4 model)
         {
             Time.s_FrameCount++;
             var mesh = skin.DrawGeometry(out model);
             var skinRoot = skin.rootBone != null ? skin.rootBone : skin.transform;
-            Assert.Equal(skinRoot.localToWorldMatrix, model);
+            Assert.Equal(SkinnedMeshRenderer.SkinRootDrawMatrix(skinRoot), model);
             Assert.True(FrameBuilder.ObjectMotion(new FrameBuilder.DrawItem { Renderer = skin, Model = model }, out previous, out moving, out _));
             mesh.EnsureNativeSkinReadback();
             return mesh;

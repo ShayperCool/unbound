@@ -1691,7 +1691,7 @@ namespace UnityEngine
             get
             {
                 if (!IsSkinned) return base.MotionMatrix;
-                return SkinRootDrawMatrix(SkinRoot);
+                return SkinRootRigidMatrix(SkinRoot);
             }
         }
 
