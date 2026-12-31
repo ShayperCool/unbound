@@ -3888,6 +3888,56 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             }
         }
     }
+    if let Some(meta_key) = req.strip_prefix("meta:") {
+        let meta_guid = meta_key.trim().to_ascii_lowercase();
+        let meta_bytes: Option<Vec<u8>> = if meta_guid.is_empty() {
+            None
+        } else {
+            let candidate_paths: Vec<(String, PathBuf)> = extracted_assets()
+                .lock()
+                .ok()
+                .map(|t| {
+                    let mut paths = Vec::with_capacity(2);
+                    if let Some(a) = t.by_guid.get(&meta_guid) {
+                        paths.push((
+                            format!("{}.meta", a.pack_path),
+                            PathBuf::from(format!("{}.meta", a.local_file.display())),
+                        ));
+                    }
+                    paths.push((
+                        format!("meta/{meta_guid}.meta"),
+                        t.data_dir.join("meta").join(format!("{meta_guid}.meta")),
+                    ));
+                    paths
+                })
+                .unwrap_or_default();
+            candidate_paths
+                .into_iter()
+                .find_map(|(pack_path, local_file)| read_asset_bytes(&pack_path, &local_file))
+        };
+        if let Some(bytes) = meta_bytes
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(meta) = unbound_yaml::parse_meta_value(text)
+            && let Some((type_name, body)) = meta.as_map().and_then(|m| {
+                m.iter()
+                    .find(|(k, _)| k.ends_with("Importer"))
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+            })
+        {
+            let doc = unbound_yaml::Document {
+                class_id: 0,
+                file_id: 0,
+                stripped: false,
+                type_name,
+                body,
+            };
+            let encoded = unbound_scene::encode_documents(&[doc]);
+            unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+            return 0;
+        }
+        unsafe { *out_buf = NativeBuffer::from_vec(unbound_scene::empty_uyb2()) };
+        return 0;
+    }
     // Fast path: if the resolved asset is a host-baked `.udoc` (`UYB2`/`UYB3` binary) or `.umesh`,
     // read its bytes directly from the prefetch cache, APK, or disk without extracting to `/data`
     // or parsing YAML!
@@ -10513,5 +10563,132 @@ no colon here
         // Reset FixedDPI config so sibling display-metrics tests observe Disabled defaults.
         set_android_fixed_dpi_config(0, 30.0, 1.0);
         assert_eq!(android_display_size(), (1080, 2400));
+    }
+
+    #[test]
+    fn android_load_documents_handles_meta_prefix_missing_and_present() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_meta_doc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("assets/Assets/UI")).unwrap();
+
+        let guid_without_meta = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let guid_with_meta = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let pack_without_meta = "assets/Assets/UI/PanelStyle.uss";
+        let pack_with_meta = "assets/Assets/UI/Theme.tss";
+        std::fs::write(tmp.join(pack_without_meta), ".btn { width: 132px; }\n").unwrap();
+        std::fs::write(
+            tmp.join(pack_with_meta),
+            "@import url(\"PanelStyle.uss\");\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join(format!("{pack_with_meta}.meta")),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nStyleSheetImporter:\n  disableValidation: 0\n",
+        )
+        .unwrap();
+
+        let manifest = AndroidPackManifest {
+            asset_index: vec![
+                crate::asset_pack::PackedAssetEntry {
+                    guid: guid_without_meta.into(),
+                    unity_path: "Assets/UI/PanelStyle.uss".into(),
+                    pack_path: pack_without_meta.into(),
+                    kind: "stylesheet".into(),
+                    main_file_id: 7433441132597879392,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: guid_with_meta.into(),
+                    unity_path: "Assets/UI/Theme.tss".into(),
+                    pack_path: pack_with_meta.into(),
+                    kind: "stylesheet".into(),
+                    main_file_id: -4733365628477956816,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                    audio: None,
+                },
+            ],
+            ..Default::default()
+        };
+        register_extracted_assets(tmp.clone(), &manifest);
+
+        let load_doc = |key: &str| -> (i32, Vec<u8>) {
+            let mut buf = NativeBuffer::empty();
+            let rc =
+                unsafe { unbound_android_load_documents(key.as_ptr(), key.len() as i32, &mut buf) };
+            let bytes = if !buf.data.is_null() && buf.length > 0 {
+                unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, bytes)
+        };
+
+        // 1. Packed asset without .meta returns status 0 + empty_uyb2() (matches standalone/iOS).
+        let (rc_no_meta, bytes_no_meta) = load_doc(&format!("meta:{guid_without_meta}"));
+        assert_eq!(
+            rc_no_meta, 0,
+            "meta:<guid> without packed .meta must succeed"
+        );
+        assert_eq!(bytes_no_meta, unbound_scene::empty_uyb2());
+
+        // 2. Packed asset with .meta returns status 0 + encoded importer YAML document.
+        let (rc_with_meta, bytes_with_meta) = load_doc(&format!("meta:{guid_with_meta}"));
+        assert_eq!(
+            rc_with_meta, 0,
+            "meta:<guid> with packed .meta must succeed"
+        );
+        assert_ne!(bytes_with_meta, unbound_scene::empty_uyb2());
+        assert!(
+            bytes_with_meta.starts_with(b"UYB2") || bytes_with_meta.starts_with(b"UYB3"),
+            "encoded meta document must start with UYB2/UYB3 magic"
+        );
+        assert!(
+            bytes_with_meta
+                .windows(b"StyleSheetImporter".len())
+                .any(|w| w == b"StyleSheetImporter"),
+            "encoded meta document must preserve importer type name"
+        );
+
+        // 3. Fallback meta/<guid>.meta resolves even for GUIDs absent from by_guid.
+        let guid_meta_dir_only = "dddddddddddddddddddddddddddddddd";
+        std::fs::create_dir_all(tmp.join("meta")).unwrap();
+        std::fs::write(
+            tmp.join(format!("meta/{guid_meta_dir_only}.meta")),
+            "fileFormatVersion: 2\nguid: dddddddddddddddddddddddddddddddd\nScriptedImporter:\n  disableValidation: 1\n",
+        )
+        .unwrap();
+        let (rc_meta_dir, bytes_meta_dir) = load_doc(&format!("meta:{guid_meta_dir_only}"));
+        assert_eq!(rc_meta_dir, 0);
+        assert!(
+            bytes_meta_dir
+                .windows(b"ScriptedImporter".len())
+                .any(|w| w == b"ScriptedImporter"),
+            "meta/<guid>.meta fallback must load importer document even when GUID is not in by_guid"
+        );
+
+        // 4. Unknown GUID under meta: still returns empty_uyb2() with status 0.
+        let (rc_unknown_meta, bytes_unknown_meta) =
+            load_doc("meta:cccccccccccccccccccccccccccccccc");
+        assert_eq!(rc_unknown_meta, 0);
+        assert_eq!(bytes_unknown_meta, unbound_scene::empty_uyb2());
+
+        // 5. Control: missing non-meta document request still returns status 1.
+        let (rc_missing, _) = load_doc("Assets/UI/DoesNotExist.uss");
+        assert_eq!(rc_missing, 1);
+
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
