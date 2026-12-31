@@ -28,8 +28,8 @@ namespace Unbound.Runtime
             return HasAbsentNestedOrArrayModification(modLayersNode, replayLayers);
         }
 
-        /// <summary>True when a modification targets a nested sub-field or `Array.size` beneath a
-        /// root field that was absent from the source prefab YAML (so C# field/constructor defaults
+        /// <summary>True when a modification targets a nested sub-field or `Array.size` whose
+        /// parent container is absent from the source prefab YAML (so C# field/constructor defaults
         /// must be materialized before applying the override).</summary>
         static bool HasAbsentNestedOrArrayModification(YNode modLayersNode, YNode replayLayers)
         {
@@ -43,14 +43,60 @@ namespace Unbound.Runtime
                 {
                     if (ops[i]?.Kind != YKind.Seq || ops[i].Items.Length < 2) continue;
                     string path = ops[i].Items[0].AsString();
-                    int dot = path.IndexOf('.');
-                    if (dot <= 0) continue;
-                    string root = path.StartsWith("managedReferences[", StringComparison.Ordinal)
-                        ? "references"
-                        : path.Substring(0, dot);
-                    if (baseMap == null || baseMap.Get(root) == null)
+                    if (path.IndexOf('.') <= 0) continue;
+                    if (IsPathParentAbsent(baseMap, path))
                         return true;
                 }
+            }
+            return false;
+        }
+
+        static bool IsPathParentAbsent(YNode baseMap, string path)
+        {
+            if (baseMap == null || baseMap.Kind != YKind.Map) return true;
+            if (path.StartsWith("managedReferences[", StringComparison.Ordinal))
+                return baseMap.Get("references") == null;
+
+            var parts = path.Split('.');
+            if (parts.Length < 2) return false;
+            YNode cur = baseMap;
+            int i = 0;
+            while (i < parts.Length)
+            {
+                string part = parts[i];
+                if (part == "Array")
+                {
+                    if (i + 1 >= parts.Length) return false;
+                    string next = parts[i + 1];
+                    if (next == "size")
+                    {
+                        // Parent container (cur) must exist in baseMap.
+                        return cur == null || cur.Kind == YKind.Null;
+                    }
+                    if (next.StartsWith("data[", StringComparison.Ordinal) && next.EndsWith(']')
+                        && int.TryParse(next.AsSpan(5, next.Length - 6), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
+                    {
+                        if (cur == null || cur.Kind == YKind.Null) return true;
+                        bool isLast = i + 2 >= parts.Length;
+                        if (isLast) return false;
+                        if (cur.Kind == YKind.Seq)
+                        {
+                            if (idx < 0 || idx >= cur.Items.Length) return true;
+                            cur = cur.Items[idx];
+                            i += 2;
+                            continue;
+                        }
+                        // Hex-encoded primitive array or scalar: parent container exists.
+                        return false;
+                    }
+                    return false;
+                }
+                bool isLeaf = i + 1 >= parts.Length;
+                if (isLeaf) return cur == null || cur.Kind != YKind.Map;
+                if (cur == null || cur.Kind != YKind.Map) return true;
+                cur = cur.Get(part);
+                if (cur == null || cur.Kind == YKind.Null) return true;
+                i++;
             }
             return false;
         }
@@ -73,13 +119,16 @@ namespace Unbound.Runtime
             if (targetType != null && keys.Count > 0)
             {
                 var members = SerializationRules.Members(targetType);
+                var currentNames = new HashSet<string>(members.Length, StringComparer.Ordinal);
+                for (int i = 0; i < members.Length; i++) currentNames.Add(members[i].Name);
                 for (int i = 0; i < members.Length; i++)
                 {
                     var m = members[i];
                     if (m.FormerNames.Length == 0) continue;
                     for (int f = 0; f < m.FormerNames.Length; f++)
                     {
-                        if (keys.Contains(m.FormerNames[f]))
+                        string fn = m.FormerNames[f];
+                        if (!currentNames.Contains(fn) && keys.Contains(fn))
                         {
                             keys.Add(m.Name);
                             break;
@@ -106,7 +155,7 @@ namespace Unbound.Runtime
             IReferenceResolver baseResolver,
             out IReferenceResolver replayResolver)
         {
-            var resolver = new ReplayReferenceResolver(baseResolver);
+            var resolver = new ReplayReferenceResolver(baseResolver, target as Object);
             replayResolver = resolver;
 
             var allTouched = CollectTouchedRootKeys(replayLayers);
@@ -143,6 +192,7 @@ namespace Unbound.Runtime
                 try
                 {
                     var scratch = ComponentFactory.CreateScratchForReplay(targetType, target);
+                    resolver.CurrentScratch = scratch as Object;
                     var currentBody = working.ToYNode(stampMap.Count > 0 ? stampMap : null);
                     scratchReader.ReadScriptObject(scratch, currentBody);
 
@@ -151,6 +201,7 @@ namespace Unbound.Runtime
                 }
                 finally
                 {
+                    resolver.CurrentScratch = null;
                     Application.s_ForceEditModeForPrefabMerge = prevForceEditMode;
                 }
 
@@ -224,13 +275,24 @@ namespace Unbound.Runtime
         sealed class ReplayReferenceResolver : IReferenceResolver
         {
             readonly IReferenceResolver m_Base;
+            readonly Object m_Target;
             readonly List<Object> m_Live = new List<Object>();
             readonly Dictionary<Object, int> m_Index = new Dictionary<Object, int>(ReferenceEqualityComparer.Instance);
 
-            internal ReplayReferenceResolver(IReferenceResolver baseResolver) => m_Base = baseResolver;
+            internal Object CurrentScratch;
+
+            internal ReplayReferenceResolver(IReferenceResolver baseResolver, Object target)
+            {
+                m_Base = baseResolver;
+                m_Target = target;
+            }
 
             internal MutableNode Intern(Object obj)
             {
+                if (ReferenceEquals(obj, null))
+                    return MutableNode.NullRef();
+                if (CurrentScratch != null && ReferenceEquals(obj, CurrentScratch))
+                    obj = m_Target;
                 if (ReferenceEquals(obj, null) || obj.m_Destroyed)
                     return MutableNode.NullRef();
                 if (!m_Index.TryGetValue(obj, out int idx))
@@ -427,6 +489,10 @@ namespace Unbound.Runtime
 
                 bool serializeReferences = touchedRoots.Contains("references");
                 var members = SerializationRules.Members(targetType);
+                var currentNames = new HashSet<string>(members.Length, StringComparer.Ordinal);
+                for (int i = 0; i < members.Length; i++) currentNames.Add(members[i].Name);
+
+                var touchedFlags = new bool[members.Length];
                 for (int i = 0; i < members.Length; i++)
                 {
                     var m = members[i];
@@ -435,22 +501,43 @@ namespace Unbound.Runtime
                     {
                         for (int f = 0; f < m.FormerNames.Length; f++)
                         {
-                            if (touchedRoots.Contains(m.FormerNames[f]))
+                            string fn = m.FormerNames[f];
+                            if (!currentNames.Contains(fn) && touchedRoots.Contains(fn))
                             {
                                 touched = true;
                                 break;
                             }
                         }
                     }
-                    if (!touched && !(serializeReferences && MayContainManagedReference(m)))
-                        continue;
+                    touchedFlags[i] = touched;
+                    if (touched && MayContainManagedReference(m))
+                        serializeReferences = true;
+                }
 
+                // Visit untouched managed-reference-capable members first when rebuilding the
+                // `references` table so their existing rids stay reserved and are never wiped out.
+                if (serializeReferences)
+                {
+                    for (int i = 0; i < members.Length; i++)
+                    {
+                        if (touchedFlags[i] || !MayContainManagedReference(members[i])) continue;
+                        var m = members[i];
+                        object val;
+                        try { val = m.Field.GetValue(target); }
+                        catch { continue; }
+                        WriteValue(val, m.Field.FieldType, m.Shape, m.ElementType, m.ElementShape, 0);
+                    }
+                }
+
+                for (int i = 0; i < members.Length; i++)
+                {
+                    if (!touchedFlags[i]) continue;
+                    var m = members[i];
                     object val;
                     try { val = m.Field.GetValue(target); }
                     catch { continue; }
                     var serialized = WriteValue(val, m.Field.FieldType, m.Shape, m.ElementType, m.ElementShape, 0);
-                    if (touched)
-                        working.Set(m.Name, serialized);
+                    working.Set(m.Name, serialized);
                 }
 
                 if (serializeReferences || m_HasManagedReferences)
@@ -515,10 +602,17 @@ namespace Unbound.Runtime
             static MutableMap ManagedTypeMap(Type t)
             {
                 var m = new MutableMap(3);
-                string cls = t.Name;
+                if (ManagedReferenceIds.TryTypeParts(t, out var cls, out var ns, out var asm))
+                {
+                    m.Set("class", MutableNode.Scalar(cls));
+                    m.Set("ns", MutableNode.Scalar(ns));
+                    m.Set("asm", MutableNode.Scalar(asm));
+                    return m;
+                }
+                string fallbackCls = t.Name;
                 for (var decl = t.DeclaringType; decl != null; decl = decl.DeclaringType)
-                    cls = decl.Name + "/" + cls;
-                m.Set("class", MutableNode.Scalar(cls));
+                    fallbackCls = decl.Name + "/" + fallbackCls;
+                m.Set("class", MutableNode.Scalar(fallbackCls));
                 m.Set("ns", MutableNode.Scalar(t.Namespace ?? ""));
                 m.Set("asm", MutableNode.Scalar(t.Assembly.GetName().Name ?? ""));
                 return m;
@@ -603,8 +697,33 @@ namespace Unbound.Runtime
                     case Shape.LazyReference:
                     {
                         int id = LazyReferences.Id(value);
-                        var resolved = id != 0 ? ObjectRegistry.FindById(id) : null;
-                        return m_Resolver.Intern(resolved);
+                        if (id == 0) return MutableNode.NullRef();
+                        var resolved = ObjectRegistry.FindById(id);
+                        if (resolved != null) return m_Resolver.Intern(resolved);
+                        if (AssetDatabaseRuntime.TryGetPersistentLocation(id, out var guid, out var fileId))
+                        {
+                            int kind = guid.StartsWith("0000000000000000", StringComparison.Ordinal) && !EditorHooks.Current.AssetDatabaseLists(guid)
+                                ? 0
+                                : AssetDatabaseRuntime.TryInfo(guid, out var info)
+                                    ? (info?.Kind == "yaml" ? 2 : 3)
+                                    : 2;
+                            var map = new MutableMap(3);
+                            map.Set("fileID", MutableNode.Scalar(YNode.MakeInt64(fileId)));
+                            map.Set("guid", MutableNode.Scalar(guid));
+                            map.Set("type", MutableNode.Scalar(YNode.MakeInt64(kind)));
+                            return map;
+                        }
+                        if (ObjectRegistry.TryGetMissingReference(id, out var missing)
+                            && !string.IsNullOrEmpty(missing.Guid)
+                            && !missing.Guid.StartsWith("bundle:", StringComparison.Ordinal))
+                        {
+                            var map = new MutableMap(3);
+                            map.Set("fileID", MutableNode.Scalar(YNode.MakeInt64(missing.FileId)));
+                            map.Set("guid", MutableNode.Scalar(missing.Guid));
+                            map.Set("type", MutableNode.Scalar(YNode.MakeInt64(missing.Type)));
+                            return map;
+                        }
+                        return MutableNode.NullRef();
                     }
                     case Shape.Vector2:
                     {
@@ -844,26 +963,27 @@ namespace Unbound.Runtime
                     }
                 }
                 m.Set("m_Curve", keys);
-                m.Set("m_PreInfinity", MutableNode.Scalar(YNode.MakeInt64((int)(curve?.preWrapMode ?? WrapMode.ClampForever))));
-                m.Set("m_PostInfinity", MutableNode.Scalar(YNode.MakeInt64((int)(curve?.postWrapMode ?? WrapMode.ClampForever))));
+                m.Set("m_PreInfinity", MutableNode.Scalar(YNode.MakeInt64(BuiltinLayout.Infinity(curve?.preWrapMode ?? WrapMode.ClampForever))));
+                m.Set("m_PostInfinity", MutableNode.Scalar(YNode.MakeInt64(BuiltinLayout.Infinity(curve?.postWrapMode ?? WrapMode.ClampForever))));
+                m.Set("m_RotationOrder", MutableNode.Scalar(YNode.MakeInt64(curve?.m_RotationOrder ?? 4)));
                 return m;
             }
 
             MutableMap WriteGradient(Gradient gradient)
             {
-                var m = new MutableMap();
-                var colors = gradient?.colorKeys ?? Array.Empty<GradientColorKey>();
-                var alphas = gradient?.alphaKeys ?? Array.Empty<GradientAlphaKey>();
-                for (int i = 0; i < colors.Length && i < 8; i++)
-                {
-                    m.Set("key" + i, WriteValue(colors[i].color, typeof(Color), Shape.Color, null, Shape.Unsupported, 1));
-                    m.Set("ctime" + i, MutableNode.Scalar(YNode.MakeInt64((ushort)Mathf.RoundToInt(Mathf.Clamp01(colors[i].time) * 65535f))));
-                }
-                for (int i = 0; i < alphas.Length && i < 8; i++)
-                    m.Set("atime" + i, MutableNode.Scalar(YNode.MakeInt64((ushort)Mathf.RoundToInt(Mathf.Clamp01(alphas[i].time) * 65535f))));
-                m.Set("m_Mode", MutableNode.Scalar(YNode.MakeInt64((int)(gradient?.mode ?? GradientMode.Blend))));
-                m.Set("m_NumColorKeys", MutableNode.Scalar(YNode.MakeInt64(colors.Length)));
-                m.Set("m_NumAlphaKeys", MutableNode.Scalar(YNode.MakeInt64(alphas.Length)));
+                var g = gradient ?? new Gradient();
+                var m = new MutableMap(BuiltinLayout.GradientSlots * 3 + 5);
+                m.Set("serializedVersion", MutableNode.Scalar(YNode.MakeInt64(2)));
+                for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
+                    m.Set(BuiltinLayout.GradientKeyNames[i], WriteValue(g.RawKeyAt(i), typeof(Color), Shape.Color, null, Shape.Unsupported, 1));
+                for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
+                    m.Set(BuiltinLayout.GradientCTimeNames[i], MutableNode.Scalar(YNode.MakeInt64(g.RawColorTimeAt(i))));
+                for (int i = 0; i < BuiltinLayout.GradientSlots; i++)
+                    m.Set(BuiltinLayout.GradientATimeNames[i], MutableNode.Scalar(YNode.MakeInt64(g.RawAlphaTimeAt(i))));
+                m.Set("m_Mode", MutableNode.Scalar(YNode.MakeInt64((int)g.mode)));
+                m.Set("m_ColorSpace", MutableNode.Scalar(YNode.MakeInt64((int)g.colorSpace)));
+                m.Set("m_NumColorKeys", MutableNode.Scalar(YNode.MakeInt64(g.ColorKeyCount)));
+                m.Set("m_NumAlphaKeys", MutableNode.Scalar(YNode.MakeInt64(g.AlphaKeyCount)));
                 return m;
             }
         }
@@ -1231,13 +1351,29 @@ namespace Unbound.Runtime
                     refsMap = new MutableMap(2);
                     owner.Set("references", refsMap);
                 }
-                if (refsMap.Get("version") == null)
-                    refsMap.Set("version", MutableNode.Scalar(YNode.MakeInt64(2)));
                 if (refsMap.Get("RefIds") is not MutableSeq list)
                 {
                     list = new MutableSeq();
+                    var v1Keys = new List<string>();
+                    for (int i = 0; i < refsMap.Keys.Count; i++)
+                    {
+                        string k = refsMap.Keys[i];
+                        if (k.Length == 8 && IsHex(k)
+                            && long.TryParse(k, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long parsedRid)
+                            && refsMap.Values[i] is MutableMap v1Entry
+                            && v1Entry.Get("type") != null)
+                        {
+                            v1Entry.Set("rid", MutableNode.Scalar(YNode.MakeInt64(parsedRid)));
+                            list.Items.Add(v1Entry);
+                            v1Keys.Add(k);
+                        }
+                    }
+                    for (int i = 0; i < v1Keys.Count; i++) refsMap.Remove(v1Keys[i]);
+                    refsMap.Set("version", MutableNode.Scalar(YNode.MakeInt64(2)));
                     refsMap.Set("RefIds", list);
                 }
+                if (refsMap.Get("version") == null)
+                    refsMap.Set("version", MutableNode.Scalar(YNode.MakeInt64(2)));
                 var newType = new MutableMap(3);
                 newType.Set("class", MutableNode.Scalar(cls));
                 newType.Set("ns", MutableNode.Scalar(ns));

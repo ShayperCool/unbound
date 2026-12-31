@@ -471,5 +471,349 @@ MonoBehaviour:
                 ProjectInfo.IsDesktopPlayer = prevDesktop;
             }
         }
+
+        [Serializable]
+        public class ManagedRefBase
+        {
+            public string Label;
+        }
+
+        [Serializable]
+        public class GenericRefBox<T> : ManagedRefBase
+        {
+            public T Payload;
+        }
+
+        [Serializable]
+        public class PlainRefPayload : ManagedRefBase
+        {
+            public int Code;
+        }
+
+        public sealed class TwoManagedRefsBehaviour : MonoBehaviour
+        {
+            [SerializeReference] public ManagedRefBase FieldA = new GenericRefBox<int> { Label = "GenA", Payload = 42 };
+            [SerializeReference] public ManagedRefBase FieldB = new PlainRefPayload { Label = "KeepB", Code = 77 };
+        }
+
+        [Serializable]
+        public sealed class SelfRefWrapper
+        {
+            public Object Owner;
+            public int Tag = 1;
+        }
+
+        public sealed class CurveGradientSelfRefBehaviour : MonoBehaviour, ISerializationCallbackReceiver
+        {
+            public AnimationCurve Curve = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 2f))
+            {
+                preWrapMode = WrapMode.Loop,
+                postWrapMode = WrapMode.PingPong,
+                m_RotationOrder = 2,
+            };
+            public Gradient Grad;
+            public SelfRefWrapper Wrapper = new SelfRefWrapper();
+
+            public CurveGradientSelfRefBehaviour()
+            {
+                Grad = new Gradient { mode = GradientMode.Blend, colorSpace = ColorSpace.Linear };
+                Grad.SetKeys(
+                    new[] { new GradientColorKey(new Color(0.2f, 0.4f, 0.6f, 1f), 0f), new GradientColorKey(new Color(0.8f, 0.1f, 0.3f, 1f), 1f) },
+                    new[] { new GradientAlphaKey(0.15f, 0f), new GradientAlphaKey(0.55f, 0.5f), new GradientAlphaKey(0.85f, 1f) });
+            }
+
+            public void OnBeforeSerialize()
+            {
+                Wrapper ??= new SelfRefWrapper();
+                Wrapper.Owner = this;
+            }
+
+            public void OnAfterDeserialize() { }
+        }
+
+        public sealed class FormerNameCollisionBehaviour : MonoBehaviour, ISerializationCallbackReceiver
+        {
+            public int oldName = 10;
+            [UnityEngine.Serialization.FormerlySerializedAs("oldName")]
+            public int newName = 20;
+
+            public void OnBeforeSerialize() { }
+            public void OnAfterDeserialize() { }
+        }
+
+        [Fact]
+        public void Replay_SerializeReference_PreservesUntouchedFieldAndGenericTypeArgs()
+        {
+            const string scriptGuid = "f0000000000000000000000000000010";
+            using var _reg = RegisterScript(scriptGuid, typeof(TwoManagedRefsBehaviour));
+
+            // Base prefab has both managed references; PrefabInstance touches only FieldA's rid
+            // (re-pointing it to rid 1001) without touching managedReferences[...]. Untouched
+            // FieldB must stay intact and closed generic GenericRefBox<int> must preserve type args.
+            string asm = typeof(TwoManagedRefsBehaviour).Assembly.GetName().Name;
+            string ns = typeof(TwoManagedRefsBehaviour).Namespace;
+            string baseYaml =
+                "--- !u!114 &1\n"
+                + "MonoBehaviour:\n"
+                + "  FieldA:\n"
+                + "    rid: 1001\n"
+                + "  FieldB:\n"
+                + "    rid: 1002\n"
+                + "  references:\n"
+                + "    version: 2\n"
+                + "    RefIds:\n"
+                + "    - rid: 1001\n"
+                + "      type: {class: 'PrefabModificationReplayTests/GenericRefBox`1[[System.Int32, System.Private.CoreLib]]', ns: " + ns + ", asm: " + asm + "}\n"
+                + "      data:\n"
+                + "        Label: FromBaseGen\n"
+                + "        Payload: 99\n"
+                + "    - rid: 1002\n"
+                + "      type: {class: PrefabModificationReplayTests/PlainRefPayload, ns: " + ns + ", asm: " + asm + "}\n"
+                + "      data:\n"
+                + "        Label: FromBaseB\n"
+                + "        Code: 123\n";
+            var baseMap = UnityYaml.Parse(baseYaml)[0].Body;
+            var docs = BuildReplayPrefabDocs(
+                scriptGuid,
+                baseMap,
+                new[]
+                {
+                    new[]
+                    {
+                        ("FieldA.rid", Scalar("1001")),
+                    },
+                },
+                bodyExtraYaml: "  FieldA:\n    rid: 1001\n  FieldB:\n    rid: 1002\n");
+
+            LoadedFile loaded = null;
+            try
+            {
+                loaded = ObjectGraphBuilder.Build(
+                    docs,
+                    "Assets/Prefabs/TwoRefsReplay.prefab",
+                    "aaaa0000000000000000000000000020",
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    scene: null);
+
+                var mb = Assert.IsType<TwoManagedRefsBehaviour>(loaded.Objects[102]);
+                var genA = Assert.IsType<GenericRefBox<int>>(mb.FieldA);
+                Assert.Equal("FromBaseGen", genA.Label);
+                Assert.Equal(99, genA.Payload);
+
+                var plainB = Assert.IsType<PlainRefPayload>(mb.FieldB);
+                Assert.Equal("FromBaseB", plainB.Label);
+                Assert.Equal(123, plainB.Code);
+            }
+            finally
+            {
+                if (loaded != null)
+                    foreach (var obj in loaded.Objects.Values) obj?.MarkDestroyed();
+            }
+        }
+
+        [Fact]
+        public void Replay_AnimationCurveGradientAndSelfRef_PreservesWrapModesAlphasColorSpaceAndTargetIdentity()
+        {
+            const string scriptGuid = "f0000000000000000000000000000011";
+            using var _reg = RegisterScript(scriptGuid, typeof(CurveGradientSelfRefBehaviour));
+
+            // Base omits Curve, Grad, Wrapper so replay materializes them from C# defaults + OnBeforeSerialize.
+            var docs = BuildReplayPrefabDocs(
+                scriptGuid,
+                baseMap: null,
+                new[]
+                {
+                    new[]
+                    {
+                        ("Curve.m_Curve.Array.data[1].value", Scalar("5")),
+                        ("Grad.m_Mode", Scalar("1")),
+                        ("Wrapper.Tag", Scalar("43")),
+                    },
+                },
+                bodyExtraYaml: "  Wrapper:\n    Tag: 43\n");
+
+            LoadedFile loaded = null;
+            try
+            {
+                loaded = ObjectGraphBuilder.Build(
+                    docs,
+                    "Assets/Prefabs/CurveGradReplay.prefab",
+                    "aaaa0000000000000000000000000021",
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    scene: null);
+
+                var mb = Assert.IsType<CurveGradientSelfRefBehaviour>(loaded.Objects[102]);
+                Assert.Equal(WrapMode.Loop, mb.Curve.preWrapMode);
+                Assert.Equal(WrapMode.PingPong, mb.Curve.postWrapMode);
+                Assert.Equal(2, mb.Curve.m_RotationOrder);
+                Assert.Equal(5f, mb.Curve[1].value);
+
+                Assert.Equal(GradientMode.Fixed, mb.Grad.mode);
+                Assert.Equal(ColorSpace.Linear, mb.Grad.colorSpace);
+                Assert.Equal(3, mb.Grad.alphaKeys.Length);
+                Assert.InRange(mb.Grad.alphaKeys[0].alpha, 0.14f, 0.16f);
+                Assert.InRange(mb.Grad.alphaKeys[1].alpha, 0.54f, 0.56f);
+                Assert.InRange(mb.Grad.alphaKeys[2].alpha, 0.84f, 0.86f);
+
+                Assert.NotNull(mb.Wrapper);
+                Assert.Equal(43, mb.Wrapper.Tag);
+                Assert.Same(mb, mb.Wrapper.Owner);
+            }
+            finally
+            {
+                if (loaded != null)
+                    foreach (var obj in loaded.Objects.Values) obj?.MarkDestroyed();
+            }
+        }
+
+        [Fact]
+        public void Replay_FormerNameCollidingWithCurrentMember_DoesNotShadowCurrentField()
+        {
+            const string scriptGuid = "f0000000000000000000000000000012";
+            using var _reg = RegisterScript(scriptGuid, typeof(FormerNameCollisionBehaviour));
+
+            var baseMap = UnityYaml.Parse("--- !u!114 &1\nMonoBehaviour:\n  oldName: 11\n")[0].Body;
+            var docs = BuildReplayPrefabDocs(
+                scriptGuid,
+                baseMap,
+                new[]
+                {
+                    new[]
+                    {
+                        ("oldName", Scalar("99")),
+                    },
+                },
+                bodyExtraYaml: "  oldName: 99\n");
+
+            LoadedFile loaded = null;
+            try
+            {
+                loaded = ObjectGraphBuilder.Build(
+                    docs,
+                    "Assets/Prefabs/FormerCollisionReplay.prefab",
+                    "aaaa0000000000000000000000000022",
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    scene: null);
+
+                var mb = Assert.IsType<FormerNameCollisionBehaviour>(loaded.Objects[102]);
+                Assert.Equal(99, mb.oldName);
+                // Because `newName` is absent from YAML and has [FormerlySerializedAs("oldName")],
+                // Unity falls back to `oldName` (99) instead of shadowing it with stale C# default 20.
+                Assert.Equal(99, mb.newName);
+            }
+            finally
+            {
+                if (loaded != null)
+                    foreach (var obj in loaded.Objects.Values) obj?.MarkDestroyed();
+            }
+        }
+
+        [Fact]
+        public void Replay_AbsentSubFieldUnderExistingRootStruct_MaterializesCtorDefaultArray()
+        {
+            using var _reg = RegisterScript(CtorScriptGuid, typeof(CtorDefaultNestedBehaviour));
+
+            // Base prefab already has `Config: { Label: FromBase }`, so root key `Config` exists,
+            // but `Config.Scores` is absent from `base`. Replay must still trigger and materialize
+            // C# default `[10, 20, 30]` before applying `Config.Scores.Array.size = 2`.
+            var baseMap = UnityYaml.Parse(
+                "--- !u!114 &1\nMonoBehaviour:\n  Config:\n    Label: FromBase\n")[0].Body;
+            var docs = BuildReplayPrefabDocs(
+                CtorScriptGuid,
+                baseMap,
+                new[]
+                {
+                    new[]
+                    {
+                        ("Config.Scores.Array.size", Scalar("2")),
+                    },
+                },
+                bodyExtraYaml: "  Config:\n    Label: FromBase\n    Scores:\n    - 0\n    - 0\n");
+
+            LoadedFile loaded = null;
+            try
+            {
+                loaded = ObjectGraphBuilder.Build(
+                    docs,
+                    "Assets/Prefabs/SubAbsentReplay.prefab",
+                    "aaaa0000000000000000000000000023",
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    scene: null);
+
+                var mb = Assert.IsType<CtorDefaultNestedBehaviour>(loaded.Objects[102]);
+                Assert.NotNull(mb.Config);
+                Assert.Equal("FromBase", mb.Config.Label);
+                Assert.Equal(new[] { 10, 20 }, mb.Config.Scores);
+            }
+            finally
+            {
+                if (loaded != null)
+                    foreach (var obj in loaded.Objects.Values) obj?.MarkDestroyed();
+            }
+        }
+
+        [Fact]
+        public void Replay_V1HexManagedReferences_MigratesExistingEntriesWhenAddingNewRef()
+        {
+            const string scriptGuid = "f0000000000000000000000000000013";
+            using var _reg = RegisterScript(scriptGuid, typeof(TwoManagedRefsBehaviour));
+
+            string asm = typeof(TwoManagedRefsBehaviour).Assembly.GetName().Name;
+            string ns = typeof(TwoManagedRefsBehaviour).Namespace;
+            string baseYaml =
+                "--- !u!114 &1\n"
+                + "MonoBehaviour:\n"
+                + "  FieldA:\n"
+                + "    rid: 1\n"
+                + "  FieldB:\n"
+                + "    rid: -2\n"
+                + "  references:\n"
+                + "    version: 1\n"
+                + "    00000001:\n"
+                + "      type: {class: PrefabModificationReplayTests/PlainRefPayload, ns: " + ns + ", asm: " + asm + "}\n"
+                + "      data:\n"
+                + "        Label: LegacyV1\n"
+                + "        Code: 55\n";
+            var baseMap = UnityYaml.Parse(baseYaml)[0].Body;
+            var docs = BuildReplayPrefabDocs(
+                scriptGuid,
+                baseMap,
+                new[]
+                {
+                    new[]
+                    {
+                        ("managedReferences[2]", Scalar($"{asm} {ns}.PrefabModificationReplayTests/PlainRefPayload")),
+                        ("managedReferences[2].Label", Scalar("AddedV2")),
+                        ("managedReferences[2].Code", Scalar("88")),
+                        ("FieldB.rid", Scalar("2")),
+                    },
+                },
+                bodyExtraYaml: "  FieldA:\n    rid: 1\n  FieldB:\n    rid: 2\n");
+
+            LoadedFile loaded = null;
+            try
+            {
+                loaded = ObjectGraphBuilder.Build(
+                    docs,
+                    "Assets/Prefabs/V1RefsReplay.prefab",
+                    "aaaa0000000000000000000000000024",
+                    ObjectGraphBuilder.Kind.PrefabAsset,
+                    scene: null);
+
+                var mb = Assert.IsType<TwoManagedRefsBehaviour>(loaded.Objects[102]);
+                var a = Assert.IsType<PlainRefPayload>(mb.FieldA);
+                Assert.Equal("LegacyV1", a.Label);
+                Assert.Equal(55, a.Code);
+
+                var b = Assert.IsType<PlainRefPayload>(mb.FieldB);
+                Assert.Equal("AddedV2", b.Label);
+                Assert.Equal(88, b.Code);
+            }
+            finally
+            {
+                if (loaded != null)
+                    foreach (var obj in loaded.Objects.Values) obj?.MarkDestroyed();
+            }
+        }
     }
 }

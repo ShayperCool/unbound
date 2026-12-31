@@ -555,12 +555,15 @@ namespace UnityEngine
         {
             if (graphClips == null || graphClips.Count < 2) return;
             List<AnimationClip> pending = null;
+            HashSet<ClipState> seenStates = null;
             for (int i = 0; i < graphClips.Count; i++)
             {
                 var clip = controller != null ? controller.MapClip(graphClips[i]) : graphClips[i];
                 if (clip == null || clip.m_Legacy || clip.m_HumanConverted || !clip.HasHumanAvatar) continue;
+                seenStates ??= new HashSet<ClipState>(ReferenceEqualityComparer.Instance);
+                if (!seenStates.Add(clip.m_State)) continue;
                 pending ??= new List<AnimationClip>(graphClips.Count);
-                if (!pending.Contains(clip)) pending.Add(clip);
+                pending.Add(clip);
             }
             if (pending == null || pending.Count < 2) return;
 
@@ -636,6 +639,7 @@ namespace UnityEngine
             public bool DecodedOnly;
             public List<ClipCurve> ResultCurves;
             public float ResultStopTime;
+            public Exception Error;
         }
 
         static int JobWeight(in HumanConvertJob job)
@@ -704,6 +708,18 @@ namespace UnityEngine
         }
 
         static void ExecuteHumanConvertJob(ref HumanConvertJob job)
+        {
+            try
+            {
+                ExecuteHumanConvertJobCore(ref job);
+            }
+            catch (Exception e)
+            {
+                job.Error = e;
+            }
+        }
+
+        static void ExecuteHumanConvertJobCore(ref HumanConvertJob job)
         {
             if (!job.ValidAvatar || (job.SourceCurves == null && job.DeferredCurveBlob == null)) return;
             var srcCurves = job.SourceCurves;
@@ -926,6 +942,11 @@ namespace UnityEngine
 
         void ApplyHumanConvertJob(in HumanConvertJob job)
         {
+            if (job.Error != null)
+            {
+                Debug.LogWarning($"Unbound: converting humanoid curves of clip '{name}': {job.Error.Message}");
+                return;
+            }
             if (!job.ValidAvatar)
             {
                 Debug.LogWarning($"AnimationClip '{name}': its avatar '{job.AvatarName}' is not a valid human; the clip keeps its transform curves");

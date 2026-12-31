@@ -280,9 +280,16 @@ namespace UnityEngine
             var blob = TakeDeferredModelCurvesBlob(out var existing);
             if (blob != null && blob.Length > 0)
             {
-                var decoded = new List<ClipCurve>();
-                DecodeBinaryCurves(blob, decoded);
-                existing.AddRange(decoded);
+                try
+                {
+                    var decoded = new List<ClipCurve>();
+                    DecodeBinaryCurves(blob, decoded);
+                    existing.AddRange(decoded);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: decoding curves of clip '{name}': {e.Message}");
+                }
             }
         }
 

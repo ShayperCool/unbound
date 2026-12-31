@@ -680,5 +680,52 @@ namespace UnityEngine.Tests
             };
             return clip;
         }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<string> Warnings = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning)
+                    Warnings.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            }
+            public void LogException(Exception exception, Object context) { }
+        }
+
+        [Fact]
+        public void PrepareHumanCurvesBatch_HealthyClipsCompleteEvenIfOneClipFailsAndSharedStateDeduplicates()
+        {
+            var root = Track(AnimationHumanStreamTests.Humanoid(out var animator));
+            Track(animator.avatar);
+            var avatar = animator.avatar;
+
+            var healthy1 = BuildSyntheticHumanClip(avatar, 20, 30f, 0.005f, false, "healthy_1");
+            var broken = BuildSyntheticHumanClip(avatar, 20, 30f, 0f, false, "broken_curve");
+            // Inject a null Binding.Attribute on one curve to provoke a worker exception inside ExecuteHumanConvertJob.
+            broken.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding { Path = "Hips", Attribute = null, ClassId = EngineTypes.TransformId },
+                Curve = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 1f)),
+            });
+            var healthy2 = BuildSyntheticHumanClip(avatar, 25, -25f, 0.005f, false, "healthy_2");
+
+            // Also include a duplicate reference to healthy1 to verify deduplication.
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                AnimationClip.PrepareHumanCurvesBatch(new[] { healthy1, broken, healthy1, healthy2 }, null);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+
+            Assert.True(healthy1.HasHumanCurves);
+            Assert.True(healthy2.HasHumanCurves);
+            Assert.False(broken.HasHumanCurves);
+            Assert.Contains(capture.Warnings, m => m.Contains("broken_curve", StringComparison.Ordinal));
+        }
     }
 }

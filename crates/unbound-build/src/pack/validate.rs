@@ -286,18 +286,10 @@ pub(crate) fn collect_replay_doc_info(docs: &[Document]) -> (Vec<(String, i64)>,
                     let Some(path) = pair.first().and_then(Value::as_str) else {
                         continue;
                     };
-                    let Some(dot) = path.find('.') else {
-                        continue;
-                    };
-                    if dot == 0 {
+                    if path.find('.').is_none_or(|d| d == 0) {
                         continue;
                     }
-                    let root = if path.starts_with("managedReferences[") {
-                        "references"
-                    } else {
-                        &path[..dot]
-                    };
-                    if base_map.and_then(|m| m.get(root)).is_none() {
+                    if is_path_parent_absent(base_map, path) {
                         has_absent_nested_or_array = true;
                         break 'layers;
                     }
@@ -309,6 +301,74 @@ pub(crate) fn collect_replay_doc_info(docs: &[Document]) -> (Vec<(String, i64)>,
         replay_refs.into_iter().collect(),
         has_absent_nested_or_array,
     )
+}
+
+fn is_path_parent_absent(base_map: Option<&unbound_yaml::Map>, path: &str) -> bool {
+    let Some(base_map) = base_map else {
+        return true;
+    };
+    if path.starts_with("managedReferences[") {
+        return base_map.get("references").is_none();
+    }
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let mut cur_map = Some(base_map);
+    let mut cur_val: Option<&Value> = None;
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i];
+        if part == "Array" {
+            let Some(&next) = parts.get(i + 1) else {
+                return false;
+            };
+            if next == "size" {
+                return cur_val.is_none_or(|v| matches!(v, Value::Null));
+            }
+            if let Some(rest) = next.strip_prefix("data[").and_then(|s| s.strip_suffix(']'))
+                && let Ok(idx) = rest.parse::<usize>()
+            {
+                let Some(val) = cur_val else {
+                    return true;
+                };
+                if matches!(val, Value::Null) {
+                    return true;
+                }
+                if i + 2 >= parts.len() {
+                    return false;
+                }
+                if let Some(seq) = val.as_seq() {
+                    let Some(elem) = seq.get(idx) else {
+                        return true;
+                    };
+                    cur_val = Some(elem);
+                    cur_map = elem.as_map();
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        let is_leaf = i + 1 >= parts.len();
+        if is_leaf {
+            return cur_map.is_none();
+        }
+        let Some(map) = cur_map else {
+            return true;
+        };
+        let Some(next_val) = map.get(part) else {
+            return true;
+        };
+        if matches!(next_val, Value::Null) {
+            return true;
+        }
+        cur_val = Some(next_val);
+        cur_map = next_val.as_map();
+        i += 1;
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -816,7 +876,28 @@ MonoBehaviour:
         assert_eq!(refs_present, refs);
         assert!(
             !has_absent_present,
-            "control: present root in base must not flag has_absent"
+            "control: present parent in base must not flag has_absent"
+        );
+
+        // Nested sub-field absent beneath an existing root map (`data.scores` absent while `data` exists).
+        let yaml_sub_absent = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &100
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: aabbccdd11223344556677889900aabb, type: 3}
+  m_UnboundModificationLayers:
+    base:
+      data:
+        format: 0
+    replay:
+    - - - data.scores.Array.size
+        - 2
+"#;
+        let docs_sub_absent = unbound_yaml::parse_documents(yaml_sub_absent).unwrap();
+        let (_, has_sub_absent) = collect_replay_doc_info(&docs_sub_absent);
+        assert!(
+            has_sub_absent,
+            "absent nested array beneath an existing root map must set has_absent"
         );
     }
 }
