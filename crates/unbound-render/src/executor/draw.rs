@@ -1555,6 +1555,7 @@ impl UnityRenderer {
             if let Some(name) = &pass.grab {
                 if let Some(copy) = self.grab(
                     name,
+                    pass.grab_shared,
                     target.texture.clone(),
                     (target.width, target.height),
                     target.alpha_one,
@@ -2129,6 +2130,7 @@ impl UnityRenderer {
                     let name = unbound_shaders::fetch::texture(index);
                     match self.grab(
                         name,
+                        false,
                         texture,
                         (target.width, target.height),
                         alpha_one,

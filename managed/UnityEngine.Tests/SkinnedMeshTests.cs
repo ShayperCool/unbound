@@ -810,5 +810,68 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(parent);
             }
         }
+
+        [Fact]
+        public void SamePassStaticUvAndIndexUpdatesPropagateImmediatelyToSkinnedDrawMesh()
+        {
+            var s = OneBoneSkin();
+            try
+            {
+                NextSkinningFrame();
+                var initial = s.renderer.DrawGeometry(out _);
+                Assert.NotSame(s.mesh, initial);
+                var uv3 = new System.Collections.Generic.List<Vector3>();
+                initial.GetUVs(3, uv3);
+                Assert.Empty(uv3);
+
+                // Mutate static UV3, vertex colors, and submesh indices in the SAME SkinPass
+                // (without calling NextSkinningFrame) as happens when Start() updates sharedMesh
+                // after an earlier Camera.Render() in the same frame.
+                var firstUv3 = new[] { Vector3.up, Vector3.right, Vector3.forward };
+                var firstColors = new[] { Color.red, Color.green, Color.blue };
+                s.mesh.SetUVs(3, firstUv3);
+                s.mesh.colors = firstColors;
+                s.mesh.SetTriangles(new[] { 0, 2, 1 }, 0);
+
+                // 1. TryGetCurrentPassSkinnedMesh must immediately sync static attributes and indices.
+                Assert.True(s.renderer.TryGetCurrentPassSkinnedMesh(out var fastMesh, out _));
+                Assert.Same(initial, fastMesh);
+                fastMesh.GetUVs(3, uv3);
+                Assert.Equal(3, uv3.Count);
+                for (int i = 0; i < 3; i++)
+                {
+                    Assert.Equal(firstUv3[i], uv3[i]);
+                    Assert.Equal(firstColors[i], fastMesh.colors[i]);
+                }
+                Assert.Equal(new[] { 0, 2, 1 }, fastMesh.triangles);
+
+                // 2. Subsequent same-pass UV3 mutation must propagate through DrawGeometry().
+                var secondUv3 = new[] { Vector3.down, Vector3.left, Vector3.back };
+                s.mesh.SetUVs(3, secondUv3);
+                var redrawn = s.renderer.DrawGeometry(out _);
+                Assert.Same(initial, redrawn);
+                redrawn.GetUVs(3, uv3);
+                Assert.Equal(3, uv3.Count);
+                for (int i = 0; i < 3; i++)
+                    Assert.Equal(secondUv3[i], uv3[i]);
+
+                // 3. Subsequent same-pass UV3 mutation marks NeedsSkinForCurrentPass() and
+                //    propagates through SkinBatch().
+                var thirdUv3 = new[] { new Vector3(0.2f, 0.4f, 0.6f), new Vector3(0.6f, 0.4f, 0.2f), Vector3.one };
+                s.mesh.SetUVs(3, thirdUv3);
+                Assert.True(s.renderer.NeedsSkinForCurrentPass);
+                SkinnedMeshRenderer.SkinBatch(new[] { s.renderer });
+                Assert.False(s.renderer.NeedsSkinForCurrentPass);
+                initial.GetUVs(3, uv3);
+                Assert.Equal(3, uv3.Count);
+                for (int i = 0; i < 3; i++)
+                    Assert.Equal(thirdUv3[i], uv3[i]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(s.root);
+                Object.DestroyImmediate(s.mesh);
+            }
+        }
     }
 }

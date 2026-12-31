@@ -117,6 +117,9 @@ pub struct ResolvedPass {
     pub stencil_ref: u32,
     /// A `GrabPass`: the texture it copies the target into (it draws nothing).
     pub grab: Option<String>,
+    /// True when `GrabPass { "Name" }` explicitly named a texture (including `"_GrabTexture"`),
+    /// which Unity grabs once per camera render; false for unnamed `GrabPass {}` (grabbed per draw).
+    pub grab_shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -526,6 +529,7 @@ impl Resolver {
                         light_mode: None,
                     };
                     let program_hash = program.content_hash();
+                    let grab_shared = !name.is_empty();
                     return Ok(ResolvedPass {
                         program,
                         program_hash,
@@ -536,6 +540,7 @@ impl Resolver {
                         } else {
                             name.clone()
                         }),
+                        grab_shared,
                     });
                 }
                 let program = self.pass_program(lab, pass)?;
@@ -547,6 +552,7 @@ impl Resolver {
                     state,
                     stencil_ref,
                     grab: None,
+                    grab_shared: false,
                 })
             })
             .collect()

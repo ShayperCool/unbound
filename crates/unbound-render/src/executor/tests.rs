@@ -3590,6 +3590,7 @@ fn downlevel_no_view_formats_resolve_grab_copy_and_midframe_color_space() {
     assert_eq!(srgb_tex.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
     let _ = renderer.grab(
         "_TestGrabLinear",
+        true,
         Some((linear_tex, 0, 0)),
         (4, 4),
         false,
@@ -3609,6 +3610,7 @@ fn downlevel_no_view_formats_resolve_grab_copy_and_midframe_color_space() {
     );
     let _ = renderer.grab(
         "_TestGrabSrgb",
+        true,
         Some((srgb_tex, 0, 0)),
         (4, 4),
         false,
@@ -5383,5 +5385,202 @@ fn deferred_fullscreen_quad_raw_winding_not_culled_when_camera_looks_away_from_o
         [0, 0, 0, 255],
         "control: raw_winding=false on det3<0 inverse-VP quad must reproduce backface culling"
     );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+#[cfg(feature = "runtime-shader-compile")]
+fn grab_pass_named_grab_texture_shares_single_capture_per_camera_while_unnamed_re_grabs() {
+    let mk_shader = |name: &str, grab_decl: &str| {
+        format!(
+            r#"
+Shader "Test/{name}" {{
+    SubShader {{
+        {grab_decl}
+        Pass {{
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _GrabTexture;
+            SamplerState sampler_GrabTexture;
+            struct appdata {{ float4 vertex : POSITION; float2 uv : TEXCOORD0; }};
+            struct v2f {{ float4 pos : SV_POSITION; float2 uv : TEXCOORD0; }};
+            v2f vert(appdata v) {{
+                v2f o;
+                o.pos = float4(v.vertex.xy, 0.5, 1.0);
+                o.uv = v.uv;
+                return o;
+            }}
+            float4 frag(v2f i) : SV_Target {{
+                float4 bg = _GrabTexture.Sample(sampler_GrabTexture, i.uv);
+                return float4(saturate(bg.rgb + float3(0.4, 0.4, 0.4)), 1.0);
+            }}
+            ENDHLSL
+        }}
+    }}
+}}
+"#
+        )
+    };
+    let named_src = mk_shader("NamedGrabDefault", r#"GrabPass { "_GrabTexture" }"#);
+    let unnamed_src = mk_shader("UnnamedGrabDefault", "GrabPass { }");
+    let Some((mut renderer, _gpu_lock, tmp_dir)) = test_renderer_with_shaders(
+        "grab_pass_named_vs_unnamed",
+        &[
+            ("NamedGrabDefault.shader", named_src.as_str()),
+            ("UnnamedGrabDefault.shader", unnamed_src.as_str()),
+        ],
+        Vec::new(),
+    ) else {
+        return;
+    };
+
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 32,
+            height: 32,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        1,
+        owned::Material {
+            shader: "Test/NamedGrabDefault".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        2,
+        owned::Material {
+            shader: "Test/UnnamedGrabDefault".into(),
+            ..Default::default()
+        },
+    ));
+
+    let make_draw = |material: u64| {
+        Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material,
+            pass: -1,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+        })
+    };
+
+    let run_two_draws =
+        |renderer: &mut UnityRenderer, material: u64, second_camera: bool| -> Vec<u8> {
+            let mut cmds = vec![
+                Command::BeginFrame {
+                    screen_width: 32,
+                    screen_height: 32,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.1, 0.1, 0.2, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                make_draw(material),
+            ];
+            if second_camera {
+                cmds.push(Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                });
+                cmds.push(Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                });
+            }
+            cmds.push(make_draw(material));
+            cmds.push(Command::EndFrame);
+            renderer.execute(cmds.into());
+            renderer
+                .read_texture(30, 0, 0, [0, 0, 32, 32], TextureReadOptions::default())
+                .expect("read grab pass target")
+        };
+
+    let assert_uniform_tiles = |px: &[u8], expected: [u8; 3], label: &str| {
+        let mut global_max = 0i32;
+        for ty in 0..4usize {
+            for tx in 0..4usize {
+                let mut tile_max = 0i32;
+                for y in (ty * 8)..((ty + 1) * 8) {
+                    for x in (tx * 8)..((tx + 1) * 8) {
+                        let o = (y * 32 + x) * 4;
+                        for c in 0..3 {
+                            let d = (px[o + c] as i32 - expected[c] as i32).abs();
+                            tile_max = tile_max.max(d);
+                            global_max = global_max.max(d);
+                        }
+                    }
+                }
+                assert!(
+                    tile_max <= 2,
+                    "{label}: tile ({tx},{ty}) max diff {tile_max} > 2 vs expected {expected:?}"
+                );
+            }
+        }
+        assert!(global_max <= 2, "{label}: global max diff {global_max} > 2");
+    };
+
+    // 1. Named GrabPass { "_GrabTexture" } grabs once per camera render:
+    //    Both overlapping draws sample clear (0.1, 0.1, 0.2) and output (0.5, 0.5, 0.6) ~= (128, 128, 153).
+    let named_px = run_two_draws(&mut renderer, 1, false);
+    assert_uniform_tiles(
+        &named_px,
+        [128, 128, 153],
+        "named GrabPass { \"_GrabTexture\" }",
+    );
+
+    // 2. Control: Unnamed GrabPass {} grabs before every draw:
+    //    Draw 1 outputs (0.5, 0.5, 0.6); draw 2 re-grabs it and outputs (0.9, 0.9, 1.0) ~= (230, 230, 255).
+    let unnamed_px = run_two_draws(&mut renderer, 2, false);
+    assert_uniform_tiles(&unnamed_px, [230, 230, 255], "unnamed GrabPass {} control");
+
+    // 3. Control: A new Camera resets per-camera named grab cache, so draw 2 re-grabs (0.5, 0.5, 0.6)
+    //    and outputs (0.9, 0.9, 1.0) ~= (230, 230, 255).
+    let second_cam_px = run_two_draws(&mut renderer, 1, true);
+    assert_uniform_tiles(
+        &second_cam_px,
+        [230, 230, 255],
+        "named GrabPass across second camera control",
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

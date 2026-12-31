@@ -2577,23 +2577,26 @@ impl UnityRenderer {
 
     /// A `GrabPass` into `name`: the texture (the target's size and format, made or remade as
     /// needed) and its `_TexelSize` set as globals, and the copy of the target into it; none
-    /// when a named texture was grabbed in this camera's render already (measured: Unity grabs
-    /// those once per camera render, `_GrabTexture` for every object). Framebuffer fetch's copy
-    /// is one too, made before each draw that reads it.
+    /// when a named texture (`shared == true`, including named `GrabPass { "_GrabTexture" }`)
+    /// was grabbed in this camera's render already (Unity grabs named textures once per camera
+    /// render, unnamed `GrabPass {}` for every object). Framebuffer fetch's copy is one too
+    /// (`shared == false`), made before each draw that reads it.
     pub(super) fn grab(
         &mut self,
         name: &str,
+        shared: bool,
         texture: Option<(wgpu::Texture, u32, u32)>,
         (width, height): (u32, u32),
         alpha_one: bool,
         native_packed: wgpu::MetalPackedFormat,
     ) -> Option<Copy> {
-        // `_GrabTexture` and the framebuffer fetch copies are made for every draw.
-        if name != "_GrabTexture"
-            && !name.starts_with(unbound_shaders::fetch::TEXTURE_PREFIX)
-            && !self.targets.grabbed.insert(name.to_string())
-        {
-            return None;
+        // Unnamed `GrabPass {}` and framebuffer fetch copies are made for every draw;
+        // any named `GrabPass { "Name" }` (including `"_GrabTexture"`) grabs once per camera.
+        if shared && !name.starts_with(unbound_shaders::fetch::TEXTURE_PREFIX) {
+            if self.targets.grabbed.contains(name) {
+                return None;
+            }
+            self.targets.grabbed.insert(name.to_string());
         }
         let (source, layer, mip) = texture?;
         // A multisampled source (a framebuffer fetch's target) is copied whole, samples kept.

@@ -258,7 +258,11 @@ namespace UnityEngine
                     var r = renderers[i];
                     if (r == null || r.m_Mesh == null) continue;
                     if (filterSkinning && (!r.Skinning || r.ClothSimulating)) continue;
-                    if (r.m_Skinned != null && r.m_SkinnedEpoch == pass && r.m_SkinnedSource == r.m_Mesh) continue;
+                    if (r.m_Skinned != null && r.m_SkinnedEpoch == pass && r.m_SkinnedSource == r.m_Mesh)
+                    {
+                        r.SyncPendingStaticAndIndices(r.m_Mesh);
+                        continue;
+                    }
 
                     int prevEpoch = r.m_SkinnedEpoch;
                     r.PreparePassTransition();
@@ -318,18 +322,7 @@ namespace UnityEngine
 
                             if (!changed && CheckStaticBoneVersions(r, boneCount, rooted, topo))
                             {
-                                if (r.m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
-                                {
-                                    r.m_Skinned.ShareDrawIndices(mesh);
-                                    r.m_Skinned.MarkIndicesDirtyForFullUpload();
-                                    r.m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
-                                }
-                                if (r.m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion)
-                                {
-                                    r.m_Skinned.SyncStaticAttributesFrom(mesh);
-                                    r.m_Skinned.SetSkinOutputLayout();
-                                    r.m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
-                                }
+                                r.SyncPendingStaticAndIndices(mesh);
                                 if (r.m_GraphicsOutputRequested) r.m_Skinned.MarkGraphicsVerticesDirty();
                                 r.m_SkinnedEpoch = pass;
                                 continue;
@@ -745,12 +738,33 @@ namespace UnityEngine
             }
         }
 
+        bool HasPendingStaticOrIndexSync(Mesh mesh) =>
+            m_SkinCache.Valid && (m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion
+                || m_SkinCache.IndicesVersion != mesh.m_IndicesVersion);
+
+        void SyncPendingStaticAndIndices(Mesh mesh)
+        {
+            if (!m_SkinCache.Valid || m_Skinned == null || m_Skinned.m_Destroyed) return;
+            if (m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+            {
+                m_Skinned.ShareDrawIndices(mesh);
+                m_Skinned.MarkIndicesDirtyForFullUpload();
+                m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+            }
+            if (m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion)
+            {
+                m_Skinned.SyncStaticAttributesFrom(mesh);
+                m_Skinned.SetSkinOutputLayout();
+                m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
+            }
+        }
+
         /// <summary>Whether this renderer still needs its pass skin computed for <see cref="SkinPass"/>
         /// and can participate in a parallel <see cref="SkinBatch"/> dispatch.</summary>
         internal bool NeedsSkinForCurrentPass =>
             m_Mesh != null
             && !forceMatrixRecalculationPerRender
-            && !(m_Skinned != null && m_SkinnedEpoch == SkinPass && m_SkinnedSource == m_Mesh)
+            && !(m_Skinned != null && m_SkinnedEpoch == SkinPass && m_SkinnedSource == m_Mesh && !HasPendingStaticOrIndexSync(m_Mesh))
             && (IsSkinned || HasShapes || m_GraphicsOutputRequested)
             && !ClothSimulating;
 
@@ -768,6 +782,7 @@ namespace UnityEngine
             if (m_Skinned == null || m_Skinned.m_Destroyed || m_SkinnedEpoch != SkinPass || m_SkinnedSource != m_Mesh
                 || m_Skinned.HasGraphicsBufferSync)
                 return false;
+            SyncPendingStaticAndIndices(m_Mesh);
             skinRoot = SkinRoot;
             if (skinRoot == null)
                 return false;
@@ -1160,7 +1175,11 @@ namespace UnityEngine
                 finally { SwapNowSkin(); }
             }
             int pass = SkinPass;
-            if (m_Skinned != null && m_SkinnedEpoch == pass && m_SkinnedSource == m_Mesh) return m_Skinned;
+            if (m_Skinned != null && m_SkinnedEpoch == pass && m_SkinnedSource == m_Mesh)
+            {
+                SyncPendingStaticAndIndices(m_Mesh);
+                return m_Skinned;
+            }
             PreparePassTransition();
             m_SkinnedEpoch = pass;
             return Skin(rooted: true);
@@ -1489,18 +1508,7 @@ namespace UnityEngine
 
             if (!changed)
             {
-                if (m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
-                {
-                    m_Skinned.ShareDrawIndices(mesh);
-                    m_Skinned.MarkIndicesDirtyForFullUpload();
-                    m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
-                }
-                if (m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion)
-                {
-                    m_Skinned.SyncStaticAttributesFrom(mesh);
-                    m_Skinned.SetSkinOutputLayout();
-                    m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
-                }
+                SyncPendingStaticAndIndices(mesh);
                 // A renderer whose GPU skin buffer was handed out (GetVertexBuffer / EffectSkin) may
                 // have had its GPU buffer modified by a compute shader; refresh the GPU vertex stream
                 // on each skinning pass even when the CPU pose did not change (tests/projects/renderapi

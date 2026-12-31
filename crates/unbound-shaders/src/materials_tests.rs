@@ -679,3 +679,83 @@ fn kind_aware_material_lookup_resolves_texture_and_value_sharing_a_name() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grab_pass_named_vs_unnamed_sets_grab_shared_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_grab_shared_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mk = |name: &str, grab_line: &str| {
+        format!(
+            r#"Shader "Tests/{name}" {{
+                SubShader {{
+                    {grab_line}
+                    Pass {{
+                        CGPROGRAM
+                        #pragma vertex vert
+                        #pragma fragment frag
+                        float4 vert(float4 v : POSITION) : SV_POSITION {{ return v; }}
+                        fixed4 frag() : SV_Target {{ return 1; }}
+                        ENDCG
+                    }}
+                }}
+            }}"#
+        )
+    };
+    std::fs::write(
+        dir.join("NamedGrabDefault.shader"),
+        mk("NamedGrabDefault", r#"GrabPass { "_GrabTexture" }"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("UnnamedGrab.shader"),
+        mk("UnnamedGrab", "GrabPass { }"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("NamedGrabCustom.shader"),
+        mk("NamedGrabCustom", r#"GrabPass { "_CustomGrab" }"#),
+    )
+    .unwrap();
+
+    let mut r = Resolver::new(ShaderIndex::scan(&[dir.clone()]));
+
+    let named_default = r.resolve(&Material {
+        shader: "Tests/NamedGrabDefault".into(),
+        ..Default::default()
+    });
+    let p_named = named_default.all[0].as_ref().unwrap();
+    assert_eq!(p_named.grab.as_deref(), Some("_GrabTexture"));
+    assert!(
+        p_named.grab_shared,
+        "Named GrabPass {{ \"_GrabTexture\" }} must grab once per camera render (grab_shared=true)"
+    );
+
+    let unnamed = r.resolve(&Material {
+        shader: "Tests/UnnamedGrab".into(),
+        ..Default::default()
+    });
+    let p_unnamed = unnamed.all[0].as_ref().unwrap();
+    assert_eq!(p_unnamed.grab.as_deref(), Some("_GrabTexture"));
+    assert!(
+        !p_unnamed.grab_shared,
+        "Unnamed GrabPass {{}} must grab per draw (grab_shared=false)"
+    );
+
+    let named_custom = r.resolve(&Material {
+        shader: "Tests/NamedGrabCustom".into(),
+        ..Default::default()
+    });
+    let p_custom = named_custom.all[0].as_ref().unwrap();
+    assert_eq!(p_custom.grab.as_deref(), Some("_CustomGrab"));
+    assert!(p_custom.grab_shared);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
