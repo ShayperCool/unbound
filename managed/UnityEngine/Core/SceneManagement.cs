@@ -633,12 +633,18 @@ namespace UnityEngine.SceneManagement
             int prefetchEpoch = System.Threading.Volatile.Read(ref s_PrefetchEpoch);
             bool packAtlases = Application.isPlaying;
             string prefetchKey = data.LoadKey ?? data.Path;
-            bool canPrefetch = Unbound.Runtime.Native.IsReady
+            bool hasNativeRpc = Unbound.Runtime.Native.IsReady || Unbound.Runtime.Native.CallOverride != null;
+            bool canPrefetch = hasNativeRpc
                 && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
                 && !string.IsNullOrEmpty(prefetchKey)
                 && !prefetchKey.StartsWith("bundle:", StringComparison.Ordinal)
                 && !prefetchKey.StartsWith("meta:", StringComparison.Ordinal)
                 && !prefetchKey.StartsWith("raw:", StringComparison.Ordinal);
+            bool earlySyncPrefetch = !async
+                && canPrefetch
+                && Compat.SceneAsyncPreparationMeasured
+                && Application.IsPlayingRuntime;
+            System.Threading.Tasks.Task earlySyncTask = null;
             AssetBundle bundlePrefetchOwner = null;
             ulong bundlePrefetchId = 0;
             bool canBundlePrefetch = async
@@ -658,11 +664,11 @@ namespace UnityEngine.SceneManagement
                 System.Threading.Volatile.Write(ref prefetchGen, result.Generation);
                 if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
                 {
-                    if (result.Generation != 0 && Unbound.Runtime.Native.IsReady)
+                    if (result.Generation != 0 && hasNativeRpc)
                         Unbound.Runtime.Native.ClearScenePrefetch(result.Generation);
                     return;
                 }
-                if (async && (result.WarmPrefabs == null || result.WarmPrefabs.Length == 0))
+                if ((async || earlySyncPrefetch) && (result.WarmPrefabs == null || result.WarmPrefabs.Length == 0))
                 {
                     System.Threading.Volatile.Write(ref triedOffMainDocs, true);
                     long tOffMain = StageProfile.BeginTimestamp();
@@ -680,10 +686,16 @@ namespace UnityEngine.SceneManagement
                 bundlePrefetchOwner = null;
                 System.Threading.Volatile.Write(ref prefetchedDocuments, null);
                 bgDocsTask = null;
+                earlySyncTask = null;
                 ulong gen = (ulong)System.Threading.Interlocked.Exchange(ref prefetchGen, 0UL);
-                if (gen != 0 && Unbound.Runtime.Native.IsReady)
+                if (gen != 0 && hasNativeRpc)
                     Unbound.Runtime.Native.ClearScenePrefetch(gen);
             }
+            // Synchronous LoadScene executes on the next frame (ForcedFrame = frame + 1). Start
+            // native prefetch + off-main scene document parsing immediately so the remainder of the
+            // current frame overlaps with asset warming and .udoc decompression.
+            if (earlySyncPrefetch)
+                earlySyncTask = System.Threading.Tasks.Task.Run(RunPrefetchOnce);
             Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
                 ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
                 : canBundlePrefetch
@@ -804,6 +816,12 @@ namespace UnityEngine.SceneManagement
                 }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
+                if (earlySyncTask != null)
+                {
+                    try { if (!earlySyncTask.IsCompleted) earlySyncTask.Wait(); }
+                    catch (Exception) { }
+                    earlySyncTask = null;
+                }
                 RunPrefetchOnce();
                 var decoded = System.Threading.Volatile.Read(ref prefetchedDocuments);
                 if (decoded == null && bgDocsTask != null)

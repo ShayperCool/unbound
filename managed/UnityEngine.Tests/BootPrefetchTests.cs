@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -105,6 +106,84 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsDesktopPlayer = prevDesktop;
                 ProjectInfo.IsIosPlayer = prevIos;
                 AssetDatabaseRuntime.ClearInfoCache();
+            }
+        }
+
+        [Fact]
+        public void SynchronousLoadScene_StartsBackgroundPrefetchAndOffMainDocLoadBeforeNextFrame()
+        {
+            var prevCall = Native.CallOverride;
+            var prevDocLoader = Native.DocumentLoaderOverride;
+            var prevReader = SceneLoader.DocumentReader;
+            var prevBuildScenes = new List<(string Path, string Guid)>(ProjectInfo.BuildScenes);
+            string prevVersion = ProjectInfo.UnityVersion;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+
+            try
+            {
+                ProjectInfo.UnityVersion = "6000.0.71f1";
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                SceneLoader.DocumentReader = Native.LoadDocuments;
+                SceneManagerInternal.ResetPending();
+
+                var prefetchStarted = new System.Threading.ManualResetEventSlim(false);
+                var offMainCalled = new System.Threading.ManualResetEventSlim(false);
+                int clearedGen = 0;
+
+                Native.CallOverride = (method, req) =>
+                {
+                    if (method == "scene-prefetch")
+                    {
+                        prefetchStarted.Set();
+                        return "{\"generation\":42,\"guids\":[],\"warmPrefabs\":[]}";
+                    }
+                    if (method == "scene-prefetch-clear")
+                    {
+                        if (req.Contains("42")) System.Threading.Interlocked.Increment(ref clearedGen);
+                        return "true";
+                    }
+                    throw new InvalidOperationException($"unexpected call: {method}");
+                };
+                Native.DocumentLoaderOverride = key =>
+                {
+                    if (key.StartsWith("offmain:", StringComparison.Ordinal))
+                        offMainCalled.Set();
+                    return new List<YDocument>();
+                };
+
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.Add(("Assets/Scenes/NextLevel.unity", "11111111111111111111111111111111"));
+
+                // Calling synchronous LoadScene on frame N must kick off native scene-prefetch
+                // and off-main document loading immediately, before frame N+1's preparation step.
+                SceneManager.LoadScene("Assets/Scenes/NextLevel.unity", LoadSceneMode.Additive);
+
+                Assert.True(prefetchStarted.Wait(TimeSpan.FromSeconds(2)),
+                    "synchronous LoadScene must trigger scene-prefetch on frame N before frame N+1");
+                Assert.True(offMainCalled.Wait(TimeSpan.FromSeconds(2)),
+                    "synchronous LoadScene must trigger off-main document loading on frame N");
+
+                // ResetPending / cleanup must release generation 42 cleanly.
+                SceneManagerInternal.ResetPending();
+                Assert.True(System.Threading.Volatile.Read(ref clearedGen) >= 1,
+                    "pending synchronous LoadScene cleanup must clear prefetch generation 42");
+            }
+            finally
+            {
+                SceneManagerInternal.ResetPending();
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.AddRange(prevBuildScenes);
+                ProjectInfo.UnityVersion = prevVersion;
+                SceneLoader.DocumentReader = prevReader;
+                Native.DocumentLoaderOverride = prevDocLoader;
+                Native.CallOverride = prevCall;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsIosPlayer = prevIos;
             }
         }
     }

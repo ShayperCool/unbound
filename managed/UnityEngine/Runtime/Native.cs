@@ -537,8 +537,10 @@ namespace Unbound.Runtime
         /// main-thread callback is still required or the file cannot be read off-thread.</summary>
         internal static System.Collections.Generic.List<YDocument> TryLoadDocumentsOffMain(string pathOrGuid)
         {
+            if (string.IsNullOrEmpty(pathOrGuid)) return null;
+            if (DocumentLoaderOverride != null) return DocumentLoaderOverride("offmain:" + pathOrGuid);
             var fn = s_Api.LoadDocuments;
-            if (!s_Ready || fn == null || string.IsNullOrEmpty(pathOrGuid)) return null;
+            if (!s_Ready || fn == null) return null;
             try
             {
                 var key = Encoding.UTF8.GetBytes("offmain:" + pathOrGuid);
