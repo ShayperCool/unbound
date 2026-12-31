@@ -292,7 +292,7 @@ bitflags::bitflags! {
 type BindTarget = u32;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum VertexAttribKind {
+pub(super) enum VertexAttribKind {
     #[default]
     Float, // glVertexAttribPointer
     Integer, // glVertexAttribIPointer
@@ -366,10 +366,11 @@ struct AdapterShared {
     pretranslated_glsl_hits: core::sync::atomic::AtomicU64,
     /// Unbound: number of shader stages served from the persistent `.ugsl` disk cache without Naga.
     glsl_disk_cache_hits: core::sync::atomic::AtomicU64,
-    /// Unbound: per-GL-texture-object cache of `TEXTURE_BASE_LEVEL`, `TEXTURE_MAX_LEVEL`, and
-    /// `DEPTH_STENCIL_TEXTURE_MODE` so `BindTexture` skips redundant `glTexParameteri` calls.
-    #[cfg(native)]
-    texture_param_cache: Mutex<TextureParamCache>,
+    /// Unbound: consolidated GL context state shadow cache (program, enable caps, viewport,
+    /// scissor, depth/stencil/blend/primitive states, UBO/SSBO/texture/sampler/index/vertex
+    /// bindings, FBO attachments, and texture mip/depth-stencil parameters). Locked once per
+    /// `Queue::submit` instead of acquiring multiple per-command mutexes.
+    gl_state_cache: Mutex<GlStateCache>,
 }
 
 /// Unbound: per-texture-object cached GL texture parameters set by `C::BindTexture`.
@@ -432,10 +433,337 @@ impl TextureParamCache {
     }
 }
 
+/// Unbound: cached GLES 3.0 `glVertexAttribPointer` / `glVertexAttribIPointer` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedAttribPointer {
+    pub buffer: glow::Buffer,
+    pub count: i32,
+    pub format: u32,
+    pub kind: VertexAttribKind,
+    pub stride: i32,
+    pub offset: i32,
+}
+
+/// Unbound: cached GL 4.3 / GLES 3.1 `glVertexAttribFormat*` + `glVertexAttribBinding` descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CachedAttribFormat {
+    pub count: i32,
+    pub format: u32,
+    pub kind: VertexAttribKind,
+    pub offset: u32,
+    pub buffer_index: u32,
+}
+
+/// Unbound: cached GL 4.3 / GLES 3.1 `glBindVertexBuffer` descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedVertexBuffer {
+    pub raw: glow::Buffer,
+    pub offset: i32,
+    pub stride: i32,
+}
+
+/// Unbound: cached `glBindBufferRange` descriptor for UBO / SSBO slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedBufferRange {
+    pub buffer: glow::Buffer,
+    pub offset: i32,
+    pub size: i32,
+}
+
+/// Unbound: consolidated GL context state shadow cache for `Queue::submit` and `Device`.
+#[derive(Debug)]
+pub(super) struct GlStateCache {
+    pub program: Option<Option<glow::Program>>,
+    pub depth_test: Option<bool>,
+    pub stencil_test: Option<bool>,
+    pub scissor_test: Option<bool>,
+    pub cull_face_enabled: Option<bool>,
+    pub polygon_offset_fill: Option<bool>,
+    pub sample_alpha_to_coverage: Option<bool>,
+    pub depth_clamp: Option<bool>,
+    pub conservative_raster: Option<bool>,
+    pub viewport: Option<[i32; 4]>,
+    pub depth_range: Option<(u32, u32)>,
+    pub scissor_rect: Option<[i32; 4]>,
+    pub depth_func: Option<u32>,
+    pub depth_mask: Option<bool>,
+    pub depth_bias: Option<(u32, u32)>,
+    pub front_face: Option<u32>,
+    pub cull_face_mode: Option<u32>,
+    pub polygon_mode: Option<u32>,
+    pub blend_constant: Option<[u32; 4]>,
+    pub stencil_func_front: Option<(u32, i32, u32)>,
+    pub stencil_func_back: Option<(u32, i32, u32)>,
+    pub stencil_write_mask_front: Option<u32>,
+    pub stencil_write_mask_back: Option<u32>,
+    pub stencil_ops_front: Option<(u32, u32, u32)>,
+    pub stencil_ops_back: Option<(u32, u32, u32)>,
+    pub color_masks: [Option<wgt::ColorWrites>; crate::MAX_COLOR_ATTACHMENTS],
+    pub blend_enabled: [Option<bool>; crate::MAX_COLOR_ATTACHMENTS],
+    pub blend_descs: [Option<BlendDesc>; crate::MAX_COLOR_ATTACHMENTS],
+    pub active_texture_unit: Option<u32>,
+    pub bound_textures: [Option<(u32, glow::Texture)>; 32],
+    pub bound_samplers: [Option<Option<glow::Sampler>>; 32],
+    pub ubo_bindings: [Option<CachedBufferRange>; 32],
+    pub ssbo_bindings: [Option<CachedBufferRange>; 16],
+    /// Current `GL_ELEMENT_ARRAY_BUFFER` binding (`None` = unknown, `Some(b)` = bound `b`).
+    pub bound_element_buffer: Option<Option<glow::Buffer>>,
+    /// Most recent `SetIndexBuffer` target (used by `CopyBufferToBuffer` when restoring EBO).
+    pub last_index_buffer: Option<glow::Buffer>,
+    /// `Some(true)` = default FBO 0, `Some(false)` = `Queue::draw_fbo`, `None` = unknown.
+    pub draw_fbo_bound: Option<bool>,
+    pub read_fbo_dirty: bool,
+    pub draw_fbo_draw_buffers_count: Option<u8>,
+    pub draw_fbo_attachments: DrawFboAttachments,
+    pub vertex_attrib_cache: VertexAttribCache,
+    #[cfg(native)]
+    pub texture_param_cache: TextureParamCache,
+}
+
+impl Default for GlStateCache {
+    fn default() -> Self {
+        Self {
+            program: None,
+            depth_test: None,
+            stencil_test: None,
+            scissor_test: None,
+            cull_face_enabled: None,
+            polygon_offset_fill: None,
+            sample_alpha_to_coverage: None,
+            depth_clamp: None,
+            conservative_raster: None,
+            viewport: None,
+            depth_range: None,
+            scissor_rect: None,
+            depth_func: None,
+            depth_mask: None,
+            depth_bias: None,
+            front_face: None,
+            cull_face_mode: None,
+            polygon_mode: None,
+            blend_constant: None,
+            stencil_func_front: None,
+            stencil_func_back: None,
+            stencil_write_mask_front: None,
+            stencil_write_mask_back: None,
+            stencil_ops_front: None,
+            stencil_ops_back: None,
+            color_masks: [None; crate::MAX_COLOR_ATTACHMENTS],
+            blend_enabled: [None; crate::MAX_COLOR_ATTACHMENTS],
+            blend_descs: [None; crate::MAX_COLOR_ATTACHMENTS],
+            active_texture_unit: None,
+            bound_textures: core::array::from_fn(|_| None),
+            bound_samplers: core::array::from_fn(|_| None),
+            ubo_bindings: core::array::from_fn(|_| None),
+            ssbo_bindings: core::array::from_fn(|_| None),
+            bound_element_buffer: None,
+            last_index_buffer: None,
+            draw_fbo_bound: None,
+            read_fbo_dirty: true,
+            draw_fbo_draw_buffers_count: None,
+            draw_fbo_attachments: DrawFboAttachments::default(),
+            vertex_attrib_cache: VertexAttribCache::default(),
+            #[cfg(native)]
+            texture_param_cache: TextureParamCache::default(),
+        }
+    }
+}
+
+impl GlStateCache {
+    pub(super) fn need_program(&mut self, program: Option<glow::Program>) -> bool {
+        if self.program.as_ref() == Some(&program) {
+            return false;
+        }
+        self.program = Some(program);
+        true
+    }
+
+    pub(super) fn need_active_texture(&mut self, slot: u32) -> bool {
+        if self.active_texture_unit == Some(slot) {
+            return false;
+        }
+        self.active_texture_unit = Some(slot);
+        true
+    }
+
+    pub(super) fn need_bind_texture(
+        &mut self,
+        slot: u32,
+        target: u32,
+        texture: glow::Texture,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx < self.bound_textures.len() {
+            if let Some((prev_target, ref prev_tex)) = self.bound_textures[idx] {
+                if prev_target == target && *prev_tex == texture {
+                    return false;
+                }
+            }
+            self.bound_textures[idx] = Some((target, texture));
+        }
+        true
+    }
+
+    pub(super) fn invalidate_active_texture(&mut self) {
+        if let Some(unit) = self.active_texture_unit {
+            if (unit as usize) < self.bound_textures.len() {
+                self.bound_textures[unit as usize] = None;
+            }
+        } else {
+            for slot in self.bound_textures.iter_mut() {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn need_bind_sampler(&mut self, slot: u32, sampler: Option<glow::Sampler>) -> bool {
+        let idx = slot as usize;
+        if idx < self.bound_samplers.len() {
+            if self.bound_samplers[idx].as_ref() == Some(&sampler) {
+                return false;
+            }
+            self.bound_samplers[idx] = Some(sampler);
+        }
+        true
+    }
+
+    pub(super) fn need_bind_buffer_range(
+        &mut self,
+        target: u32,
+        slot: u32,
+        buffer: glow::Buffer,
+        offset: i32,
+        size: i32,
+    ) -> bool {
+        let desired = CachedBufferRange {
+            buffer,
+            offset,
+            size,
+        };
+        let table = match target {
+            glow::UNIFORM_BUFFER => &mut self.ubo_bindings[..],
+            glow::SHADER_STORAGE_BUFFER => &mut self.ssbo_bindings[..],
+            _ => return true,
+        };
+        let idx = slot as usize;
+        if idx < table.len() {
+            if table[idx].as_ref() == Some(&desired) {
+                return false;
+            }
+            table[idx] = Some(desired);
+        }
+        true
+    }
+
+    pub(super) fn need_bind_element_buffer(&mut self, buffer: Option<glow::Buffer>) -> bool {
+        if self.bound_element_buffer.as_ref() == Some(&buffer) {
+            return false;
+        }
+        self.bound_element_buffer = Some(buffer);
+        true
+    }
+
+    pub(super) fn on_bind_generic_buffer(&mut self, target: u32) {
+        match target {
+            glow::ARRAY_BUFFER => self.vertex_attrib_cache.invalidate_array_buffer(),
+            glow::ELEMENT_ARRAY_BUFFER => self.bound_element_buffer = None,
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_delete_buffer(&mut self, raw: glow::Buffer) {
+        if self.bound_element_buffer.as_ref() == Some(&Some(raw.clone())) {
+            self.bound_element_buffer = None;
+        }
+        if self.last_index_buffer.as_ref() == Some(&raw) {
+            self.last_index_buffer = None;
+        }
+        for slot in self.ubo_bindings.iter_mut() {
+            if slot.as_ref().is_some_and(|b| b.buffer == raw) {
+                *slot = None;
+            }
+        }
+        for slot in self.ssbo_bindings.iter_mut() {
+            if slot.as_ref().is_some_and(|b| b.buffer == raw) {
+                *slot = None;
+            }
+        }
+        self.vertex_attrib_cache.on_delete_buffer(&raw);
+    }
+
+    pub(super) fn on_delete_texture(&mut self, raw: glow::Texture) {
+        #[cfg(native)]
+        self.texture_param_cache.invalidate(raw.0.get());
+        for slot in self.bound_textures.iter_mut() {
+            if slot.as_ref().is_some_and(|(_, tex)| *tex == raw) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn on_delete_sampler(&mut self, raw: glow::Sampler) {
+        for slot in self.bound_samplers.iter_mut() {
+            if slot.as_ref().is_some_and(|s| s.as_ref() == Some(&raw)) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn on_delete_program(&mut self, program: glow::Program) {
+        if self.program.as_ref() == Some(&Some(program)) {
+            self.program = None;
+        }
+    }
+
+    pub(super) fn on_present(&mut self) {
+        self.scissor_test = None;
+        self.color_masks = [None; crate::MAX_COLOR_ATTACHMENTS];
+        self.draw_fbo_bound = None;
+        self.read_fbo_dirty = true;
+    }
+}
+
 impl AdapterShared {
     #[cfg(native)]
     pub(super) fn invalidate_texture_params(&self, tex_id: u32) {
-        self.texture_param_cache.lock().invalidate(tex_id);
+        self.gl_state_cache
+            .lock()
+            .texture_param_cache
+            .invalidate(tex_id);
+    }
+
+    pub(super) fn on_bind_texture(&self) {
+        self.gl_state_cache.lock().invalidate_active_texture();
+    }
+
+    pub(super) fn on_delete_texture(&self, raw: glow::Texture) {
+        self.gl_state_cache.lock().on_delete_texture(raw);
+    }
+
+    pub(super) fn on_bind_buffer(&self, target: u32) {
+        if target == glow::ARRAY_BUFFER || target == glow::ELEMENT_ARRAY_BUFFER {
+            self.gl_state_cache.lock().on_bind_generic_buffer(target);
+        }
+    }
+
+    pub(super) fn on_delete_buffer(&self, raw: glow::Buffer) {
+        self.gl_state_cache.lock().on_delete_buffer(raw);
+    }
+
+    pub(super) fn on_delete_sampler(&self, raw: glow::Sampler) {
+        self.gl_state_cache.lock().on_delete_sampler(raw);
+    }
+
+    pub(super) fn on_use_program(&self, program: Option<glow::Program>) {
+        self.gl_state_cache.lock().program = Some(program);
+    }
+
+    pub(super) fn on_delete_program(&self, program: glow::Program) {
+        self.gl_state_cache.lock().on_delete_program(program);
+    }
+
+    pub(super) fn on_present(&self) {
+        self.gl_state_cache.lock().on_present();
     }
 }
 
@@ -483,14 +811,18 @@ impl DrawFboAttachments {
     }
 }
 
-/// Unbound: tracks `main_vao` vertex attribute enable mask, attribute/binding divisors, and
-/// `GL_ARRAY_BUFFER` binding to eliminate redundant GL state calls inside `Queue::process`.
-#[derive(Clone, Copy, Debug)]
+/// Unbound: tracks `main_vao` vertex attribute enable mask, attribute/binding divisors,
+/// `GL_ARRAY_BUFFER` binding, GLES 3.0 attribute pointers, and GL 4.3/GLES 3.1 attribute formats
+/// and vertex buffer bindings to eliminate redundant GL state calls inside `Queue::process`.
+#[derive(Clone, Debug)]
 pub(super) struct VertexAttribCache {
     enabled_mask: u32,
     attrib_divisors: [u32; 32],
     binding_divisors: [u32; 32],
     bound_array_buffer: Option<Option<glow::Buffer>>,
+    attrib_pointers: [Option<CachedAttribPointer>; 32],
+    attrib_formats: [Option<CachedAttribFormat>; 32],
+    vertex_buffers: [Option<CachedVertexBuffer>; 32],
 }
 
 impl Default for VertexAttribCache {
@@ -500,6 +832,9 @@ impl Default for VertexAttribCache {
             attrib_divisors: [0; 32],
             binding_divisors: [0; 32],
             bound_array_buffer: None,
+            attrib_pointers: core::array::from_fn(|_| None),
+            attrib_formats: [None; 32],
+            vertex_buffers: core::array::from_fn(|_| None),
         }
     }
 }
@@ -509,8 +844,30 @@ impl VertexAttribCache {
         self.bound_array_buffer = None;
     }
 
+    pub(super) fn invalidate_attrib_pointer(&mut self, location: u32) {
+        if (location as usize) < self.attrib_pointers.len() {
+            self.attrib_pointers[location as usize] = None;
+        }
+    }
+
+    pub(super) fn on_delete_buffer(&mut self, raw: &glow::Buffer) {
+        if self.bound_array_buffer.as_ref() == Some(&Some(raw.clone())) {
+            self.bound_array_buffer = None;
+        }
+        for slot in self.attrib_pointers.iter_mut() {
+            if slot.as_ref().is_some_and(|p| p.buffer == *raw) {
+                *slot = None;
+            }
+        }
+        for slot in self.vertex_buffers.iter_mut() {
+            if slot.as_ref().is_some_and(|v| v.raw == *raw) {
+                *slot = None;
+            }
+        }
+    }
+
     pub(super) fn need_bind_array_buffer(&mut self, buffer: Option<glow::Buffer>) -> bool {
-        if self.bound_array_buffer == Some(buffer) {
+        if self.bound_array_buffer.as_ref() == Some(&buffer) {
             return false;
         }
         self.bound_array_buffer = Some(buffer);
@@ -524,6 +881,9 @@ impl VertexAttribCache {
                 return false;
             }
             self.enabled_mask |= bit;
+            // AMD 3500U workaround: re-enabling a previously disabled attribute forces
+            // `vertex_attrib_binding` to re-run when `VERTEX_BUFFER_LAYOUT` is active.
+            self.attrib_formats[location as usize] = None;
         }
         true
     }
@@ -555,6 +915,47 @@ impl VertexAttribCache {
                 return false;
             }
             self.binding_divisors[index as usize] = divisor;
+        }
+        true
+    }
+
+    pub(super) fn need_attrib_pointer(
+        &mut self,
+        location: u32,
+        desired: CachedAttribPointer,
+    ) -> bool {
+        let idx = location as usize;
+        if idx < self.attrib_pointers.len() {
+            if self.attrib_pointers[idx].as_ref() == Some(&desired) {
+                return false;
+            }
+            self.attrib_pointers[idx] = Some(desired);
+        }
+        true
+    }
+
+    pub(super) fn need_attrib_format(
+        &mut self,
+        location: u32,
+        desired: CachedAttribFormat,
+    ) -> bool {
+        let idx = location as usize;
+        if idx < self.attrib_formats.len() {
+            if self.attrib_formats[idx] == Some(desired) {
+                return false;
+            }
+            self.attrib_formats[idx] = Some(desired);
+        }
+        true
+    }
+
+    pub(super) fn need_vertex_buffer(&mut self, index: u32, desired: CachedVertexBuffer) -> bool {
+        let idx = index as usize;
+        if idx < self.vertex_buffers.len() {
+            if self.vertex_buffers[idx].as_ref() == Some(&desired) {
+                return false;
+            }
+            self.vertex_buffers[idx] = Some(desired);
         }
         true
     }
@@ -607,8 +1008,7 @@ impl fmt::Debug for AdapterShared {
             supports_parallel_shader_compile,
             pretranslated_glsl_hits: _,
             glsl_disk_cache_hits: _,
-            #[cfg(native)]
-                texture_param_cache: _,
+            gl_state_cache: _,
             max_msaa_samples,
             multisample_texture_mask,
         } = self;
@@ -674,11 +1074,6 @@ pub struct Queue {
     zero_buffer: glow::Buffer,
     temp_query_results: Mutex<Vec<u64>>,
     draw_buffer_count: AtomicU8,
-    current_index_buffer: Mutex<Option<glow::Buffer>>,
-    /// Unbound: currently attached color and depth/stencil slots on `draw_fbo`.
-    draw_fbo_attachments: Mutex<DrawFboAttachments>,
-    /// Unbound: cached VAO enable mask, divisors, and `GL_ARRAY_BUFFER` binding.
-    vertex_attrib_cache: Mutex<VertexAttribCache>,
 }
 
 impl Drop for Queue {
@@ -1198,20 +1593,20 @@ struct DepthState {
     mask: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct BlendComponent {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlendComponent {
     src: u32,
     dst: u32,
     equation: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct BlendDesc {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlendDesc {
     alpha: BlendComponent,
     color: BlendComponent,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ColorTargetDesc {
     mask: wgt::ColorWrites,
     blend: Option<BlendDesc>,

@@ -1417,8 +1417,7 @@ impl super::Adapter {
                     supports_parallel_shader_compile,
                     pretranslated_glsl_hits: Default::default(),
                     glsl_disk_cache_hits: Default::default(),
-                    #[cfg(native)]
-                    texture_param_cache: Default::default(),
+                    gl_state_cache: Default::default(),
                 }),
             },
             info: Self::make_info(vendor, renderer, version),
@@ -1592,9 +1591,6 @@ impl crate::Adapter for super::Adapter {
                 zero_buffer,
                 temp_query_results: Mutex::new(Vec::new()),
                 draw_buffer_count: AtomicU8::new(1),
-                current_index_buffer: Mutex::new(None),
-                draw_fbo_attachments: Default::default(),
-                vertex_attrib_cache: Default::default(),
             },
         })
     }

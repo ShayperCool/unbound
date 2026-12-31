@@ -1032,30 +1032,45 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .private_caps
             .contains(super::PrivateCapabilities::VERTEX_BUFFER_LAYOUT)
         {
-            for vat in pipeline.vertex_attributes.iter() {
-                let vb = pipeline.vertex_buffers[vat.buffer_index as usize]
-                    .as_ref()
-                    .unwrap();
-                // set the layout
-                self.cmd_buffer.commands.push(C::SetVertexAttribute {
-                    buffer: None,
-                    buffer_desc: vb.clone(),
-                    attribute_desc: vat.clone(),
-                });
+            if self.state.vertex_attributes.as_slice() != &pipeline.vertex_attributes[..] {
+                for vat in pipeline.vertex_attributes.iter() {
+                    if self.state.vertex_attributes.iter().any(|old| old == vat) {
+                        continue;
+                    }
+                    let vb = pipeline.vertex_buffers[vat.buffer_index as usize]
+                        .as_ref()
+                        .unwrap();
+                    // set the layout
+                    self.cmd_buffer.commands.push(C::SetVertexAttribute {
+                        buffer: None,
+                        buffer_desc: vb.clone(),
+                        attribute_desc: vat.clone(),
+                    });
+                }
+                self.state.vertex_attributes.clear();
+                for vat in pipeline.vertex_attributes.iter() {
+                    self.state.vertex_attributes.push(vat.clone());
+                }
             }
         } else if self.state.vertex_attributes.as_slice() != &pipeline.vertex_attributes[..] {
-            for vat in &self.state.vertex_attributes {
-                self.cmd_buffer
-                    .commands
-                    .push(C::UnsetVertexAttribute(vat.location));
+            for old in &self.state.vertex_attributes {
+                if !pipeline
+                    .vertex_attributes
+                    .iter()
+                    .any(|new_vat| new_vat.location == old.location)
+                {
+                    self.cmd_buffer
+                        .commands
+                        .push(C::UnsetVertexAttribute(old.location));
+                }
+            }
+            for vat in pipeline.vertex_attributes.iter() {
+                if !self.state.vertex_attributes.iter().any(|old| old == vat) {
+                    self.state.dirty_vbuf_mask |= 1 << vat.buffer_index;
+                }
             }
             self.state.vertex_attributes.clear();
-
-            self.state.dirty_vbuf_mask = 0;
-            // copy vertex attributes
             for vat in pipeline.vertex_attributes.iter() {
-                //Note: we can invalidate more carefully here.
-                self.state.dirty_vbuf_mask |= 1 << vat.buffer_index;
                 self.state.vertex_attributes.push(vat.clone());
             }
         }
@@ -1755,23 +1770,44 @@ pub mod dedup_self_test {
         }
         assert_eq!(count_attr_cmds(&enc), (3, 0));
 
-        // Different attribute offset -> emits UnsetVertexAttribute + SetVertexAttribute.
+        // Different attribute offset on the same location -> re-emits SetVertexAttribute
+        // without redundantly disabling and re-enabling the still-active location.
         unsafe {
             enc.set_render_pipeline(&p_diff_attr);
             enc.draw(0, 3, 0, 1);
         }
-        assert_eq!(count_attr_cmds(&enc), (4, 1));
+        assert_eq!(count_attr_cmds(&enc), (4, 0));
+
+        // Adding a second attribute location then dropping it unsets only the removed location.
+        let mut p_two_attrs = make_pipeline(6, 32, wgt::VertexStepMode::Vertex, 4, 0, None);
+        let mut attr1 = p_two_attrs.vertex_attributes[0].clone();
+        attr1.location = 1;
+        attr1.offset = 12;
+        p_two_attrs.vertex_attributes =
+            alloc::vec![p_two_attrs.vertex_attributes[0].clone(), attr1].into_boxed_slice();
+        unsafe {
+            enc.set_render_pipeline(&p_two_attrs);
+            enc.draw(0, 3, 0, 1);
+        }
+        // Buffer 0 re-emits both attributes (4 + 2 = 6), still 0 Unset.
+        assert_eq!(count_attr_cmds(&enc), (6, 0));
+        unsafe {
+            enc.set_render_pipeline(&p_diff_attr);
+            enc.draw(0, 3, 0, 1);
+        }
+        // Dropping location 1 emits UnsetVertexAttribute(1) without re-emitting unchanged location 0.
+        assert_eq!(count_attr_cmds(&enc), (6, 1));
 
         // Instanced step mode + first_instance change -> re-emits SetVertexAttribute on both draws.
         unsafe {
             enc.set_render_pipeline(&p_instanced);
             enc.draw(0, 3, 0, 1);
         }
-        assert_eq!(count_attr_cmds(&enc), (5, 1));
+        assert_eq!(count_attr_cmds(&enc), (7, 1));
         unsafe {
             enc.draw(0, 3, 2, 1);
         }
-        assert_eq!(count_attr_cmds(&enc), (6, 1));
+        assert_eq!(count_attr_cmds(&enc), (8, 1));
 
         // STORAGE_READ_WRITE -> VERTEX barrier must unset active attributes and only dirty
         // slots that actually hold a vertex buffer (slot 0), never leaving unused slots stuck.
@@ -1786,7 +1822,7 @@ pub mod dedup_self_test {
         }
         assert_eq!(enc.state.dirty_vbuf_mask, 1 << 0);
         assert!(enc.state.vertex_attributes.is_empty());
-        assert_eq!(count_attr_cmds(&enc), (6, 2));
+        assert_eq!(count_attr_cmds(&enc), (8, 2));
     }
 
     pub fn copy_query_results_invalidates_index_buffer_only_for_element_array_target() {

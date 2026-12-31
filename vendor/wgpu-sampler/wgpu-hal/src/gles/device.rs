@@ -957,6 +957,7 @@ impl super::Device {
             // This remapping is needed when explicit `layout(binding = N)` qualifiers are absent
             // from the shader source (GLES 3.00 / pre-translated ES 3.00 shaders on ES 3.1+).
             unsafe { gl.use_program(Some(program)) };
+            shared.on_use_program(Some(program));
             for (ref name, (register, slot)) in submitted.name_binding_map {
                 log::trace!("Get binding {name:?} from program {program:?}");
                 match register {
@@ -971,6 +972,7 @@ impl super::Device {
                             let index = unsafe { gl.get_shader_storage_block_index(program, name) }
                                 .unwrap();
                             log::error!("Unable to re-map shader storage block {name} to {index}");
+                            shared.on_delete_program(program);
                             unsafe { gl.delete_program(program) };
                             return Err(crate::DeviceError::Lost.into());
                         }
@@ -1483,6 +1485,7 @@ impl crate::Device for super::Device {
         }
 
         let raw = Some(unsafe { gl.create_buffer() }.map_err(|_| crate::DeviceError::OutOfMemory)?);
+        self.shared.on_bind_buffer(target);
         unsafe { gl.bind_buffer(target, raw) };
         let raw_size = desc
             .size
@@ -1567,6 +1570,7 @@ impl crate::Device for super::Device {
         if buffer.drop_guard.is_none() {
             if let Some(raw) = buffer.raw {
                 let gl = &self.shared.context.lock();
+                self.shared.on_delete_buffer(raw);
                 unsafe { gl.delete_buffer(raw) };
             }
         }
@@ -1597,6 +1601,7 @@ impl crate::Device for super::Device {
             }
             Some(raw) => {
                 let gl = &self.shared.context.lock();
+                self.shared.on_bind_buffer(buffer.target);
                 unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
                 let mut map_state = lock(&buffer.map_state);
                 let ptr = if let Some(map_read_allocation) = map_state.data.as_mut() {
@@ -1644,6 +1649,7 @@ impl crate::Device for super::Device {
         if core::mem::replace(&mut map_state.mapped, false) {
             if let Some(raw) = buffer.raw {
                 if map_state.data.is_none() {
+                    self.shared.on_bind_buffer(buffer.target);
                     unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
                     unsafe { gl.unmap_buffer(buffer.target) };
                     unsafe { gl.bind_buffer(buffer.target, None) };
@@ -1661,6 +1667,7 @@ impl crate::Device for super::Device {
         if map_state.mapped {
             if let Some(raw) = buffer.raw {
                 if map_state.data.is_none() {
+                    self.shared.on_bind_buffer(buffer.target);
                     unsafe { gl.bind_buffer(buffer.target, Some(raw)) };
                     for range in ranges {
                         let offset_of_current_mapping = map_state.offset_of_current_mapping;
@@ -1741,6 +1748,7 @@ impl crate::Device for super::Device {
             self.shared.invalidate_texture_params(raw.0.get());
             let target = super::Texture::get_info_from_desc(desc);
 
+            self.shared.on_bind_texture();
             unsafe { gl.bind_texture(target, Some(raw)) };
             //Note: this has to be done before defining the storage!
             match desc.format.sample_type(None, Some(self.shared.features)) {
@@ -1931,8 +1939,7 @@ impl crate::Device for super::Device {
                 }
                 super::TextureInner::DefaultRenderbuffer => {}
                 super::TextureInner::Texture { raw, .. } => {
-                    #[cfg(native)]
-                    self.shared.invalidate_texture_params(raw.0.get());
+                    self.shared.on_delete_texture(raw);
                     unsafe { gl.delete_texture(raw) };
                 }
                 #[cfg(webgl)]
@@ -2013,6 +2020,7 @@ impl crate::Device for super::Device {
                     )
                 };
                 if desc.swizzle == crate::TextureViewSwizzle::AlphaFromRed {
+                    self.shared.on_bind_texture();
                     unsafe {
                         gl.bind_texture(view_target, Some(view));
                         gl.tex_parameter_i32(
@@ -2077,9 +2085,8 @@ impl crate::Device for super::Device {
 
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
         if let (true, super::TextureInner::Texture { raw, .. }) = (view.owned, view.inner) {
-            #[cfg(native)]
-            self.shared.invalidate_texture_params(raw.0.get());
             let gl = &self.shared.context.lock();
+            self.shared.on_delete_texture(raw);
             unsafe { gl.delete_texture(raw) };
         }
         self.counters.texture_views.sub(1);
@@ -2176,6 +2183,7 @@ impl crate::Device for super::Device {
 
     unsafe fn destroy_sampler(&self, sampler: super::Sampler) {
         let gl = &self.shared.context.lock();
+        self.shared.on_delete_sampler(sampler.raw);
         unsafe { gl.delete_sampler(sampler.raw) };
         self.counters.samplers.sub(1);
     }
@@ -2542,9 +2550,11 @@ impl crate::Device for super::Device {
                 Ok(ref p) => p.program != pipeline.inner.program,
                 Err(_) => false,
             });
+            self.shared.on_delete_program(pipeline.inner.program);
             unsafe { gl.delete_program(pipeline.inner.program) };
         } else if !pipeline.inner.cached && Arc::strong_count(&pipeline.inner) == 1 {
             let gl = &self.shared.context.lock();
+            self.shared.on_delete_program(pipeline.inner.program);
             unsafe { gl.delete_program(pipeline.inner.program) };
         }
 
@@ -2581,6 +2591,7 @@ impl crate::Device for super::Device {
                 Ok(ref p) => p.program != pipeline.inner.program,
                 Err(_) => false,
             });
+            self.shared.on_delete_program(pipeline.inner.program);
             unsafe { gl.delete_program(pipeline.inner.program) };
         }
 

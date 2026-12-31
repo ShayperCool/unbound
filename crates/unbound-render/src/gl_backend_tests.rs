@@ -4196,6 +4196,7 @@ fn gles_queue_state_caches_fbo_texparam_vao_and_egl_swap_interval() {
     state_cache_self_test::draw_fbo_attachment_tracking_detaches_only_bound_slots_and_kinds();
     state_cache_self_test::texture_param_cache_skips_identical_binds_and_invalidates_on_recreate();
     state_cache_self_test::vertex_attrib_cache_dedups_binds_enables_and_divisors();
+    state_cache_self_test::gl_state_cache_dedups_and_invalidates_on_object_delete();
 
     // Uncapped present modes map to eglSwapInterval(0); VSync modes map to 1.
     assert_eq!(
@@ -4941,5 +4942,287 @@ fn gl_skinned_unscaled_root_rigid_model_rim_and_winding_parity() {
         &mut renderer,
         "Gl",
         9801,
+    );
+}
+
+#[test]
+fn gl_state_shadow_cache_handles_resource_destroy_and_recreate() {
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("gl_cache_recycle_shader"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @group(0) @binding(0) var tex: texture_2d<f32>;
+            @group(0) @binding(1) var samp: sampler;
+            @group(0) @binding(2) var<uniform> tint: vec4<f32>;
+
+            struct VsOut {
+                @builtin(position) pos: vec4<f32>,
+                @location(0) uv: vec2<f32>,
+            };
+
+            @vertex
+            fn vs(@location(0) pos: vec2<f32>) -> VsOut {
+                var o: VsOut;
+                o.pos = vec4<f32>(pos, 0.0, 1.0);
+                o.uv = vec2<f32>(0.5, 0.5);
+                return o;
+            }
+
+            @fragment
+            fn fs(i: VsOut) -> @location(0) vec4<f32> {
+                return textureSample(tex, samp, i.uv) * tint;
+            }
+            "#
+            .into(),
+        ),
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+
+    let verts: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+
+    let render_with_fresh_resources = |tex_rgba: [u8; 4], tint: [f32; 4]| -> [u8; 4] {
+        let vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of_val(&verts) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vb, 0, bytemuck::cast_slice(&verts));
+
+        let ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&ub, 0, bytemuck::cast_slice(&tint));
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            &tex_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let tex_view = tex.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ub.as_entire_binding(),
+                },
+            ],
+        });
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(4),
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = [data[0], data[1], data[2], data[3]];
+        drop(data);
+        readback.unmap();
+        // Explicitly drop resources so GL can recycle texture/buffer/sampler names on the next call.
+        drop(bg);
+        drop(tex_view);
+        drop(sampler);
+        drop(tex);
+        drop(ub);
+        drop(vb);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        px
+    };
+
+    // Pass 1: red texture * white tint -> red.
+    let px1 = render_with_fresh_resources([255, 0, 0, 255], [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(px1, [255, 0, 0, 255], "first draw must render red");
+
+    // Pass 2: after destroying and recreating VB, UB, texture, sampler (potentially recycling
+    // identical GL object IDs), green texture * half-blue/full-green tint must update immediately.
+    let px2 = render_with_fresh_resources([0, 255, 0, 255], [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(
+        px2,
+        [0, 255, 0, 255],
+        "second draw after GL handle destroy/recreate must render green, not stale red"
+    );
+
+    // Pass 3: white texture * blue tint -> blue.
+    let px3 = render_with_fresh_resources([255, 255, 255, 255], [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(
+        px3,
+        [0, 0, 255, 255],
+        "third draw after GL handle destroy/recreate must render blue"
     );
 }
