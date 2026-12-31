@@ -1415,13 +1415,18 @@ where
 }
 
 /// Every transform with a parent is listed in that parent's `m_Children`, once.
+/// Already-listed `m_Children` keep their authoritative order first; unlisted children
+/// (such as legacy `serializedVersion: 2` prefab variants predating `m_AddedGameObjects`)
+/// are appended stably sorted by `m_RootOrder` ascending, defaulting to `-1` when omitted
+/// (measured on Unity 6000.0.71f1).
 fn link_children(docs: &mut [Document]) {
+    const INVALID_ROOT_ORDER: i64 = -1;
     let mut index: FxHashMap<i64, usize> =
         FxHashMap::with_capacity_and_hasher(docs.len(), Default::default());
     for (i, d) in docs.iter().enumerate() {
         index.insert(d.file_id, i);
     }
-    let mut pending: FxHashMap<usize, Vec<i64>> = FxHashMap::default();
+    let mut pending: FxHashMap<usize, Vec<(i64, i64)>> = FxHashMap::default();
     let mut fathers: FxHashMap<i64, i64> = FxHashMap::default();
     for d in docs.iter() {
         if !is_transform(d.class_id) {
@@ -1430,15 +1435,26 @@ fn link_children(docs: &mut [Document]) {
         let father = file_id(d.body.get("m_Father"));
         fathers.insert(d.file_id, father);
         if let Some(&parent) = index.get(&father) {
-            pending.entry(parent).or_default().push(d.file_id);
+            let root_order = d
+                .body
+                .get("m_RootOrder")
+                .and_then(Value::as_i64)
+                .unwrap_or(INVALID_ROOT_ORDER);
+            pending
+                .entry(parent)
+                .or_default()
+                .push((d.file_id, root_order));
         }
     }
-    for (parent, children) in pending {
+    for (parent, mut children) in pending {
+        if children.len() > 1 {
+            children.sort_by_key(|&(_, order)| order);
+        }
         insert_refs_batch(
             &mut docs[parent].body,
             "m_Children",
             None,
-            children.iter().map(|&id| (id, -1)),
+            children.iter().map(|&(id, _)| (id, -1)),
         );
     }
     // Drop children entries that point at objects no longer present or parented elsewhere.

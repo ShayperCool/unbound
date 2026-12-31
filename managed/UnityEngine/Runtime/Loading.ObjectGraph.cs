@@ -538,6 +538,9 @@ namespace Unbound.Runtime
 
         internal static IEnumerable<YNode> RootRefs(YNode body) => body.Get("m_Roots")?.Seq() ?? Array.Empty<YNode>();
         internal static int RootOrder(YNode body) => body.Int("m_RootOrder");
+        // Missing m_RootOrder defaults to -1 when ordering unlisted children
+        // (measured on Unity 6000.0.71f1).
+        internal static int UnlistedChildRootOrder(YNode body) => body.Int("m_RootOrder", -1);
         internal static void ReadBehaviour(Behaviour component, YNode body) => component.m_Enabled = body.Bool("m_Enabled", true);
         internal static void ReadName(Object target, YNode body) => target.m_Name = body.Str("m_Name");
 
@@ -919,12 +922,38 @@ namespace Unbound.Runtime
                     }
                 }
             }
-            // Children whose parent does not list them.
+            // Children whose parent does not list them: append after listed m_Children in stable
+            // ascending m_RootOrder (default -1 when omitted, measured on Unity 6000.0.71f1).
+            Dictionary<Transform, List<(Transform T, int Order, int Index)>> unlistedChildren = null;
             for (int i = 0; i < transforms.Count; i++)
             {
-                var t = transforms[i].T;
+                var (t, body) = transforms[i];
                 if (t.m_Parent != null && attachedChildren.Add(t))
-                    t.m_Parent.m_Children.Add(t);
+                {
+                    unlistedChildren ??= new Dictionary<Transform, List<(Transform T, int Order, int Index)>>(ReferenceEqualityComparer.Instance);
+                    if (!unlistedChildren.TryGetValue(t.m_Parent, out var list))
+                    {
+                        list = new List<(Transform T, int Order, int Index)>();
+                        unlistedChildren[t.m_Parent] = list;
+                    }
+                    list.Add((t, UnlistedChildRootOrder(body), i));
+                }
+            }
+            if (unlistedChildren != null)
+            {
+                foreach (var (parent, list) in unlistedChildren)
+                {
+                    if (list.Count > 1)
+                    {
+                        list.Sort(static (a, b) =>
+                        {
+                            int c = a.Order.CompareTo(b.Order);
+                            return c != 0 ? c : a.Index.CompareTo(b.Index);
+                        });
+                    }
+                    for (int i = 0; i < list.Count; i++)
+                        parent.m_Children.Add(list[i].T);
+                }
             }
 
             int rootCap = Math.Min(goCount, 64);

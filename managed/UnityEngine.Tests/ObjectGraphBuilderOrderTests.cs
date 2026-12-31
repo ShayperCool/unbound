@@ -153,6 +153,127 @@ GameObject:
         }
 
         [Fact]
+        public void UnlistedChildrenSortByRootOrderDefaultingToMinusOneWhileListedStayAuthoritative()
+        {
+            const string yaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Name: Parent
+  m_Component:
+  - component: {fileID: 11}
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+  m_Children:
+  - {fileID: 21}
+  - {fileID: 31}
+--- !u!1 &20
+GameObject:
+  m_Name: ListedFirstOrder1
+  m_Component:
+  - component: {fileID: 21}
+--- !u!4 &21
+Transform:
+  m_GameObject: {fileID: 20}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: 1
+--- !u!1 &30
+GameObject:
+  m_Name: ListedSecondOrder0
+  m_Component:
+  - component: {fileID: 31}
+--- !u!4 &31
+Transform:
+  m_GameObject: {fileID: 30}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: 0
+--- !u!1 &40
+GameObject:
+  m_Name: UnlistedOrder1
+  m_Component:
+  - component: {fileID: 41}
+--- !u!4 &41
+Transform:
+  m_GameObject: {fileID: 40}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: 1
+--- !u!1 &50
+GameObject:
+  m_Name: UnlistedMissing
+  m_Component:
+  - component: {fileID: 51}
+--- !u!4 &51
+Transform:
+  m_GameObject: {fileID: 50}
+  m_Father: {fileID: 11}
+  m_Children: []
+--- !u!1 &60
+GameObject:
+  m_Name: UnlistedNeg1
+  m_Component:
+  - component: {fileID: 61}
+--- !u!4 &61
+Transform:
+  m_GameObject: {fileID: 60}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: -1
+--- !u!1 &70
+GameObject:
+  m_Name: UnlistedNeg2
+  m_Component:
+  - component: {fileID: 71}
+--- !u!4 &71
+Transform:
+  m_GameObject: {fileID: 70}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: -2
+--- !u!1 &80
+GameObject:
+  m_Name: UnlistedOrder0
+  m_Component:
+  - component: {fileID: 81}
+--- !u!4 &81
+Transform:
+  m_GameObject: {fileID: 80}
+  m_Father: {fileID: 11}
+  m_Children: []
+  m_RootOrder: 0
+";
+            var scene = SceneRegistry.Create("UnlistedRootOrderTest", "Assets/UnlistedRootOrderTest.unity", -1);
+            try
+            {
+                var file = ObjectGraphBuilder.Build(UnityYaml.Parse(yaml), scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
+                var parent = ((GameObject)file.Objects[10]).transform;
+                var names = new List<string>(parent.childCount);
+                for (int i = 0; i < parent.childCount; i++)
+                    names.Add(parent.GetChild(i).name);
+                Assert.Equal(
+                    new[]
+                    {
+                        "ListedFirstOrder1",
+                        "ListedSecondOrder0",
+                        "UnlistedNeg2",
+                        "UnlistedMissing",
+                        "UnlistedNeg1",
+                        "UnlistedOrder0",
+                        "UnlistedOrder1",
+                    },
+                    names);
+            }
+            finally
+            {
+                SceneRegistry.Forget(scene);
+            }
+        }
+
+        [Fact]
         public void LargeSceneBuildsAllComponentsLinearly()
         {
             const int count = 2000;

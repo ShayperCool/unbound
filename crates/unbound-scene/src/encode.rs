@@ -45,9 +45,9 @@ use unbound_yaml::{Document, Map, Value};
 pub const BINARY_MAGIC_V2: &[u8; 4] = b"UYB2";
 /// Current compact `YBinary` wire magic (`encode_documents`).
 pub const BINARY_MAGIC: &[u8; 4] = b"UYB3";
-/// Bump whenever the `YBinary` encoding layout or interning output changes so cached encoded
-/// documents invalidate.
-pub const BINARY_FORMAT_VERSION: u32 = 6;
+/// Bump whenever the `YBinary` encoding layout, interning, or flattened document output changes
+/// so cached encoded documents invalidate.
+pub const BINARY_FORMAT_VERSION: u32 = 7;
 
 /// Returns true when `bytes` starts with a supported `YBinary` magic (`UYB3` or legacy `UYB2`).
 #[inline]

@@ -2800,3 +2800,321 @@ Transform:
     assert!(stripped_layers.get("replay").is_none());
     assert!(stripped_layers.get("fields").is_some());
 }
+
+#[test]
+fn legacy_variant_unlisted_children_sort_by_root_order_preserving_listed_first() {
+    let base_guid = Guid::parse("0000000000000000000000000000e101").unwrap();
+    let banner_guid = Guid::parse("0000000000000000000000000000e102").unwrap();
+    let backdrop_guid = Guid::parse("0000000000000000000000000000e103").unwrap();
+
+    // Base prefab has three containers:
+    //  - EmptyContainer (&12): m_Children: []
+    //  - NonEmptyContainer (&22): m_Children: [BaseC0 (&24), BaseC1 (&26)]
+    //  - ListedControl (&32): m_Children: [ListedFirst (&34, m_RootOrder: 1), ListedSecond (&36, m_RootOrder: 0)]
+    let base_prefab = "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Name: Root
+  m_Component:
+  - component: {fileID: 11}
+--- !u!224 &11
+RectTransform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+  m_Children:
+  - {fileID: 12}
+  - {fileID: 22}
+  - {fileID: 32}
+--- !u!1 &13
+GameObject:
+  m_Name: EmptyContainer
+  m_Component:
+  - component: {fileID: 12}
+--- !u!224 &12
+RectTransform:
+  m_GameObject: {fileID: 13}
+  m_Father: {fileID: 11}
+  m_Children: []
+--- !u!1 &23
+GameObject:
+  m_Name: NonEmptyContainer
+  m_Component:
+  - component: {fileID: 22}
+--- !u!224 &22
+RectTransform:
+  m_GameObject: {fileID: 23}
+  m_Father: {fileID: 11}
+  m_Children:
+  - {fileID: 24}
+  - {fileID: 26}
+--- !u!1 &25
+GameObject:
+  m_Name: BaseC0
+  m_Component:
+  - component: {fileID: 24}
+--- !u!224 &24
+RectTransform:
+  m_GameObject: {fileID: 25}
+  m_Father: {fileID: 22}
+  m_Children: []
+  m_RootOrder: 0
+--- !u!1 &27
+GameObject:
+  m_Name: BaseC1
+  m_Component:
+  - component: {fileID: 26}
+--- !u!224 &26
+RectTransform:
+  m_GameObject: {fileID: 27}
+  m_Father: {fileID: 22}
+  m_Children: []
+  m_RootOrder: 1
+--- !u!1 &33
+GameObject:
+  m_Name: ListedControl
+  m_Component:
+  - component: {fileID: 32}
+--- !u!224 &32
+RectTransform:
+  m_GameObject: {fileID: 33}
+  m_Father: {fileID: 11}
+  m_Children:
+  - {fileID: 34}
+  - {fileID: 36}
+--- !u!1 &35
+GameObject:
+  m_Name: ListedFirst
+  m_Component:
+  - component: {fileID: 34}
+--- !u!224 &34
+RectTransform:
+  m_GameObject: {fileID: 35}
+  m_Father: {fileID: 32}
+  m_Children: []
+  m_RootOrder: 1
+--- !u!1 &37
+GameObject:
+  m_Name: ListedSecond
+  m_Component:
+  - component: {fileID: 36}
+--- !u!224 &36
+RectTransform:
+  m_GameObject: {fileID: 37}
+  m_Father: {fileID: 32}
+  m_Children: []
+  m_RootOrder: 0
+";
+
+    let banner_prefab = "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Name: Banner
+  m_Component:
+  - component: {fileID: 101}
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Father: {fileID: 0}
+  m_Children: []
+";
+
+    let backdrop_prefab = "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &200
+GameObject:
+  m_Name: Backdrop
+  m_Component:
+  - component: {fileID: 201}
+--- !u!224 &201
+RectTransform:
+  m_GameObject: {fileID: 200}
+  m_Father: {fileID: 0}
+  m_Children: []
+";
+
+    // Legacy serializedVersion: 2 variant (no m_AddedGameObjects):
+    // - Under EmptyContainer (&9012): Banner (m_RootOrder: 1) appears in YAML BEFORE Backdrop (m_RootOrder: 0).
+    // - Under NonEmptyContainer (&9022): five unlisted standalone children with orders [missing (-1), -1, 2, -2, 0]
+    //   must append AFTER [BaseC0, BaseC1] sorted stably as [Neg2, Missing, Neg1, Zero, Two].
+    let variant = format!(
+        "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &9000
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {base_guid}, type: 3}}
+--- !u!224 &9012 stripped
+RectTransform:
+  m_CorrespondingSourceObject: {{fileID: 12, guid: {base_guid}, type: 3}}
+  m_PrefabInstance: {{fileID: 9000}}
+--- !u!224 &9022 stripped
+RectTransform:
+  m_CorrespondingSourceObject: {{fileID: 22, guid: {base_guid}, type: 3}}
+  m_PrefabInstance: {{fileID: 9000}}
+--- !u!1001 &9100
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 9012}}
+    m_Modifications:
+    - target: {{fileID: 101, guid: {banner_guid}, type: 3}}
+      propertyPath: m_RootOrder
+      value: 1
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {banner_guid}, type: 3}}
+--- !u!1001 &9200
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 9012}}
+    m_Modifications:
+    - target: {{fileID: 201, guid: {backdrop_guid}, type: 3}}
+      propertyPath: m_RootOrder
+      value: 0
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {backdrop_guid}, type: 3}}
+--- !u!1 &8001
+GameObject:
+  m_Name: AddedMissing
+  m_Component:
+  - component: {{fileID: 8002}}
+--- !u!224 &8002
+RectTransform:
+  m_GameObject: {{fileID: 8001}}
+  m_Father: {{fileID: 9022}}
+  m_Children: []
+--- !u!1 &8003
+GameObject:
+  m_Name: AddedNeg1
+  m_Component:
+  - component: {{fileID: 8004}}
+--- !u!224 &8004
+RectTransform:
+  m_GameObject: {{fileID: 8003}}
+  m_Father: {{fileID: 9022}}
+  m_Children: []
+  m_RootOrder: -1
+--- !u!1 &8005
+GameObject:
+  m_Name: AddedTwo
+  m_Component:
+  - component: {{fileID: 8006}}
+--- !u!224 &8006
+RectTransform:
+  m_GameObject: {{fileID: 8005}}
+  m_Father: {{fileID: 9022}}
+  m_Children: []
+  m_RootOrder: 2
+--- !u!1 &8007
+GameObject:
+  m_Name: AddedNeg2
+  m_Component:
+  - component: {{fileID: 8008}}
+--- !u!224 &8008
+RectTransform:
+  m_GameObject: {{fileID: 8007}}
+  m_Father: {{fileID: 9022}}
+  m_Children: []
+  m_RootOrder: -2
+--- !u!1 &8009
+GameObject:
+  m_Name: AddedZero
+  m_Component:
+  - component: {{fileID: 8010}}
+--- !u!224 &8010
+RectTransform:
+  m_GameObject: {{fileID: 8009}}
+  m_Father: {{fileID: 9022}}
+  m_Children: []
+  m_RootOrder: 0
+"
+    );
+
+    let fixture = Fixture(
+        [
+            (base_guid, parse_documents(base_prefab).unwrap()),
+            (banner_guid, parse_documents(banner_prefab).unwrap()),
+            (backdrop_guid, parse_documents(backdrop_prefab).unwrap()),
+        ]
+        .into(),
+    );
+
+    let docs = flatten(
+        &parse_documents(&variant).unwrap(),
+        &fixture,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let child_names = |container_name: &str| -> Vec<String> {
+        let go = docs
+            .iter()
+            .find(|d| {
+                d.class_id == 1
+                    && d.body.get("m_Name").and_then(Value::as_str) == Some(container_name)
+            })
+            .unwrap();
+        let tr = docs
+            .iter()
+            .find(|d| {
+                (d.class_id == 4 || d.class_id == 224)
+                    && d.body
+                        .get("m_GameObject")
+                        .and_then(|v| v.get("fileID"))
+                        .and_then(Value::as_i64)
+                        == Some(go.file_id)
+            })
+            .unwrap();
+        tr.body
+            .get("m_Children")
+            .and_then(Value::as_seq)
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let cid = c.get("fileID").and_then(Value::as_i64).unwrap();
+                let ctr = docs.iter().find(|d| d.file_id == cid).unwrap();
+                let cgo_id = ctr
+                    .body
+                    .get("m_GameObject")
+                    .and_then(|v| v.get("fileID"))
+                    .and_then(Value::as_i64)
+                    .unwrap();
+                docs.iter()
+                    .find(|d| d.file_id == cgo_id)
+                    .unwrap()
+                    .body
+                    .get("m_Name")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert_eq!(child_names("EmptyContainer"), vec!["Backdrop", "Banner"]);
+    assert_eq!(
+        child_names("NonEmptyContainer"),
+        vec![
+            "BaseC0",
+            "BaseC1",
+            "AddedNeg2",
+            "AddedMissing",
+            "AddedNeg1",
+            "AddedZero",
+            "AddedTwo",
+        ]
+    );
+    // Control: explicitly listed m_Children remain authoritative even when m_RootOrder is inverted.
+    assert_eq!(
+        child_names("ListedControl"),
+        vec!["ListedFirst", "ListedSecond"]
+    );
+}
