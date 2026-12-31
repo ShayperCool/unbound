@@ -5,14 +5,15 @@ use anyhow::{Context, Result, bail};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 use unbound_yaml::{Map, Value};
 
 /// A node of a type tree: a field (or array element) with its type, nesting level and flags.
 #[derive(Debug, Clone)]
 pub struct TypeNode {
     pub level: u8,
-    pub type_name: String,
-    pub name: String,
+    pub type_name: Cow<'static, str>,
+    pub name: Cow<'static, str>,
     pub byte_size: i32,
     pub meta_flag: u32,
 }
@@ -311,15 +312,29 @@ fn parse_ref_types(
 /// namespace and assembly names.
 type ParsedType = (i32, Vec<TypeNode>, Option<(String, String, String)>);
 
-/// One type of the file's type table at `off` (advanced past it); `is_ref` for the table of
-/// managed reference types, whose entries name their type instead of listing dependencies.
-fn parse_type(
+/// Byte span of one raw type tree inside a serialized file header or copied type-table buffer.
+#[derive(Debug, Clone, Copy)]
+struct RawTypeTreeSpan {
+    nodes_offset: usize,
+    node_count: usize,
+    strings_offset: usize,
+    strings_len: usize,
+}
+
+/// Scans one type entry in a serialized file header without allocating `TypeNode`s, validating
+/// bounds and returning `(class_id, raw_span_relative_to_base, ref_names)`.
+fn skip_type(
     data: &[u8],
     version: u32,
     type_trees: bool,
     off: &mut usize,
     is_ref: bool,
-) -> Result<ParsedType> {
+    span_base: usize,
+) -> Result<(
+    i32,
+    Option<RawTypeTreeSpan>,
+    Option<(String, String, String)>,
+)> {
     let le16 = |o: usize| -> Result<u16> {
         Ok(u16::from_le_bytes(
             data.get(o..o + 2).context("truncated")?.try_into()?,
@@ -334,7 +349,7 @@ fn parse_type(
         let rest = data.get(o..).context("truncated")?;
         let end = rest.iter().position(|&b| b == 0).context("truncated")?;
         Ok((
-            String::from_utf8_lossy(&rest[..end]).to_string(),
+            String::from_utf8_lossy(&rest[..end]).into_owned(),
             o + end + 1,
         ))
     };
@@ -351,7 +366,10 @@ fn parse_type(
         *off += 16;
     }
     *off += 16;
-    let mut nodes = Vec::new();
+    if *off > data.len() {
+        bail!("truncated");
+    }
+    let mut span = None;
     let mut names = None;
     if type_trees {
         if version < 12 {
@@ -359,33 +377,29 @@ fn parse_type(
         }
         let count = le32(*off)? as usize;
         let strings_size = le32(*off + 4)? as usize;
-        let node_size = if version >= 19 { 32 } else { 24 };
+        let node_size = if version >= 19 { 32usize } else { 24usize };
         let nodes_at = *off + 8;
-        let strings_at = nodes_at + count * node_size;
-        let strings = data
-            .get(strings_at..strings_at + strings_size)
+        let nodes_bytes = count
+            .checked_mul(node_size)
             .context("truncated type tree")?;
-        let name = |offset: u32| -> String {
-            if offset & 0x8000_0000 != 0 {
-                common_string(offset & 0x7fff_ffff).to_string()
-            } else {
-                let s = &strings[(offset as usize).min(strings.len())..];
-                let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-                String::from_utf8_lossy(&s[..end]).to_string()
-            }
-        };
-        for k in 0..count {
-            let n = nodes_at + k * node_size;
-            let _ = le16(n)?;
-            nodes.push(TypeNode {
-                level: data[n + 2],
-                type_name: name(le32(n + 4)?),
-                name: name(le32(n + 8)?),
-                byte_size: le32(n + 12)? as i32,
-                meta_flag: le32(n + 20)?,
+        let strings_at = nodes_at
+            .checked_add(nodes_bytes)
+            .context("truncated type tree")?;
+        let strings_end = strings_at
+            .checked_add(strings_size)
+            .context("truncated type tree")?;
+        if strings_end > data.len() {
+            bail!("truncated type tree");
+        }
+        if count > 0 {
+            span = Some(RawTypeTreeSpan {
+                nodes_offset: nodes_at - span_base,
+                node_count: count,
+                strings_offset: strings_at - span_base,
+                strings_len: strings_size,
             });
         }
-        *off = strings_at + strings_size;
+        *off = strings_end;
         // Type trees end with the type's dependencies, or a referenced type's names (format 21).
         if version >= 21 {
             if is_ref {
@@ -396,10 +410,72 @@ fn parse_type(
                 names = Some((class, namespace, assembly));
             } else {
                 let dependencies = le32(*off)? as usize;
-                *off += 4 + 4 * dependencies;
+                let dep_bytes = dependencies.checked_mul(4).context("truncated type tree")?;
+                let next = (*off)
+                    .checked_add(4)
+                    .and_then(|v| v.checked_add(dep_bytes))
+                    .context("truncated type tree")?;
+                if next > data.len() {
+                    bail!("truncated type tree");
+                }
+                *off = next;
             }
         }
     }
+    Ok((class_id, span, names))
+}
+
+/// Decodes a previously validated [`RawTypeTreeSpan`] into `TypeNode`s, borrowing Unity's
+/// shared common strings without heap allocation.
+fn parse_type_tree_span(data: &[u8], version: u32, span: RawTypeTreeSpan) -> Result<Vec<TypeNode>> {
+    let le32 = |o: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            data.get(o..o + 4)
+                .context("truncated type tree")?
+                .try_into()?,
+        ))
+    };
+    let node_size = if version >= 19 { 32 } else { 24 };
+    let strings = data
+        .get(span.strings_offset..span.strings_offset + span.strings_len)
+        .context("truncated type tree")?;
+    let name = |offset: u32| -> Cow<'static, str> {
+        if offset & 0x8000_0000 != 0 {
+            Cow::Borrowed(common_string(offset & 0x7fff_ffff))
+        } else {
+            let s = &strings[(offset as usize).min(strings.len())..];
+            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+            Cow::Owned(String::from_utf8_lossy(&s[..end]).into_owned())
+        }
+    };
+    let mut nodes = Vec::with_capacity(span.node_count);
+    for k in 0..span.node_count {
+        let n = span.nodes_offset + k * node_size;
+        nodes.push(TypeNode {
+            level: data[n + 2],
+            type_name: name(le32(n + 4)?),
+            name: name(le32(n + 8)?),
+            byte_size: le32(n + 12)? as i32,
+            meta_flag: le32(n + 20)?,
+        });
+    }
+    Ok(nodes)
+}
+
+/// One type of the file's type table at `off` (advanced past it); `is_ref` for the table of
+/// managed reference types, whose entries name their type instead of listing dependencies.
+fn parse_type(
+    data: &[u8],
+    version: u32,
+    type_trees: bool,
+    off: &mut usize,
+    is_ref: bool,
+) -> Result<ParsedType> {
+    let (class_id, span, names) = skip_type(data, version, type_trees, off, is_ref, 0)?;
+    let nodes = match span {
+        Some(span) => parse_type_tree_span(data, version, span)?,
+        None => Vec::new(),
+    };
     Ok((class_id, nodes, names))
 }
 
@@ -569,7 +645,7 @@ fn build_plan(nodes: &[TypeNode]) -> Vec<NodePlan> {
             let array = kids[0];
             let array_align = nodes[array].meta_flag & ALIGN != 0;
             if let Some(&element) = kids_table[array].get(1) {
-                let element_type = nodes[element].type_name.as_str();
+                let element_type = nodes[element].type_name.as_ref();
                 if kids_table[element].is_empty()
                     && matches!(element_type, "char" | "UInt8" | "SInt8")
                 {
@@ -766,7 +842,7 @@ fn read_node(
                     read_node(nodes, plans, k, r, ctx)
                 }
                 .with_context(|| format!("field `{}` ({})", nodes[k].name, nodes[k].type_name))?;
-                map.0.push((nodes[k].name.clone(), v));
+                map.0.push((nodes[k].name.as_ref().to_owned(), v));
             }
             Value::Map(map)
         }
@@ -831,7 +907,7 @@ fn read_referenced(
                 .with_context(|| {
                     format!("field `{}` ({})", ty.nodes[k].name, ty.nodes[k].type_name)
                 })?;
-                map.0.push((ty.nodes[k].name.clone(), v));
+                map.0.push((ty.nodes[k].name.as_ref().to_owned(), v));
             }
         }
         if plan[0].align {
@@ -1001,7 +1077,7 @@ impl<'a> SerializedFile<'a> {
                 .1;
             let type_name = nodes
                 .first()
-                .map(|n| n.type_name.clone())
+                .map(|n| n.type_name.as_ref().to_owned())
                 .with_context(|| format!("object {} has no type tree", o.path_id))?;
             let plan = type_plans[o.type_index]
                 .as_deref()
@@ -1028,17 +1104,34 @@ impl<'a> SerializedFile<'a> {
     }
 }
 
-/// Owned metadata index of a Unity binary serialized file (`header + type trees + object table +
-/// externals + ref_types`, with zero raw payload bytes retained). Allows reading individual
-/// objects or transitive local PPtr closures directly from a chunked AssetBundle without
-/// decompressing the entire serialized file.
+struct ParsedTypeTree {
+    nodes: Vec<TypeNode>,
+    plan: Vec<NodePlan>,
+    uses_ref_data: bool,
+}
+
+struct LazyType {
+    span: Option<RawTypeTreeSpan>,
+    parsed: OnceLock<Arc<ParsedTypeTree>>,
+}
+
+struct ParsedRefTypes {
+    types: Vec<RefType>,
+    plans: Vec<Vec<NodePlan>>,
+}
+
+/// Owned metadata index of a Unity binary serialized file (`header + raw type-table bytes +
+/// object table + externals`, with zero raw payload bytes retained). Type trees and decode plans
+/// are parsed lazily per `type_index` on first object decode so opening a bundle for its
+/// `AssetBundle` header (`class_id` 142) avoids allocating and planning unused type trees.
 pub struct SerializedFileIndex {
     pub version: u32,
     pub unity_version: String,
-    types: Vec<(i32, Vec<TypeNode>)>,
-    type_plans: Vec<Vec<NodePlan>>,
-    ref_types: Vec<RefType>,
-    ref_plans: Vec<Vec<NodePlan>>,
+    type_trees: bool,
+    raw_type_buf: Box<[u8]>,
+    types: Vec<LazyType>,
+    raw_ref_buf: Box<[u8]>,
+    ref_types: OnceLock<Arc<ParsedRefTypes>>,
     pub objects: Vec<ObjectInfo>,
     id_to_index: FxHashMap<i64, usize>,
     pub externals: Vec<External>,
@@ -1074,35 +1167,214 @@ impl SerializedFileIndex {
         }
     }
 
-    /// Parses the serialized file metadata from its header prefix (`0..header_prefix_len`).
+    /// Parses the serialized file metadata from its header prefix (`0..header_prefix_len`)
+    /// without eagerly decoding type trees or building decode plans.
     pub fn parse(header: &[u8]) -> Result<Self> {
-        let parsed = SerializedFile::parse(header)?;
-        let type_plans: Vec<Vec<NodePlan>> = parsed
-            .types
-            .iter()
-            .map(|(_, nodes)| build_plan(nodes))
-            .collect();
-        let ref_plans: Vec<Vec<NodePlan>> = parsed
-            .ref_types
-            .iter()
-            .map(|r| build_plan(&r.nodes))
-            .collect();
-        let mut id_to_index =
-            FxHashMap::with_capacity_and_hasher(parsed.objects.len(), Default::default());
-        for (idx, obj) in parsed.objects.iter().enumerate() {
-            id_to_index.insert(obj.path_id, idx);
+        let be32 = |o: usize| -> Result<u32> {
+            Ok(u32::from_be_bytes(
+                header.get(o..o + 4).context("truncated")?.try_into()?,
+            ))
+        };
+        let be64 = |o: usize| -> Result<u64> {
+            Ok(u64::from_be_bytes(
+                header.get(o..o + 8).context("truncated")?.try_into()?,
+            ))
+        };
+        let le32 = |o: usize| -> Result<u32> {
+            Ok(u32::from_le_bytes(
+                header.get(o..o + 4).context("truncated")?.try_into()?,
+            ))
+        };
+        let le64 = |o: usize| -> Result<u64> {
+            Ok(u64::from_le_bytes(
+                header.get(o..o + 8).context("truncated")?.try_into()?,
+            ))
+        };
+        let version = be32(8)?;
+        if !(9..=30).contains(&version) {
+            bail!("unsupported serialized file version {version}");
         }
+        let (data_offset, big_endian, mut off) = if version >= 22 {
+            (
+                be64(32)? as usize,
+                header.get(16).copied().unwrap_or(0) != 0,
+                48,
+            )
+        } else {
+            (
+                be32(12)? as usize,
+                header.get(16).copied().unwrap_or(0) != 0,
+                20,
+            )
+        };
+        if big_endian {
+            bail!("big-endian serialized files are not supported");
+        }
+        let end = header
+            .get(off..)
+            .context("truncated")?
+            .iter()
+            .position(|&b| b == 0)
+            .context("truncated")?;
+        let unity_version = String::from_utf8_lossy(&header[off..off + end]).into_owned();
+        off += end + 1;
+        off += 4; // target platform
+        let type_trees = *header.get(off).context("truncated")? != 0;
+        off += 1;
+        let type_count = le32(off)? as usize;
+        off += 4;
+
+        let types_start = off;
+        let mut class_ids = Vec::with_capacity(type_count);
+        let mut types = Vec::with_capacity(type_count);
+        let mut any_type_nodes = false;
+        for _ in 0..type_count {
+            let (class_id, span, _) =
+                skip_type(header, version, type_trees, &mut off, false, types_start)?;
+            if span.is_some() {
+                any_type_nodes = true;
+            }
+            class_ids.push(class_id);
+            types.push(LazyType {
+                span,
+                parsed: OnceLock::new(),
+            });
+        }
+        let types_end = off;
+        let raw_type_buf: Box<[u8]> = if any_type_nodes {
+            header[types_start..types_end].into()
+        } else {
+            Box::default()
+        };
+
+        let object_count = le32(off)? as usize;
+        off += 4;
+        let mut objects = Vec::with_capacity(object_count);
+        let mut id_to_index = FxHashMap::with_capacity_and_hasher(object_count, Default::default());
+        for idx in 0..object_count {
+            off = (off + 3) & !3;
+            let path_id = le64(off)? as i64;
+            off += 8;
+            let start = if version >= 22 {
+                off += 8;
+                le64(off - 8)? as usize
+            } else {
+                off += 4;
+                le32(off - 4)? as usize
+            };
+            let size = le32(off)? as usize;
+            let type_index = le32(off + 4)? as usize;
+            off += 8;
+            let class_id = class_ids.get(type_index).copied().unwrap_or(0);
+            objects.push(ObjectInfo {
+                path_id,
+                offset: data_offset + start,
+                size,
+                class_id,
+                type_index,
+            });
+            id_to_index.insert(path_id, idx);
+        }
+
+        let mut externals = Vec::new();
+        if version >= 11 {
+            let script_types = le32(off)? as usize;
+            off += 4;
+            for _ in 0..script_types {
+                off += 4;
+                if version >= 14 {
+                    off = ((off + 3) & !3) + 8;
+                } else {
+                    off += 4;
+                }
+            }
+        }
+        let cstr = |o: usize| -> Result<(String, usize)> {
+            let rest = header.get(o..).context("truncated")?;
+            let end = rest.iter().position(|&b| b == 0).context("truncated")?;
+            Ok((
+                String::from_utf8_lossy(&rest[..end]).into_owned(),
+                o + end + 1,
+            ))
+        };
+        if let Ok(count) = le32(off) {
+            off += 4;
+            for _ in 0..count {
+                let (_, next) = cstr(off)?;
+                off = next;
+                let guid: [u8; 16] = header.get(off..off + 16).context("truncated")?.try_into()?;
+                off += 16 + 4;
+                let (path, next) = cstr(off)?;
+                off = next;
+                externals.push(External { guid, path });
+            }
+        }
+
+        let raw_ref_buf: Box<[u8]> =
+            if version >= 20 && le32(off).is_ok_and(|ref_count| ref_count > 0) {
+                header[off..].into()
+            } else {
+                Box::default()
+            };
+
         Ok(Self {
-            version: parsed.version,
-            unity_version: parsed.unity_version,
-            types: parsed.types,
-            type_plans,
-            ref_types: parsed.ref_types,
-            ref_plans,
-            objects: parsed.objects,
+            version,
+            unity_version,
+            type_trees,
+            raw_type_buf,
+            types,
+            raw_ref_buf,
+            ref_types: OnceLock::new(),
+            objects,
             id_to_index,
-            externals: parsed.externals,
+            externals,
         })
+    }
+
+    fn parsed_type(&self, type_index: usize, path_id: i64) -> Result<&Arc<ParsedTypeTree>> {
+        let entry = self.types.get(type_index).with_context(|| {
+            format!("object {path_id} has out-of-range type_index {type_index}")
+        })?;
+        let span = entry
+            .span
+            .with_context(|| format!("the file has no type tree for object {path_id}"))?;
+        if let Some(parsed) = entry.parsed.get() {
+            return Ok(parsed);
+        }
+        let nodes = parse_type_tree_span(&self.raw_type_buf, self.version, span)?;
+        let uses_ref_data = nodes.iter().any(|n| n.type_name == REFERENCED_DATA);
+        let plan = build_plan(&nodes);
+        let built = Arc::new(ParsedTypeTree {
+            nodes,
+            plan,
+            uses_ref_data,
+        });
+        let _ = entry.parsed.set(built);
+        Ok(entry
+            .parsed
+            .get()
+            .expect("OnceLock initialized immediately above"))
+    }
+
+    fn parsed_ref_types(&self) -> &Arc<ParsedRefTypes> {
+        self.ref_types.get_or_init(|| {
+            let types = if self.raw_ref_buf.is_empty() {
+                Vec::new()
+            } else {
+                parse_ref_types(&self.raw_ref_buf, self.version, self.type_trees, 0)
+                    .unwrap_or_default()
+            };
+            let plans = types.iter().map(|r| build_plan(&r.nodes)).collect();
+            Arc::new(ParsedRefTypes { types, plans })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parsed_type_count(&self) -> usize {
+        self.types
+            .iter()
+            .filter(|t| t.parsed.get().is_some())
+            .count()
     }
 
     fn decode_object(
@@ -1112,30 +1384,25 @@ impl SerializedFileIndex {
         external_guids: &[String],
         local_refs: Option<&mut Vec<i64>>,
     ) -> Result<unbound_yaml::Document> {
-        let nodes = &self
-            .types
-            .get(o.type_index)
-            .with_context(|| {
-                format!(
-                    "object {} has out-of-range type_index {}",
-                    o.path_id, o.type_index
-                )
-            })?
-            .1;
-        if nodes.is_empty() {
-            bail!("the file has no type tree for object {}", o.path_id);
-        }
-        let type_name = nodes
+        let parsed = self.parsed_type(o.type_index, o.path_id)?;
+        let type_name = parsed
+            .nodes
             .first()
-            .map(|n| n.type_name.clone())
+            .map(|n| n.type_name.as_ref().to_owned())
             .with_context(|| format!("object {} has no type tree", o.path_id))?;
         let mut r = Reader::new(slice);
+        let (refs, ref_plans): (&[RefType], &[Vec<NodePlan>]) = if parsed.uses_ref_data {
+            let rt = self.parsed_ref_types();
+            (&rt.types, &rt.plans)
+        } else {
+            (&[], &[])
+        };
         let mut ctx = DecodeCtx {
-            refs: &self.ref_types,
-            ref_plans: &self.ref_plans,
+            refs,
+            ref_plans,
             pptr: Some((external_guids, local_refs)),
         };
-        let body = read_node(nodes, &self.type_plans[o.type_index], 0, &mut r, &mut ctx)?;
+        let body = read_node(&parsed.nodes, &parsed.plan, 0, &mut r, &mut ctx)?;
         Ok(unbound_yaml::Document {
             class_id: o.class_id,
             file_id: o.path_id,
@@ -1351,32 +1618,7 @@ fn is_always_text_seq_field(field_name: &str) -> bool {
 }
 
 fn allows_int_to_float_widening(class_id: i32, field_name: &str) -> bool {
-    if !is_builtin_numeric_class(class_id) || is_always_text_field(field_name) {
-        return false;
-    }
-    matches!(
-        field_name,
-        "x" | "y"
-            | "z"
-            | "w"
-            | "r"
-            | "g"
-            | "b"
-            | "a"
-            | "time"
-            | "inSlope"
-            | "outSlope"
-            | "inWeight"
-            | "outWeight"
-            | "scalar"
-            | "minScalar"
-            | "weight"
-            | "width"
-            | "height"
-            | "m_StartTime"
-            | "m_StopTime"
-            | "m_SampleRate"
-    ) || matches!(class_id, 74 | 198)
+    is_builtin_numeric_class(class_id) && !is_always_text_field(field_name)
 }
 
 fn is_builtin_numeric_class(class_id: i32) -> bool {
@@ -1623,29 +1865,29 @@ fn build_type_nodes(
         FieldSchema::Null | FieldSchema::String => {
             out.push(TypeNode {
                 level,
-                type_name: "string".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("string"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: -1,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(1),
-                type_name: "Array".to_string(),
-                name: "Array".to_string(),
+                type_name: Cow::Borrowed("Array"),
+                name: Cow::Borrowed("Array"),
                 byte_size: -1,
                 meta_flag: ALIGN,
             });
             out.push(TypeNode {
                 level: level.saturating_add(2),
-                type_name: "int".to_string(),
-                name: "size".to_string(),
+                type_name: Cow::Borrowed("int"),
+                name: Cow::Borrowed("size"),
                 byte_size: 4,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(2),
-                type_name: "char".to_string(),
-                name: "data".to_string(),
+                type_name: Cow::Borrowed("char"),
+                name: Cow::Borrowed("data"),
                 byte_size: 1,
                 meta_flag: 0,
             });
@@ -1653,8 +1895,8 @@ fn build_type_nodes(
         FieldSchema::Bool => {
             out.push(TypeNode {
                 level,
-                type_name: "bool".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("bool"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 1,
                 meta_flag: ALIGN,
             });
@@ -1662,8 +1904,8 @@ fn build_type_nodes(
         FieldSchema::SmallInt | FieldSchema::SInt32 => {
             out.push(TypeNode {
                 level,
-                type_name: "SInt32".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("SInt32"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 4,
                 meta_flag: 0,
             });
@@ -1671,8 +1913,8 @@ fn build_type_nodes(
         FieldSchema::SInt64 => {
             out.push(TypeNode {
                 level,
-                type_name: "SInt64".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("SInt64"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 8,
                 meta_flag: 0,
             });
@@ -1680,8 +1922,8 @@ fn build_type_nodes(
         FieldSchema::Float => {
             out.push(TypeNode {
                 level,
-                type_name: "float".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("float"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 4,
                 meta_flag: 0,
             });
@@ -1689,8 +1931,8 @@ fn build_type_nodes(
         FieldSchema::Double => {
             out.push(TypeNode {
                 level,
-                type_name: "double".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("double"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 8,
                 meta_flag: 0,
             });
@@ -1698,8 +1940,8 @@ fn build_type_nodes(
         FieldSchema::TypelessData => {
             out.push(TypeNode {
                 level,
-                type_name: "TypelessData".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("TypelessData"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: -1,
                 meta_flag: ALIGN,
             });
@@ -1707,22 +1949,22 @@ fn build_type_nodes(
         FieldSchema::PPtr => {
             out.push(TypeNode {
                 level,
-                type_name: "PPtr<Object>".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("PPtr<Object>"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: 12,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(1),
-                type_name: "int".to_string(),
-                name: "m_FileID".to_string(),
+                type_name: Cow::Borrowed("int"),
+                name: Cow::Borrowed("m_FileID"),
                 byte_size: 4,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(1),
-                type_name: "SInt64".to_string(),
-                name: "m_PathID".to_string(),
+                type_name: Cow::Borrowed("SInt64"),
+                name: Cow::Borrowed("m_PathID"),
                 byte_size: 8,
                 meta_flag: 0,
             });
@@ -1730,8 +1972,8 @@ fn build_type_nodes(
         FieldSchema::RefData => {
             out.push(TypeNode {
                 level,
-                type_name: REFERENCED_DATA.to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed(REFERENCED_DATA),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: -1,
                 meta_flag: 0,
             });
@@ -1739,22 +1981,22 @@ fn build_type_nodes(
         FieldSchema::Seq(elem) => {
             out.push(TypeNode {
                 level,
-                type_name: "vector".to_string(),
-                name: root_field_name.to_string(),
+                type_name: Cow::Borrowed("vector"),
+                name: Cow::Owned(root_field_name.to_string()),
                 byte_size: -1,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(1),
-                type_name: "Array".to_string(),
-                name: "Array".to_string(),
+                type_name: Cow::Borrowed("Array"),
+                name: Cow::Borrowed("Array"),
                 byte_size: -1,
                 meta_flag: 0,
             });
             out.push(TypeNode {
                 level: level.saturating_add(2),
-                type_name: "int".to_string(),
-                name: "size".to_string(),
+                type_name: Cow::Borrowed("int"),
+                name: Cow::Borrowed("size"),
                 byte_size: 4,
                 meta_flag: 0,
             });
@@ -1767,29 +2009,29 @@ fn build_type_nodes(
                 // childless leaf node.
                 out.push(TypeNode {
                     level,
-                    type_name: "map".to_string(),
-                    name: root_field_name.to_string(),
+                    type_name: Cow::Borrowed("map"),
+                    name: Cow::Owned(root_field_name.to_string()),
                     byte_size: -1,
                     meta_flag: 0,
                 });
                 out.push(TypeNode {
                     level: level.saturating_add(1),
-                    type_name: "Array".to_string(),
-                    name: "Array".to_string(),
+                    type_name: Cow::Borrowed("Array"),
+                    name: Cow::Borrowed("Array"),
                     byte_size: -1,
                     meta_flag: 0,
                 });
                 out.push(TypeNode {
                     level: level.saturating_add(2),
-                    type_name: "int".to_string(),
-                    name: "size".to_string(),
+                    type_name: Cow::Borrowed("int"),
+                    name: Cow::Borrowed("size"),
                     byte_size: 4,
                     meta_flag: 0,
                 });
                 out.push(TypeNode {
                     level: level.saturating_add(2),
-                    type_name: "pair".to_string(),
-                    name: "data".to_string(),
+                    type_name: Cow::Borrowed("pair"),
+                    name: Cow::Borrowed("data"),
                     byte_size: -1,
                     meta_flag: 0,
                 });
@@ -1810,8 +2052,8 @@ fn build_type_nodes(
             } else {
                 out.push(TypeNode {
                     level,
-                    type_name: root_type_name.to_string(),
-                    name: root_field_name.to_string(),
+                    type_name: Cow::Owned(root_type_name.to_string()),
+                    name: Cow::Owned(root_field_name.to_string()),
                     byte_size: -1,
                     meta_flag: 0,
                 });
@@ -1983,7 +2225,13 @@ fn normalize_schema_for_wire(schema: &mut FieldSchema) {
     match schema {
         FieldSchema::Null => *schema = FieldSchema::String,
         FieldSchema::SmallInt => *schema = FieldSchema::SInt32,
-        FieldSchema::Seq(elem) => normalize_schema_for_wire(elem),
+        FieldSchema::Seq(elem) => {
+            if **elem == FieldSchema::Null {
+                **elem = FieldSchema::String;
+            } else {
+                normalize_schema_for_wire(elem);
+            }
+        }
         FieldSchema::Map(fields) => {
             for (_, child) in fields {
                 normalize_schema_for_wire(child);
@@ -1991,6 +2239,50 @@ fn normalize_schema_for_wire(schema: &mut FieldSchema) {
         }
         _ => {}
     }
+}
+
+/// Returns whether two document schemas have identical map structure (same field names and order,
+/// differing only in compatible scalar numeric/text representations or empty `Seq(Null)` vs
+/// populated `Seq(T)`) so they can share one merged TypeTree without injecting missing fields.
+fn can_merge_schemas(a: &FieldSchema, b: &FieldSchema) -> bool {
+    use FieldSchema::*;
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Seq(ea), Seq(eb)) => {
+            matches!(ea.as_ref(), Null) || matches!(eb.as_ref(), Null) || can_merge_schemas(ea, eb)
+        }
+        (Map(fa), Map(fb)) => {
+            fa.len() == fb.len()
+                && fa
+                    .iter()
+                    .zip(fb.iter())
+                    .all(|((ka, va), (kb, vb))| ka == kb && can_merge_schemas(va, vb))
+        }
+        (Null, String) | (String, Null) => true,
+        (TypelessData, String) | (String, TypelessData) => true,
+        (
+            Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
+            Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
+        ) => true,
+        _ => false,
+    }
+}
+
+fn monobehaviour_script_key(body: &Value) -> Option<(i32, i64)> {
+    let script = body.as_map()?.get("m_Script")?.as_map()?;
+    let file_id = script
+        .get("m_FileID")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    let path_id = script
+        .get("m_PathID")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    Some((file_id, path_id))
 }
 
 fn write_type_entry(
@@ -2159,28 +2451,48 @@ pub fn write_serialized_file(
         if !matches!(schema, FieldSchema::Map(ref f) if !f.is_empty()) {
             schema = FieldSchema::Map(vec![("m_Name".to_string(), FieldSchema::String)]);
         }
-        normalize_schema_for_wire(&mut schema);
         doc_schemas.push(schema);
     }
     for (_, schema) in &mut ref_schemas {
         normalize_schema_for_wire(schema);
     }
 
-    // Deduplicate identical (class_id, type_name, schema) entries to keep metadata compact.
+    // Merge structurally compatible schemas per `(class_id, type_name, MonoBehaviour script)`
+    // before emitting TypeTrees so instances differing only in int-vs-float scalars or empty vs
+    // populated arrays share one TypeTree instead of multiplying metadata hundreds of times.
     let mut types: Vec<(i32, String, FieldSchema, Vec<TypeNode>)> = Vec::new();
+    let mut buckets: FxHashMap<(i32, &str, Option<(i32, i64)>), Vec<usize>> = FxHashMap::default();
     let mut doc_type_indices: Vec<usize> = Vec::with_capacity(docs.len());
-    for (doc, schema) in docs.iter().zip(doc_schemas.iter()) {
-        if let Some(idx) = types.iter().position(|(cid, tname, s, _)| {
-            *cid == doc.class_id && tname == &doc.type_name && s == schema
-        }) {
+    for ((doc, body), schema) in docs
+        .iter()
+        .zip(normalized_bodies.iter())
+        .zip(doc_schemas.into_iter())
+    {
+        let script_key = if doc.class_id == 114 {
+            monobehaviour_script_key(body)
+        } else {
+            None
+        };
+        let bucket = buckets
+            .entry((doc.class_id, doc.type_name.as_str(), script_key))
+            .or_default();
+        if let Some(&idx) = bucket
+            .iter()
+            .find(|&&ti| can_merge_schemas(&types[ti].2, &schema))
+        {
+            let prev = std::mem::replace(&mut types[idx].2, FieldSchema::Null);
+            types[idx].2 = merge_schema(prev, schema, doc.class_id, "Base");
             doc_type_indices.push(idx);
         } else {
-            let mut nodes = Vec::new();
-            build_type_nodes(&doc.type_name, "Base", schema, 0, &mut nodes);
             let idx = types.len();
-            types.push((doc.class_id, doc.type_name.clone(), schema.clone(), nodes));
+            types.push((doc.class_id, doc.type_name.clone(), schema, Vec::new()));
+            bucket.push(idx);
             doc_type_indices.push(idx);
         }
+    }
+    for (_, tname, schema, nodes) in &mut types {
+        normalize_schema_for_wire(schema);
+        build_type_nodes(tname, "Base", schema, 0, nodes);
     }
 
     // Encode each object's binary payload with 8-byte alignment between objects.
@@ -2191,15 +2503,16 @@ pub fn write_serialized_file(
             data_section.push(0);
         }
         let start = data_section.len() as u64;
+        let type_idx = doc_type_indices[idx];
         write_value_by_schema(
-            &doc_schemas[idx],
+            &types[type_idx].2,
             &normalized_bodies[idx],
             &ref_schemas,
             true,
             &mut data_section,
         );
         let size = (data_section.len() as u64 - start) as u32;
-        obj_entries.push((doc.file_id, start, size, doc_type_indices[idx] as u32));
+        obj_entries.push((doc.file_id, start, size, type_idx as u32));
     }
 
     // Build metadata section.
@@ -2311,8 +2624,8 @@ mod tests {
     fn children_table_matches_nested_levels_and_level_gaps() {
         let node = |level: u8| TypeNode {
             level,
-            type_name: String::new(),
-            name: String::new(),
+            type_name: Cow::Borrowed(""),
+            name: Cow::Borrowed(""),
             byte_size: 0,
             meta_flag: 0,
         };
@@ -2794,7 +3107,10 @@ mod tests {
             floats[0].get("first").and_then(Value::as_str),
             Some("_GradientScale")
         );
-        assert_eq!(floats[0].get("second").and_then(Value::as_str), Some("10"));
+        assert_eq!(
+            floats[0].get("second").and_then(Value::as_str),
+            Some("10.0")
+        );
         assert_eq!(
             floats[1].get("first").and_then(Value::as_str),
             Some("_ScaleRatioA")
@@ -3476,7 +3792,7 @@ mod tests {
             nodes
                 .get(pos + 3)
                 .filter(|n| n.name == "data")
-                .map(|n| n.type_name.as_str())
+                .map(|n| n.type_name.as_ref())
         };
         assert_eq!(elem_type_of("m_Targets"), Some("PPtr<Object>"));
         assert_eq!(elem_type_of("m_ReverseTargets"), Some("PPtr<Object>"));
@@ -3501,5 +3817,290 @@ mod tests {
             merge_schema(FieldSchema::Map(Vec::new()), FieldSchema::PPtr, 114, "x"),
             FieldSchema::PPtr
         );
+    }
+
+    #[test]
+    fn write_serialized_file_merges_compatible_builtin_type_trees_and_isolates_scripts() {
+        let mut docs = Vec::new();
+        // 40 ParticleSystem objects with mixed int/float scalars and empty vs populated sequences.
+        for i in 0..40i64 {
+            let events = if i % 2 == 0 {
+                Value::Seq(Vec::new())
+            } else {
+                Value::Seq(vec![Value::Map(Map::from(vec![
+                    ("time".into(), Value::Scalar("0.5".into())),
+                    ("count".into(), Value::Scalar("3".into())),
+                ]))])
+            };
+            docs.push(unbound_yaml::Document {
+                class_id: 198,
+                file_id: 100 + i,
+                stripped: false,
+                type_name: "ParticleSystem".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar(format!("PS_{i}"))),
+                    (
+                        "lengthInSec".into(),
+                        Value::Scalar(if i % 2 == 0 { "5" } else { "2.5" }.into()),
+                    ),
+                    (
+                        "startDelay".into(),
+                        Value::Scalar(if i % 3 == 0 { "0" } else { "0.25" }.into()),
+                    ),
+                    ("m_Bursts".into(), events),
+                ])),
+            });
+        }
+        // 20 Transform objects with mixed int/float coordinates.
+        for i in 0..20i64 {
+            docs.push(unbound_yaml::Document {
+                class_id: 4,
+                file_id: 200 + i,
+                stripped: false,
+                type_name: "Transform".to_string(),
+                body: Value::Map(Map::from(vec![(
+                    "m_LocalPosition".into(),
+                    Value::Map(Map::from(vec![
+                        (
+                            "x".into(),
+                            Value::Scalar(if i % 2 == 0 { "0" } else { "1.5" }.into()),
+                        ),
+                        ("y".into(), Value::Scalar("2".into())),
+                        ("z".into(), Value::Scalar("-3.25".into())),
+                    ])),
+                )])),
+            });
+        }
+        // Control: two MonoBehaviours referencing distinct scripts keep distinct TypeTrees and
+        // preserve formatted numeric strings and double precision without lossy float widening.
+        docs.push(unbound_yaml::Document {
+            class_id: 114,
+            file_id: 300,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                (
+                    "m_Script".into(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".into(), Value::Scalar("0".into())),
+                        ("m_PathID".into(), Value::Scalar("11".into())),
+                    ])),
+                ),
+                ("formatted".into(), Value::Scalar("1.00".into())),
+                (
+                    "precise".into(),
+                    Value::Scalar("0.12345678901234568".into()),
+                ),
+            ])),
+        });
+        docs.push(unbound_yaml::Document {
+            class_id: 114,
+            file_id: 301,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                (
+                    "m_Script".into(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".into(), Value::Scalar("0".into())),
+                        ("m_PathID".into(), Value::Scalar("22".into())),
+                    ])),
+                ),
+                ("formatted".into(), Value::Scalar("1".into())),
+                ("precise".into(), Value::Scalar("2.5".into())),
+            ])),
+        });
+
+        let written =
+            write_serialized_file("6000.0.71f1", 13, &docs, &[]).expect("write_serialized_file");
+        let sf = SerializedFile::parse(&written.bytes).expect("parse");
+        // 1 ParticleSystem + 1 Transform + 2 distinct MonoBehaviours = 4 (not 62).
+        assert_eq!(
+            sf.types.len(),
+            4,
+            "compatible built-in instances must merge into one TypeTree per class while distinct MonoBehaviour scripts stay isolated"
+        );
+
+        let decoded = documents_with(&written.bytes, |e| e.guid_hex()).expect("decode");
+        assert_eq!(decoded.len(), docs.len());
+        assert_eq!(
+            decoded[0].body.get("lengthInSec").and_then(Value::as_str),
+            Some("5.0")
+        );
+        assert_eq!(
+            decoded[1].body.get("lengthInSec").and_then(Value::as_str),
+            Some("2.5")
+        );
+        assert_eq!(
+            decoded[0]
+                .body
+                .get("m_Bursts")
+                .and_then(Value::as_seq)
+                .map(|s| s.len()),
+            Some(0)
+        );
+        assert_eq!(
+            decoded[1]
+                .body
+                .get("m_Bursts")
+                .and_then(Value::as_seq)
+                .map(|s| s.len()),
+            Some(1)
+        );
+        let mb0 = decoded.iter().find(|d| d.file_id == 300).unwrap();
+        assert_eq!(
+            mb0.body.get("formatted").and_then(Value::as_str),
+            Some("1.00")
+        );
+        assert_eq!(
+            mb0.body.get("precise").and_then(Value::as_str),
+            Some("0.12345678901234568")
+        );
+    }
+
+    #[test]
+    fn serialized_file_index_parses_type_trees_lazily_and_borrows_common_strings() {
+        let docs = vec![
+            unbound_yaml::Document {
+                class_id: 142,
+                file_id: 1,
+                stripped: false,
+                type_name: "AssetBundle".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("lazy_bundle".into())),
+                    (
+                        "m_IsStreamedSceneAssetBundle".into(),
+                        Value::Scalar("0".into()),
+                    ),
+                ])),
+            },
+            unbound_yaml::Document {
+                class_id: 4,
+                file_id: 2,
+                stripped: false,
+                type_name: "Transform".to_string(),
+                body: Value::Map(Map::from(vec![(
+                    "m_LocalPosition".into(),
+                    Value::Map(Map::from(vec![
+                        ("x".into(), Value::Scalar("1.0".into())),
+                        ("y".into(), Value::Scalar("2.0".into())),
+                        ("z".into(), Value::Scalar("3.0".into())),
+                    ])),
+                )])),
+            },
+            unbound_yaml::Document {
+                class_id: 21,
+                file_id: 3,
+                stripped: false,
+                type_name: "Material".to_string(),
+                body: Value::Map(Map::from(vec![(
+                    "m_Name".into(),
+                    Value::Scalar("Mat".into()),
+                )])),
+            },
+            unbound_yaml::Document {
+                class_id: 114,
+                file_id: 4,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar("WithRef".into())),
+                    (
+                        "references".into(),
+                        Value::Map(Map::from(vec![(
+                            "RefIds".into(),
+                            Value::Seq(vec![Value::Map(Map::from(vec![
+                                ("rid".into(), Value::Scalar("7".into())),
+                                (
+                                    "type".into(),
+                                    Value::Map(Map::from(vec![
+                                        ("class".into(), Value::Scalar("Payload".into())),
+                                        ("ns".into(), Value::Scalar("Demo".into())),
+                                        ("asm".into(), Value::Scalar("Game".into())),
+                                    ])),
+                                ),
+                                (
+                                    "data".into(),
+                                    Value::Map(Map::from(vec![(
+                                        "label".into(),
+                                        Value::Scalar("lazy-ref-ok".into()),
+                                    )])),
+                                ),
+                            ]))]),
+                        )])),
+                    ),
+                ])),
+            },
+        ];
+
+        let written =
+            write_serialized_file("6000.0.71f1", 13, &docs, &[]).expect("write_serialized_file");
+        let hdr_len = SerializedFileIndex::header_prefix_len(&written.bytes, written.bytes.len())
+            .expect("header_prefix_len");
+        let index = SerializedFileIndex::parse(&written.bytes[..hdr_len]).expect("parse index");
+        assert_eq!(
+            index.parsed_type_count(),
+            0,
+            "SerializedFileIndex::parse must not eagerly parse any TypeTree"
+        );
+        assert!(
+            index.ref_types.get().is_none(),
+            "SerializedFileIndex::parse must not eagerly parse ref_types"
+        );
+
+        // Decoding only class 142 (AssetBundle) parses only 1 TypeTree and leaves ref_types untouched.
+        let hdr_docs = index
+            .documents_with_object_filter(
+                |off, len| Ok(Cow::Borrowed(&written.bytes[off..off + len])),
+                |e| e.guid_hex(),
+                |cid, _| cid == 142,
+            )
+            .expect("header filter");
+        assert_eq!(hdr_docs.len(), 1);
+        assert_eq!(
+            hdr_docs[0].body.get("m_Name").and_then(Value::as_str),
+            Some("lazy_bundle")
+        );
+        assert_eq!(index.parsed_type_count(), 1);
+        assert!(index.ref_types.get().is_none());
+
+        // Common Unity TypeNode strings (string, Array, int, char, size, data, m_Name) are borrowed.
+        let ab_parsed = index.parsed_type(index.objects[0].type_index, 1).unwrap();
+        assert!(
+            ab_parsed
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.name, Cow::Borrowed(s) if *s == "m_Name")),
+            "expected Unity common string m_Name to be Cow::Borrowed without heap allocation"
+        );
+        assert!(
+            ab_parsed
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.type_name, Cow::Borrowed(s) if *s == "string")),
+            "expected Unity common string type_name to be Cow::Borrowed"
+        );
+
+        // On-demand decode of the MonoBehaviour lazily parses its TypeTree and ref_types.
+        let mb_docs = index
+            .documents_with_object_filter(
+                |off, len| Ok(Cow::Borrowed(&written.bytes[off..off + len])),
+                |e| e.guid_hex(),
+                |cid, _| cid == 114,
+            )
+            .expect("mb decode");
+        assert_eq!(mb_docs.len(), 1);
+        assert_eq!(index.parsed_type_count(), 2);
+        assert!(index.ref_types.get().is_some());
+        let label = mb_docs[0]
+            .body
+            .get("references")
+            .and_then(|r| r.get("RefIds"))
+            .and_then(Value::as_seq)
+            .and_then(|s| s.first())
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("label"))
+            .and_then(Value::as_str);
+        assert_eq!(label, Some("lazy-ref-ok"));
     }
 }
