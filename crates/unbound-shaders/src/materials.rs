@@ -142,12 +142,30 @@ pub struct ResolvedMaterial {
     pub explicit_all: Option<(Arc<ShaderLab>, Vec<Result<ResolvedPass, String>>)>,
 }
 
+/// Summary of what stayed identical across [`ResolvedMaterial::update_same_shader_in_place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SameShaderUpdate {
+    pub keywords_same: bool,
+    pub state_same: bool,
+    pub textures_same: bool,
+    pub buffers_same: bool,
+}
+
+impl SameShaderUpdate {
+    /// True when only non-state scalar/vector/matrix/texture-ST uniforms changed, so compiled
+    /// pipelines, render states, texture bind groups, and storage-buffer bind groups remain valid.
+    #[inline]
+    pub fn is_uniform_only(self) -> bool {
+        self.keywords_same && self.state_same && self.textures_same && self.buffers_same
+    }
+}
+
 impl ResolvedMaterial {
     /// Updates `self` in place for a new [`Material`] snapshot sharing the exact same shader
     /// selection string (`self.material.shader == material.shader`). Reuses `lab` and every
     /// pass's HLSL [`crate::Program`] without cloning, recomputing only dynamic
-    /// ShaderLab render states. Returns `(keywords_same, state_same, textures_same)`.
-    pub fn update_same_shader_in_place(&mut self, material: Material) -> (bool, bool, bool) {
+    /// ShaderLab render states.
+    pub fn update_same_shader_in_place(&mut self, material: Material) -> SameShaderUpdate {
         let keywords_same = self.material.keywords == material.keywords;
         let textures_same = {
             let mut old_tex = self
@@ -166,6 +184,32 @@ impl ResolvedMaterial {
                     (
                         Some((k1, PropertyValue::Texture { handle: h1, .. })),
                         Some((k2, PropertyValue::Texture { handle: h2, .. })),
+                    ) if k1 == k2 && h1 == h2 => {}
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            same
+        };
+        let buffers_same = {
+            let mut old_buf = self
+                .material
+                .properties
+                .iter()
+                .filter(|(_, v)| matches!(v, PropertyValue::Buffer(_)));
+            let mut new_buf = material
+                .properties
+                .iter()
+                .filter(|(_, v)| matches!(v, PropertyValue::Buffer(_)));
+            let mut same = true;
+            loop {
+                match (old_buf.next(), new_buf.next()) {
+                    (None, None) => break,
+                    (
+                        Some((k1, PropertyValue::Buffer(h1))),
+                        Some((k2, PropertyValue::Buffer(h2))),
                     ) if k1 == k2 && h1 == h2 => {}
                     _ => {
                         same = false;
@@ -223,7 +267,12 @@ impl ResolvedMaterial {
             }
         }
         self.material = material;
-        (keywords_same, state_same, textures_same)
+        SameShaderUpdate {
+            keywords_same,
+            state_same,
+            textures_same,
+            buffers_same,
+        }
     }
 
     /// A texture property's texture handle (0: none) and default texture name, without allocating.

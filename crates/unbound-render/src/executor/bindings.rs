@@ -1068,6 +1068,7 @@ pub(super) struct SrpMaterialCache {
     pub(super) color_unorm8: bool,
     pub(super) winding_flip: bool,
     pub(super) resolved: Arc<ResolvedMaterial>,
+    pub(super) uniform_revision: u64,
     pub(super) id: u32,
     pub(super) bindings: Arc<SrpBindBundle>,
     pub(super) block: Arc<compiled::MaterialBlock>,
@@ -1127,6 +1128,10 @@ pub(super) struct GpuMaterial {
     >,
     /// Its uniform block per program variant (see `CompiledPrograms::material_block`).
     pub(super) blocks: rustc_hash::FxHashMap<u32, Arc<compiled::MaterialBlock>>,
+    /// Monotonic revision bumped on every uniform-only `update_same_shader` so preserved
+    /// `srp_cache` entries lazily refresh `resolved` and `block` without re-planning pipelines
+    /// or bind groups.
+    pub(super) uniform_revision: u64,
 }
 
 impl GpuMaterial {
@@ -1157,6 +1162,7 @@ impl GpuMaterial {
             variants_no_uav: Default::default(),
             variants: Default::default(),
             blocks: Default::default(),
+            uniform_revision: 0,
         }
     }
 
@@ -1170,32 +1176,39 @@ impl GpuMaterial {
         self.precompile_warm_cursor = self.precompile_warm_cursor.wrapping_add(1);
     }
 
-    pub(super) fn update_same_shader(&mut self, material: owned::Material) {
+    /// Updates this material in place for a snapshot with the same shader selection string.
+    /// Returns `true` when the update was uniform-only (preserving `srp_cache`, `precompile_warm`,
+    /// bind groups, and `published_stream_mask`), or `false` when structural caches were cleared.
+    pub(super) fn update_same_shader(&mut self, material: owned::Material) -> bool {
+        self.blocks.clear();
+        let resolved = Arc::make_mut(&mut self.resolved);
+        let diff = resolved.update_same_shader_in_place(material);
+        self.uniform_revision = self.uniform_revision.wrapping_add(1);
+        if diff.is_uniform_only() {
+            return true;
+        }
         self.srp_cache = Default::default();
         self.precompile_warm = [None; 4];
         self.precompile_warm_cursor = 0;
         self.tagged_passes = None;
         self.empty_tagged_passes.clear();
         self.published_stream_mask = None;
-        self.blocks.clear();
-        let resolved = Arc::make_mut(&mut self.resolved);
-        let (keywords_same, _state_same, textures_same) =
-            resolved.update_same_shader_in_place(material);
         self.main_tex_handle = resolved.texture_ref("_MainTex").0;
         self.has_buffer_props = resolved
             .material
             .properties
             .iter()
             .any(|(_, v)| matches!(v, owned::PropertyValue::Buffer(_)));
-        if !keywords_same {
+        if !diff.keywords_same {
             self.last_variant = None;
             self.variants_no_uav.clear();
             self.variants.clear();
         }
-        if !textures_same {
+        if !diff.textures_same {
             self.texture_plans.clear();
             self.fast_texture_bgs.clear();
         }
+        false
     }
 }
 

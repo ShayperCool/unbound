@@ -759,3 +759,130 @@ fn grab_pass_named_vs_unnamed_sets_grab_shared_flag() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn update_same_shader_in_place_distinguishes_uniform_only_from_structural_changes() {
+    let shader = r#"Shader "Tests/DynamicState" {
+        Properties {
+            _MainTex ("Tex", 2D) = "white" {}
+            _Color ("Color", Color) = (1,1,1,1)
+            _Cull ("Cull", Float) = 2
+        }
+        SubShader {
+            Pass {
+                Cull [_Cull]
+                HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                float4 frag() : SV_Target { return 1; }
+                ENDHLSL
+            }
+        }
+    }"#;
+    let mut r = Resolver::new(index(&[shader]));
+    let base_mat = |color: [f32; 4],
+                    tex_handle: u64,
+                    tex_st: [f32; 4],
+                    cull: f32,
+                    buf: Option<u64>,
+                    kw: &[&str]| {
+        let mut props = vec![
+            (
+                PropName::intern("_MainTex"),
+                PropertyValue::Texture {
+                    handle: tex_handle,
+                    st: tex_st,
+                },
+            ),
+            (PropName::intern("_Color"), PropertyValue::Vector(color)),
+            (PropName::intern("_Cull"), PropertyValue::Float(cull)),
+        ];
+        if let Some(h) = buf {
+            props.push((PropName::intern("_Buf"), PropertyValue::Buffer(h)));
+        }
+        Material {
+            shader: "Tests/DynamicState".into(),
+            render_queue: 2000,
+            keywords: kw.iter().map(|s| (*s).to_string()).collect(),
+            properties: props,
+            index: Default::default(),
+        }
+    };
+
+    let mut resolved = r.resolve(&base_mat(
+        [1.0, 0.0, 0.0, 1.0],
+        10,
+        [1.0, 1.0, 0.0, 0.0],
+        2.0,
+        Some(100),
+        &[],
+    ));
+
+    // Uniform-only change (_Color + _MainTex_ST) keeps all structural state identical.
+    let u = resolved.update_same_shader_in_place(base_mat(
+        [0.0, 1.0, 0.0, 1.0],
+        10,
+        [2.0, 2.0, 0.5, 0.5],
+        2.0,
+        Some(100),
+        &[],
+    ));
+    assert!(u.is_uniform_only(), "expected uniform-only: {u:?}");
+
+    // Control 1: dynamic ShaderLab render state change (_Cull 2 -> 0) flips state_same.
+    let s = resolved.update_same_shader_in_place(base_mat(
+        [0.0, 1.0, 0.0, 1.0],
+        10,
+        [2.0, 2.0, 0.5, 0.5],
+        0.0,
+        Some(100),
+        &[],
+    ));
+    assert!(
+        !s.state_same && !s.is_uniform_only(),
+        "expected state change: {s:?}"
+    );
+
+    // Control 2: texture handle change flips textures_same.
+    let t = resolved.update_same_shader_in_place(base_mat(
+        [0.0, 1.0, 0.0, 1.0],
+        11,
+        [2.0, 2.0, 0.5, 0.5],
+        0.0,
+        Some(100),
+        &[],
+    ));
+    assert!(
+        !t.textures_same && !t.is_uniform_only(),
+        "expected texture change: {t:?}"
+    );
+
+    // Control 3: buffer handle change flips buffers_same.
+    let b = resolved.update_same_shader_in_place(base_mat(
+        [0.0, 1.0, 0.0, 1.0],
+        11,
+        [2.0, 2.0, 0.5, 0.5],
+        0.0,
+        Some(101),
+        &[],
+    ));
+    assert!(
+        !b.buffers_same && !b.is_uniform_only(),
+        "expected buffer change: {b:?}"
+    );
+
+    // Control 4: keyword change flips keywords_same.
+    let k = resolved.update_same_shader_in_place(base_mat(
+        [0.0, 1.0, 0.0, 1.0],
+        11,
+        [2.0, 2.0, 0.5, 0.5],
+        0.0,
+        Some(101),
+        &["_FOO"],
+    ));
+    assert!(
+        !k.keywords_same && !k.is_uniform_only(),
+        "expected keyword change: {k:?}"
+    );
+}

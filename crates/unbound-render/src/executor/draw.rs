@@ -573,6 +573,7 @@ impl UnityRenderer {
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
             return SimpleSrpResult::Miss;
         };
+        let mat_uniform_revision = mat.uniform_revision;
         if draw.pass == -3
             && mat
                 .empty_tagged_passes
@@ -721,6 +722,31 @@ impl UnityRenderer {
             for &h in &cached.bound_buffer_handles {
                 self.batch.pending_buffer_handles.insert(h);
             }
+        }
+        if cached.uniform_revision != mat_uniform_revision {
+            cached.resolved = Arc::clone(&mat.resolved);
+            let refresh_lab = if cached.use_explicit_lab {
+                &cached
+                    .resolved
+                    .explicit_all
+                    .as_ref()
+                    .expect("explicit_all")
+                    .0
+            } else {
+                &cached.resolved.lab
+            };
+            let compiled = &self.shaders.compiled;
+            let linear = cached.color_space == 1;
+            let refreshed = mat.blocks.entry(id).or_insert_with(|| {
+                Arc::new(compiled.material_block(
+                    id,
+                    &cached.resolved.material,
+                    refresh_lab,
+                    linear,
+                ))
+            });
+            cached.block = Arc::clone(refreshed);
+            cached.uniform_revision = mat_uniform_revision;
         }
         let resolved = &*cached.resolved;
         let block = &*cached.block;
@@ -2795,6 +2821,11 @@ impl UnityRenderer {
                     color_unorm8: vertex_sections.color_unorm8,
                     winding_flip,
                     resolved: resolved.clone(),
+                    uniform_revision: self
+                        .resources
+                        .materials
+                        .get(&draw.material)
+                        .map_or(0, |m| m.uniform_revision),
                     id,
                     bindings: Arc::new(SrpBindBundle {
                         pipeline: pipeline.clone(),

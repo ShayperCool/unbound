@@ -3201,19 +3201,26 @@ impl UnityRenderer {
                 self.ensure_cbuffer_range_names(*prop_name);
             }
         }
-        let had_published = self
-            .resources
-            .materials
-            .get(&handle)
-            .is_some_and(|m| m.published_stream_mask.is_some());
-        if had_published && let Ok(mut masks) = self.resources.material_stream_masks.write() {
-            masks.remove(&handle);
-        }
         if let Some(existing) = self.resources.materials.get_mut(&handle)
             && existing.resolved.material.shader == material.shader
         {
-            existing.update_same_shader(material);
+            let had_published = existing.published_stream_mask.is_some();
+            let uniform_only = existing.update_same_shader(material);
+            if !uniform_only
+                && had_published
+                && let Ok(mut masks) = self.resources.material_stream_masks.write()
+            {
+                masks.remove(&handle);
+            }
         } else {
+            let had_published = self
+                .resources
+                .materials
+                .get(&handle)
+                .is_some_and(|m| m.published_stream_mask.is_some());
+            if had_published && let Ok(mut masks) = self.resources.material_stream_masks.write() {
+                masks.remove(&handle);
+            }
             let resolved = self.shaders.resolver.resolve(&material);
             self.resources
                 .materials

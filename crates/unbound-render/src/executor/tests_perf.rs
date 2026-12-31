@@ -2686,3 +2686,293 @@ Shader "Test/InlineMaterialBlit" {
     renderer.apply(Upload::ReleaseTexture(RT_A));
     renderer.apply(Upload::ReleaseTexture(RT_B));
 }
+
+/// Regression test for preserving `SrpMaterialCache` across uniform-only `UpdateMaterial` calls:
+/// animating `_Color` / `_MainTex_ST` without changing keywords, textures, buffers, or ShaderLab
+/// render state must hit `srp_cache` (0 misses, 0 bind-group creations) while rendering the new
+/// uniform values immediately; changing a texture handle or dynamic render state (`_Mask`)
+/// must invalidate `srp_cache` and render the updated state.
+#[test]
+fn uniform_only_update_material_preserves_srp_cache_and_updates_pixels() {
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+
+    let Some((mut renderer, _guard)) = test_renderer() else {
+        return;
+    };
+
+    const SHADER: &str = r#"
+Shader "Test/UniformOnlySrp" {
+    Properties {
+        _MainTex ("Main", 2D) = "white" {}
+        _Color ("Color", Color) = (1, 1, 1, 1)
+        _Mask ("Mask", Float) = 15
+    }
+    SubShader {
+        Pass {
+            Cull Off
+            ZWrite Off
+            ZTest Always
+            ColorMask [_Mask]
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            float4 _MainTex_ST;
+            float4 _Color;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy * 2.0, 0.0, 1.0);
+                o.uv = v.uv * _MainTex_ST.xy + _MainTex_ST.zw;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _MainTex.Sample(sampler_MainTex, i.uv) * _Color;
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_srp_uniform_update_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create shader dir");
+    std::fs::write(dir.join("UniformOnlySrp.shader"), SHADER).unwrap();
+    let _dir_guard = DirGuard(dir.clone());
+    renderer.shaders.compiled =
+        compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()));
+    renderer.shaders.resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir]));
+
+    const RT: u64 = 998_101;
+    const TEX_WHITE: u64 = 998_102;
+    const TEX_GREEN: u64 = 998_103;
+    const MESH: u64 = 998_104;
+    const MAT: u64 = 998_105;
+
+    let mut rt_tex = make_rgba_tex(4, 4, 0, 0, 0);
+    rt_tex.data.clear();
+    rt_tex.render_target = true;
+    rt_tex.wrap_u = 1;
+    rt_tex.wrap_v = 1;
+    rt_tex.wrap_w = 1;
+    renderer.apply(Upload::UploadTexture(RT, rt_tex));
+    renderer.apply(Upload::UploadTexture(
+        TEX_WHITE,
+        make_rgba_tex(2, 2, 255, 255, 255),
+    ));
+    renderer.apply(Upload::UploadTexture(
+        TEX_GREEN,
+        make_rgba_tex(2, 2, 0, 255, 0),
+    ));
+    let mut uv = std::array::from_fn(|_| Vec::new());
+    uv[0] = vec![
+        Vector4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+    ];
+    renderer.apply(Upload::UploadMesh(
+        MESH,
+        owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: -0.5,
+                    y: -0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 0.5,
+                    y: -0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 0.5,
+                    y: 0.5,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: -0.5,
+                    y: 0.5,
+                    z: 0.0,
+                },
+            ],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 6,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+
+    let make_mat = |color: [f32; 4], tex: u64, mask: f32| owned::Material {
+        shader: "Test/UniformOnlySrp".into(),
+        render_queue: 2000,
+        keywords: Vec::new(),
+        properties: vec![
+            (
+                PropName::intern("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: tex,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ),
+            (
+                PropName::intern("_Color"),
+                owned::PropertyValue::Vector(color),
+            ),
+            (PropName::intern("_Mask"), owned::PropertyValue::Float(mask)),
+        ],
+        index: Default::default(),
+    };
+
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let run_draw = |r: &mut UnityRenderer| -> [u8; 4] {
+        r.frame.perf = Default::default();
+        let mut batch = CommandBatch::default();
+        batch.push(Command::BeginFrame {
+            screen_width: 4,
+            screen_height: 4,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: RT,
+            depth: commands::NO_TEXTURE,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 4.0, 4.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Draw(commands::Draw {
+            mesh: MESH,
+            submesh: 0,
+            material: MAT,
+            pass: 0,
+            model: identity,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            properties: commands::ArenaRange::EMPTY,
+        }));
+        batch.push(Command::EndFrame);
+        r.execute(batch);
+        let px = r.read_pixels(RT, [0, 0, 4, 4], false).expect("read RT");
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    // Frame 1: cold populate with red.
+    renderer.apply(Upload::UpdateMaterial(
+        MAT,
+        make_mat([1.0, 0.0, 0.0, 1.0], TEX_WHITE, 15.0),
+    ));
+    let px_red = run_draw(&mut renderer);
+    assert_eq!(px_red, [255, 0, 0, 255], "initial red draw");
+
+    // Frame 2: uniform-only _Color update to blue MUST hit srp_cache (0 misses, 0 bg_creates)
+    // AND render blue immediately.
+    renderer.apply(Upload::UpdateMaterial(
+        MAT,
+        make_mat([0.0, 0.0, 1.0, 1.0], TEX_WHITE, 15.0),
+    ));
+    let px_blue = run_draw(&mut renderer);
+    assert_eq!(
+        px_blue,
+        [0, 0, 255, 255],
+        "uniform-only update must render blue"
+    );
+    assert_eq!(
+        renderer.frame.perf.srp_hits, 1,
+        "uniform-only UpdateMaterial must hit srp_cache"
+    );
+    assert_eq!(
+        renderer.frame.perf.srp_misses, 0,
+        "uniform-only UpdateMaterial must not miss srp_cache"
+    );
+    assert_eq!(
+        renderer.frame.perf.bg_creates, 0,
+        "uniform-only UpdateMaterial must not recreate bind groups"
+    );
+
+    // Control 1: texture handle change MUST invalidate srp_cache and sample green texture.
+    renderer.apply(Upload::UpdateMaterial(
+        MAT,
+        make_mat([1.0, 1.0, 1.0, 1.0], TEX_GREEN, 15.0),
+    ));
+    let px_green = run_draw(&mut renderer);
+    assert_eq!(px_green, [0, 255, 0, 255], "texture swap must render green");
+    assert_eq!(
+        renderer.frame.perf.srp_misses, 1,
+        "texture change must invalidate srp_cache"
+    );
+
+    // Control 2: dynamic render state change (_Mask 15 -> 0 = ColorMask 0) MUST invalidate
+    // srp_cache and leave cleared black pixels untouched.
+    renderer.apply(Upload::UpdateMaterial(
+        MAT,
+        make_mat([1.0, 1.0, 1.0, 1.0], TEX_GREEN, 0.0),
+    ));
+    let px_masked = run_draw(&mut renderer);
+    assert_eq!(
+        px_masked,
+        [0, 0, 0, 255],
+        "ColorMask 0 state change must suppress color write"
+    );
+    assert_eq!(
+        renderer.frame.perf.srp_misses, 1,
+        "dynamic render state change must invalidate srp_cache"
+    );
+
+    renderer.apply(Upload::ReleaseMaterial(MAT));
+    renderer.apply(Upload::ReleaseMesh(MESH));
+    renderer.apply(Upload::ReleaseTexture(TEX_WHITE));
+    renderer.apply(Upload::ReleaseTexture(TEX_GREEN));
+    renderer.apply(Upload::ReleaseTexture(RT));
+}
