@@ -374,5 +374,57 @@ namespace UnityEngine.Tests
                 Time.s_DeltaTime = delta;
             }
         }
+
+        /// <summary>Humanoid curve groups are hoisted into <see cref="AnimationBindings.WritePlanData.HumanEntries"/>
+        /// so composed poses write directly without per-curve virtual dispatch while preserving exact values,
+        /// goal-written tracking, and <c>skipTransforms</c> culling.</summary>
+        [Fact]
+        public void HumanoidWritePlanFusesHumanCurvesAndPreservesValuesAndCulling()
+        {
+            var root = Rig(true, AnimatorCullingMode.AlwaysAnimate, out var animator, out var avatar);
+            try
+            {
+                var bindings = new AnimationBindings(root) { Owner = animator };
+                int rootTy = bindings.BindChannel(CurveBinding.ForType("", "RootT.y", typeof(Animator)), false);
+                int muscle = bindings.BindChannel(CurveBinding.ForType("", "Spine Front-Back", typeof(Animator)), false);
+                int goal = bindings.BindChannel(CurveBinding.ForType("", "LeftFootT.x", typeof(Animator)), false);
+                Assert.True(rootTy >= 0 && muscle >= 0 && goal >= 0);
+
+                var plan = bindings.GetWritePlan();
+                Assert.Equal(3, plan.HumanEntries.Length);
+                Assert.DoesNotContain(plan.OtherGroups, g => g is HumanCurveGroup);
+                Assert.Contains(plan.HumanEntries, e => e.First == goal && e.IsGoal);
+                Assert.Contains(plan.HumanEntries, e => e.First == muscle && !e.IsGoal);
+
+                var pose = new AnimationPose();
+                pose.Reset(bindings.FloatCount, bindings.ObjectCount);
+                pose.Value[rootTy] = 1.25f; pose.Weight[rootTy] = 1f;
+                pose.Value[muscle] = 0.42f; pose.Weight[muscle] = 1f;
+                pose.Value[goal] = -0.35f; pose.Weight[goal] = 1f;
+                var layers = new[] { new LayerPose { AnimationPose = pose, Weight = 1f } };
+
+                var human = animator.Human;
+                Assert.NotNull(human);
+                human.Set(bindings.FloatOwner[muscle].HumanCurve, 0.1f);
+                // Culling (skipTransforms: true) must leave humanoid curves untouched.
+                PoseWriter.WriteLayers(bindings, layers, 1, skipTransforms: true);
+                Near.Equal(0.1f, human.Value(bindings.FloatOwner[muscle].HumanCurve), 1e-6f);
+
+                // Unculled direct single-layer write must populate all humanoid curves cleanly with 0 allocations.
+                for (int i = 0; i < 64; i++) PoseWriter.WriteLayers(bindings, layers, 1, skipTransforms: false);
+                EmptyAllocationContext();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 1000; i++) PoseWriter.WriteLayers(bindings, layers, 1, skipTransforms: false);
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+                Near.Equal(1.25f, human.Value(bindings.FloatOwner[rootTy].HumanCurve), 1e-6f);
+                Near.Equal(0.42f, human.Value(bindings.FloatOwner[muscle].HumanCurve), 1e-6f);
+                Near.Equal(-0.35f, human.Value(bindings.FloatOwner[goal].HumanCurve), 1e-6f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+                if (avatar != null) Object.DestroyImmediate(avatar);
+            }
+        }
     }
 }

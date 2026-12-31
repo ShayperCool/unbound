@@ -91,6 +91,29 @@ namespace Unbound.Runtime.Humanoid
             if (HumanStateGoals.Slot(curve) >= 0) m_GoalsWritten = true;
         }
 
+        /// <summary>Batch-writes all touched humanoid muscle/body/goal curves from a composed animation
+        /// buffer without per-curve virtual dispatch or repeated <see cref="Animator.Human"/> lookups.</summary>
+        internal void SetCurves(float[] values, bool[] touched, int floatCount, Unbound.Runtime.AnimationBindings.HumanCurveWriteEntry[] entries)
+        {
+            var dst = m_Values;
+            var present = m_Present;
+            bool dirty = false;
+            bool goalsWritten = false;
+            for (int i = 0; i < entries.Length; i++)
+            {
+                ref readonly var e = ref entries[i];
+                int first = e.First;
+                if ((uint)first >= (uint)floatCount || !touched[first]) continue;
+                int curve = e.Curve;
+                dst[curve] = values[first];
+                present[curve] = true;
+                dirty = true;
+                if (e.IsGoal) goalsWritten = true;
+            }
+            if (dirty) m_Dirty = true;
+            if (goalsWritten) m_GoalsWritten = true;
+        }
+
         internal float Value(int curve) => m_Values[curve];
 
         /// <summary>An evaluation that wrote no humanoid curve (its clips have none) still poses the

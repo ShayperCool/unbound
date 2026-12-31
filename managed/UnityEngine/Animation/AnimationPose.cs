@@ -937,7 +937,7 @@ namespace Unbound.Runtime
         {
             var plan = b.GetWritePlan();
             if (!skipTransforms && !placedGoals && b.ObjectCount == 0 && b.Skeleton == null
-                && plan.OtherGroups.Length == 0 && plan.TrsEntries.Length > 0)
+                && plan.OtherGroups.Length == 0 && plan.HumanEntries.Length == 0 && plan.TrsEntries.Length > 0)
             {
                 WriteSingleLayerTrsDirect(b, p0, plan.TrsEntries);
                 return;
@@ -1823,6 +1823,14 @@ namespace Unbound.Runtime
                 {
                     dirtyBatch.Flush();
                 }
+            }
+
+            var humanEntries = plan.HumanEntries;
+            if (humanEntries.Length > 0 && !skipTransforms && b.Owner != null && !b.Owner.m_Destroyed)
+            {
+                var human = b.Owner.Human;
+                if (human != null)
+                    human.SetCurves(values, touched, n, humanEntries);
             }
 
             var other = plan.OtherGroups;

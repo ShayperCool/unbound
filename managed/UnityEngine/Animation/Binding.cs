@@ -1865,15 +1865,32 @@ namespace Unbound.Runtime
             }
         }
 
+        internal readonly struct HumanCurveWriteEntry
+        {
+            internal readonly int First;
+            internal readonly int Curve;
+            internal readonly bool IsGoal;
+
+            internal HumanCurveWriteEntry(int first, int curve, bool isGoal)
+            {
+                First = first;
+                Curve = curve;
+                IsGoal = isGoal;
+            }
+        }
+
         internal sealed class WritePlanData
         {
             internal readonly TrsWriteEntry[] TrsEntries;
+            internal readonly HumanCurveWriteEntry[] HumanEntries;
             internal readonly PropertyGroup[] OtherGroups;
             internal readonly bool HasReentrantGroups;
 
-            internal WritePlanData(TrsWriteEntry[] trsEntries, PropertyGroup[] otherGroups, bool hasReentrantGroups)
+            internal WritePlanData(TrsWriteEntry[] trsEntries, HumanCurveWriteEntry[] humanEntries,
+                PropertyGroup[] otherGroups, bool hasReentrantGroups)
             {
                 TrsEntries = trsEntries;
+                HumanEntries = humanEntries;
                 OtherGroups = otherGroups;
                 HasReentrantGroups = hasReentrantGroups;
             }
@@ -1899,11 +1916,18 @@ namespace Unbound.Runtime
             }
             List<TrsWriteEntry> trsList = null;
             Dictionary<Transform, int> trsIndex = null;
+            List<HumanCurveWriteEntry> humanList = null;
             List<PropertyGroup> otherList = null;
             bool hasReentrant = false;
             for (int i = 0; i < Groups.Count; i++)
             {
                 var g = Groups[i];
+                if (g is HumanCurveGroup && ReferenceEquals(g.Target, Owner) && g.Script == null)
+                {
+                    (humanList ??= new List<HumanCurveWriteEntry>()).Add(
+                        new HumanCurveWriteEntry(g.First, g.HumanCurve, Unbound.Runtime.Humanoid.HumanStateGoals.Slot(g.HumanCurve) >= 0));
+                    continue;
+                }
                 if ((g is TransformPositionGroup || g is TransformRotationGroup || g is TransformScaleGroup)
                     && !ReferenceEquals(g.Target, null) && g.Target.GetType() == typeof(Transform)
                     && (eulerTransforms == null || !eulerTransforms.Contains((Transform)g.Target)))
@@ -1937,6 +1961,7 @@ namespace Unbound.Runtime
             }
             return m_WritePlan = new WritePlanData(
                 trsList != null ? trsList.ToArray() : Array.Empty<TrsWriteEntry>(),
+                humanList != null ? humanList.ToArray() : Array.Empty<HumanCurveWriteEntry>(),
                 otherList != null ? otherList.ToArray() : Array.Empty<PropertyGroup>(),
                 hasReentrant);
         }
