@@ -4947,6 +4947,7 @@ fn gl_skinned_unscaled_root_rigid_model_rim_and_winding_parity() {
 
 #[test]
 fn gl_state_shadow_cache_handles_resource_destroy_and_recreate() {
+    let _lock = crate::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
