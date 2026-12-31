@@ -224,5 +224,144 @@ namespace UnityEngine.Tests
             Assert.Contains("asset-stat", calls);
             Assert.DoesNotContain("ensure-asset", calls);
         }
+
+        [Fact]
+        public void UnloadAllAssetBundlesDiscardsInFlightAsyncLoadAndClosesNativeHandle()
+        {
+            string bundlePath = Path.Combine(m_TempDir, "unload_race.bundle");
+            File.WriteAllBytes(bundlePath, "UnityFS\0dummyRace"u8.ToArray());
+
+            using var enteredWorker = new ManualResetEventSlim(false);
+            using var releaseWorker = new ManualResetEventSlim(false);
+            long nextId = 800;
+            var closed = new List<ulong>();
+            var lockObj = new object();
+
+            Native.CallOverride = (method, req) =>
+            {
+                if (method == "bundle-open")
+                {
+                    ulong id = (ulong)Interlocked.Increment(ref nextId);
+                    if (id == 801)
+                    {
+                        enteredWorker.Set();
+                        releaseWorker.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    return $"{{\"id\":{id},\"files\":[{{\"path\":\"CAB-unload-race\",\"serialized\":true}}],\"unityVersion\":\"6000.0.71f1\"}}";
+                }
+                if (method == "bundle-close")
+                {
+                    ulong id = JsonDocument.Parse(req).RootElement.GetProperty("id").GetUInt64();
+                    lock (lockObj) closed.Add(id);
+                    return "{}";
+                }
+                return "{}";
+            };
+            Native.DocumentLoaderOverride = key =>
+                key.StartsWith("bundle:header:", StringComparison.Ordinal) ? MakeHeaderDocs("unload_race") : null;
+            AssetBundle.AllowOffMainFileLoadInTests = true;
+
+            var inFlight = AssetBundle.LoadFromFileAsync(bundlePath);
+            Assert.True(enteredWorker.Wait(TimeSpan.FromSeconds(5)));
+
+            // Unload all bundles while the first async open is still running on the ThreadPool.
+            AssetBundle.UnloadAllAssetBundles(true);
+
+            // Release the worker: its native handle (801) must be closed automatically without
+            // registering a zombie bundle into GetAllLoadedAssetBundles().
+            releaseWorker.Set();
+            for (int i = 0; i < 100 && !inFlight.isDone; i++)
+            {
+                Thread.Sleep(10);
+                RunPending.Invoke(null, null);
+            }
+            Assert.True(inFlight.isDone);
+            Assert.Null(inFlight.assetBundle);
+            Assert.Empty(AssetBundle.GetAllLoadedAssetBundles());
+            lock (lockObj) Assert.Contains(801UL, closed);
+
+            // Reloading the same CAB immediately afterward succeeds with zero duplicate-CAB error.
+            var reloaded = AssetBundle.LoadFromFile(bundlePath);
+            Assert.NotNull(reloaded);
+            Assert.Empty(m_Errors);
+            reloaded.Unload(true);
+        }
+
+        [Fact]
+        public void SceneOperationQueueWaitsNonBlockinglyForAsyncAssetBundleAndClosesHandleOnClear()
+        {
+            string bundlePath = Path.Combine(m_TempDir, "queued.bundle");
+            File.WriteAllBytes(bundlePath, "UnityFS\0dummyQueue"u8.ToArray());
+
+            using var entered1 = new ManualResetEventSlim(false);
+            using var release1 = new ManualResetEventSlim(false);
+            using var entered2 = new ManualResetEventSlim(false);
+            using var release2 = new ManualResetEventSlim(false);
+            long nextId = 900;
+            var closed = new List<ulong>();
+            var lockObj = new object();
+
+            Native.CallOverride = (method, req) =>
+            {
+                if (method == "bundle-open")
+                {
+                    ulong id = (ulong)Interlocked.Increment(ref nextId);
+                    if (id == 901)
+                    {
+                        entered1.Set();
+                        release1.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    else if (id == 902)
+                    {
+                        entered2.Set();
+                        release2.Wait(TimeSpan.FromSeconds(5));
+                    }
+                    return $"{{\"id\":{id},\"files\":[{{\"path\":\"CAB-queued-{id}\",\"serialized\":true}}],\"unityVersion\":\"6000.0.71f1\"}}";
+                }
+                if (method == "bundle-close")
+                {
+                    ulong id = JsonDocument.Parse(req).RootElement.GetProperty("id").GetUInt64();
+                    lock (lockObj) closed.Add(id);
+                    return "{}";
+                }
+                return "{}";
+            };
+            Native.DocumentLoaderOverride = key =>
+                key.StartsWith("bundle:header:", StringComparison.Ordinal) ? MakeHeaderDocs("queued_bundle") : null;
+            AssetBundle.AllowOffMainFileLoadInTests = true;
+
+            // 1. SceneOperationQueue.ProcessMeasured must NOT block on an unready Kind.Asset op.
+            var queue = new UnityEngine.SceneManagement.SceneOperationQueue(() => 0.0);
+            var req1 = AssetBundle.LoadFromFileAsync(bundlePath);
+            Assert.True(entered1.Wait(TimeSpan.FromSeconds(5)));
+            queue.EnqueueAfterLast(req1, () => { }, UnityEngine.SceneManagement.SceneOperationQueue.Kind.Asset, 1);
+            queue.Process(2);
+            Assert.False(req1.isDone);
+            Assert.True(queue.HasWork);
+
+            release1.Set();
+            for (int i = 0; i < 100 && !req1.isDone; i++)
+            {
+                Thread.Sleep(10);
+                queue.Process(3 + i);
+            }
+            Assert.True(req1.isDone);
+            Assert.NotNull(req1.assetBundle);
+            req1.assetBundle.Unload(true);
+
+            // 2. SceneOperationQueue.Clear() discards an in-flight Kind.Asset op and closes its native handle.
+            var req2 = AssetBundle.LoadFromFileAsync(bundlePath);
+            Assert.True(entered2.Wait(TimeSpan.FromSeconds(5)));
+            queue.EnqueueAfterLast(req2, () => { }, UnityEngine.SceneManagement.SceneOperationQueue.Kind.Asset, 10);
+            queue.Clear();
+            release2.Set();
+            for (int i = 0; i < 100; i++)
+            {
+                lock (lockObj) if (closed.Contains(902UL)) break;
+                Thread.Sleep(10);
+            }
+            lock (lockObj) Assert.Contains(902UL, closed);
+            Assert.Empty(AssetBundle.GetAllLoadedAssetBundles());
+        }
     }
 }

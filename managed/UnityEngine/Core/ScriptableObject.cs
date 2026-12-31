@@ -388,6 +388,19 @@ namespace UnityEngine
             }
         }
 
+        internal void DiscardIfIncomplete()
+        {
+            var state = RequireState();
+            if (state.IsDone) return;
+            var onDiscard = state.OnDiscard;
+            state.OnDiscard = null;
+            if (onDiscard != null)
+            {
+                try { onDiscard(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+
         internal void Complete()
         {
             var state = RequireState();
@@ -437,6 +450,9 @@ namespace Unbound.Runtime
         /// flips to true (via <see cref="AsyncOperations"/>, a released scene queue, or a
         /// synchronous result property access).</summary>
         internal Action BeforeComplete;
+        /// <summary>Optional cleanup invoked when a queued operation is discarded without
+        /// completing (for example during scene-queue reset on session teardown).</summary>
+        internal Action OnDiscard;
         /// <summary>The first coroutine that yielded the operation while it ran: it resumes when the
         /// operation completes, before the completed handlers; others yielding it resume at their
         /// next coroutine point (measured: tests/projects/navbaked resume.*).</summary>

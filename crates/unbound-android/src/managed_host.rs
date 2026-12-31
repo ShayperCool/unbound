@@ -1701,6 +1701,19 @@ fn ensure_extracted_asset(pack_path: &str, local_file: &std::path::Path) -> Opti
     None
 }
 
+/// Normalizes a managed-supplied bundle/asset path (backslash separators or relative paths) into
+/// the absolute local path under `<data_dir>` when possible.
+fn resolve_android_local_path(raw: &str, data_dir: Option<&std::path::Path>) -> PathBuf {
+    let resolved = crate::bundles::resolve_bundle_path(raw, data_dir);
+    if resolved.is_absolute() {
+        resolved
+    } else if let Some(base) = data_dir {
+        base.join(resolved)
+    } else {
+        resolved
+    }
+}
+
 /// Resolves the APK manifest `pack_path` corresponding to a `<data_dir>` local path, if any.
 fn resolve_pack_path_for_local_path(local_path: &std::path::Path) -> Option<String> {
     extracted_assets().lock().ok().and_then(|t| {
@@ -3184,12 +3197,16 @@ pub unsafe extern "C" fn unbound_android_call(
             0
         }
         "asset-stat" => {
+            let data_dir = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| (!t.data_dir.as_os_str().is_empty()).then(|| t.data_dir.clone()));
             let req_json: serde_json::Value =
                 serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
-            let size = req_json
-                .get("path")
-                .and_then(|v| v.as_str())
-                .and_then(|p| stat_local_or_apk_asset(std::path::Path::new(p)));
+            let size = req_json.get("path").and_then(|v| v.as_str()).and_then(|p| {
+                let resolved = resolve_android_local_path(p, data_dir.as_deref());
+                stat_local_or_apk_asset(&resolved)
+            });
             let reply = match size {
                 Some(len) => serde_json::json!({ "exists": true, "size": len }).to_string(),
                 None => "{\"exists\":false}".to_string(),
@@ -3206,15 +3223,8 @@ pub unsafe extern "C" fn unbound_android_call(
                 && let Some(p) = req_json.get("path").and_then(|v| v.as_str())
                 && !p.is_empty()
             {
-                let resolved = crate::bundles::resolve_bundle_path(p, data_dir.as_deref());
-                if !resolved.is_file() {
-                    let lookup = if resolved.is_absolute() {
-                        resolved.clone()
-                    } else if let Some(ref base) = data_dir {
-                        base.join(&resolved)
-                    } else {
-                        resolved.clone()
-                    };
+                let lookup = resolve_android_local_path(p, data_dir.as_deref());
+                if !lookup.is_file() {
                     #[cfg(target_os = "android")]
                     if let Some((file, apk_off, apk_len)) =
                         open_apk_fd_slice_for_local_path(&lookup)
@@ -3323,13 +3333,17 @@ pub unsafe extern "C" fn unbound_android_call(
             }
         },
         "bundle-cache-form" => {
+            let data_dir = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| (!t.data_dir.as_os_str().is_empty()).then(|| t.data_dir.clone()));
             if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&req_str)
                 && let Some(src) = req_json.get("source").and_then(|v| v.as_str())
                 && !src.is_empty()
             {
-                let p = std::path::Path::new(src);
+                let p = resolve_android_local_path(src, data_dir.as_deref());
                 if !p.is_file() {
-                    let _ = ensure_extracted_local_path(p);
+                    let _ = ensure_extracted_local_path(&p);
                 }
             }
             match crate::bundles::cache_form_request(&req_str) {

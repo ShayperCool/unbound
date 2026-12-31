@@ -342,6 +342,9 @@ namespace UnityEngine.SceneManagement
                 }
                 // An unused-asset unload integrates once the loader has prepared it.
                 else if (request.BlocksLoader && !request.Prepared) break;
+                // An off-main-thread asset load (e.g. AssetBundle.LoadFromFileAsync) waits
+                // non-blockingly for its background task unless forced by a sync LoadScene.
+                else if (request.Kind == Kind.Asset && !request.Operation.IsReadyToCompleteInternal) break;
                 Integrate(request);
                 // Rounded to whole milliseconds, as the limit is.
                 if ((long)(m_Clock() - start + .5) >= limit) break;
@@ -427,7 +430,11 @@ namespace UnityEngine.SceneManagement
 
         internal void Clear()
         {
-            for (int i = 0; i < m_Requests.Count; i++) InvokeCleanup(m_Requests[i]);
+            for (int i = 0; i < m_Requests.Count; i++)
+            {
+                InvokeCleanup(m_Requests[i]);
+                m_Requests[i].Operation.DiscardIfIncomplete();
+            }
             m_Requests.Clear();
             m_Generation++;
         }

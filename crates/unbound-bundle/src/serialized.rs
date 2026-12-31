@@ -70,142 +70,223 @@ impl External {
 /// A field aligns the stream to 4 bytes after it.
 const ALIGN: u32 = 0x4000;
 
+struct HeaderSkeleton {
+    version: u32,
+    unity_version: String,
+    type_trees: bool,
+    types_start: usize,
+    types_end: usize,
+    type_entries: Vec<(i32, Option<RawTypeTreeSpan>)>,
+    objects: Vec<ObjectInfo>,
+    externals: Vec<External>,
+    ref_range: Option<std::ops::Range<usize>>,
+}
+
+/// Shared header, type-table span, object-table, script-type, external, and ref-type bounds
+/// parser used by both [`SerializedFile::parse`] and [`SerializedFileIndex::parse`].
+fn parse_header_skeleton(data: &[u8]) -> Result<HeaderSkeleton> {
+    let be32 = |o: usize| -> Result<u32> {
+        Ok(u32::from_be_bytes(
+            data.get(o..o + 4).context("truncated")?.try_into()?,
+        ))
+    };
+    let be64 = |o: usize| -> Result<u64> {
+        Ok(u64::from_be_bytes(
+            data.get(o..o + 8).context("truncated")?.try_into()?,
+        ))
+    };
+    let le32 = |o: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            data.get(o..o + 4).context("truncated")?.try_into()?,
+        ))
+    };
+    let le64 = |o: usize| -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            data.get(o..o + 8).context("truncated")?.try_into()?,
+        ))
+    };
+    let version = be32(8)?;
+    if !(9..=30).contains(&version) {
+        bail!("unsupported serialized file version {version}");
+    }
+    let (data_offset, big_endian, mut off) = if version >= 22 {
+        (
+            be64(32)? as usize,
+            data.get(16).copied().unwrap_or(0) != 0,
+            48,
+        )
+    } else {
+        (
+            be32(12)? as usize,
+            data.get(16).copied().unwrap_or(0) != 0,
+            20,
+        )
+    };
+    if big_endian {
+        bail!("big-endian serialized files are not supported");
+    }
+    let end = data
+        .get(off..)
+        .context("truncated")?
+        .iter()
+        .position(|&b| b == 0)
+        .context("truncated")?;
+    let unity_version = String::from_utf8_lossy(&data[off..off + end]).into_owned();
+    off += end + 1;
+    off += 4; // target platform
+    let type_trees = *data.get(off).context("truncated")? != 0;
+    off += 1;
+    let type_count = le32(off)? as usize;
+    off += 4;
+
+    let types_start = off;
+    let mut type_entries = Vec::with_capacity(type_count);
+    for _ in 0..type_count {
+        let (class_id, span, _) =
+            skip_type(data, version, type_trees, &mut off, false, types_start)?;
+        type_entries.push((class_id, span));
+    }
+    let types_end = off;
+
+    let object_count = le32(off)? as usize;
+    off += 4;
+    let mut objects = Vec::with_capacity(object_count);
+    for _ in 0..object_count {
+        off = (off + 3) & !3;
+        let path_id = le64(off)? as i64;
+        off += 8;
+        let start = if version >= 22 {
+            off += 8;
+            le64(off - 8)? as usize
+        } else {
+            off += 4;
+            le32(off - 4)? as usize
+        };
+        let size = le32(off)? as usize;
+        let type_index = le32(off + 4)? as usize;
+        off += 8;
+        let class_id = type_entries.get(type_index).map_or(0, |t| t.0);
+        objects.push(ObjectInfo {
+            path_id,
+            offset: data_offset + start,
+            size,
+            class_id,
+            type_index,
+        });
+    }
+
+    let mut externals = Vec::new();
+    if version >= 11 {
+        let script_types = le32(off)? as usize;
+        off += 4;
+        for _ in 0..script_types {
+            off += 4;
+            if version >= 14 {
+                off = ((off + 3) & !3) + 8;
+            } else {
+                off += 4;
+            }
+        }
+    }
+    let cstr = |o: usize| -> Result<(String, usize)> {
+        let rest = data.get(o..).context("truncated")?;
+        let end = rest.iter().position(|&b| b == 0).context("truncated")?;
+        Ok((
+            String::from_utf8_lossy(&rest[..end]).into_owned(),
+            o + end + 1,
+        ))
+    };
+    if let Ok(count) = le32(off) {
+        off += 4;
+        for _ in 0..count {
+            let (_, next) = cstr(off)?;
+            off = next;
+            let guid: [u8; 16] = data.get(off..off + 16).context("truncated")?.try_into()?;
+            off += 16 + 4;
+            let (path, next) = cstr(off)?;
+            off = next;
+            externals.push(External { guid, path });
+        }
+    }
+
+    // Bound the managed reference types table strictly to its serialized byte range (or at most
+    // `data_offset` if malformed) so `SerializedFileIndex::parse(&full_file)` never copies object
+    // payloads into `raw_ref_buf`.
+    let ref_range = if version >= 20 && le32(off).is_ok_and(|ref_count| ref_count > 0) {
+        let ref_start = off;
+        let ref_limit = if data_offset >= ref_start && data_offset <= data.len() {
+            data_offset
+        } else {
+            data.len()
+        };
+        let mut ref_off = ref_start;
+        let ref_count = le32(ref_off).unwrap_or(0) as usize;
+        ref_off += 4;
+        let mut walk_ok = true;
+        for _ in 0..ref_count {
+            if skip_type(
+                &data[..ref_limit],
+                version,
+                type_trees,
+                &mut ref_off,
+                true,
+                ref_start,
+            )
+            .is_err()
+            {
+                walk_ok = false;
+                break;
+            }
+        }
+        let ref_end = if walk_ok { ref_off } else { ref_limit };
+        Some(ref_start..ref_end)
+    } else {
+        None
+    };
+
+    Ok(HeaderSkeleton {
+        version,
+        unity_version,
+        type_trees,
+        types_start,
+        types_end,
+        type_entries,
+        objects,
+        externals,
+        ref_range,
+    })
+}
+
 impl<'a> SerializedFile<'a> {
     /// Reads the header, the types and the object table (format 9 and later, little-endian data).
     pub fn parse(data: &'a [u8]) -> Result<Self> {
-        let be32 = |o: usize| -> Result<u32> {
-            Ok(u32::from_be_bytes(
-                data.get(o..o + 4).context("truncated")?.try_into()?,
-            ))
-        };
-        let be64 = |o: usize| -> Result<u64> {
-            Ok(u64::from_be_bytes(
-                data.get(o..o + 8).context("truncated")?.try_into()?,
-            ))
-        };
-        let le32 = |o: usize| -> Result<u32> {
-            Ok(u32::from_le_bytes(
-                data.get(o..o + 4).context("truncated")?.try_into()?,
-            ))
-        };
-        let le64 = |o: usize| -> Result<u64> {
-            Ok(u64::from_le_bytes(
-                data.get(o..o + 8).context("truncated")?.try_into()?,
-            ))
-        };
-        let version = be32(8)?;
-        if !(9..=30).contains(&version) {
-            bail!("unsupported serialized file version {version}");
-        }
-        let (data_offset, big_endian, mut off) = if version >= 22 {
-            (
-                be64(32)? as usize,
-                data.get(16).copied().unwrap_or(0) != 0,
-                48,
-            )
-        } else {
-            (
-                be32(12)? as usize,
-                data.get(16).copied().unwrap_or(0) != 0,
-                20,
-            )
-        };
-        if big_endian {
-            bail!("big-endian serialized files are not supported");
-        }
-        let end = data[off..]
-            .iter()
-            .position(|&b| b == 0)
-            .context("truncated")?;
-        let unity_version = String::from_utf8_lossy(&data[off..off + end]).to_string();
-        off += end + 1;
-        off += 4; // target platform
-        let type_trees = *data.get(off).context("truncated")? != 0;
-        off += 1;
-        let type_count = le32(off)? as usize;
-        off += 4;
-        let mut types = Vec::with_capacity(type_count);
-        for _ in 0..type_count {
-            let (class_id, nodes, _) = parse_type(data, version, type_trees, &mut off, false)?;
-            types.push((class_id, nodes));
-        }
-        let object_count = le32(off)? as usize;
-        off += 4;
-        let mut objects = Vec::with_capacity(object_count);
-        for _ in 0..object_count {
-            off = (off + 3) & !3;
-            let path_id = le64(off)? as i64;
-            off += 8;
-            let start = if version >= 22 {
-                off += 8;
-                le64(off - 8)? as usize
-            } else {
-                off += 4;
-                le32(off - 4)? as usize
+        let skel = parse_header_skeleton(data)?;
+        let raw_types = &data[skel.types_start..skel.types_end];
+        let mut types = Vec::with_capacity(skel.type_entries.len());
+        for (class_id, span) in skel.type_entries {
+            let nodes = match span {
+                Some(span) => parse_type_tree_span(raw_types, skel.version, span)?,
+                None => Vec::new(),
             };
-            let size = le32(off)? as usize;
-            let type_index = le32(off + 4)? as usize;
-            off += 8;
-            let class_id = types.get(type_index).map_or(0, |t| t.0);
-            objects.push(ObjectInfo {
-                path_id,
-                offset: data_offset + start,
-                size,
-                class_id,
-                type_index,
-            });
-        }
-        let mut externals = Vec::new();
-        if version >= 11 {
-            let script_types = le32(off)? as usize;
-            off += 4;
-            for _ in 0..script_types {
-                off += 4;
-                if version >= 14 {
-                    off = ((off + 3) & !3) + 8;
-                } else {
-                    off += 4;
-                }
-            }
-        }
-        let cstr = |o: usize| -> Result<(String, usize)> {
-            let end = data[o..]
-                .iter()
-                .position(|&b| b == 0)
-                .context("truncated")?;
-            Ok((
-                String::from_utf8_lossy(&data[o..o + end]).to_string(),
-                o + end + 1,
-            ))
-        };
-        if let Ok(count) = le32(off) {
-            off += 4;
-            for _ in 0..count {
-                let (_, next) = cstr(off)?;
-                off = next;
-                let guid: [u8; 16] = data.get(off..off + 16).context("truncated")?.try_into()?;
-                off += 16 + 4;
-                let (path, next) = cstr(off)?;
-                off = next;
-                externals.push(External { guid, path });
-            }
+            types.push((class_id, nodes));
         }
         // The types of the objects `[SerializeReference]` fields hold (format 20 and later). A
         // table that does not read leaves the file's other objects readable: only reading a
         // managed reference's data then fails, naming its type.
-        let ref_types = if version >= 20 {
-            parse_ref_types(data, version, type_trees, off).unwrap_or_default()
-        } else {
-            Vec::new()
+        let ref_types = match skel.ref_range {
+            Some(range) => {
+                parse_ref_types(&data[range], skel.version, skel.type_trees, 0).unwrap_or_default()
+            }
+            None => Vec::new(),
         };
         Ok(SerializedFile {
             data,
-            version,
-            unity_version,
+            version: skel.version,
+            unity_version: skel.unity_version,
             types,
             ref_types,
-            objects,
-            externals,
+            objects: skel.objects,
+            externals: skel.externals,
         })
     }
 
@@ -1170,164 +1251,42 @@ impl SerializedFileIndex {
     /// Parses the serialized file metadata from its header prefix (`0..header_prefix_len`)
     /// without eagerly decoding type trees or building decode plans.
     pub fn parse(header: &[u8]) -> Result<Self> {
-        let be32 = |o: usize| -> Result<u32> {
-            Ok(u32::from_be_bytes(
-                header.get(o..o + 4).context("truncated")?.try_into()?,
-            ))
-        };
-        let be64 = |o: usize| -> Result<u64> {
-            Ok(u64::from_be_bytes(
-                header.get(o..o + 8).context("truncated")?.try_into()?,
-            ))
-        };
-        let le32 = |o: usize| -> Result<u32> {
-            Ok(u32::from_le_bytes(
-                header.get(o..o + 4).context("truncated")?.try_into()?,
-            ))
-        };
-        let le64 = |o: usize| -> Result<u64> {
-            Ok(u64::from_le_bytes(
-                header.get(o..o + 8).context("truncated")?.try_into()?,
-            ))
-        };
-        let version = be32(8)?;
-        if !(9..=30).contains(&version) {
-            bail!("unsupported serialized file version {version}");
-        }
-        let (data_offset, big_endian, mut off) = if version >= 22 {
-            (
-                be64(32)? as usize,
-                header.get(16).copied().unwrap_or(0) != 0,
-                48,
-            )
-        } else {
-            (
-                be32(12)? as usize,
-                header.get(16).copied().unwrap_or(0) != 0,
-                20,
-            )
-        };
-        if big_endian {
-            bail!("big-endian serialized files are not supported");
-        }
-        let end = header
-            .get(off..)
-            .context("truncated")?
-            .iter()
-            .position(|&b| b == 0)
-            .context("truncated")?;
-        let unity_version = String::from_utf8_lossy(&header[off..off + end]).into_owned();
-        off += end + 1;
-        off += 4; // target platform
-        let type_trees = *header.get(off).context("truncated")? != 0;
-        off += 1;
-        let type_count = le32(off)? as usize;
-        off += 4;
-
-        let types_start = off;
-        let mut class_ids = Vec::with_capacity(type_count);
-        let mut types = Vec::with_capacity(type_count);
-        let mut any_type_nodes = false;
-        for _ in 0..type_count {
-            let (class_id, span, _) =
-                skip_type(header, version, type_trees, &mut off, false, types_start)?;
-            if span.is_some() {
-                any_type_nodes = true;
-            }
-            class_ids.push(class_id);
-            types.push(LazyType {
-                span,
-                parsed: OnceLock::new(),
-            });
-        }
-        let types_end = off;
+        let skel = parse_header_skeleton(header)?;
+        let any_type_nodes = skel.type_entries.iter().any(|(_, span)| span.is_some());
         let raw_type_buf: Box<[u8]> = if any_type_nodes {
-            header[types_start..types_end].into()
+            header[skel.types_start..skel.types_end].into()
         } else {
             Box::default()
         };
-
-        let object_count = le32(off)? as usize;
-        off += 4;
-        let mut objects = Vec::with_capacity(object_count);
-        let mut id_to_index = FxHashMap::with_capacity_and_hasher(object_count, Default::default());
-        for idx in 0..object_count {
-            off = (off + 3) & !3;
-            let path_id = le64(off)? as i64;
-            off += 8;
-            let start = if version >= 22 {
-                off += 8;
-                le64(off - 8)? as usize
-            } else {
-                off += 4;
-                le32(off - 4)? as usize
-            };
-            let size = le32(off)? as usize;
-            let type_index = le32(off + 4)? as usize;
-            off += 8;
-            let class_id = class_ids.get(type_index).copied().unwrap_or(0);
-            objects.push(ObjectInfo {
-                path_id,
-                offset: data_offset + start,
-                size,
-                class_id,
-                type_index,
-            });
-            id_to_index.insert(path_id, idx);
+        let types: Vec<LazyType> = skel
+            .type_entries
+            .into_iter()
+            .map(|(_, span)| LazyType {
+                span,
+                parsed: OnceLock::new(),
+            })
+            .collect();
+        let mut id_to_index =
+            FxHashMap::with_capacity_and_hasher(skel.objects.len(), Default::default());
+        for (idx, obj) in skel.objects.iter().enumerate() {
+            id_to_index.insert(obj.path_id, idx);
         }
-
-        let mut externals = Vec::new();
-        if version >= 11 {
-            let script_types = le32(off)? as usize;
-            off += 4;
-            for _ in 0..script_types {
-                off += 4;
-                if version >= 14 {
-                    off = ((off + 3) & !3) + 8;
-                } else {
-                    off += 4;
-                }
-            }
-        }
-        let cstr = |o: usize| -> Result<(String, usize)> {
-            let rest = header.get(o..).context("truncated")?;
-            let end = rest.iter().position(|&b| b == 0).context("truncated")?;
-            Ok((
-                String::from_utf8_lossy(&rest[..end]).into_owned(),
-                o + end + 1,
-            ))
+        let raw_ref_buf: Box<[u8]> = match skel.ref_range {
+            Some(range) => header[range].into(),
+            None => Box::default(),
         };
-        if let Ok(count) = le32(off) {
-            off += 4;
-            for _ in 0..count {
-                let (_, next) = cstr(off)?;
-                off = next;
-                let guid: [u8; 16] = header.get(off..off + 16).context("truncated")?.try_into()?;
-                off += 16 + 4;
-                let (path, next) = cstr(off)?;
-                off = next;
-                externals.push(External { guid, path });
-            }
-        }
-
-        let raw_ref_buf: Box<[u8]> =
-            if version >= 20 && le32(off).is_ok_and(|ref_count| ref_count > 0) {
-                header[off..].into()
-            } else {
-                Box::default()
-            };
 
         Ok(Self {
-            version,
-            unity_version,
-            type_trees,
+            version: skel.version,
+            unity_version: skel.unity_version,
+            type_trees: skel.type_trees,
             raw_type_buf,
             types,
             raw_ref_buf,
             ref_types: OnceLock::new(),
-            objects,
+            objects: skel.objects,
             id_to_index,
-            externals,
+            externals: skel.externals,
         })
     }
 
@@ -1803,9 +1762,14 @@ fn infer_schema_inner(
                 let s = infer_schema_inner(class_id, "data", item, elem_force_text, ref_schemas);
                 elem = merge_schema(elem, s, class_id, "data");
             }
-            // Leave empty sequences as `Seq(Null)` until `normalize_schema_for_wire` so merging
-            // across sibling array elements or `ref_schemas` preserves any concrete element type
-            // (e.g. `PPtr`, `SInt32`, `Float`) instead of downgrading to `String`.
+            // Reserve `Seq(Null)` strictly for genuinely empty `[]` sequences until
+            // `normalize_schema_for_wire` so merging across sibling array elements, sibling
+            // documents, or `ref_schemas` preserves any concrete element type (e.g. `PPtr`,
+            // `SInt32`, `Float`). A non-empty sequence of `Value::Null` elements encodes strings
+            // and must not merge with `Seq(Map(...))`.
+            if !items.is_empty() && elem == FieldSchema::Null {
+                elem = FieldSchema::String;
+            }
             FieldSchema::Seq(Box::new(elem))
         }
         Value::Map(map) => {
@@ -2261,7 +2225,6 @@ fn can_merge_schemas(a: &FieldSchema, b: &FieldSchema) -> bool {
                     .all(|((ka, va), (kb, vb))| ka == kb && can_merge_schemas(va, vb))
         }
         (Null, String) | (String, Null) => true,
-        (TypelessData, String) | (String, TypelessData) => true,
         (
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
@@ -4102,5 +4065,108 @@ mod tests {
             .and_then(|d| d.get("label"))
             .and_then(Value::as_str);
         assert_eq!(label, Some("lazy-ref-ok"));
+
+        // Passing the full file buffer (including object payloads) to `SerializedFileIndex::parse`
+        // must bound `raw_ref_buf` to the header's ref table rather than copying object payloads.
+        let full_index = SerializedFileIndex::parse(&written.bytes).expect("parse full");
+        assert!(
+            full_index.raw_ref_buf.len() < hdr_len,
+            "raw_ref_buf ({}) must stay strictly bounded to header ref table (< hdr_len {})",
+            full_index.raw_ref_buf.len(),
+            hdr_len
+        );
+    }
+
+    #[test]
+    fn write_serialized_file_keeps_typelessdata_and_non_empty_null_seq_distinct() {
+        let mb_script = Value::Map(unbound_yaml::Map::from(vec![
+            ("m_FileID".into(), Value::Scalar("0".into())),
+            ("m_PathID".into(), Value::Scalar("55".into())),
+        ]));
+        let docs = vec![
+            // Same MonoBehaviour script: doc 1 has binary `Value::Bytes` on `payload`,
+            // doc 2 has non-hex string `"hello"` on `payload`. Merging would corrupt `"hello"`.
+            unbound_yaml::Document {
+                class_id: 114,
+                file_id: 10,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(unbound_yaml::Map::from(vec![
+                    ("m_Script".into(), mb_script.clone()),
+                    ("payload".into(), Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+                ])),
+            },
+            unbound_yaml::Document {
+                class_id: 114,
+                file_id: 11,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(unbound_yaml::Map::from(vec![
+                    ("m_Script".into(), mb_script.clone()),
+                    ("payload".into(), Value::Scalar("hello".into())),
+                ])),
+            },
+            // Same class: doc 3 has non-empty `[Value::Null]` (`- ` in YAML),
+            // doc 4 has populated `Seq(Map)`. Merging would turn `[""]` into `[{x: "0"}]`.
+            unbound_yaml::Document {
+                class_id: 114,
+                file_id: 12,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(unbound_yaml::Map::from(vec![
+                    ("m_Script".into(), mb_script.clone()),
+                    ("items".into(), Value::Seq(vec![Value::Null])),
+                ])),
+            },
+            unbound_yaml::Document {
+                class_id: 114,
+                file_id: 13,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(unbound_yaml::Map::from(vec![
+                    ("m_Script".into(), mb_script),
+                    (
+                        "items".into(),
+                        Value::Seq(vec![Value::Map(unbound_yaml::Map::from(vec![(
+                            "x".into(),
+                            Value::Scalar("7".into()),
+                        )]))]),
+                    ),
+                ])),
+            },
+        ];
+
+        let written =
+            write_serialized_file("6000.0.71f1", 13, &docs, &[]).expect("write_serialized_file");
+        let parsed = SerializedFile::parse(&written.bytes).expect("parse");
+        assert_eq!(
+            parsed.types.len(),
+            4,
+            "TypelessData vs String and non-empty [Null] vs Seq(Map) must not merge"
+        );
+
+        let decoded = documents(&written.bytes).expect("decode");
+        assert_eq!(
+            decoded[0].body.get("payload"),
+            Some(&Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]))
+        );
+        assert_eq!(
+            decoded[1].body.get("payload").and_then(Value::as_str),
+            Some("hello")
+        );
+        assert_eq!(
+            decoded[2].body.get("items"),
+            Some(&Value::Seq(vec![Value::Scalar(String::new())]))
+        );
+        assert_eq!(
+            decoded[3]
+                .body
+                .get("items")
+                .and_then(Value::as_seq)
+                .and_then(|s| s.first())
+                .and_then(|m| m.get("x"))
+                .and_then(Value::as_str),
+            Some("7")
+        );
     }
 }

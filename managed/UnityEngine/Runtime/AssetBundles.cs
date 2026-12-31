@@ -29,6 +29,7 @@ namespace UnityEngine
         internal readonly List<(string Path, string Key)> m_Scenes = new List<(string, string)>();
         internal readonly List<(string Path, string File)> m_SceneHashes = new List<(string, string)>();
         static readonly List<AssetBundle> s_Loaded = new List<AssetBundle>();
+        static readonly List<PendingFileLoad> s_PendingFileLoads = new List<PendingFileLoad>();
 
         public AssetBundle() { }
 
@@ -42,6 +43,13 @@ namespace UnityEngine
 
         public static void UnloadAllAssetBundles(bool unloadAllObjects)
         {
+            PendingFileLoad[] pending;
+            lock (s_PendingFileLoads)
+            {
+                pending = s_PendingFileLoads.Count > 0 ? s_PendingFileLoads.ToArray() : Array.Empty<PendingFileLoad>();
+                s_PendingFileLoads.Clear();
+            }
+            for (int i = 0; i < pending.Length; i++) pending[i].Discard();
             foreach (var bundle in s_Loaded.ToArray()) bundle.Unload(unloadAllObjects);
         }
 
@@ -274,23 +282,44 @@ namespace UnityEngine
 
             long stageStart = StageProfile.BeginTimestamp();
             string fullPath = androidDirect ? path : Path.GetFullPath(path);
+            var pending = new PendingFileLoad();
+            lock (s_PendingFileLoads) s_PendingFileLoads.Add(pending);
             var task = System.Threading.Tasks.Task.Run(() =>
-                PrepareFileLoadOffMainThread(path, fullPath, crc, offset, androidDirect));
+            {
+                var prepared = PrepareFileLoadOffMainThread(path, fullPath, crc, offset, androidDirect);
+                pending.SetPrepared(prepared);
+            });
 
             var state = new AssetBundleCreateRequestState();
             state.IsReadyToComplete = () => task.IsCompleted;
+            state.OnDiscard = () =>
+            {
+                lock (s_PendingFileLoads) s_PendingFileLoads.Remove(pending);
+                pending.Discard();
+            };
             state.BeforeComplete = () =>
             {
                 if (state.Finalized) return;
                 state.Finalized = true;
-                PreparedFileLoad prepared;
+                state.OnDiscard = null;
                 try
                 {
-                    prepared = task.GetAwaiter().GetResult();
+                    task.GetAwaiter().GetResult();
                 }
                 catch (Exception e)
                 {
+                    lock (s_PendingFileLoads) s_PendingFileLoads.Remove(pending);
+                    pending.Discard();
                     Debug.LogError($"Failed to read data for the AssetBundle '{path}'. ({e.Message})");
+                    state.AssetBundle = null;
+                    state.CompletionProgress = 0f;
+                    if (stageStart != 0L)
+                        StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+                    return;
+                }
+                lock (s_PendingFileLoads) s_PendingFileLoads.Remove(pending);
+                if (!pending.TryClaim(out var prepared) || prepared == null)
+                {
                     state.AssetBundle = null;
                     state.CompletionProgress = 0f;
                     if (stageStart != 0L)
@@ -306,6 +335,69 @@ namespace UnityEngine
             var request = AsyncOperation.BindState(new AssetBundleCreateRequest(), state, completionProgress: 1f);
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
+        }
+
+        static void CloseNativeQuietly(ulong nativeId)
+        {
+            if (nativeId == 0) return;
+            try { Native.Call("bundle-close", $"{{\"id\":{nativeId}}}"); }
+            catch (Exception) { }
+        }
+
+        /// <summary>Synchronizes ownership of an off-main-thread native bundle handle between the
+        /// background preparation worker, main-thread finalization, and invalidation paths
+        /// (<see cref="UnloadAllAssetBundles"/> / scene queue teardown).</summary>
+        sealed class PendingFileLoad
+        {
+            readonly object m_Gate = new object();
+            PreparedFileLoad m_Prepared;
+            bool m_Claimed;
+            bool m_Discarded;
+
+            internal void SetPrepared(PreparedFileLoad prepared)
+            {
+                ulong closeId = 0;
+                lock (m_Gate)
+                {
+                    if (m_Discarded)
+                        closeId = prepared != null ? prepared.NativeId : 0;
+                    else
+                        m_Prepared = prepared;
+                }
+                if (closeId != 0) CloseNativeQuietly(closeId);
+            }
+
+            internal void Discard()
+            {
+                ulong closeId = 0;
+                lock (m_Gate)
+                {
+                    if (m_Discarded || m_Claimed) return;
+                    m_Discarded = true;
+                    if (m_Prepared != null)
+                    {
+                        closeId = m_Prepared.NativeId;
+                        m_Prepared = null;
+                    }
+                }
+                if (closeId != 0) CloseNativeQuietly(closeId);
+            }
+
+            internal bool TryClaim(out PreparedFileLoad prepared)
+            {
+                lock (m_Gate)
+                {
+                    if (m_Discarded || m_Claimed)
+                    {
+                        prepared = null;
+                        return false;
+                    }
+                    m_Claimed = true;
+                    prepared = m_Prepared;
+                    m_Prepared = null;
+                    return true;
+                }
+            }
         }
 
         sealed class PreparedFileLoad
@@ -489,17 +581,16 @@ namespace UnityEngine
 
         static AssetBundle OpenAndroidDirect(string request, string path)
         {
-            JsonElement info;
             try
             {
-                info = JsonDocument.Parse(Native.Call("bundle-open", request)).RootElement;
+                using var doc = JsonDocument.Parse(Native.Call("bundle-open", request));
+                return FromOpened(doc.RootElement, path, out _);
             }
             catch (Exception e)
             {
                 LogAndroidDirectOpenFailure(path, e.Message);
                 return null;
             }
-            return FromOpened(info, path, out _);
         }
 
         static AssetBundle OpenBinary(string request, ReadOnlySpan<byte> blob, string description)

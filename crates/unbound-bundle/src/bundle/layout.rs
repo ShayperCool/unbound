@@ -293,9 +293,12 @@ impl Layout {
             let rel_start = archive_len
                 .checked_sub(compressed_info)
                 .context("truncated bundle")?;
+            let abs_start = offset
+                .checked_add(rel_start)
+                .context("archive offset overflow")?;
             let mut info_buf = vec![0u8; header.compressed_info];
             if !info_buf.is_empty() {
-                read_exact_at_offset(file, offset + rel_start, &mut info_buf)?;
+                read_exact_at_offset(file, abs_start, &mut info_buf)?;
             }
             Self::from_header_and_info(header, &info_buf)
         } else {
@@ -308,9 +311,12 @@ impl Layout {
                 let start = header.header_size;
                 Self::from_header_and_info(header, &head[start..rel_end as usize])
             } else {
+                let abs_start = offset
+                    .checked_add(rel_start)
+                    .context("archive offset overflow")?;
                 let mut info_buf = vec![0u8; header.compressed_info];
                 if !info_buf.is_empty() {
-                    read_exact_at_offset(file, offset + rel_start, &mut info_buf)?;
+                    read_exact_at_offset(file, abs_start, &mut info_buf)?;
                 }
                 Self::from_header_and_info(header, &info_buf)
             }
