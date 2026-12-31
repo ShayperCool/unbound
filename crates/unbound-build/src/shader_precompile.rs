@@ -304,7 +304,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 43;
+const PRECOMPILE_CACHE_VERSION: u32 = 44;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -2012,11 +2012,14 @@ fn build_candidate_keyword_sets_with_profile(
         }
     };
 
-    // Always include base variant (`[]`) and every exact material keyword set. For up to the
-    // first 12 material keyword sets with 2..=6 normalized keywords, also include single-keyword
-    // removal subsets (covering runtime `material.DisableKeyword(...)` toggles such as
-    // screenshot/render-to-texture cameras temporarily disabling a feature keyword on a
-    // serialized material).
+    // Always include base variant (`[]`) and every exact material keyword set (including
+    // `ShaderVariantCollection` entries merged into `material_sets`). Do NOT synthesize
+    // unreferenced single-keyword removal subsets here: per Unity 6000.0 shader variant stripping
+    // rules, `#pragma shader_feature` combinations absent from all included materials and
+    // `ShaderVariantCollection`s are stripped from player builds so runtime `DisableKeyword` on a
+    // `shader_feature` falls back to the closest compiled subset (e.g. `[]`). Runtime-toggleable
+    // `#pragma multi_compile` / `#pragma dynamic_branch` combinations are expanded separately in
+    // `resolve_job_selected_variants`.
     push(Vec::new());
     for m in material_sets {
         push(m.clone());
@@ -2031,31 +2034,12 @@ fn build_candidate_keyword_sets_with_profile(
     let mut base_sets: Vec<Vec<String>> = vec![Vec::new()];
     let mut base_seen: HashSet<Vec<String>> = HashSet::new();
     base_seen.insert(Vec::new());
-    let mut subset_bases = 0usize;
     for m in material_sets {
         let mut norm = m.clone();
         norm.sort();
         norm.dedup();
         if !norm.is_empty() && base_seen.insert(norm.clone()) {
-            base_sets.push(norm.clone());
-        }
-        // Single-keyword subsets for up to the first 12 small material keyword sets (2..=6
-        // keywords) so runtime `DisableKeyword` on a material with 2+ keywords still matches an
-        // exact precompiled variant instead of falling back to an unrelated variant.
-        if subset_bases < 12 && norm.len() >= 2 && norm.len() <= 6 {
-            subset_bases += 1;
-            for skip in 0..norm.len() {
-                let mut sub = Vec::with_capacity(norm.len() - 1);
-                for (i, kw) in norm.iter().enumerate() {
-                    if i != skip {
-                        sub.push(kw.clone());
-                    }
-                }
-                if base_seen.insert(sub.clone()) {
-                    push(sub.clone());
-                    base_sets.push(sub);
-                }
-            }
+            base_sets.push(norm);
         }
     }
 
@@ -3697,6 +3681,49 @@ fn resolve_job_selected_variants(
         select_and_push(cand, &mut unique_selected, &mut seen);
     }
 
+    // Preserve runtime `DisableKeyword` coverage for `#pragma multi_compile*` /
+    // `#pragma dynamic_branch*` keywords serialized on materials even when `!is_project_shader`
+    // (package / built-in shaders) or when the keyword is a material-toggleable engine
+    // `multi_compile` toggle (e.g., `PIXELSNAP_ON`, `UNITY_UI_CLIP_RECT`, `SOFTPARTICLES_ON`).
+    // Unlike `#pragma shader_feature`, Unity never strips `multi_compile` keywords, so stripping
+    // only active `multi_compile` sets from existing bases preserves `DisableKeyword` without
+    // synthesizing stripped `shader_feature` subsets or adding invalid URP pipeline variants.
+    if !pragmas.custom_multi_compile_sets.is_empty() {
+        const MAX_STRIP_ADDED: usize = 64;
+        let strip_sets: Vec<&[String]> = pragmas
+            .custom_multi_compile_sets
+            .iter()
+            .filter_map(|(set, _)| {
+                let qualifies = set.iter().any(|k| {
+                    !pragmas.skipped_keywords.contains(k)
+                        && ((!is_project_shader && !is_engine_managed_keyword(k))
+                            || is_material_toggleable_engine_multi_compile_keyword(k))
+                });
+                qualifies.then_some(set.as_slice())
+            })
+            .collect();
+        if !strip_sets.is_empty() {
+            let existing_snapshot = unique_selected.clone();
+            let before = unique_selected.len();
+            'strip_outer: for base in &existing_snapshot {
+                for &orig_set in &strip_sets {
+                    if unique_selected.len().saturating_sub(before) >= MAX_STRIP_ADDED {
+                        break 'strip_outer;
+                    }
+                    if !base.iter().any(|k| orig_set.contains(k)) {
+                        continue;
+                    }
+                    let stripped: Vec<String> = base
+                        .iter()
+                        .filter(|k| !orig_set.contains(k))
+                        .cloned()
+                        .collect();
+                    select_and_push(&stripped, &mut unique_selected, &mut seen);
+                }
+            }
+        }
+    }
+
     // For project shaders declaring custom `#pragma multi_compile*` or `#pragma dynamic_branch*`
     // keywords (beyond engine-managed lighting/fog/shadow/instancing/RP keywords), ensure their
     // runtime-toggleable variants are included within a strict per-pass expansion budget even if
@@ -3784,22 +3811,58 @@ fn resolve_job_selected_variants(
             } else {
                 // Single-keyword fallback when Cartesian product exceeds `MAX_CUSTOM_PRODUCT`:
                 // pair each keyword with its own `orig_set` so replacing a non-first keyword in a
-                // multi-keyword set strips only its own group from `base`.
-                let singles: Vec<(&[String], &String)> = custom_sets
+                // multi-keyword set strips only its own group from `base`, and for `allow_none`
+                // sets also emit the stripped (`None`) variant so runtime `DisableKeyword` on a
+                // `multi_compile _ KW` keyword remains covered.
+                let singles: Vec<(&[String], Option<&String>)> = custom_sets
                     .iter()
-                    .flat_map(|(orig, filtered, _)| filtered.iter().map(move |k| (*orig, k)))
+                    .flat_map(|(orig, filtered, allow_none)| {
+                        let none_opt = allow_none.then_some((*orig, None));
+                        none_opt
+                            .into_iter()
+                            .chain(filtered.iter().map(move |k| (*orig, Some(k))))
+                    })
+                    .collect();
+                let allow_none_orig: HashSet<&str> = custom_sets
+                    .iter()
+                    .filter(|(_, _, allow_none)| *allow_none)
+                    .flat_map(|(orig, _, _)| orig.iter().map(String::as_str))
                     .collect();
                 'outer: for base in &existing_snapshot {
-                    for &(orig_set, kw) in &singles {
+                    // When a base enables >= 2 distinct optional (`allow_none`) custom
+                    // `multi_compile` keywords, also emit the all-disabled base once so disabling
+                    // all of them simultaneously still matches without losing `shader_feature`s.
+                    if base
+                        .iter()
+                        .filter(|k| allow_none_orig.contains(k.as_str()))
+                        .count()
+                        >= 2
+                    {
                         if unique_selected.len().saturating_sub(before) >= MAX_ADDED_VARIANTS {
                             break 'outer;
+                        }
+                        let all_stripped: Vec<String> = base
+                            .iter()
+                            .filter(|k| !allow_none_orig.contains(k.as_str()))
+                            .cloned()
+                            .collect();
+                        select_and_push(&all_stripped, &mut unique_selected, &mut seen);
+                    }
+                    for &(orig_set, kw_opt) in &singles {
+                        if unique_selected.len().saturating_sub(before) >= MAX_ADDED_VARIANTS {
+                            break 'outer;
+                        }
+                        if kw_opt.is_none() && !base.iter().any(|k| orig_set.contains(k)) {
+                            continue;
                         }
                         let mut combined: Vec<String> = base
                             .iter()
                             .filter(|k| !orig_set.contains(k))
                             .cloned()
                             .collect();
-                        combined.push(kw.clone());
+                        if let Some(kw) = kw_opt {
+                            combined.push(kw.clone());
+                        }
                         select_and_push(&combined, &mut unique_selected, &mut seen);
                     }
                 }
@@ -3808,6 +3871,22 @@ fn resolve_job_selected_variants(
     }
 
     unique_selected
+}
+
+/// Returns `true` for engine-managed `multi_compile` keywords that are commonly serialized onto
+/// materials (`[MaterialToggle]`, UI/Sprite/Particle toggles) and toggled off at runtime via
+/// `Material.DisableKeyword`.
+fn is_material_toggleable_engine_multi_compile_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "PIXELSNAP_ON"
+            | "UNITY_UI_CLIP_RECT"
+            | "UNITY_UI_ALPHACLIP"
+            | "ETC1_EXTERNAL_ALPHA"
+            | "SOFTPARTICLES_ON"
+            | "OUTLINE_ON"
+            | "UNDERLAY_ON"
+    )
 }
 
 /// Returns `true` for engine-, render-pipeline-, or platform-managed keywords that are already
@@ -7159,7 +7238,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     }
 
     #[test]
-    fn candidate_keyword_sets_include_single_keyword_disable_subsets() {
+    fn candidate_keyword_sets_do_not_synthesize_unused_shader_feature_subsets() {
         let mat_sets = vec![vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()]];
         let cands = build_candidate_keyword_sets(
             "Custom/TestShader",
@@ -7167,24 +7246,29 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             &mat_sets,
             false,
         );
+        assert!(cands.contains(&vec![]), "base variant `[]` must be present");
         assert!(
             cands.contains(&vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()]),
             "exact material keyword set must be present"
         );
         assert!(
-            cands.contains(&vec!["FEATURE_B".to_string()]),
-            "single-keyword DisableKeyword subset (without FEATURE_A) must be present"
+            !cands.contains(&vec!["FEATURE_A".to_string()]),
+            "unreferenced single-keyword subset [FEATURE_A] must not be synthesized"
         );
         assert!(
-            cands.contains(&vec![
+            !cands.contains(&vec!["FEATURE_B".to_string()]),
+            "unreferenced single-keyword subset [FEATURE_B] must not be synthesized"
+        );
+        assert!(
+            !cands.contains(&vec![
                 "DIRECTIONAL".to_string(),
                 "FEATURE_B".to_string(),
                 "SHADOWS_SCREEN".to_string(),
             ]),
-            "single-keyword subset must also combine with ForwardBase dynamic lighting keywords"
+            "unreferenced single-keyword subset must not be crossed with ForwardBase dynamic keywords"
         );
 
-        // Unsorted / duplicate input keywords are normalized before generating subsets.
+        // Unsorted / duplicate input keywords are normalized without synthesizing subsets.
         let dup_mat_sets = vec![vec![
             "KW_B".to_string(),
             "KW_A".to_string(),
@@ -7192,46 +7276,361 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         ]];
         let dup_cands =
             build_candidate_keyword_sets("Custom/TestShader", Some("Always"), &dup_mat_sets, false);
+        assert_eq!(dup_cands.len(), 2);
+        assert!(dup_cands.contains(&vec![]));
         assert!(dup_cands.contains(&vec!["KW_A".to_string(), "KW_B".to_string()]));
-        assert!(dup_cands.contains(&vec!["KW_A".to_string()]));
-        assert!(dup_cands.contains(&vec!["KW_B".to_string()]));
 
-        // Boundary len == 1: exact + base `[]` present, no extra bogus subsets.
-        let one = vec![vec!["ONLY_ONE".to_string()]];
-        let one_cands =
-            build_candidate_keyword_sets("Custom/TestShader", Some("Always"), &one, false);
-        assert_eq!(one_cands.len(), 2);
-        assert!(one_cands.contains(&vec![]));
-        assert!(one_cands.contains(&vec!["ONLY_ONE".to_string()]));
+        // Explicit second material / ShaderVariantCollection entry [FEATURE_B] is preserved.
+        let with_svc = vec![
+            vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()],
+            vec!["FEATURE_B".to_string()],
+        ];
+        let svc_cands =
+            build_candidate_keyword_sets("Custom/TestShader", Some("Always"), &with_svc, false);
+        assert_eq!(svc_cands.len(), 3);
+        assert!(svc_cands.contains(&vec![]));
+        assert!(svc_cands.contains(&vec!["FEATURE_A".to_string(), "FEATURE_B".to_string()]));
+        assert!(svc_cands.contains(&vec!["FEATURE_B".to_string()]));
+    }
 
-        // Boundary len == 6: single-keyword removal subsets ARE generated (1 base + 1 full + 6 subsets = 8).
-        let six: Vec<String> = (1..=6).map(|i| format!("K{i}")).collect();
-        let six_cands = build_candidate_keyword_sets(
-            "Custom/TestShader",
-            Some("Always"),
-            std::slice::from_ref(&six),
-            false,
+    #[test]
+    fn shader_feature_stripping_omits_unreferenced_subsets_while_preserving_multi_compile_and_svc()
+    {
+        use unbound_shaders::bundle::{
+            PackedShaderEntry, PrecompiledShaderBundle, PrecompiledShaderIndex, PrecompiledVariant,
+            lookup_key_for_program, strip_shaderlab_for_bundle,
+        };
+
+        let sf_shader = r#"Shader "Custom/TwoShaderFeatures" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma shader_feature RIM_ON
+                    #pragma shader_feature RTT_ON
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target {
+                        #ifdef RIM_ON
+                            return float4(0.8, 0.8, 0.8, 1.0);
+                        #else
+                            return float4(0.25, 0.23, 0.22, 1.0);
+                        #endif
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let mc_shader = r#"Shader "Custom/FeaturePlusMultiCompile" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma shader_feature RIM_ON
+                    #pragma multi_compile _ RTT_ON
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target {
+                        #ifdef RIM_ON
+                            return float4(0.8, 0.8, 0.8, 1.0);
+                        #else
+                            return float4(0.25, 0.23, 0.22, 1.0);
+                        #endif
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let big_mc_shader = r#"Shader "Custom/LargeMultiCompileBudget" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma shader_feature FEAT_A
+                    #pragma multi_compile _ M1
+                    #pragma multi_compile _ M2
+                    #pragma multi_compile _ M3
+                    #pragma multi_compile _ M4
+                    #pragma multi_compile _ M5
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+
+        let sources = vec![
+            (
+                "Custom/TwoShaderFeatures".to_string(),
+                PathBuf::from("Assets/Shaders/TwoShaderFeatures.shader"),
+                None,
+                sf_shader.to_string(),
+            ),
+            (
+                "Custom/FeaturePlusMultiCompile".to_string(),
+                PathBuf::from("Assets/Shaders/FeaturePlusMultiCompile.shader"),
+                None,
+                mc_shader.to_string(),
+            ),
+            (
+                "Custom/LargeMultiCompileBudget".to_string(),
+                PathBuf::from("Assets/Shaders/LargeMultiCompileBudget.shader"),
+                None,
+                big_mc_shader.to_string(),
+            ),
+        ];
+        let mut material_keywords = BTreeMap::new();
+        material_keywords.insert(
+            "Custom/TwoShaderFeatures".to_string(),
+            BTreeSet::from([vec!["RIM_ON".to_string(), "RTT_ON".to_string()]]),
         );
-        assert_eq!(six_cands.len(), 8);
-        assert!(six_cands.contains(&vec![
-            "K1".to_string(),
-            "K2".to_string(),
-            "K3".to_string(),
-            "K4".to_string(),
-            "K5".to_string(),
-        ]));
-
-        // Boundary len == 7: above cap (<= 6), so only base `[]` and exact 7-keyword set are emitted.
-        let seven: Vec<String> = (1..=7).map(|i| format!("K{i}")).collect();
-        let seven_cands = build_candidate_keyword_sets(
-            "Custom/TestShader",
-            Some("Always"),
-            std::slice::from_ref(&seven),
-            false,
+        material_keywords.insert(
+            "Custom/FeaturePlusMultiCompile".to_string(),
+            BTreeSet::from([vec!["RIM_ON".to_string(), "RTT_ON".to_string()]]),
         );
-        assert_eq!(seven_cands.len(), 2);
-        assert!(seven_cands.contains(&vec![]));
-        assert!(seven_cands.contains(&seven));
+        material_keywords.insert(
+            "Custom/LargeMultiCompileBudget".to_string(),
+            BTreeSet::from([vec![
+                "FEAT_A".to_string(),
+                "M1".to_string(),
+                "M2".to_string(),
+            ]]),
+        );
+
+        let (_entries, jobs) = build_compile_jobs(
+            &sources,
+            &material_keywords,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let mut compiler = ShaderCompiler::new(Settings {
+            includes: unbound_shaders::Includes::default(),
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        })
+        .expect("shader compiler");
+
+        let sf_job = jobs
+            .iter()
+            .find(|j| j.shader_name == "Custom/TwoShaderFeatures")
+            .expect("TwoShaderFeatures job");
+        let sf_selected = resolve_job_selected_variants(&mut compiler, sf_job, true);
+        assert!(sf_selected.contains(&vec![]));
+        assert!(sf_selected.contains(&vec!["RIM_ON".to_string(), "RTT_ON".to_string()]));
+        assert!(
+            !sf_selected.contains(&vec!["RIM_ON".to_string()]),
+            "unreferenced #pragma shader_feature subset [RIM_ON] must be stripped; got {sf_selected:?}"
+        );
+        assert!(
+            !sf_selected.contains(&vec!["RTT_ON".to_string()]),
+            "unreferenced #pragma shader_feature subset [RTT_ON] must be stripped; got {sf_selected:?}"
+        );
+
+        // Compile the selected variants into a real PrecompiledShaderIndex and verify runtime
+        // lookup after DisableKeyword("RTT_ON") falls back to `[]` (not `[RIM_ON, RTT_ON]`).
+        let mut variants = Vec::new();
+        for kw in &sf_selected {
+            let compiled = compiler
+                .compile(&sf_job.program, kw, sf_job.linear)
+                .expect("compile TwoShaderFeatures variant");
+            variants.push(PrecompiledVariant {
+                shader_name: sf_job.shader_name.clone(),
+                program_key: lookup_key_for_program(&sf_job.program),
+                keywords: kw.clone(),
+                linear: sf_job.linear,
+                uav_formats: Vec::new(),
+                compiled: (*compiled).clone(),
+            });
+        }
+        let bundle = PrecompiledShaderBundle {
+            device: "vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![PackedShaderEntry {
+                name: sf_job.shader_name.clone(),
+                guid: None,
+                virtual_path: "Assets/Shaders/TwoShaderFeatures.shader".to_string(),
+                stripped_shaderlab: strip_shaderlab_for_bundle(sf_shader),
+            }],
+            variants,
+            compute_kernels: Vec::new(),
+        };
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+        let live = index
+            .lookup_graphics(
+                &sf_job.shader_name,
+                &sf_job.program,
+                &["RIM_ON".to_string(), "RTT_ON".to_string()],
+                false,
+                &[],
+            )
+            .expect("live [RIM_ON, RTT_ON] variant");
+        assert_eq!(live.keywords, vec!["RIM_ON", "RTT_ON"]);
+        let disabled_rtt = index
+            .lookup_graphics(
+                &sf_job.shader_name,
+                &sf_job.program,
+                &["RIM_ON".to_string()],
+                false,
+                &[],
+            )
+            .expect("fallback variant when RTT_ON is disabled");
+        assert!(
+            disabled_rtt.keywords.is_empty(),
+            "disabling RTT_ON when [RIM_ON] is stripped must fall back to base `[]`, got {:?}",
+            disabled_rtt.keywords
+        );
+
+        // Control 1: `#pragma multi_compile _ RTT_ON` DOES preserve `[RIM_ON]`.
+        let mc_job = jobs
+            .iter()
+            .find(|j| j.shader_name == "Custom/FeaturePlusMultiCompile")
+            .expect("FeaturePlusMultiCompile job");
+        let mc_selected = resolve_job_selected_variants(&mut compiler, mc_job, true);
+        assert!(
+            mc_selected.contains(&vec!["RIM_ON".to_string()]),
+            "#pragma multi_compile _ RTT_ON must keep [RIM_ON] when RTT_ON is disabled; got {mc_selected:?}"
+        );
+        assert!(mc_selected.contains(&vec!["RIM_ON".to_string(), "RTT_ON".to_string()]));
+
+        // Control 2: Large multi_compile product (> MAX_CUSTOM_PRODUCT=16) fallback still emits
+        // both single-disabled (`[FEAT_A, M2]`) and all-disabled (`[FEAT_A]`) variants.
+        let big_job = jobs
+            .iter()
+            .find(|j| j.shader_name == "Custom/LargeMultiCompileBudget")
+            .expect("LargeMultiCompileBudget job");
+        let big_selected = resolve_job_selected_variants(&mut compiler, big_job, true);
+        assert!(
+            big_selected.contains(&vec!["FEAT_A".to_string(), "M2".to_string()]),
+            "large multi_compile fallback must emit [FEAT_A, M2] for DisableKeyword(M1); got {big_selected:?}"
+        );
+        assert!(
+            big_selected.contains(&vec!["FEAT_A".to_string()]),
+            "large multi_compile fallback must emit [FEAT_A] when all optional multi_compile keywords are disabled; got {big_selected:?}"
+        );
+
+        // Control 3: Explicit ShaderVariantCollection / second material referencing `[RIM_ON]`
+        // causes `[RIM_ON]` to be compiled even for `#pragma shader_feature`.
+        let mut svc_keywords = BTreeMap::new();
+        svc_keywords.insert(
+            "Custom/TwoShaderFeatures".to_string(),
+            BTreeSet::from([
+                vec!["RIM_ON".to_string(), "RTT_ON".to_string()],
+                vec!["RIM_ON".to_string()],
+            ]),
+        );
+        let (_e2, svc_jobs) = build_compile_jobs(
+            &sources[..1],
+            &svc_keywords,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let svc_selected = resolve_job_selected_variants(&mut compiler, &svc_jobs[0], true);
+        assert!(
+            svc_selected.contains(&vec!["RIM_ON".to_string()]),
+            "explicit SVC/material [RIM_ON] entry must be compiled; got {svc_selected:?}"
+        );
+
+        // Control 4: Non-project (package/built-in) shader with `#pragma shader_feature` +
+        // `#pragma multi_compile _ MC_B` + `#pragma multi_compile MC_DEFAULT MC_ALT`, plus a
+        // material-toggleable engine keyword (`PIXELSNAP_ON`) serialized on a `.mat`: disabling
+        // any `multi_compile` keyword still preserves `FEAT_A`, while an unreferenced
+        // `shader_feature` subset remains stripped.
+        let pkg_shader = r#"Shader "Package/MultiCompileControls" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma shader_feature FEAT_A
+                    #pragma shader_feature FEAT_B
+                    #pragma multi_compile _ MC_B
+                    #pragma multi_compile MC_DEFAULT MC_ALT
+                    #pragma multi_compile _ PIXELSNAP_ON
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let pkg_sources = vec![(
+            "Package/MultiCompileControls".to_string(),
+            PathBuf::from("Packages/com.example.pkg/Shaders/MultiCompileControls.shader"),
+            None,
+            pkg_shader.to_string(),
+        )];
+        let mut pkg_keywords = BTreeMap::new();
+        pkg_keywords.insert(
+            "Package/MultiCompileControls".to_string(),
+            BTreeSet::from([vec![
+                "FEAT_A".to_string(),
+                "FEAT_B".to_string(),
+                "MC_B".to_string(),
+                "MC_ALT".to_string(),
+                "PIXELSNAP_ON".to_string(),
+            ]]),
+        );
+        let (_e3, pkg_jobs) = build_compile_jobs(
+            &pkg_sources,
+            &pkg_keywords,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let pkg_selected = resolve_job_selected_variants(&mut compiler, &pkg_jobs[0], false);
+        assert!(
+            pkg_selected.contains(&vec![
+                "FEAT_A".to_string(),
+                "FEAT_B".to_string(),
+                "MC_ALT".to_string(),
+                "PIXELSNAP_ON".to_string(),
+            ]),
+            "non-project shader must keep variant when optional multi_compile MC_B is disabled; got {pkg_selected:?}"
+        );
+        assert!(
+            pkg_selected.contains(&vec![
+                "FEAT_A".to_string(),
+                "FEAT_B".to_string(),
+                "MC_B".to_string(),
+                "MC_DEFAULT".to_string(),
+                "PIXELSNAP_ON".to_string(),
+            ]),
+            "non-project shader must fall back to MC_DEFAULT when MC_ALT is disabled; got {pkg_selected:?}"
+        );
+        assert!(
+            pkg_selected.contains(&vec![
+                "FEAT_A".to_string(),
+                "FEAT_B".to_string(),
+                "MC_ALT".to_string(),
+                "MC_B".to_string(),
+            ]),
+            "material-toggleable engine multi_compile PIXELSNAP_ON must keep variant when disabled; got {pkg_selected:?}"
+        );
+        assert!(
+            !pkg_selected
+                .iter()
+                .any(|v| v.contains(&"FEAT_A".to_string()) && !v.contains(&"FEAT_B".to_string())),
+            "unreferenced #pragma shader_feature subset (FEAT_A without FEAT_B) must remain stripped on non-project shader; got {pkg_selected:?}"
+        );
     }
 
     #[test]

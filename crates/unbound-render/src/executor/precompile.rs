@@ -2428,4 +2428,262 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn precompiled_stripped_shader_feature_disable_falls_back_to_base_pixels() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        let make_compiled = |rgb: &str, keywords: Vec<String>| {
+            unbound_shaders::Compiled {
+            vertex: "@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }".into(),
+            fragment: format!("@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>({rgb}, 1.0); }}"),
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            main_texture: false,
+            extra_vertex_inputs: false,
+            vertex_inputs: true,
+            framebuffer_fetch: 0,
+            keywords,
+            fragment_without_depth: None,
+            gles_pretranslated: None,
+            native_fragment_outputs: 1,
+            native_fragment_output_kinds: Vec::new(),
+            native_stages: None,
+        }
+        };
+
+        let stripped_src = "Shader \"Test/StrippedFeature\" { SubShader { Pass { Cull Off ZWrite Off ZTest Always HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_sf\nENDHLSL } } }";
+        let control_src = "Shader \"Test/ControlFeature\" { SubShader { Pass { Cull Off ZWrite Off ZTest Always HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_ctrl\nENDHLSL } } }";
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "gles3".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/StrippedFeature".into(),
+                    guid: None,
+                    virtual_path: "precompiled/StrippedFeature.shader".into(),
+                    stripped_shaderlab: stripped_src.into(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/ControlFeature".into(),
+                    guid: None,
+                    virtual_path: "precompiled/ControlFeature.shader".into(),
+                    stripped_shaderlab: control_src.into(),
+                },
+            ],
+            variants: vec![
+                // Stripped shader_feature shader: only `[]` (dark base) and `[RIM_ON, RTT_ON]`
+                // (bright rim) are bundled; `[RIM_ON]` alone was stripped.
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/StrippedFeature".into(),
+                    program_key: "pk_sf".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.25, 0.23, 0.22", Vec::new()),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/StrippedFeature".into(),
+                    program_key: "pk_sf".into(),
+                    keywords: vec!["RIM_ON".into(), "RTT_ON".into()],
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled(
+                        "0.80, 0.80, 0.80",
+                        vec!["RIM_ON".into(), "RTT_ON".into()],
+                    ),
+                },
+                // Control shader (e.g. multi_compile or SVC): `[RIM_ON]` IS bundled.
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/ControlFeature".into(),
+                    program_key: "pk_ctrl".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.25, 0.23, 0.22", Vec::new()),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/ControlFeature".into(),
+                    program_key: "pk_ctrl".into(),
+                    keywords: vec!["RIM_ON".into()],
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.80, 0.80, 0.80", vec!["RIM_ON".into()]),
+                },
+            ],
+            compute_kernels: Vec::new(),
+        };
+        let precompiled =
+            Arc::new(unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle));
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precompile-sf-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("StrippedFeature.shader"), stripped_src).expect("write shader");
+        std::fs::write(dir.join("ControlFeature.shader"), control_src).expect("write control");
+        renderer.shaders.resolver =
+            Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+        renderer.shaders.compiled =
+            compiled::CompiledPrograms::new(None).with_precompiled(precompiled);
+
+        // Fullscreen clip-space triangle covering the 16x16 offscreen RT.
+        renderer.apply(Upload::UploadMesh(
+            1,
+            owned::Mesh {
+                positions: vec![
+                    crate::protocol::Vector3 {
+                        x: -1.0,
+                        y: -1.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 3.0,
+                        y: -1.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: -1.0,
+                        y: 3.0,
+                        z: 0.0,
+                    },
+                ],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: std::array::from_fn(|_| Vec::new()),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        renderer.apply(Upload::UploadTexture(
+            101,
+            owned::Texture {
+                width: 16,
+                height: 16,
+                layers: 1,
+                mip_count: 1,
+                format: texture_format::LINEAR_RGBA8,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+
+        let draw_and_read = |renderer: &mut UnityRenderer, mat_id: u64| -> [u8; 4] {
+            let mut batch = CommandBatch::new();
+            let empty_targets = batch.push_targets(&[]);
+            let empty_props = batch.push_properties(std::iter::empty());
+            batch.push(Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            batch.push(Command::SetTarget {
+                color: 101,
+                depth: commands::NO_TEXTURE,
+                mip: 0,
+                slice: 0,
+                extra: empty_targets,
+            });
+            batch.push(Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            batch.push(Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: mat_id,
+                main_texture: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                pass: -1,
+                properties: empty_props,
+            }));
+            batch.push(Command::EndFrame);
+            renderer.execute(batch);
+            let px = renderer
+                .read_pixels(101, [8, 8, 1, 1], false)
+                .expect("readback RT pixel");
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        // 1. Live pass with [RIM_ON, RTT_ON]: exact bundled variant renders bright rim (~204).
+        renderer.apply(Upload::UpdateMaterial(
+            20,
+            owned::Material {
+                shader: "Test/StrippedFeature".into(),
+                render_queue: 2000,
+                keywords: vec!["RIM_ON".into(), "RTT_ON".into()],
+                ..owned::Material::default()
+            },
+        ));
+        let live_px = draw_and_read(&mut renderer, 20);
+        assert!(
+            live_px[0] >= 195 && live_px[1] >= 195 && live_px[2] >= 195,
+            "live [RIM_ON, RTT_ON] draw must render bright rim, got {live_px:?}"
+        );
+
+        // 2. Thumbnail pass after DisableKeyword("RTT_ON") -> [RIM_ON] stripped -> falls back to
+        //    base `[]` and renders dark base (~64, 59, 56), matching Unity built player.
+        renderer.apply(Upload::UpdateMaterial(
+            20,
+            owned::Material {
+                shader: "Test/StrippedFeature".into(),
+                render_queue: 2000,
+                keywords: vec!["RIM_ON".into()],
+                ..owned::Material::default()
+            },
+        ));
+        let thumb_px = draw_and_read(&mut renderer, 20);
+        assert!(
+            thumb_px[0] <= 75 && thumb_px[1] <= 70 && thumb_px[2] <= 66,
+            "stripped [RIM_ON] fallback must render dark base without rim, got {thumb_px:?}"
+        );
+
+        // 3. Control: when [RIM_ON] IS bundled (multi_compile / SVC), [RIM_ON] renders bright rim.
+        renderer.apply(Upload::UpdateMaterial(
+            21,
+            owned::Material {
+                shader: "Test/ControlFeature".into(),
+                render_queue: 2000,
+                keywords: vec!["RIM_ON".into()],
+                ..owned::Material::default()
+            },
+        ));
+        let ctrl_px = draw_and_read(&mut renderer, 21);
+        assert!(
+            ctrl_px[0] >= 195 && ctrl_px[1] >= 195 && ctrl_px[2] >= 195,
+            "control bundled [RIM_ON] must render bright rim, got {ctrl_px:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
