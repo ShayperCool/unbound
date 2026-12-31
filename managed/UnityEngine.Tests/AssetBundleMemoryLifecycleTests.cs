@@ -817,5 +817,131 @@ namespace UnityEngine.Tests
             Assert.NotNull(dead);
             dead.m_NativeHandle = deadHandle;
         }
+
+        static (int, long, string, YNode) SpriteDoc(long fileId, string name, long texFileId)
+        {
+            string vertHex =
+                "00000000" + "00000000" + "00000000" +
+                "0000803f" + "00000000" + "00000000" +
+                "00000000" + "0000803f" + "00000000" +
+                "0000803f" + "0000803f" + "00000000" +
+                new string('0', 64);
+            string emptyChannel =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 0\n";
+            string uv0Channel =
+                "      - stream: 1\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 2\n";
+            string channelsYaml =
+                "      - stream: 0\n" +
+                "        offset: 0\n" +
+                "        format: 0\n" +
+                "        dimension: 3\n" +
+                string.Concat(Enumerable.Repeat(emptyChannel, 3)) +
+                uv0Channel +
+                string.Concat(Enumerable.Repeat(emptyChannel, 9));
+            return (213, fileId, "Sprite", TestYaml.DocumentBody($@"Sprite:
+  m_ObjectHideFlags: 0
+  m_Name: {name}
+  m_Rect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 2
+    height: 2
+  m_Pivot: {{x: 0.5, y: 0.5}}
+  m_Border: {{x: 0, y: 0, z: 0, w: 0}}
+  m_PixelsToUnits: 100
+  m_Extrude: 0
+  m_IsPolygon: 0
+  m_RD:
+    serializedVersion: 3
+    texture: {{fileID: {texFileId}}}
+    alphaTexture: {{fileID: 0}}
+    textureRect:
+      serializedVersion: 2
+      x: 0
+      y: 0
+      width: 2
+      height: 2
+    textureRectOffset: {{x: 0, y: 0}}
+    atlasRectOffset: {{x: -1, y: -1}}
+    settingsRaw: 0
+    uvTransform: {{x: 100, y: 1, z: 100, w: 1}}
+    downscaleMultiplier: 1
+    m_IndexBuffer: 000001000200020001000300
+    m_SubMeshes:
+    - serializedVersion: 2
+      firstByte: 0
+      indexCount: 6
+      topology: 0
+      baseVertex: 0
+      firstVertex: 0
+      vertexCount: 4
+    m_VertexData:
+      serializedVersion: 3
+      m_VertexCount: 4
+      m_Channels:
+" + channelsYaml + "      m_DataSize: 80\n      _typelessdata: " + vertHex + "\n"));
+        }
+
+        [Fact]
+        public void LoadAssetWithSubAssets_TextureContainerSurfacesLocalPreloadSprites()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: sprite_subassets_pkg
+  m_PreloadTable:
+  - {fileID: 10}
+  - {fileID: 20}
+  - {fileID: 21}
+  - {fileID: 22}
+  - {fileID: 11}
+  m_Container:
+  - first: assets/sheet.png
+    second:
+      preloadIndex: 0
+      preloadSize: 4
+      asset: {fileID: 10}
+"));
+            var mainTex = TextureDoc(10, "sheet");
+            var otherTex = TextureDoc(11, "other");
+            var spriteA = SpriteDoc(20, "sheet_0", 10);
+            var spriteB = SpriteDoc(21, "sheet_1", 10);
+            var foreignSprite = SpriteDoc(22, "other_0", 11);
+            var allDocs = new[] { headerDoc, mainTex, otherTex, spriteA, spriteB, foreignSprite };
+
+            s_OpenFiles = new[] { "CAB-sprite-subassets" };
+            s_LoadDocuments = MakeBundleDocProvider(headerDoc, allDocs);
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                var sprites = bundle.LoadAssetWithSubAssets<Sprite>("assets/sheet.png");
+                Assert.Equal(2, sprites.Length);
+                Assert.Contains(sprites, s => s.name == "sheet_0");
+                Assert.Contains(sprites, s => s.name == "sheet_1");
+                Assert.DoesNotContain(sprites, s => s.name == "other_0");
+
+                var allObjs = bundle.LoadAssetWithSubAssets("assets/sheet.png", typeof(Object));
+                Assert.Equal(3, allObjs.Length);
+                Assert.Contains(allObjs, o => o is Texture2D t && t.name == "sheet");
+                Assert.Contains(allObjs, o => o is Sprite s && s.name == "sheet_0");
+                Assert.Contains(allObjs, o => o is Sprite s && s.name == "sheet_1");
+
+                // Control: requesting Texture2D returns only the Texture2D, not Sprite sub-assets.
+                var textures = bundle.LoadAssetWithSubAssets<Texture2D>("assets/sheet.png");
+                Assert.Single(textures);
+                Assert.Equal("sheet", textures[0].name);
+            }
+            finally
+            {
+                bundle.Unload(true);
+            }
+        }
     }
 }

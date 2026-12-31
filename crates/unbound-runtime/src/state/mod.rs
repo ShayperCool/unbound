@@ -270,6 +270,9 @@ pub struct RuntimeState {
     /// The atlases the project's Sprite Packer mode packs for player/bundle builds (covering both
     /// Always-Enabled and Enabled-For-Builds V1/V2 modes).
     pub build_mode_atlases: Option<unbound_project::PlayModeAtlases>,
+    /// Project `EditorSettings.m_SpritePackerMode` (used by `content_build` when a project starts
+    /// with no atlases on disk and adds `.spriteatlas` / `.spriteatlasv2` assets before building).
+    pub sprite_packer_mode: i64,
     /// Lazy YAML-only SpriteAtlas index for ContentBuildInterface (`inspect_asset` / `write_serialized`).
     pub(crate) build_atlas_index: RwLock<Option<Arc<crate::content_build::BuildAtlasIndex>>>,
     /// Lightweight YAML-only index of `play_mode_atlases` for on-demand packing and prefetch.
@@ -811,6 +814,7 @@ pub(crate) fn initialize_with_db_and_watcher(
         audio,
         play_mode_atlases,
         build_mode_atlases,
+        sprite_packer_mode: project.settings.sprite_packer_mode,
         build_atlas_index: RwLock::new(None),
         atlas_index: RwLock::new(None),
         atlas_pack_lock: Mutex::new(()),
@@ -905,6 +909,7 @@ pub fn initialize_standalone(
         audio,
         play_mode_atlases: None,
         build_mode_atlases: None,
+        sprite_packer_mode: 0,
         build_atlas_index: RwLock::new(None),
         atlas_index: RwLock::new(None),
         atlas_pack_lock: Mutex::new(()),

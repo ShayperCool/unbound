@@ -207,7 +207,6 @@ namespace UnityEditor.Build.Content
                 case ".mask":
                 case ".rendertexture":
                 case ".spriteatlas":
-                case ".spriteatlasv2":
                 case ".guiskin":
                 case ".mixer":
                 case ".playable":

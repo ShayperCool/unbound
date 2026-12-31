@@ -548,8 +548,24 @@ namespace UnityEngine
             foreach (var entry in Lookup(name))
             {
                 PreloadSubset(entry);
-                var o = Typed(Resolve(entry.Asset), type);
+                var main = Resolve(entry.Asset);
+                var o = Typed(main, type);
                 if (o != null && !result.Contains(o)) result.Add(o);
+                // When a texture asset only records the Texture2D in m_Container and places its
+                // sliced Sprite sub-assets in m_PreloadTable, surface those sub-sprites too.
+                if (main is Texture2D mainTex && (type == null || type.IsAssignableFrom(typeof(Sprite))))
+                {
+                    for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
+                    {
+                        if (i < m_PreloadIsLocal.Count && !m_PreloadIsLocal[i]) continue;
+                        if (Resolve(m_PreloadTable[i]) is Sprite subSprite
+                            && (ReferenceEquals(subSprite.texture, mainTex) || subSprite.texture == null))
+                        {
+                            var typedSub = Typed(subSprite, type);
+                            if (typedSub != null && !result.Contains(typedSub)) result.Add(typedSub);
+                        }
+                    }
+                }
             }
             return result.ToArray();
         }

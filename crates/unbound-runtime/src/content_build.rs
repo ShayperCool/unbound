@@ -26,6 +26,9 @@ const BUILTIN_EXTRA_GUID: &str = "0000000000000000f000000000000000";
 const BUILTIN_DEFAULT_PATH: &str = "library/unity default resources";
 const BUILTIN_EXTRA_PATH: &str = "resources/unity_builtin_extra";
 const SPRITE_ATLAS_CLASS_ID: i32 = 687078895;
+/// Imported main `SpriteAtlas` object local identifier for V2 `.spriteatlasv2` assets
+/// (`SpriteAtlasImporter`, matching `UnityEngine.U2D.SpriteAtlas.ImportedFileId`).
+const SPRITE_ATLAS_V2_FILE_ID: i64 = 100100200;
 
 // --------------------------------------------------------------------------- build sprite atlas index
 
@@ -33,6 +36,7 @@ const SPRITE_ATLAS_CLASS_ID: i32 = 687078895;
 struct BuildAtlasEntry {
     guid: Guid,
     file_id: i64,
+    is_v2: bool,
     tag: String,
     include_in_build: bool,
     is_variant: bool,
@@ -95,12 +99,11 @@ impl BuildAtlasIndex {
                 .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
             let bytes = fs::read(&asset.file).ok()?;
             let text = std::str::from_utf8(&bytes).ok()?;
-            let default_fid = if is_v2 {
-                1
+            let file_id = if is_v2 {
+                SPRITE_ATLAS_V2_FILE_ID
             } else {
-                i64::from(SPRITE_ATLAS_CLASS_ID)
+                parse_first_yaml_file_id(text, i64::from(SPRITE_ATLAS_CLASS_ID))
             };
-            let file_id = parse_first_yaml_file_id(text, default_fid);
             let def = if is_v2 {
                 let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
                 let meta_val = fs::read_to_string(&meta_path)
@@ -144,6 +147,7 @@ impl BuildAtlasIndex {
             Some(BuildAtlasEntry {
                 guid: asset.guid,
                 file_id,
+                is_v2,
                 tag,
                 include_in_build: def.include_in_build,
                 is_variant,
@@ -344,18 +348,25 @@ impl BuildAtlasIndex {
 }
 
 fn get_or_build_atlas_index(s: &RuntimeState) -> Option<Arc<BuildAtlasIndex>> {
-    let mode_atlases = s.build_mode_atlases.as_ref()?;
+    let extensions: &[&str] = if let Some(mode_atlases) = s.build_mode_atlases.as_ref() {
+        if mode_atlases.mode.starts_with("Sprite Atlas V2") {
+            &[".spriteatlasv2", ".spriteatlas"]
+        } else {
+            &[".spriteatlas"]
+        }
+    } else {
+        match s.sprite_packer_mode {
+            5 | 6 => &[".spriteatlasv2", ".spriteatlas"],
+            3 | 4 => &[".spriteatlas"],
+            _ => return None,
+        }
+    };
     if let Ok(guard) = s.build_atlas_index.read()
         && let Some(ref existing) = *guard
     {
         return Some(Arc::clone(existing));
     }
     let db = s.db();
-    let extensions: &[&str] = if mode_atlases.mode.starts_with("Sprite Atlas V2") {
-        &[".spriteatlasv2", ".spriteatlas"]
-    } else {
-        &[".spriteatlas"]
-    };
     let mut paths: Vec<String> = db
         .iter()
         .filter(|asset| !asset.is_folder)
@@ -466,7 +477,6 @@ fn is_serialized_asset_ext(ext: &str) -> bool {
             | "mask"
             | "rendertexture"
             | "spriteatlas"
-            | "spriteatlasv2"
             | "guiskin"
             | "mixer"
             | "playable"
@@ -816,48 +826,49 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
     let is_scripted = !is_serialized_asset_ext(&ext)
         && ext != "shadergraph"
         && ext != "shadersubgraph"
+        && ext != "spriteatlasv2"
         && file.is_file()
         && is_scripted_asset_in_db(&s.db(), &guid);
 
-    if is_serialized_asset_ext(&ext) {
-        if is_sprite_atlas_ext(&ext)
-            && let Some(atlas_idx) = get_or_build_atlas_index(s)
-            && let Some(parsed_guid) = Guid::parse(&guid)
-            && let Some(entry) = atlas_idx.atlases.get(&parsed_guid)
+    if is_sprite_atlas_ext(&ext)
+        && let Some(atlas_idx) = get_or_build_atlas_index(s)
+        && let Some(parsed_guid) = Guid::parse(&guid)
+        && let Some(entry) = atlas_idx.atlases.get(&parsed_guid)
+    {
+        objects.push(InspectedObject {
+            local_id: entry.file_id,
+            class_id: SPRITE_ATLAS_CLASS_ID,
+            is_main: true,
+            is_representation: true,
+            script_guid: None,
+            script_local_id: None,
+        });
+        if entry.is_variant
+            && let Some(master_guid) = entry.master
         {
-            objects.push(InspectedObject {
-                local_id: entry.file_id,
-                class_id: SPRITE_ATLAS_CLASS_ID,
-                is_main: true,
-                is_representation: true,
-                script_guid: None,
-                script_local_id: None,
+            let (master_fid, master_ref_type) = atlas_idx
+                .atlases
+                .get(&master_guid)
+                .map(|m| (m.file_id, if m.is_v2 { 3 } else { 2 }))
+                .unwrap_or((SPRITE_ATLAS_V2_FILE_ID, 3));
+            references.push(InspectedRef {
+                source_local_id: entry.file_id,
+                target_guid: format!("{:032x}", master_guid.0),
+                target_local_id: master_fid,
+                ref_type: master_ref_type,
             });
-            if entry.is_variant
-                && let Some(master_guid) = entry.master
-            {
-                let master_fid = atlas_idx
-                    .atlases
-                    .get(&master_guid)
-                    .map(|m| m.file_id)
-                    .unwrap_or(1);
-                references.push(InspectedRef {
-                    source_local_id: entry.file_id,
-                    target_guid: format!("{:032x}", master_guid.0),
-                    target_local_id: master_fid,
-                    ref_type: 2,
-                });
-            }
-            let db = s.db();
-            for (tex_guid, sprite_id) in atlas_idx.member_sprites_for_atlas(entry, &db) {
-                references.push(InspectedRef {
-                    source_local_id: entry.file_id,
-                    target_guid: format!("{:032x}", tex_guid.0),
-                    target_local_id: sprite_id,
-                    ref_type: 0,
-                });
-            }
-        } else if let Ok(docs) = load_yaml_or_binary_docs(s, &file) {
+        }
+        let db = s.db();
+        for (tex_guid, sprite_id) in atlas_idx.member_sprites_for_atlas(entry, &db) {
+            references.push(InspectedRef {
+                source_local_id: entry.file_id,
+                target_guid: format!("{:032x}", tex_guid.0),
+                target_local_id: sprite_id,
+                ref_type: 0,
+            });
+        }
+    } else if is_serialized_asset_ext(&ext) || ext == "spriteatlasv2" {
+        if let Ok(docs) = load_yaml_or_binary_docs(s, &file) {
             let is_prefab = ext == "prefab";
             let is_scene = ext == "unity";
             // For prefabs, identify root GameObject as main representation.
@@ -1001,7 +1012,7 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     source_local_id: sprite_id,
                     target_guid: format!("{:032x}", direct.guid.0),
                     target_local_id: direct.file_id,
-                    ref_type: 2,
+                    ref_type: if direct.is_v2 { 3 } else { 2 },
                 });
             }
         }
@@ -3767,15 +3778,15 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                     }
                     let master_pptr = if let Some(m_u128) = packed.master {
                         let m_guid = Guid(m_u128);
-                        let m_fid = atlas_idx
+                        let (m_fid, m_type) = atlas_idx
                             .as_deref()
                             .and_then(|idx| idx.atlases.get(&m_guid))
-                            .map(|m| m.file_id)
-                            .unwrap_or(1);
+                            .map(|m| (m.file_id, if m.is_v2 { 3 } else { 2 }))
+                            .unwrap_or((SPRITE_ATLAS_V2_FILE_ID, 3));
                         Value::Map(Map::from(vec![
                             ("fileID".to_string(), scalar(m_fid)),
                             ("guid".to_string(), scalar(format!("{:032x}", m_u128))),
-                            ("type".to_string(), scalar(2)),
+                            ("type".to_string(), scalar(m_type)),
                         ]))
                     } else {
                         Value::Map(Map::from(vec![("fileID".to_string(), scalar(0))]))
@@ -3814,7 +3825,13 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
                 normalize_yaml_doc_for_bundle(d, &res_s_internal, &mut res_s_buf);
             }
             let mut by_id = HashMap::with_capacity(loaded.len());
-            for d in loaded {
+            let has_entry_id = loaded.iter().any(|d| d.file_id == entry_file_id);
+            let mut rekeyed_main = false;
+            for mut d in loaded {
+                if !has_entry_id && !rekeyed_main {
+                    d.file_id = entry_file_id;
+                    rekeyed_main = true;
+                }
                 by_id.insert(d.file_id, d);
             }
             loaded_assets.insert(guid, by_id);
@@ -3822,7 +3839,7 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     }
 
     for (guid, file, ext) in resolved_non_tex {
-        let docs: Vec<Document> = if is_serialized_asset_ext(&ext) {
+        let docs: Vec<Document> = if is_serialized_asset_ext(&ext) || ext == "spriteatlasv2" {
             let mut loaded = load_yaml_or_binary_docs(s, &file)
                 .with_context(|| format!("loading serialized asset {}", file.display()))?;
             if let Some(patches) = validated_patches.get(&guid) {
@@ -7180,7 +7197,8 @@ mod tests {
             "direct-bound Sprite (bindAsDefault: 1) must reference its SpriteAtlas"
         );
 
-        // 3. inspect_asset on V2 SpriteAtlas reports runtime class 687078895 and packed Sprite ref (not 2800000).
+        // 3. inspect_asset on V2 SpriteAtlas reports MetaAssetType (file_type=3), local_id=100100200,
+        //    runtime class 687078895, and packed Sprite ref (not 2800000).
         let atlas_insp: InspectAssetResponse = serde_json::from_str(
             &inspect_asset(
                 &state,
@@ -7189,7 +7207,12 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        assert_eq!(
+            atlas_insp.file_type, 3,
+            "SpriteAtlas V2 must report FileType.MetaAssetType (3) so prefab PPtrs {{fileID: 100100200, type: 3}} match"
+        );
         assert_eq!(atlas_insp.objects.len(), 1);
+        assert_eq!(atlas_insp.objects[0].local_id, SPRITE_ATLAS_V2_FILE_ID);
         assert_eq!(atlas_insp.objects[0].class_id, SPRITE_ATLAS_CLASS_ID);
         assert!(
             atlas_insp
@@ -7197,6 +7220,80 @@ mod tests {
                 .iter()
                 .any(|r| r.target_guid == g_late_tex && r.target_local_id == 21300000),
             "SpriteAtlas inspect_asset must reference packed Sprite (21300000)"
+        );
+
+        // 3b. A prefab referencing a V2 SpriteAtlas via {fileID: 100100200, type: 3} resolves to the
+        //     runtime SpriteAtlas serializationIndex in write_serialized (not fileID 0).
+        let out_dir = dir.join("Out");
+        let g_holder_prefab = "77777777777777777777777777777777";
+        fs::write(
+            dir.join("Assets/UI/AtlasHolder.prefab"),
+            format!(
+                concat!(
+                    "%YAML 1.1\n",
+                    "%TAG !u! tag:unity3d.com,2011:\n",
+                    "--- !u!1 &100\n",
+                    "GameObject:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_Component:\n",
+                    "  - component: {{fileID: 200}}\n",
+                    "  m_Name: AtlasHolder\n",
+                    "--- !u!114 &200\n",
+                    "MonoBehaviour:\n",
+                    "  m_ObjectHideFlags: 0\n",
+                    "  m_GameObject: {{fileID: 100}}\n",
+                    "  m_Enabled: 1\n",
+                    "  _atlas: {{fileID: 100100200, guid: {atlas_guid}, type: 3}}\n",
+                ),
+                atlas_guid = g_late_atlas
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/AtlasHolder.prefab.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {g_holder_prefab}\nPrefabImporter:\n  externalObjects: {{}}\n"
+            ),
+        )
+        .unwrap();
+        state.refresh_assets();
+        let holder_req = serde_json::json!({
+            "fileName": "CAB-atlas-holder",
+            "internalName": "archive:/CAB-atlas-holder/CAB-atlas-holder",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "serializeObjects": [
+                { "guid": g_holder_prefab, "localId": 100, "serializationIndex": 100 },
+                { "guid": g_holder_prefab, "localId": 200, "serializationIndex": 200 }
+            ],
+            "referenceMap": [
+                {
+                    "guid": g_late_atlas,
+                    "localId": SPRITE_ATLAS_V2_FILE_ID,
+                    "fileType": 3,
+                    "internalFileName": "archive:/CAB-late-atlas/CAB-late-atlas",
+                    "serializationIndex": 20
+                }
+            ]
+        });
+        write_serialized(&state, &holder_req.to_string()).unwrap();
+        let holder_bytes = fs::read(out_dir.join("CAB-atlas-holder")).unwrap();
+        let holder_docs =
+            unbound_assets::serialized::documents_with(&holder_bytes, |ext| ext.path.clone())
+                .unwrap();
+        let mb_doc = holder_docs
+            .iter()
+            .find(|d| d.class_id == 114)
+            .expect("MonoBehaviour doc");
+        assert_eq!(
+            mb_doc
+                .body
+                .get("_atlas")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_i64),
+            Some(20),
+            "Prefab PPtr {{fileID: 100100200, type: 3}} to .spriteatlasv2 must resolve to serializationIndex 20, not 0"
         );
         assert!(
             !atlas_insp
@@ -7207,7 +7304,6 @@ mod tests {
         );
 
         // 4. write_serialized for a Sprite-only bundle emits 0 .resS bytes and sets m_RD.texture=0 + m_AtlasTags.
-        let out_dir = dir.join("Out");
         let sprite_req = serde_json::json!({
             "fileName": "CAB-late-sprite",
             "internalName": "archive:/CAB-late-sprite/CAB-late-sprite",
@@ -7261,7 +7357,7 @@ mod tests {
             "unityVersion": "6000.0.71f1",
             "targetPlatform": BUILD_TARGET_ANDROID,
             "serializeObjects": [
-                { "guid": g_late_atlas, "localId": 1, "serializationIndex": 20 },
+                { "guid": g_late_atlas, "localId": SPRITE_ATLAS_V2_FILE_ID, "serializationIndex": 20 },
                 { "guid": g_late_tex, "localId": 21300000, "serializationIndex": 21 }
             ]
         });
@@ -7416,7 +7512,7 @@ mod tests {
             "unityVersion": "6000.0.71f1",
             "targetPlatform": BUILD_TARGET_ANDROID,
             "serializeObjects": [
-                { "guid": g_tight_atlas, "localId": 1, "serializationIndex": 30 },
+                { "guid": g_tight_atlas, "localId": SPRITE_ATLAS_V2_FILE_ID, "serializationIndex": 30 },
                 { "guid": g_trimmed_tex, "localId": 21300000, "serializationIndex": 31 }
             ]
         });
@@ -7458,6 +7554,82 @@ mod tests {
             tro_x > 0.0 && tro_y > 0.0,
             "trimmed tight-packed sprite must preserve non-zero textureRectOffset, got ({tro_x}, {tro_y})"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_or_build_atlas_index_follows_sprite_packer_mode_when_startup_atlases_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-content-build-atlas-mode-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Atlases")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        let g_v2 = "aaaa1111222233334444555566667701";
+        let g_v1 = "aaaa1111222233334444555566667702";
+        fs::write(
+            dir.join("Assets/Atlases/DynamicV2.spriteatlasv2"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: \n  serializedVersion: 2\n  m_ImporterData:\n    packables: []\n  m_IsVariant: 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Atlases/DynamicV2.spriteatlasv2.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {g_v2}\nSpriteAtlasImporter:\n  bindAsDefault: 1\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Atlases/DynamicV1.spriteatlas"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &687078895\nSpriteAtlas:\n  m_Name: DynamicV1\n  m_EditorData:\n    packables: []\n    bindAsDefault: 1\n  m_IsVariant: 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Atlases/DynamicV1.spriteatlas.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_v1}\nNativeFormatImporter:\n"),
+        )
+        .unwrap();
+
+        let mut state = crate::state::test_runtime_state(&dir, false);
+        state.build_mode_atlases = None;
+
+        // Disabled (0): no atlas index built, and .spriteatlasv2 still falls back to YAML rather than DefaultAsset.
+        state.sprite_packer_mode = 0;
+        assert!(get_or_build_atlas_index(&state).is_none());
+        let disabled_insp: InspectAssetResponse = serde_json::from_str(
+            &inspect_asset(&state, &serde_json::json!({ "guid": g_v2 }).to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disabled_insp.file_type, 3);
+        assert_eq!(
+            disabled_insp.objects[0].class_id, 612988286,
+            "Disabled packer mode must not degrade .spriteatlasv2 to DefaultAsset"
+        );
+
+        // V1 (3): indexes V1 .spriteatlas only, excludes .spriteatlasv2.
+        state.sprite_packer_mode = 3;
+        *state.build_atlas_index.write().unwrap() = None;
+        let v1_idx =
+            get_or_build_atlas_index(&state).expect("V1 index built without startup atlases");
+        assert!(v1_idx.atlases.contains_key(&Guid::parse(g_v1).unwrap()));
+        assert!(!v1_idx.atlases.contains_key(&Guid::parse(g_v2).unwrap()));
+
+        // V2 (5 and 6): indexes both .spriteatlasv2 and .spriteatlas even when build_mode_atlases is None.
+        for mode in [5, 6] {
+            state.sprite_packer_mode = mode;
+            *state.build_atlas_index.write().unwrap() = None;
+            let v2_idx = get_or_build_atlas_index(&state)
+                .unwrap_or_else(|| panic!("V2 index built for sprite_packer_mode={mode}"));
+            let entry = v2_idx
+                .atlases
+                .get(&Guid::parse(g_v2).unwrap())
+                .expect("V2 atlas indexed");
+            assert_eq!(entry.file_id, SPRITE_ATLAS_V2_FILE_ID);
+            assert!(v2_idx.atlases.contains_key(&Guid::parse(g_v1).unwrap()));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

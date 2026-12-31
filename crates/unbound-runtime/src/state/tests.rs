@@ -1075,6 +1075,7 @@ pub(crate) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
         audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),
         play_mode_atlases: None,
         build_mode_atlases: None,
+        sprite_packer_mode: 0,
         build_atlas_index: RwLock::new(None),
         atlas_index: RwLock::new(None),
         atlas_pack_lock: Mutex::new(()),
