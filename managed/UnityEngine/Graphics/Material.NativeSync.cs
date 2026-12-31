@@ -458,6 +458,38 @@ namespace UnityEngine
                     continue;
                 scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
             }
+            // Shader-declared scalar/vector/color property defaults omitted from the material's
+            // own maps: Unity initializes every declared material property to its ShaderLab
+            // default (taking precedence over Shader.SetGlobal* and applying Linear color /
+            // [Gamma] conversion when active; matches Unity 6000.0.71f1 Editor).
+            if (m_Shader != null)
+            {
+                foreach (var pair in m_Shader.PropertyLookup())
+                {
+                    int id = pair.Key;
+                    var prop = pair.Value;
+                    switch (prop.Type)
+                    {
+                        case ShaderPropertyType.Float:
+                        case ShaderPropertyType.Range:
+                            if (!m_Floats.ContainsKey(id) && !m_Ints.ContainsKey(id)
+                                && !(m_ScriptSet.Contains(id) && m_Vectors.ContainsKey(id)))
+                                scratch.AddProp(id, 0, new Vector4(ConvertsPropertyFast(id, linear, bindings) ? Mathf.GammaToLinearSpace(prop.DefaultValue.x) : prop.DefaultValue.x, 0, 0, 0), 0, default);
+                            break;
+                        case ShaderPropertyType.Int:
+                            if (!m_Ints.ContainsKey(id) && !m_Floats.ContainsKey(id)
+                                && !(m_ScriptSet.Contains(id) && m_Vectors.ContainsKey(id)))
+                                scratch.AddProp(id, 3, new Vector4((int)prop.DefaultValue.x, 0, 0, 0), 0, default);
+                            break;
+                        case ShaderPropertyType.Color:
+                        case ShaderPropertyType.Vector:
+                            if (!m_Vectors.ContainsKey(id) && !TextureDecodeWins(id)
+                                && !(m_ScriptSet.Contains(id) && (m_Floats.ContainsKey(id) || m_Ints.ContainsKey(id))))
+                                scratch.AddProp(id, 1, ConvertsPropertyFast(id, linear, bindings) ? (Vector4)((Color)prop.DefaultValue).linear : prop.DefaultValue, 0, default);
+                            break;
+                    }
+                }
+            }
             bool hasDynamicScale = false;
             foreach (var p in m_Textures)
             {

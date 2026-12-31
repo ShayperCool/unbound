@@ -551,5 +551,112 @@ namespace Unbound.Tests
                 Object.DestroyImmediate(staleTex);
             }
         }
+
+        [Fact]
+        public void SyncEmitsDeclaredShaderDefaultsForOmittedPropertiesAndAppliesLinearConversion()
+        {
+            var shader = ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/OmittedDefaultsSync\" {\n"
+                + "Properties {\n"
+                + "    _SunSizeConvergence (\"Sun Size Convergence\", Range(1, 10)) = 5\n"
+                + "    _MyFloat (\"Float\", Float) = 0.75\n"
+                + "    [Gamma] _MyGammaFloat (\"Gamma Float\", Float) = 0.5\n"
+                + "    _MyInt (\"Int\", Integer) = 7\n"
+                + "    _MyColor (\"Color\", Color) = (0.5, 0.25, 0.1, 1)\n"
+                + "    [HDR] _MyHdrColor (\"HDR Color\", Color) = (0.5, 0.25, 0.1, 1)\n"
+                + "    _MyVec (\"Vec\", Vector) = (0.2, 0.4, 0.6, 0.8)\n"
+                + "    _MainTex (\"Tex\", 2D) = \"white\" {}\n"
+                + "}\n"
+                + "SubShader { Pass { } } }");
+            var mat = new Material(shader);
+            var prevColorSpace = QualitySettings.activeColorSpace;
+            try
+            {
+                // Ensure the material omits all shader properties (as serialized materials often do).
+                mat.m_Floats.Clear();
+                mat.m_Ints.Clear();
+                mat.m_Vectors.Clear();
+                mat.m_Textures.Clear();
+
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                var gammaProps = mat.CollectSyncedPropertiesForTests();
+
+                var conv = Assert.Single(gammaProps, p => p.Name == "_SunSizeConvergence");
+                Assert.Equal(0, conv.Kind);
+                Assert.Equal(5f, conv.Value.x, 4);
+
+                var fl = Assert.Single(gammaProps, p => p.Name == "_MyFloat");
+                Assert.Equal(0, fl.Kind);
+                Assert.Equal(0.75f, fl.Value.x, 4);
+
+                var gfl = Assert.Single(gammaProps, p => p.Name == "_MyGammaFloat");
+                Assert.Equal(0, gfl.Kind);
+                Assert.Equal(0.5f, gfl.Value.x, 4);
+
+                var iv = Assert.Single(gammaProps, p => p.Name == "_MyInt");
+                Assert.Equal(3, iv.Kind);
+                Assert.Equal(7f, iv.Value.x, 4);
+
+                var col = Assert.Single(gammaProps, p => p.Name == "_MyColor");
+                Assert.Equal(1, col.Kind);
+                Assert.Equal(0.5f, col.Value.x, 4);
+                Assert.Equal(0.25f, col.Value.y, 4);
+                Assert.Equal(0.1f, col.Value.z, 4);
+                Assert.Equal(1f, col.Value.w, 4);
+
+                var hdr = Assert.Single(gammaProps, p => p.Name == "_MyHdrColor");
+                Assert.Equal(1, hdr.Kind);
+                Assert.Equal(0.5f, hdr.Value.x, 4);
+
+                var vec = Assert.Single(gammaProps, p => p.Name == "_MyVec");
+                Assert.Equal(1, vec.Kind);
+                Assert.Equal(0.2f, vec.Value.x, 4);
+                Assert.Equal(0.6f, vec.Value.z, 4);
+
+                // Control 1: undeclared properties (supplied via Shader.SetGlobal*) are not emitted.
+                Assert.DoesNotContain(gammaProps, p => p.Name == "_UndeclaredGlobal");
+                Assert.DoesNotContain(gammaProps, p => p.Name == "_MainTex");
+
+                // Linear ColorSpace: Color and [Gamma] Float defaults convert sRGB->Linear;
+                // plain Float, [HDR] Color, and Vector remain unconverted.
+                QualitySettings.s_ColorSpace = ColorSpace.Linear;
+                var linearProps = mat.CollectSyncedPropertiesForTests();
+
+                var linFl = Assert.Single(linearProps, p => p.Name == "_MyFloat");
+                Assert.Equal(0.75f, linFl.Value.x, 4);
+
+                var linGfl = Assert.Single(linearProps, p => p.Name == "_MyGammaFloat");
+                Assert.Equal(Mathf.GammaToLinearSpace(0.5f), linGfl.Value.x, 4);
+
+                var linCol = Assert.Single(linearProps, p => p.Name == "_MyColor");
+                var expectedLinCol = new Color(0.5f, 0.25f, 0.1f, 1f).linear;
+                Assert.Equal(expectedLinCol.r, linCol.Value.x, 4);
+                Assert.Equal(expectedLinCol.g, linCol.Value.y, 4);
+                Assert.Equal(expectedLinCol.b, linCol.Value.z, 4);
+                Assert.Equal(expectedLinCol.a, linCol.Value.w, 4);
+
+                var linHdr = Assert.Single(linearProps, p => p.Name == "_MyHdrColor");
+                Assert.Equal(0.5f, linHdr.Value.x, 4);
+
+                var linVec = Assert.Single(linearProps, p => p.Name == "_MyVec");
+                Assert.Equal(0.2f, linVec.Value.x, 4);
+
+                // Control 2: explicit material overrides replace defaults without emitting duplicates.
+                mat.SetFloat("_SunSizeConvergence", 8f);
+                mat.SetColor("_MyColor", new Color(0.8f, 0.6f, 0.4f, 1f));
+                QualitySettings.s_ColorSpace = ColorSpace.Gamma;
+                var overridden = mat.CollectSyncedPropertiesForTests();
+                var ovConv = Assert.Single(overridden, p => p.Name == "_SunSizeConvergence");
+                Assert.Equal(8f, ovConv.Value.x, 4);
+                var ovCol = Assert.Single(overridden, p => p.Name == "_MyColor");
+                Assert.Equal(0.8f, ovCol.Value.x, 4);
+            }
+            finally
+            {
+                QualitySettings.s_ColorSpace = prevColorSpace;
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
+        }
     }
 }

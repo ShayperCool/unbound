@@ -920,7 +920,7 @@ namespace UnityEngine
         internal ShaderPropertyInfo PropertyById(int nameID) =>
             PropertyLookup().TryGetValue(nameID, out var info) ? info : null;
 
-        Dictionary<int, ShaderPropertyInfo> PropertyLookup()
+        internal Dictionary<int, ShaderPropertyInfo> PropertyLookup()
         {
             if (m_ById == null || m_ByIdCount != m_Properties.Count)
             {
