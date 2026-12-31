@@ -301,5 +301,190 @@ namespace UnityEngine.Tests
             Assert.Equal("2", dataB.Get("inlineSelf")?.Get("id")?.Raw);
             Assert.Null(dataB.Get("inlineSelf")?.Get("next"));
         }
+
+        [Serializable]
+        sealed class DeepRefLeaf
+        {
+            public int v = 10;
+            [SerializeReference] public ManagedRefNode nestedRef;
+        }
+
+        [Serializable] sealed class DeepRef09 { public DeepRefLeaf next = new(); }
+        [Serializable] sealed class DeepRef08 { public DeepRef09 next = new(); }
+        [Serializable] sealed class DeepRef07 { public DeepRef08 next = new(); }
+        [Serializable] sealed class DeepRef06 { public DeepRef07 next = new(); }
+        [Serializable] sealed class DeepRef05 { public DeepRef06 next = new(); }
+        [Serializable] sealed class DeepRef04 { public DeepRef05 next = new(); }
+        [Serializable] sealed class DeepRef03 { public DeepRef04 next = new(); }
+        [Serializable] sealed class DeepRef02 { public DeepRef03 next = new(); }
+        [Serializable] sealed class DeepRef01 { public DeepRef02 next = new(); }
+
+        sealed class DeepManagedRefResetHolder : ScriptableObject
+        {
+            public DeepRef01 root = new();
+        }
+
+        [Fact]
+        public void SerializeReferenceAtDepth10_ResetsInlineDepthForReferencedPayload()
+        {
+            var holder = Own(ScriptableObject.CreateInstance<DeepManagedRefResetHolder>());
+            var target = new ManagedRefNode
+            {
+                label = "deep-target",
+                inlineSelf = new DirectSelfNode { id = 88 },
+            };
+            target.next = target;
+            holder.root.next.next.next.next.next.next.next.next.next.nestedRef = target;
+
+            var body = WriteAndParseBody(holder);
+            var cur = body.Get("root");
+            for (int level = 1; level < 10; level++)
+            {
+                Assert.NotNull(cur);
+                cur = cur.Get("next");
+            }
+            Assert.NotNull(cur);
+            Assert.Equal("10", cur.Get("v")?.Raw);
+            var rid = cur.Get("nestedRef")?.Get("rid")?.Raw;
+            Assert.False(string.IsNullOrEmpty(rid));
+
+            var refIds = body.Get("references")?.Get("RefIds");
+            Assert.NotNull(refIds);
+            Assert.Single(refIds.Items);
+            var data = refIds.Items[0].Get("data");
+            Assert.Equal("deep-target", data.Get("label")?.Raw);
+            // Because [SerializeReference] resets inline depth to 0, inlineSelf is serialized at depth 1.
+            Assert.Equal("88", data.Get("inlineSelf")?.Get("id")?.Raw);
+            Assert.Null(data.Get("inlineSelf")?.Get("next"));
+        }
+
+        [Serializable]
+        struct StructTreeNode
+        {
+            public int id;
+            public List<StructTreeNode> children;
+            public StructTreeNode[] arrayChildren;
+        }
+
+        [Serializable]
+        sealed class ClassArrayNode
+        {
+            public int id;
+            public ClassArrayNode[] children;
+        }
+
+        sealed class InstantiateCycleHolder : ScriptableObject
+        {
+            public DirectSelfNode directSelf;
+            public MutualA mutualCycle;
+            public TreeNode finiteListTree;
+            public TreeNode cyclicListTree;
+            public ClassArrayNode cyclicArrayTree;
+            public List<StructTreeNode> structList;
+            public StructTreeNode[] structArray;
+            public DeepRef01 deepManagedRef = new();
+        }
+
+        [Fact]
+        public void SerializedCopier_Instantiate_CapsAllCyclesAndPreservesFiniteTreesAndManagedRefs()
+        {
+            var src = Own(ScriptableObject.CreateInstance<InstantiateCycleHolder>());
+
+            var direct = new DirectSelfNode { id = 5 };
+            direct.next = direct;
+            src.directSelf = direct;
+
+            var a = new MutualA { tagA = 7 };
+            var b = new MutualB { tagB = 13, a = a };
+            a.b = b;
+            src.mutualCycle = a;
+
+            src.finiteListTree = new TreeNode
+            {
+                id = 1,
+                children = new List<TreeNode>
+                {
+                    new TreeNode
+                    {
+                        id = 2,
+                        children = new List<TreeNode> { new TreeNode { id = 3 } },
+                    },
+                },
+            };
+
+            var cyclicList = new TreeNode { id = 10 };
+            cyclicList.children.Add(cyclicList);
+            src.cyclicListTree = cyclicList;
+
+            var cyclicArr = new ClassArrayNode { id = 20 };
+            cyclicArr.children = new[] { cyclicArr };
+            src.cyclicArrayTree = cyclicArr;
+
+            // Self-referential struct list/array: mutating the List reference creates an inline cycle.
+            var structLoop = new List<StructTreeNode>();
+            structLoop.Add(new StructTreeNode { id = 30, children = structLoop });
+            src.structList = structLoop;
+            src.structArray = new[] { new StructTreeNode { id = 31, children = structLoop } };
+
+            var refNode = new ManagedRefNode
+            {
+                label = "cloned-ref",
+                inlineSelf = new DirectSelfNode { id = 99 },
+            };
+            refNode.next = refNode;
+            src.deepManagedRef.next.next.next.next.next.next.next.next.next.nestedRef = refNode;
+
+            var clone = Own(Object.Instantiate(src));
+
+            // Positive control: finite list tree is deep-cloned with fresh instances.
+            Assert.NotSame(src.finiteListTree, clone.finiteListTree);
+            Assert.Equal(1, clone.finiteListTree.id);
+            Assert.Equal(2, clone.finiteListTree.children[0].id);
+            Assert.Equal(3, clone.finiteListTree.children[0].children[0].id);
+            Assert.Empty(clone.finiteListTree.children[0].children[0].children);
+
+            // Cyclic class list terminates cleanly at depth <= MaxSerializationDepth.
+            int listDepth = 0;
+            var curList = clone.cyclicListTree;
+            while (curList != null)
+            {
+                listDepth++;
+                Assert.Equal(10, curList.id);
+                curList = curList.children.Count > 0 ? curList.children[0] : null;
+            }
+            Assert.InRange(listDepth, 1, UnityYamlWriter.Writer.MaxSerializationDepth + 1);
+
+            // Cyclic class array terminates cleanly.
+            int arrDepth = 0;
+            var curArr = clone.cyclicArrayTree;
+            while (curArr != null)
+            {
+                arrDepth++;
+                Assert.Equal(20, curArr.id);
+                curArr = curArr.children != null && curArr.children.Length > 0 ? curArr.children[0] : null;
+            }
+            Assert.InRange(arrDepth, 1, UnityYamlWriter.Writer.MaxSerializationDepth + 1);
+
+            // Cyclic struct list & array terminate cleanly without StackOverflowException.
+            int structDepth = 0;
+            var curStructList = clone.structList;
+            while (curStructList != null && curStructList.Count > 0)
+            {
+                structDepth++;
+                Assert.Equal(30, curStructList[0].id);
+                curStructList = curStructList[0].children;
+            }
+            Assert.InRange(structDepth, 1, UnityYamlWriter.Writer.MaxSerializationDepth + 1);
+            Assert.Single(clone.structArray);
+            Assert.Equal(31, clone.structArray[0].id);
+
+            // [SerializeReference] at inline depth 10 resets depth and preserves cycle identity.
+            var clonedRef = clone.deepManagedRef.next.next.next.next.next.next.next.next.next.nestedRef;
+            Assert.NotNull(clonedRef);
+            Assert.NotSame(refNode, clonedRef);
+            Assert.Same(clonedRef, clonedRef.next);
+            Assert.Equal("cloned-ref", clonedRef.label);
+            Assert.Equal(99, clonedRef.inlineSelf.id);
+        }
     }
 }

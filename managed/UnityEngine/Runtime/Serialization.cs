@@ -3567,39 +3567,55 @@ namespace Unbound.Runtime
 
         static T[] CopyCompositeClassArray<T>(T[] src, SerializedCopier copier) where T : class
         {
-            if (src == null || src.Length == 0) return new T[0];
+            if (src == null || src.Length == 0 || copier.m_CompositeDepth >= SerializationRules.MaxDepth) return new T[0];
             var dst = new T[src.Length];
             var elemType = typeof(T);
             var factory = SerializationRules.FactoryFor(elemType);
             var plan = PlanFor(elemType);
             bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
             bool checkDerivedCallbacks = !hasCallbacks && !elemType.IsSealed;
-            for (int i = 0; i < src.Length; i++)
+            copier.m_CompositeDepth++;
+            try
             {
-                var item = src[i];
-                if (item == null) { dst[i] = (T)factory(); continue; }
-                if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
+                for (int i = 0; i < src.Length; i++)
                 {
-                    try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
-                    catch (Exception e) { Debug.LogException(e); }
+                    var item = src[i];
+                    if (item == null) { dst[i] = (T)factory(); continue; }
+                    if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
+                    {
+                        try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    var copy = factory();
+                    plan(item, copy, copier);
+                    if (hasCallbacks)
+                    {
+                        try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    dst[i] = (T)copy;
                 }
-                var copy = factory();
-                plan(item, copy, copier);
-                if (hasCallbacks)
-                {
-                    try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                }
-                dst[i] = (T)copy;
+            }
+            finally
+            {
+                copier.m_CompositeDepth--;
             }
             return dst;
         }
 
         static T[] CopyCompositeStructArray<T>(T[] src, SerializedCopier copier) where T : struct
         {
-            if (src == null || src.Length == 0) return new T[0];
+            if (src == null || src.Length == 0 || copier.m_CompositeDepth >= SerializationRules.MaxDepth) return new T[0];
             var fn = (Func<T[], SerializedCopier, T[]>)GetOrBuildStructArrayCopier<T>();
-            return fn(src, copier);
+            copier.m_CompositeDepth++;
+            try
+            {
+                return fn(src, copier);
+            }
+            finally
+            {
+                copier.m_CompositeDepth--;
+            }
         }
 
         static Delegate GetOrBuildStructArrayCopier<T>() where T : struct
@@ -3686,7 +3702,7 @@ namespace Unbound.Runtime
 
         static List<T> CopyCompositeClassList<T>(List<T> src, SerializedCopier copier) where T : class
         {
-            if (src == null || src.Count == 0) return new List<T>();
+            if (src == null || src.Count == 0 || copier.m_CompositeDepth >= SerializationRules.MaxDepth) return new List<T>();
             int count = src.Count;
             var dst = new List<T>(count);
             var elemType = typeof(T);
@@ -3694,32 +3710,48 @@ namespace Unbound.Runtime
             var plan = PlanFor(elemType);
             bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
             bool checkDerivedCallbacks = !hasCallbacks && !elemType.IsSealed;
-            for (int i = 0; i < count; i++)
+            copier.m_CompositeDepth++;
+            try
             {
-                var item = src[i];
-                if (item == null) { dst.Add((T)factory()); continue; }
-                if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
+                for (int i = 0; i < count; i++)
                 {
-                    try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
-                    catch (Exception e) { Debug.LogException(e); }
+                    var item = src[i];
+                    if (item == null) { dst.Add((T)factory()); continue; }
+                    if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
+                    {
+                        try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    var copy = factory();
+                    plan(item, copy, copier);
+                    if (hasCallbacks)
+                    {
+                        try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    dst.Add((T)copy);
                 }
-                var copy = factory();
-                plan(item, copy, copier);
-                if (hasCallbacks)
-                {
-                    try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                }
-                dst.Add((T)copy);
+            }
+            finally
+            {
+                copier.m_CompositeDepth--;
             }
             return dst;
         }
 
         static List<T> CopyCompositeStructList<T>(List<T> src, SerializedCopier copier) where T : struct
         {
-            if (src == null || src.Count == 0) return new List<T>();
+            if (src == null || src.Count == 0 || copier.m_CompositeDepth >= SerializationRules.MaxDepth) return new List<T>();
             var fn = (Func<List<T>, SerializedCopier, List<T>>)GetOrBuildStructListCopier<T>();
-            return fn(src, copier);
+            copier.m_CompositeDepth++;
+            try
+            {
+                return fn(src, copier);
+            }
+            finally
+            {
+                copier.m_CompositeDepth--;
+            }
         }
 
         static Delegate GetOrBuildStructListCopier<T>() where T : struct
@@ -3800,7 +3832,7 @@ namespace Unbound.Runtime
 
         object CopyCollectionFallback(object value, Type type, Shape shape, Type elementType, Shape elementShape)
         {
-            if (value == null)
+            if (value == null || (SerializationRules.IsComposite(elementShape) && m_CompositeDepth >= SerializationRules.MaxDepth))
                 return shape == Shape.Array ? Array.CreateInstance(elementType, 0) : SerializationRules.Create(type);
             var source = (IList)value;
             int count = source.Count;
