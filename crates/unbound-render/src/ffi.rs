@@ -40,29 +40,44 @@ mod gpu_ops {
         MAP.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    /// Executes a legacy (non-persistent-string) binary `CommandStream` slice against `backend`,
+    /// returning the last `Command::RenderPipeline` tag contained in the batch (if any) so mobile
+    /// hosts can keep a lock-free host-side `shader-passes` resolver synchronized without blocking
+    /// on the render thread.
+    ///
+    /// # Safety
+    /// `bytes`, if non-null, must point to at least `length` valid bytes.
+    pub unsafe fn submit_commands_with_pipeline(
+        backend: &GpuBackend,
+        bytes: *const u8,
+        length: i64,
+    ) -> Option<String> {
+        unsafe { submit_commands_parsed(backend, bytes, length, false, false) }
+    }
+
     /// Executes a legacy (non-persistent-string) binary `CommandStream` slice against `backend`.
     ///
     /// # Safety
     /// `bytes`, if non-null, must point to at least `length` valid bytes.
     pub unsafe fn submit_commands(backend: &GpuBackend, bytes: *const u8, length: i64) {
-        unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
+        let _ = unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
     }
 
     /// Executes an extended `CommandStream` slice (`NativeApi.SubmitCommandsEx`) against `backend`,
     /// preserving persistent `SESSION_STRINGS` and using the zero-copy raw command fast path when
-    /// eligible.
+    /// eligible. Returns the last `Command::RenderPipeline` tag when the batch changes it.
     ///
     /// # Safety
     /// `bytes`, if non-null, must point to at least `length` valid bytes.
-    pub unsafe fn submit_commands_ex(
+    pub unsafe fn submit_commands_ex_with_pipeline(
         backend: &GpuBackend,
         bytes: *const u8,
         length: i64,
         end_frames: i32,
         flags: u32,
-    ) {
+    ) -> Option<String> {
         if bytes.is_null() || length <= 0 {
-            return;
+            return None;
         }
         let persistent = (flags & SUBMIT_FLAG_PERSISTENT_STRINGS) != 0;
         let has_defines = (flags & SUBMIT_FLAG_HAS_DEFINES) != 0;
@@ -79,13 +94,29 @@ mod gpu_ops {
             {
                 let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
                 if backend.submit_raw_commands(slice, end_frames as usize) {
-                    return;
+                    return None;
                 }
             }
-            unsafe { submit_commands_parsed(backend, bytes, length, true, has_defines) };
-            return;
+            return unsafe { submit_commands_parsed(backend, bytes, length, true, has_defines) };
         }
-        unsafe { submit_commands_parsed(backend, bytes, length, false, false) };
+        unsafe { submit_commands_parsed(backend, bytes, length, false, false) }
+    }
+
+    /// Executes an extended `CommandStream` slice (`NativeApi.SubmitCommandsEx`) against `backend`,
+    /// preserving persistent `SESSION_STRINGS` and using the zero-copy raw command fast path when
+    /// eligible.
+    ///
+    /// # Safety
+    /// `bytes`, if non-null, must point to at least `length` valid bytes.
+    pub unsafe fn submit_commands_ex(
+        backend: &GpuBackend,
+        bytes: *const u8,
+        length: i64,
+        end_frames: i32,
+        flags: u32,
+    ) {
+        let _ =
+            unsafe { submit_commands_ex_with_pipeline(backend, bytes, length, end_frames, flags) };
     }
 
     unsafe fn submit_commands_parsed(
@@ -94,9 +125,9 @@ mod gpu_ops {
         length: i64,
         persistent: bool,
         has_defines: bool,
-    ) {
+    ) -> Option<String> {
         if bytes.is_null() || length <= 0 {
-            return;
+            return None;
         }
         let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
         let parsed = if persistent {
@@ -105,8 +136,18 @@ mod gpu_ops {
             commands::parse(slice)
         };
         match parsed {
-            Ok(cmds) => backend.submit_commands(cmds),
-            Err(err) => tracing::error!("rendering command stream is malformed: {err}"),
+            Ok(cmds) => {
+                let pipeline_tag = cmds.commands().iter().rev().find_map(|c| match c {
+                    commands::Command::RenderPipeline(tag) => Some(tag.as_str().to_string()),
+                    _ => None,
+                });
+                backend.submit_commands(cmds);
+                pipeline_tag
+            }
+            Err(err) => {
+                tracing::error!("rendering command stream is malformed: {err}");
+                None
+            }
         }
     }
 
@@ -784,20 +825,139 @@ pub fn handle_precompiled_declarations_call(
                     keywords: Vec<String>,
                 }
                 let r: Req = serde_json::from_str(request)?;
-                let [x, y, z] = idx
-                    .compute_kernel_threads(&r.file, &r.kernel, &r.keywords)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "precompiled compute kernel '{}' not found in '{}'",
-                            r.kernel,
-                            r.file
-                        )
-                    })?;
+                let [x, y, z] =
+                    lookup_precompiled_compute_threads(idx, &r.file, &r.kernel, &r.keywords)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "precompiled compute kernel '{}' not found in '{}'",
+                                r.kernel,
+                                r.file
+                            )
+                        })?;
                 Ok(serde_json::json!({ "x": x, "y": y, "z": z }).to_string())
             })())
         }
         _ => None,
     }
+}
+
+/// Extracts normalized bundle-relative compute shader lookup keys from an on-device path
+/// (such as a randomized iOS Simulator/device or Android container path
+/// `<container>/Data/unbound/raw/<hash>.bin`), in lookup priority order.
+pub(crate) fn precompiled_compute_bundle_keys(file: &str) -> Vec<String> {
+    let slash = file.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    let mut keys = Vec::new();
+    let mut push = |candidate: String| {
+        let c = candidate.trim_start_matches('/').to_string();
+        if !c.is_empty() && !keys.iter().any(|k| k == &c) {
+            keys.push(c);
+        }
+    };
+
+    if let Some(idx) = lower.rfind("/data/unbound/") {
+        let after_data = &lower[idx + "/data/".len()..];
+        let after_unbound = &lower[idx + "/data/unbound/".len()..];
+        push(after_unbound.to_string());
+        push(after_data.to_string());
+        push(lower[idx + 1..].to_string());
+    } else if let Some(idx) = lower.rfind("/unbound/") {
+        let after_unbound = &lower[idx + "/unbound/".len()..];
+        push(after_unbound.to_string());
+        push(lower[idx + 1..].to_string());
+    }
+    if let Some(idx) = lower.rfind("/raw/") {
+        push(lower[idx + 1..].to_string());
+    }
+    keys
+}
+
+struct CachedResourcesJsonMap {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    by_raw_path: rustc_hash::FxHashMap<String, String>,
+}
+
+/// Resolves a packed `<dir>/unbound/raw/<hash>.bin` compute path back to its Unity project path
+/// via the sibling `<dir>/unbound/resources.json` manifest when present.
+pub(crate) fn resolve_packed_raw_compute_unity_path(file: &str) -> Option<String> {
+    let slash = file.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    let marker = "/unbound/raw/";
+    let idx = lower.rfind(marker)?;
+    let unbound_dir = std::path::Path::new(&slash[..idx + "/unbound".len()]);
+    let raw_rel = &lower[idx + "/unbound/".len()..];
+    let res_path = unbound_dir.join("resources.json");
+    let meta = std::fs::metadata(&res_path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedResourcesJsonMap>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.path == res_path
+            && cached.len == len
+            && cached.modified == modified
+        {
+            return cached.by_raw_path.get(raw_rel).cloned();
+        }
+    }
+
+    let text = std::fs::read_to_string(&res_path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut by_raw_path = rustc_hash::FxHashMap::default();
+    if let Some(assets) = root.get("assets").and_then(serde_json::Value::as_object) {
+        for entry in assets.values() {
+            if let (Some(raw_p), Some(unity_p)) = (
+                entry.get("raw_path").and_then(serde_json::Value::as_str),
+                entry.get("path").and_then(serde_json::Value::as_str),
+            ) && !raw_p.is_empty()
+                && !unity_p.is_empty()
+            {
+                by_raw_path.insert(
+                    raw_p.replace('\\', "/").to_ascii_lowercase(),
+                    unity_p.to_string(),
+                );
+            }
+        }
+    }
+    let found = by_raw_path.get(raw_rel).cloned();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedResourcesJsonMap {
+        path: res_path,
+        len,
+        modified,
+        by_raw_path,
+    });
+    found
+}
+
+/// Looks up precompiled compute kernel thread group sizes using the same container-path
+/// normalization and `resources.json` fallback as [`crate::executor::compute::lookup_precompiled_compute_kernel`].
+pub(crate) fn lookup_precompiled_compute_threads(
+    bundle: &unbound_shaders::bundle::PrecompiledShaderIndex,
+    file: &str,
+    kernel: &str,
+    keywords: &[String],
+) -> Option<[u32; 3]> {
+    if let Some(hit) = bundle.compute_kernel_threads(file, kernel, keywords) {
+        return Some(hit);
+    }
+    for candidate in precompiled_compute_bundle_keys(file) {
+        if let Some(hit) = bundle.compute_kernel_threads(&candidate, kernel, keywords) {
+            return Some(hit);
+        }
+    }
+    if let Some(unity_path) = resolve_packed_raw_compute_unity_path(file)
+        && let Some(hit) = bundle.compute_kernel_threads(&unity_path, kernel, keywords)
+    {
+        return Some(hit);
+    }
+    None
 }
 
 /// Handles rendering-related `Native.Call` JSON RPCs directly against `backend`.
@@ -958,6 +1118,22 @@ mod tests {
             .unwrap();
         assert_eq!(read_back, "-0.5");
         assert!(handle_render_call(&backend, "unrelated-rpc", "{}").is_none());
+
+        // Verify submit_commands_with_pipeline returns the last RenderPipeline tag in a batch.
+        let mut stream = Vec::new();
+        // DEFINE_STRING id=1 "UniversalPipeline"
+        let tag = b"UniversalPipeline";
+        stream.push(44u8);
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        stream.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+        stream.extend_from_slice(tag);
+        // RENDER_PIPELINE id=1
+        stream.push(15u8);
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        let seen = unsafe {
+            submit_commands_with_pipeline(&backend, stream.as_ptr(), stream.len() as i64)
+        };
+        assert_eq!(seen.as_deref(), Some("UniversalPipeline"));
     }
 
     #[test]

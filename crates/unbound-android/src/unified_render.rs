@@ -36,6 +36,8 @@ use winit::window::Window;
 struct PrecompiledHolder {
     shader_names: Vec<String>,
     precompiled: Option<Arc<PrecompiledShaderIndex>>,
+    resolver: Option<unbound_shaders::materials::Resolver>,
+    render_pipeline: String,
 }
 
 static PRECOMPILED: OnceLock<Mutex<PrecompiledHolder>> = OnceLock::new();
@@ -132,18 +134,22 @@ pub fn install_precompiled_bundle_file(
     let shader_count = shader_names.len();
     let variant_count = index.variant_count();
     let index = Arc::new(index);
+    #[cfg(target_os = "android")]
+    let backend_resolver = unbound_shaders::materials::Resolver::new(shader_index.clone_metadata());
+    let mut host_resolver = unbound_shaders::materials::Resolver::new(shader_index);
     {
         let mut holder = precompiled_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        host_resolver.set_pipeline(&holder.render_pipeline);
         holder.shader_names = shader_names;
         holder.precompiled = Some(index);
+        holder.resolver = Some(host_resolver);
     }
     #[cfg(target_os = "android")]
     {
-        let resolver = unbound_shaders::materials::Resolver::new(shader_index);
         let backend = backend_arc();
-        backend.set_resolver(resolver);
+        backend.set_resolver(backend_resolver);
     }
     Ok((shader_count, variant_count))
 }
@@ -175,22 +181,25 @@ pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> 
     let shader_count = bundle.shaders.len();
     let variant_count = bundle.variants.len();
     let shader_names = bundle.shader_names_with_aliases();
+    let shader_index =
+        bundle.build_shader_index(selection_rules_for_unity_version(&bundle.unity_version));
     #[cfg(target_os = "android")]
-    let resolver = unbound_shaders::materials::Resolver::new(
-        bundle.build_shader_index(selection_rules_for_unity_version(&bundle.unity_version)),
-    );
+    let backend_resolver = unbound_shaders::materials::Resolver::new(shader_index.clone_metadata());
+    let mut host_resolver = unbound_shaders::materials::Resolver::new(shader_index);
     let index = Arc::new(PrecompiledShaderIndex::from_bundle(bundle));
     {
         let mut holder = precompiled_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        host_resolver.set_pipeline(&holder.render_pipeline);
         holder.shader_names = shader_names;
         holder.precompiled = Some(index);
+        holder.resolver = Some(host_resolver);
     }
     #[cfg(target_os = "android")]
     {
         let backend = backend_arc();
-        backend.set_resolver(resolver);
+        backend.set_resolver(backend_resolver);
     }
     Ok((shader_count, variant_count))
 }
@@ -421,6 +430,21 @@ fn load_precompiled_shaders_from_apk(
     }
 }
 
+/// Records the active `Shader.globalRenderPipeline` tag from submitted render commands so
+/// host-side `shader-passes` queries match the renderer without blocking on the render thread.
+pub(crate) fn set_render_pipeline_tag(tag: &str) {
+    let mut holder = precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if holder.render_pipeline != tag {
+        holder.render_pipeline.clear();
+        holder.render_pipeline.push_str(tag);
+        if let Some(resolver) = holder.resolver.as_mut() {
+            resolver.set_pipeline(tag);
+        }
+    }
+}
+
 /// Lists all shader names present in the loaded `shaders.ushader` bundle.
 pub fn precompiled_shader_names() -> Vec<String> {
     precompiled_state()
@@ -513,17 +537,30 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
         };
         return Some(Ok(payload.to_string()));
     }
-    if matches!(method, "shader-declarations" | "compute-declarations") {
+    if matches!(
+        method,
+        "shader-declarations" | "compute-declarations" | "compute-kernel-threads"
+    ) {
         let precompiled = precompiled_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .precompiled
             .clone();
-        return render_ffi::handle_precompiled_declarations_call(
+        if let Some(res) = render_ffi::handle_precompiled_declarations_call(
             precompiled.as_deref(),
             method,
             request,
-        );
+        ) {
+            return Some(res);
+        }
+    }
+    if method == "shader-passes" {
+        let mut holder = precompiled_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(resolver) = holder.resolver.as_mut() {
+            return Some(Ok(resolver.describe(request)));
+        }
     }
     #[cfg(target_os = "android")]
     {
@@ -531,18 +568,6 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
         if let Some(res) = render_ffi::handle_render_call(&backend, method, request) {
             return Some(res);
         }
-    }
-    if method == "compute-kernel-threads" {
-        let precompiled = precompiled_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .precompiled
-            .clone();
-        return render_ffi::handle_precompiled_declarations_call(
-            precompiled.as_deref(),
-            method,
-            request,
-        );
     }
     None
 }
@@ -1125,7 +1150,11 @@ pub unsafe extern "C" fn unbound_android_submit_commands(bytes: *const u8, lengt
     #[cfg(target_os = "android")]
     {
         let backend = backend_arc();
-        unsafe { render_ffi::submit_commands(&backend, bytes, length) };
+        if let Some(tag) =
+            unsafe { render_ffi::submit_commands_with_pipeline(&backend, bytes, length) }
+        {
+            set_render_pipeline_tag(&tag);
+        }
     }
     #[cfg(not(target_os = "android"))]
     let _ = (bytes, length);
@@ -1141,7 +1170,11 @@ pub unsafe extern "C" fn unbound_android_submit_commands_ex(
     #[cfg(target_os = "android")]
     {
         let backend = backend_arc();
-        unsafe { render_ffi::submit_commands_ex(&backend, bytes, length, end_frames, flags) };
+        if let Some(tag) = unsafe {
+            render_ffi::submit_commands_ex_with_pipeline(&backend, bytes, length, end_frames, flags)
+        } {
+            set_render_pipeline_tag(&tag);
+        }
     }
     #[cfg(not(target_os = "android"))]
     let _ = (bytes, length, end_frames, flags);
@@ -2024,5 +2057,155 @@ mod selection_rules_tests {
             AndroidPresentPolicy::AutoNoVsync
         );
         crate::managed_host::unbound_android_set_presentation_pacing(1, -1);
+    }
+
+    #[test]
+    fn host_shader_passes_and_compute_kernel_threads_answer_without_gpu_backend() {
+        use unbound_shaders::bundle::{
+            PackedShaderEntry, PrecompiledComputeKernel, PrecompiledShaderBundle,
+        };
+        use unbound_shaders::compute::CompiledKernel;
+
+        let src = r#"Shader "Test/HostShaderPasses" {
+            SubShader {
+                Tags { "RenderPipeline"="UniversalPipeline" "RenderType"="Opaque" }
+                Pass {
+                    Name "URPForward"
+                    Tags { "LightMode"="UniversalForward" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    // __UNBOUND_PRECOMPILED__:urp_pass
+                    ENDHLSL
+                }
+            }
+            SubShader {
+                Tags { "RenderType"="Opaque" }
+                Pass {
+                    Name "BuiltinForward"
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    // __UNBOUND_PRECOMPILED__:builtin_pass
+                    ENDHLSL
+                }
+            }
+        }"#;
+
+        let bundle = PrecompiledShaderBundle {
+            device: "test".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/HostShaderPasses".into(),
+                guid: None,
+                virtual_path: "precompiled/HostShaderPasses.shader".into(),
+                stripped_shaderlab: src.into(),
+            }],
+            variants: Vec::new(),
+            compute_kernels: vec![PrecompiledComputeKernel {
+                file: "Assets/Test.compute".into(),
+                kernel: "CSMain".into(),
+                keywords: Vec::new(),
+                compiled: CompiledKernel {
+                    wgsl: String::new(),
+                    entry: "CSMain".into(),
+                    workgroup_size: [8, 4, 2],
+                    blocks: Vec::new(),
+                    resources: Vec::new(),
+                    keywords: Vec::new(),
+                },
+            }],
+        };
+
+        let encoded = bundle.encode().expect("encode test bundle");
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_host_passes_{}.ushader",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &encoded).unwrap();
+
+        super::set_render_pipeline_tag("");
+        let (shaders, variants) =
+            super::install_precompiled_bundle_file(&tmp, "6000.0.71f1").unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(shaders, 1);
+        assert_eq!(variants, 0);
+
+        // Built-in pipeline ("") selects the second SubShader ("BuiltinForward" / "ForwardBase").
+        let builtin_json = super::handle_render_call("shader-passes", "Test/HostShaderPasses")
+            .expect("shader-passes must be handled on host")
+            .expect("shader-passes ok");
+        let builtin: serde_json::Value = serde_json::from_str(&builtin_json).unwrap();
+        assert_eq!(builtin["found"], true);
+        assert_eq!(builtin["passes"][0]["name"], "BuiltinForward");
+        assert_eq!(builtin["passes"][0]["tags"]["LightMode"], "ForwardBase");
+
+        // Control: switching RenderPipeline tag to "UniversalPipeline" selects "UrpForward".
+        super::set_render_pipeline_tag("UniversalPipeline");
+        let urp_json = super::handle_render_call("shader-passes", "Test/HostShaderPasses")
+            .expect("shader-passes must be handled on host")
+            .expect("shader-passes ok");
+        let urp: serde_json::Value = serde_json::from_str(&urp_json).unwrap();
+        assert_eq!(urp["found"], true);
+        assert_eq!(urp["passes"][0]["name"], "URPForward");
+        assert_eq!(urp["passes"][0]["tags"]["LightMode"], "UniversalForward");
+
+        // Control: resetting pipeline tag returns to "BuiltinForward".
+        super::set_render_pipeline_tag("");
+        let back_json = super::handle_render_call("shader-passes", "Test/HostShaderPasses")
+            .unwrap()
+            .unwrap();
+        let back: serde_json::Value = serde_json::from_str(&back_json).unwrap();
+        assert_eq!(back["passes"][0]["name"], "BuiltinForward");
+        assert_eq!(back["passes"][0]["tags"]["LightMode"], "ForwardBase");
+
+        // Unknown shader reports found=false cleanly without touching GpuBackend.
+        let missing_json = super::handle_render_call("shader-passes", "Test/DoesNotExist")
+            .unwrap()
+            .unwrap();
+        let missing: serde_json::Value = serde_json::from_str(&missing_json).unwrap();
+        assert_eq!(missing["found"], false);
+
+        // compute-kernel-threads answers directly from PrecompiledShaderIndex without GpuBackend.
+        let kt_json = super::handle_render_call(
+            "compute-kernel-threads",
+            r#"{"file":"Assets/Test.compute","kernel":"CSMain","keywords":[]}"#,
+        )
+        .expect("compute-kernel-threads must be handled on host")
+        .expect("compute-kernel-threads ok");
+        let kt: serde_json::Value = serde_json::from_str(&kt_json).unwrap();
+        assert_eq!(kt["x"], 8);
+        assert_eq!(kt["y"], 4);
+        assert_eq!(kt["z"], 2);
+
+        // Packed mobile raw compute path (<dir>/unbound/raw/<hash>.bin) resolves via sibling
+        // resources.json off the render thread as well.
+        let raw_root = std::env::temp_dir().join(format!(
+            "unbound_android_packed_compute_{}",
+            std::process::id()
+        ));
+        let unbound_dir = raw_root.join("unbound");
+        std::fs::create_dir_all(unbound_dir.join("raw")).unwrap();
+        std::fs::write(
+            unbound_dir.join("resources.json"),
+            r#"{"assets":{"guid1":{"path":"Assets/Test.compute","raw_path":"raw/deadbeef.bin"}}}"#,
+        )
+        .unwrap();
+        let raw_file = unbound_dir.join("raw/deadbeef.bin");
+        let packed_req = serde_json::json!({
+            "file": raw_file.to_string_lossy(),
+            "kernel": "CSMain",
+            "keywords": [],
+        })
+        .to_string();
+        let packed_json = super::handle_render_call("compute-kernel-threads", &packed_req)
+            .expect("packed raw compute-kernel-threads must be handled on host")
+            .expect("packed raw compute-kernel-threads ok");
+        let _ = std::fs::remove_dir_all(&raw_root);
+        let packed: serde_json::Value = serde_json::from_str(&packed_json).unwrap();
+        assert_eq!(packed["x"], 8);
+        assert_eq!(packed["y"], 4);
+        assert_eq!(packed["z"], 2);
     }
 }

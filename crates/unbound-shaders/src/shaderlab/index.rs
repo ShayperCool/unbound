@@ -38,7 +38,7 @@ pub struct ShaderIndex {
     /// re-index added, modified, or removed `.shader` files without restarting the process.
     roots: Vec<PathBuf>,
     /// In-memory stripped ShaderLab texts loaded from a precompiled mobile shader bundle.
-    in_memory: HashMap<PathBuf, String>,
+    in_memory: std::sync::Arc<HashMap<PathBuf, String>>,
 }
 
 /// The substitution warnings given so far: each once per process (a shader is loaded again for
@@ -148,10 +148,12 @@ impl ShaderIndex {
             rules,
             ..Default::default()
         };
+        let mut in_memory = HashMap::with_capacity(entries.len());
         for (name, path, source) in entries {
             index.files.entry(name).or_insert_with(|| path.clone());
-            index.in_memory.insert(path, source);
+            in_memory.insert(path, source);
         }
+        index.in_memory = std::sync::Arc::new(in_memory);
         tracing::debug!(
             "indexed {} in-memory precompiled shaders",
             index.files.len()
@@ -244,6 +246,23 @@ impl ShaderIndex {
         self.rules.is_some()
     }
 
+    /// Clones the scanned file index (`files`, `aliases`, `live`, `rules`) and shares the
+    /// immutable in-memory ShaderLab table without duplicating source strings.
+    pub fn clone_metadata(&self) -> ShaderIndex {
+        ShaderIndex {
+            files: self.files.clone(),
+            aliases: self.aliases.clone(),
+            parsed: HashMap::new(),
+            raw_parsed: std::sync::Mutex::new(HashMap::new()),
+            pipeline: self.pipeline.clone(),
+            live: self.live.clone(),
+            rules: self.rules,
+            is_unbound_dir: self.is_unbound_dir,
+            roots: self.roots.clone(),
+            in_memory: std::sync::Arc::clone(&self.in_memory),
+        }
+    }
+
     /// Clones the scanned file index (`files`, `aliases`, `live`, `rules`) and indexes additional
     /// lower-priority roots (`extra_roots`) without re-walking the original roots.
     pub fn clone_scanned_with_extra_roots(&self, extra_roots: &[PathBuf]) -> ShaderIndex {
@@ -259,7 +278,7 @@ impl ShaderIndex {
             rules: self.rules,
             is_unbound_dir: self.is_unbound_dir,
             roots,
-            in_memory: self.in_memory.clone(),
+            in_memory: std::sync::Arc::clone(&self.in_memory),
         };
         // Refresh live GeneratedShaders roots before scanning lower-priority extra roots so a
         // newly generated shader takes precedence over a same-named shader in extra_roots.

@@ -7,7 +7,6 @@ use super::types::{CONSTANT_OFFSET_SUFFIX, COUNTER_SUFFIX, KernelGpu, KernelKey,
 use super::wgsl::analyze_non_filtering_bindings;
 use crate::executor::UnityRenderer;
 use crate::protocol::{PropName, owned::PropertyValue};
-use rustc_hash::FxHashMap;
 use std::sync::Arc;
 #[cfg(feature = "runtime-shader-compile")]
 use unbound_shaders::compute::ComputeProgram;
@@ -380,98 +379,9 @@ pub(in crate::executor) fn build_kernel_gpu(
     }))
 }
 
-/// Extracts normalized bundle-relative compute shader lookup keys from an on-device path
-/// (such as a randomized iOS Simulator/device container path
-/// `<container>/<App>.app/Data/unbound/raw/<hash>.bin`), in lookup priority order.
-pub(crate) fn precompiled_compute_bundle_keys(file: &str) -> Vec<String> {
-    let slash = file.replace('\\', "/");
-    let lower = slash.to_ascii_lowercase();
-    let mut keys = Vec::new();
-    let mut push = |candidate: String| {
-        let c = candidate.trim_start_matches('/').to_string();
-        if !c.is_empty() && !keys.iter().any(|k| k == &c) {
-            keys.push(c);
-        }
-    };
-
-    if let Some(idx) = lower.rfind("/data/unbound/") {
-        let after_data = &lower[idx + "/data/".len()..];
-        let after_unbound = &lower[idx + "/data/unbound/".len()..];
-        push(after_unbound.to_string());
-        push(after_data.to_string());
-        push(lower[idx + 1..].to_string());
-    } else if let Some(idx) = lower.rfind("/unbound/") {
-        let after_unbound = &lower[idx + "/unbound/".len()..];
-        push(after_unbound.to_string());
-        push(lower[idx + 1..].to_string());
-    }
-    if let Some(idx) = lower.rfind("/raw/") {
-        push(lower[idx + 1..].to_string());
-    }
-    keys
-}
-
-struct CachedResourcesJsonMap {
-    path: std::path::PathBuf,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    by_raw_path: FxHashMap<String, String>,
-}
-
-fn resolve_packed_raw_compute_unity_path(file: &str) -> Option<String> {
-    let slash = file.replace('\\', "/");
-    let lower = slash.to_ascii_lowercase();
-    let marker = "/unbound/raw/";
-    let idx = lower.rfind(marker)?;
-    let unbound_dir = std::path::Path::new(&slash[..idx + "/unbound".len()]);
-    let raw_rel = &lower[idx + "/unbound/".len()..];
-    let res_path = unbound_dir.join("resources.json");
-    let meta = std::fs::metadata(&res_path).ok()?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
-
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedResourcesJsonMap>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.path == res_path
-            && cached.len == len
-            && cached.modified == modified
-        {
-            return cached.by_raw_path.get(raw_rel).cloned();
-        }
-    }
-
-    let text = std::fs::read_to_string(&res_path).ok()?;
-    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut by_raw_path = FxHashMap::default();
-    if let Some(assets) = root.get("assets").and_then(serde_json::Value::as_object) {
-        for entry in assets.values() {
-            if let (Some(raw_p), Some(unity_p)) = (
-                entry.get("raw_path").and_then(serde_json::Value::as_str),
-                entry.get("path").and_then(serde_json::Value::as_str),
-            ) && !raw_p.is_empty()
-                && !unity_p.is_empty()
-            {
-                by_raw_path.insert(
-                    raw_p.replace('\\', "/").to_ascii_lowercase(),
-                    unity_p.to_string(),
-                );
-            }
-        }
-    }
-    let found = by_raw_path.get(raw_rel).cloned();
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedResourcesJsonMap {
-        path: res_path,
-        len,
-        modified,
-        by_raw_path,
-    });
-    found
-}
+pub(crate) use crate::ffi::{
+    precompiled_compute_bundle_keys, resolve_packed_raw_compute_unity_path,
+};
 
 /// Looks up a precompiled compute kernel in `bundle`, normalizing randomized iOS/mobile
 /// app-container paths (`<container>/Data/unbound/raw/<hash>.bin`) to bundle-relative keys
