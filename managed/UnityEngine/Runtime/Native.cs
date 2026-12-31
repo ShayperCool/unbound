@@ -1229,6 +1229,8 @@ namespace Unbound.Runtime
             fn(handle);
         }
 
+        internal static bool HasUpdateMaterial => s_Ready && s_Api.UpdateMaterial != null;
+
         internal static void UpdateMaterial(ulong handle, MaterialPacket* material)
         {
             var fn = s_Api.UpdateMaterial;

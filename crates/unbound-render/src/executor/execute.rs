@@ -730,6 +730,20 @@ impl UnityRenderer {
                             }
                         }
                     }
+                    &Command::UpdateMaterial(u) => {
+                        let mat = owned::Material {
+                            shader: u.shader.as_str().to_string(),
+                            render_queue: u.render_queue,
+                            keywords: batch
+                                .names(u.keywords)
+                                .iter()
+                                .map(|k| k.as_str().to_string())
+                                .collect(),
+                            properties: batch.properties(u.properties).to_vec(),
+                            index: Default::default(),
+                        };
+                        self.apply_update_material(u.handle, mat);
+                    }
                     &Command::PassTags(tags) => {
                         let tags = batch.names(tags);
                         if self.shader_state.pass_tags.as_slice() != tags {

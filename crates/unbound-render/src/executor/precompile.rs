@@ -661,6 +661,11 @@ impl UnityRenderer {
                         scan.graphics_stopped = true;
                     }
                 }
+                Command::UpdateMaterial(_) => {
+                    // A mid-batch material update may change shaders or keywords for later draws;
+                    // stop speculative precompilation so subsequent draws resolve with updated state.
+                    scan.graphics_stopped = true;
+                }
                 &Command::DotsDraw(dots) => {
                     let flip = dots.header[commands::DOTS_HEADER_FLAGS]
                         & commands::DOTS_FLAG_FLIP_WINDING

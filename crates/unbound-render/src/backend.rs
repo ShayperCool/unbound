@@ -16,7 +16,7 @@ use crate::executor::{
 use crate::materials::Resolver;
 use crate::protocol::{
     AsyncReadbackPoll, PropName, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
-    commands::{Command, CommandBatch},
+    commands::{self, Command, CommandBatch},
     owned,
 };
 use crate::shaderlab::ShaderIndex;
@@ -85,11 +85,17 @@ struct PendingState {
     globals: FxHashMap<PropName, owned::PropertyValue>,
     keywords: FxHashMap<PropName, bool>,
     shadow_sampling: FxHashMap<u64, (bool, Option<i32>)>,
+    materials: FxHashMap<u64, owned::Material>,
     buffers: FxHashMap<u64, PendingBuffer>,
 }
 
 impl PendingState {
-    fn fold_batch(&mut self, batch: &CommandBatch) {
+    fn fold_batch(
+        &mut self,
+        batch: &CommandBatch,
+        batch_seq: u64,
+        material_op_seq: &FxHashMap<u64, u64>,
+    ) {
         for cmd in batch.commands() {
             match cmd {
                 &Command::ColorSpace(space) => self.color_space = Some(space),
@@ -116,6 +122,29 @@ impl PendingState {
                     filter,
                 } => {
                     self.shadow_sampling.insert(texture, (compare, filter));
+                }
+                &Command::UpdateMaterial(u) => {
+                    // Never let an older folded command batch overwrite a newer
+                    // `Upload::UpdateMaterial` or resurrect a material released by a newer
+                    // `Upload::ReleaseMaterial` queued after this batch.
+                    if material_op_seq
+                        .get(&u.handle)
+                        .is_some_and(|&op_seq| op_seq > batch_seq)
+                    {
+                        continue;
+                    }
+                    let mat = owned::Material {
+                        shader: u.shader.as_str().to_string(),
+                        render_queue: u.render_queue,
+                        keywords: batch
+                            .names(u.keywords)
+                            .iter()
+                            .map(|k| k.as_str().to_string())
+                            .collect(),
+                        properties: batch.properties(u.properties).to_vec(),
+                        index: Default::default(),
+                    };
+                    self.materials.insert(u.handle, mat);
                 }
                 &Command::CreateBuffer {
                     handle,
@@ -235,6 +264,17 @@ impl PendingState {
                 compare,
                 filter,
             });
+        }
+        for (handle, mat) in self.materials.drain() {
+            let keywords = post.push_names(mat.keywords.iter().map(|k| PropName::intern(k)));
+            let properties = post.push_properties(mat.properties);
+            post.push(Command::UpdateMaterial(commands::UpdateMaterial {
+                handle,
+                shader: PropName::intern(&mat.shader),
+                render_queue: mat.render_queue,
+                keywords,
+                properties,
+            }));
         }
         (
             (!pre.is_empty()).then_some(pre),
@@ -840,7 +880,11 @@ struct Inner<R = UnityRenderer> {
     pending_orphan_releases: VecDeque<usize>,
     pending_textures: FxHashMap<u64, PendingTextureSlots>,
     pending_materials: FxHashMap<u64, usize>,
-    pending_command_batches: VecDeque<(usize, bool)>,
+    /// Monotonic sequence assigned to pending uploads/command batches so folding an older command
+    /// batch never overwrites a newer `Upload::UpdateMaterial` or resurrects a released material.
+    pending_seq: u64,
+    pending_material_op_seq: FxHashMap<u64, u64>,
+    pending_command_batches: VecDeque<(usize, bool, u64)>,
     pending_end_frames: usize,
     pending_state: PendingState,
     /// Latest `Command::RenderPipeline` tag submitted while [`BackendState::Pending`], indexed
@@ -866,6 +910,8 @@ impl<R> Default for Inner<R> {
             pending_orphan_releases: VecDeque::new(),
             pending_textures: FxHashMap::default(),
             pending_materials: FxHashMap::default(),
+            pending_seq: 0,
+            pending_material_op_seq: FxHashMap::default(),
             pending_command_batches: VecDeque::new(),
             pending_end_frames: 0,
             pending_state: PendingState::default(),
@@ -898,9 +944,13 @@ impl<R> Inner<R> {
         self.pending_orphan_releases.clear();
         self.pending_textures.clear();
         self.pending_materials.clear();
-        self.pending_command_batches.clear();
+        let mut old_batch_seqs: FxHashMap<usize, u64> = self
+            .pending_command_batches
+            .drain(..)
+            .map(|(old_idx, _, seq)| (old_idx, seq))
+            .collect();
         self.pending_end_frames = 0;
-        for item in old {
+        for (old_idx, item) in old.into_iter().enumerate() {
             if matches!(item, Pending::Tombstone) {
                 continue;
             }
@@ -941,7 +991,8 @@ impl<R> Inner<R> {
                     if has_end {
                         self.pending_end_frames += 1;
                     }
-                    self.pending_command_batches.push_back((idx, has_end));
+                    let seq = old_batch_seqs.remove(&old_idx).unwrap_or(0);
+                    self.pending_command_batches.push_back((idx, has_end, seq));
                 }
                 Pending::Warmup(_) | Pending::Tombstone => {}
             }
@@ -1148,6 +1199,10 @@ impl<R> Inner<R> {
                 self.pending_state.shadow_sampling.remove(&h);
             }
             Upload::UpdateMaterial(h, mat) => {
+                self.pending_seq += 1;
+                let seq = self.pending_seq;
+                self.pending_material_op_seq.insert(h, seq);
+                self.pending_state.materials.remove(&h);
                 if let Some(old) = self.pending_materials.remove(&h) {
                     self.tombstone(old);
                 }
@@ -1157,6 +1212,10 @@ impl<R> Inner<R> {
                 self.pending_materials.insert(h, idx);
             }
             Upload::ReleaseMaterial(h) => {
+                self.pending_seq += 1;
+                let seq = self.pending_seq;
+                self.pending_material_op_seq.insert(h, seq);
+                self.pending_state.materials.remove(&h);
                 if let Some(old) = self.pending_materials.remove(&h) {
                     self.tombstone(old);
                 }
@@ -1166,12 +1225,13 @@ impl<R> Inner<R> {
     }
 
     fn fold_oldest_pending_batch(&mut self) -> Option<bool> {
-        let (idx, has_end) = self.pending_command_batches.pop_front()?;
+        let (idx, has_end, batch_seq) = self.pending_command_batches.pop_front()?;
         if let Pending::Commands(batch) =
             std::mem::replace(&mut self.pending[idx], Pending::Tombstone)
         {
             self.pending_tombstones += 1;
-            self.pending_state.fold_batch(&batch);
+            self.pending_state
+                .fold_batch(&batch, batch_seq, &self.pending_material_op_seq);
         }
         if has_end {
             self.pending_end_frames = self.pending_end_frames.saturating_sub(1);
@@ -1191,9 +1251,12 @@ impl<R> Inner<R> {
                 _ => {}
             }
         }
+        self.pending_seq += 1;
+        let seq = self.pending_seq;
         let idx = self.pending.len();
         self.pending.push(Pending::Commands(commands));
-        self.pending_command_batches.push_back((idx, has_end_frame));
+        self.pending_command_batches
+            .push_back((idx, has_end_frame, seq));
         if has_end_frame {
             self.pending_end_frames += 1;
         }
@@ -1237,6 +1300,8 @@ impl<R> Inner<R> {
         self.pending_orphan_releases.clear();
         self.pending_textures.clear();
         self.pending_materials.clear();
+        self.pending_seq = 0;
+        self.pending_material_op_seq.clear();
         self.pending_command_batches.clear();
         self.pending_end_frames = 0;
         self.pending_pipeline_tag.clear();
@@ -3471,7 +3536,7 @@ SubShader {
             offset: 0,
             data: c,
         });
-        state.fold_batch(&b);
+        state.fold_batch(&b, 0, &FxHashMap::default());
         let (pre, _post) = state.take_replay_batches();
         let pre = pre.expect("folded buffer batch");
         let mut mem = [0u8; 16];
@@ -3611,6 +3676,102 @@ SubShader {
         assert!(
             pos("upload_tex:1") < pos("color_space:1"),
             "superseded UploadTexture(1) must replay BEFORE retained Frame 1 commands: {events:?}"
+        );
+    }
+
+    #[test]
+    fn pending_fold_does_not_clobber_newer_material_upload_or_resurrect_release() {
+        struct MatRecorder(Arc<Mutex<Vec<(u64, String)>>>);
+        impl Rendering for MatRecorder {
+            fn apply(&mut self, upload: Upload) {
+                match upload {
+                    Upload::UpdateMaterial(h, m) => {
+                        self.0.lock().unwrap().push((h, m.shader));
+                    }
+                    Upload::ReleaseMaterial(h) => {
+                        self.0.lock().unwrap().push((h, "RELEASED".into()));
+                    }
+                    _ => {}
+                }
+            }
+            fn execute(&mut self, commands: CommandBatch) {
+                let mut log = self.0.lock().unwrap();
+                for cmd in commands.commands() {
+                    if let Command::UpdateMaterial(u) = cmd {
+                        log.push((u.handle, u.shader.as_str().to_string()));
+                    }
+                }
+            }
+            fn shader_warmup(&mut self, _request: ShaderWarmupRequest) -> Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        let backend: Backend<MatRecorder> = Backend::default();
+
+        // Frame 0 submits inline Command::UpdateMaterial for mat 10 (blue) and mat 20 (old).
+        let mut frame0 = CommandBatch::default();
+        let kw = frame0.push_names([]);
+        let props = frame0.push_properties([]);
+        frame0.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 10,
+            shader: PropName::intern("Shader/StaleBlue"),
+            render_queue: 2000,
+            keywords: kw,
+            properties: props,
+        }));
+        frame0.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 20,
+            shader: PropName::intern("Shader/WillRelease"),
+            render_queue: 2000,
+            keywords: kw,
+            properties: props,
+        }));
+        frame0.push(Command::EndFrame);
+        backend.submit(frame0);
+
+        // Before Frame 0 folds: mat 10 is updated via Upload::UpdateMaterial (green) and mat 20
+        // is released via Upload::ReleaseMaterial.
+        backend.upload(Upload::UpdateMaterial(
+            10,
+            owned::Material {
+                shader: "Shader/NewerGreen".into(),
+                render_queue: 2000,
+                keywords: Vec::new(),
+                properties: Vec::new(),
+                index: Default::default(),
+            },
+        ));
+        backend.upload(Upload::ReleaseMaterial(20));
+
+        // Frame 1 triggers folding of Frame 0.
+        let mut frame1 = CommandBatch::default();
+        frame1.push(Command::EndFrame);
+        backend.submit(frame1);
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        backend.install(MatRecorder(Arc::clone(&log)));
+        backend.flush();
+        let events = log.lock().unwrap().clone();
+
+        let mat10: Vec<&str> = events
+            .iter()
+            .filter(|(h, _)| *h == 10)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert_eq!(
+            mat10,
+            vec!["Shader/NewerGreen"],
+            "folded Frame 0 Command::UpdateMaterial(10) must not clobber newer Upload::UpdateMaterial(10): {events:?}"
+        );
+        let mat20: Vec<&str> = events
+            .iter()
+            .filter(|(h, _)| *h == 20)
+            .map(|(_, s)| s.as_str())
+            .collect();
+        assert!(
+            mat20.is_empty(),
+            "folded Frame 0 Command::UpdateMaterial(20) must not resurrect released material 20: {events:?}"
         );
     }
 }

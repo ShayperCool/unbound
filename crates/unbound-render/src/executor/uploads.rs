@@ -3182,30 +3182,7 @@ impl UnityRenderer {
                 }
             }
             Upload::UpdateMaterial(handle, material) => {
-                for (prop_name, prop_val) in &material.properties {
-                    if matches!(prop_val, owned::PropertyValue::Buffer(_)) {
-                        self.ensure_cbuffer_range_names(*prop_name);
-                    }
-                }
-                let had_published = self
-                    .resources
-                    .materials
-                    .get(&handle)
-                    .is_some_and(|m| m.published_stream_mask.is_some());
-                if had_published && let Ok(mut masks) = self.resources.material_stream_masks.write()
-                {
-                    masks.remove(&handle);
-                }
-                if let Some(existing) = self.resources.materials.get_mut(&handle)
-                    && existing.resolved.material.shader == material.shader
-                {
-                    existing.update_same_shader(material);
-                } else {
-                    let resolved = self.shaders.resolver.resolve(&material);
-                    self.resources
-                        .materials
-                        .insert(handle, GpuMaterial::new(resolved));
-                }
+                self.apply_update_material(handle, material);
             }
             Upload::ReleaseMaterial(handle) => {
                 if let Some(prev) = self.resources.materials.remove(&handle)
@@ -3215,6 +3192,32 @@ impl UnityRenderer {
                     masks.remove(&handle);
                 }
             }
+        }
+    }
+
+    pub(super) fn apply_update_material(&mut self, handle: u64, material: owned::Material) {
+        for (prop_name, prop_val) in &material.properties {
+            if matches!(prop_val, owned::PropertyValue::Buffer(_)) {
+                self.ensure_cbuffer_range_names(*prop_name);
+            }
+        }
+        let had_published = self
+            .resources
+            .materials
+            .get(&handle)
+            .is_some_and(|m| m.published_stream_mask.is_some());
+        if had_published && let Ok(mut masks) = self.resources.material_stream_masks.write() {
+            masks.remove(&handle);
+        }
+        if let Some(existing) = self.resources.materials.get_mut(&handle)
+            && existing.resolved.material.shader == material.shader
+        {
+            existing.update_same_shader(material);
+        } else {
+            let resolved = self.shaders.resolver.resolve(&material);
+            self.resources
+                .materials
+                .insert(handle, GpuMaterial::new(resolved));
         }
     }
 

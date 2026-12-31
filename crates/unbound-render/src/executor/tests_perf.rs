@@ -2366,3 +2366,323 @@ fn hotpath_zero_alloc_struct_sizes_and_cleanup_regression() {
         "releasing textures must bump texture_group_epoch"
     );
 }
+
+#[test]
+fn inline_update_material_coalesces_ping_pong_blits_with_exact_pixels() {
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
+
+    let Some((mut renderer, _guard)) = test_renderer() else {
+        return;
+    };
+
+    const BLIT_SHADER: &str = r#"
+Shader "Test/InlineMaterialBlit" {
+    Properties {
+        _MainTex ("Main", 2D) = "white" {}
+        _Color ("Color", Color) = (1, 1, 1, 1)
+    }
+    SubShader {
+        Pass {
+            Cull Off
+            ZWrite Off
+            ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _MainTex;
+            SamplerState sampler_MainTex;
+            float4 _Color;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) {
+                v2f o;
+                o.pos = float4(v.vertex.xy * 2.0, 0.0, 1.0);
+                o.uv = v.uv;
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target {
+                return _MainTex.Sample(sampler_MainTex, i.uv) * _Color;
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let shader_dir =
+        std::env::temp_dir().join(format!("unbound-inline-update-mat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&shader_dir);
+    std::fs::create_dir_all(&shader_dir).expect("create shader dir");
+    std::fs::write(shader_dir.join("InlineMaterialBlit.shader"), BLIT_SHADER).unwrap();
+    let _dir_guard = DirGuard(shader_dir.clone());
+    renderer.shaders.compiled =
+        compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()));
+    renderer.shaders.resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[shader_dir]));
+
+    // Fullscreen quad [-0.5..0.5] -> NDC [-1..1].
+    let mut uv = std::array::from_fn(|_| Vec::new());
+    uv[0] = vec![
+        Vector4 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+        Vector4 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            w: 0.0,
+        },
+    ];
+    let mesh = owned::Mesh {
+        positions: vec![
+            Vector3 {
+                x: -0.5,
+                y: -0.5,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 0.5,
+                y: -0.5,
+                z: 0.0,
+            },
+            Vector3 {
+                x: 0.5,
+                y: 0.5,
+                z: 0.0,
+            },
+            Vector3 {
+                x: -0.5,
+                y: 0.5,
+                z: 0.0,
+            },
+        ],
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        colors: Vec::new(),
+        uv,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            topology: 0,
+            base_vertex: 0,
+        }],
+    };
+    const MESH: u64 = 1;
+    const RT_A: u64 = 101;
+    const RT_B: u64 = 102;
+    const MAT: u64 = 50;
+    renderer.apply(Upload::UploadMesh(MESH, mesh));
+    for rt in [RT_A, RT_B] {
+        let mut tex = make_rgba_tex(4, 4, 0, 0, 0);
+        tex.data.clear();
+        tex.render_target = true;
+        tex.wrap_u = 1;
+        tex.wrap_v = 1;
+        tex.wrap_w = 1;
+        renderer.apply(Upload::UploadTexture(rt, tex));
+    }
+
+    // Initial material state: solid red.
+    renderer.apply(Upload::UpdateMaterial(
+        MAT,
+        owned::Material {
+            shader: "Test/InlineMaterialBlit".into(),
+            render_queue: 2000,
+            keywords: Vec::new(),
+            properties: vec![(
+                PropName::intern("_Color"),
+                owned::PropertyValue::Vector([1.0, 0.0, 0.0, 1.0]),
+            )],
+            index: Default::default(),
+        },
+    ));
+
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let make_draw = || {
+        Command::Draw(commands::Draw {
+            mesh: MESH,
+            submesh: 0,
+            material: MAT,
+            pass: 0,
+            model: identity,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            raw_winding: false,
+            flip_winding: false,
+            properties: commands::ArenaRange::EMPTY,
+        })
+    };
+
+    // Single CommandBatch: draw red to RT_A, update MAT inline to blue, draw blue to RT_B.
+    let mut batch = CommandBatch::default();
+    batch.push(Command::BeginFrame {
+        screen_width: 4,
+        screen_height: 4,
+        color_space: 1,
+        fixed_game_view: false,
+    });
+    batch.push(Command::SetTarget {
+        color: RT_A,
+        depth: commands::NO_TEXTURE,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0.0, 0.0, 4.0, 4.0]));
+    batch.push(Command::Clear {
+        flags: commands::clear::COLOR,
+        color: [0.0; 4],
+        depth: 1.0,
+        stencil: 0,
+    });
+    batch.push(make_draw());
+
+    // Inline material mutation to blue without splitting the batch.
+    let blue_props = batch.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([0.0, 0.0, 1.0, 1.0]),
+    )]);
+    batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+        handle: MAT,
+        shader: PropName::intern("Test/InlineMaterialBlit"),
+        render_queue: 2000,
+        keywords: commands::ArenaRange::EMPTY,
+        properties: blue_props,
+    }));
+
+    batch.push(Command::SetTarget {
+        color: RT_B,
+        depth: commands::NO_TEXTURE,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0.0, 0.0, 4.0, 4.0]));
+    batch.push(Command::Clear {
+        flags: commands::clear::COLOR,
+        color: [0.0; 4],
+        depth: 1.0,
+        stencil: 0,
+    });
+    batch.push(make_draw());
+    batch.push(Command::EndFrame);
+
+    renderer.execute(batch);
+
+    let px_a = renderer
+        .read_pixels(RT_A, [0, 0, 4, 4], false)
+        .expect("read RT_A");
+    let px_b = renderer
+        .read_pixels(RT_B, [0, 0, 4, 4], false)
+        .expect("read RT_B");
+    assert_eq!(
+        &px_a[0..4],
+        &[255, 0, 0, 255],
+        "RT_A must keep pre-update red"
+    );
+    assert_eq!(
+        &px_b[0..4],
+        &[0, 0, 255, 255],
+        "RT_B must observe post-update blue"
+    );
+
+    // Control: ping-pong texture sample in a single batch (write green into RT_B, inline-update
+    // MAT to sample RT_B, blit into RT_A).
+    let mut ping = CommandBatch::default();
+    ping.push(Command::BeginFrame {
+        screen_width: 4,
+        screen_height: 4,
+        color_space: 1,
+        fixed_game_view: false,
+    });
+    let green_props = ping.push_properties([(
+        PropName::intern("_Color"),
+        owned::PropertyValue::Vector([0.0, 1.0, 0.0, 1.0]),
+    )]);
+    ping.push(Command::UpdateMaterial(commands::UpdateMaterial {
+        handle: MAT,
+        shader: PropName::intern("Test/InlineMaterialBlit"),
+        render_queue: 2000,
+        keywords: commands::ArenaRange::EMPTY,
+        properties: green_props,
+    }));
+    ping.push(Command::SetTarget {
+        color: RT_B,
+        depth: commands::NO_TEXTURE,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    ping.push(Command::Viewport([0.0, 0.0, 4.0, 4.0]));
+    ping.push(make_draw());
+
+    let sample_b_props = ping.push_properties([
+        (
+            PropName::intern("_MainTex"),
+            owned::PropertyValue::Texture {
+                handle: RT_B,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ),
+        (
+            PropName::intern("_Color"),
+            owned::PropertyValue::Vector([1.0, 1.0, 1.0, 1.0]),
+        ),
+    ]);
+    ping.push(Command::UpdateMaterial(commands::UpdateMaterial {
+        handle: MAT,
+        shader: PropName::intern("Test/InlineMaterialBlit"),
+        render_queue: 2000,
+        keywords: commands::ArenaRange::EMPTY,
+        properties: sample_b_props,
+    }));
+    ping.push(Command::SetTarget {
+        color: RT_A,
+        depth: commands::NO_TEXTURE,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    ping.push(Command::Viewport([0.0, 0.0, 4.0, 4.0]));
+    ping.push(make_draw());
+    ping.push(Command::EndFrame);
+
+    renderer.execute(ping);
+    let px_a2 = renderer
+        .read_pixels(RT_A, [0, 0, 4, 4], false)
+        .expect("read RT_A after ping-pong");
+    assert_eq!(
+        &px_a2[0..4],
+        &[0, 255, 0, 255],
+        "RT_A must sample green written to RT_B earlier in the same batch"
+    );
+
+    renderer.apply(Upload::ReleaseMaterial(MAT));
+    renderer.apply(Upload::ReleaseMesh(MESH));
+    renderer.apply(Upload::ReleaseTexture(RT_A));
+    renderer.apply(Upload::ReleaseTexture(RT_B));
+}

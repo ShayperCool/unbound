@@ -142,6 +142,17 @@ pub struct Draw {
     pub properties: ArenaRange,
 }
 
+/// An inline material update executed in strict stream order between draws without forcing a
+/// command-stream flush or splitting the active GPU command encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateMaterial {
+    pub handle: u64,
+    pub shader: PropName,
+    pub render_queue: i32,
+    pub keywords: ArenaRange,
+    pub properties: ArenaRange,
+}
+
 /// Mesh-owned GPU streams and the layout used to translate them for drawing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshBuffers {
@@ -588,6 +599,8 @@ pub enum Command {
         child_color: [f32; 4],
         thickness: f32,
     },
+    /// Updates a GPU material in strict stream order without splitting the active command batch.
+    UpdateMaterial(UpdateMaterial),
     /// A native plugin's rendering callback (NativeApi 41): it runs when the work before it is
     /// done, with the current target bound for the plugin, before the work after it.
     Plugin(PluginCall),
@@ -881,6 +894,13 @@ impl PartialEq for CommandBatch {
                         data: d2,
                     },
                 ) => h1 == h2 && o1 == o2 && self.bytes(*d1) == other.bytes(*d2),
+                (Command::UpdateMaterial(u1), Command::UpdateMaterial(u2)) => {
+                    u1.handle == u2.handle
+                        && u1.shader == u2.shader
+                        && u1.render_queue == u2.render_queue
+                        && self.names(u1.keywords) == other.names(u2.keywords)
+                        && self.properties(u1.properties) == other.properties(u2.properties)
+                }
                 (Command::Dispatch(d1), Command::Dispatch(d2)) => {
                     d1.file == d2.file
                         && d1.kernel == d2.kernel
@@ -1023,6 +1043,7 @@ mod op {
     pub const SELECTION_OUTLINE: u8 = 51;
     /// Multiple non-contiguous static-batched `(first_index, index_count)` ranges for the next `DRAW`.
     pub const DRAW_INDEX_RANGES: u8 = 52;
+    pub const UPDATE_MATERIAL: u8 = 53;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1972,6 +1993,38 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 child_color: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
                 thickness: r.f32()?,
             },
+            op::UPDATE_MATERIAL => {
+                let handle = r.u64()?;
+                let shader = r.interned_string()?;
+                let render_queue = r.i32()?;
+                let kw_count = r.u32()? as usize;
+                let kw_start = out.names.len() as u32;
+                let max_kw = (bytes.len() - r.at) / 4;
+                out.names.reserve(kw_count.min(max_kw));
+                for _ in 0..kw_count {
+                    out.names.push(r.interned_string()?);
+                }
+                let prop_count = r.u32()? as usize;
+                let prop_start = out.properties.len() as u32;
+                let max_props = (bytes.len() - r.at) / 5;
+                out.properties.reserve(prop_count.min(max_props));
+                for _ in 0..prop_count {
+                    out.properties.push(r.property(true)?);
+                }
+                Command::UpdateMaterial(UpdateMaterial {
+                    handle,
+                    shader,
+                    render_queue,
+                    keywords: ArenaRange {
+                        start: kw_start,
+                        len: kw_count as u32,
+                    },
+                    properties: ArenaRange {
+                        start: prop_start,
+                        len: prop_count as u32,
+                    },
+                })
+            }
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
         out.commands.push(command);
@@ -2599,6 +2652,25 @@ impl Writer {
                 self.floats(primary_color);
                 self.floats(child_color);
                 self.floats(&[*thickness]);
+            }
+            Command::UpdateMaterial(u) => {
+                let shader_id = self.intern(u.shader);
+                let keywords = batch.names(u.keywords);
+                let kw_ids: Vec<u32> = keywords.iter().map(|&k| self.intern(k)).collect();
+                let props = batch.properties(u.properties);
+                let prop_ids: Vec<u32> = props.iter().map(|(name, _)| self.intern(*name)).collect();
+                self.bytes.push(op::UPDATE_MATERIAL);
+                self.u64(u.handle);
+                self.u32(shader_id);
+                self.bytes.extend_from_slice(&u.render_queue.to_le_bytes());
+                self.u32(kw_ids.len() as u32);
+                for id in kw_ids {
+                    self.u32(id);
+                }
+                self.u32(props.len() as u32);
+                for (id, (_, value)) in prop_ids.into_iter().zip(props) {
+                    self.write_property_body(id, value);
+                }
             }
             Command::Draw(d) => {
                 let props = batch.properties(d.properties);
@@ -3716,6 +3788,64 @@ mod tests {
         let decoded = parse(&w.bytes).expect("selection outline decode");
         assert_eq!(decoded, CommandBatch::from(vec![cmd]));
         for end in 1..w.bytes.len() {
+            assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+        }
+    }
+
+    #[test]
+    fn update_material_command_round_trips_and_rejects_truncation() {
+        let mut batch = CommandBatch::default();
+        let keywords = batch.push_names([PropName::intern("KW_A"), PropName::intern("KW_B")]);
+        let properties = batch.push_properties([
+            (PropName::intern("_Float"), PropertyValue::Float(1.5)),
+            (
+                PropName::intern("_Color"),
+                PropertyValue::Vector([0.2, 0.4, 0.6, 1.0]),
+            ),
+            (
+                PropName::intern("_MainTex"),
+                PropertyValue::Texture {
+                    handle: 42,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ),
+            (PropName::intern("_Mode"), PropertyValue::Int(3)),
+            (PropName::intern("_Buf"), PropertyValue::Buffer(77)),
+            (
+                PropName::intern("_Arr"),
+                PropertyValue::Array {
+                    components: 2,
+                    data: vec![1.0, 2.0, 3.0, 4.0].into(),
+                },
+            ),
+        ]);
+        batch.push(Command::UpdateMaterial(UpdateMaterial {
+            handle: 99,
+            shader: PropName::intern("Unlit/Color"),
+            render_queue: 2000,
+            keywords,
+            properties,
+        }));
+        let mut w = Writer::default();
+        for name in [
+            "Unlit/Color",
+            "KW_A",
+            "KW_B",
+            "_Float",
+            "_Color",
+            "_MainTex",
+            "_Mode",
+            "_Buf",
+            "_Arr",
+        ] {
+            w.intern(PropName::intern(name));
+        }
+        let cmd_start = w.bytes.len();
+        w.write_batch(&batch);
+        assert_eq!(w.bytes[cmd_start], op::UPDATE_MATERIAL);
+        let decoded = parse(&w.bytes).expect("update_material decode");
+        assert_eq!(decoded, batch);
+        for end in (cmd_start + 1)..w.bytes.len() {
             assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
         }
     }

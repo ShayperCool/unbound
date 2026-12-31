@@ -107,9 +107,11 @@ namespace UnityEngine
             internal float[] Floats = new float[256];
             internal int FloatLength;
             internal MaterialPropertyPacket[] Props = new MaterialPropertyPacket[64];
+            internal int[] PropIds = new int[64];
             internal int[] NameOffsets = new int[64];
             internal int[] DataOffsets = new int[64];
             internal int PropCount;
+            internal bool SkipNames;
 
             internal static SyncScratch Rent() => s_Pool.Count > 0 ? s_Pool.Pop() : new SyncScratch();
 
@@ -118,6 +120,7 @@ namespace UnityEngine
                 s.ByteLength = 0;
                 s.FloatLength = 0;
                 s.PropCount = 0;
+                s.SkipNames = false;
                 s_Pool.Push(s);
             }
 
@@ -142,6 +145,7 @@ namespace UnityEngine
                 if (PropCount < Props.Length) return;
                 int next = Props.Length * 2;
                 Array.Resize(ref Props, next);
+                Array.Resize(ref PropIds, next);
                 Array.Resize(ref NameOffsets, next);
                 Array.Resize(ref DataOffsets, next);
             }
@@ -291,9 +295,12 @@ namespace UnityEngine
 
             internal void AddProp(int id, int kind, Vector4 value, ulong texture, Vector4 st, int dataOffset = -1, int dataLength = 0, int components = 0)
             {
-                var (nameOffset, nameLen) = WritePropertyName(id);
+                int nameOffset = 0, nameLen = 0;
+                if (!SkipNames)
+                    (nameOffset, nameLen) = WritePropertyName(id);
                 EnsureProps();
                 int idx = PropCount++;
+                PropIds[idx] = id;
                 NameOffsets[idx] = nameOffset;
                 DataOffsets[idx] = dataOffset;
                 Props[idx] = new MaterialPropertyPacket
@@ -395,31 +402,43 @@ namespace UnityEngine
             var scratch = SyncScratch.Rent();
             try
             {
-                var (shaderOffset, shaderLen) = scratch.WriteUtf8(m_SentShader);
-                var (kwOffset, kwLen) = scratch.WriteKeywords(m_Keywords);
-                FillSyncScratch(scratch, linear, bindings);
-                int count = scratch.PropCount;
-                fixed (byte* b = scratch.Bytes)
-                fixed (float* f = scratch.Floats)
-                fixed (MaterialPropertyPacket* p = scratch.Props)
+                bool inlineInStream = Native.HasUpdateMaterial && GfxStream.NeedsMaterialFlush(m_Handle);
+                if (inlineInStream)
                 {
-                    for (int i = 0; i < count; i++)
+                    scratch.SkipNames = true;
+                    FillSyncScratch(scratch, linear, bindings);
+                    GfxStream.InlineUpdateMaterial(
+                        m_Handle, m_SentShader, renderQueue, m_Keywords,
+                        scratch.Props, scratch.PropIds, scratch.DataOffsets, scratch.Floats, scratch.PropCount);
+                }
+                else
+                {
+                    var (shaderOffset, shaderLen) = scratch.WriteUtf8(m_SentShader);
+                    var (kwOffset, kwLen) = scratch.WriteKeywords(m_Keywords);
+                    FillSyncScratch(scratch, linear, bindings);
+                    int count = scratch.PropCount;
+                    fixed (byte* b = scratch.Bytes)
+                    fixed (float* f = scratch.Floats)
+                    fixed (MaterialPropertyPacket* p = scratch.Props)
                     {
-                        p[i].Name = b + scratch.NameOffsets[i];
-                        int dOff = scratch.DataOffsets[i];
-                        p[i].Data = dOff >= 0 ? f + dOff : null;
+                        for (int i = 0; i < count; i++)
+                        {
+                            p[i].Name = b + scratch.NameOffsets[i];
+                            int dOff = scratch.DataOffsets[i];
+                            p[i].Data = dOff >= 0 ? f + dOff : null;
+                        }
+                        var packet = new MaterialPacket
+                        {
+                            ShaderName = b + shaderOffset,
+                            ShaderNameLength = shaderLen,
+                            RenderQueue = renderQueue,
+                            Keywords = b + kwOffset,
+                            KeywordsLength = kwLen,
+                            PropertyCount = count,
+                            Properties = count > 0 ? p : null,
+                        };
+                        Native.UpdateMaterial(m_Handle, &packet);
                     }
-                    var packet = new MaterialPacket
-                    {
-                        ShaderName = b + shaderOffset,
-                        ShaderNameLength = shaderLen,
-                        RenderQueue = renderQueue,
-                        Keywords = b + kwOffset,
-                        KeywordsLength = kwLen,
-                        PropertyCount = count,
-                        Properties = count > 0 ? p : null,
-                    };
-                    Native.UpdateMaterial(m_Handle, &packet);
                 }
             }
             finally

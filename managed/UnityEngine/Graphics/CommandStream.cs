@@ -65,7 +65,9 @@ namespace Unbound.Runtime
             // Publishes a Texture2D or RenderTexture handle into the Editor preview GPU slot.
             PublishEditorPreviewOp = 50,
             // Composites a crisp screen-space selection silhouette outline from a mask onto a target.
-            SelectionOutlineOp = 51;
+            SelectionOutlineOp = 51,
+            // Updates a GPU material inline in strict stream order without flushing buffered draws.
+            UpdateMaterialOp = 53;
 
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
@@ -424,12 +426,125 @@ namespace Unbound.Runtime
             TrackTexture(s_State.Depth);
         }
 
+        /// <summary>Whether buffered commands could observe a change to material
+        /// <paramref name="handle"/> (a pending draw using it or a pending pipeline tag switch).</summary>
+        internal static bool NeedsMaterialFlush(ulong handle) =>
+            s_Length > 0 && (s_PendingPipelineChange || s_PendingMaterials.Contains(handle));
+
         /// <summary>Flushes buffered commands only when they could observe a change to material
         /// <paramref name="handle"/> (a pending draw using it or a pending pipeline tag switch).</summary>
         internal static void FlushForMaterial(ulong handle)
         {
-            if (s_Length > 0 && (s_PendingPipelineChange || s_PendingMaterials.Contains(handle)))
+            if (NeedsMaterialFlush(handle))
                 Flush();
+        }
+
+        static readonly List<uint> s_InlineMatKeywordIds = new List<uint>(8);
+        static uint[] s_InlineMatPropNameIds = new uint[64];
+
+        /// <summary>Encodes an inline material update (<see cref="UpdateMaterialOp"/>) directly into
+        /// the pending command stream so mid-frame material mutations (for example ping-pong blits)
+        /// preserve exact command ordering without forcing a stream flush or extra GPU submit.</summary>
+        internal static void InlineUpdateMaterial(
+            ulong handle,
+            string shaderName,
+            int renderQueue,
+            HashSet<string> keywords,
+            MaterialPropertyPacket[] props,
+            int[] propIds,
+            int[] dataOffsets,
+            float[] floats,
+            int propCount)
+        {
+            // Intern all strings BEFORE writing UpdateMaterialOp because Intern* emits DefineStringOp.
+            uint shaderId = InternString(shaderName ?? "");
+            s_InlineMatKeywordIds.Clear();
+            if (keywords != null && keywords.Count > 0)
+            {
+                foreach (var kw in keywords)
+                {
+                    if (!string.IsNullOrEmpty(kw))
+                        s_InlineMatKeywordIds.Add(InternString(kw));
+                }
+            }
+            if (propCount > s_InlineMatPropNameIds.Length)
+                s_InlineMatPropNameIds = new uint[Math.Max(propCount, s_InlineMatPropNameIds.Length * 2)];
+            for (int i = 0; i < propCount; i++)
+                s_InlineMatPropNameIds[i] = InternPropertyIdFast(propIds[i]);
+
+            int kwCount = s_InlineMatKeywordIds.Count;
+            U8(UpdateMaterialOp);
+            U64(handle);
+            U32(shaderId);
+            I32(renderQueue);
+            U32((uint)kwCount);
+            for (int i = 0; i < kwCount; i++)
+                U32(s_InlineMatKeywordIds[i]);
+            U32((uint)propCount);
+            for (int i = 0; i < propCount; i++)
+            {
+                ref readonly var p = ref props[i];
+                U32(s_InlineMatPropNameIds[i]);
+                switch (p.Kind)
+                {
+                    case 0: // Float
+                        U8(FloatKind);
+                        F32(p.Value.x);
+                        break;
+                    case 2: // Texture
+                        TrackTexture(p.Texture);
+                        U8(TextureKind);
+                        U64(p.Texture);
+                        F32(p.TextureST.x);
+                        F32(p.TextureST.y);
+                        F32(p.TextureST.z);
+                        F32(p.TextureST.w);
+                        break;
+                    case 3: // Int
+                        U8(IntKind);
+                        I32((int)p.Value.x);
+                        break;
+                    case 4: // Matrix
+                    {
+                        U8(MatrixKind);
+                        int off = dataOffsets[i];
+                        int avail = off >= 0 ? Math.Min(16, Math.Max(0, p.DataLength)) : 0;
+                        for (int k = 0; k < avail; k++) F32(floats[off + k]);
+                        for (int k = avail; k < 16; k++) F32(0f);
+                        break;
+                    }
+                    case 5: // Buffer
+                        U8(BufferKind);
+                        U64(p.Texture);
+                        break;
+                    case 6: // Array
+                    {
+                        U8(ArrayKind);
+                        uint components = (uint)Math.Max(1, p.Components);
+                        int off = dataOffsets[i];
+                        int len = off >= 0 ? Math.Max(0, p.DataLength) : 0;
+                        U32(components);
+                        U32((uint)len);
+                        if (len > 0)
+                        {
+                            int byteCount = len * 4;
+                            Reserve(byteCount);
+                            System.Runtime.InteropServices.MemoryMarshal.AsBytes(floats.AsSpan(off, len))
+                                .CopyTo(new Span<byte>(s_Buffer, s_Length, byteCount));
+                            s_Length += byteCount;
+                        }
+                        break;
+                    }
+                    default: // Vector (1 or fallback)
+                        U8(VectorKind);
+                        F32(p.Value.x);
+                        F32(p.Value.y);
+                        F32(p.Value.z);
+                        F32(p.Value.w);
+                        break;
+                }
+            }
+            s_PendingMaterials.Add(handle);
         }
 
         /// <summary>Flushes buffered commands only when they reference mesh <paramref name="handle"/>.</summary>
