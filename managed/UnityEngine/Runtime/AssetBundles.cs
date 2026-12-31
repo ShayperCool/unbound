@@ -1059,20 +1059,27 @@ namespace Unbound.Runtime
             s_AnyBundleOpened = true;
         }
 
-        static void MergeLoaded(Entry entry, LoadedFile built)
+        static bool HasVisualEffectDocument(List<YDocument> docs)
+        {
+            for (int i = 0; i < docs.Count; i++)
+                if (docs[i].TypeName == "VisualEffectAsset") return true;
+            return false;
+        }
+
+        static void MergeLoaded(Entry entry, LoadedFile built, bool hasVfx)
         {
             if (entry.Loaded == null)
             {
                 entry.Loaded = built;
             }
-            else
+            else if (!ReferenceEquals(entry.Loaded, built))
             {
                 foreach (var pair in built.Objects)
                     entry.Loaded.Objects[pair.Key] = pair.Value;
                 foreach (var pair in entry.Loaded.Objects)
                     built.Objects.TryAdd(pair.Key, pair.Value);
             }
-            NameBuiltGraphs(entry);
+            if (hasVfx) NameBuiltGraphs(entry);
         }
 
         /// <summary>Selectively decodes and builds the transitive local PPtr closure reachable from
@@ -1134,13 +1141,19 @@ namespace Unbound.Runtime
             }
             if (docs.Count > 0)
             {
-                // ObjectGraphBuilder attaches components and constructs Transform hierarchies before
-                // MergeLoaded merges entry.Loaded.Objects into file.Objects. Require strict
-                // self-containment within this closure for every GameObject's local components,
-                // every Component's owner GameObject, and every Transform/RectTransform's local
-                // parent and children; otherwise fall back to full-file loading.
+                // ObjectGraphBuilder attaches components within this batch's GameObject set and
+                // builds Transform hierarchies against targetFile (entry.Loaded + newly built docs).
+                // Require self-containment within this batch for GameObject <-> Component ownership,
+                // while allowing Transform parent/child links to resolve against already-loaded
+                // objects in entry.Loaded.Objects without triggering a full-bundle fallback.
+                var existingObjs = entry.Loaded?.Objects;
                 var presentIds = new HashSet<long>(docs.Count);
-                for (int i = 0; i < docs.Count; i++) presentIds.Add(docs[i].FileId);
+                bool hasVfx = false;
+                for (int i = 0; i < docs.Count; i++)
+                {
+                    presentIds.Add(docs[i].FileId);
+                    if (docs[i].TypeName == "VisualEffectAsset") hasVfx = true;
+                }
                 for (int i = 0; i < docs.Count; i++)
                 {
                     var doc = docs[i];
@@ -1161,15 +1174,20 @@ namespace Unbound.Runtime
                     if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
                     {
                         var father = ObjectGraphBuilder.ParentOf(doc.Body);
-                        if (!father.IsNull && father.IsLocal && !presentIds.Contains(father.FileId)) return false;
+                        if (!father.IsNull && father.IsLocal
+                            && !presentIds.Contains(father.FileId)
+                            && (existingObjs == null || !existingObjs.ContainsKey(father.FileId)))
+                            return false;
                         foreach (var childRef in ObjectGraphBuilder.ChildReferences(doc.Body))
                         {
-                            if (!childRef.IsNull && childRef.IsLocal && !presentIds.Contains(childRef.FileId))
+                            if (!childRef.IsNull && childRef.IsLocal
+                                && !presentIds.Contains(childRef.FileId)
+                                && (existingObjs == null || !existingObjs.ContainsKey(childRef.FileId)))
                                 return false;
                         }
                     }
                 }
-                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
             }
             // Remember requested IDs that do not produce UnityEngine.Object instances (such as
             // MonoScript 115, AssetBundle 142, or missing scripts) so repeated lookups do not
@@ -1200,7 +1218,8 @@ namespace Unbound.Runtime
             {
                 // Named as soon as the file's objects exist, before any of them is read or a
                 // script's callback can run an effect.
-                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+                bool hasVfx = HasVisualEffectDocument(docs);
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
             }
             entry.UnloadedIds = null;
             s_Documents.Remove((entry.Bundle, entry.File));
@@ -1259,7 +1278,10 @@ namespace Unbound.Runtime
                         docs.Add(allDocs[i]);
             }
             if (docs.Count > 0)
-                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            {
+                bool hasVfx = HasVisualEffectDocument(docs);
+                ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f, hasVfx), targetFile: entry.Loaded);
+            }
             for (int i = 0; i < toReload.Count; i++)
                 entry.UnloadedIds.Remove(toReload[i]);
             if (entry.UnloadedIds.Count == 0)

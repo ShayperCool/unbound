@@ -241,20 +241,21 @@ impl<'a> SerializedFile<'a> {
         if nodes.is_empty() {
             bail!("the file has no type tree for object {path_id}");
         }
-        let type_children = children_table(nodes);
-        let ref_children: Vec<Vec<Vec<usize>>> = self
+        let type_plan = build_plan(nodes);
+        let ref_plans: Vec<Vec<NodePlan>> = self
             .ref_types
             .iter()
-            .map(|r| children_table(&r.nodes))
+            .map(|r| build_plan(&r.nodes))
             .collect();
-        self.read_with_tables(o, &type_children, &ref_children)
+        self.read_with_plan(o, &type_plan, &ref_plans, None)
     }
 
-    fn read_with_tables(
+    fn read_with_plan(
         &self,
         o: ObjectInfo,
-        type_children: &[Vec<usize>],
-        ref_children: &[Vec<Vec<usize>>],
+        type_plan: &[NodePlan],
+        ref_plans: &[Vec<NodePlan>],
+        pptr: Option<(&[String], Option<&mut Vec<i64>>)>,
     ) -> Result<Value> {
         let nodes = &self
             .types
@@ -274,14 +275,12 @@ impl<'a> SerializedFile<'a> {
             .get(o.offset..o.offset + o.size)
             .context("the object lies outside the file")?;
         let mut r = Reader::new(slice);
-        read_node(
-            nodes,
-            type_children,
-            0,
-            &mut r,
-            &self.ref_types,
-            ref_children,
-        )
+        let mut ctx = DecodeCtx {
+            refs: &self.ref_types,
+            ref_plans,
+            pptr,
+        };
+        read_node(nodes, type_plan, 0, &mut r, &mut ctx)
     }
 }
 
@@ -406,12 +405,51 @@ fn parse_type(
 
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0f) as usize]);
+    let mut out = vec![0u8; bytes.len() * 2];
+    for (&b, dst) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        dst[0] = HEX[(b >> 4) as usize];
+        dst[1] = HEX[(b & 0x0f) as usize];
     }
-    String::from_utf8(out).expect("hex digits are valid UTF-8")
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+#[inline]
+fn fmt_u64(mut n: u64) -> String {
+    if n == 0 {
+        return "0".to_owned();
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n != 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits.
+    unsafe { String::from_utf8_unchecked(buf[i..].to_vec()) }
+}
+
+#[inline]
+fn fmt_i64(n: i64) -> String {
+    if n == 0 {
+        return "0".to_owned();
+    }
+    if n > 0 {
+        return fmt_u64(n as u64);
+    }
+    let mut mag = n.unsigned_abs();
+    let mut buf = [0u8; 21];
+    let mut i = buf.len();
+    while mag != 0 {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    i -= 1;
+    buf[i] = b'-';
+    // SAFETY: `buf[i..]` contains only '-' and ASCII digits.
+    unsafe { String::from_utf8_unchecked(buf[i..].to_vec()) }
 }
 
 /// Precomputes direct child indices for every node in a type tree in O(n) time.
@@ -432,35 +470,201 @@ fn children_table(nodes: &[TypeNode]) -> Vec<Vec<usize>> {
     table
 }
 
+#[derive(Copy, Clone, Debug)]
+enum LeafKind {
+    Bool,
+    U8,
+    I8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    I64,
+    U64,
+    F64,
+}
+
+impl LeafKind {
+    fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "bool" => Some(Self::Bool),
+            "UInt8" | "char" => Some(Self::U8),
+            "SInt8" => Some(Self::I8),
+            "SInt16" | "short" => Some(Self::I16),
+            "UInt16" | "unsigned short" => Some(Self::U16),
+            "SInt32" | "int" | "Type*" => Some(Self::I32),
+            "UInt32" | "unsigned int" => Some(Self::U32),
+            "float" => Some(Self::F32),
+            "SInt64" | "long long" => Some(Self::I64),
+            "UInt64" | "unsigned long long" | "FileSize" => Some(Self::U64),
+            "double" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    fn is_int(self) -> bool {
+        matches!(
+            self,
+            Self::U8
+                | Self::I8
+                | Self::I16
+                | Self::U16
+                | Self::I32
+                | Self::U32
+                | Self::I64
+                | Self::U64
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+enum NodeKind {
+    TypelessData,
+    Leaf(LeafKind),
+    UnknownLeaf,
+    ByteArray {
+        is_string: bool,
+        array_align: bool,
+    },
+    Array {
+        element: usize,
+        array_align: bool,
+    },
+    /// Invalid type tree (`Array` node without an element child); surfaces the exact same error.
+    ArrayMissingElement,
+    /// Pre-classified `{m_FileID, m_PathID}` PPtr struct decoded in a single pass.
+    PPtr {
+        file_kind: LeafKind,
+        file_align: bool,
+        path_kind: LeafKind,
+        path_align: bool,
+    },
+    Struct {
+        /// `(child_index, is_referenced_data)`
+        fields: Vec<(usize, bool)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct NodePlan {
+    kind: NodeKind,
+    align: bool,
+}
+
+fn build_plan(nodes: &[TypeNode]) -> Vec<NodePlan> {
+    let kids_table = children_table(nodes);
+    let mut plans = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let kids = &kids_table[i];
+        let kind = if node.type_name == "TypelessData" {
+            NodeKind::TypelessData
+        } else if kids.is_empty() {
+            match LeafKind::from_type_name(&node.type_name) {
+                Some(lk) => NodeKind::Leaf(lk),
+                None => NodeKind::UnknownLeaf,
+            }
+        } else if nodes[kids[0]].type_name == "Array" {
+            let array = kids[0];
+            let array_align = nodes[array].meta_flag & ALIGN != 0;
+            if let Some(&element) = kids_table[array].get(1) {
+                let element_type = nodes[element].type_name.as_str();
+                if kids_table[element].is_empty()
+                    && matches!(element_type, "char" | "UInt8" | "SInt8")
+                {
+                    NodeKind::ByteArray {
+                        is_string: node.type_name == "string",
+                        array_align,
+                    }
+                } else {
+                    NodeKind::Array {
+                        element,
+                        array_align,
+                    }
+                }
+            } else {
+                NodeKind::ArrayMissingElement
+            }
+        } else if i > 0
+            && kids.len() == 2
+            && nodes[kids[0]].name == "m_FileID"
+            && nodes[kids[1]].name == "m_PathID"
+            && kids_table[kids[0]].is_empty()
+            && kids_table[kids[1]].is_empty()
+            && let (Some(file_kind), Some(path_kind)) = (
+                LeafKind::from_type_name(&nodes[kids[0]].type_name),
+                LeafKind::from_type_name(&nodes[kids[1]].type_name),
+            )
+            && file_kind.is_int()
+            && path_kind.is_int()
+        {
+            NodeKind::PPtr {
+                file_kind,
+                file_align: nodes[kids[0]].meta_flag & ALIGN != 0,
+                path_kind,
+                path_align: nodes[kids[1]].meta_flag & ALIGN != 0,
+            }
+        } else {
+            let fields = kids
+                .iter()
+                .map(|&k| (k, nodes[k].type_name == REFERENCED_DATA))
+                .collect();
+            NodeKind::Struct { fields }
+        };
+        plans.push(NodePlan {
+            kind,
+            align: node.meta_flag & ALIGN != 0,
+        });
+    }
+    plans
+}
+
+struct DecodeCtx<'a, 'b> {
+    refs: &'a [RefType],
+    ref_plans: &'a [Vec<NodePlan>],
+    /// When `Some`, rewrites PPtrs directly into `{fileID[, guid, type]}` using precomputed
+    /// external GUID strings and optionally appends nonzero local `fileID`s for closure BFS.
+    pptr: Option<(&'a [String], Option<&'b mut Vec<i64>>)>,
+}
+
+#[inline]
+fn read_leaf_i64(kind: LeafKind, r: &mut Reader) -> Result<i64> {
+    Ok(match kind {
+        LeafKind::I32 => r.i32()? as i64,
+        LeafKind::I64 => r.i64()?,
+        LeafKind::U32 => (r.i32()? as u32) as i64,
+        LeafKind::U64 => i64::try_from(r.i64()? as u64).unwrap_or(0),
+        LeafKind::I16 => i16::from_le_bytes(r.bytes(2)?.try_into()?) as i64,
+        LeafKind::U16 => u16::from_le_bytes(r.bytes(2)?.try_into()?) as i64,
+        LeafKind::I8 => (r.bytes(1)?[0] as i8) as i64,
+        LeafKind::U8 => r.bytes(1)?[0] as i64,
+        _ => 0,
+    })
+}
+
 fn read_node(
     nodes: &[TypeNode],
-    kids_table: &[Vec<usize>],
+    plans: &[NodePlan],
     i: usize,
     r: &mut Reader,
-    refs: &[RefType],
-    ref_children: &[Vec<Vec<usize>>],
+    ctx: &mut DecodeCtx<'_, '_>,
 ) -> Result<Value> {
-    let node = &nodes[i];
-    let kids = &kids_table[i];
-    let value = if node.type_name == "TypelessData" {
-        // Raw bytes (texture image data): a count, then the bytes.
-        let count = r.i32()?.max(0) as usize;
-        Value::Scalar(encode_hex(r.bytes(count)?))
-    } else if kids.is_empty() {
-        read_leaf(&node.type_name, r)?
-    } else if nodes[kids[0]].type_name == "Array" {
-        let array = kids[0];
-        let array_kids = &kids_table[array];
-        let element = *array_kids
-            .get(1)
-            .context("an array without an element type")?;
-        let count = r.i32()?.max(0) as usize;
-        let element_type = nodes[element].type_name.as_str();
-        let value = if kids_table[element].is_empty()
-            && matches!(element_type, "char" | "UInt8" | "SInt8")
-        {
+    let plan = &plans[i];
+    let value = match &plan.kind {
+        NodeKind::TypelessData => {
+            // Raw bytes (texture image data): a count, then the bytes.
+            let count = r.i32()?.max(0) as usize;
+            Value::Scalar(encode_hex(r.bytes(count)?))
+        }
+        NodeKind::Leaf(kind) => read_leaf(*kind, r)?,
+        NodeKind::UnknownLeaf => bail!("unknown leaf type `{}`", nodes[i].type_name),
+        NodeKind::ByteArray {
+            is_string,
+            array_align,
+        } => {
+            let count = r.i32()?.max(0) as usize;
             let bytes = r.bytes(count)?;
-            if node.type_name == "string" {
+            let value = if *is_string {
                 // A string that is not UTF-8 (a TextAsset of binary bytes) keeps its bytes.
                 match std::str::from_utf8(bytes) {
                     Ok(text) => Value::Scalar(text.to_string()),
@@ -473,40 +677,101 @@ fn read_node(
                 }
             } else {
                 Value::Scalar(encode_hex(bytes))
+            };
+            if *array_align {
+                r.align();
             }
-        } else {
+            value
+        }
+        NodeKind::Array {
+            element,
+            array_align,
+        } => {
+            let count = r.i32()?.max(0) as usize;
             let mut items = Vec::with_capacity(count.min(1 << 16));
             for _ in 0..count {
-                items.push(read_node(
-                    nodes,
-                    kids_table,
-                    element,
-                    r,
-                    refs,
-                    ref_children,
-                )?);
+                items.push(read_node(nodes, plans, *element, r, ctx)?);
+            }
+            if *array_align {
+                r.align();
             }
             Value::Seq(items)
-        };
-        if nodes[array].meta_flag & ALIGN != 0 {
-            r.align();
         }
-        value
-    } else {
-        let mut map = Map::default();
-        map.0.reserve(kids.len());
-        for &k in kids {
-            let v = if nodes[k].type_name == REFERENCED_DATA {
-                read_referenced(&map, &nodes[k], r, refs, ref_children)
+        NodeKind::ArrayMissingElement => bail!("an array without an element type"),
+        NodeKind::PPtr {
+            file_kind,
+            file_align,
+            path_kind,
+            path_align,
+        } => {
+            if let Some((external_guids, local_refs)) = ctx.pptr.as_mut() {
+                let file_id = read_leaf_i64(*file_kind, r)
+                    .with_context(|| "field `m_FileID` (PPtr)".to_string())?;
+                if *file_align {
+                    r.align();
+                }
+                let path_id = read_leaf_i64(*path_kind, r)
+                    .with_context(|| "field `m_PathID` (PPtr)".to_string())?;
+                if *path_align {
+                    r.align();
+                }
+                if file_id > 0 {
+                    let mut out = Map::default();
+                    out.0.reserve(3);
+                    out.0
+                        .push(("fileID".to_owned(), Value::Scalar(fmt_i64(path_id))));
+                    let guid = external_guids
+                        .get((file_id as usize) - 1)
+                        .cloned()
+                        .unwrap_or_else(|| "0".repeat(32));
+                    out.0.push(("guid".to_owned(), Value::Scalar(guid)));
+                    out.0
+                        .push(("type".to_owned(), Value::Scalar("2".to_owned())));
+                    Value::Map(out)
+                } else {
+                    if path_id != 0
+                        && let Some(locals) = local_refs.as_deref_mut()
+                    {
+                        locals.push(path_id);
+                    }
+                    let mut out = Map::default();
+                    out.0.reserve(1);
+                    out.0
+                        .push(("fileID".to_owned(), Value::Scalar(fmt_i64(path_id))));
+                    Value::Map(out)
+                }
             } else {
-                read_node(nodes, kids_table, k, r, refs, ref_children)
+                let file_val = read_leaf(*file_kind, r)?;
+                if *file_align {
+                    r.align();
+                }
+                let path_val = read_leaf(*path_kind, r)?;
+                if *path_align {
+                    r.align();
+                }
+                let mut map = Map::default();
+                map.0.reserve(2);
+                map.0.push(("m_FileID".to_owned(), file_val));
+                map.0.push(("m_PathID".to_owned(), path_val));
+                Value::Map(map)
             }
-            .with_context(|| format!("field `{}` ({})", nodes[k].name, nodes[k].type_name))?;
-            map.0.push((nodes[k].name.clone(), v));
         }
-        Value::Map(map)
+        NodeKind::Struct { fields } => {
+            let mut map = Map::default();
+            map.0.reserve(fields.len());
+            for &(k, is_ref_data) in fields {
+                let v = if is_ref_data {
+                    read_referenced(&map, &nodes[k], r, ctx)
+                } else {
+                    read_node(nodes, plans, k, r, ctx)
+                }
+                .with_context(|| format!("field `{}` ({})", nodes[k].name, nodes[k].type_name))?;
+                map.0.push((nodes[k].name.clone(), v));
+            }
+            Value::Map(map)
+        }
     };
-    if node.meta_flag & ALIGN != 0 {
+    if plan.align {
         r.align();
     }
     Ok(value)
@@ -524,8 +789,7 @@ fn read_referenced(
     entry: &Map,
     node: &TypeNode,
     r: &mut Reader,
-    refs: &[RefType],
-    ref_children: &[Vec<Vec<usize>>],
+    ctx: &mut DecodeCtx<'_, '_>,
 ) -> Result<Value> {
     let ty_map = entry.get("type");
     let name = |key: &str| {
@@ -538,7 +802,8 @@ fn read_referenced(
     let value = if class.is_empty() {
         Value::Null
     } else {
-        let (ref_idx, ty) = refs
+        let (ref_idx, ty) = ctx
+            .refs
             .iter()
             .enumerate()
             .find(|(_, t)| t.class == class && t.namespace == namespace && t.assembly == assembly)
@@ -550,20 +815,26 @@ fn read_referenced(
         }
         // A referenced type's tree ends with the registry of the object holding it, which its
         // data does not repeat.
-        let kids_table = &ref_children[ref_idx];
+        let plan = &ctx.ref_plans[ref_idx];
         let mut map = Map::default();
-        map.0.reserve(kids_table[0].len());
-        for &k in &kids_table[0] {
-            if ty.nodes[k].type_name == REGISTRY {
-                continue;
-            }
-            let v =
-                read_node(&ty.nodes, kids_table, k, r, refs, ref_children).with_context(|| {
+        if let NodeKind::Struct { fields } = &plan[0].kind {
+            map.0.reserve(fields.len());
+            for &(k, is_ref_data) in fields {
+                if ty.nodes[k].type_name == REGISTRY {
+                    continue;
+                }
+                let v = if is_ref_data {
+                    read_referenced(&map, &ty.nodes[k], r, ctx)
+                } else {
+                    read_node(&ty.nodes, plan, k, r, ctx)
+                }
+                .with_context(|| {
                     format!("field `{}` ({})", ty.nodes[k].name, ty.nodes[k].type_name)
                 })?;
-            map.0.push((ty.nodes[k].name.clone(), v));
+                map.0.push((ty.nodes[k].name.clone(), v));
+            }
         }
-        if ty.nodes[0].meta_flag & ALIGN != 0 {
+        if plan[0].align {
             r.align();
         }
         Value::Map(map)
@@ -574,20 +845,26 @@ fn read_referenced(
     Ok(value)
 }
 
-fn read_leaf(type_name: &str, r: &mut Reader) -> Result<Value> {
-    let s = match type_name {
-        "bool" => (r.bytes(1)?[0] != 0).to_string(),
-        "UInt8" | "char" => r.bytes(1)?[0].to_string(),
-        "SInt8" => (r.bytes(1)?[0] as i8).to_string(),
-        "SInt16" | "short" => i16::from_le_bytes(r.bytes(2)?.try_into()?).to_string(),
-        "UInt16" | "unsigned short" => u16::from_le_bytes(r.bytes(2)?.try_into()?).to_string(),
-        "SInt32" | "int" | "Type*" => r.i32()?.to_string(),
-        "UInt32" | "unsigned int" => (r.i32()? as u32).to_string(),
-        "float" => format!("{:?}", r.f32()?),
-        "SInt64" | "long long" => r.i64()?.to_string(),
-        "UInt64" | "unsigned long long" | "FileSize" => (r.i64()? as u64).to_string(),
-        "double" => format!("{:?}", f64::from_le_bytes(r.bytes(8)?.try_into()?)),
-        other => bail!("unknown leaf type `{other}`"),
+#[inline]
+fn read_leaf(kind: LeafKind, r: &mut Reader) -> Result<Value> {
+    let s = match kind {
+        LeafKind::Bool => {
+            if r.bytes(1)?[0] != 0 {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+        LeafKind::U8 => fmt_u64(r.bytes(1)?[0] as u64),
+        LeafKind::I8 => fmt_i64((r.bytes(1)?[0] as i8) as i64),
+        LeafKind::I16 => fmt_i64(i16::from_le_bytes(r.bytes(2)?.try_into()?) as i64),
+        LeafKind::U16 => fmt_u64(u16::from_le_bytes(r.bytes(2)?.try_into()?) as u64),
+        LeafKind::I32 => fmt_i64(r.i32()? as i64),
+        LeafKind::U32 => fmt_u64((r.i32()? as u32) as u64),
+        LeafKind::F32 => format!("{:?}", r.f32()?),
+        LeafKind::I64 => fmt_i64(r.i64()?),
+        LeafKind::U64 => fmt_u64(r.i64()? as u64),
+        LeafKind::F64 => format!("{:?}", f64::from_le_bytes(r.bytes(8)?.try_into()?)),
     };
     Ok(Value::Scalar(s))
 }
@@ -681,41 +958,71 @@ pub fn documents_with_filter(
 
 impl<'a> SerializedFile<'a> {
     /// Decodes objects from this already-parsed serialized file whose `(class_id, path_id)`
-    /// satisfies `include_object`, rewriting binary PPtrs into YAML `{fileID, guid, type}` maps.
+    /// satisfies `include_object`, decoding binary PPtrs directly into YAML `{fileID, guid, type}`
+    /// maps in a single pass.
     pub fn documents_with_object_filter(
         &self,
         guid_of: impl Fn(&External) -> String,
         include_object: impl Fn(i32, i64) -> bool,
     ) -> Result<Vec<unbound_yaml::Document>> {
-        let type_children: Vec<Vec<Vec<usize>>> = self
-            .types
+        let selected: Vec<ObjectInfo> = self
+            .objects
             .iter()
-            .map(|(_, nodes)| children_table(nodes))
+            .copied()
+            .filter(|o| include_object(o.class_id, o.path_id))
             .collect();
-        let ref_children: Vec<Vec<Vec<usize>>> = self
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let external_guids: Vec<String> = self.externals.iter().map(&guid_of).collect();
+        let mut type_plans: Vec<Option<Vec<NodePlan>>> = vec![None; self.types.len()];
+        for &o in &selected {
+            if let Some(slot) = type_plans.get_mut(o.type_index)
+                && slot.is_none()
+            {
+                *slot = Some(build_plan(&self.types[o.type_index].1));
+            }
+        }
+        let ref_plans: Vec<Vec<NodePlan>> = self
             .ref_types
             .iter()
-            .map(|r| children_table(&r.nodes))
+            .map(|r| build_plan(&r.nodes))
             .collect();
-        let mut docs = Vec::new();
-        for &o in &self.objects {
-            if !include_object(o.class_id, o.path_id) {
-                continue;
-            }
-            let type_name = self.types[o.type_index]
-                .1
+        let decode_one = |o: ObjectInfo| -> Result<unbound_yaml::Document> {
+            let nodes = &self
+                .types
+                .get(o.type_index)
+                .with_context(|| {
+                    format!(
+                        "object {} has out-of-range type_index {}",
+                        o.path_id, o.type_index
+                    )
+                })?
+                .1;
+            let type_name = nodes
                 .first()
                 .map(|n| n.type_name.clone())
                 .with_context(|| format!("object {} has no type tree", o.path_id))?;
-            let mut body = self.read_with_tables(o, &type_children[o.type_index], &ref_children)?;
-            yaml_references(&mut body, &self.externals, &guid_of);
-            docs.push(unbound_yaml::Document {
+            let plan = type_plans[o.type_index]
+                .as_deref()
+                .with_context(|| format!("object {} has no type tree", o.path_id))?;
+            let body = self.read_with_plan(o, plan, &ref_plans, Some((&external_guids, None)))?;
+            Ok(unbound_yaml::Document {
                 class_id: o.class_id,
                 file_id: o.path_id,
                 stripped: false,
                 type_name,
                 body,
-            });
+            })
+        };
+        #[cfg(feature = "parallel")]
+        if selected.len() >= 128 {
+            use rayon::prelude::*;
+            return selected.par_iter().copied().map(decode_one).collect();
+        }
+        let mut docs = Vec::with_capacity(selected.len());
+        for o in selected {
+            docs.push(decode_one(o)?);
         }
         Ok(docs)
     }
@@ -729,9 +1036,9 @@ pub struct SerializedFileIndex {
     pub version: u32,
     pub unity_version: String,
     types: Vec<(i32, Vec<TypeNode>)>,
-    type_children: Vec<Vec<Vec<usize>>>,
+    type_plans: Vec<Vec<NodePlan>>,
     ref_types: Vec<RefType>,
-    ref_children: Vec<Vec<Vec<usize>>>,
+    ref_plans: Vec<Vec<NodePlan>>,
     pub objects: Vec<ObjectInfo>,
     id_to_index: FxHashMap<i64, usize>,
     pub externals: Vec<External>,
@@ -770,15 +1077,15 @@ impl SerializedFileIndex {
     /// Parses the serialized file metadata from its header prefix (`0..header_prefix_len`).
     pub fn parse(header: &[u8]) -> Result<Self> {
         let parsed = SerializedFile::parse(header)?;
-        let type_children: Vec<Vec<Vec<usize>>> = parsed
+        let type_plans: Vec<Vec<NodePlan>> = parsed
             .types
             .iter()
-            .map(|(_, nodes)| children_table(nodes))
+            .map(|(_, nodes)| build_plan(nodes))
             .collect();
-        let ref_children: Vec<Vec<Vec<usize>>> = parsed
+        let ref_plans: Vec<Vec<NodePlan>> = parsed
             .ref_types
             .iter()
-            .map(|r| children_table(&r.nodes))
+            .map(|r| build_plan(&r.nodes))
             .collect();
         let mut id_to_index =
             FxHashMap::with_capacity_and_hasher(parsed.objects.len(), Default::default());
@@ -789,9 +1096,9 @@ impl SerializedFileIndex {
             version: parsed.version,
             unity_version: parsed.unity_version,
             types: parsed.types,
-            type_children,
+            type_plans,
             ref_types: parsed.ref_types,
-            ref_children,
+            ref_plans,
             objects: parsed.objects,
             id_to_index,
             externals: parsed.externals,
@@ -802,7 +1109,7 @@ impl SerializedFileIndex {
         &self,
         o: ObjectInfo,
         slice: &[u8],
-        guid_of: &dyn Fn(&External) -> String,
+        external_guids: &[String],
         local_refs: Option<&mut Vec<i64>>,
     ) -> Result<unbound_yaml::Document> {
         let nodes = &self
@@ -823,15 +1130,12 @@ impl SerializedFileIndex {
             .map(|n| n.type_name.clone())
             .with_context(|| format!("object {} has no type tree", o.path_id))?;
         let mut r = Reader::new(slice);
-        let mut body = read_node(
-            nodes,
-            &self.type_children[o.type_index],
-            0,
-            &mut r,
-            &self.ref_types,
-            &self.ref_children,
-        )?;
-        yaml_references_with_locals(&mut body, &self.externals, guid_of, local_refs);
+        let mut ctx = DecodeCtx {
+            refs: &self.ref_types,
+            ref_plans: &self.ref_plans,
+            pptr: Some((external_guids, local_refs)),
+        };
+        let body = read_node(nodes, &self.type_plans[o.type_index], 0, &mut r, &mut ctx)?;
         Ok(unbound_yaml::Document {
             class_id: o.class_id,
             file_id: o.path_id,
@@ -849,13 +1153,14 @@ impl SerializedFileIndex {
         guid_of: impl Fn(&External) -> String,
         include_object: impl Fn(i32, i64) -> bool,
     ) -> Result<Vec<unbound_yaml::Document>> {
+        let external_guids: Vec<String> = self.externals.iter().map(&guid_of).collect();
         let mut docs = Vec::new();
         for &o in &self.objects {
             if !include_object(o.class_id, o.path_id) {
                 continue;
             }
             let slice = read_slice(o.offset, o.size)?;
-            docs.push(self.decode_object(o, &slice, &guid_of, None)?);
+            docs.push(self.decode_object(o, &slice, &external_guids, None)?);
         }
         Ok(docs)
     }
@@ -870,6 +1175,7 @@ impl SerializedFileIndex {
         seeds: &[i64],
         skip: &HashSet<i64>,
     ) -> Result<Vec<unbound_yaml::Document>> {
+        let external_guids: Vec<String> = self.externals.iter().map(&guid_of).collect();
         let mut visited =
             FxHashSet::with_capacity_and_hasher(seeds.len().saturating_mul(2), Default::default());
         let mut queue = VecDeque::with_capacity(seeds.len());
@@ -890,7 +1196,7 @@ impl SerializedFileIndex {
             }
             let slice = read_slice(o.offset, o.size)?;
             local_refs.clear();
-            let doc = self.decode_object(o, &slice, &guid_of, Some(&mut local_refs))?;
+            let doc = self.decode_object(o, &slice, &external_guids, Some(&mut local_refs))?;
             for &dep in &local_refs {
                 if dep != 0 && !skip.contains(&dep) && visited.insert(dep) {
                     queue.push_back(dep);
@@ -911,63 +1217,6 @@ pub fn documents_with_object_filter(
     include_object: impl Fn(i32, i64) -> bool,
 ) -> Result<Vec<unbound_yaml::Document>> {
     SerializedFile::parse(data)?.documents_with_object_filter(guid_of, include_object)
-}
-
-/// References (`{m_FileID, m_PathID}`) as the YAML form writes them: `{fileID}` within the file,
-/// `{fileID, guid, type: 2}` into another (by its GUID from the externals).
-fn yaml_references(
-    value: &mut Value,
-    externals: &[External],
-    guid_of: &dyn Fn(&External) -> String,
-) {
-    yaml_references_with_locals(value, externals, guid_of, None);
-}
-
-fn yaml_references_with_locals(
-    value: &mut Value,
-    externals: &[External],
-    guid_of: &dyn Fn(&External) -> String,
-    mut local_refs: Option<&mut Vec<i64>>,
-) {
-    match value {
-        Value::Seq(items) => {
-            for v in items.iter_mut() {
-                yaml_references_with_locals(v, externals, guid_of, local_refs.as_deref_mut());
-            }
-        }
-        Value::Map(map) => {
-            let is_reference =
-                map.0.len() == 2 && map.0[0].0 == "m_FileID" && map.0[1].0 == "m_PathID";
-            if !is_reference {
-                for (_, v) in map.0.iter_mut() {
-                    yaml_references_with_locals(v, externals, guid_of, local_refs.as_deref_mut());
-                }
-                return;
-            }
-            let scalar = |v: &Value| match v {
-                Value::Scalar(s) => s.parse::<i64>().unwrap_or(0),
-                _ => 0,
-            };
-            let (file, path) = (scalar(&map.0[0].1), scalar(&map.0[1].1));
-            let mut out = Map::default();
-            out.0
-                .push(("fileID".into(), Value::Scalar(path.to_string())));
-            if file > 0 {
-                let guid = externals
-                    .get(file as usize - 1)
-                    .map(guid_of)
-                    .unwrap_or_else(|| "0".repeat(32));
-                out.0.push(("guid".into(), Value::Scalar(guid)));
-                out.0.push(("type".into(), Value::Scalar("2".into())));
-            } else if path != 0
-                && let Some(locals) = local_refs.as_deref_mut()
-            {
-                locals.push(path);
-            }
-            *map = out;
-        }
-        _ => {}
-    }
 }
 
 /// The objects of a serialized file: path id → (offset, size) of its data.
@@ -2830,5 +3079,137 @@ mod tests {
             events[0].get("stringParameter").and_then(Value::as_str),
             Some("01.50")
         );
+    }
+
+    #[test]
+    fn single_pass_pptr_and_parallel_decode_preserve_exact_values_and_closure() {
+        for &n in &[i64::MIN, -1_000_000_000_000, -42, -1, 0, 1, 42, i64::MAX] {
+            assert_eq!(fmt_i64(n), n.to_string());
+        }
+        for &n in &[0u64, 1, 9, 10, 42, u32::MAX as u64, u64::MAX] {
+            assert_eq!(fmt_u64(n), n.to_string());
+        }
+
+        // Build >128 objects to exercise both sequential and parallel decode paths plus local/external PPtrs.
+        let mut docs = Vec::with_capacity(160);
+        for i in 1..=160i64 {
+            let next_id = if i < 160 { i + 1 } else { 0 };
+            let mut fields = vec![
+                ("m_Name".to_string(), Value::Scalar(format!("Node_{i}"))),
+                (
+                    "m_Local".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".to_string(), Value::Scalar("0".to_string())),
+                        ("m_PathID".to_string(), Value::Scalar(next_id.to_string())),
+                    ])),
+                ),
+                (
+                    "m_External".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".to_string(), Value::Scalar("1".to_string())),
+                        ("m_PathID".to_string(), Value::Scalar((i * 10).to_string())),
+                    ])),
+                ),
+            ];
+            if i == 1 {
+                fields.push((
+                    "m_NegRef".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("m_FileID".to_string(), Value::Scalar("0".to_string())),
+                        (
+                            "m_PathID".to_string(),
+                            Value::Scalar("-9876543210".to_string()),
+                        ),
+                    ])),
+                ));
+            }
+            docs.push(unbound_yaml::Document {
+                class_id: 114,
+                file_id: i,
+                stripped: false,
+                type_name: "MonoBehaviour".to_string(),
+                body: Value::Map(Map::from(fields)),
+            });
+        }
+        let external = External {
+            guid: [
+                0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+                0xdc, 0xfe,
+            ],
+            path: "archive:/CAB-shared/CAB-shared".to_string(),
+        };
+        let written = write_serialized_file("6000.0.71f1", 13, &docs, &[external])
+            .expect("write_serialized_file");
+
+        // Raw SerializedFile::read still returns raw {m_FileID, m_PathID} pairs.
+        let sf = SerializedFile::parse(&written.bytes).expect("parse");
+        let raw1 = sf.read(1).expect("raw read 1");
+        assert_eq!(
+            raw1.get("m_Local")
+                .and_then(|m| m.get("m_FileID"))
+                .and_then(Value::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            raw1.get("m_Local")
+                .and_then(|m| m.get("m_PathID"))
+                .and_then(Value::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            raw1.get("m_External")
+                .and_then(|m| m.get("m_FileID"))
+                .and_then(Value::as_str),
+            Some("1")
+        );
+
+        // Full parallel decode preserves exact order, local/external PPtrs, and negative fileIDs.
+        let decoded = sf
+            .documents_with_object_filter(|e| format!("ext:{}", e.path), |_, _| true)
+            .expect("parallel decode");
+        assert_eq!(decoded.len(), 160);
+        for (idx, doc) in decoded.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            assert_eq!(doc.file_id, id);
+            assert_eq!(
+                doc.body
+                    .get("m_External")
+                    .and_then(|m| m.get("guid"))
+                    .and_then(Value::as_str),
+                Some("ext:archive:/CAB-shared/CAB-shared")
+            );
+            assert_eq!(
+                doc.body
+                    .get("m_External")
+                    .and_then(|m| m.get("type"))
+                    .and_then(Value::as_str),
+                Some("2")
+            );
+        }
+        assert_eq!(
+            decoded[0]
+                .body
+                .get("m_NegRef")
+                .and_then(|m| m.get("fileID"))
+                .and_then(Value::as_str),
+            Some("-9876543210")
+        );
+
+        // Transitive local closure follows chain 158 -> 159 -> 160 while honoring skip={160}.
+        let hdr_len = SerializedFileIndex::header_prefix_len(&written.bytes, written.bytes.len())
+            .expect("header_prefix_len");
+        let index = SerializedFileIndex::parse(&written.bytes[..hdr_len]).expect("parse index");
+        let mut skip = HashSet::new();
+        skip.insert(160);
+        let closure = index
+            .documents_for_closure(
+                |off, len| Ok(Cow::Borrowed(&written.bytes[off..off + len])),
+                |e| e.guid_hex(),
+                &[158],
+                &skip,
+            )
+            .expect("closure");
+        let ids: Vec<i64> = closure.iter().map(|d| d.file_id).collect();
+        assert_eq!(ids, vec![158, 159]);
     }
 }

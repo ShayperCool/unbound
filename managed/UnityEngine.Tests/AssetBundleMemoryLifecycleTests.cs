@@ -943,5 +943,80 @@ namespace UnityEngine.Tests
                 bundle.Unload(true);
             }
         }
+
+        [Fact]
+        public void IncrementalClosureReferencingAlreadyLoadedTransformAvoidsFullBundleFallback()
+        {
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: incremental_hierarchy_pkg
+  m_PreloadTable:
+  - {fileID: 701}
+  - {fileID: 702}
+  - {fileID: 703}
+  - {fileID: 704}
+  m_Container:
+  - first: assets/parent.prefab
+    second:
+      preloadIndex: 0
+      preloadSize: 2
+      asset: {fileID: 701}
+  - first: assets/child.prefab
+    second:
+      preloadIndex: 2
+      preloadSize: 2
+      asset: {fileID: 703}
+"));
+            var parentGo = (1, 701L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: ParentGO
+  m_Component:
+  - component: {fileID: 702}
+  m_IsActive: 1
+"));
+            var parentTr = (4, 702L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 701}
+  m_Father: {fileID: 0}
+  m_Children: []
+"));
+            var childGo = (1, 703L, "GameObject", TestYaml.DocumentBody(@"GameObject:
+  m_Name: ChildGO
+  m_Component:
+  - component: {fileID: 704}
+  m_IsActive: 1
+"));
+            var childTr = (4, 704L, "Transform", TestYaml.DocumentBody(@"Transform:
+  m_GameObject: {fileID: 703}
+  m_Father: {fileID: 702}
+  m_Children: []
+"));
+            var unrelated = TextureDoc(799, "unrelated_heavy_asset");
+            var allDocs = new[] { header, parentGo, parentTr, childGo, childTr, unrelated };
+            var closureDecoded = new HashSet<long>();
+
+            s_OpenFiles = new[] { "CAB-inc-hier" };
+            s_LoadDocuments = MakeBundleDocProvider(header, allDocs, closureDecoded);
+
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            try
+            {
+                var parent = bundle.LoadAsset<GameObject>("assets/parent.prefab");
+                Assert.NotNull(parent);
+
+                s_LoadKeys.Clear();
+                var child = bundle.LoadAsset<GameObject>("assets/child.prefab");
+                Assert.NotNull(child);
+
+                // Must resolve via bundle:closure: without falling back to full-bundle decoding.
+                Assert.Contains(s_LoadKeys, k => k.StartsWith($"bundle:closure:{bundle.m_NativeId}/CAB-inc-hier#", StringComparison.Ordinal));
+                Assert.DoesNotContain(s_LoadKeys, k => k == $"bundle:{bundle.m_NativeId}/CAB-inc-hier");
+                Assert.Same(parent.transform, child.transform.parent);
+                Assert.Equal(1, parent.transform.childCount);
+                Assert.Same(child.transform, parent.transform.GetChild(0));
+            }
+            finally
+            {
+                bundle.Unload(true);
+            }
+        }
     }
 }

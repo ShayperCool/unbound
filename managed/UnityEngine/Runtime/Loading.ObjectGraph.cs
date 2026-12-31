@@ -917,7 +917,7 @@ namespace Unbound.Runtime
                     for (int k = 0; k < childItems.Length; k++)
                     {
                         var r = childItems[k].AsRef();
-                        if (!r.IsNull && file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && ReferenceEquals(child.m_Parent, t) && attachedChildren.Add(child))
+                        if (!r.IsNull && file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && ReferenceEquals(child.m_Parent, t) && attachedChildren.Add(child) && !IdentityLists.Contains(t.m_Children, child))
                             t.m_Children.Add(child);
                     }
                 }
@@ -928,7 +928,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < transforms.Count; i++)
             {
                 var (t, body) = transforms[i];
-                if (t.m_Parent != null && attachedChildren.Add(t))
+                if (t.m_Parent != null && attachedChildren.Add(t) && !IdentityLists.Contains(t.m_Parent.m_Children, t))
                 {
                     unlistedChildren ??= new Dictionary<Transform, List<(Transform T, int Order, int Index)>>(ReferenceEqualityComparer.Instance);
                     if (!unlistedChildren.TryGetValue(t.m_Parent, out var list))
