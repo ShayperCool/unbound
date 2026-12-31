@@ -379,9 +379,20 @@ namespace UnityEngine
             }
         }
 
+        internal bool IsReadyToCompleteInternal
+        {
+            get
+            {
+                var state = RequireState();
+                return state.IsReadyToComplete == null || state.IsReadyToComplete();
+            }
+        }
+
         internal void Complete()
         {
             var state = RequireState();
+            if (state.IsDone) return;
+            state.BeforeComplete?.Invoke();
             if (state.IsDone) return;
             state.IsDone = true;
             state.Progress = Compat.UncreatedObjectWrappersMeasured ? state.CompletionProgress : 1f;
@@ -419,6 +430,13 @@ namespace Unbound.Runtime
         internal float Progress;
         internal bool AllowSceneActivation = true;
         internal Action OnAllowActivation;
+        /// <summary>Optional readiness gate polled by <see cref="AsyncOperations"/> before
+        /// completing an off-main-thread operation. Null means immediately ready next frame.</summary>
+        internal Func<bool> IsReadyToComplete;
+        /// <summary>Optional main-thread finalizer invoked immediately before <see cref="IsDone"/>
+        /// flips to true (via <see cref="AsyncOperations"/>, a released scene queue, or a
+        /// synchronous result property access).</summary>
+        internal Action BeforeComplete;
         /// <summary>The first coroutine that yielded the operation while it ran: it resumes when the
         /// operation completes, before the completed handlers; others yielding it resume at their
         /// next coroutine point (measured: tests/projects/navbaked resume.*).</summary>

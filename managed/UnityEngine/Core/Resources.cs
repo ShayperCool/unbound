@@ -492,7 +492,15 @@ namespace Unbound.Runtime
             if (s_Pending.Count == 0) return;
             var batch = s_Pending.ToArray();
             s_Pending.Clear();
-            foreach (var op in batch) op.Complete();
+            foreach (var op in batch)
+            {
+                if (!op.IsReadyToCompleteInternal)
+                {
+                    s_Pending.Add(op);
+                    continue;
+                }
+                op.Complete();
+            }
         }
     }
 

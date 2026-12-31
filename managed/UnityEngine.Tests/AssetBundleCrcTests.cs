@@ -91,7 +91,7 @@ namespace UnityEngine.Tests
             string text = Encoding.UTF8.GetString(request, requestLength);
             if (operation == "bundle-open")
             {
-                s_Opens.Add(text);
+                lock (s_Opens) s_Opens.Add(text);
                 using var json = JsonDocument.Parse(text);
                 uint crc = json.RootElement.TryGetProperty("crc", out var c) ? c.GetUInt32() : 0;
                 if (crc != 0 && crc != Good)

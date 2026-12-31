@@ -54,6 +54,36 @@ namespace UnityEngine
         internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset) =>
             LoadFromFile_Internal(path, crc, offset, async: false);
 
+        internal static bool AllowOffMainFileLoadInTests;
+
+        static bool IsAndroidPackedPath(string path) =>
+            ProjectInfo.IsAndroidPlayer
+            && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
+            && path.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal);
+
+        static bool CanLoadFromFileOffMainThread() =>
+            AllowOffMainFileLoadInTests
+            || (Native.HasCall && Native.CallOverride == null && Native.DocumentLoaderOverride == null);
+
+        static void LogAndroidDirectOpenFailure(string path, string message)
+        {
+            if (message != null && message.IndexOf("Unable to open archive file", StringComparison.Ordinal) >= 0)
+            {
+                LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
+                return;
+            }
+            if (message != null
+                && (message.IndexOf("not a UnityFS AssetBundle", StringComparison.Ordinal) >= 0
+                    || message.IndexOf("truncated bundle", StringComparison.Ordinal) >= 0
+                    || message.IndexOf("offset lies past", StringComparison.Ordinal) >= 0
+                    || message.IndexOf("archive slice", StringComparison.Ordinal) >= 0))
+            {
+                LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
+                return;
+            }
+            Debug.LogError($"Failed to read data for the AssetBundle '{path}'. ({message})");
+        }
+
         internal static AssetBundle LoadFromFile_Internal(string path, uint crc, ulong offset, bool async)
         {
             long stageStart = StageProfile.BeginTimestamp();
@@ -64,23 +94,15 @@ namespace UnityEngine
                     LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path ?? ""));
                     return null;
                 }
-                if (ProjectInfo.IsAndroidPlayer
-                    && !File.Exists(path)
-                    && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
-                    && path.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
-                {
-                    try
-                    {
-                        var encoded = JsonEncodedText.Encode(path);
-                        Native.Call("ensure-asset", $"{{\"path\":\"{encoded}\"}}");
-                    }
-                    catch
-                    {
-                        // Fall through to File.Exists check below so standard Unity error messages run.
-                    }
-                }
                 if (!File.Exists(path))
                 {
+                    if (IsAndroidPackedPath(path))
+                    {
+                        string escapedAndroidPath = JsonEncodedText.Encode(path).ToString();
+                        return OpenAndroidDirect(
+                            $"{{\"path\":\"{escapedAndroidPath}\",\"offset\":{offset},\"crc\":{crc}}}",
+                            path);
+                    }
                     LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
                     return null;
                 }
@@ -240,7 +262,183 @@ namespace UnityEngine
         public static AssetBundleCreateRequest LoadFromFileAsync(string path) => LoadFromFileAsync(path, 0, 0);
         public static AssetBundleCreateRequest LoadFromFileAsync(string path, uint crc) => LoadFromFileAsync(path, crc, 0);
         public static AssetBundleCreateRequest LoadFromFileAsync(string path, uint crc, ulong offset) => LoadFromFileAsync_Internal(path, crc, offset);
-        internal static AssetBundleCreateRequest LoadFromFileAsync_Internal(string path, uint crc, ulong offset) => Request(LoadFromFile_Internal(path, crc, offset, async: true));
+        internal static AssetBundleCreateRequest LoadFromFileAsync_Internal(string path, uint crc, ulong offset)
+        {
+            if (string.IsNullOrEmpty(path) || !CanLoadFromFileOffMainThread())
+                return Request(LoadFromFile_Internal(path, crc, offset, async: true));
+
+            bool existsOnDisk = File.Exists(path);
+            bool androidDirect = !existsOnDisk && IsAndroidPackedPath(path);
+            if (!existsOnDisk && !androidDirect)
+                return Request(LoadFromFile_Internal(path, crc, offset, async: true));
+
+            long stageStart = StageProfile.BeginTimestamp();
+            string fullPath = androidDirect ? path : Path.GetFullPath(path);
+            var task = System.Threading.Tasks.Task.Run(() =>
+                PrepareFileLoadOffMainThread(path, fullPath, crc, offset, androidDirect));
+
+            var state = new AssetBundleCreateRequestState();
+            state.IsReadyToComplete = () => task.IsCompleted;
+            state.BeforeComplete = () =>
+            {
+                if (state.Finalized) return;
+                state.Finalized = true;
+                PreparedFileLoad prepared;
+                try
+                {
+                    prepared = task.GetAwaiter().GetResult();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError($"Failed to read data for the AssetBundle '{path}'. ({e.Message})");
+                    state.AssetBundle = null;
+                    state.CompletionProgress = 0f;
+                    if (stageStart != 0L)
+                        StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+                    return;
+                }
+                var bundle = FinalizePreparedFileLoadOnMainThread(prepared, path);
+                state.AssetBundle = bundle;
+                state.CompletionProgress = bundle == null ? 0f : 1f;
+                if (stageStart != 0L)
+                    StageProfile.EmitAssetBundleLoad(path, async: true, StageProfile.ElapsedMsSince(stageStart));
+            };
+            var request = AsyncOperation.BindState(new AssetBundleCreateRequest(), state, completionProgress: 1f);
+            AsyncOperations.CompleteAsAssetLoad(request);
+            return request;
+        }
+
+        sealed class PreparedFileLoad
+        {
+            internal ulong NativeId;
+            internal List<string> Files;
+            internal List<(string File, List<YDocument> Docs)> HeaderDocs;
+            internal bool MissingFile;
+            internal bool InvalidHeader;
+            internal bool AndroidDirect;
+            internal string OpenError;
+            internal string ReadContentsError;
+        }
+
+        static PreparedFileLoad PrepareFileLoadOffMainThread(
+            string path, string fullPath, uint crc, ulong offset, bool androidDirect)
+        {
+            if (!androidDirect)
+            {
+                if (!File.Exists(fullPath))
+                    return new PreparedFileLoad { MissingFile = true };
+                if (!LoadErrors.IsArchive(fullPath, offset))
+                    return new PreparedFileLoad { InvalidHeader = true };
+            }
+            string escapedPath = JsonEncodedText.Encode(fullPath).ToString();
+            string requestJson = $"{{\"path\":\"{escapedPath}\",\"offset\":{offset},\"crc\":{crc}}}";
+            ulong id = 0;
+            List<string> files;
+            try
+            {
+                using var doc = JsonDocument.Parse(Native.Call("bundle-open", requestJson));
+                var info = doc.RootElement;
+                id = info.GetProperty("id").GetUInt64();
+                files = new List<string>();
+                foreach (var f in info.GetProperty("files").EnumerateArray())
+                    if (f.GetProperty("serialized").GetBoolean())
+                        files.Add(f.GetProperty("path").GetString());
+            }
+            catch (Exception e)
+            {
+                return new PreparedFileLoad { AndroidDirect = androidDirect, OpenError = e.Message };
+            }
+
+            var fileSet = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+            var headerDocs = new List<(string File, List<YDocument> Docs)>();
+            try
+            {
+                foreach (var file in files)
+                {
+                    bool isScene = !file.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)
+                        && (file.StartsWith("BuildPlayer-", StringComparison.Ordinal)
+                            || fileSet.Contains(file + ".sharedAssets"));
+                    if (isScene) continue;
+                    List<YDocument> docs;
+                    try
+                    {
+                        docs = Native.LoadDocuments($"bundle:header:{id}/{file}");
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        docs = Native.LoadDocuments($"bundle:{id}/{file}");
+                    }
+                    headerDocs.Add((file, docs));
+                }
+            }
+            catch (Exception e)
+            {
+                try { Native.Call("bundle-close", $"{{\"id\":{id}}}"); }
+                catch (Exception) { }
+                return new PreparedFileLoad { ReadContentsError = e.Message };
+            }
+
+            return new PreparedFileLoad
+            {
+                NativeId = id,
+                Files = files,
+                HeaderDocs = headerDocs,
+            };
+        }
+
+        static AssetBundle FinalizePreparedFileLoadOnMainThread(PreparedFileLoad prepared, string path)
+        {
+            if (prepared.MissingFile)
+            {
+                LoadErrors.Unreadable($"Unable to open archive file: {path}", Path.GetFileName(path));
+                return null;
+            }
+            if (prepared.InvalidHeader)
+            {
+                LoadErrors.Unreadable($"Unable to read header from archive file: {path}", Path.GetFileName(path));
+                return null;
+            }
+            if (prepared.OpenError != null)
+            {
+                if (prepared.AndroidDirect)
+                    LogAndroidDirectOpenFailure(path, prepared.OpenError);
+                else
+                    Debug.LogError($"Failed to read data for the AssetBundle '{path}'. ({prepared.OpenError})");
+                return null;
+            }
+            if (prepared.ReadContentsError != null)
+            {
+                Debug.LogError($"Failed to read the AssetBundle '{path}': {prepared.ReadContentsError}");
+                return null;
+            }
+            foreach (var other in s_Loaded)
+                if (HasSharedFile(other.m_Files, prepared.Files))
+                {
+                    try { Native.Call("bundle-close", $"{{\"id\":{prepared.NativeId}}}"); }
+                    catch (Exception) { }
+                    Debug.LogError($"The AssetBundle '{path}' can't be loaded because another AssetBundle with the same files is already loaded.");
+                    return null;
+                }
+            AssetBundle bundle;
+            using (Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
+                bundle = new AssetBundle { m_NativeId = prepared.NativeId, IsPersistentAsset = Compat.SceneFileInstanceIdsMeasured };
+            bundle.m_Files.AddRange(prepared.Files);
+            try
+            {
+                bundle.ApplyHeaderDocuments(prepared.HeaderDocs);
+            }
+            catch (Exception e)
+            {
+                bundle.m_Destroyed = true;
+                ObjectRegistry.Unregister(bundle);
+                try { Native.Call("bundle-close", $"{{\"id\":{prepared.NativeId}}}"); }
+                catch (Exception) { }
+                Debug.LogError($"Failed to read the AssetBundle '{path}': {e.Message}");
+                return null;
+            }
+            s_Loaded.Add(bundle);
+            return bundle;
+        }
 
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary) => LoadFromMemoryAsync(binary, 0);
         public static AssetBundleCreateRequest LoadFromMemoryAsync(byte[] binary, uint crc) => LoadFromMemoryAsync_Internal(binary, crc);
@@ -287,6 +485,21 @@ namespace UnityEngine
                 return null;
             }
             return FromOpened(info, description, out _);
+        }
+
+        static AssetBundle OpenAndroidDirect(string request, string path)
+        {
+            JsonElement info;
+            try
+            {
+                info = JsonDocument.Parse(Native.Call("bundle-open", request)).RootElement;
+            }
+            catch (Exception e)
+            {
+                LogAndroidDirectOpenFailure(path, e.Message);
+                return null;
+            }
+            return FromOpened(info, path, out _);
         }
 
         static AssetBundle OpenBinary(string request, ReadOnlySpan<byte> blob, string description)
@@ -351,6 +564,24 @@ namespace UnityEngine
             }
             s_Loaded.Add(bundle);
             return bundle;
+        }
+
+        void ApplyHeaderDocuments(List<(string File, List<YDocument> Docs)> headerDocs)
+        {
+            foreach (var (file, documents) in headerDocs)
+            {
+                BundleFiles.RegisterScripts(file, documents);
+                BundleFiles.Register(this, file, documents);
+                foreach (var doc in documents)
+                {
+                    if (doc.ClassId != 142) continue;
+                    var body = doc.Body;
+                    m_AssetFile = file;
+                    ReadContentsDocument(body);
+                }
+            }
+            if (m_IsStreamedScene)
+                PopulateStreamedScenes();
         }
 
         /// <summary>The AssetBundle object (the files' class 142 document): the container, the
@@ -1675,6 +1906,7 @@ namespace Unbound.Runtime
     internal sealed class AssetBundleCreateRequestState : AsyncOperationState
     {
         internal AssetBundle AssetBundle;
+        internal bool Finalized;
     }
 
     internal sealed class AssetBundleRequestState : AsyncOperationState

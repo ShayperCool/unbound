@@ -171,6 +171,24 @@ namespace UnityEngine.Networking
         /// (e.g. <c>file://Users/...</c> produced when a Uri is constructed from a path missing its
         /// third slash) parse as Windows UNC paths (<c>\\users\...</c>) in .NET; normalize those
         /// back to a rooted POSIX path while preserving unescaped characters.</summary>
+        static long TryStatAndroidAsset(string localPath)
+        {
+            try
+            {
+                var encoded = System.Text.Json.JsonEncodedText.Encode(localPath);
+                var reply = Native.Call("asset-stat", $"{{\"path\":\"{encoded}\"}}");
+                using var doc = System.Text.Json.JsonDocument.Parse(reply);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("exists", out var ex) && ex.ValueKind == System.Text.Json.JsonValueKind.True)
+                    return root.TryGetProperty("size", out var sz) ? sz.GetInt64() : 0L;
+            }
+            catch
+            {
+                // Fall back to missing (-1) so standard 404 / FileNotFoundException handling runs.
+            }
+            return -1L;
+        }
+
         internal static string ResolveLocalFilePath(Uri target, string rawUrl)
         {
             if (!OperatingSystem.IsWindows() && target.IsUnc && !string.IsNullOrEmpty(rawUrl)
@@ -438,11 +456,42 @@ namespace UnityEngine.Networking
                 var target = new Uri(m_Url, UriKind.Absolute);
                 if (target.IsFile)
                 {
-                    string localPath;
+                    string localPath = ResolveLocalFilePath(target, m_Url);
+                    // Android `Stored` APK AssetBundles can be opened directly via fd slice
+                    // without extracting the archive to app-private storage or opening a managed
+                    // FileStream.
+                    if (m_DownloadHandler is DownloadHandlerAssetBundle androidBundleHandler
+                        && m_Method == kHttpVerbGET
+                        && ProjectInfo.IsAndroidPlayer
+                        && !System.IO.File.Exists(localPath)
+                        && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
+                        && localPath.StartsWith(ProjectInfo.UnboundDirectoryPath, StringComparison.Ordinal))
+                    {
+                        long apkAssetSize = TryStatAndroidAsset(localPath);
+                        if (apkAssetSize < 0)
+                        {
+                            if (Compat.LocalFileRequestStatusMeasured)
+                            {
+                                m_ResponseCode = 404;
+                                m_StatusLine = "HTTP/1.1 404 Not Found";
+                                Finish(Result.ProtocolError, m_StatusLine);
+                                return;
+                            }
+                            throw new System.IO.FileNotFoundException($"Could not find file '{localPath}'.", localPath);
+                        }
+                        m_ResponseCode = Compat.LocalFileRequestStatusMeasured ? 200 : 0;
+                        m_ResponseHeaders = new Dictionary<string, string>();
+                        Interlocked.Exchange(ref m_ContentLength, apkAssetSize);
+                        Interlocked.Exchange(ref m_DownloadedBytes, apkAssetSize);
+                        if (m_Disposed) throw new OperationCanceledException(token);
+                        if (androidBundleHandler.m_Disposed) throw new DownloadRejectedException();
+                        androidBundleHandler.PrepareLocalFile(localPath, token);
+                        Finish(Result.Success, null);
+                        return;
+                    }
                     System.IO.FileStream file;
                     try
                     {
-                        localPath = ResolveLocalFilePath(target, m_Url);
                         if (ProjectInfo.IsAndroidPlayer
                             && !System.IO.File.Exists(localPath)
                             && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
