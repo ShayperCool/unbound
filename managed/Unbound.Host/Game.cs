@@ -427,6 +427,7 @@ public static unsafe class Game
             UnityEditor.AssetImporter.DemoteCleanCached();
             CompactManagedHeap();
             s_PendingPostFirstFrameCleanup = true;
+            AssetDatabaseRuntime.Reachability.PrewarmAssemblyStaticsAsync();
         }
         else if (GC.GetGCMemoryInfo().FragmentedBytes >= PostFirstFrameCompactFragmentationThresholdBytes)
         {

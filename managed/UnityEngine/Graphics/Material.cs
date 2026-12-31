@@ -248,6 +248,13 @@ namespace UnityEngine
         HashSet<int> m_VectorsAfterTexture { get => m_State.m_VectorsAfterTexture; }
         internal Dictionary<int, Matrix4x4> m_Matrices { get => m_State.m_Matrices; }
         internal Dictionary<int, TextureSlot> m_Textures { get => m_State.m_Textures; }
+        internal bool HasReachabilityState => m_State != null;
+        internal Shader ReachabilityShader => m_State.m_Shader;
+        internal Material ReachabilityParent => m_State.m_Parent;
+        internal Shader ReachabilitySheetShader => m_State.m_Sheet?.FilledFor;
+        internal List<TextureSlot> ReachabilitySpareSlots => m_State.m_SpareSlots;
+        internal Material ReachabilityProfilerBlockSource => m_State.m_ProfilerBlockSource;
+        internal Material ReachabilityCanvasClipVariant => m_State.m_CanvasClipVariant;
         /// <summary>Buffers by property (ComputeBuffer or GraphicsBuffer): structured buffers, and
         /// constant buffers by their cbuffer's name.</summary>
         internal Dictionary<int, object> m_Buffers { get => m_State.m_Buffers; }

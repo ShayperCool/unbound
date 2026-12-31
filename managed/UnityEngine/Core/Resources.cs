@@ -246,11 +246,20 @@ namespace UnityEngine
 
         internal static int s_UnloadGcCount;
 
-        internal static void RunUnloadGcCollect()
+        internal static void RunUnloadGcCollect() => RunUnloadGcCollect(compact: true);
+
+        internal static void RunUnloadGcCollect(bool compact)
         {
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
-                System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            if (compact)
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                    System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            }
+            else
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+            }
             System.Threading.Interlocked.Increment(ref s_UnloadGcCount);
         }
 
@@ -266,14 +275,14 @@ namespace UnityEngine
             bool hasDetached = (detachedAssets != null && detachedAssets.Count > 0)
                 || (detachedBundleAssets != null && detachedBundleAssets.Count > 0);
             if (forceGc || hasDetached)
-                RunUnloadGcCollect();
+                RunUnloadGcCollect(compact: forceGc);
             int assetUnloaded = detachedAssets != null
                 ? AssetDatabaseRuntime.FinalizeDetached(detachedAssets, compactRegistry: false)
                 : 0;
             int bundleUnloaded = detachedBundleAssets != null
                 ? BundleFiles.FinalizeDetached(detachedBundleAssets, compactRegistry: false)
                 : 0;
-            if (forceGc || hasDetached || assetUnloaded > 0 || bundleUnloaded > 0)
+            if (forceGc || assetUnloaded > 0 || bundleUnloaded > 0)
             {
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();

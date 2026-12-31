@@ -193,6 +193,120 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class AssetHoldingStringComparer : IEqualityComparer<string>
+        {
+            public readonly Material Held;
+            public AssetHoldingStringComparer(Material held) => Held = held;
+            public bool Equals(string x, string y) => string.Equals(x, y, StringComparison.Ordinal);
+            public int GetHashCode(string obj) => StringComparer.Ordinal.GetHashCode(obj ?? "");
+        }
+
+        sealed class CustomContainerHolder : MonoBehaviour
+        {
+            public HashSet<string> PureCoreLibSet;
+            public Dictionary<int, float> PureCoreLibDict;
+            public HashSet<string> CustomComparerSet;
+            public Dictionary<string, int> CustomComparerDict;
+            public Material RootMaterial;
+            public GameObject PrefabRoot;
+        }
+
+        [Fact]
+        public void ExactWalkers_CoverAllObjectReachingFieldsAndPreserveCustomComparers()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+            // Reflection guards: if a new Object-reaching field is added to GameObject, Transform,
+            // RectTransform, or Material/MaterialState, these assertions catch it immediately.
+            var allowedGo = new HashSet<string> { "m_Components", "m_Transform", "m_Canvas" };
+            foreach (var f in typeof(GameObject).GetFields(flags))
+                if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
+                    Assert.Contains(f.Name, allowedGo);
+
+            // m_PoseParent is an internal pose-cache pointer to m_Parent (never a distinct asset root).
+            var allowedTr = new HashSet<string> { "m_Parent", "m_Children", "m_PoseParent" };
+            foreach (var f in typeof(Transform).GetFields(flags))
+                if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
+                    Assert.Contains(f.Name, allowedTr);
+
+            // m_CachedRectParent / m_CachedRectCanvas are ancestor cache pointers in the same hierarchy.
+            var allowedRt = new HashSet<string> { "m_DrivenBy", "m_CachedRectParent", "m_CachedRectCanvas" };
+            foreach (var f in typeof(RectTransform).GetFields(flags))
+                if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
+                    Assert.Contains(f.Name, allowedRt);
+
+            var matStateType = typeof(Material).GetNestedType("MaterialState", BindingFlags.NonPublic);
+            Assert.NotNull(matStateType);
+            var allowedMatState = new HashSet<string>
+            {
+                "m_Shader", "m_Parent", "m_Textures", "m_SpareSlots", "m_Sheet",
+                "m_ProfilerBlockSource", "m_CanvasClipVariant",
+                // Pure value/string/buffer/array/profiler containers that never hold UnityEngine.Object:
+                "m_ValidatedFloats", "m_Floats", "m_Ints", "m_Vectors", "m_RawBindings",
+                "m_VectorsAfterTexture", "m_Matrices", "m_Buffers", "m_ConstantBufferRanges",
+                "m_Arrays", "m_Keywords", "m_KeywordExtras", "m_ScriptSet", "m_TextureNames",
+                "m_Tags", "m_Own", "m_Locked", "m_DisabledPasses", "m_ProfilerState",
+                "m_NativeLease",
+                // Cache entry owned by ShaderPassInfo.s_Cache (already rooted statically):
+                "m_FastTagPassInfo",
+            };
+            foreach (var f in matStateType.GetFields(flags))
+                if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
+                    Assert.Contains(f.Name, allowedMatState);
+
+            // Runtime reachability + pruning controls.
+            var go = Track(new GameObject("ExactWalkerHost"));
+            var holder = go.AddComponent<CustomContainerHolder>();
+
+            var shader = Track(Shader.Create("Test/ExactWalker", 2000));
+            var parentMat = Track(new Material(shader) { name = "ParentMat" });
+            var childMat = Track(new Material(shader) { name = "ChildMat" });
+            var tex = Track(new Texture2D(2, 2) { name = "MatTex" });
+            var setMat = Track(new Material(shader) { name = "SetComparerMat" });
+            var dictMat = Track(new Material(shader) { name = "DictComparerMat" });
+            var prefabMat = Track(new Material(shader) { name = "PrefabMat" });
+            var prefabGo = Track(new GameObject("PrefabGo"));
+            var prefabMr = prefabGo.AddComponent<MeshRenderer>();
+            prefabMr.sharedMaterial = prefabMat;
+
+            foreach (var a in new Object[] { shader, parentMat, childMat, tex, setMat, dictMat, prefabMat, prefabGo, prefabMr })
+                a.IsPersistentAsset = true;
+
+            childMat.parent = parentMat;
+            childMat.mainTexture = tex;
+            childMat.SetFloat("_Gloss", 0.5f);
+
+            var pureSet = new HashSet<string>(StringComparer.Ordinal) { "a", "b" };
+            var pureDict = new Dictionary<int, float> { [1] = 2.5f };
+            holder.PureCoreLibSet = pureSet;
+            holder.PureCoreLibDict = pureDict;
+            holder.CustomComparerSet = new HashSet<string>(new AssetHoldingStringComparer(setMat)) { "k" };
+            holder.CustomComparerDict = new Dictionary<string, int>(new AssetHoldingStringComparer(dictMat)) { ["k"] = 1 };
+            holder.RootMaterial = childMat;
+            holder.PrefabRoot = prefabGo;
+
+            AssetDatabaseRuntime.Reachability.ClearCaches();
+            var seen = AssetDatabaseRuntime.Reachability.Walk();
+
+            // All genuinely reachable assets must be found (including through custom comparers,
+            // Material parent/shader/texture, and persistent prefab GameObject components).
+            Assert.Contains(shader, seen);
+            Assert.Contains(parentMat, seen);
+            Assert.Contains(childMat, seen);
+            Assert.Contains(tex, seen);
+            Assert.Contains(setMat, seen);
+            Assert.Contains(dictMat, seen);
+            Assert.Contains(prefabGo, seen);
+            Assert.Contains(prefabMr, seen);
+            Assert.Contains(prefabMat, seen);
+
+            // Pure CoreLib-comparer HashSet/Dictionary must not enter Seen.
+            Assert.DoesNotContain(pureSet, seen);
+            Assert.DoesNotContain(pureDict, seen);
+            // Exact Material walker must not push internal m_Textures dictionary into Seen.
+            Assert.DoesNotContain(childMat.m_Textures, seen);
+        }
+
         [Fact]
         public void ReachabilityWalk_PreservesAllUnityObjectPathsAndPrunesPureNodes()
         {

@@ -52,14 +52,115 @@ namespace Unbound.Runtime
             static readonly ConcurrentDictionary<Assembly, FieldInfo[]> s_TextAssetStatics = new ConcurrentDictionary<Assembly, FieldInfo[]>();
             static FieldInfo[] s_EngineRootFields;
 
-            // Ephemeron tables for tiered graph walkers so collectible ALCs unload cleanly.
+            // Fast non-collectible tables for default-ALC types (99%+ of visits) plus ephemeron
+            // tables for collectible ALCs so domain reloads unload cleanly without pinning types.
+            static readonly ConcurrentDictionary<Type, WalkerEntry> s_FastWalkers = new ConcurrentDictionary<Type, WalkerEntry>();
+            static readonly ConcurrentDictionary<Type, WalkerEntry> s_FastUnityObjectWalkers = new ConcurrentDictionary<Type, WalkerEntry>();
+            static readonly ConcurrentDictionary<Type, WalkerEntry> s_FastTextAssetWalkers = new ConcurrentDictionary<Type, WalkerEntry>();
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_Walkers = new ConditionalWeakTable<Type, WalkerEntry>();
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_UnityObjectWalkers = new ConditionalWeakTable<Type, WalkerEntry>();
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_TextAssetWalkers = new ConditionalWeakTable<Type, WalkerEntry>();
+            static readonly Assembly s_CoreLibAssembly = typeof(object).Assembly;
+            static readonly MethodInfo s_WalkRefListMethod = typeof(Reachability).GetMethod(nameof(WalkRefList), BindingFlags.Static | BindingFlags.NonPublic);
+            static readonly MethodInfo s_GetHashSetComparerMethod = typeof(Reachability).GetMethod(nameof(GetHashSetComparer), BindingFlags.Static | BindingFlags.NonPublic);
+            static readonly MethodInfo s_GetDictionaryComparerMethod = typeof(Reachability).GetMethod(nameof(GetDictionaryComparer), BindingFlags.Static | BindingFlags.NonPublic);
             static readonly Func<object, WalkContext, bool> s_ArrayWalker = static (obj, ctx) =>
             {
                 foreach (var item in (Array)obj)
                     if (item != null && ctx.Visit(item)) return true;
+                return false;
+            };
+            static readonly Func<object, WalkContext, bool> s_MaterialUnityWalker = static (obj, ctx) =>
+            {
+                var mat = (Material)obj;
+                if (!mat.HasReachabilityState) return false;
+                var shader = mat.ReachabilityShader;
+                if (shader != null && ctx.Visit(shader)) return true;
+                var parent = mat.ReachabilityParent;
+                if (parent != null && ctx.Visit(parent)) return true;
+                var sheetShader = mat.ReachabilitySheetShader;
+                if (sheetShader != null && ctx.Visit(sheetShader)) return true;
+                var profilerSource = mat.ReachabilityProfilerBlockSource;
+                if (profilerSource != null && ctx.Visit(profilerSource)) return true;
+                var clipVariant = mat.ReachabilityCanvasClipVariant;
+                if (clipVariant != null && ctx.Visit(clipVariant)) return true;
+                var textures = mat.m_Textures;
+                if (textures != null && textures.Count > 0)
+                {
+                    foreach (var slot in textures.Values)
+                    {
+                        var tex = slot?.Texture;
+                        if (tex != null && ctx.Visit(tex)) return true;
+                    }
+                }
+                var spare = mat.ReachabilitySpareSlots;
+                if (spare != null)
+                {
+                    for (int i = 0; i < spare.Count; i++)
+                    {
+                        var tex = spare[i]?.Texture;
+                        if (tex != null && ctx.Visit(tex)) return true;
+                    }
+                }
+                return false;
+            };
+            static readonly Func<object, WalkContext, bool> s_GameObjectWalker = static (obj, ctx) =>
+            {
+                var go = (GameObject)obj;
+                var tr = go.m_Transform;
+                if (tr != null && ctx.Visit(tr)) return true;
+                var canvas = go.m_Canvas;
+                if (canvas != null && ctx.Visit(canvas)) return true;
+                var comps = go.m_Components;
+                if (comps != null)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(comps);
+                    for (int i = 0; i < span.Length; i++)
+                    {
+                        var c = span[i];
+                        if (c != null && ctx.Visit(c)) return true;
+                    }
+                }
+                return false;
+            };
+            static readonly Func<object, WalkContext, bool> s_TransformWalker = static (obj, ctx) =>
+            {
+                var tr = (Transform)obj;
+                var go = tr.m_GameObject;
+                if (go != null && ctx.Visit(go)) return true;
+                var parent = tr.m_Parent;
+                if (parent != null && ctx.Visit(parent)) return true;
+                var children = tr.m_Children;
+                if (children != null)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(children);
+                    for (int i = 0; i < span.Length; i++)
+                    {
+                        var child = span[i];
+                        if (child != null && ctx.Visit(child)) return true;
+                    }
+                }
+                return false;
+            };
+            static readonly Func<object, WalkContext, bool> s_RectTransformWalker = static (obj, ctx) =>
+            {
+                var rt = (RectTransform)obj;
+                var go = rt.m_GameObject;
+                if (go != null && ctx.Visit(go)) return true;
+                var parent = rt.m_Parent;
+                if (parent != null && ctx.Visit(parent)) return true;
+                var driven = rt.m_DrivenBy;
+                if (driven != null && ctx.Visit(driven)) return true;
+                var children = rt.m_Children;
+                if (children != null)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(children);
+                    for (int i = 0; i < span.Length; i++)
+                    {
+                        var child = span[i];
+                        if (child != null && ctx.Visit(child)) return true;
+                    }
+                }
                 return false;
             };
             static readonly MethodInfo s_VisitMethod = typeof(WalkContext).GetMethod(nameof(WalkContext.Visit), BindingFlags.Instance | BindingFlags.NonPublic);
@@ -68,7 +169,23 @@ namespace Unbound.Runtime
             internal static int s_CompiledWalkers;
 
             internal static bool IsCompiledForUnityObject(Type type) =>
-                s_UnityObjectWalkers.TryGetValue(type, out var entry) && entry.Compiled != null;
+                (s_FastUnityObjectWalkers.TryGetValue(type, out var fast) && fast.Compiled != null)
+                || (s_UnityObjectWalkers.TryGetValue(type, out var entry) && entry.Compiled != null);
+
+            static bool WalkRefList<T>(object obj, WalkContext ctx) where T : class
+            {
+                var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan((List<T>)obj);
+                for (int i = 0; i < span.Length; i++)
+                {
+                    var item = span[i];
+                    if (item != null && ctx.Visit(item)) return true;
+                }
+                return false;
+            }
+
+            static object GetHashSetComparer<T>(object obj) => ((HashSet<T>)obj).Comparer;
+
+            static object GetDictionaryComparer<TKey, TValue>(object obj) => ((Dictionary<TKey, TValue>)obj).Comparer;
 
             enum WalkMode : byte
             {
@@ -99,6 +216,7 @@ namespace Unbound.Runtime
                 internal FieldInfo[] Fields;
                 internal int Hits;
                 internal Func<object, WalkContext, bool> Compiled;
+                internal Func<object, object> PureComparerGetter;
             }
 
             sealed class WalkContext
@@ -109,6 +227,18 @@ namespace Unbound.Runtime
                 internal HashSet<Object> Targets;
                 internal int Remaining;
                 internal System.Runtime.Loader.AssemblyLoadContext OldContext;
+                Type m_LastType;
+                WalkerEntry m_LastEntry;
+
+                [MethodImpl(MethodImplOptions.AggressiveInlining)]
+                WalkerEntry EntryFor(Type type, WalkPrune prune)
+                {
+                    if (ReferenceEquals(type, m_LastType)) return m_LastEntry;
+                    var entry = WalkerEntryFor(type, prune);
+                    m_LastType = type;
+                    m_LastEntry = entry;
+                    return entry;
+                }
 
                 internal bool Visit(object value)
                 {
@@ -127,13 +257,21 @@ namespace Unbound.Runtime
                                 // when it has no outgoing UnityEngine.Object-reaching fields.
                                 if (Seen.Add(value))
                                 {
-                                    var objEntry = WalkerEntryFor(valueType, WalkPrune.UnityObject);
+                                    var objEntry = EntryFor(valueType, WalkPrune.UnityObject);
                                     if (!objEntry.IsNoOp) Pending.Push((value, objEntry));
                                 }
                                 return false;
                             }
-                            var entry = WalkerEntryFor(valueType, WalkPrune.UnityObject);
+                            var entry = EntryFor(valueType, WalkPrune.UnityObject);
                             if (entry.IsNoOp) return false;
+                            var cmpGetter = entry.PureComparerGetter;
+                            if (cmpGetter != null)
+                            {
+                                var cmp = cmpGetter(value);
+                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                    return false;
+                                return Visit(cmp);
+                            }
                             if (Seen.Add(value)) Pending.Push((value, entry));
                             return false;
                         }
@@ -146,8 +284,16 @@ namespace Unbound.Runtime
                                 if (Seen.Add(obj) && --Remaining == 0) return true;
                                 return false;
                             }
-                            var entry = WalkerEntryFor(value.GetType(), WalkPrune.TextAsset);
+                            var entry = EntryFor(value.GetType(), WalkPrune.TextAsset);
                             if (entry.IsNoOp) return false;
+                            var cmpGetter = entry.PureComparerGetter;
+                            if (cmpGetter != null)
+                            {
+                                var cmp = cmpGetter(value);
+                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                    return false;
+                                return Visit(cmp);
+                            }
                             if (Seen.Add(value)) Pending.Push((value, entry));
                             return false;
                         }
@@ -160,13 +306,21 @@ namespace Unbound.Runtime
                                 if (Targets.Contains(refObj)) return true;
                                 if (!refObj.IsPersistentAsset && Seen.Add(refObj))
                                 {
-                                    var objEntry = WalkerEntryFor(refObj.GetType(), WalkPrune.UnityObject);
+                                    var objEntry = EntryFor(refObj.GetType(), WalkPrune.UnityObject);
                                     if (!objEntry.IsNoOp) Pending.Push((refObj, objEntry));
                                 }
                                 return false;
                             }
-                            var entry = WalkerEntryFor(value.GetType(), WalkPrune.UnityObject);
+                            var entry = EntryFor(value.GetType(), WalkPrune.UnityObject);
                             if (entry.IsNoOp) return false;
+                            var cmpGetter = entry.PureComparerGetter;
+                            if (cmpGetter != null)
+                            {
+                                var cmp = cmpGetter(value);
+                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                    return false;
+                                return Visit(cmp);
+                            }
                             if (Seen.Add(value)) Pending.Push((value, entry));
                             return false;
                         }
@@ -183,12 +337,12 @@ namespace Unbound.Runtime
                             {
                                 if (!refObj.IsPersistentAsset && Seen.Add(refObj))
                                 {
-                                    var objEntry = WalkerEntryFor(valueType, WalkPrune.None);
+                                    var objEntry = EntryFor(valueType, WalkPrune.None);
                                     if (!objEntry.IsNoOp) Pending.Push((refObj, objEntry));
                                 }
                                 return false;
                             }
-                            var entry = WalkerEntryFor(valueType, WalkPrune.None);
+                            var entry = EntryFor(valueType, WalkPrune.None);
                             if (entry.IsNoOp) return false;
                             if (Seen.Add(value)) Pending.Push((value, entry));
                             return false;
@@ -218,10 +372,38 @@ namespace Unbound.Runtime
                 s_Statics.Clear();
                 s_TextAssetStatics.Clear();
                 s_EngineRootFields = null;
+                s_FastWalkers.Clear();
+                s_FastUnityObjectWalkers.Clear();
+                s_FastTextAssetWalkers.Clear();
                 s_Walkers.Clear();
                 s_UnityObjectWalkers.Clear();
                 s_TextAssetWalkers.Clear();
                 Interlocked.Exchange(ref s_PendingPool, null);
+                Volatile.Write(ref s_PrewarmQueued, 0);
+            }
+
+            static int s_PrewarmQueued;
+
+            /// <summary>Warms <see cref="UnityObjectStaticsOf"/> for currently loaded assemblies
+            /// off the main thread after startup so the first <see cref="Resources.UnloadUnusedAssets"/>
+            /// does not stall scanning hundreds of assemblies synchronously.</summary>
+            internal static void PrewarmAssemblyStaticsAsync()
+            {
+                if (Interlocked.Exchange(ref s_PrewarmQueued, 1) != 0) return;
+                ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+                {
+                    try
+                    {
+                        var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                        for (int i = 0; i < assemblies.Length; i++)
+                        {
+                            var asm = assemblies[i];
+                            if (!GameDomain.IsStaleCollectible(asm) && !s_Statics.ContainsKey(asm))
+                                UnityObjectStaticsOf(asm);
+                        }
+                    }
+                    catch (Exception) { }
+                }, null);
             }
 
             /// <summary>The engine classes whose statics hold active scene/graphics/settings state,
@@ -489,6 +671,13 @@ namespace Unbound.Runtime
                 }
             }
 
+            static ConcurrentDictionary<Type, WalkerEntry> FastTableFor(WalkPrune prune) => prune switch
+            {
+                WalkPrune.UnityObject => s_FastUnityObjectWalkers,
+                WalkPrune.TextAsset => s_FastTextAssetWalkers,
+                _ => s_FastWalkers,
+            };
+
             static ConditionalWeakTable<Type, WalkerEntry> TableFor(WalkPrune prune) => prune switch
             {
                 WalkPrune.UnityObject => s_UnityObjectWalkers,
@@ -498,6 +687,14 @@ namespace Unbound.Runtime
 
             static WalkerEntry WalkerEntryFor(Type type, WalkPrune prune)
             {
+                if (!type.Assembly.IsCollectible)
+                {
+                    var fast = FastTableFor(prune);
+                    if (fast.TryGetValue(type, out var cachedFast)) return cachedFast;
+                    var createdFast = CreateWalkerEntry(type, prune);
+                    fast[type] = createdFast;
+                    return createdFast;
+                }
                 var table = TableFor(prune);
                 if (table.TryGetValue(type, out var cached)) return cached;
                 var created = CreateWalkerEntry(type, prune);
@@ -535,6 +732,63 @@ namespace Unbound.Runtime
                         IsArray = true,
                         Compiled = s_ArrayWalker,
                     };
+                }
+
+                if (prune != WalkPrune.None)
+                {
+                    // Exact-type zero-JIT walkers for the hottest engine and BCL container types.
+                    // Subclasses (including user subclasses of Material, List<T>, HashSet<T>, or
+                    // Dictionary<K,V>) fall through to full field inspection.
+                    if (type == typeof(Material))
+                    {
+                        if (prune == WalkPrune.TextAsset) return WalkerEntry.NoOp;
+                        return new WalkerEntry { Type = type, Prune = prune, Compiled = s_MaterialUnityWalker };
+                    }
+                    if (type == typeof(GameObject))
+                        return new WalkerEntry { Type = type, Prune = prune, Compiled = s_GameObjectWalker };
+                    if (type == typeof(Transform))
+                        return new WalkerEntry { Type = type, Prune = prune, Compiled = s_TransformWalker };
+                    if (type == typeof(RectTransform))
+                        return new WalkerEntry { Type = type, Prune = prune, Compiled = s_RectTransformWalker };
+
+                    if (type.IsGenericType)
+                    {
+                        var def = type.GetGenericTypeDefinition();
+                        if (def == typeof(List<>))
+                        {
+                            var elemType = type.GetGenericArguments()[0];
+                            if (!MayReach(elemType, prune)) return WalkerEntry.NoOp;
+                            if (!elemType.IsValueType)
+                            {
+                                var del = (Func<object, WalkContext, bool>)s_WalkRefListMethod
+                                    .MakeGenericMethod(elemType)
+                                    .CreateDelegate(typeof(Func<object, WalkContext, bool>));
+                                return new WalkerEntry { Type = type, Prune = prune, Compiled = del };
+                            }
+                        }
+                        else if (def == typeof(HashSet<>))
+                        {
+                            var elemType = type.GetGenericArguments()[0];
+                            if (!MayReach(elemType, prune))
+                            {
+                                var getter = (Func<object, object>)s_GetHashSetComparerMethod
+                                    .MakeGenericMethod(elemType)
+                                    .CreateDelegate(typeof(Func<object, object>));
+                                return new WalkerEntry { Type = type, Prune = prune, PureComparerGetter = getter };
+                            }
+                        }
+                        else if (def == typeof(Dictionary<,>))
+                        {
+                            var args = type.GetGenericArguments();
+                            if (!MayReach(args[0], prune) && !MayReach(args[1], prune))
+                            {
+                                var getter = (Func<object, object>)s_GetDictionaryComparerMethod
+                                    .MakeGenericMethod(args[0], args[1])
+                                    .CreateDelegate(typeof(Func<object, object>));
+                                return new WalkerEntry { Type = type, Prune = prune, PureComparerGetter = getter };
+                            }
+                        }
+                    }
                 }
 
                 if (!MayReach(type, prune)) return WalkerEntry.NoOp;
@@ -891,7 +1145,8 @@ namespace Unbound.Runtime
                 var fields = new List<FieldInfo>();
                 var name = assembly.GetName().Name ?? "";
                 bool framework = assembly.IsDynamic || name == "System" || name.StartsWith("System.", StringComparison.Ordinal)
-                    || name.StartsWith("Microsoft.", StringComparison.Ordinal) || name == "mscorlib" || name == "netstandard";
+                    || name.StartsWith("Microsoft.", StringComparison.Ordinal) || name.StartsWith("Mono.", StringComparison.Ordinal)
+                    || name == "mscorlib" || name == "netstandard";
                 if (!framework)
                 {
                     Type[] types;
