@@ -432,6 +432,55 @@ pub(crate) fn prepare_editor_domain_for_validation(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildCallbacksPlayerSettings {
+    product_name: String,
+    company_name: String,
+    identifier: String,
+    bundle_version: String,
+    scripting_defines: Vec<String>,
+    scripting_defines_by_group: BTreeMap<String, Vec<String>>,
+}
+
+fn build_callbacks_player_settings(
+    settings: &unbound_project::Settings,
+    project_root: &Path,
+    graph_platform: &str,
+) -> BuildCallbacksPlayerSettings {
+    let product_name = if settings.product_name.trim().is_empty() {
+        project_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("UnboundApp")
+            .to_string()
+    } else {
+        settings.product_name.clone()
+    };
+    let company_name = if settings.company_name.trim().is_empty() {
+        "DefaultCompany".to_string()
+    } else {
+        settings.company_name.clone()
+    };
+    let identifier = settings
+        .identifier_for(graph_platform)
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "com.{}.{}",
+                company_name.replace(' ', ""),
+                product_name.replace(' ', "")
+            )
+        });
+    BuildCallbacksPlayerSettings {
+        product_name,
+        company_name,
+        identifier,
+        bundle_version: settings.bundle_version.clone(),
+        scripting_defines: settings.defines_for(graph_platform).to_vec(),
+        scripting_defines_by_group: settings.scripting_defines.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_editor_build_callbacks_inner(
     project: &Project,
@@ -550,6 +599,8 @@ fn prepare_editor_build_callbacks_inner(
         );
     }
 
+    let player_settings =
+        build_callbacks_player_settings(&project.settings, &project.root, graph_platform);
     let prep: BuildCallbacksPrepareResponse = runtime.call(
         "prepare-build-callbacks",
         &json!({
@@ -560,6 +611,12 @@ fn prepare_editor_build_callbacks_inner(
             "workingDirectory": view_dir,
             "platform": platform,
             "iosSdk": ios_sdk,
+            "productName": player_settings.product_name,
+            "companyName": player_settings.company_name,
+            "identifier": player_settings.identifier,
+            "bundleVersion": player_settings.bundle_version,
+            "scriptingDefines": player_settings.scripting_defines,
+            "scriptingDefinesByGroup": player_settings.scripting_defines_by_group,
             "nativePlugins": native_plugins,
             "preloadedNativePlugins": preloaded_native_plugins,
             "extraPlugins": editor_plugin_dlls,
@@ -1101,5 +1158,62 @@ mod tests {
         assert!(!dst_sa.join(r"..\escape_win").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_callbacks_player_settings_forwards_per_target_scripting_defines() {
+        let mut settings = unbound_project::Settings::default();
+        settings.product_name = "SampleApp".to_string();
+        settings.company_name = "SampleCo".to_string();
+        settings.bundle_version = "2.1.0".to_string();
+        settings.scripting_defines.insert(
+            "Android".to_string(),
+            vec![
+                "FEATURE_ALPHA".to_string(),
+                "BUILD_ANDROID_FLAG".to_string(),
+            ],
+        );
+        settings
+            .scripting_defines
+            .insert("iPhone".to_string(), vec!["IOS_ONLY_FLAG".to_string()]);
+        settings
+            .application_identifiers
+            .insert("Android".to_string(), "com.sample.android".to_string());
+
+        let root = PathBuf::from("/tmp/sample-proj");
+        let android = build_callbacks_player_settings(&settings, &root, "Android");
+        assert_eq!(android.product_name, "SampleApp");
+        assert_eq!(android.company_name, "SampleCo");
+        assert_eq!(android.bundle_version, "2.1.0");
+        assert_eq!(android.identifier, "com.sample.android");
+        assert_eq!(
+            android.scripting_defines,
+            vec![
+                "FEATURE_ALPHA".to_string(),
+                "BUILD_ANDROID_FLAG".to_string()
+            ]
+        );
+        assert_eq!(
+            android.scripting_defines_by_group.get("Android"),
+            Some(&vec![
+                "FEATURE_ALPHA".to_string(),
+                "BUILD_ANDROID_FLAG".to_string()
+            ])
+        );
+        assert_eq!(
+            android.scripting_defines_by_group.get("iPhone"),
+            Some(&vec!["IOS_ONLY_FLAG".to_string()])
+        );
+
+        // Negative control: unconfigured platform receives empty active defines while still
+        // preserving the full per-group table.
+        let standalone = build_callbacks_player_settings(&settings, &root, "StandaloneLinux64");
+        assert!(standalone.scripting_defines.is_empty());
+        assert_eq!(standalone.identifier, "com.SampleCo.SampleApp");
+        assert!(
+            standalone
+                .scripting_defines_by_group
+                .contains_key("Android")
+        );
     }
 }

@@ -492,6 +492,67 @@ namespace Unbound.Tests
             }
         }
 
+        [Fact]
+        public void BuildCallbacksHost_ApplyPlayerSettings_PopulatesScriptingDefinesForBuildCallbacks()
+        {
+            var prevProduct = UnityEngine.ProjectInfo.ProductName;
+            var prevCompany = UnityEngine.ProjectInfo.CompanyName;
+            var prevIdentifier = UnityEngine.ProjectInfo.Identifier;
+            var prevVersion = UnityEngine.ProjectInfo.BundleVersion;
+            var prevDefines = UnityEngine.ProjectInfo.Defines;
+            var prevByGroup = new Dictionary<string, string[]>(UnityEngine.ProjectInfo.DefinesByGroup, StringComparer.Ordinal);
+            try
+            {
+                var setup = new Unbound.Host.BuildCallbacksSetup
+                {
+                    ProductName = "CallbackSample",
+                    CompanyName = "SampleStudio",
+                    Identifier = "com.sample.callback",
+                    BundleVersion = "1.4.2",
+                    ScriptingDefines = new List<string> { "ALPHA_DEFINE", "ANDROID_CUSTOM_FLAG" },
+                    ScriptingDefinesByGroup = new Dictionary<string, List<string>>(StringComparer.Ordinal)
+                    {
+                        ["Android"] = new List<string> { "ALPHA_DEFINE", "ANDROID_CUSTOM_FLAG" },
+                        ["iPhone"] = new List<string> { "IOS_CUSTOM_FLAG" },
+                    },
+                };
+
+                Unbound.Host.BuildCallbacksHost.ApplyPlayerSettings(setup);
+
+                Assert.Equal("CallbackSample", UnityEngine.ProjectInfo.ProductName);
+                Assert.Equal("SampleStudio", UnityEngine.ProjectInfo.CompanyName);
+                Assert.Equal("com.sample.callback", UnityEngine.ProjectInfo.Identifier);
+                Assert.Equal("1.4.2", UnityEngine.ProjectInfo.BundleVersion);
+                Assert.Equal(new[] { "ALPHA_DEFINE", "ANDROID_CUSTOM_FLAG" }, UnityEngine.ProjectInfo.Defines);
+                Assert.Equal("ALPHA_DEFINE;ANDROID_CUSTOM_FLAG", PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android));
+#pragma warning disable CS0618
+                Assert.Equal("ALPHA_DEFINE;ANDROID_CUSTOM_FLAG", PlayerSettings.GetScriptingDefineSymbolsForGroup(BuildTargetGroup.Android));
+#pragma warning restore CS0618
+                Assert.Equal("IOS_CUSTOM_FLAG", PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.iOS));
+                // Negative control: target group absent from defines returns empty string.
+                Assert.Equal("", PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.WebGL));
+
+                // Control: explicit empty dictionary clears stale defines instead of leaking prior state.
+                Unbound.Host.BuildCallbacksHost.ApplyPlayerSettings(new Unbound.Host.BuildCallbacksSetup
+                {
+                    ScriptingDefines = new List<string>(),
+                    ScriptingDefinesByGroup = new Dictionary<string, List<string>>(StringComparer.Ordinal),
+                });
+                Assert.Empty(UnityEngine.ProjectInfo.Defines);
+                Assert.Equal("", PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android));
+            }
+            finally
+            {
+                UnityEngine.ProjectInfo.ProductName = prevProduct;
+                UnityEngine.ProjectInfo.CompanyName = prevCompany;
+                UnityEngine.ProjectInfo.Identifier = prevIdentifier;
+                UnityEngine.ProjectInfo.BundleVersion = prevVersion;
+                UnityEngine.ProjectInfo.Defines = prevDefines;
+                UnityEngine.ProjectInfo.DefinesByGroup = prevByGroup;
+                PlayerSettings.RefreshApplicationIdentifier();
+            }
+        }
+
         [Serializable]
         struct SampleModifierPayload
         {

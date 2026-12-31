@@ -42,6 +42,12 @@ internal sealed class BuildCallbacksSetup
     public string WorkingDirectory { get; set; } = "";
     public string Platform { get; set; } = "";
     public string? IosSdk { get; set; }
+    public string? ProductName { get; set; }
+    public string? CompanyName { get; set; }
+    public string? Identifier { get; set; }
+    public string? BundleVersion { get; set; }
+    public List<string>? ScriptingDefines { get; set; }
+    public Dictionary<string, List<string>>? ScriptingDefinesByGroup { get; set; }
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
     public List<string> ExtraPlugins { get; set; } = new();
@@ -245,6 +251,23 @@ public static partial class BuildCallbacksHost
         return 0;
     }
 
+    internal static void ApplyPlayerSettings(BuildCallbacksSetup setup)
+    {
+        if (!string.IsNullOrEmpty(setup.ProductName))
+            ProjectInfo.ProductName = setup.ProductName;
+        if (!string.IsNullOrEmpty(setup.CompanyName))
+            ProjectInfo.CompanyName = setup.CompanyName;
+        if (!string.IsNullOrEmpty(setup.Identifier))
+            ProjectInfo.Identifier = setup.Identifier;
+        if (!string.IsNullOrEmpty(setup.BundleVersion))
+            ProjectInfo.BundleVersion = setup.BundleVersion;
+        if (setup.ScriptingDefines != null)
+            ProjectInfo.Defines = setup.ScriptingDefines.ToArray();
+        if (setup.ScriptingDefinesByGroup != null)
+            ProjectInfo.DefinesByGroup = setup.ScriptingDefinesByGroup.ToDictionary(
+                p => p.Key, p => p.Value.ToArray(), StringComparer.Ordinal);
+    }
+
     internal static BuildCallbacksPrepareResponse Prepare(BuildCallbacksSetup setup)
     {
         UnityEditor.Build.Content.ContentBuildInterface.ClearInspectCache();
@@ -297,7 +320,9 @@ public static partial class BuildCallbacksHost
             : setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
         GameDomain.NativePlugins = setup.NativePlugins ?? new List<string>();
         GameDomain.PreloadedNativePlugins = setup.PreloadedNativePlugins ?? new List<string>();
+        ApplyPlayerSettings(setup);
         ApplyTargetBuildContext(setup.Platform, setup.IosSdk);
+        PlayerSettings.RefreshApplicationIdentifier();
 
         var assemblies = new List<GameAssembly>();
         var added = new HashSet<string>(StringComparer.Ordinal);
