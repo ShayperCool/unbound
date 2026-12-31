@@ -2,6 +2,7 @@
 //! (LZ4 chunked or uncompressed streamed blocks).
 
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -129,6 +130,73 @@ fn lz4_sys_hc_block(src: &[u8], out: &mut Vec<u8>) -> Result<()> {
     anyhow::ensure!(written > 0 || src.is_empty(), "LZ4HC compression failed");
     out.truncate(start + written.max(0) as usize);
     Ok(())
+}
+
+/// Result of [`cache_form_file_with`]: space reserved in the cache and whether the archive had to
+/// be rewritten (versus copied directly from `source` to `dest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheFormFile {
+    pub rewritten: bool,
+    pub required_space: u64,
+}
+
+/// Pure-Rust file-to-file cache-form conversion (LZ4 when `compress` is true, uncompressed
+/// streamed blocks otherwise), using [`CacheCompression::Lz4Flex`] for lightweight/mobile players.
+pub fn cache_form_file(source: &Path, dest: &Path, compress: bool) -> Result<CacheFormFile> {
+    cache_form_file_with(source, dest, compress, CacheCompression::Lz4Flex)
+}
+
+/// Prepares the AssetBundle archive at `source` into `dest` for the AssetBundle cache using the
+/// selected [`CacheCompression`] backend. When the archive is already in cache form (for example,
+/// LZ4 blocks while `compress` is true), validates only the header/directory via
+/// [`Layout::read_from_file`] and copies `source` to `dest` directly on disk without loading the
+/// archive into heap memory.
+pub fn cache_form_file_with(
+    source: &Path,
+    dest: &Path,
+    compress: bool,
+    compression: CacheCompression,
+) -> Result<CacheFormFile> {
+    let file = std::fs::File::open(source)
+        .with_context(|| format!("opening downloaded bundle {}", source.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("reading bundle metadata {}", source.display()))?
+        .len();
+    let layout = Layout::read_from_file(&file, 0, file_len)?;
+    if !cache_needs_rewrite(&layout.blocks, compress) {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, dest).with_context(|| {
+            format!(
+                "copying cached bundle {} -> {}",
+                source.display(),
+                dest.display()
+            )
+        })?;
+        return Ok(CacheFormFile {
+            rewritten: false,
+            required_space: file_len,
+        });
+    }
+    drop(file);
+    let data = std::fs::read(source)
+        .with_context(|| format!("reading downloaded bundle {}", source.display()))?;
+    let form = cache_form_with(&data, compress, compression)?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, &form.data)
+        .with_context(|| format!("writing cached bundle {}", dest.display()))?;
+    Ok(CacheFormFile {
+        rewritten: form.rewritten,
+        required_space: form.required_space,
+    })
 }
 
 /// Pure-Rust cache-form conversion (LZ4 when `compress` is true, uncompressed streamed blocks

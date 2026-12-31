@@ -30,7 +30,7 @@ use self::documents::{external_reference, prepare_documents_with};
 pub use self::archive::{Archive, DocumentsRequest, OpenBundle, parse_documents_key};
 pub use self::cache::{
     CACHE_REWRITTEN_FLAGS_LZ4, CACHE_REWRITTEN_FLAGS_LZ4HC, CacheCompression, CacheForm,
-    cache_form, cache_form_with,
+    CacheFormFile, cache_form, cache_form_file, cache_form_file_with, cache_form_with,
 };
 pub use self::chunked::{
     evict_global_block_cache, global_block_cache_budget, global_block_cache_bytes,

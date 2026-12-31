@@ -889,10 +889,11 @@ pub(super) fn bundle_cache_form(request: &str) -> Result<String> {
         compress: bool,
     }
     let r: Request = serde_json::from_str(request)?;
-    let data =
-        std::fs::read(&r.source).with_context(|| format!("reading the download {}", r.source))?;
-    let form = unbound_assets::bundle_cache::cache_form(&data, r.compress)?;
-    std::fs::write(&r.dest, &form.data).with_context(|| format!("writing {}", r.dest))?;
+    let form = unbound_assets::bundle_cache::cache_form_file(
+        std::path::Path::new(&r.source),
+        std::path::Path::new(&r.dest),
+        r.compress,
+    )?;
     Ok(
         serde_json::json!({ "required": form.required_space, "rewritten": form.rewritten })
             .to_string(),

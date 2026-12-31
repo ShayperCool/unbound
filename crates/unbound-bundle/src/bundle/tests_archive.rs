@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::archive::{Archive, ArchiveStorage};
-use super::cache::{CACHE_REWRITTEN_FLAGS_LZ4, cache_form};
+use super::cache::{CACHE_REWRITTEN_FLAGS_LZ4, cache_form, cache_form_file};
 #[cfg(feature = "lz4-hc")]
 use super::cache::{CACHE_REWRITTEN_FLAGS_LZ4HC, CacheCompression, cache_form_with};
 use super::compression::decompress_into;
@@ -253,6 +253,49 @@ fn cache_form_lz4_flex_uses_lz4_info_flags_and_preserves_content() {
     assert_eq!(flags, CACHE_REWRITTEN_FLAGS_LZ4);
     let parsed = Bundle::parse(&uncompressed.data).unwrap();
     assert_eq!(parsed.files[0].data, body);
+}
+
+#[test]
+fn cache_form_file_copies_compatible_archives_and_rewrites_incompatible_ones() {
+    let body: Vec<u8> = (0..150_000usize)
+        .map(|i| ((i * 19 + 7) % 251) as u8)
+        .collect();
+    let (raw_bundle, _) = archive(&[(&body, 0)], &[(0, body.len(), "CAB-a")]);
+    let lz4_bundle = cache_form(&raw_bundle, true).unwrap().data;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "unbound-cache-form-file-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Already LZ4 with compress=true -> direct disk copy (rewritten=false, byte-identical).
+    let lz4_src = tmp.join("already_lz4.bundle");
+    let lz4_dst = tmp.join("nested/kept_lz4.bundle");
+    std::fs::write(&lz4_src, &lz4_bundle).unwrap();
+    let kept = cache_form_file(&lz4_src, &lz4_dst, true).unwrap();
+    assert!(!kept.rewritten);
+    assert_eq!(kept.required_space, lz4_bundle.len() as u64);
+    assert_eq!(std::fs::read(&lz4_dst).unwrap(), lz4_bundle);
+
+    // Uncompressed with compress=true -> rewritten to LZ4.
+    let raw_src = tmp.join("raw.bundle");
+    let rw_dst = tmp.join("rewritten.bundle");
+    std::fs::write(&raw_src, &raw_bundle).unwrap();
+    let rewritten = cache_form_file(&raw_src, &rw_dst, true).unwrap();
+    assert!(rewritten.rewritten);
+    let parsed = Bundle::parse(&std::fs::read(&rw_dst).unwrap()).unwrap();
+    assert_eq!(parsed.files[0].data, body);
+
+    // Invalid archive fails cleanly without writing dest.
+    let bad_src = tmp.join("bad.bundle");
+    let bad_dst = tmp.join("bad_out.bundle");
+    std::fs::write(&bad_src, b"not-a-unityfs-bundle").unwrap();
+    assert!(cache_form_file(&bad_src, &bad_dst, true).is_err());
+    assert!(!bad_dst.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[cfg(feature = "lz4-hc")]
@@ -561,7 +604,7 @@ fn lzma_bundle_achieves_real_lz77_compression_and_decodes_in_both_backends() {
         }],
     };
     let (lzma_bytes, lzma_crc) = bundle.write_with_compression(1, false).unwrap();
-    let (lz4hc_bytes, lz4hc_crc) = bundle.write_with_compression(3, false).unwrap();
+    let (_lz4hc_bytes, lz4hc_crc) = bundle.write_with_compression(3, false).unwrap();
     assert_eq!(lzma_crc, lz4hc_crc);
 
     #[cfg(feature = "native-lzma")]

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use unbound_bundle::bundle::{
-    Archive, CrcMismatch, NODE_SERIALIZED, OpenBundle, cache_form, parse_documents_key,
+    Archive, CrcMismatch, NODE_SERIALIZED, OpenBundle, cache_form_file, parse_documents_key,
 };
 
 fn bundles() -> &'static Mutex<HashMap<u64, Arc<OpenBundle>>> {
@@ -267,14 +267,7 @@ pub fn cache_form_request(request: &str) -> Result<String> {
         compress: bool,
     }
     let r: Request = serde_json::from_str(request)?;
-    let data = std::fs::read(&r.source)
-        .with_context(|| format!("reading downloaded bundle {}", r.source))?;
-    let form = cache_form(&data, r.compress)?;
-    if let Some(parent) = Path::new(&r.dest).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&r.dest, &form.data)
-        .with_context(|| format!("writing cached bundle {}", r.dest))?;
+    let form = cache_form_file(Path::new(&r.source), Path::new(&r.dest), r.compress)?;
     Ok(json!({ "required": form.required_space, "rewritten": form.rewritten }).to_string())
 }
 

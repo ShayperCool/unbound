@@ -15,9 +15,11 @@
 //! source archive uncompressed: its header, its block information (16 hash bytes, a count and ten
 //! bytes per block), its directory (a count and 21 bytes plus the path per file) and its content.
 
+use std::path::Path;
+
 use anyhow::Result;
 
-pub use unbound_bundle::bundle::CacheForm;
+pub use unbound_bundle::bundle::{CacheForm, CacheFormFile};
 
 /// The form the cache keeps a downloaded archive in, LZ4 when `compress`, else uncompressed,
 /// using reference LZ4 / LZ4HC compression matching the Unity 6000.0.71f1 Editor
@@ -25,6 +27,17 @@ pub use unbound_bundle::bundle::CacheForm;
 pub fn cache_form(data: &[u8], compress: bool) -> Result<CacheForm> {
     unbound_bundle::bundle::cache_form_with(
         data,
+        compress,
+        unbound_bundle::bundle::CacheCompression::ReferenceLz4Hc,
+    )
+}
+
+/// File-to-file variant of [`cache_form`] that copies already-compatible archives directly on disk
+/// without loading the whole archive into heap memory.
+pub fn cache_form_file(source: &Path, dest: &Path, compress: bool) -> Result<CacheFormFile> {
+    unbound_bundle::bundle::cache_form_file_with(
+        source,
+        dest,
         compress,
         unbound_bundle::bundle::CacheCompression::ReferenceLz4Hc,
     )
