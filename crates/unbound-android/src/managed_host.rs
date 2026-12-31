@@ -716,9 +716,13 @@ const ANDROID_PREFETCH_TEXTURE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Bounded handoff budget for prefetched decoded `.udoc` (`UYB2`/`UYB3`) payloads waiting to be
 /// consumed by `unbound_android_load_documents`.
 const ANDROID_PREFETCH_DOCS_MAX_BYTES: usize = 12 * 1024 * 1024;
-/// Cap on how many `.udoc` documents a single `scene-prefetch` / `assets-prefetch` walks and
-/// pre-reads to keep memory and latency bounded on large packs.
+/// Cap on how many `.udoc` / `.umesh` documents a single `scene-prefetch` / `assets-prefetch`
+/// walks and pre-reads to keep memory and latency bounded on large packs.
 const ANDROID_PREFETCH_MAX_DOCS: usize = 256;
+/// Maximum dependency hop depth walked by Android background prefetch (`Scene -> Prefab ->
+/// Nested Prefab / .umesh -> Material -> Texture/Audio`), bounded by `ANDROID_PREFETCH_MAX_DOCS`,
+/// `ANDROID_PREFETCH_DOCS_MAX_BYTES`, and `ANDROID_PREFETCH_TEXTURE_MAX_BYTES`.
+const ANDROID_PREFETCH_FOLLOW_DEPTH: u8 = 3;
 /// Cap on how many leaf-first preload GUIDs `scene-prefetch` reports back to managed preload.
 const ANDROID_PREFETCH_MAX_REPORTED_GUIDS: usize = 512;
 
@@ -741,10 +745,14 @@ struct AndroidPrefetchState {
     cleared_through: u64,
     textures: HashMap<String, AndroidPrefetchedTexture>,
     texture_bytes: usize,
+    /// Textures already imported on the main thread during an active prefetch generation (`guid ->
+    /// active generation`), so background workers skip redundant decodes and avoid retaining
+    /// already-loaded textures in `textures`. Cleared on `clear_android_prefetch`.
+    consumed_textures: HashMap<String, u64>,
     docs: HashMap<String, (u64, Vec<u8>)>,
     doc_bytes: usize,
-    /// Per-generation count of dispatched `.udoc` tasks so 2-hop prefab/material discovery stays
-    /// bounded by `ANDROID_PREFETCH_MAX_DOCS`.
+    /// Per-generation set of dispatched `.udoc`/`.umesh` paths so transitive prefab/material/model
+    /// discovery stays bounded by `ANDROID_PREFETCH_MAX_DOCS`.
     dispatched_docs: HashMap<u64, HashSet<String>>,
 }
 
@@ -765,6 +773,12 @@ enum AndroidPrefetchTask {
         asset: Arc<IndexedAsset>,
     },
     Doc {
+        generation: u64,
+        pack_path: String,
+        local_file: PathBuf,
+        follow_depth: u8,
+    },
+    UmeshDocs {
         generation: u64,
         pack_path: String,
         local_file: PathBuf,
@@ -805,9 +819,44 @@ fn enqueue_android_prefetch_tasks(tasks: Vec<AndroidPrefetchTask>) {
     }
     let pool = android_prefetch_pool();
     if let Ok(mut q) = pool.queue.lock() {
-        q.extend(tasks);
+        enqueue_android_prefetch_into_queue(&mut q, tasks);
         pool.cv.notify_all();
     }
+}
+
+/// Inserts `.udoc` graph-discovery tasks at the front of `q` (preserving their batch order) so
+/// lightweight transitive dependency discovery never starves behind slow texture/model decodes,
+/// while appending heavier `.umesh`, audio, and texture tasks at the back.
+fn enqueue_android_prefetch_into_queue(
+    q: &mut VecDeque<AndroidPrefetchTask>,
+    tasks: Vec<AndroidPrefetchTask>,
+) {
+    let mut doc_tasks = Vec::new();
+    for task in tasks {
+        if matches!(task, AndroidPrefetchTask::Doc { .. }) {
+            doc_tasks.push(task);
+        } else {
+            q.push_back(task);
+        }
+    }
+    for task in doc_tasks.into_iter().rev() {
+        q.push_front(task);
+    }
+}
+
+fn mark_android_texture_consumed(guid: &str) {
+    if let Ok(mut st) = android_prefetch().lock() {
+        let active_gen = st.next_generation;
+        if active_gen > st.cleared_through {
+            st.consumed_textures.insert(guid.to_string(), active_gen);
+        }
+    }
+}
+
+fn is_android_texture_consumed(st: &AndroidPrefetchState, generation: u64, guid: &str) -> bool {
+    st.consumed_textures
+        .get(guid)
+        .is_some_and(|&consumed_gen| consumed_gen >= generation)
 }
 
 #[inline]
@@ -835,6 +884,7 @@ fn android_prefetch_worker_loop(pool: Arc<AndroidPrefetchPool>) {
                     if st.cleared_through >= generation
                         || st.texture_bytes >= ANDROID_PREFETCH_TEXTURE_MAX_BYTES
                         || st.textures.contains_key(&asset.guid)
+                        || is_android_texture_consumed(&st, generation, &asset.guid)
                     {
                         continue;
                     }
@@ -904,6 +954,41 @@ fn android_prefetch_worker_loop(pool: Arc<AndroidPrefetchPool>) {
                 }
                 insert_prefetched_android_doc(generation, pack_path, decoded);
             }
+            AndroidPrefetchTask::UmeshDocs {
+                generation,
+                pack_path,
+                local_file,
+                follow_depth,
+            } => {
+                if is_android_prefetch_cancelled(generation) {
+                    continue;
+                }
+                let skip = android_prefetch().lock().ok().is_some_and(|st| {
+                    st.cleared_through >= generation
+                        || st.doc_bytes >= ANDROID_PREFETCH_DOCS_MAX_BYTES
+                        || st.docs.contains_key(&pack_path)
+                });
+                if skip {
+                    continue;
+                }
+                let Ok(decoded) = read_umesh_docs_fast(&pack_path, &local_file) else {
+                    continue;
+                };
+                if is_android_prefetch_cancelled(generation) {
+                    continue;
+                }
+                if follow_depth > 0
+                    && let Ok(guids) = unbound_scene::extract_uyb_guids(&decoded)
+                {
+                    let follow_tasks = collect_android_follow_tasks(
+                        generation,
+                        &guids,
+                        follow_depth.saturating_sub(1),
+                    );
+                    enqueue_android_prefetch_tasks(follow_tasks);
+                }
+                insert_prefetched_android_doc(generation, pack_path, decoded);
+            }
         }
     }
 }
@@ -924,6 +1009,7 @@ fn collect_android_follow_tasks(
     candidate_hex.dedup();
 
     let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
 
@@ -939,10 +1025,10 @@ fn collect_android_follow_tasks(
             continue;
         };
         if asset.kind.eq_ignore_ascii_case("texture") {
-            if st
-                .as_ref()
-                .is_some_and(|s| s.textures.contains_key(&asset.guid))
-            {
+            if st.as_ref().is_some_and(|s| {
+                s.textures.contains_key(&asset.guid)
+                    || is_android_texture_consumed(s, generation, &asset.guid)
+            }) {
                 continue;
             }
             tex_tasks.push(AndroidPrefetchTask::Texture {
@@ -978,15 +1064,42 @@ fn collect_android_follow_tasks(
                     follow_depth: next_follow_depth,
                 });
             }
+        } else if asset
+            .local_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+        {
+            let should_queue = if let Some(s) = st.as_mut() {
+                if s.docs.contains_key(&asset.pack_path) {
+                    false
+                } else {
+                    let seen = s.dispatched_docs.entry(generation).or_default();
+                    seen.len() < ANDROID_PREFETCH_MAX_DOCS && seen.insert(asset.pack_path.clone())
+                }
+            } else {
+                false
+            };
+            if should_queue {
+                umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                    generation,
+                    pack_path: asset.pack_path.clone(),
+                    local_file: asset.local_file.clone(),
+                    follow_depth: next_follow_depth,
+                });
+            }
         }
     }
     drop(st);
     drop(table);
 
-    // Queue `.udoc` docs first (warms `.udocpack` LRU & deferred prefabs immediately), followed by
-    // audio clip prefetch, then heavy texture decodes.
-    let mut all = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
+    // Queue `.udoc` docs first (pushed to queue front so dependency discovery completes before
+    // heavy decodes), followed by `.umesh` doc blobs, audio clip prefetch, then textures.
+    let mut all = Vec::with_capacity(
+        doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
+    );
     all.extend(doc_tasks);
+    all.extend(umesh_tasks);
     all.extend(audio_tasks);
     all.extend(tex_tasks);
     all
@@ -1006,6 +1119,7 @@ fn insert_prefetched_android_texture(
         return;
     };
     if st.cleared_through >= generation
+        || is_android_texture_consumed(&st, generation, &guid)
         || st.texture_bytes.saturating_add(byte_len) > ANDROID_PREFETCH_TEXTURE_MAX_BYTES
     {
         return;
@@ -1071,6 +1185,7 @@ fn clear_android_prefetch(generation: u64) -> usize {
         st.textures.clear();
         st.textures.shrink_to_fit();
         st.texture_bytes = 0;
+        st.consumed_textures.clear();
         st.docs.clear();
         st.docs.shrink_to_fit();
         st.doc_bytes = 0;
@@ -1087,6 +1202,7 @@ fn clear_android_prefetch(generation: u64) -> usize {
         ANDROID_PREFETCH_CANCEL_GEN.store(generation, Ordering::Release);
     }
     st.dispatched_docs.retain(|&g, _| g > generation);
+    st.consumed_textures.retain(|_, g| *g > generation);
     st.textures.retain(|_, (g, byte_len, _, _)| {
         if *g <= generation {
             freed = freed.saturating_add(*byte_len);
@@ -1111,7 +1227,8 @@ fn clear_android_prefetch(generation: u64) -> usize {
         q.retain(|task| match task {
             AndroidPrefetchTask::Texture { generation: g, .. }
             | AndroidPrefetchTask::Audio { generation: g, .. }
-            | AndroidPrefetchTask::Doc { generation: g, .. } => *g > generation,
+            | AndroidPrefetchTask::Doc { generation: g, .. }
+            | AndroidPrefetchTask::UmeshDocs { generation: g, .. } => *g > generation,
         });
     }
     freed
@@ -1153,6 +1270,7 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut tex_guids: Vec<String> = Vec::new();
     let mut other_guids: Vec<String> = Vec::new();
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
@@ -1180,14 +1298,30 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
             {
                 other_guids.push(hex);
-                if doc_tasks.len() < ANDROID_PREFETCH_MAX_DOCS
+                if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
                     && seen_doc_paths.insert(asset.pack_path.clone())
                 {
                     doc_tasks.push(AndroidPrefetchTask::Doc {
                         generation,
                         pack_path: asset.pack_path.clone(),
                         local_file: asset.local_file.clone(),
-                        follow_depth: 1,
+                        follow_depth: ANDROID_PREFETCH_FOLLOW_DEPTH,
+                    });
+                }
+            } else if asset
+                .local_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+            {
+                if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
+                    && seen_doc_paths.insert(asset.pack_path.clone())
+                {
+                    umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                        generation,
+                        pack_path: asset.pack_path.clone(),
+                        local_file: asset.local_file.clone(),
+                        follow_depth: ANDROID_PREFETCH_FOLLOW_DEPTH,
                     });
                 }
             }
@@ -1210,10 +1344,18 @@ fn handle_android_scene_prefetch(req_str: &str) -> anyhow::Result<String> {
         reported.push(g);
     }
 
-    // Queue `.udoc` docs FIRST (warms `.udocpack` chunks & deferred prefabs immediately), followed
-    // by audio clip prefetch, then heavy texture decodes so prefabs are never starved behind textures.
-    let mut all_tasks = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
+    // Reverse worker texture order relative to `reported` so background workers decode from the
+    // tail while managed `stepPreload` imports from the head, avoiding simultaneous duplicate
+    // decode collisions on the first textures.
+    tex_tasks.reverse();
+
+    // Queue `.udoc` docs FIRST (pushed to queue front so multi-hop discovery completes first),
+    // followed by `.umesh` doc blobs, audio clip prefetch, then heavy texture decodes.
+    let mut all_tasks = Vec::with_capacity(
+        doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
+    );
     all_tasks.extend(doc_tasks);
+    all_tasks.extend(umesh_tasks);
     all_tasks.extend(audio_tasks);
     all_tasks.extend(tex_tasks);
     enqueue_android_prefetch_tasks(all_tasks);
@@ -1239,6 +1381,7 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
     let mut tex_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut audio_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut doc_tasks: Vec<AndroidPrefetchTask> = Vec::new();
+    let mut umesh_tasks: Vec<AndroidPrefetchTask> = Vec::new();
     let mut seen: HashSet<String> = HashSet::with_capacity(req.guids.len());
     let mut seen_doc_paths: HashSet<String> = HashSet::new();
     if let Ok(table) = extracted_assets().lock() {
@@ -1260,7 +1403,7 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
                     generation,
                     asset: Arc::clone(asset),
                 });
-            } else if doc_tasks.len() < ANDROID_PREFETCH_MAX_DOCS
+            } else if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
                 && asset
                     .local_file
                     .extension()
@@ -1272,7 +1415,21 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
                     generation,
                     pack_path: asset.pack_path.clone(),
                     local_file: asset.local_file.clone(),
-                    follow_depth: 1,
+                    follow_depth: ANDROID_PREFETCH_FOLLOW_DEPTH,
+                });
+            } else if seen_doc_paths.len() < ANDROID_PREFETCH_MAX_DOCS
+                && asset
+                    .local_file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+                && seen_doc_paths.insert(asset.pack_path.clone())
+            {
+                umesh_tasks.push(AndroidPrefetchTask::UmeshDocs {
+                    generation,
+                    pack_path: asset.pack_path.clone(),
+                    local_file: asset.local_file.clone(),
+                    follow_depth: ANDROID_PREFETCH_FOLLOW_DEPTH,
                 });
             }
         }
@@ -1282,8 +1439,11 @@ fn handle_android_assets_prefetch(req_str: &str) -> anyhow::Result<String> {
     {
         st.dispatched_docs.insert(generation, seen_doc_paths);
     }
-    let mut all_tasks = Vec::with_capacity(doc_tasks.len() + audio_tasks.len() + tex_tasks.len());
+    let mut all_tasks = Vec::with_capacity(
+        doc_tasks.len() + umesh_tasks.len() + audio_tasks.len() + tex_tasks.len(),
+    );
     all_tasks.extend(doc_tasks);
+    all_tasks.extend(umesh_tasks);
     all_tasks.extend(audio_tasks);
     all_tasks.extend(tex_tasks);
     if all_tasks.is_empty() {
@@ -1337,13 +1497,58 @@ fn read_asset_bytes(pack_path: &str, local_file: &std::path::Path) -> Option<Vec
     None
 }
 
-/// Maximum byte size of a single `.umesh` file kept in the 1-entry MRU APK cache so multi-mesh
-/// models avoid re-reading and re-decompressing the same APK entry for every sub-mesh without
-/// retaining unbounded memory.
+/// Bounded total byte budget and entry cap for `.umesh` APK payloads retained in the LRU cache
+/// so multi-model scenes avoid re-reading and re-decompressing the same APK entries between
+/// document load and mesh upload without exceeding the 4 MiB ceiling.
 const UMESH_MRU_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const UMESH_LRU_CACHE_MAX_ENTRIES: usize = 8;
 
-static LAST_UMESH_BYTES: OnceLock<Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct UmeshBytesLru {
+    entries: VecDeque<(String, std::sync::Arc<Vec<u8>>)>,
+    total_bytes: usize,
+}
+
+impl UmeshBytesLru {
+    fn get(&mut self, pack_path: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        let pos = self.entries.iter().position(|(p, _)| p == pack_path)?;
+        let entry = self.entries.remove(pos)?;
+        let arc = std::sync::Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(arc)
+    }
+
+    fn insert(&mut self, pack_path: String, arc: std::sync::Arc<Vec<u8>>) {
+        let len = arc.len();
+        if len > UMESH_MRU_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == &pack_path)
+            && let Some((_, old)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.entries.len() >= UMESH_LRU_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(len) > UMESH_MRU_CACHE_MAX_BYTES
+        {
+            let Some((_, evicted)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back((pack_path, arc));
+    }
+
+    fn clear(&mut self) -> usize {
+        let freed = self.total_bytes;
+        self.entries.clear();
+        self.total_bytes = 0;
+        freed
+    }
+}
+
+static LAST_UMESH_BYTES: OnceLock<Mutex<UmeshBytesLru>> = OnceLock::new();
 
 static UDOC_PACK: OnceLock<
     Mutex<Option<std::sync::Arc<unbound_bundle::udocpack::UdocPackReader>>>,
@@ -1452,10 +1657,10 @@ fn trim_native_caches_inner(clear_udocpack_full: bool) -> NativeCacheTrimStats {
     stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_prefetch);
     if let Some(cache) = LAST_UMESH_BYTES.get()
         && let Ok(mut guard) = cache.lock()
-        && let Some((_, bytes)) = guard.take()
     {
-        stats.cleared_umesh_bytes = bytes.len();
-        stats.freed_bytes = stats.freed_bytes.saturating_add(bytes.len());
+        let cleared = guard.clear();
+        stats.cleared_umesh_bytes = cleared;
+        stats.freed_bytes = stats.freed_bytes.saturating_add(cleared);
     }
     if let Some(cache) = TRACED_SPRITE_TEXELS.get()
         && let Ok(mut guard) = cache.lock()
@@ -1596,12 +1801,11 @@ fn read_umesh_bytes_cached(
     pack_path: &str,
     local_file: &std::path::Path,
 ) -> anyhow::Result<std::sync::Arc<Vec<u8>>> {
-    let cache = LAST_UMESH_BYTES.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_path, cached_bytes)) = guard.as_ref()
-        && cached_path == pack_path
+    let cache = LAST_UMESH_BYTES.get_or_init(|| Mutex::new(UmeshBytesLru::default()));
+    if let Ok(mut guard) = cache.lock()
+        && let Some(cached_bytes) = guard.get(pack_path)
     {
-        return Ok(std::sync::Arc::clone(cached_bytes));
+        return Ok(cached_bytes);
     }
     let bytes = read_asset_bytes(pack_path, local_file)
         .ok_or_else(|| anyhow::anyhow!("missing .umesh asset {pack_path}"))?;
@@ -1609,7 +1813,7 @@ fn read_umesh_bytes_cached(
     if arc.len() <= UMESH_MRU_CACHE_MAX_BYTES
         && let Ok(mut guard) = cache.lock()
     {
-        *guard = Some((pack_path.to_string(), std::sync::Arc::clone(&arc)));
+        guard.insert(pack_path.to_string(), std::sync::Arc::clone(&arc));
     }
     Ok(arc)
 }
@@ -2461,6 +2665,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     }
     let slice = unsafe { std::slice::from_raw_parts(guid, guid_len as usize) };
     let guid_str = String::from_utf8_lossy(slice).to_ascii_lowercase();
+    mark_android_texture_consumed(&guid_str);
     let (gpu_texture, info) = if let Some(prefetched) = take_prefetched_android_texture(&guid_str) {
         prefetched
     } else {
@@ -3414,7 +3619,7 @@ pub unsafe extern "C" fn unbound_android_call(
             let (cached_models, cached_model_bytes) = LAST_UMESH_BYTES
                 .get()
                 .and_then(|m| m.lock().ok())
-                .and_then(|g| g.as_ref().map(|(_, bytes)| (1usize, bytes.len())))
+                .map(|g| (g.entries.len(), g.total_bytes))
                 .unwrap_or((0, 0));
             let reply = unbound_mobile_runtime::rpc::memory_stats_json(
                 sprite_textures,
@@ -4092,6 +4297,10 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
         {
+            if let Some(prefetched) = take_prefetched_android_doc(&pack_path) {
+                unsafe { *out_buf = NativeBuffer::from_vec(prefetched) };
+                return 0;
+            }
             match read_umesh_docs_fast(&pack_path, &local_file) {
                 Ok(decoded) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
@@ -10321,23 +10530,25 @@ no colon here
 
         // Seed LAST_UMESH_BYTES directly to simulate a decoded model retained from boot/scene load.
         let umesh_payload = vec![0xABu8; 256 * 1024];
-        *LAST_UMESH_BYTES
-            .get_or_init(|| Mutex::new(None))
+        LAST_UMESH_BYTES
+            .get_or_init(|| Mutex::new(UmeshBytesLru::default()))
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((
-            "test-trim-rpc.umesh".to_string(),
-            std::sync::Arc::new(umesh_payload),
-        ));
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "test-trim-rpc.umesh".to_string(),
+                std::sync::Arc::new(umesh_payload),
+            );
 
         for method in ["bundle-trim-caches", "trim-native-caches"] {
             if method == "trim-native-caches" {
-                *LAST_UMESH_BYTES
-                    .get_or_init(|| Mutex::new(None))
+                LAST_UMESH_BYTES
+                    .get_or_init(|| Mutex::new(UmeshBytesLru::default()))
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((
-                    "test-trim-rpc-2.umesh".to_string(),
-                    std::sync::Arc::new(vec![0xCDu8; 128 * 1024]),
-                ));
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        "test-trim-rpc-2.umesh".to_string(),
+                        std::sync::Arc::new(vec![0xCDu8; 128 * 1024]),
+                    );
             }
             let mut out = NativeBuffer::empty();
             let req = b"{}";
@@ -10807,6 +11018,397 @@ no colon here
         let (rc_missing, _) = load_doc("Assets/UI/DoesNotExist.uss");
         assert_eq!(rc_missing, 1);
 
+        register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scene_prefetch_walks_multi_hop_prefabs_umesh_prioritizes_docs_and_skips_consumed_textures() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound-android-prefetch-multihop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+
+        let make_ref_doc = |class_id: i32, file_id: i64, type_name: &str, guid: &str| {
+            let docs = vec![unbound_yaml::Document {
+                class_id,
+                file_id,
+                stripped: false,
+                type_name: type_name.into(),
+                body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                    "m_Ref".into(),
+                    unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                        ("fileID".into(), unbound_yaml::Value::Scalar("1001".into())),
+                        ("guid".into(), unbound_yaml::Value::Scalar(guid.into())),
+                    ])),
+                )])),
+            }];
+            unbound_scene::encode_documents(&docs)
+        };
+
+        // 1. Unit check for doc-first queue ordering: newly pushed Doc tasks jump ahead of queued
+        //    Texture / UmeshDocs / Audio tasks while preserving batch order.
+        let dummy_asset = Arc::new(IndexedAsset {
+            guid: "11111111111111111111111111111111".into(),
+            unity_path: "Assets/T.png".into(),
+            pack_path: "assets/t.png".into(),
+            local_file: tmp.join("assets/t.png"),
+            kind: "texture".into(),
+            main_file_id: 2800000,
+            main_name: None,
+            texture: None,
+            audio: None,
+        });
+        let mut q = VecDeque::new();
+        q.push_back(AndroidPrefetchTask::Texture {
+            generation: 1,
+            asset: Arc::clone(&dummy_asset),
+        });
+        enqueue_android_prefetch_into_queue(
+            &mut q,
+            vec![
+                AndroidPrefetchTask::Doc {
+                    generation: 1,
+                    pack_path: "assets/doc_a.udoc".into(),
+                    local_file: tmp.join("assets/doc_a.udoc"),
+                    follow_depth: 2,
+                },
+                AndroidPrefetchTask::Doc {
+                    generation: 1,
+                    pack_path: "assets/doc_b.udoc".into(),
+                    local_file: tmp.join("assets/doc_b.udoc"),
+                    follow_depth: 2,
+                },
+                AndroidPrefetchTask::UmeshDocs {
+                    generation: 1,
+                    pack_path: "assets/model.umesh".into(),
+                    local_file: tmp.join("assets/model.umesh"),
+                    follow_depth: 1,
+                },
+            ],
+        );
+        let order: Vec<&str> = q
+            .iter()
+            .map(|t| match t {
+                AndroidPrefetchTask::Doc { pack_path, .. } => pack_path.as_str(),
+                AndroidPrefetchTask::UmeshDocs { pack_path, .. } => pack_path.as_str(),
+                AndroidPrefetchTask::Texture { .. } => "texture",
+                AndroidPrefetchTask::Audio { .. } => "audio",
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "assets/doc_a.udoc",
+                "assets/doc_b.udoc",
+                "texture",
+                "assets/model.umesh"
+            ],
+            "Doc tasks must jump ahead of queued Texture tasks in batch order"
+        );
+
+        // 2. Build a 4-hop chain (Scene -> Prefab -> NestedPrefab -> Material -> DeepTexture)
+        //    plus a `.umesh` branch (Scene -> Model.umesh -> ModelTex) and a direct ConsumedTex.
+        let deep_tex_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let model_tex_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let consumed_tex_guid = "cccccccccccccccccccccccccccccccc";
+        let mat_guid = "dddddddddddddddddddddddddddddddd";
+        let nested_prefab_guid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let root_prefab_guid = "11111111111111111111111111111112";
+        let model_guid = "22222222222222222222222222222223";
+
+        let png_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x20, 0x80, 0xE0, 0xFF]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(png_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(tmp.join("assets/deep.png"), &png_bytes).unwrap();
+        std::fs::write(tmp.join("assets/model.png"), &png_bytes).unwrap();
+        std::fs::write(tmp.join("assets/consumed.png"), &png_bytes).unwrap();
+
+        let mat_uyb = make_ref_doc(21, 2100000, "Material", deep_tex_guid);
+        std::fs::write(
+            tmp.join("assets/mat.udoc"),
+            unbound_bundle::udoc::encode(&mat_uyb).unwrap(),
+        )
+        .unwrap();
+        let nested_uyb = make_ref_doc(1, 1001, "GameObject", mat_guid);
+        std::fs::write(
+            tmp.join("assets/nested.udoc"),
+            unbound_bundle::udoc::encode(&nested_uyb).unwrap(),
+        )
+        .unwrap();
+        let root_prefab_uyb = make_ref_doc(1, 1001, "GameObject", nested_prefab_guid);
+        std::fs::write(
+            tmp.join("assets/root_prefab.udoc"),
+            unbound_bundle::udoc::encode(&root_prefab_uyb).unwrap(),
+        )
+        .unwrap();
+
+        // Build a real `.umesh` container whose docs blob references `model_tex_guid`.
+        let model_uyb = make_ref_doc(23, 1001, "MeshRenderer", model_tex_guid);
+        let umesh_blob = unbound_bundle::umesh::encode(1001, &model_uyb, &[]).unwrap();
+        std::fs::write(tmp.join("assets/car.umesh"), &umesh_blob).unwrap();
+
+        let scene_docs = vec![unbound_yaml::Document {
+            class_id: 1001,
+            file_id: 1,
+            stripped: false,
+            type_name: "PrefabInstance".into(),
+            body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                (
+                    "m_SourcePrefab".into(),
+                    unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                        ("fileID".into(), unbound_yaml::Value::Scalar("1001".into())),
+                        (
+                            "guid".into(),
+                            unbound_yaml::Value::Scalar(root_prefab_guid.into()),
+                        ),
+                    ])),
+                ),
+                (
+                    "m_Model".into(),
+                    unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                        ("fileID".into(), unbound_yaml::Value::Scalar("1001".into())),
+                        (
+                            "guid".into(),
+                            unbound_yaml::Value::Scalar(model_guid.into()),
+                        ),
+                    ])),
+                ),
+                (
+                    "m_DirectTex".into(),
+                    unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                        (
+                            "fileID".into(),
+                            unbound_yaml::Value::Scalar("2800000".into()),
+                        ),
+                        (
+                            "guid".into(),
+                            unbound_yaml::Value::Scalar(consumed_tex_guid.into()),
+                        ),
+                    ])),
+                ),
+            ])),
+        }];
+        let scene_uyb = unbound_scene::encode_documents(&scene_docs);
+        std::fs::write(
+            tmp.join("assets/level.udoc"),
+            unbound_bundle::udoc::encode(&scene_uyb).unwrap(),
+        )
+        .unwrap();
+
+        let entry =
+            |guid: &str, unity: &str, pack: &str, kind: &str| crate::asset_pack::PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: unity.into(),
+                pack_path: pack.into(),
+                kind: kind.into(),
+                main_file_id: 1001,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+                audio: None,
+            };
+        let manifest = AndroidPackManifest {
+            scenes: vec![crate::asset_pack::PackedSceneEntry {
+                build_index: 0,
+                unity_path: "Assets/Scenes/Level.unity".into(),
+                pack_path: "assets/level.udoc".into(),
+            }],
+            asset_index: vec![
+                entry(
+                    deep_tex_guid,
+                    "Assets/Deep.png",
+                    "assets/deep.png",
+                    "texture",
+                ),
+                entry(
+                    model_tex_guid,
+                    "Assets/Model.png",
+                    "assets/model.png",
+                    "texture",
+                ),
+                entry(
+                    consumed_tex_guid,
+                    "Assets/Consumed.png",
+                    "assets/consumed.png",
+                    "texture",
+                ),
+                entry(mat_guid, "Assets/Mat.mat", "assets/mat.udoc", "material"),
+                entry(
+                    nested_prefab_guid,
+                    "Assets/Nested.prefab",
+                    "assets/nested.udoc",
+                    "prefab",
+                ),
+                entry(
+                    root_prefab_guid,
+                    "Assets/Root.prefab",
+                    "assets/root_prefab.udoc",
+                    "prefab",
+                ),
+                entry(model_guid, "Assets/Car.fbx", "assets/car.umesh", "model"),
+            ],
+            ..Default::default()
+        };
+        register_extracted_assets(tmp.clone(), &manifest);
+
+        let call_rpc = |method: &str, req: &str| -> (i32, String) {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            let body = if !buf.data.is_null() && buf.length > 0 {
+                let s = unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) };
+                String::from_utf8_lossy(s).into_owned()
+            } else {
+                String::new()
+            };
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, body)
+        };
+
+        let (rc, body) = call_rpc(
+            "scene-prefetch",
+            r#"{"key":"Assets/Scenes/Level.unity","packAtlases":true}"#,
+        );
+        assert_eq!(rc, 0, "scene-prefetch failed: {body}");
+        let gen1 = serde_json::from_str::<serde_json::Value>(&body).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        assert!(gen1 > 0);
+
+        // Wait for background workers to walk all 3 hops (Scene -> RootPrefab -> NestedPrefab ->
+        // Material -> DeepTexture) AND warm Car.umesh docs + ModelTex.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            if android_prefetch().lock().ok().is_some_and(|st| {
+                st.textures.contains_key(deep_tex_guid)
+                    && st.textures.contains_key(model_tex_guid)
+                    && st.docs.contains_key("assets/car.umesh")
+            }) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            ready,
+            "multi-hop scene-prefetch must warm deep prefab->material->texture AND .umesh docs->texture"
+        );
+
+        // Consuming the prefetched `.umesh` via unbound_android_load_documents succeeds cleanly
+        // and drains its prefetched doc entry.
+        let model_key = "Assets/Car.fbx";
+        let mut doc_buf = NativeBuffer::empty();
+        let doc_rc = unsafe {
+            unbound_android_load_documents(model_key.as_ptr(), model_key.len() as i32, &mut doc_buf)
+        };
+        assert_eq!(doc_rc, 0);
+        let loaded_model_uyb = if !doc_buf.data.is_null() && doc_buf.length > 0 {
+            unsafe { std::slice::from_raw_parts(doc_buf.data, doc_buf.length as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe { unbound_android_free_buffer(doc_buf) };
+        assert_eq!(loaded_model_uyb, model_uyb);
+        assert!(
+            !android_prefetch()
+                .lock()
+                .unwrap()
+                .docs
+                .contains_key("assets/car.umesh"),
+            "loading prefetched .umesh docs must consume its cache entry"
+        );
+
+        // 3. Anti-collision consumed-texture skip: mark `consumed_tex_guid` as already imported in
+        //    the active generation, verify worker insert skips it, then clear generation and verify
+        //    a later generation can prefetch it again (e.g. after UnloadUnusedAssets).
+        let _ = take_prefetched_android_texture(consumed_tex_guid);
+        let (reused_tex, reused_info) = take_prefetched_android_texture(deep_tex_guid).unwrap();
+        mark_android_texture_consumed(consumed_tex_guid);
+        insert_prefetched_android_texture(gen1, consumed_tex_guid.into(), reused_tex, reused_info);
+        assert!(
+            !android_prefetch()
+                .lock()
+                .unwrap()
+                .textures
+                .contains_key(consumed_tex_guid),
+            "already-consumed texture in active generation must not be retained in prefetch cache"
+        );
+
+        let _ = call_rpc(
+            "scene-prefetch-clear",
+            &format!(r#"{{"generation":{gen1}}}"#),
+        );
+        let (rc2, body2) = call_rpc(
+            "assets-prefetch",
+            &format!(r#"{{"guids":["{consumed_tex_guid}"]}}"#),
+        );
+        assert_eq!(rc2, 0, "second assets-prefetch failed: {body2}");
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut reprefetched = false;
+        while std::time::Instant::now() < deadline2 {
+            if android_prefetch()
+                .lock()
+                .ok()
+                .is_some_and(|st| st.textures.contains_key(consumed_tex_guid))
+            {
+                reprefetched = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            reprefetched,
+            "after clearing prior generation, a subsequent generation must be able to prefetch the texture again"
+        );
+
+        // 4. Multi-entry UmeshBytesLru holds multiple small models within the 4 MiB ceiling and
+        //    evicts oldest entries cleanly without exceeding the budget.
+        let mut lru = UmeshBytesLru::default();
+        for i in 0..10usize {
+            lru.insert(
+                format!("assets/m{i}.umesh"),
+                Arc::new(vec![i as u8; 256 * 1024]),
+            );
+        }
+        assert_eq!(lru.entries.len(), UMESH_LRU_CACHE_MAX_ENTRIES);
+        assert_eq!(lru.total_bytes, UMESH_LRU_CACHE_MAX_ENTRIES * 256 * 1024);
+        assert!(lru.get("assets/m0.umesh").is_none());
+        assert!(lru.get("assets/m9.umesh").is_some());
+        // Inserting a 3 MiB entry evicts older 256 KiB entries to stay <= 4 MiB.
+        lru.insert(
+            "assets/big.umesh".into(),
+            Arc::new(vec![0xFF; 3 * 1024 * 1024]),
+        );
+        assert!(lru.total_bytes <= UMESH_MRU_CACHE_MAX_BYTES);
+        assert!(lru.get("assets/big.umesh").is_some());
+        let before_clear = lru.total_bytes;
+        assert!(before_clear > 0);
+        assert_eq!(lru.clear(), before_clear);
+        assert!(lru.entries.is_empty());
+        assert_eq!(lru.total_bytes, 0);
+
+        let _ = trim_native_caches();
         register_extracted_assets(PathBuf::new(), &AndroidPackManifest::default());
         let _ = std::fs::remove_dir_all(&tmp);
     }
