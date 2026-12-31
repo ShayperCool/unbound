@@ -191,7 +191,7 @@ namespace UnityEngine.Tests
             Assert.Equal(60, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.ShaderIdKey)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.SubmeshOrIndexStart)));
             Assert.Equal(128, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.TaggedBlockIdx)));
-            Assert.Equal(132, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.RendererInstanceId)));
+            Assert.Equal(132, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.MaterialInstanceId)));
             Assert.Equal(136, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
 
             Assert.Equal(36, Marshal.SizeOf<NativeStateOverride>());
@@ -207,7 +207,7 @@ namespace UnityEngine.Tests
             Assert.Equal(56, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Index)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Distance)));
             Assert.Equal(84, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.GroupLevelCount)));
-            Assert.Equal(88, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.RendererInstanceId)));
+            Assert.Equal(88, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.MaterialInstanceId)));
 
             Assert.Equal(72, Marshal.SizeOf<NativeShadowEmitParams>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.SequenceStart)));
@@ -1709,27 +1709,29 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void TransparentTieBreaksBySignedRendererInstanceIdBeforeSequence()
+        public void TransparentTieBreaksBySignedMaterialInstanceIdThenSequence()
         {
+            var shader = Shader.Find("Sprites/Default") ?? Shader.Create("Tests/TransparentTie", 3000);
+            var matFirst = Track(new Material(shader));
+            var matSecond = Track(new Material(shader));
             var goFirst = Track(new GameObject("TransparentFirst"));
             var rFirst = goFirst.AddComponent<MeshRenderer>();
             var goSecond = Track(new GameObject("TransparentSecond"));
             var rSecond = goSecond.AddComponent<MeshRenderer>();
 
-            int origFirstId = rFirst.m_InstanceID;
-            int origSecondId = rSecond.m_InstanceID;
+            int origMatFirstId = matFirst.m_InstanceID;
+            int origMatSecondId = matSecond.m_InstanceID;
             try
             {
-                // Assign explicit signed instance IDs (including negative vs positive) opposite to Sequence
-                // so the test fails before the fix (which fell straight through to Sequence) and passes after.
-                // Restore original IDs in finally so RenderRegistry/ObjectRegistry teardown removes the
-                // entries under their registered hash keys.
-                rFirst.m_InstanceID = 250;
-                rSecond.m_InstanceID = -120;
+                // 1. Different materials: signed Material instance ID ascending wins even when
+                //    Sequence is opposite (matches Unity 6000.0.71f1).
+                matFirst.m_InstanceID = 250;
+                matSecond.m_InstanceID = -120;
 
                 var a = new FrameBuilder.DrawItem
                 {
                     Renderer = rFirst,
+                    Material = matFirst,
                     Queue = 3000,
                     SortingLayer = 0,
                     SortingOrder = 0,
@@ -1739,6 +1741,7 @@ namespace UnityEngine.Tests
                 var b = new FrameBuilder.DrawItem
                 {
                     Renderer = rSecond,
+                    Material = matSecond,
                     Queue = 3000,
                     SortingLayer = 0,
                     SortingOrder = 0,
@@ -1748,35 +1751,49 @@ namespace UnityEngine.Tests
 
                 Assert.True(
                     FrameBuilder.CompareForList(in b, in a, SortingCriteria.CommonTransparent) < 0,
-                    "Lower signed Renderer instance ID (-120) must sort before higher (250) even with later Sequence");
+                    "Lower signed Material instance ID (-120) must sort before higher (250) even with later Sequence");
 
                 var items = new List<FrameBuilder.DrawItem> { a, b };
                 FrameBuilder.SortForCamera(items, OpaqueSortMode.NoDistanceSort);
                 Assert.Same(rSecond, items[0].Renderer);
                 Assert.Same(rFirst, items[1].Renderer);
 
-                // Control: when the same renderer emits multiple transparent draws at equal distance,
-                // tie-breaking falls back to Sequence ascending.
-                var sameEarly = new FrameBuilder.DrawItem
+                // 2. Shared material across sequentially instantiated runtime renderers: runtime
+                //    Renderer instance IDs decrease (-2, -4, ...), so the later-instantiated
+                //    renderer has a LOWER signed Renderer instance ID but a HIGHER Sequence.
+                //    Matches Unity 6000.0.71f1: earlier Sequence draws first and later Sequence
+                //    draws second (on top), NOT inverted by negative Renderer instance ID.
+                Assert.True(rSecond.m_InstanceID < rFirst.m_InstanceID,
+                    "Control: later-instantiated runtime renderer has a lower signed instance ID");
+                var sharedEarly = new FrameBuilder.DrawItem
                 {
-                    Renderer = rSecond,
+                    Renderer = rFirst,
+                    Material = matFirst,
                     Queue = 3000,
                     Distance = 12.5f,
                     Sequence = 10,
                 };
-                var sameLate = new FrameBuilder.DrawItem
+                var sharedLate = new FrameBuilder.DrawItem
                 {
                     Renderer = rSecond,
+                    Material = matFirst,
                     Queue = 3000,
                     Distance = 12.5f,
                     Sequence = 20,
                 };
-                Assert.True(FrameBuilder.CompareForList(in sameEarly, in sameLate, SortingCriteria.CommonTransparent) < 0);
+                Assert.True(
+                    FrameBuilder.CompareForList(in sharedEarly, in sharedLate, SortingCriteria.CommonTransparent) < 0,
+                    "Shared-material equal-distance transparent ties must preserve Sequence ascending");
+
+                var sharedItems = new List<FrameBuilder.DrawItem> { sharedLate, sharedEarly };
+                FrameBuilder.SortForCamera(sharedItems, OpaqueSortMode.NoDistanceSort);
+                Assert.Same(rFirst, sharedItems[0].Renderer);
+                Assert.Same(rSecond, sharedItems[1].Renderer);
             }
             finally
             {
-                rFirst.m_InstanceID = origFirstId;
-                rSecond.m_InstanceID = origSecondId;
+                matFirst.m_InstanceID = origMatFirstId;
+                matSecond.m_InstanceID = origMatSecondId;
             }
         }
 

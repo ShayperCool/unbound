@@ -17,12 +17,12 @@ use std::cmp::Ordering;
 /// `SortingGroup` hierarchy outermost-first -> `SortingLayer` -> `SortingOrder` ->
 /// (`Queue` when neither side is grouped at this level) -> `Distance` descending ->
 /// (`Group.Id` when both sides are grouped, ungrouped before grouped when only one side is
-/// grouped so `SortingGroup` stays atomic and strict weak ordering holds, or signed `Renderer`
+/// grouped so `SortingGroup` stays atomic and strict weak ordering holds, or signed `Material`
 /// instance ID ascending when neither side is grouped) -> `Sequence` ascending.
 ///
-/// Unity's documentation leaves tie-breaking between equal-distance transparent renderers
-/// unspecified; ordering equal-distance ungrouped ties by ascending renderer instance ID gives
-/// deterministic overlap order without breaking strict weak ordering.
+/// Matches Unity 6000.0.71f1's equal-distance transparent tie-breaking: different materials order
+/// by signed material instance ID ascending, while renderers sharing a material preserve draw /
+/// registration sequence ascending.
 #[inline]
 pub(crate) fn compare_transparent(
     a: &NativeSortKey,
@@ -109,7 +109,7 @@ pub(crate) fn compare_transparent(
         if group_a != group_b {
             return group_a.cmp(&group_b);
         }
-        let c = a.renderer_instance_id.cmp(&b.renderer_instance_id);
+        let c = a.material_instance_id.cmp(&b.material_instance_id);
         if c != Ordering::Equal {
             return c;
         }

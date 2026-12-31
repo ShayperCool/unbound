@@ -243,7 +243,7 @@ impl DrawTable {
                             } else {
                                 0
                             },
-                            renderer_instance_id: e.renderer_instance_id,
+                            material_instance_id: e.material_instance_id,
                             _pad0: 0,
                         });
                     }

@@ -1022,19 +1022,20 @@ fn builtin_opaque_sorts_by_sorting_layer_order_and_sorting_group() {
 }
 
 #[test]
-fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_paths() {
+fn transparent_tie_breaks_by_signed_material_instance_id_then_sequence_across_small_and_radix_paths()
+ {
     let transparent_crit =
         SORT_CRITERIA_SORTING_LAYER | SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_BACK_TO_FRONT;
 
     for crit in [transparent_crit, SORT_MODE_BUILTIN_CAMERA] {
         // 1. Small slice (introsort path): equal layer/order/queue/distance, sequence opposite to
-        //    signed renderer_instance_id (including negative runtime instance IDs vs positive
-        //    scene IDs), plus same-renderer tie falling back to sequence ascending.
+        //    signed material_instance_id (including negative runtime instance IDs vs positive
+        //    asset IDs), plus shared-material tie falling back to sequence ascending.
         let mut small = vec![
             NativeSortKey {
                 queue: 3000,
                 distance: 10.0,
-                renderer_instance_id: 200,
+                material_instance_id: 200,
                 sequence: 1,
                 index: 0,
                 ..Default::default()
@@ -1042,7 +1043,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             NativeSortKey {
                 queue: 3000,
                 distance: 10.0,
-                renderer_instance_id: -50,
+                material_instance_id: -50,
                 sequence: 4,
                 index: 1,
                 ..Default::default()
@@ -1050,7 +1051,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             NativeSortKey {
                 queue: 3000,
                 distance: 10.0,
-                renderer_instance_id: -50,
+                material_instance_id: -50,
                 sequence: 2,
                 index: 2,
                 ..Default::default()
@@ -1058,7 +1059,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             NativeSortKey {
                 queue: 3000,
                 distance: 10.0,
-                renderer_instance_id: 50,
+                material_instance_id: 50,
                 sequence: 3,
                 index: 3,
                 ..Default::default()
@@ -1068,7 +1069,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
         assert_eq!(
             small.iter().map(|k| k.index).collect::<Vec<_>>(),
             vec![2, 1, 3, 0],
-            "crit={crit:#x}: small transparent ties must order by signed renderer_instance_id asc then sequence asc"
+            "crit={crit:#x}: small transparent ties must order by signed material_instance_id asc then sequence asc"
         );
 
         // 2. Large slice (> RADIX_SMALL_THRESHOLD, radix fast path): exercise all 3 key widths
@@ -1083,9 +1084,9 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             let mut keys = Vec::with_capacity(n);
             for i in 0..n {
                 // Intentionally cluster distances/queues/layers so many draws tie on all primary
-                // keys while having reversed sequence vs signed renderer_instance_id.
+                // keys while having reversed sequence vs signed material_instance_id.
                 let bucket = (i % 4) as i32;
-                let rid = if i % 2 == 0 {
+                let mid = if i % 2 == 0 {
                     -((i as i32) * 3 + 1)
                 } else {
                     (n as i32 - i as i32) * 5
@@ -1099,7 +1100,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
                         3000
                     },
                     distance: 25.0 + (bucket as f32) * 5.0,
-                    renderer_instance_id: rid,
+                    material_instance_id: mid,
                     sequence: (i as i64) * 2 + 1,
                     index: i as i32,
                     ..Default::default()
@@ -1117,8 +1118,8 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
         }
     }
 
-    // 3. Control: distinct SortingGroups still tie-break by group.id (not renderer_instance_id),
-    //    while members of the SAME SortingGroup tie-break by signed renderer_instance_id.
+    // 3. Control: distinct SortingGroups still tie-break by group.id (not material_instance_id),
+    //    while members of the SAME SortingGroup tie-break by signed material_instance_id.
     let levels = vec![
         NativeSortLevel {
             id: 10,
@@ -1139,7 +1140,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             distance: 10.0,
             group_level_start: 1,
             group_level_count: 1,
-            renderer_instance_id: -999, // lower renderer ID, but higher group ID (20 > 10)
+            material_instance_id: -999, // lower material ID, but higher group ID (20 > 10)
             sequence: 1,
             index: 0,
             ..Default::default()
@@ -1149,7 +1150,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             distance: 10.0,
             group_level_start: 0,
             group_level_count: 1,
-            renderer_instance_id: 500, // higher renderer ID inside group 10
+            material_instance_id: 500, // higher material ID inside group 10
             sequence: 2,
             index: 1,
             ..Default::default()
@@ -1159,7 +1160,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             distance: 10.0,
             group_level_start: 0,
             group_level_count: 1,
-            renderer_instance_id: 100, // lower renderer ID inside group 10
+            material_instance_id: 100, // lower material ID inside group 10
             sequence: 3,
             index: 2,
             ..Default::default()
@@ -1169,12 +1170,12 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
     assert_eq!(
         grouped.iter().map(|k| k.index).collect::<Vec<_>>(),
         vec![2, 1, 0],
-        "group 10 (members ordered by renderer_instance_id 100 < 500) must precede group 20"
+        "group 10 (members ordered by material_instance_id 100 < 500) must precede group 20"
     );
 
     // 4. Strict weak ordering & SortingGroup atomicity when grouped and ungrouped draws share
     //    identical (sorting_layer, sorting_order, queue, distance) with reversed
-    //    renderer_instance_id vs sequence.
+    //    material_instance_id vs sequence.
     let mixed_levels = vec![NativeSortLevel {
         id: 5,
         sorting_layer: 0,
@@ -1185,7 +1186,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
         NativeSortKey {
             queue: 3000,
             distance: 10.0,
-            renderer_instance_id: 300,
+            material_instance_id: 300,
             sequence: 1,
             index: 0, // ungrouped, higher instance ID, earliest sequence
             ..Default::default()
@@ -1195,7 +1196,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             distance: 10.0,
             group_level_start: 0,
             group_level_count: 1,
-            renderer_instance_id: 250,
+            material_instance_id: 250,
             sequence: 2,
             index: 1, // group 5, member A
             ..Default::default()
@@ -1203,7 +1204,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
         NativeSortKey {
             queue: 3000,
             distance: 10.0,
-            renderer_instance_id: 100,
+            material_instance_id: 100,
             sequence: 3,
             index: 2, // ungrouped, lower instance ID, middle sequence
             ..Default::default()
@@ -1213,7 +1214,7 @@ fn transparent_tie_breaks_by_signed_renderer_instance_id_across_small_and_radix_
             distance: 10.0,
             group_level_start: 0,
             group_level_count: 1,
-            renderer_instance_id: 50,
+            material_instance_id: 50,
             sequence: 4,
             index: 3, // group 5, member B
             ..Default::default()

@@ -491,7 +491,7 @@ fn draw_table_radix_sort_all_sizes_ties_nan_and_clear_shrink() {
                     },
                     group_level_count: 0,
                     sort_flags: 0,
-                    renderer_instance_id: if tie {
+                    material_instance_id: if tie {
                         (rng.next_u32() % 5) as i32 - 2
                     } else {
                         (rng.next_u32() % 11) as i32 - 5

@@ -62,7 +62,7 @@ fn make_entry(
         sorting_order: 0,
         renderer_priority: 0,
         tagged_block_idx: 0,
-        renderer_instance_id: 0,
+        material_instance_id: 0,
         model: IDENTITY_MATRIX,
     }
 }
@@ -237,7 +237,7 @@ fn draw_table_ffi_struct_layouts() {
     assert_eq!(offset_of!(NativeDrawEntry, queue_key), 56);
     assert_eq!(offset_of!(NativeDrawEntry, renderer_slot), 104);
     assert_eq!(offset_of!(NativeDrawEntry, tagged_block_idx), 128);
-    assert_eq!(offset_of!(NativeDrawEntry, renderer_instance_id), 132);
+    assert_eq!(offset_of!(NativeDrawEntry, material_instance_id), 132);
     assert_eq!(offset_of!(NativeDrawEntry, model), 136);
 
     assert_eq!(size_of::<NativeStateOverride>(), 36);
@@ -254,7 +254,7 @@ fn draw_table_ffi_struct_layouts() {
     assert_eq!(offset_of!(NativeSortKey, distance), 64);
     assert_eq!(offset_of!(NativeSortKey, group_level_count), 84);
     assert_eq!(offset_of!(NativeSortKey, sort_flags), 86);
-    assert_eq!(offset_of!(NativeSortKey, renderer_instance_id), 88);
+    assert_eq!(offset_of!(NativeSortKey, material_instance_id), 88);
 
     assert_eq!(size_of::<NativeShadowEmitParams>(), 72);
     assert_eq!(offset_of!(NativeShadowEmitParams, stamp), 8);

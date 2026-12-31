@@ -435,8 +435,8 @@ pub struct NativeDrawEntry {
     pub renderer_priority: i32,
     /// 1-based index into `DrawTable::tagged_blocks` (`0` = no tagged state override).
     pub tagged_block_idx: u32,
-    /// Signed Unity `Renderer.GetInstanceID()` used as transparent sort tie-breaker before sequence.
-    pub renderer_instance_id: i32,
+    /// Signed Unity `Material.GetInstanceID()` used as transparent sort tie-breaker before sequence.
+    pub material_instance_id: i32,
     pub model: [f32; 16],
 }
 
@@ -464,7 +464,7 @@ pub struct NativeSortKey {
     pub sorting_order: i32,
     pub group_level_count: u16,
     pub sort_flags: u16,
-    pub renderer_instance_id: i32,
+    pub material_instance_id: i32,
     pub _pad0: u32,
 }
 
