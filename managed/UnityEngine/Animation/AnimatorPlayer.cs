@@ -326,6 +326,7 @@ namespace Unbound.Runtime
 
         void BindClips()
         {
+            AnimationClip.PrepareHumanCurvesBatch(Graph.Clips, Controller);
             foreach (var original in Graph.Clips)
             {
                 var clip = Controller.MapClip(original);

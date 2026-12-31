@@ -251,27 +251,38 @@ namespace UnityEngine
 
         internal bool DeferredHasKeysAfterStart => m_State.m_DeferredHasKeysAfterStart;
 
-        void HydrateDeferredModelCurves()
+        /// <summary>Fetches the raw native UMC1 model-clip curve blob on the calling (main) thread
+        /// and clears the deferred tag, returning the blob for decoding on a worker thread (plus any
+        /// already-present curves in <see cref="m_State"/>).</summary>
+        internal byte[] TakeDeferredModelCurvesBlob(out List<ClipCurve> existingCurves)
         {
             var guid = m_State.m_DeferredModelGuid;
             int index = m_State.m_DeferredClipIndex;
             m_State.m_DeferredModelGuid = null;
-            if (string.IsNullOrEmpty(guid)) return;
+            existingCurves = m_State.m_Curves;
+            if (string.IsNullOrEmpty(guid)) return null;
             try
             {
                 var req = string.Concat("{\"guid\":\"", guid, "\",\"index\":",
                     index.ToString(System.Globalization.CultureInfo.InvariantCulture), "}");
                 Native.CallBinary("model-clip-curves", req, ReadOnlySpan<byte>.Empty, out var blob);
-                if (blob != null && blob.Length > 0)
-                {
-                    var decoded = new List<ClipCurve>();
-                    DecodeBinaryCurves(blob, decoded);
-                    m_State.m_Curves.AddRange(decoded);
-                }
+                return blob;
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound: loading curves of clip '{name}' ({guid}[{index}]): {e.Message}");
+                return null;
+            }
+        }
+
+        void HydrateDeferredModelCurves()
+        {
+            var blob = TakeDeferredModelCurvesBlob(out var existing);
+            if (blob != null && blob.Length > 0)
+            {
+                var decoded = new List<ClipCurve>();
+                DecodeBinaryCurves(blob, decoded);
+                existing.AddRange(decoded);
             }
         }
 

@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 using Unbound.Runtime.Humanoid;
 
@@ -534,28 +536,125 @@ namespace UnityEngine
             return i >= 0 && i < HumanClipImport.GoalFirst;
         }
 
-        /// <summary>Whether a Humanoid model clip keeps the given transform channel of a transform
-        /// that is not a bone of the human skeleton (<see cref="m_HumanTransformPaths"/>).</summary>
-        bool KeepsTransformCurves(string path, int channelBit = 7)
-        {
-            if (m_HumanTransformPaths == null) return true;
-            if (!m_HumanTransformPaths.Contains(path)) return false;
-            return m_HumanTransformChannels == null
-                || !m_HumanTransformChannels.TryGetValue(path, out int mask)
-                || (mask & channelBit) != 0;
-        }
-
         /// <summary>Converts a Humanoid model's transform curves into muscle curves (once).</summary>
         internal void ConvertHumanCurves()
         {
             if (m_HumanConverted || !HasHumanAvatar) return;
             m_HumanConverted = true;
-            ConvertHumanCurvesOnce();
+            var job = PrepareHumanConvertJob();
+            ExecuteHumanConvertJob(ref job);
+            ApplyHumanConvertJob(in job);
         }
 
-        // Separate from the per-sample guard above: its lambdas capture locals, whose closure
-        // would otherwise be allocated on every call.
-        void ConvertHumanCurvesOnce()
+        /// <summary>Batch-converts all unconverted humanoid clips referenced by an Animator
+        /// controller's graph. Resolves avatars and hydrates deferred curves on the calling (main)
+        /// thread, runs the pure-CPU retargeting and keyframe reduction in parallel across cores
+        /// when 2+ clips need conversion, then commits results back on the calling thread in
+        /// deterministic order.</summary>
+        internal static void PrepareHumanCurvesBatch(IReadOnlyList<AnimationClip> graphClips, RuntimeAnimatorController controller)
+        {
+            if (graphClips == null || graphClips.Count < 2) return;
+            List<AnimationClip> pending = null;
+            for (int i = 0; i < graphClips.Count; i++)
+            {
+                var clip = controller != null ? controller.MapClip(graphClips[i]) : graphClips[i];
+                if (clip == null || clip.m_Legacy || clip.m_HumanConverted || !clip.HasHumanAvatar) continue;
+                pending ??= new List<AnimationClip>(graphClips.Count);
+                if (!pending.Contains(clip)) pending.Add(clip);
+            }
+            if (pending == null || pending.Count < 2) return;
+
+            var jobs = new HumanConvertJob[pending.Count];
+            for (int i = 0; i < pending.Count; i++)
+            {
+                var clip = pending[i];
+                clip.m_HumanConverted = true;
+                jobs[i] = clip.PrepareHumanConvertJob();
+            }
+
+            if (Environment.ProcessorCount > 1)
+            {
+                // Longest-Processing-Time-first scheduling with rangeSize=1 so the heaviest
+                // clips start immediately on frame 0 of the batch instead of trailing at the end.
+                var order = new int[jobs.Length];
+                for (int i = 0; i < order.Length; i++) order[i] = i;
+                Array.Sort(order, (a, b) => JobWeight(in jobs[b]).CompareTo(JobWeight(in jobs[a])));
+                Parallel.ForEach(
+                    Partitioner.Create(0, order.Length, 1),
+                    range =>
+                    {
+                        for (int r = range.Item1; r < range.Item2; r++)
+                            ExecuteHumanConvertJob(ref jobs[order[r]]);
+                    });
+            }
+            else
+            {
+                for (int i = 0; i < jobs.Length; i++) ExecuteHumanConvertJob(ref jobs[i]);
+            }
+
+            for (int i = 0; i < pending.Count; i++)
+                pending[i].ApplyHumanConvertJob(in jobs[i]);
+        }
+
+        struct Vec3Track
+        {
+            public int Node;
+            public AnimationCurve C0, C1, C2;
+            public int H0, H1, H2;
+        }
+
+        struct QuatTrack
+        {
+            public int Node;
+            public AnimationCurve C0, C1, C2, C3;
+            public int H0, H1, H2, H3;
+        }
+
+        struct HumanConvertJob
+        {
+            public AvatarConstant Constant;
+            public string AvatarName;
+            public bool ValidAvatar;
+            public List<ClipCurve> SourceCurves;
+            public byte[] DeferredCurveBlob;
+            public float SampleRate;
+            public float TakeStart;
+            public bool HasHumanClipRange;
+            public float HumanClipStart;
+            public float HumanClipEnd;
+            public float HumanKeyReduction;
+            public bool HasRange;
+            public float StartTime;
+            public float StopTime;
+            public List<AnimationEvent> Events;
+            public HashSet<string> HumanTransformPaths;
+            public Dictionary<string, int> HumanTransformChannels;
+            public HumanClipSettings Settings;
+
+            // Outputs produced by ExecuteHumanConvertJob (pure CPU, no Unity object mutations).
+            public bool HasOutput;
+            public bool DecodedOnly;
+            public List<ClipCurve> ResultCurves;
+            public float ResultStopTime;
+        }
+
+        static int JobWeight(in HumanConvertJob job)
+        {
+            if (job.DeferredCurveBlob != null && job.DeferredCurveBlob.Length > 0)
+                return job.DeferredCurveBlob.Length;
+            return job.SourceCurves != null ? job.SourceCurves.Count * 64 : 0;
+        }
+
+        static bool KeepsTransformCurves(HashSet<string> paths, Dictionary<string, int> channels, string path, int channelBit = 7)
+        {
+            if (paths == null) return true;
+            if (!paths.Contains(path)) return false;
+            return channels == null
+                || !channels.TryGetValue(path, out int mask)
+                || (mask & channelBit) != 0;
+        }
+
+        HumanConvertJob PrepareHumanConvertJob()
         {
             AvatarConstant constant = null;
             string avatarName = null;
@@ -569,11 +668,54 @@ namespace UnityEngine
                 avatarName = m_HumanAvatar.name;
                 constant = m_HumanAvatar.Constant;
             }
-            if (constant == null || !constant.IsHuman)
+            bool valid = constant != null && constant.IsHuman;
+            // Fetch raw deferred UMC1 curve bytes on the main thread; decode them on the worker
+            // thread inside ExecuteHumanConvertJob so parallel clip batches overlap decoding too.
+            List<ClipCurve> sourceCurves = null;
+            byte[] deferredBlob = null;
+            if (valid)
             {
-                Debug.LogWarning($"AnimationClip '{name}': its avatar '{avatarName}' is not a valid human; the clip keeps its transform curves");
-                return;
+                if (HasDeferredModelCurves)
+                    deferredBlob = TakeDeferredModelCurvesBlob(out sourceCurves);
+                else
+                    sourceCurves = m_Curves;
             }
+            return new HumanConvertJob
+            {
+                Constant = constant,
+                AvatarName = avatarName,
+                ValidAvatar = valid,
+                SourceCurves = sourceCurves,
+                DeferredCurveBlob = deferredBlob,
+                SampleRate = m_SampleRate,
+                TakeStart = m_TakeStart,
+                HasHumanClipRange = m_HasHumanClipRange,
+                HumanClipStart = m_HumanClipStart,
+                HumanClipEnd = m_HumanClipEnd,
+                HumanKeyReduction = m_HumanKeyReduction,
+                HasRange = m_HasRange,
+                StartTime = m_StartTime,
+                StopTime = m_StopTime,
+                Events = m_Events,
+                HumanTransformPaths = m_HumanTransformPaths,
+                HumanTransformChannels = m_HumanTransformChannels,
+                Settings = HumanSettings(),
+            };
+        }
+
+        static void ExecuteHumanConvertJob(ref HumanConvertJob job)
+        {
+            if (!job.ValidAvatar || (job.SourceCurves == null && job.DeferredCurveBlob == null)) return;
+            var srcCurves = job.SourceCurves;
+            if (job.DeferredCurveBlob != null && job.DeferredCurveBlob.Length > 0)
+            {
+                var merged = new List<ClipCurve>(srcCurves != null ? srcCurves.Count : 0);
+                if (srcCurves != null && srcCurves.Count > 0) merged.AddRange(srcCurves);
+                DecodeBinaryCurves(job.DeferredCurveBlob, merged);
+                srcCurves = merged;
+            }
+            if (srcCurves == null) return;
+            var constant = job.Constant;
             var skel = constant.AvatarSkeleton;
             // The transform curves per avatar node: position (3), rotation (4), scale (3).
             var position = new Dictionary<int, AnimationCurve[]>();
@@ -581,10 +723,25 @@ namespace UnityEngine
             var scale = new Dictionary<int, AnimationCurve[]>();
             float start = float.MaxValue, stop = float.MinValue;
             var kept = new List<ClipCurve>();
-            foreach (var c in m_Curves)
+            string lastPath = null;
+            int lastNode = -1;
+            for (int ci = 0; ci < srcCurves.Count; ci++)
             {
+                var c = srcCurves[ci];
                 var b = c.Binding;
-                int node = b.ClassId == EngineTypes.TransformId && c.Curve != null ? skel.FindNode(HashedBindings.Crc32(b.Path)) : -1;
+                int node = -1;
+                if (b.ClassId == EngineTypes.TransformId && c.Curve != null)
+                {
+                    if (ReferenceEquals(b.Path, lastPath) || string.Equals(b.Path, lastPath, StringComparison.Ordinal))
+                    {
+                        node = lastNode;
+                    }
+                    else
+                    {
+                        lastPath = b.Path;
+                        lastNode = node = skel.FindNode(HashedBindings.Crc32(b.Path));
+                    }
+                }
                 Dictionary<int, AnimationCurve[]> group = null;
                 int component = -1, width = 3;
                 if (node >= 0)
@@ -602,7 +759,9 @@ namespace UnityEngine
                     int bit = b.Attribute.StartsWith("m_LocalPosition.", StringComparison.Ordinal) ? 1
                         : b.Attribute.StartsWith("m_LocalRotation.", StringComparison.Ordinal) ? 2
                         : b.Attribute.StartsWith("m_LocalScale.", StringComparison.Ordinal) ? 4 : 7;
-                    if (b.ClassId != EngineTypes.TransformId || KeepsTransformCurves(b.Path, bit)) kept.Add(c);
+                    if (b.ClassId != EngineTypes.TransformId
+                        || KeepsTransformCurves(job.HumanTransformPaths, job.HumanTransformChannels, b.Path, bit))
+                        kept.Add(c);
                     continue;
                 }
                 if (!group.TryGetValue(node, out var curves)) group[node] = curves = new AnimationCurve[width];
@@ -616,58 +775,103 @@ namespace UnityEngine
                 // Curves of the human skeleton's nodes become muscle curves; of the others, the
                 // channels the take animates and the clip's mask leaves on stay.
                 int channelBit = group == position ? 1 : group == rotation ? 2 : 4;
-                if (constant.HumanSkeletonReverseIndexArray[node] < 0 && KeepsTransformCurves(b.Path, channelBit)) kept.Add(c);
+                if (constant.HumanSkeletonReverseIndexArray[node] < 0
+                    && KeepsTransformCurves(job.HumanTransformPaths, job.HumanTransformChannels, b.Path, channelBit))
+                    kept.Add(c);
             }
-            if (!(start <= stop) || !float.IsFinite(start) || !float.IsFinite(stop)) return;
+            if (!(start <= stop) || !float.IsFinite(start) || !float.IsFinite(stop))
+            {
+                if (job.DeferredCurveBlob != null && job.DeferredCurveBlob.Length > 0)
+                {
+                    job.ResultCurves = srcCurves;
+                    job.ResultStopTime = job.StopTime;
+                    job.HasOutput = true;
+                    job.DecodedOnly = true;
+                }
+                return;
+            }
+
+            var posTracks = BuildVec3Tracks(position);
+            var scaleTracks = BuildVec3Tracks(scale);
+            var rotTracks = BuildQuatTracks(rotation);
+
             // The samples span the curves' keys, stepping on the take's times from the clip's
             // start (see HumanClipImport.SampleTimes). For some counts the span, divided by the
             // frame length, rounds past the count, and there is one sample more: 31 frames at 30
             // a second are sampled 33 times (tests/projects/modelclips HumanLong; other lengths in
             // HumanClipSampleRangeTests).
-            HumanClipImport.SampleTimesWithTake(start, stop, m_SampleRate, 1, m_TakeStart, out var times, out var takeTimes);
-            var settings = HumanSettings();
+            HumanClipImport.SampleTimesWithTake(start, stop, job.SampleRate, 1, job.TakeStart, out var times, out var takeTimes);
             var curvesOut = HumanClipImport.Convert(constant, times, (frame, time, pose) =>
             {
-                foreach (var (node, c) in position) pose.X[node].t = Sample(c, time, pose.X[node].t);
-                foreach (var (node, c) in scale) pose.X[node].s = Sample(c, time, pose.X[node].s);
-                foreach (var (node, c) in rotation)
+                var px = pose.X;
+                for (int i = 0; i < posTracks.Length; i++)
                 {
-                    var q = pose.X[node].q;
-                    var v = new F4(c[0]?.Evaluate(time) ?? q.x, c[1]?.Evaluate(time) ?? q.y, c[2]?.Evaluate(time) ?? q.z, c[3]?.Evaluate(time) ?? q.w);
-                    pose.X[node].q = HumanClipImport.NormalizeCurveQ(v);
+                    ref var tr = ref posTracks[i];
+                    var rest = px[tr.Node].t;
+                    px[tr.Node].t = new F4(
+                        tr.C0 != null ? tr.C0.Evaluate(time, ref tr.H0) : rest.x,
+                        tr.C1 != null ? tr.C1.Evaluate(time, ref tr.H1) : rest.y,
+                        tr.C2 != null ? tr.C2.Evaluate(time, ref tr.H2) : rest.z,
+                        0f);
                 }
-            }, settings, applyOffset: !m_HasHumanClipRange);
+                for (int i = 0; i < scaleTracks.Length; i++)
+                {
+                    ref var tr = ref scaleTracks[i];
+                    var rest = px[tr.Node].s;
+                    px[tr.Node].s = new F4(
+                        tr.C0 != null ? tr.C0.Evaluate(time, ref tr.H0) : rest.x,
+                        tr.C1 != null ? tr.C1.Evaluate(time, ref tr.H1) : rest.y,
+                        tr.C2 != null ? tr.C2.Evaluate(time, ref tr.H2) : rest.z,
+                        0f);
+                }
+                for (int i = 0; i < rotTracks.Length; i++)
+                {
+                    ref var tr = ref rotTracks[i];
+                    var q = px[tr.Node].q;
+                    var v = new F4(
+                        tr.C0 != null ? tr.C0.Evaluate(time, ref tr.H0) : q.x,
+                        tr.C1 != null ? tr.C1.Evaluate(time, ref tr.H1) : q.y,
+                        tr.C2 != null ? tr.C2.Evaluate(time, ref tr.H2) : q.z,
+                        tr.C3 != null ? tr.C3.Evaluate(time, ref tr.H3) : q.w);
+                    px[tr.Node].q = HumanClipImport.NormalizeCurveQ(v);
+                }
+            }, job.Settings, applyOffset: !job.HasHumanClipRange);
             // A sample after the last key shapes that key's slope (the mean of the slopes on
             // both sides, the far one flat) and gives no key itself.
             int inRange = times.Length;
             while (inRange > 0 && times[inRange - 1] > stop) inRange--;
             curvesOut.Keep(inRange);
             if (inRange < takeTimes.Length) Array.Resize(ref takeTimes, inRange);
-            if (m_HasHumanClipRange)
+            List<ClipCurve> resultCurves;
+            if (job.HasHumanClipRange)
             {
-                var slicedKept = new List<ClipCurve>(kept.Count);
-                foreach (var c in kept)
+                resultCurves = new List<ClipCurve>(kept.Count + HumanClipImport.CurveCount);
+                for (int ci = 0; ci < kept.Count; ci++)
                 {
+                    var c = kept[ci];
                     if (c.Binding.ClassId == EngineTypes.TransformId && c.Curve != null)
                     {
                         var srcKeys = c.Curve.keys;
-                        for (int k = 0; k < srcKeys.Length; k++) srcKeys[k].time += m_TakeStart;
-                        var clipped = HumanClipImport.ClipKeyframes(srcKeys, m_HumanClipStart, m_HumanClipEnd);
+                        for (int k = 0; k < srcKeys.Length; k++) srcKeys[k].time += job.TakeStart;
+                        var clipped = HumanClipImport.ClipKeyframes(srcKeys, job.HumanClipStart, job.HumanClipEnd);
                         if (clipped.Length > 0)
-                            slicedKept.Add(new ClipCurve { Binding = c.Binding, Curve = new AnimationCurve(clipped) });
+                            resultCurves.Add(new ClipCurve { Binding = c.Binding, Curve = new AnimationCurve(clipped) });
                     }
                     else
                     {
-                        slicedKept.Add(c);
+                        resultCurves.Add(c);
                     }
                 }
-                m_Curves = slicedKept;
             }
             else
             {
-                m_Curves = kept;
+                resultCurves = kept;
+                if (resultCurves.Capacity < kept.Count + HumanClipImport.CurveCount)
+                    resultCurves.Capacity = kept.Count + HumanClipImport.CurveCount;
             }
-            var keptKeys = m_HumanKeyReduction > 0f ? new List<int>() : null;
+            var keptKeys = job.HumanKeyReduction > 0f ? new List<int>() : null;
+            float invSampleRate = 1f / job.SampleRate;
+            var reduceTimes = job.HasHumanClipRange ? takeTimes : curvesOut.Times;
             for (int i = 0; i < HumanClipImport.CurveCount; i++)
             {
                 var values = curvesOut.Values[i];
@@ -677,17 +881,17 @@ namespace UnityEngine
                 // PartialReduced/PartialOptimal), then slice to the partial clip's take range and wrap
                 // body muscles into [-pi, pi].
                 var keys = HumanClipReduction.Keys(
-                    m_HasHumanClipRange ? takeTimes : curvesOut.Times,
-                    values, curvesOut.Slopes[i], 1f / m_SampleRate,
-                    m_HumanKeyReduction, keptKeys);
-                if (m_HasHumanClipRange)
+                    reduceTimes,
+                    values, curvesOut.Slopes[i], invSampleRate,
+                    job.HumanKeyReduction, keptKeys);
+                if (job.HasHumanClipRange)
                 {
-                    keys = HumanClipImport.ClipKeyframes(keys, m_HumanClipStart, m_HumanClipEnd);
+                    keys = HumanClipImport.ClipKeyframes(keys, job.HumanClipStart, job.HumanClipEnd);
                     if (keys.Length == 0) continue;
                     if (i >= HumanClipImport.MuscleFirst && i < HumanClipImport.LeftHandFirst)
                         HumanClipImport.OffsetKeyframes(constant.Human, i - HumanClipImport.MuscleFirst, keys);
                 }
-                m_Curves.Add(new ClipCurve
+                resultCurves.Add(new ClipCurve
                 {
                     Binding = new CurveBinding { Path = "", Attribute = HumanClipImport.CurveNames[i], ClassId = AnimatorClassId },
                     Curve = new AnimationCurve(keys),
@@ -700,18 +904,60 @@ namespace UnityEngine
             // Matches the Unity 6000.0.71f1 Editor, tests/projects/modelclips keys.HumanLate
             // (0.99999994), ends.HumanTwistLate (1.00000012), ends.HumanLateEvents and
             // ends.HumanLateCurve (an event and a parameter key at 1: 1).
-            if (m_HasRange)
+            float newStopTime = job.StopTime;
+            if (job.HasRange)
             {
                 float last = float.NegativeInfinity;
-                foreach (var c in m_Curves)
+                for (int ci = 0; ci < resultCurves.Count; ci++)
+                {
+                    var c = resultCurves[ci];
                     if (c.Curve != null && c.Curve.length > 0) last = Math.Max(last, c.Curve[c.Curve.length - 1].time);
-                foreach (var e in m_Events) last = Math.Max(last, e.m_Time);
-                if (last > 0f) m_StopTime = m_StartTime + last;
+                }
+                if (job.Events != null)
+                {
+                    for (int ei = 0; ei < job.Events.Count; ei++) last = Math.Max(last, job.Events[ei].m_Time);
+                }
+                if (last > 0f) newStopTime = job.StartTime + last;
             }
-            m_Version++;
+            job.ResultCurves = resultCurves;
+            job.ResultStopTime = newStopTime;
+            job.HasOutput = true;
         }
 
-        static F4 Sample(AnimationCurve[] c, float time, F4 rest) =>
-            new F4(c[0]?.Evaluate(time) ?? rest.x, c[1]?.Evaluate(time) ?? rest.y, c[2]?.Evaluate(time) ?? rest.z, 0f);
+        void ApplyHumanConvertJob(in HumanConvertJob job)
+        {
+            if (!job.ValidAvatar)
+            {
+                Debug.LogWarning($"AnimationClip '{name}': its avatar '{job.AvatarName}' is not a valid human; the clip keeps its transform curves");
+                return;
+            }
+            if (!job.HasOutput) return;
+            m_Curves = job.ResultCurves;
+            if (!job.DecodedOnly)
+            {
+                m_StopTime = job.ResultStopTime;
+                m_Version++;
+            }
+        }
+
+        static Vec3Track[] BuildVec3Tracks(Dictionary<int, AnimationCurve[]> map)
+        {
+            if (map.Count == 0) return Array.Empty<Vec3Track>();
+            var arr = new Vec3Track[map.Count];
+            int idx = 0;
+            foreach (var (node, c) in map)
+                arr[idx++] = new Vec3Track { Node = node, C0 = c[0], C1 = c[1], C2 = c[2] };
+            return arr;
+        }
+
+        static QuatTrack[] BuildQuatTracks(Dictionary<int, AnimationCurve[]> map)
+        {
+            if (map.Count == 0) return Array.Empty<QuatTrack>();
+            var arr = new QuatTrack[map.Count];
+            int idx = 0;
+            foreach (var (node, c) in map)
+                arr[idx++] = new QuatTrack { Node = node, C0 = c[0], C1 = c[1], C2 = c[2], C3 = c[3] };
+            return arr;
+        }
     }
 }

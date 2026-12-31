@@ -118,6 +118,7 @@ namespace Unbound.Runtime
             bool limited, float step, float error) where T : ISource
         {
             float span = b.time - a.time;
+            if (limited && !(span < step * MaxReducedFrames)) return false;
             int frames = (int)(span / step);
             for (int i = 0; i <= frames; i++)
                 if (!Check(source, a, b, (float)i * step + a.time, error)) return false;
@@ -129,7 +130,7 @@ namespace Unbound.Runtime
                 previous = time;
             }
             if (!Check(source, a, b, (previous + keys[last].time) * 0.5f, error)) return false;
-            return !limited || span < step * MaxReducedFrames;
+            return true;
         }
 
         static bool Check<T>(T source, in Keyframe a, in Keyframe b, float time, float error) where T : ISource =>

@@ -380,8 +380,15 @@ namespace Unbound.Runtime.Humanoid
             var values = new float[CurveCount][];
             for (int c = first; c < end; c++) values[c] = new float[frames];
             int hipsParent = avatar.HumanSkeletonIndexArray[0];
+            // Precompute the human-skeleton-to-avatar-skeleton index map once instead of doing
+            // O(hn * n) linear scans inside Skel.CopyById on every frame.
+            var humanToAvatar = new int[hn];
+            var hSkelIds = h.Skeleton.Id;
+            for (int k = 0; k < hn; k++) humanToAvatar[k] = skel.FindNode(hSkelIds[k]);
             // Per node, whether its rotations take the other sign (see ImporterSign).
             var negated = new bool[n];
+            var localX = local.X;
+            var humanLocalX = humanLocal.X;
 
             for (int i = 0; i < frames; i++)
             {
@@ -389,12 +396,16 @@ namespace Unbound.Runtime.Humanoid
                 sampleFrame(i, times[i], local);
                 for (int k = 0; k < n; k++)
                 {
-                    if (i == 0) negated[k] = !ImporterSign(local.X[k].q);
-                    if (negated[k]) local.X[k].q = -local.X[k].q;
+                    if (i == 0) negated[k] = !ImporterSign(localX[k].q);
+                    if (negated[k]) localX[k].q = -localX[k].q;
                 }
                 Skel.ComputeGlobal(skel, local, global, hipsParent, 0);
-                Skel.CopyById(skel, local, h.Skeleton, humanLocal);
-                humanLocal.X[0] = global.X[hipsParent];
+                for (int k = 0; k < hn; k++)
+                {
+                    int srcNode = humanToAvatar[k];
+                    if (srcNode >= 0) humanLocalX[k] = localX[srcNode];
+                }
+                humanLocalX[0] = global.X[hipsParent];
                 HumanOps.RetargetFrom(h, humanLocal, pose, ws4, ws5, ws6, ws7, tdofBase);
                 for (int c = first; c < end; c++)
                 {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace Unbound.Runtime.Humanoid
@@ -11,7 +12,7 @@ namespace Unbound.Runtime.Humanoid
     /// position and rotation components, goals, muscles) is reduced on its own as a float curve
     /// with the importer's Position Error; the Rotation and Scale Errors play no part. The rule
     /// is the model importer's float reduction (crates/unbound-assets/src/model/curves.rs
-    /// `reduce` with `float_within`), here on the converted curves through
+    /// `reduce` with `float_within`), here on the converted curves matching
     /// <see cref="KeyframeReduction"/>: a curve the constant at its first value holds becomes two
     /// keys with that value and zero slopes (the Editor's two-key curves have equal ends);
     /// otherwise a key is dropped while the Hermite segment from the last kept key to the next one
@@ -23,6 +24,7 @@ namespace Unbound.Runtime.Humanoid
     internal static class HumanClipReduction
     {
         /// <summary>The cubic Hermite segment between two keys at <paramref name="time"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static float Hermite(float t0, float v0, float slope0, float t1, float v1, float slope1, float time)
         {
             float dt = t1 - t0;
@@ -35,36 +37,69 @@ namespace Unbound.Runtime.Humanoid
             return h00 * v0 + h10 * slope0 * dt + h01 * v1 + h11 * slope1 * dt;
         }
 
-        /// <summary>The every-frame curve, clamped to its ends, and its Hermite segments.</summary>
-        readonly struct Curve : KeyframeReduction.ISource
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static float EvaluateAt(float[] times, float[] values, float[] slopes, float time, ref int seg)
         {
-            readonly float[] m_Times, m_Values, m_Slopes;
-
-            internal Curve(float[] times, float[] values, float[] slopes)
+            int n = values.Length;
+            if (time <= times[0]) return values[0];
+            if (time >= times[n - 1]) return values[n - 1];
+            int i = seg;
+            if ((uint)i >= (uint)(n - 1) || times[i] > time)
             {
-                m_Times = times;
-                m_Values = values;
-                m_Slopes = slopes;
-            }
-
-            public float Evaluate(float time)
-            {
-                int n = m_Values.Length;
-                if (time <= m_Times[0]) return m_Values[0];
-                if (time >= m_Times[n - 1]) return m_Values[n - 1];
                 int low = 0, high = n;
                 while (low < high)
                 {
-                    int middle = (low + high) / 2;
-                    if (m_Times[middle] <= time) low = middle + 1;
+                    int middle = (low + high) >> 1;
+                    if (times[middle] <= time) low = middle + 1;
                     else high = middle;
                 }
-                int i = Math.Max(low, 1) - 1;
-                return Hermite(m_Times[i], m_Values[i], m_Slopes[i], m_Times[i + 1], m_Values[i + 1], m_Slopes[i + 1], time);
+                i = Math.Max(low, 1) - 1;
             }
+            else
+            {
+                while (i + 1 < n - 1 && times[i + 1] <= time) i++;
+            }
+            seg = i;
+            return Hermite(times[i], values[i], slopes[i], times[i + 1], values[i + 1], slopes[i + 1], time);
+        }
 
-            public float Interpolate(in Keyframe from, in Keyframe to, float time) =>
-                Hermite(from.time, from.value, from.outTangent, to.time, to.value, to.inTangent, time);
+        static bool Holds(
+            float[] times, float[] values, float[] slopes,
+            int from, float t0, float v0, float slope0,
+            int last, float t1, float v1, float slope1,
+            int firstBetween, bool limited, float step, float error)
+        {
+            float span = t1 - t0;
+            if (limited && !(span < step * KeyframeReduction.MaxReducedFrames)) return false;
+            int frames = (int)(span / step);
+            int seg = from;
+            for (int i = 0; i <= frames; i++)
+            {
+                float t = (float)i * step + t0;
+                float curve = EvaluateAt(times, values, slopes, t, ref seg);
+                float reduced = Hermite(t0, v0, slope0, t1, v1, slope1, t);
+                if (!KeyframeReduction.Within(curve, reduced, error)) return false;
+            }
+            float previous = t0;
+            seg = from;
+            for (int k = firstBetween; k < last; k++)
+            {
+                float time = times[k];
+                float mid = (previous + time) * 0.5f;
+                float c1 = EvaluateAt(times, values, slopes, time, ref seg);
+                if (!KeyframeReduction.Within(c1, Hermite(t0, v0, slope0, t1, v1, slope1, time), error))
+                    return false;
+                // Midpoint is <= time, so evaluate with a cursor starting at k - 1 (or from).
+                int midSeg = Math.Max(from, k - 1);
+                float c2 = EvaluateAt(times, values, slopes, mid, ref midSeg);
+                if (!KeyframeReduction.Within(c2, Hermite(t0, v0, slope0, t1, v1, slope1, mid), error))
+                    return false;
+                previous = time;
+            }
+            float lastMid = (previous + times[last]) * 0.5f;
+            int lastMidSeg = Math.Max(from, last - 1);
+            float cLast = EvaluateAt(times, values, slopes, lastMid, ref lastMidSeg);
+            return KeyframeReduction.Within(cLast, Hermite(t0, v0, slope0, t1, v1, slope1, lastMid), error);
         }
 
         /// <summary>The keys of a converted curve keyed at <paramref name="times"/> (one key a
@@ -100,12 +135,49 @@ namespace Unbound.Runtime.Humanoid
         /// <paramref name="step"/> seconds) with one slope a key (<see cref="KeyframeReduction"/>):
         /// fills <paramref name="kept"/> with the indices of the keys that stay. True when the
         /// constant at the first key's value holds the curve: its two keys then both take the
-        /// first key's value with zero slopes.</summary>
+        /// first key's value with zero slopes. Operates directly on the arrays with a monotonic
+        /// segment cursor and zero per-curve scratch allocations.</summary>
         internal static bool Reduce(float[] times, float[] values, float[] slopes, float step, float error, List<int> kept)
         {
-            var keys = new Keyframe[values.Length];
-            for (int i = 0; i < keys.Length; i++) keys[i] = Key(times[i], values[i], slopes[i]);
-            return KeyframeReduction.Reduce(new Curve(times, values, slopes), keys, step, error, kept);
+            kept.Clear();
+            int n = values.Length;
+            if (n < 3 || !(step > 0f))
+            {
+                for (int i = 0; i < n; i++) kept.Add(i);
+                return false;
+            }
+            kept.Add(0);
+            if (Holds(times, values, slopes, 0, times[0], values[0], 0f, n - 1, times[n - 1], values[0], 0f, 0, false, step, error))
+            {
+                kept.Add(n - 1);
+                return true;
+            }
+            int from = 0;
+            for (int i = 1; i < n - 1;)
+            {
+                if (!float.IsFinite(slopes[i]) && !float.IsFinite(slopes[i + 1]))
+                {
+                    if (KeyframeReduction.Within(values[i], values[i + 1], error))
+                    {
+                        i++;
+                        continue;
+                    }
+                    kept.Add(i);
+                    kept.Add(i + 1);
+                    from = i + 1;
+                    i += 2;
+                    continue;
+                }
+                int next = i + 1;
+                if (!Holds(times, values, slopes, from, times[from], values[from], slopes[from], next, times[next], values[next], slopes[next], from + 1, true, step, error))
+                {
+                    kept.Add(i);
+                    from = i;
+                }
+                i++;
+            }
+            if (from != n - 1) kept.Add(n - 1);
+            return false;
         }
     }
 }

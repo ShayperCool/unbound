@@ -426,6 +426,62 @@ namespace UnityEngine
             return EvaluateSegment(m_Keys[lo], m_Keys[lo + 1], time);
         }
 
+        /// <summary>Evaluates the curve at <paramref name="time"/> using a caller-owned segment
+        /// hint for O(1) sequential/monotonic sampling, producing bit-identical results to
+        /// <see cref="Evaluate(float)"/>.</summary>
+        internal float Evaluate(float time, ref int hint)
+        {
+            int count = m_Keys.Count;
+            if (count == 0)
+                return 0.0f;
+            if (count == 1)
+                return m_Keys[0].value;
+            if (float.IsNaN(time))
+                return float.NaN;
+
+            float first = m_Keys[0].time;
+            float last = m_Keys[count - 1].time;
+            float duration = last - first;
+
+            if (time < first || time > last)
+            {
+                bool before = time < first;
+                if (!OutsideKeys(ref time, before ? m_PreWrapMode : m_PostWrapMode, before, first, duration, out float held))
+                    return held;
+            }
+
+            if (time >= last)
+            {
+                hint = count - 2;
+                return m_Keys[count - 1].value;
+            }
+
+            int lo = hint;
+            if ((uint)lo < (uint)(count - 1) && m_Keys[lo].time <= time)
+            {
+                if (time < m_Keys[lo + 1].time)
+                    return EvaluateSegment(m_Keys[lo], m_Keys[lo + 1], time);
+                if (lo + 2 < count && m_Keys[lo + 1].time <= time && time < m_Keys[lo + 2].time)
+                {
+                    hint = lo + 1;
+                    return EvaluateSegment(m_Keys[lo + 1], m_Keys[lo + 2], time);
+                }
+            }
+
+            lo = 0;
+            int hi = count - 2;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) >> 1;
+                if (m_Keys[mid].time <= time)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+            hint = lo;
+            return EvaluateSegment(m_Keys[lo], m_Keys[lo + 1], time);
+        }
+
         /// <summary>
         /// A time before (<paramref name="before"/>) or after the keys, by the side's wrap mode:
         /// true with <paramref name="time"/> wrapped into the keys, or false with the answer in
