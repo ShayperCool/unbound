@@ -472,9 +472,10 @@ namespace Unbound.Runtime
                 changed = !checkChanged;
                 return true;
             }
+            bool writeNorm = rooted && outNormalMatrices != null;
             if (bones == null || bones.Length < boneCount || bindposes.Length < boneCount
                 || outMatrices == null || outMatrices.Length < boneCount
-                || (rooted && (outNormalMatrices == null || outNormalMatrices.Length < boneCount)))
+                || (writeNorm && outNormalMatrices.Length < boneCount))
                 return false;
             Matrix4x4 r2w = rendererToWorld;
             Matrix4x4 tr = toRoot;
@@ -482,7 +483,7 @@ namespace Unbound.Runtime
             fixed (NativeBoneTransform* pBones = bones)
             fixed (Matrix4x4* pBind = bindposes)
             fixed (Matrix4x4* pOut = outMatrices)
-            fixed (Matrix4x4* pOutNorm = rooted ? outNormalMatrices : null)
+            fixed (Matrix4x4* pOutNorm = writeNorm ? outNormalMatrices : null)
             {
                 int res = api->AssembleBoneMatricesFromTransforms(
                     pBones,
@@ -490,10 +491,10 @@ namespace Unbound.Runtime
                     (uint)boneCount,
                     &r2w,
                     rooted ? &tr : null,
-                    rooted ? &ntr : null,
+                    writeNorm ? &ntr : null,
                     measuredTransform ? 1 : 0,
                     pOut,
-                    rooted ? pOutNorm : null,
+                    writeNorm ? pOutNorm : null,
                     checkChanged ? 1 : 0);
                 changed = res != 0;
             }
@@ -524,9 +525,10 @@ namespace Unbound.Runtime
                 changed = !checkChanged;
                 return true;
             }
+            bool writeNorm = rooted && outNormalMatrices != null;
             if (skinNodes == null || skinNodes.Length < boneCount || bindposes.Length < boneCount
                 || outMatrices == null || outMatrices.Length < boneCount
-                || (rooted && (outNormalMatrices == null || outNormalMatrices.Length < boneCount)))
+                || (writeNorm && outNormalMatrices.Length < boneCount))
                 return false;
             Matrix4x4 tw = toWorld;
             Matrix4x4 r2w = rendererToWorld;
@@ -536,7 +538,7 @@ namespace Unbound.Runtime
             fixed (int* pNodes = skinNodes)
             fixed (Matrix4x4* pBind = bindposes)
             fixed (Matrix4x4* pOut = outMatrices)
-            fixed (Matrix4x4* pOutNorm = rooted ? outNormalMatrices : null)
+            fixed (Matrix4x4* pOutNorm = writeNorm ? outNormalMatrices : null)
             {
                 int res = api->AssembleBoneMatricesFromSkeleton(
                     pSkel,
@@ -547,9 +549,9 @@ namespace Unbound.Runtime
                     &tw,
                     &r2w,
                     rooted ? &tr : null,
-                    rooted ? &ntr : null,
+                    writeNorm ? &ntr : null,
                     pOut,
-                    rooted ? pOutNorm : null,
+                    writeNorm ? pOutNorm : null,
                     checkChanged ? 1 : 0);
                 changed = res != 0;
             }

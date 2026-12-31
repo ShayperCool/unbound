@@ -461,7 +461,7 @@ fn fallback_queue_range_filters_out_of_range_visible_slots_and_preserves_unbound
 fn unscaled_model_entry_strips_scale_and_emits_flip_winding_for_mirrored_root() {
     use super::types::{
         ENTRY_FLAG_UNSCALED_MODEL, GFX_DRAW_FLAG_FLIP_WINDING, GFX_OP_DRAW,
-        PASS_MODE_BUILTIN_FORWARD,
+        PASS_MODE_BUILTIN_FORWARD, PASS_MODE_EXPLICIT,
     };
 
     let header = crate::world::create_root(false, 200, 4);
@@ -547,7 +547,11 @@ fn unscaled_model_entry_strips_scale_and_emits_flip_winding_for_mirrored_root() 
         }
         // Populate sort_keys from the refreshed entry and check both SRP and Built-in Forward emit.
         let refreshed_entry = rw.draw_table_mut(0).entries[0];
-        for pass_mode in [PASS_MODE_SRP_TAGGED, PASS_MODE_BUILTIN_FORWARD] {
+        for pass_mode in [
+            PASS_MODE_SRP_TAGGED,
+            PASS_MODE_BUILTIN_FORWARD,
+            PASS_MODE_EXPLICIT,
+        ] {
             stamp += 1;
             {
                 let dt = rw.draw_table_mut(0);
@@ -589,7 +593,11 @@ fn unscaled_model_entry_strips_scale_and_emits_flip_winding_for_mirrored_root() 
             assert!((mirrored_entry.model[c] - expected_rigid[c]).abs() < 1e-5);
         }
         assert_eq!((mirrored_entry.state_mat >> 32) & 1, 1);
-        for pass_mode in [PASS_MODE_SRP_TAGGED, PASS_MODE_BUILTIN_FORWARD] {
+        for pass_mode in [
+            PASS_MODE_SRP_TAGGED,
+            PASS_MODE_BUILTIN_FORWARD,
+            PASS_MODE_EXPLICIT,
+        ] {
             stamp += 1;
             {
                 let dt = rw.draw_table_mut(0);

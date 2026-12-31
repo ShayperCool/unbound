@@ -382,8 +382,12 @@ namespace UnityEngine
                                 bindposeMap.Add((mesh, bindposeOffset));
                             }
 
-                            // Reserve output matrices directly in matricesScratch
-                            int needed = rooted ? boneCount * 2 : boneCount;
+                            bool useRigidRoot = UseUnscaledRigidRoot;
+                            bool sameNorm = !rooted || useRigidRoot;
+                            // Reserve output matrices directly in matricesScratch.
+                            // Measured rigid root space uses TRS(pos, rot, 1)^-1 where (toRoot^-1)^T == toRoot,
+                            // so normal matrices are identical to vertex matrices (FlagSameNormalMat).
+                            int needed = sameNorm ? boneCount : boneCount * 2;
                             if (totalMatrices + needed > matricesScratch.Length)
                             {
                                 Array.Resize(ref matricesScratch, Math.Max(totalMatrices + needed, matricesScratch.Length * 2));
@@ -391,24 +395,33 @@ namespace UnityEngine
                             }
                             matOffset = totalMatrices;
                             totalMatrices += boneCount;
-                            if (rooted)
+                            if (sameNorm)
                             {
-                                normMatOffset = totalMatrices;
-                                totalMatrices += boneCount;
+                                normMatOffset = matOffset;
                             }
                             else
                             {
-                                normMatOffset = matOffset;
+                                normMatOffset = totalMatrices;
+                                totalMatrices += boneCount;
                             }
 
                             Matrix4x4 toRoot = default, normalToRoot = default;
                             if (rooted)
                             {
-                                // Unity draws bone-skinned renderers with an unscaled root rigid matrix
-                                // TRS(root.position, root.rotation, 1) and skins positions/normals/tangents
-                                // into that rigid space (where (toRoot^-1)^T == toRoot).
-                                toRoot = SkinRootRigidInverse(r.SkinRoot);
-                                normalToRoot = toRoot;
+                                if (useRigidRoot)
+                                {
+                                    // Unity 6000.0 draws bone-skinned renderers with an unscaled root rigid matrix
+                                    // TRS(root.position, root.rotation, 1) and skins positions/normals/tangents
+                                    // into that rigid space (where (toRoot^-1)^T == toRoot).
+                                    toRoot = SkinRootRigidInverse(r.SkinRoot);
+                                    normalToRoot = toRoot;
+                                }
+                                else
+                                {
+                                    var sr = r.SkinRoot;
+                                    toRoot = sr.worldToLocalMatrix;
+                                    normalToRoot = sr.localToWorldMatrix.transpose;
+                                }
                             }
 
                             var rt = r.transform;
@@ -449,7 +462,7 @@ namespace UnityEngine
                                 totalWeights += wc;
                             }
                             uint jFlags = SkinningNative.FlagComputeBounds | SkinningNative.FlagIsSkinned;
-                            if (!rooted) jFlags |= SkinningNative.FlagSameNormalMat;
+                            if (sameNorm) jFlags |= SkinningNative.FlagSameNormalMat;
                             if (clampWeights) jFlags |= SkinningNative.FlagClampBlendWeights;
                             if (SkinningNative.ForceSingleThread) jFlags |= SkinningNative.FlagForceSingleThread;
                             jobs[jobCount] = new NativeRetainedSkinJob
@@ -520,8 +533,8 @@ namespace UnityEngine
                         totalWeights += weightCount;
                     }
 
-                    var normalMatrices = rooted ? r.m_SkinCache.NormalMatrices : r.m_SkinCache.Matrices;
-                    bool sameNormMat = !rooted;
+                    bool sameNormMat = !rooted || UseUnscaledRigidRoot || r.m_SkinCache.NormalMatrices == null;
+                    var normalMatrices = sameNormMat ? r.m_SkinCache.Matrices : r.m_SkinCache.NormalMatrices;
 
                     if (isSkinned)
                     {
@@ -616,7 +629,7 @@ namespace UnityEngine
                                         Bones = pBoneRefs + bi.BoneRefOffset,
                                         Bindposes = pBindposes + bi.BindposeOffset,
                                         OutMatrices = pMats + bi.MatOffset,
-                                        OutNormalMatrices = bi.Rooted ? pMats + bi.NormMatOffset : null,
+                                        OutNormalMatrices = bi.NormMatOffset != bi.MatOffset ? pMats + bi.NormMatOffset : null,
                                         OutFallback = &pJobs[bi.SkinJobIndex].Fallback,
                                         OutNormalFallback = &pJobs[bi.SkinJobIndex].NormalFallback,
                                         RendererTransform = bi.RendererTransform,
@@ -1033,7 +1046,10 @@ namespace UnityEngine
             int frame = Time.s_FrameCount;
             if (m_RootFrame != frame)
             {
-                var root = SkinRoot.localToWorldMatrix;
+                // Match EffectSkin's buffer space: rigid SkinRootRigidMatrix on measured releases
+                // (equal to SkinRoot.localToWorldMatrix for unit-scale roots without double-scaling
+                // non-uniformly scaled roots), and SkinRoot.localToWorldMatrix on unmeasured releases.
+                var root = SkinRootDrawMatrix(SkinRoot);
                 m_PreviousRoot = m_RootFrame == frame - 1 ? m_Root : root;
                 (m_Root, m_RootFrame) = (root, frame);
             }
@@ -1245,17 +1261,43 @@ namespace UnityEngine
             return changed;
         }
 
+        /// <summary>Whether bone-skinned pass draws use Unity 6000.0's unscaled rigid root space
+        /// (<c>TRS(pos, rot, 1)</c> with scale baked into skinned vertices/normals) rather than the
+        /// unmeasured scaled <c>SkinRoot.localToWorldMatrix</c> fallback.</summary>
+        internal static bool UseUnscaledRigidRoot => Compat.RenderingMeasured;
+
+        /// <summary>The world draw matrix of <paramref name="root"/> for bone-skinned pass draws:
+        /// unscaled rigid <see cref="SkinRootRigidMatrix"/> on measured releases, or
+        /// <c>root.localToWorldMatrix</c> on unmeasured releases.</summary>
+        internal static Matrix4x4 SkinRootDrawMatrix(Transform root) =>
+            UseUnscaledRigidRoot ? SkinRootRigidMatrix(root) : root.localToWorldMatrix;
+
+        static bool HasUnitPositiveScaleChain(Transform root)
+        {
+            for (var cur = root; cur != null; cur = cur.parent)
+            {
+                var s = cur.localScale;
+                if (s.x != 1f || s.y != 1f || s.z != 1f)
+                    return false;
+            }
+            return true;
+        }
+
         /// <summary>The unscaled rigid world transform of <paramref name="root"/> (position and
         /// rotation with unit scale), matching the <c>unity_ObjectToWorld</c> matrix Unity submits
         /// for bone-skinned <see cref="SkinnedMeshRenderer"/> pass draws.</summary>
         internal static Matrix4x4 SkinRootRigidMatrix(Transform root)
         {
+            if (HasUnitPositiveScaleChain(root))
+                return root.LocalToWorldFast;
             root.GetPositionAndRotation(out var position, out var rotation);
             return Matrix4x4.TRS(position, rotation, Vector3.one);
         }
 
         static Matrix4x4 SkinRootRigidInverse(Transform root)
         {
+            if (HasUnitPositiveScaleChain(root))
+                return root.worldToLocalMatrix;
             root.GetPositionAndRotation(out var position, out var rotation);
             return Matrix4x4.TRS(position, rotation, Vector3.one).inverseDoublePrecision;
         }
@@ -1267,8 +1309,17 @@ namespace UnityEngine
             Matrix4x4 toRoot = default, normalToRoot = default;
             if (rooted)
             {
-                toRoot = SkinRootRigidInverse(SkinRoot);
-                normalToRoot = toRoot;
+                if (UseUnscaledRigidRoot)
+                {
+                    toRoot = SkinRootRigidInverse(SkinRoot);
+                    normalToRoot = toRoot;
+                }
+                else
+                {
+                    var sr = SkinRoot;
+                    toRoot = sr.worldToLocalMatrix;
+                    normalToRoot = sr.localToWorldMatrix.transpose;
+                }
             }
             return UpdateBoneMatricesInto(mesh, rooted, toRoot, normalToRoot, ref cache);
         }
@@ -1290,13 +1341,14 @@ namespace UnityEngine
                 cache.Matrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
                 changed = true;
             }
-            if (applyTarget && (cache.NormalMatrices == null || cache.NormalMatrices.Length < boneCount))
+            bool distinctNormal = applyTarget && !MatrixBitEquals(toTarget, normalToTarget);
+            if (distinctNormal && (cache.NormalMatrices == null || cache.NormalMatrices.Length < boneCount))
             {
                 cache.NormalMatrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
                 changed = true;
             }
             var matrices = cache.Matrices;
-            var normalMatrices = cache.NormalMatrices;
+            var normalMatrices = distinctNormal ? cache.NormalMatrices : null;
 
             // Into world space; or into the root bone's / BakeMesh target space (tests/projects/vfx
             // skinned/*/buffer, renderapi skinNormal.*, modelbakeaxis ZupRh_ZeroBoneNoPivot_Unbaked):
@@ -1306,8 +1358,8 @@ namespace UnityEngine
             Matrix4x4 fallback, normalFallback;
             if (applyTarget)
             {
-                normalFallback = normalToTarget * rendererToWorld;
                 fallback = toTarget * rendererToWorld;
+                normalFallback = distinctNormal ? normalToTarget * rendererToWorld : fallback;
             }
             else
             {
@@ -1317,7 +1369,7 @@ namespace UnityEngine
 
             if (!changed)
             {
-                if (!MatrixBitEquals(cache.Fallback, fallback) || (applyTarget && !MatrixBitEquals(cache.NormalFallback, normalFallback)))
+                if (!MatrixBitEquals(cache.Fallback, fallback) || (distinctNormal && !MatrixBitEquals(cache.NormalFallback, normalFallback)))
                     changed = true;
             }
             cache.Fallback = fallback;
@@ -1343,7 +1395,7 @@ namespace UnityEngine
                     var next = applyTarget ? toTarget * world : world;
                     if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
                     matrices[b] = next;
-                    if (applyTarget)
+                    if (distinctNormal)
                     {
                         var nextNorm = normalToTarget * world;
                         if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
@@ -1379,7 +1431,7 @@ namespace UnityEngine
                     var next = applyTarget ? toTarget * world : world;
                     if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
                     matrices[b] = next;
-                    if (applyTarget)
+                    if (distinctNormal)
                     {
                         var nextNorm = normalToTarget * world;
                         if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
@@ -1539,8 +1591,8 @@ namespace UnityEngine
 
             var blendWeights = CollectionsMarshal.AsSpan(m_BlendShapeWeights);
             int weightCount = mesh.blendShapeCount > 0 ? Math.Min(mesh.blendShapeCount, blendWeights.Length) : 0;
-            var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
-            bool sameNormMat = !rooted;
+            bool sameNormMat = !rooted || UseUnscaledRigidRoot || m_SkinCache.NormalMatrices == null;
+            var normalMatrices = sameNormMat ? m_SkinCache.Matrices : m_SkinCache.NormalMatrices;
 
             int clampedBoneCount = 0;
             if (isSkinned)
@@ -1639,7 +1691,7 @@ namespace UnityEngine
             get
             {
                 if (!IsSkinned) return base.MotionMatrix;
-                return SkinRootRigidMatrix(SkinRoot);
+                return SkinRootDrawMatrix(SkinRoot);
             }
         }
 
@@ -1850,9 +1902,11 @@ namespace UnityEngine
             return mesh;
         }
 
-        // Pass draws skin into unscaled SkinRoot rigid space and submit SkinRootRigidMatrix (det +1),
-        // while immediate ("now") skins submit identity (det +1). Match the effective root bone's
-        // winding parity (rootBone when set, else transform) against the submitted model determinant.
+        // On measured releases, pass draws skin into unscaled SkinRoot rigid space and submit
+        // SkinRootRigidMatrix (det +1), while immediate ("now") skins submit identity (det +1).
+        // Match the effective root bone's winding parity against the submitted model determinant.
+        // On unmeasured releases, pass draws submit SkinRoot.localToWorldMatrix directly, so no
+        // extra measured flip flag is needed on either native or fallback paths.
         internal override bool DrawFlipWinding(in Matrix4x4 model) => Compat.RenderingMeasured
             && (((IsSkinned ? SkinRoot : transform).localToWorldMatrix.determinant < 0) != (model.determinant < 0));
 
@@ -1880,7 +1934,7 @@ namespace UnityEngine
             {
                 return HasShapes || m_GraphicsOutputRequested ? Deform(now, reuse) : m_Mesh;
             }
-            model = !now ? SkinRootRigidMatrix(SkinRoot) : Matrix4x4.identity;
+            model = !now ? SkinRootDrawMatrix(SkinRoot) : Matrix4x4.identity;
             // forceMatrixRecalculationPerRender "must be set ... to manually render a skinned mesh
             // multiple times within a single update" (the Scripting API): each draw then skins now,
             // apart from the pass's skin (measured: renderapi prevskin.force.forced).

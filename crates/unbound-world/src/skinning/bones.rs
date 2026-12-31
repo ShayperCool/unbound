@@ -187,13 +187,14 @@ pub unsafe fn assemble_bone_matrices_from_transforms(
         return !check_changed;
     }
     let r2w = unsafe { *renderer_to_world };
-    let rooted = !to_root.is_null() && !normal_to_root.is_null() && !out_normal_matrices.is_null();
+    let rooted = !to_root.is_null();
+    let write_normal = rooted && !normal_to_root.is_null() && !out_normal_matrices.is_null();
     let tr = if rooted {
         unsafe { *to_root }
     } else {
         [0.0; 16]
     };
-    let ntr = if rooted {
+    let ntr = if write_normal {
         unsafe { *normal_to_root }
     } else {
         [0.0; 16]
@@ -239,7 +240,7 @@ pub unsafe fn assemble_bone_matrices_from_transforms(
             changed = true;
         }
         *dst = next;
-        if rooted {
+        if write_normal {
             let next_norm = mat4_mul(&ntr, &world);
             let dst_n = unsafe { &mut *out_normal_matrices.add(b) };
             if !changed && !mat4_bit_equals(dst_n, &next_norm) {
@@ -286,13 +287,14 @@ pub unsafe fn assemble_bone_matrices_from_skeleton(
     } else {
         skeleton_count as usize
     };
-    let rooted = !to_root.is_null() && !normal_to_root.is_null() && !out_normal_matrices.is_null();
+    let rooted = !to_root.is_null();
+    let write_normal = rooted && !normal_to_root.is_null() && !out_normal_matrices.is_null();
     let tr = if rooted {
         unsafe { *to_root }
     } else {
         [0.0; 16]
     };
-    let ntr = if rooted {
+    let ntr = if write_normal {
         unsafe { *normal_to_root }
     } else {
         [0.0; 16]
@@ -315,7 +317,7 @@ pub unsafe fn assemble_bone_matrices_from_skeleton(
             changed = true;
         }
         *dst = next;
-        if rooted {
+        if write_normal {
             let next_norm = mat4_mul(&ntr, &world);
             let dst_n = unsafe { &mut *out_normal_matrices.add(b) };
             if !changed && !mat4_bit_equals(dst_n, &next_norm) {

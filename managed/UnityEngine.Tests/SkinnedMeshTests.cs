@@ -701,29 +701,44 @@ namespace UnityEngine.Tests
                 Assert.Same(drawn, fastMesh);
                 Assert.Same(s.root.transform, skinRoot);
 
-                // Control: explicit rootBone changes the draw model space to rootBone's rigid TRS(pos, rot, 1).
+                // Control: explicit rootBone (unit scale) returns rootBone.localToWorldMatrix bit-for-bit.
                 s.bone.localPosition = new Vector3(1f, 2f, 0f);
                 s.bone.localRotation = Quaternion.Euler(0f, 90f, 0f);
                 s.renderer.rootBone = s.bone;
                 NextSkinningFrame();
                 var rootedDrawn = s.renderer.DrawGeometry(out var rootedModel);
-                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), rootedModel);
+                Assert.Equal(s.bone.localToWorldMatrix, rootedModel);
                 Assert.True(s.renderer.TryGetCurrentPassSkinnedMesh(out _, out var rootedSkinRoot));
                 Assert.Same(s.bone, rootedSkinRoot);
                 Assert.False(s.renderer.DrawFlipWinding(rootedModel));
 
-                // Control: negative scale on rootBone still submits the unscaled rigid root matrix
-                // TRS(pos, rot, 1) (det +1, matching Unity 6000.0.71f1) and flips winding via DrawFlipWinding.
+                // Control: negative scale on rootBone on measured release submits the unscaled rigid
+                // root matrix TRS(pos, rot, 1) (det +1, matching Unity 6000.0.71f1) and flips winding
+                // via DrawFlipWinding. On unmeasured releases, pass draws fall back to scaled
+                // SkinRoot.localToWorldMatrix (det < 0) with DrawFlipWinding == false so native and
+                // fallback paths remain consistent without inside-out culling.
                 s.bone.localScale = new Vector3(-1f, 1f, 1f);
-                NextSkinningFrame();
-                s.renderer.DrawGeometry(out var mirroredModel);
-                Assert.True(mirroredModel.determinant > 0f);
-                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), mirroredModel);
-                Assert.True(s.renderer.DrawFlipWinding(mirroredModel));
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    NextSkinningFrame();
+                    s.renderer.DrawGeometry(out var mirroredModel);
+                    Assert.True(mirroredModel.determinant > 0f);
+                    Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), mirroredModel);
+                    Assert.True(s.renderer.DrawFlipWinding(mirroredModel));
+                }
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    NextSkinningFrame();
+                    s.renderer.DrawGeometry(out var unmeasuredMirroredModel);
+                    Assert.True(unmeasuredMirroredModel.determinant < 0f);
+                    Assert.False(s.renderer.DrawFlipWinding(unmeasuredMirroredModel));
+                }
 
                 // Control: non-uniform scale on SkinRoot keeps the draw model rigid (unit scale, matching
                 // Unity 6000.0.71f1) and bakes the scale into deformed vertices/normals (v.vertex = S*p,
-                // v.normal = S*n) while preserving exact world positions, normals, and tangents.
+                // v.normal = S*n) while preserving exact world positions, normals, tangents, and
+                // EffectRootTransform * EffectSkin world-space alignment (measured release only; under
+                // unmeasured releases EffectRootTransform stays aligned with scaled SkinRoot.localToWorldMatrix).
                 s.bone.localScale = new Vector3(2f, 0.5f, 3f);
                 s.mesh.normals = new[]
                 {
@@ -739,24 +754,36 @@ namespace UnityEngine.Tests
                 };
                 NextSkinningFrame();
                 var nonUniformDrawn = s.renderer.DrawGeometry(out var nonUniformModel);
-                Assert.Equal(Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one), nonUniformModel);
+                Assert.Equal(
+                    SkinnedMeshRenderer.UseUnscaledRigidRoot
+                        ? Matrix4x4.TRS(s.bone.position, s.bone.rotation, Vector3.one)
+                        : s.bone.localToWorldMatrix,
+                    nonUniformModel);
                 Assert.False(s.renderer.DrawFlipWinding(nonUniformModel));
+                var effectRoot = s.renderer.EffectRootTransform(false);
+                Assert.Equal(nonUniformModel, effectRoot);
                 var worldRef = s.renderer.CurrentGeometry(out var worldRefModel);
                 Assert.Equal(Matrix4x4.identity, worldRefModel);
                 var normalMatrix = nonUniformModel.inverse.transpose;
                 for (int i = 0; i < 3; i++)
                 {
-                    var expectedScaledPos = Vector3.Scale(s.bone.localScale, s.mesh.vertices[i]);
-                    Assert.True((nonUniformDrawn.vertices[i] - expectedScaledPos).sqrMagnitude < 1e-5f,
-                        $"scaled root-space pos[{i}]: got={nonUniformDrawn.vertices[i]} expected={expectedScaledPos}");
+                    if (SkinnedMeshRenderer.UseUnscaledRigidRoot)
+                    {
+                        var expectedScaledPos = Vector3.Scale(s.bone.localScale, s.mesh.vertices[i]);
+                        Assert.True((nonUniformDrawn.vertices[i] - expectedScaledPos).sqrMagnitude < 1e-5f,
+                            $"scaled root-space pos[{i}]: got={nonUniformDrawn.vertices[i]} expected={expectedScaledPos}");
 
-                    var expectedScaledNorm = Vector3.Scale(s.bone.localScale, s.mesh.normals[i]);
-                    Assert.True((nonUniformDrawn.normals[i] - expectedScaledNorm).sqrMagnitude < 1e-5f,
-                        $"scaled root-space norm[{i}]: got={nonUniformDrawn.normals[i]} expected={expectedScaledNorm}");
+                        var expectedScaledNorm = Vector3.Scale(s.bone.localScale, s.mesh.normals[i]);
+                        Assert.True((nonUniformDrawn.normals[i] - expectedScaledNorm).sqrMagnitude < 1e-5f,
+                            $"scaled root-space norm[{i}]: got={nonUniformDrawn.normals[i]} expected={expectedScaledNorm}");
+                    }
 
                     var worldPos = nonUniformModel.MultiplyPoint3x4(nonUniformDrawn.vertices[i]);
                     Assert.True((worldPos - worldRef.vertices[i]).sqrMagnitude < 1e-5f,
                         $"non-uniform pos[{i}]: got={worldPos} expected={worldRef.vertices[i]}");
+                    var effectWorldPos = effectRoot.MultiplyPoint3x4(nonUniformDrawn.vertices[i]);
+                    Assert.True((effectWorldPos - worldRef.vertices[i]).sqrMagnitude < 1e-5f,
+                        $"EffectRootTransform pos[{i}]: got={effectWorldPos} expected={worldRef.vertices[i]}");
 
                     var worldNormal = normalMatrix.MultiplyVector(nonUniformDrawn.normals[i]).normalized;
                     Assert.True((worldNormal - worldRef.normals[i].normalized).sqrMagnitude < 1e-5f,

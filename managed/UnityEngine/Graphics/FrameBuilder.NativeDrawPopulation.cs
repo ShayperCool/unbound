@@ -1261,7 +1261,8 @@ namespace Unbound.Runtime
             if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
             var fullModel = skinRoot.LocalToWorldFast;
-            var model = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
+            bool unscaledModel = SkinnedMeshRenderer.UseUnscaledRigidRoot;
+            var model = unscaledModel ? SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot) : fullModel;
             if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
                 return false;
             bool mirrored = IsMirrored(in fullModel);
@@ -1295,7 +1296,7 @@ namespace Unbound.Runtime
             int sortLayerVal = smr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(smr.m_SortingLayerID);
             int sortOrder = smr.m_SortingOrder;
             uint baseFlags = RenderWorldNative.DrawEntryFlagHasModel
-                | RenderWorldNative.DrawEntryFlagUnscaledModel
+                | (unscaledModel ? RenderWorldNative.DrawEntryFlagUnscaledModel : 0u)
                 | RenderWorldNative.DrawEntryFlagIsLit
                 | (smr.receiveShadows ? RenderWorldNative.DrawEntryFlagReceivesShadows : 0u);
             int addedCount = 0;
@@ -1382,7 +1383,8 @@ namespace Unbound.Runtime
                 if (!smr.TryGetCurrentPassSkinnedMesh(out var skinMesh, out var skinRoot))
                     return false;
                 var fullSkinModel = skinRoot.LocalToWorldFast;
-                var skinModel = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
+                bool unscaledSkinModel = SkinnedMeshRenderer.UseUnscaledRigidRoot;
+                var skinModel = unscaledSkinModel ? SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot) : fullSkinModel;
                 if (!skinRoot.TryGetNativeTransformHandle(out var skinHeader, out var skinSlot, out var skinVersion))
                     return false;
                 var skinMats = smr.m_Materials;
@@ -1410,6 +1412,8 @@ namespace Unbound.Runtime
                 int sortOrder = smr.m_SortingOrder;
                 ulong highKey = !isShadows ? (((ulong)((uint)sortLayerVal ^ 0x80000000u) << 32) | ((uint)sortOrder ^ 0x80000000u)) : 0UL;
                 bool mirrored = IsMirrored(in fullSkinModel);
+                uint skinFlags = RenderWorldNative.DrawEntryFlagHasModel
+                    | (unscaledSkinModel ? RenderWorldNative.DrawEntryFlagUnscaledModel : 0u);
                 int addedCount = 0;
                 for (int mi = 0; mi < skinMatCount; mi++)
                 {
@@ -1442,7 +1446,7 @@ namespace Unbound.Runtime
                         RenderingLayerMask = 0u,
                         Queue = cm.Queue,
                         PassCount = 1,
-                        Flags = RenderWorldNative.DrawEntryFlagHasModel | RenderWorldNative.DrawEntryFlagUnscaledModel,
+                        Flags = skinFlags,
                         MaterialSlot = matSlot,
                         RendererSlot = (uint)slot,
                         ExplicitPass = cm.ExplicitPass,
@@ -2042,7 +2046,8 @@ namespace Unbound.Runtime
             if (!smr.TryGetCurrentPassSkinnedMesh(out var mesh, out var skinRoot))
                 return false;
             var fullModel = skinRoot.LocalToWorldFast;
-            var model = SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot);
+            bool unscaledModel = SkinnedMeshRenderer.UseUnscaledRigidRoot;
+            var model = unscaledModel ? SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot) : fullModel;
             if (!skinRoot.TryGetNativeTransformHandle(out var modelHeader, out var modelSlot, out var modelVersion))
                 return false;
             bool mirrored = IsMirrored(in fullModel);
@@ -2083,6 +2088,8 @@ namespace Unbound.Runtime
             int rawLm = isShadows ? -1 : smr.lightmapIndex;
             int lm = (rawLm >= 0 && rawLm < 0xFFFE) ? rawLm : -1;
             uint lmBits = isShadows ? 0u : ((uint)(ushort)(lm + 1) << 2);
+            uint entryFlags = RenderWorldNative.DrawEntryFlagHasModel
+                | (unscaledModel ? RenderWorldNative.DrawEntryFlagUnscaledModel : 0u);
             int addedCount = 0;
             bool checkMotionExclude = excludeMotion && smr.motionVectorGenerationMode != MotionVectorGenerationMode.Camera;
             for (int mi = 0; mi < matCount; mi++)
@@ -2121,7 +2128,7 @@ namespace Unbound.Runtime
                     RenderingLayerMask = rlm,
                     Queue = cm.Queue,
                     PassCount = cm.PassCount,
-                    Flags = RenderWorldNative.DrawEntryFlagHasModel | RenderWorldNative.DrawEntryFlagUnscaledModel,
+                    Flags = entryFlags,
                     MaterialSlot = matSlot,
                     RendererSlot = (uint)slot,
                     ExplicitPass = GfxStream.TaggedPasses,
