@@ -501,8 +501,12 @@ namespace Unbound.Tests
             var prevVersion = UnityEngine.ProjectInfo.BundleVersion;
             var prevDefines = UnityEngine.ProjectInfo.Defines;
             var prevByGroup = new Dictionary<string, string[]>(UnityEngine.ProjectInfo.DefinesByGroup, StringComparer.Ordinal);
+            var prevSetDefines = new Dictionary<string, string>(PlayerSettings.s_SetDefines, StringComparer.Ordinal);
             try
             {
+                // Seed a stale runtime override in s_SetDefines to verify ApplyPlayerSettings clears it.
+                PlayerSettings.s_SetDefines["Android"] = "STALE_SESSION_DEFINE";
+
                 var setup = new Unbound.Host.BuildCallbacksSetup
                 {
                     ProductName = "CallbackSample",
@@ -532,7 +536,8 @@ namespace Unbound.Tests
                 // Negative control: target group absent from defines returns empty string.
                 Assert.Equal("", PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.WebGL));
 
-                // Control: explicit empty dictionary clears stale defines instead of leaking prior state.
+                // Control: explicit empty dictionary clears both DefinesByGroup and s_SetDefines.
+                PlayerSettings.s_SetDefines["Android"] = "ANOTHER_STALE_DEFINE";
                 Unbound.Host.BuildCallbacksHost.ApplyPlayerSettings(new Unbound.Host.BuildCallbacksSetup
                 {
                     ScriptingDefines = new List<string>(),
@@ -549,6 +554,9 @@ namespace Unbound.Tests
                 UnityEngine.ProjectInfo.BundleVersion = prevVersion;
                 UnityEngine.ProjectInfo.Defines = prevDefines;
                 UnityEngine.ProjectInfo.DefinesByGroup = prevByGroup;
+                PlayerSettings.s_SetDefines.Clear();
+                foreach (var kv in prevSetDefines)
+                    PlayerSettings.s_SetDefines[kv.Key] = kv.Value;
                 PlayerSettings.RefreshApplicationIdentifier();
             }
         }

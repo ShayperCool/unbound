@@ -264,8 +264,11 @@ public static partial class BuildCallbacksHost
         if (setup.ScriptingDefines != null)
             ProjectInfo.Defines = setup.ScriptingDefines.ToArray();
         if (setup.ScriptingDefinesByGroup != null)
+        {
+            PlayerSettings.s_SetDefines.Clear();
             ProjectInfo.DefinesByGroup = setup.ScriptingDefinesByGroup.ToDictionary(
-                p => p.Key, p => p.Value.ToArray(), StringComparer.Ordinal);
+                p => p.Key, p => p.Value?.ToArray() ?? Array.Empty<string>(), StringComparer.Ordinal);
+        }
     }
 
     internal static BuildCallbacksPrepareResponse Prepare(BuildCallbacksSetup setup)

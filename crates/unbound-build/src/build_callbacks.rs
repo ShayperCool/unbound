@@ -463,6 +463,7 @@ fn build_callbacks_player_settings(
     };
     let identifier = settings
         .identifier_for(graph_platform)
+        .or_else(|| settings.identifier_for(unbound_project::settings::defines_key(graph_platform)))
         .map(String::from)
         .unwrap_or_else(|| {
             format!(
@@ -1177,8 +1178,14 @@ mod tests {
             .scripting_defines
             .insert("iPhone".to_string(), vec!["IOS_ONLY_FLAG".to_string()]);
         settings
+            .scripting_defines
+            .insert("Standalone".to_string(), vec!["DESKTOP_FLAG".to_string()]);
+        settings
             .application_identifiers
             .insert("Android".to_string(), "com.sample.android".to_string());
+        settings
+            .application_identifiers
+            .insert("Standalone".to_string(), "com.sample.desktop".to_string());
 
         let root = PathBuf::from("/tmp/sample-proj");
         let android = build_callbacks_player_settings(&settings, &root, "Android");
@@ -1205,15 +1212,22 @@ mod tests {
             Some(&vec!["IOS_ONLY_FLAG".to_string()])
         );
 
-        // Negative control: unconfigured platform receives empty active defines while still
-        // preserving the full per-group table.
+        // Standalone desktop targets resolve both defines and identifier from the "Standalone" group.
         let standalone = build_callbacks_player_settings(&settings, &root, "StandaloneLinux64");
-        assert!(standalone.scripting_defines.is_empty());
-        assert_eq!(standalone.identifier, "com.SampleCo.SampleApp");
+        assert_eq!(
+            standalone.scripting_defines,
+            vec!["DESKTOP_FLAG".to_string()]
+        );
+        assert_eq!(standalone.identifier, "com.sample.desktop");
         assert!(
             standalone
                 .scripting_defines_by_group
                 .contains_key("Android")
         );
+
+        // Negative control: unconfigured platform receives empty active defines and fallback identifier.
+        let webgl = build_callbacks_player_settings(&settings, &root, "WebGL");
+        assert!(webgl.scripting_defines.is_empty());
+        assert_eq!(webgl.identifier, "com.SampleCo.SampleApp");
     }
 }
