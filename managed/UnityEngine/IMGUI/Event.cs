@@ -72,6 +72,25 @@ namespace UnityEngine
             m_CommandName = e.m_CommandName;
         }
 
+        /// <summary>Resets a pooled dispatch event to default state with the given type and mouse position.</summary>
+        internal void ResetForDispatch(EventType eventType, Vector2 mousePos)
+        {
+            m_Type = eventType;
+            m_MousePosition = mousePos;
+            m_Delta = default;
+            m_PointerType = default;
+            m_Button = 0;
+            m_Modifiers = default;
+            m_Pressure = Compat.DefaultConstructorStateMeasured ? 1f : 0f;
+            m_Twist = 0f;
+            m_Tilt = default;
+            m_ClickCount = 0;
+            m_Character = '\0';
+            m_KeyCode = KeyCode.None;
+            m_DisplayIndex = 0;
+            m_CommandName = "";
+        }
+
         /// <summary>The event OnGUI is handling; null outside OnGUI.</summary>
         public static Event current
         {

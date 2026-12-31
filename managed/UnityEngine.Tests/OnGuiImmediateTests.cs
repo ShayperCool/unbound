@@ -448,6 +448,132 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class PooledEventCheckBehaviour : MonoBehaviour
+        {
+            public Action<Event> OnEvent;
+            void OnGUI() => OnEvent?.Invoke(Event.current);
+        }
+
+        [Fact]
+        public void GuiRenderCollectBatchesReusesBuffersWithoutAllocatingAndPreservesGeometry()
+        {
+            var items = new List<FrameBuilder.DrawItem>();
+            var meshFrameField = Field(typeof(GuiRender), "s_MeshFrame");
+            float height = Screen.height;
+            // Warm up pooled mesh arrays, s_ScreenPositions, and batch lists.
+            for (int f = 0; f < 4; f++)
+            {
+                meshFrameField.SetValue(null, -1);
+                GuiRender.Clear();
+                items.Clear();
+                GuiRender.DrawTexture(new Rect(10, 20, 40, 30), m_Tex, new Rect(0, 0, 1, 1), Color.white);
+                GuiRender.DrawRoundedTexture(new Rect(60, 15, 50, 25), m_Tex, new Rect(0, 0, 1, 1), Color.red,
+                    Vector4.zero, new Vector4(4, 4, 4, 4));
+                GuiRender.CollectBatches(items);
+            }
+
+            // Verify geometry: plain quad is Y-flipped into screen space, rounded quad keeps GUI coordinates.
+            var meshes = (List<Mesh>)Field(typeof(GuiRender), "s_Meshes").GetValue(null);
+            Assert.NotEmpty(meshes);
+            var mesh = meshes[0];
+            var verts = mesh.vertices;
+            Assert.Equal(8, verts.Length);
+            Assert.Equal(height - 20f, verts[0].y, 3);
+            Assert.Equal(height - 50f, verts[2].y, 3);
+            Assert.Equal(15f, verts[4].y, 3);
+            Assert.Equal(40f, verts[6].y, 3);
+            Assert.Equal(2, mesh.subMeshCount);
+
+            // Steady-state CollectBatches must allocate 0 bytes on the calling thread.
+            AllocationMeasurement.EmptyAllocationContext();
+            long alloc = 0;
+            for (int f = 0; f < 20; f++)
+            {
+                meshFrameField.SetValue(null, -1);
+                GuiRender.Clear();
+                items.Clear();
+                GuiRender.DrawTexture(new Rect(10, 20, 40, 30), m_Tex, new Rect(0, 0, 1, 1), Color.white);
+                GuiRender.DrawRoundedTexture(new Rect(60, 15, 50, 25), m_Tex, new Rect(0, 0, 1, 1), Color.red,
+                    Vector4.zero, new Vector4(4, 4, 4, 4));
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                GuiRender.CollectBatches(items);
+                alloc += GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            Assert.Equal(0, alloc);
+
+            // Verify shrinking batch count on a subsequent frame updates vertex count cleanly.
+            meshFrameField.SetValue(null, -1);
+            GuiRender.Clear();
+            items.Clear();
+            GuiRender.DrawTexture(new Rect(0, 0, 10, 10), m_Tex, new Rect(0, 0, 1, 1), Color.white);
+            GuiRender.CollectBatches(items);
+            Assert.Equal(4, meshes[0].vertexCount);
+            Assert.Equal(1, meshes[0].subMeshCount);
+        }
+
+        [Fact]
+        public void PooledDispatchEventsResetAllFieldsAndSurviveReentrancy()
+        {
+            var go = new GameObject("PooledEventHost");
+            try
+            {
+                var mb = go.AddComponent<PooledEventCheckBehaviour>();
+                int frame = 0;
+                EventModifiers seenModifiers = default;
+                KeyCode seenKey = default;
+                string seenCmd = null;
+                int seenButton = -1;
+                EventType outerAfterReentrant = default;
+                bool didReenter = false;
+
+                mb.OnEvent = e =>
+                {
+                    if (frame == 0 && e.type == EventType.Repaint)
+                    {
+                        // Mutate fields on the pooled Repaint event; next frame must see fresh defaults.
+                        e.modifiers = EventModifiers.Control | EventModifiers.Shift;
+                        e.keyCode = KeyCode.Space;
+                        e.commandName = "DirtyCommand";
+                        e.button = 2;
+                        e.clickCount = 3;
+                        e.delta = new Vector2(9, 9);
+                        e.Use();
+                    }
+                    else if (frame == 1 && e.type == EventType.Repaint)
+                    {
+                        seenModifiers = e.modifiers;
+                        seenKey = e.keyCode;
+                        seenCmd = e.commandName;
+                        seenButton = e.button;
+                        if (!didReenter)
+                        {
+                            didReenter = true;
+                            GuiEvents.Queue(new Event { type = EventType.MouseDown, button = 1 });
+                            GuiDispatch.SendQueuedEvents();
+                            GuiEvents.Clear();
+                            outerAfterReentrant = e.type;
+                        }
+                    }
+                };
+
+                frame = 0;
+                GuiDispatch.RunAndEmit();
+                frame = 1;
+                GuiDispatch.RunAndEmit();
+
+                Assert.Equal(EventModifiers.None, seenModifiers);
+                Assert.Equal(KeyCode.None, seenKey);
+                Assert.Equal("", seenCmd);
+                Assert.Equal(0, seenButton);
+                Assert.Equal(EventType.Repaint, outerAfterReentrant);
+            }
+            finally
+            {
+                GuiEvents.Clear();
+                Object.DestroyImmediate(go);
+            }
+        }
+
         static Material FakeMaterial(string name, int queue, ulong handle)
         {
             var shader = Shader.Create(name, queue);

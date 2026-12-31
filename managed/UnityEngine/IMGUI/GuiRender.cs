@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -366,6 +367,7 @@ namespace Unbound.Runtime
         }
 
         static readonly List<Vector3> s_Positions = new List<Vector3>();
+        static readonly List<Vector3> s_ScreenPositions = new List<Vector3>();
         static readonly List<Color32> s_Colors = new List<Color32>();
         static readonly List<Vector2> s_Uvs = new List<Vector2>();
         /// <summary>The second texture coordinates, which only text reads: a negative y marks a
@@ -420,6 +422,7 @@ namespace Unbound.Runtime
         static void ClearBatches()
         {
             s_Positions.Clear();
+            s_ScreenPositions.Clear();
             s_Colors.Clear();
             s_Uvs.Clear();
             s_Uvs2.Clear();
@@ -789,29 +792,39 @@ namespace Unbound.Runtime
             return mesh;
         }
 
-        static void CollectBatches(List<FrameBuilder.DrawItem> into)
+        internal static void CollectBatches(List<FrameBuilder.DrawItem> into)
         {
             if (s_Batches.Count == 0) return;
             var guiMesh = NextMesh();
             float height = Screen.height;
-            var positions = new Vector3[s_Positions.Count];
-            for (int i = 0; i < positions.Length; i++)
+            int vertCount = s_Positions.Count;
+            s_ScreenPositions.Clear();
+            if (s_ScreenPositions.Capacity < vertCount) s_ScreenPositions.Capacity = vertCount;
+            CollectionsMarshal.SetCount(s_ScreenPositions, vertCount);
+            var srcPos = CollectionsMarshal.AsSpan(s_Positions);
+            var dstPos = CollectionsMarshal.AsSpan(s_ScreenPositions);
+            for (int i = 0; i < vertCount; i++)
             {
-                var p = s_Positions[i];
-                positions[i] = new Vector3(p.x, height - p.y, 0f);
+                var p = srcPos[i];
+                dstPos[i] = new Vector3(p.x, height - p.y, 0f);
             }
             // Rounded draws keep their GUI coordinates; their draw's matrix places them.
-            foreach (var b in s_Batches)
-                for (int i = b.FirstVertex; i < b.FirstVertex + b.VertexCount; i++)
-                    positions[i] = s_Positions[i];
+            for (int bi = 0; bi < s_Batches.Count; bi++)
+            {
+                var b = s_Batches[bi];
+                if (b.VertexCount <= 0) continue;
+                int end = b.FirstVertex + b.VertexCount;
+                for (int i = b.FirstVertex; i < end; i++)
+                    dstPos[i] = srcPos[i];
+            }
             guiMesh.Clear();
-            guiMesh.vertices = positions;
-            guiMesh.colors32 = s_Colors.ToArray();
-            guiMesh.uv = s_Uvs.ToArray();
-            guiMesh.uv2 = s_Uvs2.ToArray();
+            guiMesh.SetVertices(s_ScreenPositions);
+            guiMesh.SetColors(s_Colors);
+            guiMesh.SetUVs(0, s_Uvs);
+            guiMesh.SetUVs(1, s_Uvs2);
             guiMesh.subMeshCount = s_Batches.Count;
             for (int i = 0; i < s_Batches.Count; i++)
-                guiMesh.SetTriangles(s_Batches[i].Indices, i, true);
+                guiMesh.SetTriangles(s_Batches[i].Indices, i, calculateBounds: false);
             guiMesh.UpdateBounds();
             ulong mesh = guiMesh.Sync();
             CollectItems(mesh, height, into, guiMesh);
@@ -907,6 +920,10 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<MonoBehaviour, int> s_Depth = new Dictionary<MonoBehaviour, int>(ReferenceEqualityComparer.Instance);
         static readonly List<MonoBehaviour> s_Order = new List<MonoBehaviour>();
+        static readonly Event s_RepaintEvent = new Event();
+        static readonly Event s_LayoutEvent = new Event();
+        static readonly Event s_InputEvent = new Event();
+        static int s_DispatchDepth;
         static bool s_AtlasRebuilt;
         static bool s_Registered;
 
@@ -999,39 +1016,53 @@ namespace Unbound.Runtime
 
         static void RunFrameCalls()
         {
-
-            // Repaint, back to front. A glyph atlas that grows meanwhile moves earlier glyphs: paint again.
-            for (int attempt = 0; attempt < 2; attempt++)
+            s_DispatchDepth++;
+            try
             {
-                s_AtlasRebuilt = false;
-                GuiRender.Clear();
-                var repaint = new Event { type = EventType.Repaint, mousePosition = MousePosition() };
-                // Every behaviour's Layout first, in their order, then the Repaints in the reverse
-                // order sorted by the depths the Layouts left, the higher first (measured:
-                // tests/projects/imguicontrolids order, L main, L second, R second, R main;
-                // tests/projects/guidepth repaints, layoutsAsUpdates).
-                // Clear GUIUtility.textFieldInput before Repaint and flush Auto IME requests once
-                // the pass finishes (matches Unity 6000.0.71f1, tests/projects/linuxime).
-                Input.BeginImguiRepaint();
-                try
+                // Repaint, back to front. A glyph atlas that grows meanwhile moves earlier glyphs: paint again.
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    foreach (var mb in s_Order)
+                    s_AtlasRebuilt = false;
+                    GuiRender.Clear();
+                    Event repaint;
+                    if (s_DispatchDepth == 1)
                     {
-                        LoadRepaintMatrices();
-                        Layout(mb, repaint);
+                        s_RepaintEvent.ResetForDispatch(EventType.Repaint, MousePosition());
+                        repaint = s_RepaintEvent;
                     }
-                    foreach (var mb in RepaintOrder())
+                    else
                     {
-                        LoadRepaintMatrices();
-                        Call(mb, repaint);
+                        repaint = new Event { type = EventType.Repaint, mousePosition = MousePosition() };
                     }
+                    // Every behaviour's Layout first, in their order, then the Repaints in the reverse
+                    // order sorted by the depths the Layouts left, the higher first (measured:
+                    // tests/projects/imguicontrolids order, L main, L second, R second, R main;
+                    // tests/projects/guidepth repaints, layoutsAsUpdates).
+                    // Clear GUIUtility.textFieldInput before Repaint and flush Auto IME requests once
+                    // the pass finishes (matches Unity 6000.0.71f1, tests/projects/linuxime).
+                    Input.BeginImguiRepaint();
+                    try
+                    {
+                        for (int i = 0; i < s_Order.Count; i++)
+                        {
+                            LoadRepaintMatrices();
+                            Layout(s_Order[i], repaint);
+                        }
+                        var repaintOrder = RepaintOrder();
+                        for (int i = 0; i < repaintOrder.Count; i++)
+                        {
+                            LoadRepaintMatrices();
+                            Call(repaintOrder[i], repaint);
+                        }
+                    }
+                    finally { Input.EndImguiRepaint(); }
+                    if (!s_AtlasRebuilt) break;
+                    if (attempt == 0 && GuiRender.FlushedDuringAttempt)
+                        Stubs.Ignored("OnGUI dynamic font atlas rebuild after an immediate draw in the same Repaint",
+                            "redraws the Repaint over already-flushed draws");
                 }
-                finally { Input.EndImguiRepaint(); }
-                if (!s_AtlasRebuilt) break;
-                if (attempt == 0 && GuiRender.FlushedDuringAttempt)
-                    Stubs.Ignored("OnGUI dynamic font atlas rebuild after an immediate draw in the same Repaint",
-                        "redraws the Repaint over already-flushed draws");
             }
+            finally { s_DispatchDepth--; }
         }
 
         /// <summary>GL's matrices in a Repaint: the screen's pixels (<see cref="Immediate.LoadScreenPixels"/>).
@@ -1054,24 +1085,43 @@ namespace Unbound.Runtime
         {
             var events = GuiEvents.Frame;
             if (events.Count == 0 || !CollectOrder()) return;
-            for (int i = 0; i < events.Count; i++)
+            s_DispatchDepth++;
+            try
             {
-                var e = new Event(events[i]);
-                var type = e.rawType;
-                foreach (var mb in s_Order)
-                    if (mb != null && mb.isActiveAndEnabled) Layout(mb, e);
-                foreach (var mb in InputOrder())
+                for (int i = 0; i < events.Count; i++)
                 {
-                    if (e.rawType == EventType.Used) break;
-                    if (mb == null || !mb.isActiveAndEnabled) continue;
-                    Call(mb, e);
+                    Event e;
+                    if (s_DispatchDepth == 1)
+                    {
+                        s_InputEvent.CopyFrom(events[i]);
+                        e = s_InputEvent;
+                    }
+                    else
+                    {
+                        e = new Event(events[i]);
+                    }
+                    var type = e.rawType;
+                    for (int j = 0; j < s_Order.Count; j++)
+                    {
+                        var mb = s_Order[j];
+                        if (mb != null && mb.isActiveAndEnabled) Layout(mb, e);
+                    }
+                    var inputOrder = InputOrder();
+                    for (int j = 0; j < inputOrder.Count; j++)
+                    {
+                        if (e.rawType == EventType.Used) break;
+                        var mb = inputOrder[j];
+                        if (mb == null || !mb.isActiveAndEnabled) continue;
+                        Call(mb, e);
+                    }
+                    if (type == EventType.MouseDown && e.rawType != EventType.Used)
+                        GUIUtility.keyboardControl = 0;
+                    // The measured release keeps explicit capture until its owner releases it.
+                    if (!Compat.GuiMouseButtonClipMeasured && type == EventType.MouseUp && e.rawType != EventType.Used)
+                        GUIUtility.hotControl = 0;
                 }
-                if (type == EventType.MouseDown && e.rawType != EventType.Used)
-                    GUIUtility.keyboardControl = 0;
-                // The measured release keeps explicit capture until its owner releases it.
-                if (!Compat.GuiMouseButtonClipMeasured && type == EventType.MouseUp && e.rawType != EventType.Used)
-                    GUIUtility.hotControl = 0;
             }
+            finally { s_DispatchDepth--; }
         }
 
         /// <summary>The Repaints' order: the behaviours' reversed, stably sorted by depth, the
@@ -1140,7 +1190,18 @@ namespace Unbound.Runtime
             if (!mb.useGUILayout) return;
             var onGui = ScriptMessages.For(mb.GetType()).OnGUI;
             if (onGui == null) return;
-            Invoke(mb, onGui, mb.GetInstanceID(), new Event(e) { type = EventType.Layout }, useLayout: true);
+            Event layoutEvent;
+            if (s_DispatchDepth == 1)
+            {
+                s_LayoutEvent.CopyFrom(e);
+                s_LayoutEvent.type = EventType.Layout;
+                layoutEvent = s_LayoutEvent;
+            }
+            else
+            {
+                layoutEvent = new Event(e) { type = EventType.Layout };
+            }
+            Invoke(mb, onGui, mb.GetInstanceID(), layoutEvent, useLayout: true);
         }
 
         static void Invoke(MonoBehaviour mb, Action<MonoBehaviour> onGui, int id, Event e, bool useLayout)
