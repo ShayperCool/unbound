@@ -304,7 +304,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 41;
+const PRECOMPILE_CACHE_VERSION: u32 = 42;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -2209,6 +2209,55 @@ fn build_candidate_keyword_sets_with_profile(
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
         dynamic_extras.push(&["DIRECTIONAL", "FOG_EXP2"]);
+        // Built-in ForwardBase vertex-lit point/spot lights (`Shade4PointLights` via
+        // `VERTEXLIGHT_ON` when lights overflow `QualitySettings.pixelLightCount` or are marked
+        // NotImportant; matches Unity 6000.0.71f1 ForwardBase `multi_compile_fwdbase`).
+        dynamic_extras.push(&["VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_LINEAR", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_EXP", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_EXP", "SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_EXP2", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["FOG_EXP2", "SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+            "VERTEXLIGHT_ON",
+        ]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_EXP", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_EXP2", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "SHADOWS_SCREEN",
+            "FOG_EXP2",
+            "VERTEXLIGHT_ON",
+        ]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_SHADOW_MIXING", "VERTEXLIGHT_ON"]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "VERTEXLIGHT_ON",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_SHADOW_MIXING",
+            "FOG_LINEAR",
+            "VERTEXLIGHT_ON",
+        ]);
+        dynamic_extras.push(&[
+            "DIRECTIONAL",
+            "LIGHTMAP_SHADOW_MIXING",
+            "SHADOWS_SCREEN",
+            "FOG_LINEAR",
+            "VERTEXLIGHT_ON",
+        ]);
     } else if mode_lower.is_empty() && has_urp && urp_profile.parsed {
         // Untagged passes under a parsed URP profile (UI/Sprites/Blit/Skybox/Unlit) never run
         // Built-in ForwardBase `DIRECTIONAL`/`SHADOWS_SCREEN`/`LIGHTMAP_SHADOW_MIXING` matrices.
@@ -3314,6 +3363,10 @@ fn build_candidate_keyword_sets_with_profile(
             inst_extras.push(vec!["SHADOWS_SCREEN"]);
             inst_extras.push(vec!["DIRECTIONAL"]);
             inst_extras.push(vec!["DIRECTIONAL", "SHADOWS_SCREEN"]);
+            inst_extras.push(vec!["VERTEXLIGHT_ON"]);
+            inst_extras.push(vec!["SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
+            inst_extras.push(vec!["DIRECTIONAL", "VERTEXLIGHT_ON"]);
+            inst_extras.push(vec!["DIRECTIONAL", "SHADOWS_SCREEN", "VERTEXLIGHT_ON"]);
         } else if mode_lower == "shadowcaster" {
             if !(has_urp && urp_profile.parsed) {
                 inst_extras.push(vec!["SHADOWS_DEPTH"]);
@@ -11869,6 +11922,162 @@ public class ShaderLoader : MonoBehaviour {
         assert_eq!(
             resolve_platform_default_quality_index(&out_of_range, "Android"),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn forwardbase_precompiles_vertexlight_on_variants_with_unlit_control() {
+        let mat_sets = vec![vec!["_EMISSION".to_string()]];
+        let cands = build_candidate_keyword_sets_with_profile(
+            "Standard",
+            Some("ForwardBase"),
+            &mat_sets,
+            false,
+            UrpPrecompileProfile::default(),
+            true,
+        );
+
+        assert!(
+            cands.contains(&vec!["VERTEXLIGHT_ON".to_string()]),
+            "ForwardBase must precompile VERTEXLIGHT_ON variant"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "VERTEXLIGHT_ON".to_string(),
+            ]),
+            "ForwardBase must precompile DIRECTIONAL + VERTEXLIGHT_ON variant"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+                "VERTEXLIGHT_ON".to_string(),
+            ]),
+            "ForwardBase must precompile DIRECTIONAL + SHADOWS_SCREEN + VERTEXLIGHT_ON variant"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "FOG_LINEAR".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+                "VERTEXLIGHT_ON".to_string(),
+            ]),
+            "ForwardBase must precompile DIRECTIONAL + SHADOWS_SCREEN + FOG_LINEAR + VERTEXLIGHT_ON"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "VERTEXLIGHT_ON".to_string(),
+                "_EMISSION".to_string(),
+            ]),
+            "ForwardBase must cross material keywords with DIRECTIONAL + VERTEXLIGHT_ON"
+        );
+        assert!(
+            cands.contains(&vec![
+                "DIRECTIONAL".to_string(),
+                "INSTANCING_ON".to_string(),
+                unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+                "VERTEXLIGHT_ON".to_string(),
+            ]),
+            "ForwardBase instanced draws must precompile DIRECTIONAL + VERTEXLIGHT_ON"
+        );
+
+        let fwdbase_shader = r#"Shader "Custom/ForwardVertexLit" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_fwdbase
+                    #pragma multi_compile_fog
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let unlit_shader = r#"Shader "Custom/UnlitControl" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let sources = vec![
+            (
+                "Custom/ForwardVertexLit".to_string(),
+                PathBuf::from("Assets/Shaders/ForwardVertexLit.shader"),
+                None,
+                fwdbase_shader.to_string(),
+            ),
+            (
+                "Custom/UnlitControl".to_string(),
+                PathBuf::from("Assets/Shaders/UnlitControl.shader"),
+                None,
+                unlit_shader.to_string(),
+            ),
+        ];
+        let (_entries, jobs) = build_compile_jobs(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let mut compiler = ShaderCompiler::new(Settings {
+            includes: unbound_shaders::Includes::default(),
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        })
+        .expect("shader compiler");
+
+        let fwd_job = jobs
+            .iter()
+            .find(|j| j.shader_name == "Custom/ForwardVertexLit")
+            .expect("ForwardBase compile job");
+        let fwd_selected = resolve_job_selected_variants(&mut compiler, fwd_job, true);
+        assert!(
+            fwd_selected
+                .iter()
+                .any(|v| v.contains(&"DIRECTIONAL".to_string())
+                    && v.contains(&"VERTEXLIGHT_ON".to_string())),
+            "multi_compile_fwdbase pass must select a DIRECTIONAL + VERTEXLIGHT_ON variant; got {fwd_selected:?}"
+        );
+        assert!(
+            fwd_selected.iter().any(|v| {
+                v.contains(&"DIRECTIONAL".to_string())
+                    && v.contains(&"SHADOWS_SCREEN".to_string())
+                    && v.contains(&"VERTEXLIGHT_ON".to_string())
+            }),
+            "multi_compile_fwdbase pass must select a DIRECTIONAL + SHADOWS_SCREEN + VERTEXLIGHT_ON variant"
+        );
+
+        // Negative control: an unlit shader without multi_compile_fwdbase selects zero
+        // VERTEXLIGHT_ON variants (deduplicated cleanly by pragmas.select).
+        let unlit_job = jobs
+            .iter()
+            .find(|j| j.shader_name == "Custom/UnlitControl")
+            .expect("Unlit compile job");
+        let unlit_selected = resolve_job_selected_variants(&mut compiler, unlit_job, true);
+        assert!(
+            !unlit_selected
+                .iter()
+                .any(|v| v.contains(&"VERTEXLIGHT_ON".to_string())),
+            "unlit shader without VERTEXLIGHT_ON pragma must not select VERTEXLIGHT_ON variants"
         );
     }
 }
