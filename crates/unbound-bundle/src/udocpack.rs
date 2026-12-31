@@ -53,8 +53,8 @@ const DEFLATE_PREALLOC_MULTIPLIER: usize = 16;
 const DEFLATE_PREALLOC_MIN: usize = 4096;
 
 /// Default bounded LRU chunk cache limits on runtime readers (up to 16 chunks / 8 MiB total RAM,
-/// and never caching individual chunks larger than 1 MiB so oversized standalone chunks stay
-/// transient while mobile 256 KiB asset chunks and 512 KiB scene chunks always cache cleanly).
+/// and never caching individual chunks larger than 1 MiB so oversized standalone chunks and
+/// multi-megabyte scene chunks stay transient while <= 1 MiB asset chunks cache cleanly).
 pub const DEFAULT_MAX_CACHED_CHUNKS: usize = 16;
 pub const DEFAULT_MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_CACHED_CHUNK_BYTES: usize = 1024 * 1024;
@@ -495,7 +495,7 @@ fn zstd_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Resul
             .max(DEFLATE_PREALLOC_MIN),
     );
     let mut out = Vec::with_capacity(init_cap);
-    let dec = zstd::stream::read::Decoder::new(body)
+    let dec = zstd::stream::read::Decoder::with_buffer(body)
         .with_context(|| format!("initializing decoder for {label}"))?;
     dec.take((expected_len as u64).saturating_add(1))
         .read_to_end(&mut out)
@@ -512,11 +512,11 @@ fn zstd_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Resul
 /// Streams `[start .. start + dst.len())` from a compressed Zstd chunk without allocating the full
 /// uncompressed chunk buffer, stopping immediately once `dst` is filled.
 fn zstd_decompress_range(compressed: &[u8], start: usize, dst: &mut [u8]) -> Result<()> {
-    let mut dec = zstd::stream::read::Decoder::new(compressed)
+    let mut dec = zstd::stream::read::Decoder::with_buffer(compressed)
         .context("initializing decoder for UDP1 Zstd range")?;
     let mut remaining_skip = start;
     if remaining_skip > 0 {
-        let mut scratch = [0u8; 64 * 1024];
+        let mut scratch = [0u8; 16 * 1024];
         while remaining_skip > 0 {
             let to_read = remaining_skip.min(scratch.len());
             let n = dec
@@ -1021,9 +1021,8 @@ impl UdocPackReader {
 
         // Single-entry chunks and large multi-scene chunks (> 1 MiB) bypass the LRU cache so
         // multi-megabyte scene payloads never pin RAM after `YBinary` decoding completes.
-        // For large LZMA1 chunks, stream directly into the exact entry slice so the full
-        // uncompressed chunk buffer is never allocated (stopping immediately at `end` with
-        // `native-lzma`, or at the next dictionary flush past `end` with pure-Rust `lzma-rs`).
+        // For large LZMA1 and Zstd chunks, stream directly into the exact entry slice so the full
+        // uncompressed chunk buffer is never allocated, stopping immediately once `end` is read.
         let uncached_chunk = chunk.entry_count <= 1
             || (chunk.uncompressed_len as usize) > MAX_SINGLE_CACHED_CHUNK_BYTES;
         if uncached_chunk {
@@ -1292,6 +1291,20 @@ mod tests {
         bad_dir[16..20].copy_from_slice(&16u32.to_le_bytes());
         bad_dir[20..24].copy_from_slice(&32u32.to_le_bytes());
         assert!(UdocPackReader::from_bytes(bad_dir).is_err());
+
+        // Corrupt and truncated Zstd payloads must fail cleanly in both full and streaming paths.
+        let valid_raw = vec![0x5Au8; 64 * 1024];
+        let valid_zstd = zstd_compress(&valid_raw, 3).unwrap();
+        let truncated_zstd = &valid_zstd[..valid_zstd.len() / 2];
+        assert!(zstd_decompress_exact(b"not-a-zstd-frame", valid_raw.len(), "bad zstd").is_err());
+        assert!(zstd_decompress_exact(truncated_zstd, valid_raw.len(), "truncated zstd").is_err());
+        assert!(zstd_decompress_exact(&valid_zstd, valid_raw.len() + 1, "short zstd").is_err());
+        assert!(zstd_decompress_exact(&valid_zstd, valid_raw.len() - 1, "long zstd").is_err());
+
+        let mut dst = vec![0u8; 256];
+        assert!(zstd_decompress_range(b"not-a-zstd-frame", 0, &mut dst).is_err());
+        assert!(zstd_decompress_range(truncated_zstd, 32 * 1024, &mut dst).is_err());
+        assert!(zstd_decompress_range(&valid_zstd, valid_raw.len() - 16, &mut dst).is_err());
     }
 
     #[test]
