@@ -1440,6 +1440,11 @@ namespace Unbound.Runtime
         internal readonly List<PropertyGroup> Groups = new List<PropertyGroup>();
         internal int FloatCount;
         internal int ObjectCount;
+        /// <summary>Whether any bound group targets a property outside Transforms/skeletons/humanoid
+        /// curves (e.g. parameter curves, materials, blend shapes, script fields). When false,
+        /// <see cref="AnimatorCullingMode.CullUpdateTransforms"/> skips sampling and writing layer
+        /// poses altogether while still running state machines, events, and root motion.</summary>
+        internal bool HasNonTransformOrHuman;
         /// <summary>Values when the property was bound: what write-defaults restores.</summary>
         internal float[] Defaults = new float[16];
         internal Object[] ObjectDefaults = new Object[4];
@@ -1496,6 +1501,7 @@ namespace Unbound.Runtime
             group.First = old.First;
             group.Transform = group is SkeletonGroup ? null : (key.Item1 as Component)?.transform;
             group.IsTransformOrHuman = group.Target is Transform || group is SkeletonGroup || group.HumanCurve >= 0;
+            if (!group.IsTransformOrHuman) HasNonTransformOrHuman = true;
             Groups[index] = group;
             for (int i = 0; i < group.Width; i++) FloatOwner[group.First + i] = group;
             foreach (var entry in m_Index)
@@ -1969,6 +1975,7 @@ namespace Unbound.Runtime
         void Add(PropertyGroup group)
         {
             group.IsTransformOrHuman = group.Target is Transform || group is SkeletonGroup || group.HumanCurve >= 0;
+            if (!group.IsTransformOrHuman) HasNonTransformOrHuman = true;
             Groups.Add(group);
             if (group.IsObject)
             {

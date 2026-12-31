@@ -501,6 +501,7 @@ namespace Unbound.Runtime
         }
 
         int m_PosedFloats = -1, m_PosedObjects = -1;
+        bool m_PosesSkippedWhileCulled;
 
         /// <summary>A culled Animator one of whose renderers became visible
         /// (<see cref="Animator.RendererBecameVisible"/>): the pose of its last evaluation is written
@@ -509,7 +510,7 @@ namespace Unbound.Runtime
         /// again (measured, tests/projects/animculling).</summary>
         internal void EvaluateOnVisible(bool move)
         {
-            if (m_Ticking || !Ticked || m_LayerPoses.Length < Layers.Length) return;
+            if (m_Ticking || !Ticked || (!m_PosesSkippedWhileCulled && m_LayerPoses.Length < Layers.Length)) return;
             m_Ticking = true;
             try
             {
@@ -518,9 +519,9 @@ namespace Unbound.Runtime
                     m_Animator.m_RootMotionApplied = false;
                     ProcessRootMotion();
                 }
-                // Bindings added since (a playable output's clip, an object rebound) need poses of
-                // their size: sampled again at the same times.
-                bool sized = Bindings.FloatCount == m_PosedFloats && Bindings.ObjectCount == m_PosedObjects;
+                // Bindings added since (a playable output's clip, an object rebound), or culled
+                // frames that skipped pose sampling, rebuild poses at the current state times.
+                bool sized = !m_PosesSkippedWhileCulled && Bindings.FloatCount == m_PosedFloats && Bindings.ObjectCount == m_PosedObjects;
                 WritePose(sized ? Layers.Length : BuildLayerPoses());
             }
             finally
@@ -1335,17 +1336,32 @@ namespace Unbound.Runtime
 
         // ------------------------------------------------------------------ evaluation
 
+        bool CanSkipLayerPosesWhileCulled() =>
+            SkipWrites
+            && !DeferOutput
+            && !m_MayHold
+            && !m_HasNoWriteDefaults
+            && !Bindings.HasNonTransformOrHuman
+            && RootDuringCull() == null;
+
         void Evaluate()
         {
             // A later evaluation replaces a deferred write (an explicit update between the leaves).
             m_PendingWrite = false;
             m_PendingComposed = false;
-            int count = BuildLayerPoses();
+            m_PendingSkippedPose = false;
+            bool skippedPose = CanSkipLayerPosesWhileCulled() && TryCollectCulledContributions();
+            int count = skippedPose ? 0 : BuildLayerPoses();
             ComputeRootMotion(count);
             AfterEvaluate();
             if (Attached && !CanDispatchCallbacks()) return;
             if (DeferOutput)
             {
+                if (skippedPose)
+                {
+                    count = BuildLayerPoses();
+                    skippedPose = false;
+                }
                 m_DeferredPose ??= new Unbound.Runtime.Playables.AnimStream();
                 m_DeferredPose.Reset(Bindings);
                 WritePose(count, stream: m_DeferredPose);
@@ -1359,15 +1375,22 @@ namespace Unbound.Runtime
                 m_PendingWrite = true;
                 m_PendingCount = count;
                 m_PendingSkipWrites = SkipWrites;
+                m_PendingSkippedPose = skippedPose;
                 AnimationPhases.Defer(m_Animator, this);
                 return;
             }
             ProcessRootMotion();
             if (Attached && !CanDispatchCallbacks()) return;
+            if (skippedPose)
+            {
+                if (!SkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
+                    WritePose(BuildLayerPoses(), SkipWrites);
+                return;
+            }
             WritePose(count, SkipWrites);
         }
 
-        bool m_PendingWrite, m_PendingSkipWrites, m_PendingComposed;
+        bool m_PendingWrite, m_PendingSkipWrites, m_PendingComposed, m_PendingSkippedPose;
         int m_PendingCount;
         Unbound.Runtime.Playables.AnimStream m_PendingPose;
 
@@ -1382,6 +1405,7 @@ namespace Unbound.Runtime
             {
                 m_PendingWrite = false;
                 m_PendingComposed = false;
+                m_PendingSkippedPose = false;
                 return;
             }
             bool outer = EnterDeferred();
@@ -1390,6 +1414,19 @@ namespace Unbound.Runtime
                 ProcessRootMotion();
                 // A movement callback may have evaluated again or disabled the Animator.
                 if (!m_PendingWrite || !m_Animator.isActiveAndEnabled || (Attached && !CanDispatchCallbacks())) return;
+                if (m_PendingSkippedPose)
+                {
+                    if (!m_PendingSkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
+                    {
+                        m_PendingCount = BuildLayerPoses();
+                        m_PendingSkippedPose = false;
+                    }
+                    else
+                    {
+                        m_PendingComposed = true;
+                        return;
+                    }
+                }
                 m_PendingPose ??= new Unbound.Runtime.Playables.AnimStream();
                 m_PendingPose.PrepareForWriteLayers(Bindings);
                 WritePose(m_PendingCount, stream: m_PendingPose);
@@ -1407,11 +1444,19 @@ namespace Unbound.Runtime
             if (!m_PendingWrite) return;
             m_PendingWrite = false;
             bool composed = m_PendingComposed;
+            bool skippedPose = m_PendingSkippedPose;
             m_PendingComposed = false;
+            m_PendingSkippedPose = false;
             if (Attached && !CanDispatchCallbacks()) return;
             bool outer = EnterDeferred();
             try
             {
+                if (skippedPose)
+                {
+                    if (!m_PendingSkipWrites || RootDuringCull() != null || Bindings.HasNonTransformOrHuman)
+                        WritePose(BuildLayerPoses(), m_PendingSkipWrites);
+                    return;
+                }
                 if (!composed)
                 {
                     WritePose(m_PendingCount, m_PendingSkipWrites);
@@ -1612,8 +1657,107 @@ namespace Unbound.Runtime
             CycleOffset = run.Def.CycleOffset + (float)MirrorShift(run.Def, clip),
         };
 
+        /// <summary>Collects active clip contributions and humanoid root-motion samples for a
+        /// culled <see cref="AnimatorCullingMode.CullUpdateTransforms"/> evaluation without
+        /// sampling bone/muscle curves or building layer poses. Returns false if a newly bound
+        /// clip introduces non-transform curves that must still be written while culled.</summary>
+        bool TryCollectCulledContributions()
+        {
+            int count = Layers.Length;
+            m_Contributions.Clear();
+            m_HumanClipSamples.Clear();
+            m_HumanClipShares.Clear();
+            m_PlacedHuman = PlacesGoals ? m_Animator.Human : null;
+            for (int i = 0; i < count; i++) Layers[i].Kept = Layers[i].Own;
+            for (int i = 0; i < count; i++)
+            {
+                var layer = Layers[i];
+                var source = layer.Def.SyncedLayerIndex >= 0 && layer.Def.SyncedLayerIndex < count ? Layers[layer.Def.SyncedLayerIndex] : layer;
+                if (source.Current == null) continue;
+                bool transitioning = source.Next != null && source.Transition != null;
+                float p = transitioning ? source.Transition.Progress : 0f;
+                var completed = !transitioning && i == 0 ? source.Completed : null;
+                if (transitioning && AloneBesideEmpty(layer, i, source.Next, source.Current))
+                    CollectCulledState(layer, i, source.Next, 1f);
+                else if (transitioning && AloneBesideEmpty(layer, i, source.Current, source.Next))
+                    CollectCulledState(layer, i, source.Current, 1f);
+                else if (completed != null && EmptyWithDefaults(layer, source.Current) && MotionOf(layer.Def, completed.Def) != null)
+                    CollectCulledState(layer, i, completed, 1f);
+                else
+                {
+                    CollectCulledState(layer, i, source.Current, 1f - p);
+                    if (transitioning) CollectCulledState(layer, i, source.Next, p);
+                }
+                if (Bindings.HasNonTransformOrHuman) return false;
+            }
+            m_PosesSkippedWhileCulled = true;
+            return true;
+        }
+
+        void CollectCulledState(LayerRun layer, int layerIndex, StateRun run, float weight)
+        {
+            if (weight <= 0f) return;
+            var motion = MotionOf(layer.Def, run.Def);
+            if (motion == null) return;
+            bool mirror = Mirrored(run.Def);
+            m_SamplingStateWeight = weight;
+            CollectCulledMotion(layer, layerIndex, run, motion, mirror, weight);
+        }
+
+        void CollectCulledMotion(LayerRun layer, int layerIndex, StateRun run, Motion motion, bool mirror, float weight)
+        {
+            if (weight <= 0f || motion == null) return;
+            if (motion is AnimationClip original)
+            {
+                var clip = StateClip(original, mirror);
+                if (clip == null) return;
+                if (clip.m_Legacy)
+                {
+                    if (m_WarnedLegacy.Add(clip))
+                        Debug.LogWarning($"The AnimationClip '{clip.name}' used by the Animator '{m_Animator.name}' must not be legacy.", m_Animator);
+                    return;
+                }
+                Bindings.Bind(clip);
+                if (Bindings.HasNonTransformOrHuman) return;
+                int humanSample = -1;
+                if (m_PlacedHuman != null && !layer.Def.Additive && clip.HasHumanCurves)
+                {
+                    m_PlacedHuman.SampleMotion(clip, clip.HumanClipMotion, HumanInput(run, clip), out var sample);
+                    humanSample = m_HumanClipSamples.Count;
+                    m_HumanClipSamples.Add(sample);
+                    m_HumanClipShares.Add(weight / m_SamplingStateWeight);
+                }
+                m_Contributions.Add((layer, layerIndex, run, clip, weight, humanSample));
+                return;
+            }
+            if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+            {
+                int n = tree.Children.Count;
+                if (n == 0) return;
+                float[] rented = null;
+                Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                try
+                {
+                    ComputeBlendWeights(tree, weights);
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (weights[i] > 0f)
+                        {
+                            CollectCulledMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror, weight * weights[i]);
+                            if (Bindings.HasNonTransformOrHuman) return;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                }
+            }
+        }
+
         int BuildLayerPoses()
         {
+            m_PosesSkippedWhileCulled = false;
             int count = Layers.Length;
             if (m_Poses.Length < count)
             {

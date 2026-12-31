@@ -994,5 +994,70 @@ namespace UnityEngine.Tests
             }
             finally { graph.Destroy(); }
         }
+
+        /// <summary>Regression test for the CullUpdateTransforms pose-skip fast path: a transform-only
+        /// controller skips building layer poses while culled, still fires AnimationEvents and
+        /// advances root motion, and matches an AlwaysAnimate control to floating-point precision
+        /// when its renderer becomes visible (including when Animator.Update runs through deferred
+        /// AnimationPhases).</summary>
+        [Fact]
+        public void CullUpdateTransformsFastPathPreservesEventsRootMotionAndVisiblePoseParity()
+        {
+            Animator MakeActor(string name, AnimatorCullingMode mode, out Transform child, out Renderer renderer, out ClipEventCounter counter)
+            {
+                var file = Load(AnimationFixtures.Locomotion);
+                var idle = (AnimationClip)file.Objects[7400001];
+                idle.m_Curves.Add(new ClipCurve
+                {
+                    Binding = new CurveBinding { Path = "", Attribute = "m_LocalPosition.x", ClassId = 4 },
+                    Curve = AnimationCurve.Linear(0f, 0f, 1f, 4f),
+                });
+                idle.m_Curves.Add(new ClipCurve
+                {
+                    Binding = new CurveBinding { Path = "Child", Attribute = "m_LocalPosition.y", ClassId = 4 },
+                    Curve = AnimationCurve.Linear(0f, 0f, 1f, 10f),
+                });
+                idle.AddEvent(new AnimationEvent { time = 0.25f, functionName = "OnClipEvent" });
+                idle.m_Version++;
+
+                var root = new GameObject(name);
+                m_Objects.Add(root);
+                var childGo = new GameObject("Child");
+                childGo.transform.SetParent(root.transform, false);
+                child = childGo.transform;
+                renderer = AddRenderer(childGo);
+                counter = root.AddComponent<ClipEventCounter>();
+                var anim = root.AddComponent<Animator>();
+                anim.cullingMode = mode;
+                anim.applyRootMotion = true;
+                anim.runtimeAnimatorController = (RuntimeAnimatorController)file.Objects[9100000];
+                return anim;
+            }
+
+            var camera = MakeCamera();
+            var culled = MakeActor("Culled", AnimatorCullingMode.CullUpdateTransforms, out var culledChild, out var culledRenderer, out var culledEvents);
+            var always = MakeActor("Always", AnimatorCullingMode.AlwaysAnimate, out var alwaysChild, out _, out var alwaysEvents);
+            Assert.False(culledRenderer.isVisible);
+
+            // Initial update + 3 culled updates across the t=0.25 event.
+            Tick(culled, 0f);
+            Tick(always, 0f);
+            for (int i = 0; i < 3; i++)
+            {
+                Tick(culled, 0.15f);
+                Tick(always, 0.15f);
+            }
+
+            // Events and root motion must match AlwaysAnimate while culled; child transform stays unwritten.
+            Assert.Equal(1, culledEvents.Events);
+            Assert.Equal(alwaysEvents.Events, culledEvents.Events);
+            Near.Equal(always.transform.position, culled.transform.position, 1e-4f);
+            Near.Equal(0f, culledChild.localPosition.y, 1e-5f);
+            Assert.True(alwaysChild.localPosition.y > 4f);
+
+            // Becoming visible must rebuild the skipped pose to match the AlwaysAnimate control exactly.
+            MakeVisible(camera, culledRenderer);
+            Near.Equal(alwaysChild.localPosition.y, culledChild.localPosition.y, 1e-4f);
+        }
     }
 }
