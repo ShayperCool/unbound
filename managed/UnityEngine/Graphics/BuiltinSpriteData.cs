@@ -258,14 +258,15 @@ namespace Unbound.Runtime
                         _ => "Standard",
                     },
                 };
-                var shader = Shader.Find(shaderName)
+                var shader = FindStandaloneBuiltinShader(shaderName)
                     ?? ((isDefaultParticle || isDefaultParticleSystem)
-                        ? Shader.Find("Mobile/Particles/Alpha Blended") ?? Shader.Find("Sprites/Default")
+                        ? FindStandaloneBuiltinShader("Mobile/Particles/Alpha Blended") ?? FindStandaloneBuiltinShader("Sprites/Default")
                         : null)
-                    ?? (isDefaultLine ? Shader.Find("Sprites/Default") : null)
-                    ?? Shader.Find("UI/Default")
-                    ?? Shader.Find("Sprites/Default")
-                    ?? Shader.Find("Standard");
+                    ?? (isDefaultLine ? FindStandaloneBuiltinShader("Sprites/Default") : null)
+                    ?? FindStandaloneBuiltinShader("UI/Default")
+                    ?? FindStandaloneBuiltinShader("Sprites/Default")
+                    ?? FindStandaloneBuiltinShader("Standard")
+                    ?? Shader.Find(shaderName);
                 var mat = shader != null ? new Material(shader) { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name } : new Material { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name };
                 if (isDefaultSkybox)
                 {
@@ -341,6 +342,20 @@ namespace Unbound.Runtime
                 Debug.LogError($"Unbound: {identity} is not available: its record could not be read ({e.Message}).");
                 return null;
             }
+        }
+
+        static Shader FindStandaloneBuiltinShader(string name)
+        {
+            var shader = Shader.Find(name);
+            if (shader == null) return null;
+            // In packed standalone players (`PackedSourceLookup != null`), `BuiltinShaders.ByName`
+            // still constructs a Shader shell for any known built-in name even if that shader was
+            // omitted from `shaders.ushader`. Verify the packed bundle actually contains it so the
+            // fallback chain selects a bundled shader instead of drawing error-magenta at runtime.
+            if (BuiltinShaders.PackedSourceLookup != null
+                && string.IsNullOrEmpty(BuiltinShaders.PackedSourceLookup(shader.name)))
+                return null;
+            return shader;
         }
 
         /// <summary>The record's `m_CustomRenderQueue` exactly as stored (the host writes scalars

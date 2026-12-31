@@ -553,6 +553,50 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void StandaloneBuiltinMaterialFallsBackWhenPrimaryShaderMissingFromPackedBundle()
+        {
+            Register(Extra, 207, "Legacy Shaders/Particles/Alpha Blended Premultiply", 48);
+            Register(Extra, 10753, "Sprites/Default", 48);
+            var premul = Shader.Create("Legacy Shaders/Particles/Alpha Blended Premultiply", 3000);
+            var spritesDefault = Shader.Create("Sprites/Default", 3000);
+            m_Owned.Add(premul);
+            m_Owned.Add(spritesDefault);
+
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            var prevLookup = BuiltinShaders.PackedSourceLookup;
+            ProjectInfo.IsAndroidPlayer = true;
+            try
+            {
+                // When the primary built-in shader is absent from the packed bundle, fall back to
+                // a bundled shader (`Sprites/Default`) rather than keeping an unbundled shell.
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                BuiltinShaders.PackedSourceLookup = name =>
+                    name == "Sprites/Default" ? "Shader \"Sprites/Default\" { SubShader { Pass {} } }" : null;
+                var fallback = BuiltinSpriteData.LoadMaterial(Extra, 10301, "Default-Particle");
+                Assert.NotNull(fallback);
+                Assert.Equal("Sprites/Default", fallback.shader.name);
+
+                // Control: when the primary built-in shader IS present in the packed bundle, use it.
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                BuiltinShaders.PackedSourceLookup = name =>
+                    name == "Legacy Shaders/Particles/Alpha Blended Premultiply"
+                        ? "Shader \"Legacy Shaders/Particles/Alpha Blended Premultiply\" { SubShader { Pass {} } }"
+                        : name == "Sprites/Default"
+                            ? "Shader \"Sprites/Default\" { SubShader { Pass {} } }"
+                            : null;
+                var primary = BuiltinSpriteData.LoadMaterial(Extra, 10301, "Default-Particle");
+                Assert.NotNull(primary);
+                Assert.Equal("Legacy Shaders/Particles/Alpha Blended Premultiply", primary.shader.name);
+            }
+            finally
+            {
+                BuiltinSpriteData.ClearStandaloneMaterialCache();
+                BuiltinShaders.PackedSourceLookup = prevLookup;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+            }
+        }
+
+        [Fact]
         public void LegacyZeroGuidBuiltinShaderReferenceResolvesToBuiltinShader()
         {
             Register(Extra, 203, "Legacy Shaders/Particles/Alpha Blended", 48);

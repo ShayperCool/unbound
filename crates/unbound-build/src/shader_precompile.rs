@@ -304,7 +304,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 42;
+const PRECOMPILE_CACHE_VERSION: u32 = 43;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -911,6 +911,7 @@ struct ProjectShaderScan {
     material_files: Vec<PathBuf>,
     shader_variant_files: Vec<PathBuf>,
     scene_files: Vec<PathBuf>,
+    prefab_files: Vec<PathBuf>,
     urp_asset_guids: HashMap<String, PathBuf>,
     urp_fallback_assets: Vec<PathBuf>,
     wanted_shader_names: BTreeSet<String>,
@@ -973,6 +974,7 @@ impl ProjectShaderScan {
         let mut material_files = Vec::new();
         let mut shader_variant_files = Vec::new();
         let mut scene_files = Vec::new();
+        let mut prefab_files = Vec::new();
         let mut urp_asset_guids = HashMap::new();
         let mut urp_fallback_assets = Vec::new();
         let mut wanted_shader_names = BTreeSet::new();
@@ -1123,6 +1125,16 @@ impl ProjectShaderScan {
                     }
                     continue;
                 }
+                if ext.eq_ignore_ascii_case("prefab") {
+                    if matches!(kind, ScanRootKind::Assets)
+                        && path
+                            .strip_prefix(root)
+                            .is_ok_and(|rel| !is_compute_excluded_rel(rel))
+                    {
+                        prefab_files.push(path.to_path_buf());
+                    }
+                    continue;
+                }
                 if ext.eq_ignore_ascii_case("mat") {
                     if matches!(kind, ScanRootKind::Assets | ScanRootKind::Package(_)) {
                         material_files.push(path.to_path_buf());
@@ -1248,6 +1260,7 @@ impl ProjectShaderScan {
             material_files,
             shader_variant_files,
             scene_files,
+            prefab_files,
             urp_asset_guids,
             urp_fallback_assets,
             wanted_shader_names,
@@ -1348,6 +1361,8 @@ pub fn precompile_project_shaders(
     );
     add_compat_shader_guid_aliases(project, &mut scan.guid_to_shader_name);
     let builtin_file_ids = collect_builtin_shader_file_ids(&project.install.data);
+    let builtin_material_shaders =
+        collect_builtin_material_shaders(&project.install.data, &builtin_file_ids);
     // 2b. Resolve Addressables reachability (groups, catalogs, prebuilt bundles) when the caller
     //     supplied build-scene reachability. If an Addressables group/catalog/bundle cannot be
     //     parsed cleanly, fall back conservatively to unfiltered scanning so Addressables assets
@@ -1461,19 +1476,36 @@ pub fn precompile_project_shaders(
         scan_reachable_scene_and_asset_signals(
             &unique_files,
             &scan.guid_to_shader_name,
+            &builtin_file_ids,
+            &builtin_material_shaders,
             &mut urp_profile,
             &mut direct_asset_shader_names,
+            &mut material_usage,
             &mut shadervariants_to_parse,
         );
     } else {
-        // Unfiltered fallback: still scan project scenes for scene-level URP signals when
-        // Addressables did not force a conservative bypass.
-        if target.reachable_files.is_none() && !scan.scene_files.is_empty() {
+        // Unfiltered fallback: scan project scenes and prefabs for built-in material/shader
+        // references; only update `urp_profile` when Addressables did not force a conservative
+        // bypass (so `scene_signals_scanned` remains false on conservative fallback).
+        if !scan.scene_files.is_empty() || !scan.prefab_files.is_empty() {
+            let mut all_files =
+                Vec::with_capacity(scan.scene_files.len() + scan.prefab_files.len());
+            all_files.extend(scan.scene_files.iter().cloned());
+            all_files.extend(scan.prefab_files.iter().cloned());
+            let mut discarded_profile = UrpPrecompileProfile::default();
+            let profile_out = if target.reachable_files.is_none() {
+                &mut urp_profile
+            } else {
+                &mut discarded_profile
+            };
             scan_reachable_scene_and_asset_signals(
-                &scan.scene_files,
+                &all_files,
                 &scan.guid_to_shader_name,
-                &mut urp_profile,
+                &builtin_file_ids,
+                &builtin_material_shaders,
+                profile_out,
                 &mut direct_asset_shader_names,
+                &mut material_usage,
                 &mut shadervariants_to_parse,
             );
         }
@@ -1539,16 +1571,18 @@ pub fn precompile_project_shaders(
                 wanted.insert(name);
             }
         }
-        for name in direct_asset_shader_names {
-            if index.path_of(&name).is_some() {
-                wanted.insert(name);
-            }
-        }
     } else {
         // Unfiltered fallback: include every `.shader` authored under Assets/, under any resolved
         // package's `Resources/` directory (excluding Editor/Tests/hidden `~` folders), generated
         // from ShaderGraph, or explicitly discovered.
         wanted.extend(scan.wanted_shader_names);
+    }
+    // Always include direct shader and built-in material shader references discovered in scenes,
+    // prefabs, and assets (including built-in materials like `Default-Particle` in URP projects).
+    for name in direct_asset_shader_names {
+        if index.path_of(&name).is_some() {
+            wanted.insert(name);
+        }
     }
     // Always include static `Shader.Find("...")` literals discovered in C# / plugin DLLs.
     for name in cs_scan.shader_find_names {
@@ -4487,8 +4521,11 @@ enum PendingModProp {
 fn scan_reachable_scene_and_asset_signals(
     files: &[PathBuf],
     guid_to_shader_name: &HashMap<String, String>,
+    builtin_shader_file_ids: &HashMap<(String, i64), String>,
+    builtin_material_shaders: &HashMap<(String, i64), BuiltinMaterialShaderInfo>,
     urp_profile: &mut UrpPrecompileProfile,
     direct_shader_names: &mut BTreeSet<String>,
+    material_usage: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
     shadervariants_paths: &mut BTreeSet<PathBuf>,
 ) {
     let mut found_any_scene = false;
@@ -4698,9 +4735,87 @@ fn scan_reachable_scene_and_asset_signals(
                 }
             }
         }
+
+        // Harvest built-in material (`Default-Particle`, `Default-ParticleSystem`, `Default-Skybox`,
+        // `Default-Line`, `Default-Material`, etc.) and built-in shader references
+        // (`{fileID: <id>, guid: 0000000000000000[fe]00000000000000}`) from non-URP-config scenes,
+        // prefabs, and assets so URP projects that place built-in materials on renderers still
+        // bundle and precompile those built-in shaders and their keywords.
+        if !urp_config {
+            scan_builtin_object_refs(&text, |guid, file_id| {
+                if let Some((shader_name, keywords)) =
+                    resolve_builtin_material_shader(guid, file_id, builtin_material_shaders)
+                {
+                    direct_shader_names.insert(shader_name.clone());
+                    if !keywords.is_empty() {
+                        material_usage
+                            .entry(shader_name)
+                            .or_default()
+                            .insert(keywords);
+                    }
+                } else if let Some(shader_name) =
+                    resolve_builtin_shader_by_file_id(guid, file_id, builtin_shader_file_ids)
+                {
+                    direct_shader_names.insert(shader_name);
+                }
+            });
+        }
     }
     if found_any_scene {
         urp_profile.scene_signals_scanned = true;
+    }
+}
+
+/// Scans YAML text for Unity built-in object references (`{fileID: <id>, guid: 0000000000000000[fe]00000000000000}`)
+/// by jumping directly to the 16-zero prefix common to both built-in archive GUIDs.
+fn scan_builtin_object_refs(text: &str, mut on_ref: impl FnMut(&str, i64)) {
+    const PREFIX: &str = "0000000000000000";
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find(PREFIX) {
+        let start = cursor + rel;
+        cursor = start + PREFIX.len();
+        if start + 32 > bytes.len() {
+            break;
+        }
+        let candidate = &text[start..start + 32];
+        let guid = if candidate.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID) {
+            BUILTIN_EXTRA_GUID
+        } else if candidate.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID) {
+            BUILTIN_DEFAULT_GUID
+        } else {
+            continue;
+        };
+        // Reject longer hex runs (not a 32-hex GUID token).
+        if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+            continue;
+        }
+        if start + 32 < bytes.len() && bytes[start + 32].is_ascii_hexdigit() {
+            continue;
+        }
+        // Look backwards on the same line for the enclosing `{fileID: <id>, guid: ...`.
+        let search_start = start.saturating_sub(96);
+        let before = &text[search_start..start];
+        let Some(brace_rel) = before.rfind('{') else {
+            continue;
+        };
+        let slice = &before[brace_rel + 1..];
+        if slice.contains('}') || slice.contains('\n') {
+            continue;
+        }
+        let Some(fid_pos) = slice.find("fileID:") else {
+            continue;
+        };
+        let fid_raw = slice[fid_pos + "fileID:".len()..]
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or("");
+        if let Ok(file_id) = fid_raw.parse::<i64>()
+            && file_id > 0
+        {
+            on_ref(guid, file_id);
+        }
     }
 }
 
@@ -5676,6 +5791,163 @@ fn collect_builtin_shader_file_ids(unity_data: &Path) -> HashMap<(String, i64), 
         }
     }
     map
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuiltinMaterialShaderInfo {
+    shader_name: String,
+    keywords: Vec<String>,
+}
+
+/// Reads built-in `Material` (`class_id == 21`) `(guid, fileID) -> (shader_name, keywords)`
+/// entries directly from the selected Unity installation's `Resources/unity_builtin_extra` and
+/// `Resources/unity default resources` serialized archives so scenes/prefabs referencing built-in
+/// materials (such as `Default-Particle`, `Default-ParticleSystem`, `Default-Line`,
+/// `Default-Skybox`) pull in the exact shader and enabled keywords for that Unity release.
+fn collect_builtin_material_shaders(
+    unity_data: &Path,
+    builtin_shader_file_ids: &HashMap<(String, i64), String>,
+) -> HashMap<(String, i64), BuiltinMaterialShaderInfo> {
+    let mut map = HashMap::new();
+    for (guid, rel) in [
+        (BUILTIN_EXTRA_GUID, "Resources/unity_builtin_extra"),
+        (BUILTIN_DEFAULT_GUID, "Resources/unity default resources"),
+    ] {
+        let path = unity_data.join(rel);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(file) = unbound_bundle::serialized::SerializedFile::parse(&bytes) else {
+            continue;
+        };
+        for object in file.objects.iter().filter(|o| o.class_id == 21) {
+            let Ok(mat) = file.read(object.path_id) else {
+                continue;
+            };
+            let Some(shader_pptr) = mat.get("m_Shader") else {
+                continue;
+            };
+            let ext_idx = shader_pptr
+                .get("m_FileID")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let shader_path_id = shader_pptr
+                .get("m_PathID")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if shader_path_id == 0 {
+                continue;
+            }
+            let shader_guid = if ext_idx == 0 {
+                guid
+            } else if let Some(ext) = file.externals.get((ext_idx - 1) as usize) {
+                let lower = ext.path.to_ascii_lowercase();
+                if lower.contains("unity_builtin_extra") {
+                    BUILTIN_EXTRA_GUID
+                } else if lower.contains("unity default resources") {
+                    BUILTIN_DEFAULT_GUID
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let Some(shader_name) = resolve_builtin_shader_by_file_id(
+                shader_guid,
+                shader_path_id,
+                builtin_shader_file_ids,
+            ) else {
+                continue;
+            };
+            let mut kws: BTreeSet<String> = BTreeSet::new();
+            for list_name in ["m_ValidKeywords", "m_InvalidKeywords"] {
+                if let Some(arr) = mat.get(list_name).and_then(|v| v.as_seq()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                kws.insert(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if kws.is_empty()
+                && let Some(raw) = mat.get("m_ShaderKeywords").and_then(|v| v.as_str())
+            {
+                for tok in raw.split_whitespace() {
+                    if !tok.is_empty() {
+                        kws.insert(tok.to_string());
+                    }
+                }
+            }
+            map.insert(
+                (guid.to_string(), object.path_id),
+                BuiltinMaterialShaderInfo {
+                    shader_name,
+                    keywords: kws.into_iter().collect(),
+                },
+            );
+        }
+    }
+    map
+}
+
+fn resolve_builtin_shader_by_file_id(
+    guid: &str,
+    file_id: i64,
+    builtin_file_ids: &HashMap<(String, i64), String>,
+) -> Option<String> {
+    if let Some(name) = builtin_file_ids.get(&(guid.to_string(), file_id)) {
+        return Some(name.clone());
+    }
+    builtin_shader_name_for_file_id(guid, file_id).map(String::from)
+}
+
+fn resolve_builtin_material_shader(
+    guid: &str,
+    file_id: i64,
+    builtin_materials: &HashMap<(String, i64), BuiltinMaterialShaderInfo>,
+) -> Option<(String, Vec<String>)> {
+    if let Some(info) = builtin_materials.get(&(guid.to_string(), file_id)) {
+        return Some((info.shader_name.clone(), info.keywords.clone()));
+    }
+    builtin_material_shader_fallback(guid, file_id).map(|(name, kws)| {
+        (
+            name.to_string(),
+            kws.iter().map(|s| (*s).to_string()).collect(),
+        )
+    })
+}
+
+/// Fallback built-in `Material` `(guid, fileID) -> (shader_name, keywords)` mapping for Unity
+/// 6000.0 (`unity_builtin_extra` / `unity default resources`) used only when the Unity install's
+/// serialized archives are unavailable (e.g. unit tests).
+fn builtin_material_shader_fallback(
+    guid: &str,
+    file_id: i64,
+) -> Option<(&'static str, &'static [&'static str])> {
+    if guid == BUILTIN_DEFAULT_GUID {
+        return match file_id {
+            10100 => Some(("GUI/Text Shader", &[])),
+            10756 => Some(("Hidden/FrameDebuggerRenderTargetDisplay", &[])),
+            _ => None,
+        };
+    }
+    if guid != BUILTIN_EXTRA_GUID {
+        return None;
+    }
+    match file_id {
+        10301 => Some(("Legacy Shaders/Particles/Alpha Blended Premultiply", &[])),
+        10302 => Some(("Legacy Shaders/Diffuse", &[])),
+        10303 => Some(("Standard", &[])),
+        10304 => Some(("Skybox/Procedural", &["_SUNDISK_SIMPLE"])),
+        10306 => Some(("Legacy Shaders/Particles/Alpha Blended Premultiply", &[])),
+        10308 => Some(("Particles/Standard Unlit", &["_ALPHABLEND_ON"])),
+        10754 => Some(("Sprites/Default", &[])),
+        10758 => Some(("Sprites/Mask", &[])),
+        _ => None,
+    }
 }
 
 struct ParsedMaterialRecord {
@@ -11104,12 +11376,18 @@ PrefabInstance:
             .unwrap();
             let mut zero_prof = UrpPrecompileProfile::default();
             let mut direct = BTreeSet::new();
+            let mut mat_usage = BTreeMap::new();
             let mut svcs = BTreeSet::new();
+            let empty_builtin_shaders = HashMap::new();
+            let empty_builtin_mats = HashMap::new();
             scan_reachable_scene_and_asset_signals(
                 &[zero_scene],
                 &HashMap::new(),
+                &empty_builtin_shaders,
+                &empty_builtin_mats,
                 &mut zero_prof,
                 &mut direct,
+                &mut mat_usage,
                 &mut svcs,
             );
             assert!(zero_prof.scene_signals_scanned);
@@ -11165,8 +11443,11 @@ PrefabInstance:
             scan_reachable_scene_and_asset_signals(
                 &[pos_scene],
                 &HashMap::new(),
+                &empty_builtin_shaders,
+                &empty_builtin_mats,
                 &mut pos_prof,
                 &mut direct,
+                &mut mat_usage,
                 &mut svcs,
             );
             assert!(pos_prof.has_fxaa);
@@ -11197,8 +11478,11 @@ PrefabInstance:
             scan_reachable_scene_and_asset_signals(
                 &[vol_prefab],
                 &HashMap::new(),
+                &empty_builtin_shaders,
+                &empty_builtin_mats,
                 &mut vol_prof,
                 &mut direct,
+                &mut mat_usage,
                 &mut svcs,
             );
             assert!(
@@ -11227,8 +11511,11 @@ PrefabInstance:
             scan_reachable_scene_and_asset_signals(
                 &[dotted_prefab],
                 &HashMap::new(),
+                &empty_builtin_shaders,
+                &empty_builtin_mats,
                 &mut dotted_prof,
                 &mut direct,
+                &mut mat_usage,
                 &mut svcs,
             );
             assert!(
@@ -12079,5 +12366,140 @@ public class ShaderLoader : MonoBehaviour {
                 .any(|v| v.contains(&"VERTEXLIGHT_ON".to_string())),
             "unlit shader without VERTEXLIGHT_ON pragma must not select VERTEXLIGHT_ON variants"
         );
+    }
+
+    #[test]
+    fn builtin_material_refs_in_scenes_and_prefabs_discover_shaders_and_keywords() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_builtin_mat_scan_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let prefab = tmp.join("VfxParticles.prefab");
+        fs::write(
+            &prefab,
+            "\
+%YAML 1.1
+--- !u!199 &100
+ParticleSystemRenderer:
+  m_Materials:
+  - {fileID: 10301, guid: 0000000000000000f000000000000000, type: 0}
+  - {fileID: 10308, guid: 0000000000000000F000000000000000, type: 0}
+  m_Mesh: {fileID: 10202, guid: 0000000000000000e000000000000000, type: 0}
+",
+        )
+        .unwrap();
+
+        let scene = tmp.join("Level.unity");
+        fs::write(
+            &scene,
+            "\
+%YAML 1.1
+--- !u!104 &2
+RenderSettings:
+  m_SkyboxMaterial: {fileID: 10304, guid: 0000000000000000f000000000000000, type: 0}
+--- !u!114 &3
+MonoBehaviour:
+  m_CustomShader: {fileID: 203, guid: 0000000000000000f000000000000000, type: 0}
+  m_ZeroGuid: {fileID: 10302, guid: 00000000000000000000000000000000, type: 0}
+",
+        )
+        .unwrap();
+
+        // Control: URP config asset (`UniversalRendererData`) must NOT pull in built-in materials.
+        let urp_cfg = tmp.join("UniversalRenderer.asset");
+        fs::write(
+            &urp_cfg,
+            "\
+%YAML 1.1
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: UniversalRenderer
+  m_RenderingMode: 0
+  m_RendererFeatures: []
+  m_DefaultMaterial: {fileID: 10302, guid: 0000000000000000f000000000000000, type: 0}
+",
+        )
+        .unwrap();
+
+        let empty_shaders = HashMap::new();
+        let empty_mats = HashMap::new();
+        let mut prof = UrpPrecompileProfile::default();
+        let mut direct = BTreeSet::new();
+        let mut mat_usage = BTreeMap::new();
+        let mut svcs = BTreeSet::new();
+        scan_reachable_scene_and_asset_signals(
+            &[prefab, scene, urp_cfg],
+            &HashMap::new(),
+            &empty_shaders,
+            &empty_mats,
+            &mut prof,
+            &mut direct,
+            &mut mat_usage,
+            &mut svcs,
+        );
+
+        assert!(
+            direct.contains("Legacy Shaders/Particles/Alpha Blended Premultiply"),
+            "Default-Particle (10301) must discover Legacy Shaders/Particles/Alpha Blended Premultiply; got {direct:?}"
+        );
+        assert!(
+            direct.contains("Particles/Standard Unlit"),
+            "Default-ParticleSystem (10308) must discover Particles/Standard Unlit; got {direct:?}"
+        );
+        assert!(
+            mat_usage
+                .get("Particles/Standard Unlit")
+                .is_some_and(|s| s.contains(&vec!["_ALPHABLEND_ON".to_string()])),
+            "Default-ParticleSystem (10308) must record _ALPHABLEND_ON keyword; got {mat_usage:?}"
+        );
+        assert!(
+            direct.contains("Skybox/Procedural"),
+            "Default-Skybox (10304) must discover Skybox/Procedural; got {direct:?}"
+        );
+        assert!(
+            mat_usage
+                .get("Skybox/Procedural")
+                .is_some_and(|s| s.contains(&vec!["_SUNDISK_SIMPLE".to_string()])),
+            "Default-Skybox (10304) must record _SUNDISK_SIMPLE keyword; got {mat_usage:?}"
+        );
+        assert!(
+            direct.contains("Legacy Shaders/Particles/Alpha Blended"),
+            "direct built-in shader ref (203) must be discovered; got {direct:?}"
+        );
+        // Controls: URP config asset's Default-Diffuse (10302) and zero-GUID ref must NOT be added.
+        assert!(
+            !direct.contains("Legacy Shaders/Diffuse"),
+            "URP config asset and zero-GUID refs must not pull Legacy Shaders/Diffuse; got {direct:?}"
+        );
+
+        // Verify against the installed Unity 6000.0.71f1 `unity_builtin_extra` archive when present.
+        let unity_data = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("Unity/Hub/Editor/6000.0.71f1/Editor/Data");
+        if unity_data.join("Resources/unity_builtin_extra").is_file() {
+            let shader_ids = collect_builtin_shader_file_ids(&unity_data);
+            let mat_shaders = collect_builtin_material_shaders(&unity_data, &shader_ids);
+            let dp = mat_shaders
+                .get(&(BUILTIN_EXTRA_GUID.to_string(), 10301))
+                .expect("Default-Particle (10301) in unity_builtin_extra");
+            assert_eq!(
+                dp.shader_name,
+                "Legacy Shaders/Particles/Alpha Blended Premultiply"
+            );
+            let dps = mat_shaders
+                .get(&(BUILTIN_EXTRA_GUID.to_string(), 10308))
+                .expect("Default-ParticleSystem (10308) in unity_builtin_extra");
+            assert_eq!(dps.shader_name, "Particles/Standard Unlit");
+            assert!(
+                dps.keywords.iter().any(|k| k == "_ALPHABLEND_ON"),
+                "Default-ParticleSystem in unity_builtin_extra must include _ALPHABLEND_ON; got {:?}",
+                dps.keywords
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
