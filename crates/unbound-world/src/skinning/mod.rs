@@ -38,7 +38,7 @@ pub use bones::{
     assemble_bone_matrices_batch, assemble_bone_matrices_from_skeleton,
     assemble_bone_matrices_from_transforms, mat4_mul,
 };
-pub use dispatch::{skin_batch, skin_mesh, transform_vertices};
+pub use dispatch::{recalculate_normals_submesh, skin_batch, skin_mesh, transform_vertices};
 pub use ffi::api;
 pub use retained::{reset_retained_store, with_deformed_output};
 pub use types::{
@@ -46,7 +46,9 @@ pub use types::{
     NativeBoneAssemblyJob, NativeBoneTransform, NativeBoneWeight, NativeBoneWeight1,
     NativeRetainedSkinJob, NativeSkinBounds, NativeSkinJob, NativeSkinOutputInfo,
     NativeSkinSourceBlendFrame, NativeSkinSourceDesc, PARALLEL_VERTEX_THRESHOLD,
-    SKIN_FLAG_CLAMP_BLEND_WEIGHTS, SKIN_FLAG_COMPUTE_BOUNDS, SKIN_FLAG_FORCE_SINGLE_THREAD,
-    SKIN_FLAG_IS_SKINNED, SKIN_FLAG_SAME_NORMAL_MAT, SKIN_FLAG_VARIABLE_WEIGHTS,
-    SKIN_SOURCE_FLAG_VARIABLE_WEIGHTS, SKINNING_API_VERSION, SkinningApi,
+    RECALC_NORMALS_FLAG_CLEAR, RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD,
+    RECALC_NORMALS_FLAG_NORMALIZE, SKIN_FLAG_CLAMP_BLEND_WEIGHTS, SKIN_FLAG_COMPUTE_BOUNDS,
+    SKIN_FLAG_FORCE_SINGLE_THREAD, SKIN_FLAG_IS_SKINNED, SKIN_FLAG_SAME_NORMAL_MAT,
+    SKIN_FLAG_VARIABLE_WEIGHTS, SKIN_SOURCE_FLAG_VARIABLE_WEIGHTS, SKINNING_API_VERSION,
+    SkinningApi,
 };

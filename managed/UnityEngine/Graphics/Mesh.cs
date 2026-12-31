@@ -2454,27 +2454,68 @@ namespace UnityEngine
                 // Reuse the existing normals array (or cached buffer) to avoid per-frame heap
                 // allocations on dynamic procedural meshes.
                 normals = ReuseOrAllocate(m_Normals, ref m_CachedNormals, count);
-                Array.Clear(normals, 0, count);
-            }
-            var verts = m_Vertices;
-            int subCount = m_SubMeshes.Count;
-            for (int sIdx = 0; sIdx < subCount; sIdx++)
-            {
-                var s = m_SubMeshes[sIdx];
-                if (s.Topology != MeshTopology.Triangles) continue;
-                var indices = s.Indices;
-                int baseVertex = s.BaseVertex;
-                int idxLen = indices.Length;
-                for (int i = 0; i + 2 < idxLen; i += 3)
+                var verts = m_Vertices;
+                int subCount = m_SubMeshes.Count;
+                int firstTri = -1, lastTri = -1;
+                for (int sIdx = 0; sIdx < subCount; sIdx++)
                 {
-                    int a = indices[i] + baseVertex, b = indices[i + 1] + baseVertex, c = indices[i + 2] + baseVertex;
-                    var n = Vector3.Cross(verts[b] - verts[a], verts[c] - verts[a]);
-                    normals[a] += n;
-                    normals[b] += n;
-                    normals[c] += n;
+                    if (m_SubMeshes[sIdx].Topology == MeshTopology.Triangles)
+                    {
+                        if (firstTri < 0) firstTri = sIdx;
+                        lastTri = sIdx;
+                    }
+                }
+                if (lastTri < 0)
+                {
+                    Array.Clear(normals, 0, count);
+                }
+                else
+                {
+                    bool usedNative = false;
+                    if (SkinningNative.HasRecalculateNormals)
+                    {
+                        usedNative = true;
+                        for (int sIdx = firstTri; sIdx <= lastTri; sIdx++)
+                        {
+                            var s = m_SubMeshes[sIdx];
+                            if (s.Topology != MeshTopology.Triangles) continue;
+                            if (!SkinningNative.TryRecalculateNormalsSubmesh(
+                                count,
+                                verts,
+                                s.Indices,
+                                s.BaseVertex,
+                                normals,
+                                clear: sIdx == firstTri,
+                                normalize: sIdx == lastTri))
+                            {
+                                usedNative = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!usedNative)
+                    {
+                        Array.Clear(normals, 0, count);
+                        for (int sIdx = firstTri; sIdx <= lastTri; sIdx++)
+                        {
+                            var s = m_SubMeshes[sIdx];
+                            if (s.Topology != MeshTopology.Triangles) continue;
+                            var indices = s.Indices;
+                            int baseVertex = s.BaseVertex;
+                            int idxLen = indices.Length;
+                            for (int i = 0; i + 2 < idxLen; i += 3)
+                            {
+                                int a = indices[i] + baseVertex, b = indices[i + 1] + baseVertex, c = indices[i + 2] + baseVertex;
+                                var n = Vector3.Cross(verts[b] - verts[a], verts[c] - verts[a]);
+                                normals[a] += n;
+                                normals[b] += n;
+                                normals[c] += n;
+                            }
+                        }
+                        for (int i = 0; i < count; i++) normals[i] = normals[i].normalized;
+                    }
                 }
             }
-            for (int i = 0; i < count; i++) normals[i] = normals[i].normalized;
             m_Normals = normals;
             m_PositionsVersion++;
             InvalidatePackedChannel(VertexAttribute.Normal);

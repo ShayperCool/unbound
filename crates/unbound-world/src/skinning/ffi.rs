@@ -5,7 +5,9 @@ use super::bones::{
     assemble_bone_matrices_batch, assemble_bone_matrices_from_skeleton,
     assemble_bone_matrices_from_transforms,
 };
-use super::dispatch::{cpu_has_avx2, skin_batch, skin_mesh, transform_vertices};
+use super::dispatch::{
+    cpu_has_avx2, recalculate_normals_submesh, skin_batch, skin_mesh, transform_vertices,
+};
 use super::retained::{
     NativeSkinOutput, execute_retained_batch, reset_retained_store, skin_store, upsert_source_inner,
 };
@@ -44,6 +46,7 @@ static SKINNING_API: SkinningApi = SkinningApi {
     output_readback: ffi_output_readback,
     reset_retained: ffi_reset_retained,
     assemble_bone_matrices_batch: ffi_assemble_bone_matrices_batch,
+    recalculate_normals_submesh: ffi_recalculate_normals_submesh,
 };
 
 pub fn api() -> &'static SkinningApi {
@@ -391,5 +394,30 @@ extern "C" fn ffi_assemble_bone_matrices_batch(
             assemble_bone_matrices_batch(slice, measured_transform != 0, force_single_thread != 0);
         }
         1
+    })
+}
+
+extern "C" fn ffi_recalculate_normals_submesh(
+    vertex_count: u32,
+    positions: *const [f32; 3],
+    indices: *const i32,
+    index_count: u32,
+    base_vertex: i32,
+    out_normals: *mut [f32; 3],
+    flags: u32,
+) -> i32 {
+    ffi_guard!("skin_recalculate_normals_submesh", 0, {
+        let ok = unsafe {
+            recalculate_normals_submesh(
+                vertex_count,
+                positions,
+                indices,
+                index_count,
+                base_vertex,
+                out_normals,
+                flags,
+            )
+        };
+        i32::from(ok)
     })
 }

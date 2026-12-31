@@ -1,7 +1,12 @@
 use crate::hierarchy::TransformHierarchyHeader;
 
 /// Version of [`SkinningApi`]; both Rust and managed sides verify this before installing.
-pub const SKINNING_API_VERSION: u32 = 3;
+pub const SKINNING_API_VERSION: u32 = 4;
+
+/// Flags for [`SkinningApi::recalculate_normals_submesh`].
+pub const RECALC_NORMALS_FLAG_CLEAR: u32 = 1 << 0;
+pub const RECALC_NORMALS_FLAG_NORMALIZE: u32 = 1 << 1;
+pub const RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD: u32 = 1 << 2;
 
 /// Vertex chunk size sized to keep positions + normals + tangents (~20 KiB) resident in L1d cache.
 pub(super) const CHUNK_VERTS: usize = 512;
@@ -343,5 +348,19 @@ pub struct SkinningApi {
         job_count: u32,
         measured_transform: i32,
         force_single_thread: i32,
+    ) -> i32,
+
+    /// Accumulates unnormalized area-weighted face normals for one triangle submesh into
+    /// `out_normals`, optionally clearing beforehand (`RECALC_NORMALS_FLAG_CLEAR`) and/or
+    /// normalizing afterward (`RECALC_NORMALS_FLAG_NORMALIZE`) using Unity's `1e-5` threshold.
+    /// Returns 1 on success, 0 on invalid arguments.
+    pub recalculate_normals_submesh: extern "C" fn(
+        vertex_count: u32,
+        positions: *const [f32; 3],
+        indices: *const i32,
+        index_count: u32,
+        base_vertex: i32,
+        out_normals: *mut [f32; 3],
+        flags: u32,
     ) -> i32,
 }

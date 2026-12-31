@@ -231,6 +231,7 @@ namespace UnityEngine.Tests
                 Assert.False(SkinningNative.TrySkinBatch(new NativeSkinJob[1], 1));
                 Assert.False(SkinningNative.TryApplyBlendShapes(1, pos, null, null, new ManagedBlendShapeTerm[1], 1));
                 Assert.False(SkinningNative.TryTransformVertices(1, identity, pos, pos, null, null, null, null, out _));
+                Assert.False(SkinningNative.TryRecalculateNormalsSubmesh(1, pos, new[] { 0, 0, 0 }, 0, pos, true, true));
             }
             finally
             {

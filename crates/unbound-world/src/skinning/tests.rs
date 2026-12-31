@@ -844,3 +844,121 @@ fn bench_neon_vs_portable_skin_fixed4() {
         portable_s / neon_s,
     );
 }
+
+#[test]
+fn recalculate_normals_handles_multi_submesh_base_vertex_degenerate_nan_oob_and_parallel_parity() {
+    // 1. Multi-submesh with base_vertex, shared edge averaging, degenerate/zero-area face,
+    //    NaN vertex, and out-of-bounds indices (negative and >= vertex_count).
+    let positions = vec![
+        [0.0_f32, 0.0, 0.0], // 0: triangle 0 (+Z normal: cross((1,0,0), (0,1,0)) = (0,0,1))
+        [1.0, 0.0, 0.0],     // 1
+        [0.0, 1.0, 0.0],     // 2
+        [0.0, 0.0, 1.0],     // 3: submesh 1 with base_vertex=1 uses verts 1,2,3
+        [5.0, 5.0, 5.0],     // 4: degenerate/coincident triangle (4,4,4) -> (0,0,0)
+        [f32::NAN, 0.0, 0.0], // 5: NaN vertex -> normalizes to (0,0,0)
+        [1.0, 1.0, 0.0],     // 6
+        [2.0, 0.0, 0.0],     // 7
+    ];
+    let sub0 = [0i32, 1, 2, 4, 4, 4, -5, 0, 1, 0, 1, 99];
+    // With base_vertex = 1: (0, 1, 2) -> (1, 2, 3), (4, 5, 6) -> (5, 6, 7) (has NaN at 5)
+    let sub1 = [0i32, 1, 2, 4, 5, 6];
+
+    let mut out = vec![[99.0_f32; 3]; positions.len()];
+    let ok0 = unsafe {
+        recalculate_normals_submesh(
+            positions.len() as u32,
+            positions.as_ptr(),
+            sub0.as_ptr(),
+            sub0.len() as u32,
+            0,
+            out.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR,
+        )
+    };
+    assert!(ok0);
+    let ok1 = unsafe {
+        recalculate_normals_submesh(
+            positions.len() as u32,
+            positions.as_ptr(),
+            sub1.as_ptr(),
+            sub1.len() as u32,
+            1,
+            out.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    };
+    assert!(ok1);
+
+    // Vertex 0 only belongs to tri (0,1,2) -> (0, 0, 1)
+    assert!((out[0][0]).abs() < 1e-6);
+    assert!((out[0][1]).abs() < 1e-6);
+    assert!((out[0][2] - 1.0).abs() < 1e-6);
+    // Vertex 3 belongs to tri (1,2,3): cross((-1,1,0), (-1,0,1)) = (1, 1, 1) normalized
+    let inv_sqrt3 = 1.0_f32 / 3.0_f32.sqrt();
+    assert!((out[3][0] - inv_sqrt3).abs() < 1e-6);
+    assert!((out[3][1] - inv_sqrt3).abs() < 1e-6);
+    assert!((out[3][2] - inv_sqrt3).abs() < 1e-6);
+    // Vertices 1 and 2 share both triangles -> (0,0,1) + (1,1,1) = (1,1,2) normalized
+    let inv_sqrt6 = 1.0_f32 / 6.0_f32.sqrt();
+    for &v in &[1usize, 2usize] {
+        assert!((out[v][0] - inv_sqrt6).abs() < 1e-6);
+        assert!((out[v][1] - inv_sqrt6).abs() < 1e-6);
+        assert!((out[v][2] - 2.0 * inv_sqrt6).abs() < 1e-6);
+    }
+    // Degenerate vertex 4 and NaN-affected vertices 5, 6, 7 normalize to exact zero.
+    assert_eq!(out[4], [0.0, 0.0, 0.0]);
+    assert_eq!(out[5], [0.0, 0.0, 0.0]);
+    assert_eq!(out[6], [0.0, 0.0, 0.0]);
+    assert_eq!(out[7], [0.0, 0.0, 0.0]);
+
+    // 2. Large mesh (>= PARALLEL_VERTEX_THRESHOLD) parallel vs single-thread bit-exact parity.
+    let grid = 72usize; // 72 * 72 = 5184 vertices (> 4096 threshold)
+    let mut big_pos = Vec::with_capacity(grid * grid);
+    for y in 0..grid {
+        for x in 0..grid {
+            let fx = x as f32 * 0.1;
+            let fy = y as f32 * 0.1;
+            big_pos.push([fx, fy, (fx * 1.3).sin() * (fy * 0.9).cos()]);
+        }
+    }
+    let mut big_idx = Vec::with_capacity((grid - 1) * (grid - 1) * 6);
+    for y in 0..(grid - 1) {
+        for x in 0..(grid - 1) {
+            let i0 = (y * grid + x) as i32;
+            let i1 = i0 + 1;
+            let i2 = i0 + grid as i32;
+            let i3 = i2 + 1;
+            big_idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+    let mut out_par = vec![[0.0_f32; 3]; big_pos.len()];
+    let mut out_seq = vec![[0.0_f32; 3]; big_pos.len()];
+    assert!(unsafe {
+        recalculate_normals_submesh(
+            big_pos.len() as u32,
+            big_pos.as_ptr(),
+            big_idx.as_ptr(),
+            big_idx.len() as u32,
+            0,
+            out_par.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR | RECALC_NORMALS_FLAG_NORMALIZE,
+        )
+    });
+    assert!(unsafe {
+        recalculate_normals_submesh(
+            big_pos.len() as u32,
+            big_pos.as_ptr(),
+            big_idx.as_ptr(),
+            big_idx.len() as u32,
+            0,
+            out_seq.as_mut_ptr(),
+            RECALC_NORMALS_FLAG_CLEAR
+                | RECALC_NORMALS_FLAG_NORMALIZE
+                | RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD,
+        )
+    });
+    assert_eq!(
+        out_par, out_seq,
+        "parallel and single-thread normals must be bit-identical"
+    );
+}

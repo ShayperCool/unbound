@@ -12,7 +12,8 @@ use super::portable::{
 };
 use super::types::{
     BATCH_PARALLEL_VERTEX_THRESHOLD, CHUNK_VERTS, NativeSkinBounds, NativeSkinJob,
-    PARALLEL_VERTEX_THRESHOLD, SKIN_FLAG_COMPUTE_BOUNDS, SKIN_FLAG_FORCE_SINGLE_THREAD,
+    PARALLEL_VERTEX_THRESHOLD, RECALC_NORMALS_FLAG_CLEAR, RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD,
+    RECALC_NORMALS_FLAG_NORMALIZE, SKIN_FLAG_COMPUTE_BOUNDS, SKIN_FLAG_FORCE_SINGLE_THREAD,
     SKIN_FLAG_IS_SKINNED, SKIN_FLAG_SAME_NORMAL_MAT, SKIN_FLAG_VARIABLE_WEIGHTS,
 };
 
@@ -702,4 +703,142 @@ pub unsafe fn transform_vertices(
     if !out_bounds.is_null() {
         unsafe { *out_bounds = bounds };
     }
+}
+
+/// Unity's `Vector3.kEpsilon` (`1e-5f`) used by `Vector3.Normalize` / `Mesh.RecalculateNormals`.
+const VECTOR3_NORMALIZE_EPSILON: f32 = 1e-5_f32;
+
+#[inline]
+fn normalize_normals_slice(normals: &mut [[f32; 3]]) {
+    for n in normals.iter_mut() {
+        let nx = n[0];
+        let ny = n[1];
+        let nz = n[2];
+        let mag = (nx * nx + ny * ny + nz * nz).sqrt();
+        if mag > VECTOR3_NORMALIZE_EPSILON {
+            n[0] = nx / mag;
+            n[1] = ny / mag;
+            n[2] = nz / mag;
+        } else {
+            *n = [0.0, 0.0, 0.0];
+        }
+    }
+}
+
+/// Accumulates face normals for one triangle submesh and optionally clears / normalizes
+/// `out_normals` in place with zero heap allocations.
+///
+/// Out-of-range triangle indices (after adding `base_vertex`) are safely skipped instead of
+/// indexing out of bounds. Degenerate/zero-area faces contribute `(0, 0, 0)` and vertices with
+/// accumulated magnitude `<= 1e-5` (or NaN) normalize to `(0, 0, 0)`, matching `Vector3.normalized`.
+///
+/// # Safety
+/// When `vertex_count > 0`, `out_normals` must be valid for `vertex_count` writable elements, and
+/// when `index_count >= 3`, `positions` (`vertex_count` elements) and `indices` (`index_count`
+/// elements) must be valid readable slices that do not alias `out_normals`.
+pub unsafe fn recalculate_normals_submesh(
+    vertex_count: u32,
+    positions: *const [f32; 3],
+    indices: *const i32,
+    index_count: u32,
+    base_vertex: i32,
+    out_normals: *mut [f32; 3],
+    flags: u32,
+) -> bool {
+    let vcount = vertex_count as usize;
+    if vcount == 0 {
+        return true;
+    }
+    if out_normals.is_null() {
+        return false;
+    }
+    let normals = unsafe { std::slice::from_raw_parts_mut(out_normals, vcount) };
+    if (flags & RECALC_NORMALS_FLAG_CLEAR) != 0 {
+        normals.fill([0.0, 0.0, 0.0]);
+    }
+
+    let icount = index_count as usize;
+    if icount >= 3 {
+        if positions.is_null() || indices.is_null() {
+            return false;
+        }
+        let verts = unsafe { std::slice::from_raw_parts(positions, vcount) };
+        let idxs = unsafe { std::slice::from_raw_parts(indices, icount) };
+        let base = base_vertex as i64;
+        let limit = vcount as u64;
+        let tri_end = (icount / 3) * 3;
+        let mut i = 0usize;
+        while i < tri_end {
+            let a_i = idxs[i] as i64 + base;
+            let b_i = idxs[i + 1] as i64 + base;
+            let c_i = idxs[i + 2] as i64 + base;
+            i += 3;
+            let a = a_i as u64;
+            let b = b_i as u64;
+            let c = c_i as u64;
+            // Signed negative values wrap to >= i64::MAX as u64, so a single unsigned compare
+            // guards both < 0 and >= vcount.
+            if a >= limit || b >= limit || c >= limit {
+                continue;
+            }
+            let a = a as usize;
+            let b = b as usize;
+            let c = c as usize;
+            // SAFETY: bounds checked above against `limit == vcount`.
+            let va = unsafe { *verts.get_unchecked(a) };
+            let vb = unsafe { *verts.get_unchecked(b) };
+            let vc = unsafe { *verts.get_unchecked(c) };
+            let abx = vb[0] - va[0];
+            let aby = vb[1] - va[1];
+            let abz = vb[2] - va[2];
+            let acx = vc[0] - va[0];
+            let acy = vc[1] - va[1];
+            let acz = vc[2] - va[2];
+            let nx = aby * acz - abz * acy;
+            let ny = abz * acx - abx * acz;
+            let nz = abx * acy - aby * acx;
+            unsafe {
+                let na = normals.get_unchecked_mut(a);
+                na[0] += nx;
+                na[1] += ny;
+                na[2] += nz;
+                let nb = normals.get_unchecked_mut(b);
+                nb[0] += nx;
+                nb[1] += ny;
+                nb[2] += nz;
+                let nc = normals.get_unchecked_mut(c);
+                nc[0] += nx;
+                nc[1] += ny;
+                nc[2] += nz;
+            }
+        }
+    }
+
+    if (flags & RECALC_NORMALS_FLAG_NORMALIZE) != 0 {
+        let force_single = (flags & RECALC_NORMALS_FLAG_FORCE_SINGLE_THREAD) != 0;
+        let num_chunks = vcount.div_ceil(CHUNK_VERTS);
+        if force_single || vcount < PARALLEL_VERTEX_THRESHOLD || num_chunks <= 1 {
+            normalize_normals_slice(normals);
+        } else {
+            #[derive(Clone, Copy)]
+            struct NormPtr(*mut [f32; 3]);
+            impl NormPtr {
+                #[inline(always)]
+                fn get(self) -> *mut [f32; 3] {
+                    self.0
+                }
+            }
+            unsafe impl Send for NormPtr {}
+            unsafe impl Sync for NormPtr {}
+            let ptr = NormPtr(out_normals);
+            unbound_jobs::parallel_for(num_chunks, |c| {
+                let start = c * CHUNK_VERTS;
+                let len = (vcount - start).min(CHUNK_VERTS);
+                let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) };
+                normalize_normals_slice(chunk);
+            });
+        }
+    }
+
+    true
 }

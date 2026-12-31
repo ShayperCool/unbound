@@ -171,7 +171,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct SkinningApi
     {
-        internal const uint CurrentVersion = 3;
+        internal const uint CurrentVersion = 4;
 
         internal uint Version;
         internal uint BoneWeightSize;
@@ -208,6 +208,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<ulong, Vector3*, Vector3*, Vector4*, uint, NativeSkinOutputInfo*, int> OutputReadback;
         internal delegate* unmanaged[Cdecl]<void> ResetRetained;
         internal delegate* unmanaged[Cdecl]<NativeBoneAssemblyJob*, uint, int, int, int> AssembleBoneMatricesBatch;
+        internal delegate* unmanaged[Cdecl]<uint, Vector3*, int*, uint, int, Vector3*, uint, int> RecalculateNormalsSubmesh;
     }
 
     /// <summary>Managed representation of one resolved active blend-shape contribution prior to pinning.</summary>
@@ -233,6 +234,9 @@ namespace Unbound.Runtime
         internal const uint SourceFlagVariableWeights = 1u << 0;
         internal const uint BoneAssemblyFlagRooted = 1u << 0;
         internal const uint BoneAssemblyFlagResolveRenderer = 1u << 1;
+        internal const uint RecalcNormalsFlagClear = 1u << 0;
+        internal const uint RecalcNormalsFlagNormalize = 1u << 1;
+        internal const uint RecalcNormalsFlagForceSingleThread = 1u << 2;
 
         static SkinningApi* s_Api;
         static long s_RetainedResetEpoch;
@@ -260,6 +264,7 @@ namespace Unbound.Runtime
             && s_Api->OutputReadback != null;
         internal static bool HasTransformVertices => Enabled && s_Api->TransformVertices != null;
         internal static bool HasBoneAssemblyBatch => Enabled && s_Api->AssembleBoneMatricesBatch != null;
+        internal static bool HasRecalculateNormals => Enabled && s_Api->RecalculateNormalsSubmesh != null;
 
         internal static void Install(void* table)
         {
@@ -1014,6 +1019,35 @@ namespace Unbound.Runtime
             fixed (NativeSkinOutputInfo* pInfo = &info)
             {
                 return api->OutputReadback(outputId, pPos, pNorm, pTan, (uint)vertexCount, pInfo) != 0;
+            }
+        }
+
+        internal static bool TryRecalculateNormalsSubmesh(
+            int vertexCount,
+            Vector3[] positions,
+            int[] indices,
+            int baseVertex,
+            Vector3[] outNormals,
+            bool clear,
+            bool normalize)
+        {
+            var api = s_Api;
+            if (!Enabled || api == null || api->RecalculateNormalsSubmesh == null)
+                return false;
+            if (vertexCount <= 0)
+                return true;
+            if (positions == null || outNormals == null || positions.Length < vertexCount || outNormals.Length < vertexCount)
+                return false;
+            uint flags = (clear ? RecalcNormalsFlagClear : 0u)
+                | (normalize ? RecalcNormalsFlagNormalize : 0u)
+                | (ForceSingleThread ? RecalcNormalsFlagForceSingleThread : 0u);
+            uint idxLen = indices != null ? (uint)indices.Length : 0u;
+            fixed (Vector3* pPos = positions)
+            fixed (Vector3* pNorm = outNormals)
+            fixed (int* pIdx = indices)
+            {
+                return api->RecalculateNormalsSubmesh(
+                    (uint)vertexCount, pPos, pIdx, idxLen, baseVertex, pNorm, flags) != 0;
             }
         }
 

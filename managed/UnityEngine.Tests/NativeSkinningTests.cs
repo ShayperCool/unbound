@@ -1128,5 +1128,109 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(mesh);
             }
         }
+
+        [Fact]
+        public void NativeRecalculateNormalsMatchesReferenceWithZeroAllocations()
+        {
+            Assert.True(SkinningNative.HasRecalculateNormals, "native RecalculateNormalsSubmesh should be installed");
+
+            // Build a multi-submesh >4096-vert grid with baseVertex, degenerate triangle, NaN vertex,
+            // and a Lines submesh (which must be ignored).
+            const int grid = 68; // 4624 verts + 4 extra = 4628 (> PARALLEL_VERTEX_THRESHOLD)
+            int gridVerts = grid * grid;
+            var verts = new Vector3[gridVerts + 4];
+            for (int y = 0; y < grid; y++)
+            {
+                for (int x = 0; x < grid; x++)
+                {
+                    float fx = x * 0.1f, fy = y * 0.1f;
+                    verts[y * grid + x] = new Vector3(fx, fy, Mathf.Sin(fx * 1.1f) * Mathf.Cos(fy * 0.7f));
+                }
+            }
+            verts[gridVerts + 0] = new Vector3(1f, 2f, 3f); // degenerate vertex
+            verts[gridVerts + 1] = new Vector3(float.NaN, 0f, 0f); // NaN vertex
+            verts[gridVerts + 2] = new Vector3(1f, 0f, 0f);
+            verts[gridVerts + 3] = new Vector3(0f, 1f, 0f);
+
+            int halfRows = (grid - 1) / 2;
+            var sub0 = new System.Collections.Generic.List<int>();
+            var sub1 = new System.Collections.Generic.List<int>();
+            for (int y = 0; y < grid - 1; y++)
+            {
+                var dst = y < halfRows ? sub0 : sub1;
+                int baseOff = y < halfRows ? 0 : halfRows * grid;
+                for (int x = 0; x < grid - 1; x++)
+                {
+                    int i0 = y * grid + x - baseOff;
+                    int i1 = i0 + 1;
+                    int i2 = i0 + grid;
+                    int i3 = i2 + 1;
+                    dst.Add(i0); dst.Add(i1); dst.Add(i2);
+                    dst.Add(i1); dst.Add(i3); dst.Add(i2);
+                }
+            }
+            // Add degenerate + NaN triangles to sub0
+            sub0.Add(gridVerts); sub0.Add(gridVerts); sub0.Add(gridVerts);
+            sub0.Add(gridVerts + 1); sub0.Add(gridVerts + 2); sub0.Add(gridVerts + 3);
+
+            var sub0Arr = sub0.ToArray();
+            var sub1Arr = sub1.ToArray();
+            int sub1Base = halfRows * grid;
+
+            var mesh = new Mesh { indexFormat = Rendering.IndexFormat.UInt32 };
+            try
+            {
+                mesh.vertices = verts;
+                mesh.subMeshCount = 3;
+                mesh.SetIndices(sub0Arr, MeshTopology.Triangles, 0, calculateBounds: false, baseVertex: 0);
+                mesh.SetIndices(new[] { 0, 1, 2, 3 }, MeshTopology.Lines, 1, calculateBounds: false, baseVertex: 0);
+                mesh.SetIndices(sub1Arr, MeshTopology.Triangles, 2, calculateBounds: false, baseVertex: sub1Base);
+
+                // Warm up once so m_Normals buffer is allocated & reusable.
+                mesh.RecalculateNormals();
+
+                // Verify zero steady-state managed allocations on repeated RecalculateNormals calls.
+                long allocBefore = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int iter = 0; iter < 5; iter++)
+                    mesh.RecalculateNormals();
+                long allocAfter = System.GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, allocAfter - allocBefore);
+
+                var actual = mesh.normals;
+
+                // Compute scalar C# reference.
+                var expected = new Vector3[verts.Length];
+                void Accum(int[] idxs, int bv)
+                {
+                    for (int i = 0; i + 2 < idxs.Length; i += 3)
+                    {
+                        int a = idxs[i] + bv, b = idxs[i + 1] + bv, c = idxs[i + 2] + bv;
+                        var n = Vector3.Cross(verts[b] - verts[a], verts[c] - verts[a]);
+                        expected[a] += n;
+                        expected[b] += n;
+                        expected[c] += n;
+                    }
+                }
+                Accum(sub0Arr, 0);
+                Accum(sub1Arr, sub1Base);
+                for (int i = 0; i < expected.Length; i++) expected[i] = expected[i].normalized;
+
+                Assert.Equal(expected.Length, actual.Length);
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    Assert.True(
+                        Mathf.Abs(expected[i].x - actual[i].x) <= 1e-5f
+                        && Mathf.Abs(expected[i].y - actual[i].y) <= 1e-5f
+                        && Mathf.Abs(expected[i].z - actual[i].z) <= 1e-5f,
+                        $"normal[{i}] mismatch: expected {expected[i]}, got {actual[i]}");
+                }
+                Assert.Equal(Vector3.zero, actual[gridVerts]);
+                Assert.Equal(Vector3.zero, actual[gridVerts + 1]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
     }
 }
