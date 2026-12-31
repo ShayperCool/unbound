@@ -304,7 +304,7 @@ fn collect_essential_shaders(
 }
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 44;
+const PRECOMPILE_CACHE_VERSION: u32 = 45;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -3958,6 +3958,11 @@ fn is_engine_managed_keyword(kw: &str) -> bool {
             | "_DBUFFER_MRT3"
             | "EVALUATE_SH_MIXED"
             | "EVALUATE_SH_VERTEX"
+            | "_TERRAIN_INSTANCED_PERPIXEL_NORMAL"
+            | "USE_SHAPE_LIGHT_TYPE_0"
+            | "USE_SHAPE_LIGHT_TYPE_1"
+            | "USE_SHAPE_LIGHT_TYPE_2"
+            | "USE_SHAPE_LIGHT_TYPE_3"
     )
 }
 
@@ -7630,6 +7635,77 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 .iter()
                 .any(|v| v.contains(&"FEAT_A".to_string()) && !v.contains(&"FEAT_B".to_string())),
             "unreferenced #pragma shader_feature subset (FEAT_A without FEAT_B) must remain stripped on non-project shader; got {pkg_selected:?}"
+        );
+
+        // Regression test: URP Terrain / 2D Light engine-managed multi_compile keywords must NOT
+        // be treated as user material toggles by package-shader strip expansion.
+        let urp_pkg_shader = r#"Shader "Package/UrpEngineKeywords" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ _TERRAIN_INSTANCED_PERPIXEL_NORMAL
+                    #pragma multi_compile _ USE_SHAPE_LIGHT_TYPE_0 USE_SHAPE_LIGHT_TYPE_1
+                    #pragma multi_compile _ USER_PACKAGE_TOGGLE
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let urp_pkg_sources = vec![(
+            "Package/UrpEngineKeywords".to_string(),
+            PathBuf::from(
+                "Packages/com.unity.render-pipelines.universal/Shaders/UrpEngineKeywords.shader",
+            ),
+            None,
+            urp_pkg_shader.to_string(),
+        )];
+        let mut urp_pkg_keywords = BTreeMap::new();
+        urp_pkg_keywords.insert(
+            "Package/UrpEngineKeywords".to_string(),
+            BTreeSet::from([vec![
+                "USER_PACKAGE_TOGGLE".to_string(),
+                "USE_SHAPE_LIGHT_TYPE_0".to_string(),
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+            ]]),
+        );
+        let (_e4, urp_pkg_jobs) = build_compile_jobs(
+            &urp_pkg_sources,
+            &urp_pkg_keywords,
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let urp_pkg_selected =
+            resolve_job_selected_variants(&mut compiler, &urp_pkg_jobs[0], false);
+        // Control: optional non-engine toggle `USER_PACKAGE_TOGGLE` IS stripped.
+        assert!(
+            urp_pkg_selected.contains(&vec![
+                "USE_SHAPE_LIGHT_TYPE_0".to_string(),
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+            ]),
+            "non-engine package multi_compile USER_PACKAGE_TOGGLE must still preserve stripped variant; got {urp_pkg_selected:?}"
+        );
+        // Engine-managed URP Terrain & 2D shape-light keywords must NOT spawn stripped variants.
+        assert!(
+            !urp_pkg_selected.contains(&vec![
+                "USER_PACKAGE_TOGGLE".to_string(),
+                "USE_SHAPE_LIGHT_TYPE_0".to_string(),
+            ]),
+            "engine-managed _TERRAIN_INSTANCED_PERPIXEL_NORMAL must not spawn stripped variants; got {urp_pkg_selected:?}"
+        );
+        assert!(
+            !urp_pkg_selected.contains(&vec![
+                "USER_PACKAGE_TOGGLE".to_string(),
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+            ]),
+            "engine-managed USE_SHAPE_LIGHT_TYPE_0 must not spawn stripped variants; got {urp_pkg_selected:?}"
         );
     }
 
