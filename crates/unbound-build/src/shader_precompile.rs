@@ -4522,7 +4522,7 @@ fn scan_reachable_scene_and_asset_signals(
     files: &[PathBuf],
     guid_to_shader_name: &HashMap<String, String>,
     builtin_shader_file_ids: &HashMap<(String, i64), String>,
-    builtin_material_shaders: &HashMap<(String, i64), BuiltinMaterialShaderInfo>,
+    builtin_material_shaders: &HashMap<(&'static str, i64), BuiltinMaterialShaderInfo>,
     urp_profile: &mut UrpPrecompileProfile,
     direct_shader_names: &mut BTreeSet<String>,
     material_usage: &mut BTreeMap<String, BTreeSet<Vec<String>>>,
@@ -4742,7 +4742,7 @@ fn scan_reachable_scene_and_asset_signals(
         // prefabs, and assets so URP projects that place built-in materials on renderers still
         // bundle and precompile those built-in shaders and their keywords.
         if !urp_config {
-            scan_builtin_object_refs(&text, |guid, file_id| {
+            scan_builtin_object_refs(&bytes, |guid, file_id| {
                 if let Some((shader_name, keywords)) =
                     resolve_builtin_material_shader(guid, file_id, builtin_material_shaders)
                 {
@@ -4766,22 +4766,43 @@ fn scan_reachable_scene_and_asset_signals(
     }
 }
 
-/// Scans YAML text for Unity built-in object references (`{fileID: <id>, guid: 0000000000000000[fe]00000000000000}`)
-/// by jumping directly to the 16-zero prefix common to both built-in archive GUIDs.
-fn scan_builtin_object_refs(text: &str, mut on_ref: impl FnMut(&str, i64)) {
-    const PREFIX: &str = "0000000000000000";
-    let bytes = text.as_bytes();
+/// Finds the first occurrence of `needle` in `haystack` (byte-level, never slices `&str`).
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut offset = 0usize;
+    while offset + needle.len() <= haystack.len() {
+        let rel = haystack[offset..haystack.len() - needle.len() + 1]
+            .iter()
+            .position(|&b| b == first)?;
+        let pos = offset + rel;
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+/// Scans raw YAML bytes for Unity built-in object references
+/// (`{fileID: <id>, guid: 0000000000000000[fe]00000000000000}`) by jumping directly to the
+/// 16-zero prefix common to both built-in archive GUIDs. Operates strictly on `&[u8]` so
+/// multi-byte UTF-8 text anywhere in the file can never trigger char-boundary panics.
+fn scan_builtin_object_refs(bytes: &[u8], mut on_ref: impl FnMut(&'static str, i64)) {
+    const PREFIX: &[u8] = b"0000000000000000";
     let mut cursor = 0usize;
-    while let Some(rel) = text[cursor..].find(PREFIX) {
+    while let Some(rel) = find_subslice(&bytes[cursor..], PREFIX) {
         let start = cursor + rel;
         cursor = start + PREFIX.len();
         if start + 32 > bytes.len() {
             break;
         }
-        let candidate = &text[start..start + 32];
-        let guid = if candidate.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID) {
+        let candidate = &bytes[start..start + 32];
+        let guid = if candidate.eq_ignore_ascii_case(BUILTIN_EXTRA_GUID.as_bytes()) {
             BUILTIN_EXTRA_GUID
-        } else if candidate.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID) {
+        } else if candidate.eq_ignore_ascii_case(BUILTIN_DEFAULT_GUID.as_bytes()) {
             BUILTIN_DEFAULT_GUID
         } else {
             continue;
@@ -4795,23 +4816,30 @@ fn scan_builtin_object_refs(text: &str, mut on_ref: impl FnMut(&str, i64)) {
         }
         // Look backwards on the same line for the enclosing `{fileID: <id>, guid: ...`.
         let search_start = start.saturating_sub(96);
-        let before = &text[search_start..start];
-        let Some(brace_rel) = before.rfind('{') else {
+        let before = &bytes[search_start..start];
+        let Some(brace_rel) = before.iter().rposition(|&b| b == b'{') else {
             continue;
         };
         let slice = &before[brace_rel + 1..];
-        if slice.contains('}') || slice.contains('\n') {
+        if slice.contains(&b'}') || slice.contains(&b'\n') {
             continue;
         }
-        let Some(fid_pos) = slice.find("fileID:") else {
+        let Some(fid_pos) = find_subslice(slice, b"fileID:") else {
             continue;
         };
-        let fid_raw = slice[fid_pos + "fileID:".len()..]
-            .split(',')
-            .next()
-            .map(str::trim)
-            .unwrap_or("");
-        if let Ok(file_id) = fid_raw.parse::<i64>()
+        let after_fid = &slice[fid_pos + b"fileID:".len()..];
+        // Require a `guid:` field after `fileID:` inside the same `{...}` flow mapping.
+        if find_subslice(after_fid, b"guid:").is_none() {
+            continue;
+        }
+        let fid_end = after_fid
+            .iter()
+            .position(|&b| b == b',')
+            .unwrap_or(after_fid.len());
+        let Ok(fid_str) = std::str::from_utf8(&after_fid[..fid_end]) else {
+            continue;
+        };
+        if let Ok(file_id) = fid_str.trim().parse::<i64>()
             && file_id > 0
         {
             on_ref(guid, file_id);
@@ -5807,7 +5835,7 @@ struct BuiltinMaterialShaderInfo {
 fn collect_builtin_material_shaders(
     unity_data: &Path,
     builtin_shader_file_ids: &HashMap<(String, i64), String>,
-) -> HashMap<(String, i64), BuiltinMaterialShaderInfo> {
+) -> HashMap<(&'static str, i64), BuiltinMaterialShaderInfo> {
     let mut map = HashMap::new();
     for (guid, rel) in [
         (BUILTIN_EXTRA_GUID, "Resources/unity_builtin_extra"),
@@ -5840,7 +5868,9 @@ fn collect_builtin_material_shaders(
             }
             let shader_guid = if ext_idx == 0 {
                 guid
-            } else if let Some(ext) = file.externals.get((ext_idx - 1) as usize) {
+            } else if ext_idx > 0
+                && let Some(ext) = file.externals.get((ext_idx - 1) as usize)
+            {
                 let lower = ext.path.to_ascii_lowercase();
                 if lower.contains("unity_builtin_extra") {
                     BUILTIN_EXTRA_GUID
@@ -5882,7 +5912,7 @@ fn collect_builtin_material_shaders(
                 }
             }
             map.insert(
-                (guid.to_string(), object.path_id),
+                (guid, object.path_id),
                 BuiltinMaterialShaderInfo {
                     shader_name,
                     keywords: kws.into_iter().collect(),
@@ -5894,23 +5924,25 @@ fn collect_builtin_material_shaders(
 }
 
 fn resolve_builtin_shader_by_file_id(
-    guid: &str,
+    guid: &'static str,
     file_id: i64,
     builtin_file_ids: &HashMap<(String, i64), String>,
 ) -> Option<String> {
-    if let Some(name) = builtin_file_ids.get(&(guid.to_string(), file_id)) {
-        return Some(name.clone());
+    if !builtin_file_ids.is_empty() {
+        return builtin_file_ids.get(&(guid.to_string(), file_id)).cloned();
     }
     builtin_shader_name_for_file_id(guid, file_id).map(String::from)
 }
 
 fn resolve_builtin_material_shader(
-    guid: &str,
+    guid: &'static str,
     file_id: i64,
-    builtin_materials: &HashMap<(String, i64), BuiltinMaterialShaderInfo>,
+    builtin_materials: &HashMap<(&'static str, i64), BuiltinMaterialShaderInfo>,
 ) -> Option<(String, Vec<String>)> {
-    if let Some(info) = builtin_materials.get(&(guid.to_string(), file_id)) {
-        return Some((info.shader_name.clone(), info.keywords.clone()));
+    if !builtin_materials.is_empty() {
+        return builtin_materials
+            .get(&(guid, file_id))
+            .map(|info| (info.shader_name.clone(), info.keywords.clone()));
     }
     builtin_material_shader_fallback(guid, file_id).map(|(name, kws)| {
         (
@@ -12483,14 +12515,14 @@ MonoBehaviour:
             let shader_ids = collect_builtin_shader_file_ids(&unity_data);
             let mat_shaders = collect_builtin_material_shaders(&unity_data, &shader_ids);
             let dp = mat_shaders
-                .get(&(BUILTIN_EXTRA_GUID.to_string(), 10301))
+                .get(&(BUILTIN_EXTRA_GUID, 10301))
                 .expect("Default-Particle (10301) in unity_builtin_extra");
             assert_eq!(
                 dp.shader_name,
                 "Legacy Shaders/Particles/Alpha Blended Premultiply"
             );
             let dps = mat_shaders
-                .get(&(BUILTIN_EXTRA_GUID.to_string(), 10308))
+                .get(&(BUILTIN_EXTRA_GUID, 10308))
                 .expect("Default-ParticleSystem (10308) in unity_builtin_extra");
             assert_eq!(dps.shader_name, "Particles/Standard Unlit");
             assert!(
@@ -12499,6 +12531,89 @@ MonoBehaviour:
                 dps.keywords
             );
         }
+
+        // Regression test (P1): multi-byte UTF-8 text (CJK, Cyrillic, 4-byte emoji) straddling
+        // both `start - 96` (before a built-in ref) and `start + 32` (after a 16-zero run) must
+        // never panic on char boundaries and must still discover the built-in ref.
+        let utf8_scene = tmp.join("Utf8Multibyte.unity");
+        let pad_cjk = "日本語Кириллица🧪".repeat(4); // multi-byte UTF-8 straddling byte offsets
+        let utf8_yaml = format!(
+            "%YAML 1.1\n\
+             --- !u!114 &10\n\
+             MonoBehaviour:\n\
+               m_Label: \"{pad_cjk}0000000000000000🎉テスト\"\n\
+               m_FakeSameLine: {{fileID: 10302}} unrelated 0000000000000000f000000000000000\n\
+             --- !u!199 &11\n\
+             ParticleSystemRenderer:\n\
+               m_Name: \"{pad_cjk}\"\n\
+               m_Materials:\n\
+               - {{fileID: 10301, guid: 0000000000000000f000000000000000, type: 0}}\n"
+        );
+        // Sweep padding lengths 0..8 bytes so multi-byte characters definitely cross both
+        // `start - 96` and `start + 32` on at least one iteration.
+        for extra_pad in 0..8 {
+            let shifted = format!("{}{utf8_yaml}", "a".repeat(extra_pad));
+            fs::write(&utf8_scene, &shifted).unwrap();
+            let mut u_prof = UrpPrecompileProfile::default();
+            let mut u_direct = BTreeSet::new();
+            let mut u_usage = BTreeMap::new();
+            let mut u_svcs = BTreeSet::new();
+            scan_reachable_scene_and_asset_signals(
+                std::slice::from_ref(&utf8_scene),
+                &HashMap::new(),
+                &empty_shaders,
+                &empty_mats,
+                &mut u_prof,
+                &mut u_direct,
+                &mut u_usage,
+                &mut u_svcs,
+            );
+            assert!(
+                u_direct.contains("Legacy Shaders/Particles/Alpha Blended Premultiply"),
+                "UTF-8 scene (pad={extra_pad}) must discover Default-Particle (10301); got {u_direct:?}"
+            );
+            assert!(
+                !u_direct.contains("Legacy Shaders/Diffuse"),
+                "same-line unrelated GUID outside {{fileID: 10302}} must not match; got {u_direct:?}"
+            );
+        }
+
+        // Control (P2): when installation archives are populated (`!is_empty()`), unmapped IDs
+        // must NOT fall back to the hardcoded Unity 6000.0 table.
+        let mut populated_mats = HashMap::new();
+        populated_mats.insert(
+            (BUILTIN_EXTRA_GUID, 10301),
+            BuiltinMaterialShaderInfo {
+                shader_name: "Custom/ReleaseSpecificParticle".to_string(),
+                keywords: vec!["RELEASE_KW".to_string()],
+            },
+        );
+        let mut populated_shaders = HashMap::new();
+        populated_shaders.insert(
+            (BUILTIN_EXTRA_GUID.to_string(), 207),
+            "Custom/ReleaseSpecificShader".to_string(),
+        );
+        assert_eq!(
+            resolve_builtin_material_shader(BUILTIN_EXTRA_GUID, 10301, &populated_mats),
+            Some((
+                "Custom/ReleaseSpecificParticle".to_string(),
+                vec!["RELEASE_KW".to_string()]
+            ))
+        );
+        assert_eq!(
+            resolve_builtin_material_shader(BUILTIN_EXTRA_GUID, 10308, &populated_mats),
+            None,
+            "populated built-in material archive must not leak hardcoded 6000.0 fallback for unmapped ID 10308"
+        );
+        assert_eq!(
+            resolve_builtin_shader_by_file_id(BUILTIN_EXTRA_GUID, 207, &populated_shaders),
+            Some("Custom/ReleaseSpecificShader".to_string())
+        );
+        assert_eq!(
+            resolve_builtin_shader_by_file_id(BUILTIN_EXTRA_GUID, 203, &populated_shaders),
+            None,
+            "populated built-in shader archive must not leak hardcoded 6000.0 fallback for unmapped ID 203"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
