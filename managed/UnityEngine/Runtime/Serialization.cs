@@ -94,7 +94,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class SerializationRules
     {
-        const int MaxDepth = 10;
+        internal const int MaxDepth = 10;
         static readonly ConcurrentDictionary<Type, SerializedMember[]> s_Members = new ConcurrentDictionary<Type, SerializedMember[]>();
         // Ephemeron table so collectible game AssemblyLoadContexts unload cleanly without strong static roots.
         static readonly ConditionalWeakTable<Type, Func<object>> s_Factories = new ConditionalWeakTable<Type, Func<object>>();
@@ -2911,6 +2911,7 @@ namespace Unbound.Runtime
         readonly Object m_SingleFrom;
         readonly Object m_SingleTo;
         Dictionary<object, object> m_ManagedCopies;
+        int m_CompositeDepth;
 
         // Ephemeron tables so collectible game AssemblyLoadContexts unload with zero strong static roots.
         static readonly ConditionalWeakTable<Type, Action<object, object, SerializedCopier>> s_Plans =
@@ -3453,6 +3454,7 @@ namespace Unbound.Runtime
 
         object CopyCompositeClass(object value, Type type, bool guiStatePayload)
         {
+            if (m_CompositeDepth >= SerializationRules.MaxDepth) return null;
             if (value == null) return SerializationRules.Create(type);
             if (value is ISerializationCallbackReceiver before)
             {
@@ -3460,7 +3462,15 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
             var copy = SerializationRules.Create(type);
-            PlanFor(type, guiStatePayload)(value, copy, this);
+            m_CompositeDepth++;
+            try
+            {
+                PlanFor(type, guiStatePayload)(value, copy, this);
+            }
+            finally
+            {
+                m_CompositeDepth--;
+            }
             if (copy is ISerializationCallbackReceiver after)
             {
                 try { after.OnAfterDeserialize(); }
@@ -3471,13 +3481,23 @@ namespace Unbound.Runtime
 
         object CopyCompositeStructBoxed(object value, object current, Type type)
         {
+            if (m_CompositeDepth >= SerializationRules.MaxDepth)
+                return current ?? SerializationRules.Create(type);
             if (value is ISerializationCallbackReceiver before)
             {
                 try { before.OnBeforeSerialize(); }
                 catch (Exception e) { Debug.LogException(e); }
             }
             var copy = current ?? SerializationRules.Create(type);
-            PlanFor(type)(value, copy, this);
+            m_CompositeDepth++;
+            try
+            {
+                PlanFor(type)(value, copy, this);
+            }
+            finally
+            {
+                m_CompositeDepth--;
+            }
             if (copy is ISerializationCallbackReceiver after)
             {
                 try { after.OnAfterDeserialize(); }
@@ -3494,7 +3514,16 @@ namespace Unbound.Runtime
             var runtimeType = value.GetType();
             var copy = SerializationRules.Create(runtimeType);
             m_ManagedCopies[value] = copy;
-            PlanFor(runtimeType)(value, copy, this);
+            int savedDepth = m_CompositeDepth;
+            m_CompositeDepth = 0;
+            try
+            {
+                PlanFor(runtimeType)(value, copy, this);
+            }
+            finally
+            {
+                m_CompositeDepth = savedDepth;
+            }
             MissingReferences.CopyAll(value, copy);
             return copy;
         }

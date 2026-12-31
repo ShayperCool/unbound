@@ -474,7 +474,10 @@ namespace Unbound.Runtime
             List<MissingPathSegment> m_MissingPath;
             int m_MissingPathStart;
 
-            internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
+            // Unity 6000.0's documented inline [Serializable] recursion limit.
+            internal const int MaxSerializationDepth = SerializationRules.MaxDepth;
+
+            internal void Fields(object obj, Type type, int level, bool guiStatePayload = false, int depth = 0)
             {
                 bool isRoot = obj is Object;
                 object prevOwner = m_MissingOwner;
@@ -510,7 +513,7 @@ namespace Unbound.Runtime
                                 continue;
                             }
                         }
-                        Member(yamlName, member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
+                        Member(yamlName, member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level, depth, type, member.Field.DeclaringType);
                     }
                 }
                 finally
@@ -577,10 +580,12 @@ namespace Unbound.Runtime
                 return sb.ToString();
             }
 
-            void Member(string name, string missingName, object value, Type type, Shape shape, Type elementType, Shape elementShape, int level)
+            void Member(string name, string missingName, object value, Type type, Shape shape, Type elementType, Shape elementShape, int level, int depth, Type ownerType, Type declaringType)
             {
                 if (shape == Shape.Array || shape == Shape.List)
                 {
+                    if (SerializationRules.IsComposite(elementShape) && depth >= MaxSerializationDepth)
+                        return;
                     var list = value as IList;
                     if (elementShape == Shape.ManagedReference) m_HasManagedReferences = true;
                     if (IsHexElement(elementShape) && !ExpandHexArrays)
@@ -616,7 +621,7 @@ namespace Unbound.Runtime
                                         continue;
                                     }
                                 }
-                                Element(list[i], elementType, elementShape, level);
+                                Element(list[i], elementType, elementShape, level, depth);
                             }
                             finally
                             {
@@ -632,18 +637,32 @@ namespace Unbound.Runtime
                 }
                 if (SerializationRules.IsComposite(shape))
                 {
+                    // Unity 6000.0 ignores direct inline self-references on [Serializable] classes
+                    // and stops inline composite recursion at the depth limit (10).
+                    if ((!type.IsValueType && (type == ownerType || type == declaringType))
+                        || depth >= MaxSerializationDepth)
+                    {
+                        return;
+                    }
                     var composite = value ?? SerializationRules.Create(type);
                     if (SerializationRules.Members(composite.GetType(), shape == Shape.GuiStyleState).Length == 0)
                     {
                         Line(level, name, "{}");
                         return;
                     }
+                    int headerStart = m_Out.Length;
                     Indent(level);
                     m_Out.Append(name).Append(":\n");
+                    int bodyStart = m_Out.Length;
                     BeforeSerialize(composite);
                     if (m_TrackMissing) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = missingName, Index = -1 });
-                    try { Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState); }
+                    try { Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState, depth + 1); }
                     finally { if (m_TrackMissing) m_MissingPath.RemoveAt(m_MissingPath.Count - 1); }
+                    if (m_Out.Length == bodyStart)
+                    {
+                        m_Out.Length = headerStart;
+                        Line(level, name, "{}");
+                    }
                     return;
                 }
                 if (shape == Shape.String)
@@ -661,7 +680,7 @@ namespace Unbound.Runtime
             }
 
             /// <summary>A sequence item, at the parent key's indentation ("- value").</summary>
-            void Element(object item, Type type, Shape shape, int level)
+            void Element(object item, Type type, Shape shape, int level, int depth)
             {
                 if (shape == Shape.ManagedReference)
                 {
@@ -670,10 +689,16 @@ namespace Unbound.Runtime
                 }
                 if (SerializationRules.IsComposite(shape))
                 {
+                    if (depth >= MaxSerializationDepth)
+                    {
+                        Indent(level);
+                        m_Out.Append("- {}\n");
+                        return;
+                    }
                     var composite = item ?? SerializationRules.Create(type);
                     var start = m_Out.Length;
                     BeforeSerialize(composite);
-                    Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState);
+                    Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState, depth + 1);
                     if (m_Out.Length == start)
                     {
                         Indent(level);

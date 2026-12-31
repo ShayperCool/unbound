@@ -917,5 +917,93 @@ MonoBehaviour:
                 if (System.IO.Directory.Exists(outDir)) System.IO.Directory.Delete(outDir, recursive: true);
             }
         }
+
+        [Serializable]
+        public sealed class CyclicNode
+        {
+            public int id;
+            public CyclicNode self;
+            public List<CyclicNode> children = new();
+        }
+
+        public sealed class CyclicGraphOnValidateBehaviour : MonoBehaviour
+        {
+            public CyclicNode root;
+            [SerializeField] private int _validatedCount;
+
+            void OnValidate()
+            {
+                _validatedCount = 7;
+            }
+        }
+
+        [Fact]
+        public void Scene_OnValidate_WithCyclicSerializableGraph_SnapshotsWithoutStackOverflow()
+        {
+            const string cyclicGuid = "11112222333344445555666677778809";
+            using var _reg = RegisterScript(cyclicGuid, typeof(CyclicGraphOnValidateBehaviour));
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+
+            string sceneYaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  m_Layer: 0
+  m_Name: CyclicHost
+  m_TagString: Untagged
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!114 &102
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {{fileID: 11500000, guid: {cyclicGuid}, type: 3}}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  root:
+    id: 3
+    children: []
+  _validatedCount: 0
+";
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+
+                var patches = BuildDocumentValidator.ValidateDocuments(
+                    UnityYaml.Parse(sceneYaml),
+                    "scene",
+                    "feed0000000000000000000000000009",
+                    "Assets/Scenes/CyclicOnValidateScene.unity");
+
+                Assert.Single(patches);
+                Assert.Equal(102L, patches[0].FileId);
+                Assert.Contains("_validatedCount: 7", patches[0].FieldsYaml);
+                Assert.DoesNotContain("root:", patches[0].FieldsYaml);
+            }
+            finally
+            {
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+            }
+        }
     }
 }
