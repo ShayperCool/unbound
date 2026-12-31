@@ -9,7 +9,7 @@
 //! Wire layout (`UDP1`):
 //! - Header (24 bytes):
 //!   - `[0..4]`   magic `b"UDP1"`
-//!   - `[4..6]`   format version (`u16` LE, currently `1`)
+//!   - `[4..6]`   format version (`u16` LE, currently `2`)
 //!   - `[6..8]`   flags (`u16` LE, reserved `0`)
 //!   - `[8..16]`  `dir_offset` (`u64` LE)
 //!   - `[16..20]` `dir_compressed_len` (`u32` LE)
@@ -18,7 +18,7 @@
 //! - Compressed directory (`[dir_offset..dir_offset + dir_compressed_len]`): raw Deflate stream of:
 //!   - `chunk_count: u32 LE`
 //!   - `chunks[chunk_count]`: `offset: u64 LE`, `compressed_len: u32 LE`,
-//!     `uncompressed_len: u32 LE`, `codec: u8` (0=Raw, 1=LZ4, 2=Deflate, 3=LZMA1),
+//!     `uncompressed_len: u32 LE`, `codec: u8` (0=Raw, 1=LZ4, 2=Deflate, 3=LZMA1, 4=Zstd),
 //!     `flags: u8` (0), `reserved: u16 LE` (0)
 //!   - `entry_count: u32 LE`
 //!   - `entries[entry_count]`: `path_len: u16 LE`, `path_utf8`, `chunk_index: u32 LE`,
@@ -45,7 +45,7 @@ use crate::udoc;
 pub const UDOCPACK_MAGIC: &[u8; 4] = b"UDP1";
 /// Bump whenever the `UDP1` container layout or default chunking/compression format changes so
 /// cached `docs.udocpack` build artifacts invalidate cleanly.
-pub const UDOCPACK_FORMAT_VERSION: u16 = 1;
+pub const UDOCPACK_FORMAT_VERSION: u16 = 2;
 const HEADER_LEN: usize = 24;
 const MAX_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
@@ -66,6 +66,7 @@ pub enum ChunkCodec {
     Lz4 = 1,
     Deflate = 2,
     Lzma1 = 3,
+    Zstd = 4,
 }
 
 impl ChunkCodec {
@@ -75,6 +76,7 @@ impl ChunkCodec {
             1 => Ok(Self::Lz4),
             2 => Ok(Self::Deflate),
             3 => Ok(Self::Lzma1),
+            4 => Ok(Self::Zstd),
             other => bail!("unsupported UDP1 chunk codec {other}"),
         }
     }
@@ -99,19 +101,22 @@ pub struct UdocPackConfig {
     pub lzma_preset: u32,
     /// Deflate level (`1..=9`) when `Deflate` is selected.
     pub deflate_level: u32,
+    /// Zstandard compression level (`1..=22`) when `Zstd` is selected.
+    pub zstd_level: i32,
 }
 
 impl UdocPackConfig {
-    /// Mobile-optimized preset: LZ4-HC compression with 256 KiB asset chunks and 512 KiB scene
-    /// chunks so Android/iOS arm64 runtimes decompress 30–50x faster than pure-Rust LZMA1 while
-    /// keeping every multi-entry chunk well inside the runtime LRU cache ceiling.
+    /// Mobile-optimized preset: Zstandard level 18 with 1 MiB asset chunks and 8 MiB scene chunks.
+    /// Keeps cross-scene prefab deduplication and compact APK sizes close to LZMA1 while decoding
+    /// at ~500+ MB/s on arm64 (streaming range reads for >1 MiB scene chunks avoid full-chunk RAM
+    /// spikes, and <=1 MiB asset chunks stay warm inside the 16-chunk / 8 MiB runtime LRU cache).
     pub fn mobile() -> Self {
         Self {
-            asset_chunk_target_bytes: 256 * 1024,
-            scene_chunk_target_bytes: 512 * 1024,
-            asset_codec: ChunkCodec::Lz4,
-            scene_codec: ChunkCodec::Lz4,
-            lz4_hc: true,
+            asset_chunk_target_bytes: 1024 * 1024,
+            scene_chunk_target_bytes: 8 * 1024 * 1024,
+            asset_codec: ChunkCodec::Zstd,
+            scene_codec: ChunkCodec::Zstd,
+            zstd_level: 18,
             ..Self::default()
         }
     }
@@ -136,6 +141,7 @@ impl Default for UdocPackConfig {
             lzma_dict_bytes: 4 * 1024 * 1024,
             lzma_preset: 6,
             deflate_level: 6,
+            zstd_level: 18,
         }
     }
 }
@@ -478,6 +484,55 @@ fn deflate_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Re
     Ok(out)
 }
 
+fn zstd_compress(raw: &[u8], level: i32) -> Result<Vec<u8>> {
+    zstd::bulk::compress(raw, level).context("compressing UDP1 Zstd chunk")
+}
+
+fn zstd_decompress_exact(body: &[u8], expected_len: usize, label: &str) -> Result<Vec<u8>> {
+    let init_cap = expected_len.min(
+        body.len()
+            .saturating_mul(DEFLATE_PREALLOC_MULTIPLIER)
+            .max(DEFLATE_PREALLOC_MIN),
+    );
+    let mut out = Vec::with_capacity(init_cap);
+    let dec = zstd::stream::read::Decoder::new(body)
+        .with_context(|| format!("initializing decoder for {label}"))?;
+    dec.take((expected_len as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .with_context(|| format!("decompressing {label}"))?;
+    if out.len() != expected_len {
+        bail!(
+            "{label} length mismatch (expected {expected_len}, got {})",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+/// Streams `[start .. start + dst.len())` from a compressed Zstd chunk without allocating the full
+/// uncompressed chunk buffer, stopping immediately once `dst` is filled.
+fn zstd_decompress_range(compressed: &[u8], start: usize, dst: &mut [u8]) -> Result<()> {
+    let mut dec = zstd::stream::read::Decoder::new(compressed)
+        .context("initializing decoder for UDP1 Zstd range")?;
+    let mut remaining_skip = start;
+    if remaining_skip > 0 {
+        let mut scratch = [0u8; 64 * 1024];
+        while remaining_skip > 0 {
+            let to_read = remaining_skip.min(scratch.len());
+            let n = dec
+                .read(&mut scratch[..to_read])
+                .context("skipping prefix in UDP1 Zstd range")?;
+            if n == 0 {
+                bail!("unexpected EOF skipping {start} bytes in UDP1 Zstd chunk");
+            }
+            remaining_skip -= n;
+        }
+    }
+    dec.read_exact(dst)
+        .context("reading entry slice in UDP1 Zstd range")?;
+    Ok(())
+}
+
 fn compress_chunk(
     raw: &[u8],
     requested: ChunkCodec,
@@ -493,6 +548,7 @@ fn compress_chunk(
         ChunkCodec::Lzma1 => {
             compress_lzma_with_dict(raw, config.lzma_dict_bytes, config.lzma_preset)?
         }
+        ChunkCodec::Zstd => zstd_compress(raw, config.zstd_level)?,
     };
     if compressed.len() < raw.len() {
         Ok((requested, compressed))
@@ -534,6 +590,7 @@ fn decompress_chunk(
             decompress_lzma_into(compressed, &mut out).context("decompressing UDP1 LZMA1 chunk")?;
             Ok(out)
         }
+        ChunkCodec::Zstd => zstd_decompress_exact(compressed, uncompressed_len, "UDP1 Zstd chunk"),
     }
 }
 
@@ -986,6 +1043,11 @@ impl UdocPackReader {
                 )
                 .context("streaming UDP1 LZMA1 entry slice")?;
                 (dst, end as u64)
+            } else if chunk.codec == ChunkCodec::Zstd {
+                let mut dst = vec![0u8; len];
+                zstd_decompress_range(&compressed, start, &mut dst)
+                    .context("streaming UDP1 Zstd entry slice")?;
+                (dst, end as u64)
             } else {
                 let mut decoded =
                     decompress_chunk(&compressed, chunk.codec, chunk.uncompressed_len as usize)?;
@@ -1091,6 +1153,7 @@ mod tests {
             ChunkCodec::Lz4,
             ChunkCodec::Deflate,
             ChunkCodec::Lzma1,
+            ChunkCodec::Zstd,
         ] {
             let cfg = UdocPackConfig {
                 asset_chunk_target_bytes: 16 * 1024,
@@ -1270,14 +1333,13 @@ mod tests {
     }
 
     #[test]
-    fn mobile_lz4_hc_config_caches_scene_and_asset_chunks_with_zero_uncached_rereads_and_telemetry()
-    {
+    fn mobile_zstd_config_caches_asset_chunks_deduplicates_scenes_and_streams_large_ranges() {
         let cfg = UdocPackConfig::mobile();
-        assert_eq!(cfg.asset_codec, ChunkCodec::Lz4);
-        assert_eq!(cfg.scene_codec, ChunkCodec::Lz4);
-        assert!(cfg.lz4_hc);
-        assert_eq!(cfg.asset_chunk_target_bytes, 256 * 1024);
-        assert_eq!(cfg.scene_chunk_target_bytes, 512 * 1024);
+        assert_eq!(cfg.asset_codec, ChunkCodec::Zstd);
+        assert_eq!(cfg.scene_codec, ChunkCodec::Zstd);
+        assert_eq!(cfg.zstd_level, 18);
+        assert_eq!(cfg.asset_chunk_target_bytes, 1024 * 1024);
+        assert_eq!(cfg.scene_chunk_target_bytes, 8 * 1024 * 1024);
         assert_eq!(DEFAULT_MAX_CACHED_CHUNKS, 16);
         assert_eq!(DEFAULT_MAX_CACHED_BYTES, 8 * 1024 * 1024);
 
@@ -1285,19 +1347,19 @@ mod tests {
         let mut asset_entries = Vec::new();
         let mut scene_entries = Vec::new();
 
-        // Build 6 multi-entry asset chunks (~200 KiB each across 4 entries -> 24 entries)
-        // and 4 multi-entry scene chunks (~400 KiB each across 2 entries -> 8 entries):
-        // 10 total multi-entry chunks, which would thrash a 4-chunk LRU but fit completely
-        // inside the 16-chunk / 8 MiB mobile LRU.
+        // Build 6 multi-entry asset chunks (~600 KiB each across 4 entries -> 24 entries, <= 1 MiB
+        // so every asset chunk enters the 16-chunk / 8 MiB LRU) and 8 repetitive scenes (~200 KiB
+        // each -> ~1.6 MiB total, packed into 1 solid 8 MiB Zstd scene chunk > 1 MiB so range
+        // reads stream directly without pinning multi-MB scene chunks in the LRU).
         for i in 0..24 {
             let path = format!("assets/prefabs/Stage{i:02}.prefab.udoc");
-            let raw = fake_uyb3_doc(i, 900); // ~52 KiB each -> 4 entries per ~210 KiB chunk
+            let raw = fake_uyb3_doc(i, 2600); // ~150 KiB each -> 4-6 entries per <=1 MiB chunk
             builder.add_entry(path.clone(), raw.clone()).unwrap();
             asset_entries.push((path, raw));
         }
         for i in 0..8 {
             let path = format!("scenes/Level{i:02}.unity.udoc");
-            let raw = fake_uyb3_doc(100 + i, 3400); // ~197 KiB each -> 2 entries per ~394 KiB chunk
+            let raw = fake_uyb3_doc(100 + i, 3600); // ~209 KiB each -> ~1.67 MiB solid scene chunk
             builder.add_entry(path.clone(), raw.clone()).unwrap();
             scene_entries.push((path, raw));
         }
@@ -1305,13 +1367,13 @@ mod tests {
         let (archive, stats) = builder.finish_bytes().unwrap();
         assert_eq!(stats.entry_count, 32);
         assert!(
-            stats.chunk_count >= 8 && stats.chunk_count <= 14,
-            "expected ~8-14 mobile chunks (256 KiB assets / 512 KiB scenes), got {}",
+            stats.chunk_count >= 5 && stats.chunk_count <= 9,
+            "expected ~5-9 mobile chunks (1 MiB assets / 8 MiB scenes), got {}",
             stats.chunk_count
         );
         assert!(
-            stats.total_archive_bytes * 4 < stats.total_uncompressed_bytes,
-            "expected compact LZ4-HC compression: {} vs {}",
+            stats.total_archive_bytes * 20 < stats.total_uncompressed_bytes,
+            "expected high solid Zstd compression: {} vs {}",
             stats.total_archive_bytes,
             stats.total_uncompressed_bytes
         );
@@ -1319,51 +1381,66 @@ mod tests {
         let reader = UdocPackReader::from_bytes(archive).unwrap();
         assert_eq!(reader.counters(), UdocPackCounters::default());
 
-        // First pass across all 32 entries: each chunk decompresses once (cache_misses == chunk_count),
-        // subsequent entries in each chunk hit LRU, and 0 uncached range reads occur!
-        for (path, raw) in asset_entries.iter().chain(scene_entries.iter()) {
+        // First pass across all 24 asset entries: every <=1 MiB multi-entry asset chunk enters LRU
+        // with 0 uncached range reads.
+        for (path, raw) in &asset_entries {
             assert_eq!(
                 reader.read_entry(path).unwrap().as_deref(),
                 Some(raw.as_slice())
             );
         }
-        let pass1 = reader.counters();
-        assert_eq!(pass1.reads, 32);
-        assert_eq!(
-            pass1.uncached_range_reads, 0,
-            "all multi-entry 256 KiB asset & 512 KiB scene chunks must enter LRU"
-        );
-        assert_eq!(pass1.cache_misses as usize, stats.chunk_count);
-        assert_eq!(pass1.cache_hits, 32 - pass1.cache_misses);
-        assert_eq!(pass1.bytes_decompressed, stats.total_uncompressed_bytes);
+        let after_assets = reader.counters();
+        assert_eq!(after_assets.reads, 24);
+        assert_eq!(after_assets.uncached_range_reads, 0);
+        assert!(after_assets.cache_misses >= 4);
+        assert_eq!(after_assets.cache_hits, 24 - after_assets.cache_misses);
         assert!(reader.cached_bytes() > 0 && reader.cached_bytes() <= DEFAULT_MAX_CACHED_BYTES);
 
-        // Second pass across all 32 entries across all chunks: 100% cache hits (0 new misses!).
-        for (path, raw) in asset_entries.iter().chain(scene_entries.iter()) {
+        // Second pass across all 24 asset entries: 100% cache hits (0 new misses).
+        for (path, raw) in &asset_entries {
             assert_eq!(
                 reader.read_entry(path).unwrap().as_deref(),
                 Some(raw.as_slice())
             );
         }
-        let pass2 = reader.counters();
-        assert_eq!(pass2.reads, 64);
-        assert_eq!(pass2.cache_misses, pass1.cache_misses);
-        assert_eq!(pass2.cache_hits, pass1.cache_hits + 32);
-        assert_eq!(pass2.uncached_range_reads, 0);
-        assert_eq!(pass2.bytes_decompressed, pass1.bytes_decompressed);
+        let after_assets_2 = reader.counters();
+        assert_eq!(after_assets_2.cache_misses, after_assets.cache_misses);
+        assert_eq!(after_assets_2.cache_hits, after_assets.cache_hits + 24);
 
-        // `trim_cache_to(4, 2 MiB)` keeps a warm 4-chunk cap without clearing hot entries.
-        let freed = reader.trim_cache_to(4, 2 * 1024 * 1024);
+        // Reading first, middle, and last scenes from the >1 MiB solid Zstd scene chunk uses
+        // streaming range reads (uncached_range_reads increments, LRU cached_bytes unchanged) and
+        // stops early for earlier entries (bytes_decompressed for scene 0 < full chunk size).
+        let cached_before_scenes = reader.cached_bytes();
+        let bytes_before_scene0 = reader.counters().bytes_decompressed;
+        assert_eq!(
+            reader.read_entry(&scene_entries[0].0).unwrap().as_deref(),
+            Some(scene_entries[0].1.as_slice())
+        );
+        let bytes_scene0 = reader.counters().bytes_decompressed - bytes_before_scene0;
+        assert_eq!(
+            bytes_scene0 as usize,
+            scene_entries[0].1.len(),
+            "streaming Zstd range read for first scene in solid chunk must stop right after entry 0"
+        );
+        for idx in [3usize, 7usize] {
+            assert_eq!(
+                reader.read_entry(&scene_entries[idx].0).unwrap().as_deref(),
+                Some(scene_entries[idx].1.as_slice())
+            );
+        }
+        assert_eq!(reader.cached_bytes(), cached_before_scenes);
+        assert_eq!(reader.counters().uncached_range_reads, 3);
+
+        // `trim_cache_to(2, 2 MiB)` trims asset LRU cleanly while preserving the hottest chunk.
+        let freed = reader.trim_cache_to(2, 2 * 1024 * 1024);
         assert!(freed > 0);
         assert!(reader.cached_bytes() > 0 && reader.cached_bytes() <= 2 * 1024 * 1024);
-        // Most recently accessed scene entry stays warm after trim.
-        let last_scene = &scene_entries[scene_entries.len() - 1];
+        let last_asset = &asset_entries[asset_entries.len() - 1];
+        let misses_before = reader.counters().cache_misses;
         assert_eq!(
-            reader.read_entry(&last_scene.0).unwrap().as_deref(),
-            Some(last_scene.1.as_slice())
+            reader.read_entry(&last_asset.0).unwrap().as_deref(),
+            Some(last_asset.1.as_slice())
         );
-        let after_trim = reader.counters();
-        assert_eq!(after_trim.cache_misses, pass2.cache_misses);
-        assert_eq!(after_trim.cache_hits, pass2.cache_hits + 1);
+        assert_eq!(reader.counters().cache_misses, misses_before);
     }
 }

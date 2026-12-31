@@ -10519,7 +10519,7 @@ pub fn pack_android_udoc_archive_cached(
 
     let pack_config = unbound_bundle::udocpack::UdocPackConfig::mobile();
     let mut key_hasher = blake3::Hasher::new();
-    key_hasher.update(b"android-udocpack-v2\0");
+    key_hasher.update(b"android-udocpack-v3\0");
     key_hasher.update(&unbound_bundle::udocpack::UDOCPACK_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&UDOC_CACHE_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&unbound_bundle::udoc::UDOC_FORMAT_VERSION.to_le_bytes());
@@ -10534,6 +10534,7 @@ pub fn pack_android_udoc_archive_cached(
     key_hasher.update(&pack_config.lzma_dict_bytes.to_le_bytes());
     key_hasher.update(&pack_config.lzma_preset.to_le_bytes());
     key_hasher.update(&pack_config.deflate_level.to_le_bytes());
+    key_hasher.update(&pack_config.zstd_level.to_le_bytes());
     for (pack_rel, _, h) in &hashed {
         key_hasher.update(pack_rel.as_bytes());
         key_hasher.update(b"\0");
@@ -19497,10 +19498,10 @@ LightingDataAsset:\n\
             assert!(
                 matches!(
                     codec,
-                    unbound_bundle::udocpack::ChunkCodec::Lz4
+                    unbound_bundle::udocpack::ChunkCodec::Zstd
                         | unbound_bundle::udocpack::ChunkCodec::Raw
                 ),
-                "mobile docs.udocpack chunk {chunk_idx} must use LZ4 (or Raw for tiny chunks), got {codec:?}"
+                "mobile docs.udocpack chunk {chunk_idx} must use Zstd (or Raw for tiny chunks), got {codec:?}"
             );
         }
         let scene_bytes = pack_reader

@@ -34,6 +34,7 @@ sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 texture2ddecoder = "0.1"
 ttf-parser = "0.25"
+zstd = { version = "0.13", default-features = false }
 unbound-compat = { path = "crates/unbound-compat" }
 unbound-graphics = { path = "crates/unbound-graphics" }
 unbound-yaml = { path = "crates/unbound-yaml" }
@@ -103,6 +104,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.player-release.package.lz4_flex]
+opt-level = 3
+
+[profile.player-release.package.zstd]
+opt-level = 3
+
+[profile.player-release.package.zstd-safe]
+opt-level = 3
+
+[profile.player-release.package.zstd-sys]
 opt-level = 3
 
 [profile.player-release.package.unbound-runtime]
@@ -207,6 +217,15 @@ opt-level = 3
 [profile.android-release.package.lz4_flex]
 opt-level = 3
 
+[profile.android-release.package.zstd]
+opt-level = 3
+
+[profile.android-release.package.zstd-safe]
+opt-level = 3
+
+[profile.android-release.package.zstd-sys]
+opt-level = 3
+
 [profile.android-release.package.wgpu]
 opt-level = 3
 
@@ -263,6 +282,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.ios-release.package.lz4_flex]
+opt-level = 3
+
+[profile.ios-release.package.zstd]
+opt-level = 3
+
+[profile.ios-release.package.zstd-safe]
+opt-level = 3
+
+[profile.ios-release.package.zstd-sys]
 opt-level = 3
 
 [profile.ios-release.package.fdeflate]

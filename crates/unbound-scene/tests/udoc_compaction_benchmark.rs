@@ -628,3 +628,131 @@ fn udoc_compaction_benchmark_50_scenes_and_2000_assets() {
         "expected >=65% compressed archive reduction vs UYB2 per-file ZIP, got {default_comp_pct:.1}%"
     );
 }
+
+#[test]
+fn mobile_zstd_udocpack_strips_replay_layers_and_beats_lz4_ratio() {
+    // Regression guard:
+    // 1. Standalone stripping removes `m_UnboundModificationLayers.base` and `.replay` while
+    //    preserving `.fields` (and drops the whole key when only `base`/`replay` existed).
+    // 2. `UdocPackConfig::mobile()` uses ZSTD with multi-scene chunking so repeated prefabs across
+    //    scenes compress substantially tighter than small-chunk LZ4-HC while round-tripping
+    //    losslessly.
+    let mut entries: Vec<(String, Vec<u8>, Vec<Document>)> = Vec::with_capacity(20);
+    for scene_idx in 0..20usize {
+        let mut docs = build_synthetic_scene(scene_idx);
+        let mut seen_mb = 0usize;
+        for doc in &mut docs {
+            if doc.class_id != 114 {
+                continue;
+            }
+            if let Value::Map(ref mut m) = doc.body {
+                let layers = if seen_mb % 2 == 0 {
+                    // Only editor replay/base data -> entire m_UnboundModificationLayers must be dropped.
+                    map(vec![
+                        ("base", map(vec![("health", s("50"))])),
+                        (
+                            "replay",
+                            Value::Seq(vec![map(vec![
+                                ("propertyPath", s("health")),
+                                ("value", s("100")),
+                            ])]),
+                        ),
+                    ])
+                } else {
+                    // Replay/base plus fields -> base & replay dropped, fields preserved.
+                    map(vec![
+                        ("base", map(vec![("health", s("50"))])),
+                        (
+                            "replay",
+                            Value::Seq(vec![map(vec![
+                                ("propertyPath", s("speed")),
+                                ("value", s("3.5")),
+                            ])]),
+                        ),
+                        ("fields", map(vec![("health", s("1"))])),
+                    ])
+                };
+                m.0.push(("m_UnboundModificationLayers".into(), layers));
+                seen_mb += 1;
+            }
+        }
+
+        strip_standalone_editor_fields(&mut docs);
+
+        // Assert stripping invariant on every MonoBehaviour in the scene.
+        let mut checked_mb = 0usize;
+        for doc in &docs {
+            if doc.class_id != 114 {
+                continue;
+            }
+            let layers = doc.body.get("m_UnboundModificationLayers");
+            if checked_mb % 2 == 0 {
+                assert!(
+                    layers.is_none(),
+                    "empty m_UnboundModificationLayers after base/replay strip must be removed"
+                );
+            } else {
+                let layers = layers.expect("m_UnboundModificationLayers.fields must be preserved");
+                assert!(layers.get("base").is_none(), "base layer must be stripped");
+                assert!(
+                    layers.get("replay").is_none(),
+                    "replay layer must be stripped"
+                );
+                assert_eq!(
+                    layers
+                        .get("fields")
+                        .and_then(|f| f.get("health"))
+                        .and_then(Value::as_str),
+                    Some("1")
+                );
+            }
+            checked_mb += 1;
+        }
+        assert!(checked_mb >= 10);
+
+        let encoded = encode_documents(&docs);
+        entries.push((
+            format!("scenes/Level_{scene_idx:02}.unity.udoc"),
+            encoded,
+            docs,
+        ));
+    }
+
+    let mobile_cfg = UdocPackConfig::mobile();
+    assert_eq!(mobile_cfg.asset_codec, ChunkCodec::Zstd);
+    assert_eq!(mobile_cfg.scene_codec, ChunkCodec::Zstd);
+    let mut mobile_builder = UdocPackBuilder::new(mobile_cfg);
+    for (p, bytes, _) in &entries {
+        mobile_builder.add_entry(p.clone(), bytes.clone()).unwrap();
+    }
+    let (mobile_archive, mobile_stats) = mobile_builder.finish_bytes().unwrap();
+
+    // Control: small-chunk LZ4-HC (the regressed mobile config).
+    let lz4_cfg = UdocPackConfig {
+        asset_chunk_target_bytes: 256 * 1024,
+        scene_chunk_target_bytes: 512 * 1024,
+        asset_codec: ChunkCodec::Lz4,
+        scene_codec: ChunkCodec::Lz4,
+        ..Default::default()
+    };
+    let mut lz4_builder = UdocPackBuilder::new(lz4_cfg);
+    for (p, bytes, _) in &entries {
+        lz4_builder.add_entry(p.clone(), bytes.clone()).unwrap();
+    }
+    let (lz4_archive, _) = lz4_builder.finish_bytes().unwrap();
+
+    assert!(
+        mobile_archive.len() * 2 < lz4_archive.len(),
+        "mobile ZSTD udocpack ({} B, {} chunks) must be <50% of small-chunk LZ4 ({} B)",
+        mobile_archive.len(),
+        mobile_stats.chunk_count,
+        lz4_archive.len(),
+    );
+
+    let reader = UdocPackReader::from_bytes(mobile_archive).unwrap();
+    for (p, raw, expected_docs) in &entries {
+        let got = reader.read_entry(p).unwrap().unwrap();
+        assert_eq!(&got, raw);
+        assert_eq!(&decode_documents(&got).unwrap(), expected_docs);
+    }
+}
