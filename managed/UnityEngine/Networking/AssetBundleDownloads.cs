@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using System.Threading;
 using Unbound.Runtime;
 
 namespace UnityEngine.Networking
@@ -38,6 +39,8 @@ namespace UnityEngine.Networking
     /// </summary>
     public sealed partial class DownloadHandlerAssetBundle : DownloadHandler
     {
+        const long MaxPreallocBytes = 64L * 1024 * 1024;
+        readonly object m_StreamLock = new object();
         readonly MemoryStream m_Stream = new MemoryStream();
         readonly string m_Url;
         readonly uint m_Crc;
@@ -56,6 +59,15 @@ namespace UnityEngine.Networking
         bool m_Made;
         AssetBundle m_AssetBundle;
         double m_StageOpenDurMs;
+        string m_PreparedCacheDir;
+        bool m_PreparedCompressionEnabled;
+        bool m_PreparedFromLocalFile;
+        string m_PreparedLocalPath;
+        string m_PreparedFormPath;
+        long m_PreparedFormRequired;
+        bool m_PreparedFormRewritten;
+        string m_PreparedFormWarning;
+        string m_OpenLogMessage;
 
         public DownloadHandlerAssetBundle(string url, uint crc)
         {
@@ -102,17 +114,40 @@ namespace UnityEngine.Networking
             }
         }
 
+        internal override bool AcceptsOffMainThread => true;
+
+        internal override void BeginOffMainThread(string contentType, long contentLength)
+        {
+            base.BeginOffMainThread(contentType, contentLength);
+            if (contentLength > 0 && contentLength <= MaxPreallocBytes)
+            {
+                lock (m_StreamLock)
+                {
+                    if (!m_Disposed && m_Stream.Capacity < contentLength)
+                        m_Stream.Capacity = (int)contentLength;
+                }
+            }
+        }
+
         internal override bool Accept(byte[] data, int length)
         {
-            m_Stream.Write(data, 0, length);
-            return true;
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return false;
+                m_Stream.Write(data, 0, length);
+                return true;
+            }
         }
 
         internal override bool StartRequest()
         {
             if (!m_Cached) return false;
             var (store, version) = BundleCaches.Find(m_Url, m_Name, m_Hash);
-            if (version == null) return false;
+            if (version == null)
+            {
+                SnapshotCacheTarget();
+                return false;
+            }
             string escapedPath = JsonEncodedText.Encode(version.DataPath).ToString();
             var opened = OpenNative($"{{\"path\":\"{escapedPath}\",\"crc\":{m_Crc},\"reportCrc\":true}}", out var mismatch);
             if (opened == null || mismatch)
@@ -124,6 +159,7 @@ namespace UnityEngine.Networking
                 m_Redownload = mismatch;
                 m_Failure = null;
                 m_Error = "";
+                SnapshotCacheTarget();
                 return false;
             }
             store.Touch(version);
@@ -132,16 +168,206 @@ namespace UnityEngine.Networking
             return true;
         }
 
+        void SnapshotCacheTarget()
+        {
+            var current = BundleCaches.Current;
+            m_PreparedCacheDir = current?.Path;
+            m_PreparedCompressionEnabled = BundleCaches.CompressionEnabled;
+        }
+
+        /// <summary>Opens a local <c>file://</c> AssetBundle directly by path on the worker thread
+        /// without reading the file into a managed <see cref="MemoryStream"/> or pinning archive
+        /// bytes in native RAM. For cached requests, also prepares the cache form off the main
+        /// thread so main-thread completion only reserves space and moves the file.</summary>
+        internal void PrepareLocalFile(string localPath, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return;
+                m_PreparedFromLocalFile = true;
+                m_PreparedLocalPath = localPath;
+            }
+            string requestJson = $"{{\"path\":\"{JsonEncodedText.Encode(localPath)}\",\"crc\":{m_Crc},\"reportCrc\":true}}";
+            var opened = OpenNative(requestJson, out _, offMainThread: true);
+            if (opened == null) return;
+
+            string formPath = null;
+            long formRequired = 0;
+            bool formRewritten = false;
+            string formWarning = null;
+            if (m_Cached && !string.IsNullOrEmpty(m_PreparedCacheDir))
+            {
+                var cacheDir = m_PreparedCacheDir;
+                var candidate = Path.Combine(cacheDir, BundleCaches.DownloadPrefix + Guid.NewGuid().ToString("N") + BundleCaches.FormSuffix);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    Directory.CreateDirectory(cacheDir);
+                    string cacheReq = $"{{\"source\":\"{JsonEncodedText.Encode(localPath)}\",\"dest\":\"{JsonEncodedText.Encode(candidate)}\",\"compress\":{(m_PreparedCompressionEnabled ? "true" : "false")}}}";
+                    var answer = JsonDocument.Parse(Native.Call("bundle-cache-form", cacheReq)).RootElement;
+                    formRewritten = answer.TryGetProperty("rewritten", out var rw) && rw.ValueKind == JsonValueKind.True;
+                    formRequired = answer.GetProperty("required").GetInt64();
+                    formPath = candidate;
+                }
+                catch (OperationCanceledException)
+                {
+                    BundleCaches.TryDelete(candidate);
+                    CloseNativeHandle(opened.Value);
+                    throw;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException)
+                {
+                    BundleCaches.TryDelete(candidate);
+                    formWarning = $"Unbound: the AssetBundle '{m_Url}' could not be kept in the cache '{cacheDir}': {e.Message}";
+                }
+            }
+
+            bool disposedAfterOpen = false;
+            lock (m_StreamLock)
+            {
+                if (m_Disposed || token.IsCancellationRequested)
+                {
+                    disposedAfterOpen = true;
+                }
+                else
+                {
+                    m_Opened = opened;
+                    m_PreparedFormPath = formPath;
+                    m_PreparedFormRequired = formRequired;
+                    m_PreparedFormRewritten = formRewritten;
+                    m_PreparedFormWarning = formWarning;
+                }
+            }
+            if (disposedAfterOpen)
+            {
+                if (formPath != null) BundleCaches.TryDelete(formPath);
+                CloseNativeHandle(opened.Value);
+                token.ThrowIfCancellationRequested();
+                throw new UnityWebRequest.DownloadRejectedException();
+            }
+        }
+
+        static void CloseNativeHandle(JsonElement opened)
+        {
+            try { Native.Call("bundle-close", $"{{\"id\":{opened.GetProperty("id").GetUInt64()}}}"); }
+            catch (Exception) { }
+        }
+
         internal override void End(bool received)
         {
             m_DownloadComplete = true;
-            if (received && m_Opened == null) Receive();
+            if (m_OpenLogMessage != null)
+            {
+                if (received) ConsoleLog.Append(m_OpenLogMessage);
+                m_OpenLogMessage = null;
+            }
+            if (!received)
+            {
+                ReleasePreparedResources();
+            }
+            else if (m_PreparedFromLocalFile)
+            {
+                FinalizeLocalFileCache();
+            }
+            else if (m_Opened == null)
+            {
+                Receive();
+            }
             if (received && m_Failure == null && m_AutoLoad && Make() is { } error)
             {
                 m_Error = error;
                 m_Failure = UnityWebRequest.Result.DataProcessingError;
             }
             base.End(received);
+        }
+
+        void ReleasePreparedResources()
+        {
+            JsonElement? opened;
+            string formPath;
+            lock (m_StreamLock)
+            {
+                opened = m_Opened;
+                m_Opened = null;
+                formPath = m_PreparedFormPath;
+                m_PreparedFormPath = null;
+            }
+            if (formPath != null) BundleCaches.TryDelete(formPath);
+            if (opened is { } handle) CloseNativeHandle(handle);
+        }
+
+        void FinalizeLocalFileCache()
+        {
+            if (m_Opened is not { } opened || !m_Cached)
+            {
+                string unusedForm;
+                lock (m_StreamLock)
+                {
+                    unusedForm = m_PreparedFormPath;
+                    m_PreparedFormPath = null;
+                }
+                if (unusedForm != null) BundleCaches.TryDelete(unusedForm);
+                return;
+            }
+            string formPath;
+            long required;
+            bool rewritten;
+            string warning;
+            string localPath;
+            lock (m_StreamLock)
+            {
+                formPath = m_PreparedFormPath;
+                m_PreparedFormPath = null;
+                required = m_PreparedFormRequired;
+                rewritten = m_PreparedFormRewritten;
+                warning = m_PreparedFormWarning;
+                m_PreparedFormWarning = null;
+                localPath = m_PreparedLocalPath;
+            }
+            var store = BundleCaches.Current;
+            bool sameTarget = string.Equals(store.Path, m_PreparedCacheDir, StringComparison.Ordinal)
+                && BundleCaches.CompressionEnabled == m_PreparedCompressionEnabled;
+            if (sameTarget && warning != null)
+            {
+                Debug.LogWarning(warning);
+                if (formPath != null) BundleCaches.TryDelete(formPath);
+                return;
+            }
+            if (sameTarget && formPath != null)
+            {
+                try
+                {
+                    var name = BundleCaches.NameOf(m_Url, m_Name);
+                    if (!store.Reserve(required))
+                    {
+                        ConsoleLog.Append($"Not enough space in cache to write file '{Path.Combine(store.Path, name, m_Hash.ToString())}'.");
+                    }
+                    else
+                    {
+                        m_Version = store.Keep(name, m_Hash, formPath);
+                    }
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException)
+                {
+                    Debug.LogWarning($"Unbound: the AssetBundle '{m_Url}' could not be kept in the cache '{store.Path}': {e.Message}");
+                }
+                finally
+                {
+                    BundleCaches.TryDelete(formPath);
+                }
+            }
+            else
+            {
+                if (formPath != null) BundleCaches.TryDelete(formPath);
+                if (!string.IsNullOrEmpty(localPath))
+                    m_Version = Keep(localPath, out rewritten);
+            }
+            if (rewritten && m_Version != null && TryReopenCached(m_Version.DataPath) is { } cached)
+            {
+                m_Opened = cached;
+                CloseNativeHandle(opened);
+            }
         }
 
         /// <summary>Checks and opens the download and, for a cached request, keeps it.</summary>
@@ -231,7 +457,7 @@ namespace UnityEngine.Networking
 
         /// <summary>Opens an archive natively; null, with the handler's error and failure set,
         /// when it does not.</summary>
-        JsonElement? OpenNative(string requestJson, out bool crcMismatch)
+        JsonElement? OpenNative(string requestJson, out bool crcMismatch, bool offMainThread = false)
         {
             crcMismatch = false;
             long stageStart = StageProfile.BeginTimestamp();
@@ -243,7 +469,9 @@ namespace UnityEngine.Networking
             catch (Exception e)
             {
                 // The reason goes to the log file only: the Editor logs nothing here.
-                ConsoleLog.Append($"Unbound: the AssetBundle '{m_Url}' does not open: {e.Message}");
+                string logMsg = $"Unbound: the AssetBundle '{m_Url}' does not open: {e.Message}";
+                if (offMainThread) m_OpenLogMessage = logMsg;
+                else ConsoleLog.Append(logMsg);
                 m_Error = $"Failed to decompress data for the AssetBundle '{m_Url}'.";
                 m_Failure = UnityWebRequest.Result.DataProcessingError;
                 return null;
@@ -284,9 +512,14 @@ namespace UnityEngine.Networking
             rewritten = false;
             var store = BundleCaches.Current;
             var name = BundleCaches.NameOf(m_Url, m_Name);
-            var form = download + BundleCaches.FormSuffix;
+            string form = null;
             try
             {
+                // Stage the cache form inside `store.Path` (never next to `download`, which may be
+                // a read-only project or StreamingAssets path) so keeping it is an atomic rename on
+                // the cache volume and never writes into the source directory.
+                Directory.CreateDirectory(store.Path);
+                form = Path.Combine(store.Path, BundleCaches.DownloadPrefix + Guid.NewGuid().ToString("N") + BundleCaches.FormSuffix);
                 string cacheReq = $"{{\"source\":\"{JsonEncodedText.Encode(download)}\",\"dest\":\"{JsonEncodedText.Encode(form)}\",\"compress\":{(BundleCaches.CompressionEnabled ? "true" : "false")}}}";
                 var answer = JsonDocument.Parse(Native.Call("bundle-cache-form", cacheReq)).RootElement;
                 rewritten = answer.TryGetProperty("rewritten", out var rw) && rw.ValueKind == JsonValueKind.True;
@@ -305,7 +538,7 @@ namespace UnityEngine.Networking
             }
             finally
             {
-                BundleCaches.TryDelete(form);
+                if (form != null) BundleCaches.TryDelete(form);
             }
         }
 
@@ -335,20 +568,25 @@ namespace UnityEngine.Networking
 
         public override void Dispose()
         {
-            base.Dispose();
-            if (m_Stream.CanWrite)
+            JsonElement? opened;
+            string formPath;
+            lock (m_StreamLock)
             {
-                m_Stream.SetLength(0);
-                m_Stream.Capacity = 0;
-            }
-            m_Stream.Dispose();
-            // An archive opened for a bundle nobody asked for is closed.
-            if (m_Opened is { } opened)
-            {
+                base.Dispose();
+                if (m_Stream.CanWrite)
+                {
+                    m_Stream.SetLength(0);
+                    m_Stream.Capacity = 0;
+                }
+                m_Stream.Dispose();
+                opened = m_Opened;
                 m_Opened = null;
-                try { Native.Call("bundle-close", $"{{\"id\":{opened.GetProperty("id").GetUInt64()}}}"); }
-                catch (Exception) { }
+                formPath = m_PreparedFormPath;
+                m_PreparedFormPath = null;
             }
+            if (formPath != null) BundleCaches.TryDelete(formPath);
+            // An archive opened for a bundle nobody asked for is closed.
+            if (opened is { } handle) CloseNativeHandle(handle);
         }
 
         public static AssetBundle GetContent(UnityWebRequest www) => GetCheckedDownloader<DownloadHandlerAssetBundle>(www).assetBundle;

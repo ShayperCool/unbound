@@ -57,7 +57,7 @@ namespace UnityEngine.Networking
         bool m_UseHttpContinue = true;
         bool m_SuppressErrorsToConsole;
         bool m_Sent;
-        bool m_Disposed;
+        volatile bool m_Disposed;
         volatile bool m_Done;
         long m_ResponseCode;
         /// <summary>The response's status line ("HTTP/1.1 200 OK").</summary>
@@ -438,10 +438,11 @@ namespace UnityEngine.Networking
                 var target = new Uri(m_Url, UriKind.Absolute);
                 if (target.IsFile)
                 {
+                    string localPath;
                     System.IO.FileStream file;
                     try
                     {
-                        var localPath = ResolveLocalFilePath(target, m_Url);
+                        localPath = ResolveLocalFilePath(target, m_Url);
                         if (ProjectInfo.IsAndroidPlayer
                             && !System.IO.File.Exists(localPath)
                             && !string.IsNullOrEmpty(ProjectInfo.UnboundDirectoryPath)
@@ -466,6 +467,23 @@ namespace UnityEngine.Networking
                         m_ResponseCode = 404;
                         m_StatusLine = "HTTP/1.1 404 Not Found";
                         Finish(Result.ProtocolError, m_StatusLine);
+                        return;
+                    }
+                    if (m_DownloadHandler is DownloadHandlerAssetBundle bundleHandler && m_Method == kHttpVerbGET)
+                    {
+                        long fileLength;
+                        using (file)
+                        {
+                            fileLength = file.Length;
+                        }
+                        m_ResponseCode = Compat.LocalFileRequestStatusMeasured ? 200 : 0;
+                        m_ResponseHeaders = new Dictionary<string, string>();
+                        Interlocked.Exchange(ref m_ContentLength, fileLength);
+                        Interlocked.Exchange(ref m_DownloadedBytes, fileLength);
+                        if (m_Disposed) throw new OperationCanceledException(token);
+                        if (bundleHandler.m_Disposed) throw new DownloadRejectedException();
+                        bundleHandler.PrepareLocalFile(localPath, token);
+                        Finish(Result.Success, null);
                         return;
                     }
                     using (file)
@@ -569,7 +587,7 @@ namespace UnityEngine.Networking
             }
         }
 
-        sealed class DownloadRejectedException : Exception { }
+        internal sealed class DownloadRejectedException : Exception { }
 
         void EnqueueMainThread(Action action)
         {
@@ -605,6 +623,34 @@ namespace UnityEngine.Networking
         async Task ReceiveAsync(System.IO.Stream stream, string contentType, long length, CancellationToken token, bool readBody = true)
         {
             Interlocked.Exchange(ref m_ContentLength, length);
+            var handler = m_DownloadHandler;
+            if (handler == null || handler.AcceptsOffMainThread)
+            {
+                if (m_Disposed) throw new OperationCanceledException(token);
+                if (handler?.m_Disposed == true) throw new DownloadRejectedException();
+                handler?.BeginOffMainThread(contentType, length);
+                if (!readBody) return;
+                var fastChunk = new byte[handler?.ReceiveBufferSize ?? 64 * 1024];
+                int fastRead;
+                while ((fastRead = await stream.ReadAsync(fastChunk, 0, fastChunk.Length, token).ConfigureAwait(false)) > 0)
+                {
+                    if (m_Disposed) throw new OperationCanceledException(token);
+                    if (handler?.m_Disposed == true) throw new DownloadRejectedException();
+                    Interlocked.Add(ref m_DownloadedBytes, fastRead);
+                    if (handler != null)
+                    {
+                        bool accepted;
+                        try { accepted = handler.Accept(fastChunk, fastRead); }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e);
+                            throw new DownloadRejectedException();
+                        }
+                        if (!accepted) throw new DownloadRejectedException();
+                    }
+                }
+                return;
+            }
             await OnMainThreadAsync(() =>
             {
                 if (m_Disposed) throw new OperationCanceledException(token);

@@ -44,6 +44,8 @@ namespace UnityEngine.Networking
     /// <summary>Keeps the body and decodes it into a texture (PNG, JPG, ...) on first access.</summary>
     public sealed partial class DownloadHandlerTexture : DownloadHandler
     {
+        const long MaxPreallocBytes = 64L * 1024 * 1024;
+        readonly object m_StreamLock = new object();
         readonly System.IO.MemoryStream m_Stream = new System.IO.MemoryStream();
         readonly DownloadedTextureParams m_Params;
         Texture2D m_Texture;
@@ -62,13 +64,38 @@ namespace UnityEngine.Networking
             m_Params = parameters;
         }
 
-        internal override bool Accept(byte[] data, int length)
+        internal override bool AcceptsOffMainThread => true;
+
+        internal override void BeginOffMainThread(string contentType, long contentLength)
         {
-            m_Stream.Write(data, 0, length);
-            return true;
+            base.BeginOffMainThread(contentType, contentLength);
+            if (contentLength > 0 && contentLength <= MaxPreallocBytes)
+            {
+                lock (m_StreamLock)
+                {
+                    if (!m_Disposed && m_Stream.Capacity < contentLength)
+                        m_Stream.Capacity = (int)contentLength;
+                }
+            }
         }
 
-        internal override byte[] Bytes() => m_Stream.Length == 0 ? null : m_Stream.ToArray();
+        internal override bool Accept(byte[] data, int length)
+        {
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return false;
+                m_Stream.Write(data, 0, length);
+                return true;
+            }
+        }
+
+        internal override byte[] Bytes()
+        {
+            lock (m_StreamLock)
+            {
+                return m_Disposed || m_Stream.Length == 0 ? null : m_Stream.ToArray();
+            }
+        }
 
         protected override Unity.Collections.NativeArray<byte> GetNativeData() => base.GetNativeData();
 
@@ -112,8 +139,11 @@ namespace UnityEngine.Networking
 
         public override void Dispose()
         {
-            base.Dispose();
-            m_Stream.Dispose();
+            lock (m_StreamLock)
+            {
+                base.Dispose();
+                m_Stream.Dispose();
+            }
         }
 
         public static Texture2D GetContent(UnityWebRequest www) => GetCheckedDownloader<DownloadHandlerTexture>(www).texture;

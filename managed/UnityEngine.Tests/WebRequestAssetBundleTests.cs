@@ -192,7 +192,8 @@ namespace UnityEngine.Tests
                 Assert.False(handler.autoLoadAssetBundle);
                 Assert.True(handler.isDownloadComplete);
                 var open = JsonDocument.Parse(Assert.Single(Calls("bundle-open"))).RootElement;
-                Assert.Equal(Convert.ToBase64String(bundleBytes), open.GetProperty("data").GetString());
+                Assert.False(open.TryGetProperty("data", out _), "local file:// AssetBundle should open by path without buffering base64 data");
+                Assert.Equal(new Uri(url).LocalPath, open.GetProperty("path").GetString());
                 Assert.Equal(Good, open.GetProperty("crc").GetUInt32());
                 Assert.Equal(0, AssetBundle.GetAllLoadedAssetBundles_Native().Count(b => b.m_NativeId > 9500));
                 var bundle = handler.assetBundle;
@@ -479,6 +480,159 @@ namespace UnityEngine.Tests
             // A second Dispose() (standard IDisposable contract, e.g. user + UnityWebRequest.Dispose)
             // must not throw ObjectDisposedException when shrinking m_Stream.
             handler.Dispose();
+        }
+
+        [Fact]
+        public void LargeLocalFileRequestCompletesWithoutPerChunkMainThreadStalls()
+        {
+            // A 2 MB local file spans 32 x 64 KB chunks. Built-in handlers must read off the main
+            // thread so a single WaitForCompletion-style poll or single frame completes without
+            // bouncing 32 frames through MainThreadContext.
+            var payload = new byte[2 * 1024 * 1024];
+            Array.Copy(Signature, payload, Signature.Length);
+            payload[^1] = 9;
+            var url = Write("large_local.bundle", payload);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using (var req = UnityWebRequestAssetBundle.GetAssetBundle(url, Good))
+            {
+                var op = req.SendWebRequest();
+                while (!op.isDone && sw.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(1);
+                Assert.True(op.isDone, "local AssetBundle UWR should complete promptly under WaitForCompletion polling");
+                Assert.Equal(UnityWebRequest.Result.Success, req.result);
+                Assert.Equal((ulong)payload.Length, req.downloadedBytes);
+                var open = JsonDocument.Parse(Assert.Single(Calls("bundle-open"))).RootElement;
+                Assert.Equal(new Uri(url).LocalPath, open.GetProperty("path").GetString());
+                var bundle = DownloadHandlerAssetBundle.GetContent(req);
+                Assert.NotNull(bundle);
+                bundle.Unload(false);
+            }
+
+            // Built-in DownloadHandlerBuffer must also transfer multi-chunk files without main-thread
+            // per-chunk hops, completing while the main thread stays blocked in a tight poll loop.
+            sw.Restart();
+            using (var req = UnityWebRequest.Get(url))
+            {
+                var op = req.SendWebRequest();
+                while (!op.isDone && sw.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(1);
+                Assert.True(op.isDone, "DownloadHandlerBuffer should transfer chunks off the main thread");
+                Assert.Equal(UnityWebRequest.Result.Success, req.result);
+                Assert.Equal((ulong)payload.Length, req.downloadedBytes);
+                Assert.Equal(payload.Length, req.downloadHandler.data.Length);
+            }
+
+            // Local cached AssetBundle uses the source path directly for bundle-cache-form
+            // without creating a duplicate temporary download copy of the file.
+            var cache = FreshCache("direct_local_cache");
+            var hash = Hash128.Parse("11223344556677889900aabbccddeeff");
+            sw.Restart();
+            using (var req = UnityWebRequestAssetBundle.GetAssetBundle(url, hash, Good))
+            {
+                var op = req.SendWebRequest();
+                while (!op.isDone && sw.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(1);
+                Assert.True(op.isDone);
+                Assert.Equal(UnityWebRequest.Result.Success, req.result);
+                var cacheForm = JsonDocument.Parse(Assert.Single(Calls("bundle-cache-form"))).RootElement;
+                Assert.Equal(new Uri(url).LocalPath, cacheForm.GetProperty("source").GetString());
+                var bundle = DownloadHandlerAssetBundle.GetContent(req);
+                Assert.NotNull(bundle);
+                bundle.Unload(false);
+            }
+            Assert.True(Caching.IsVersionCached(url, hash));
+            Assert.Empty(TakeLogs());
+        }
+
+        [Fact]
+        public void ScriptedDownloadHandlerStillDeliversChunksOnMainThread()
+        {
+            var payload = new byte[192 * 1024];
+            for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i & 0xFF);
+            var url = Write("scripted.bin", payload);
+            int mainThreadId = Environment.CurrentManagedThreadId;
+            bool allOnMain = true;
+            int chunks = 0;
+            int total = 0;
+            var handler = new MainThreadCheckingHandler(onChunk: len =>
+            {
+                chunks++;
+                total += len;
+                if (Environment.CurrentManagedThreadId != mainThreadId) allOnMain = false;
+            });
+            using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbGET, handler, null);
+            Send(req);
+            Assert.Equal(UnityWebRequest.Result.Success, req.result);
+            Assert.True(allOnMain, "DownloadHandlerScript.ReceiveData must always run on the main thread");
+            Assert.True(chunks >= 3);
+            Assert.Equal(payload.Length, total);
+        }
+
+        [Fact]
+        public void CachedLocalFileFallbackNeverWritesFormIntoSourceDirectory()
+        {
+            var cacheA = FreshCache("cache_before_switch");
+            var cacheBPath = Path.Combine(directory, "cache_after_switch");
+            Directory.CreateDirectory(cacheBPath);
+            var cacheB = Caching.AddCache(cacheBPath);
+
+            var roDir = Path.Combine(directory, "readonly_src");
+            Directory.CreateDirectory(roDir);
+            var bundlePath = Path.Combine(roDir, "ro_fallback.bundle");
+            File.WriteAllBytes(bundlePath, bundleBytes);
+            var url = new Uri(bundlePath).AbsoluteUri;
+            var hash = Hash128.Parse("aabbccddeeff00112233445566778899");
+
+            // Make the source directory read-only so any write of `<localPath>.form` next to the
+            // source file fails loudly.
+            UnixFileMode origMode = default;
+            bool changedMode = !OperatingSystem.IsWindows();
+            if (changedMode)
+            {
+                origMode = File.GetUnixFileMode(roDir);
+                File.SetUnixFileMode(roDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            }
+            try
+            {
+                Caching.currentCacheForWriting = cacheA;
+                using var req = UnityWebRequestAssetBundle.GetAssetBundle(url, hash, Good);
+                var op = req.SendWebRequest();
+                // Switch the target cache mid-request so FinalizeLocalFileCache takes the
+                // `sameTarget == false` -> `Keep(localPath)` fallback path.
+                Caching.currentCacheForWriting = cacheB;
+                WebRequestTestLoop.Until(() => op.isDone);
+
+                Assert.Equal(UnityWebRequest.Result.Success, req.result);
+                var bundle = DownloadHandlerAssetBundle.GetContent(req);
+                Assert.NotNull(bundle);
+                bundle.Unload(false);
+
+                // Every bundle-cache-form dest must live inside a cache directory, never in roDir.
+                foreach (var call in Calls("bundle-cache-form"))
+                {
+                    var dest = JsonDocument.Parse(call).RootElement.GetProperty("dest").GetString();
+                    Assert.False(dest.StartsWith(roDir, StringComparison.Ordinal),
+                        $"bundle-cache-form wrote temp form into source directory: {dest}");
+                }
+                Assert.Equal(new[] { bundlePath }, Directory.GetFiles(roDir));
+                Assert.True(Caching.IsVersionCached(url, hash));
+            }
+            finally
+            {
+                if (changedMode) File.SetUnixFileMode(roDir, origMode);
+            }
+        }
+
+        sealed class MainThreadCheckingHandler : DownloadHandlerScript
+        {
+            readonly Action<int> m_OnChunk;
+            internal MainThreadCheckingHandler(Action<int> onChunk) => m_OnChunk = onChunk;
+            protected override bool ReceiveData(byte[] data, int dataLength)
+            {
+                m_OnChunk(dataLength);
+                return true;
+            }
         }
     }
 }

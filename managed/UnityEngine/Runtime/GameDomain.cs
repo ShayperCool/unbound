@@ -445,6 +445,7 @@ namespace Unbound.Runtime
         static string s_LastFacadeDir;
         static Dictionary<string, int> s_ExecutionOrders;
         static bool s_DefaultResolvingHooked;
+        static volatile Dictionary<string, Type> s_TypesByName;
         static readonly List<Assembly> s_Assemblies = new List<Assembly>();
         static readonly Dictionary<string, Type> s_ScriptsByGuid = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string Guid, long FileId), Type> s_PluginScripts = new Dictionary<(string, long), Type>();
@@ -997,6 +998,7 @@ namespace Unbound.Runtime
                 AssemblyLoadContext.Default.Resolving += ResolveFromDefault;
             }
             s_Assemblies.Clear();
+            s_TypesByName = null;
             s_Descriptions = assemblies;
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
@@ -1042,6 +1044,7 @@ namespace Unbound.Runtime
                 if (s_Context.Binds(a))
                 {
                     s_Assemblies.Add(assembly);
+                    s_TypesByName = null;
                     s_SourcePaths[assembly] = a.SourcePath ?? a.Dll;
                     if (currentResolved.TryGetValue(a, out var res) && !string.IsNullOrEmpty(res.ContentHash))
                     {
@@ -1408,6 +1411,7 @@ namespace Unbound.Runtime
                 s_AssemblyContentHashes.Remove(asm);
             }
             s_Assemblies.Clear();
+            s_TypesByName = null;
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
             s_PluginScripts.Clear();
@@ -1874,7 +1878,10 @@ namespace Unbound.Runtime
         internal static void RegisterStandaloneAssembly(Assembly assembly)
         {
             if (assembly != null && !s_Assemblies.Contains(assembly))
+            {
                 s_Assemblies.Add(assembly);
+                s_TypesByName = null;
+            }
         }
 
         /// <summary>Registers a statically linked script GUID -> Type mapping on standalone mobile
@@ -2104,10 +2111,24 @@ namespace Unbound.Runtime
 
         internal static Type FindTypeByName(string className)
         {
-            foreach (var assembly in s_Assemblies)
-                foreach (var type in SafeTypes(assembly))
-                    if (type.Name == className || type.FullName == className) return type;
-            return null;
+            if (string.IsNullOrEmpty(className)) return null;
+            var cache = s_TypesByName;
+            if (cache == null)
+            {
+                cache = new Dictionary<string, Type>(StringComparer.Ordinal);
+                foreach (var assembly in s_Assemblies)
+                {
+                    foreach (var type in SafeTypes(assembly))
+                    {
+                        if (!string.IsNullOrEmpty(type.FullName))
+                            cache.TryAdd(type.FullName, type);
+                        if (!string.IsNullOrEmpty(type.Name))
+                            cache.TryAdd(type.Name, type);
+                    }
+                }
+                s_TypesByName = cache;
+            }
+            return cache.TryGetValue(className, out var found) ? found : null;
         }
 
         /// <summary>Unity's file id of a class in a DLL: the first four bytes of

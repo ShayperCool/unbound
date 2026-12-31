@@ -26,6 +26,8 @@ namespace UnityEngine.Networking
     /// </summary>
     public sealed partial class DownloadHandlerAudioClip : DownloadHandler
     {
+        const long MaxPreallocBytes = 64L * 1024 * 1024;
+        readonly object m_StreamLock = new object();
         readonly MemoryStream m_Stream = new MemoryStream();
         readonly AudioType m_Type;
         bool m_StreamAudio;
@@ -88,7 +90,13 @@ namespace UnityEngine.Networking
 
         AudioClip MakeClip()
         {
-            var data = m_Stream.GetBuffer().AsSpan(0, (int)m_Stream.Length);
+            byte[] snapshot;
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return null;
+                snapshot = m_Stream.Length == 0 ? Array.Empty<byte>() : m_Stream.ToArray();
+            }
+            var data = snapshot.AsSpan();
             if (m_StreamAudio)
             {
                 var clip = AudioClip.FromDownload(data, m_Type, AudioClip.DownloadedForm.Streamed, headerOnly: !m_Complete);
@@ -106,29 +114,66 @@ namespace UnityEngine.Networking
             return false;
         }
 
+        internal override bool AcceptsOffMainThread => true;
+
+        internal override void BeginOffMainThread(string contentType, long contentLength)
+        {
+            base.BeginOffMainThread(contentType, contentLength);
+            if (contentLength > 0 && contentLength <= MaxPreallocBytes)
+            {
+                lock (m_StreamLock)
+                {
+                    if (!m_Disposed && m_Stream.Capacity < contentLength)
+                        m_Stream.Capacity = (int)contentLength;
+                }
+            }
+        }
+
         internal override bool Accept(byte[] data, int length)
         {
-            m_Stream.Write(data, 0, length);
-            return true;
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return false;
+                m_Stream.Write(data, 0, length);
+                return true;
+            }
         }
 
         internal override void End(bool received)
         {
             m_Complete = received;
             m_Failed = !received;
-            if (received && m_FillAtEnd) m_Clip.FillDownload(m_Stream.GetBuffer().AsSpan(0, (int)m_Stream.Length), m_Type);
+            if (received && m_FillAtEnd)
+            {
+                byte[] snapshot;
+                lock (m_StreamLock)
+                {
+                    snapshot = m_Disposed || m_Stream.Length == 0 ? Array.Empty<byte>() : m_Stream.ToArray();
+                }
+                m_Clip.FillDownload(snapshot.AsSpan(), m_Type);
+            }
             m_FillAtEnd = false;
             base.End(received);
         }
 
-        internal override byte[] Bytes() => m_Failed ? null : m_Stream.ToArray();
+        internal override byte[] Bytes()
+        {
+            if (m_Failed) return null;
+            lock (m_StreamLock)
+            {
+                return m_Disposed ? null : m_Stream.ToArray();
+            }
+        }
 
         protected override string GetText() => throw new NotSupportedException("String access is not supported for audio clips");
 
         public override void Dispose()
         {
-            base.Dispose();
-            m_Stream.Dispose();
+            lock (m_StreamLock)
+            {
+                base.Dispose();
+                m_Stream.Dispose();
+            }
         }
 
         public static AudioClip GetContent(UnityWebRequest www) => GetCheckedDownloader<DownloadHandlerAudioClip>(www).audioClip;

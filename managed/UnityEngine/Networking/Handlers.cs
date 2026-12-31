@@ -11,7 +11,7 @@ namespace UnityEngine.Networking
     {
         internal bool m_IsDone;
         internal string m_Error = "";
-        internal bool m_Disposed;
+        internal volatile bool m_Disposed;
         internal string m_ContentType;
         internal UnityWebRequest m_Owner;
         NativeArray<byte> m_Native;
@@ -107,6 +107,19 @@ namespace UnityEngine.Networking
             return (T)www.downloadHandler;
         }
 
+        /// <summary>True when built-in <see cref="Accept"/> writes directly to an internal buffer
+        /// or stream without running user C# callbacks, so <see cref="UnityWebRequest"/> can feed
+        /// chunks on the transfer worker thread instead of marshaling every chunk to the main
+        /// thread.</summary>
+        internal virtual bool AcceptsOffMainThread => false;
+
+        /// <summary>Records response metadata on the transfer worker thread when
+        /// <see cref="AcceptsOffMainThread"/> is true.</summary>
+        internal virtual void BeginOffMainThread(string contentType, long contentLength)
+        {
+            m_ContentType = contentType;
+        }
+
         /// <summary>Takes a chunk of the body; false stops the download.</summary>
         internal virtual bool Accept(byte[] data, int length) => ReceiveData(data, length);
 
@@ -158,26 +171,57 @@ namespace UnityEngine.Networking
     /// <summary>Keeps the body in memory.</summary>
     public sealed partial class DownloadHandlerBuffer : DownloadHandler
     {
+        const long MaxPreallocBytes = 64L * 1024 * 1024;
+        readonly object m_StreamLock = new object();
         readonly System.IO.MemoryStream m_Stream = new System.IO.MemoryStream();
         byte[] m_Bytes;
 
         public DownloadHandlerBuffer() { }
 
-        internal override bool Accept(byte[] data, int length)
+        internal override bool AcceptsOffMainThread => true;
+
+        internal override void BeginOffMainThread(string contentType, long contentLength)
         {
-            m_Stream.Write(data, 0, length);
-            m_Bytes = null;
-            return true;
+            base.BeginOffMainThread(contentType, contentLength);
+            if (contentLength > 0 && contentLength <= MaxPreallocBytes)
+            {
+                lock (m_StreamLock)
+                {
+                    if (!m_Disposed && m_Stream.Capacity < contentLength)
+                        m_Stream.Capacity = (int)contentLength;
+                }
+            }
         }
 
-        internal override byte[] Bytes() => m_Stream.Length == 0 ? null : m_Bytes ??= m_Stream.ToArray();
+        internal override bool Accept(byte[] data, int length)
+        {
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return false;
+                m_Stream.Write(data, 0, length);
+                m_Bytes = null;
+                return true;
+            }
+        }
+
+        internal override byte[] Bytes()
+        {
+            lock (m_StreamLock)
+            {
+                if (m_Disposed) return m_Bytes;
+                return m_Stream.Length == 0 ? null : m_Bytes ??= m_Stream.ToArray();
+            }
+        }
 
         protected override NativeArray<byte> GetNativeData() => base.GetNativeData();
 
         public override void Dispose()
         {
-            base.Dispose();
-            m_Stream.Dispose();
+            lock (m_StreamLock)
+            {
+                base.Dispose();
+                m_Stream.Dispose();
+            }
         }
 
         public static string GetContent(UnityWebRequest www) => GetCheckedDownloader<DownloadHandlerBuffer>(www).text;
@@ -186,6 +230,7 @@ namespace UnityEngine.Networking
     /// <summary>Writes the body to a file.</summary>
     public sealed partial class DownloadHandlerFile : DownloadHandler
     {
+        readonly object m_FileLock = new object();
         readonly string m_Path;
         System.IO.FileStream m_File;
 
@@ -210,25 +255,34 @@ namespace UnityEngine.Networking
 
         public bool removeFileOnAbort { get; set; }
 
+        internal override bool AcceptsOffMainThread => true;
+
         internal override bool Accept(byte[] data, int length)
         {
-            try
+            lock (m_FileLock)
             {
-                m_File.Write(data, 0, length);
-                m_File.Flush();
-                return true;
-            }
-            catch (System.IO.IOException e)
-            {
-                m_Error = e.Message;
-                return false;
+                if (m_Disposed || m_File == null) return false;
+                try
+                {
+                    m_File.Write(data, 0, length);
+                    m_File.Flush();
+                    return true;
+                }
+                catch (System.IO.IOException e)
+                {
+                    m_Error = e.Message;
+                    return false;
+                }
             }
         }
 
         internal override void End(bool received)
         {
-            m_File?.Dispose();
-            m_File = null;
+            lock (m_FileLock)
+            {
+                m_File?.Dispose();
+                m_File = null;
+            }
             if (!received && removeFileOnAbort)
             {
                 try { System.IO.File.Delete(m_Path); }
