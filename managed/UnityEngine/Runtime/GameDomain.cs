@@ -445,8 +445,15 @@ namespace Unbound.Runtime
         static string s_LastFacadeDir;
         static Dictionary<string, int> s_ExecutionOrders;
         static bool s_DefaultResolvingHooked;
-        static volatile Dictionary<string, Type> s_TypesByName;
+        /// <summary>Per-query cache for <see cref="FindTypeByName"/> (both hits and misses).
+        /// Never populated eagerly via <c>Assembly.GetTypes()</c>, because scanning every game
+        /// assembly defeats Android's lazy script indexing and lazy BCL/facade DLL loading.</summary>
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Type> s_TypeNameCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, Type>(StringComparer.Ordinal);
+        const int MaxTypeNameCacheEntries = 8192;
+        static readonly Dictionary<string, Assembly> s_AssembliesByName = new Dictionary<string, Assembly>(StringComparer.Ordinal);
         static readonly List<Assembly> s_Assemblies = new List<Assembly>();
+        internal static int s_SafeTypesCallsForTests;
         static readonly Dictionary<string, Type> s_ScriptsByGuid = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string Guid, long FileId), Type> s_PluginScripts = new Dictionary<(string, long), Type>();
         static readonly Dictionary<Type, string> s_GuidByScript = new Dictionary<Type, string>();
@@ -997,8 +1004,7 @@ namespace Unbound.Runtime
                 s_DefaultResolvingHooked = true;
                 AssemblyLoadContext.Default.Resolving += ResolveFromDefault;
             }
-            s_Assemblies.Clear();
-            s_TypesByName = null;
+            ClearLoadedAssemblies();
             s_Descriptions = assemblies;
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
@@ -1043,8 +1049,7 @@ namespace Unbound.Runtime
                 // scripts are indexed under its own GUID.
                 if (s_Context.Binds(a))
                 {
-                    s_Assemblies.Add(assembly);
-                    s_TypesByName = null;
+                    AddLoadedAssembly(assembly);
                     s_SourcePaths[assembly] = a.SourcePath ?? a.Dll;
                     if (currentResolved.TryGetValue(a, out var res) && !string.IsNullOrEmpty(res.ContentHash))
                     {
@@ -1410,8 +1415,7 @@ namespace Unbound.Runtime
                 s_LoadedFiles.Remove(asm);
                 s_AssemblyContentHashes.Remove(asm);
             }
-            s_Assemblies.Clear();
-            s_TypesByName = null;
+            ClearLoadedAssemblies();
             s_SourcePaths.Clear();
             s_ScriptsByGuid.Clear();
             s_PluginScripts.Clear();
@@ -1603,6 +1607,7 @@ namespace Unbound.Runtime
 
         internal static Type[] SafeTypes(Assembly assembly)
         {
+            System.Threading.Interlocked.Increment(ref s_SafeTypesCallsForTests);
             try
             {
                 return assembly.GetTypes();
@@ -1879,8 +1884,7 @@ namespace Unbound.Runtime
         {
             if (assembly != null && !s_Assemblies.Contains(assembly))
             {
-                s_Assemblies.Add(assembly);
-                s_TypesByName = null;
+                AddLoadedAssembly(assembly);
             }
         }
 
@@ -2061,17 +2065,33 @@ namespace Unbound.Runtime
             return null;
         }
 
+        static void AddLoadedAssembly(Assembly assembly)
+        {
+            s_Assemblies.Add(assembly);
+            string simpleName = assembly.GetName().Name;
+            if (!string.IsNullOrEmpty(simpleName))
+                s_AssembliesByName.TryAdd(simpleName, assembly);
+            s_TypeNameCache.Clear();
+        }
+
+        static void ClearLoadedAssemblies()
+        {
+            s_Assemblies.Clear();
+            s_AssembliesByName.Clear();
+            s_TypeNameCache.Clear();
+        }
+
         internal static Assembly Find(string name)
         {
-            foreach (var assembly in s_Assemblies)
-                if (assembly.GetName().Name == name) return assembly;
-            return null;
+            if (string.IsNullOrEmpty(name)) return null;
+            return s_AssembliesByName.TryGetValue(name, out var found) ? found : null;
         }
 
         /// <summary>Code of loaded assemblies changed in place (Edit and Continue): reflection-based
         /// caches are rebuilt and behaviours re-register their messages (an added Update runs).</summary>
         internal static void AfterCodeUpdate()
         {
+            s_TypeNameCache.Clear();
             TypeResolver.ClearCache();
             SerializationRules.ClearCache();
             ScriptMessages.ClearCache();
@@ -2112,23 +2132,119 @@ namespace Unbound.Runtime
         internal static Type FindTypeByName(string className)
         {
             if (string.IsNullOrEmpty(className)) return null;
-            var cache = s_TypesByName;
-            if (cache == null)
+            if (s_TypeNameCache.TryGetValue(className, out var cached))
+                return cached;
+            var found = ResolveTypeByNameLazy(className);
+            if (s_TypeNameCache.Count < MaxTypeNameCacheEntries)
+                s_TypeNameCache[className] = found;
+            return found;
+        }
+
+        static Type ResolveTypeByNameLazy(string className)
+        {
+            // Pass 1: exact CLR full-name lookup (also covers global-namespace simple names and
+            // nested `Outer+Inner` names) via Assembly.GetType, which queries only the TypeDef
+            // metadata table without loading unrelated types or triggering lazy BCL/facade loads.
+            for (int i = 0; i < s_Assemblies.Count; i++)
             {
-                cache = new Dictionary<string, Type>(StringComparer.Ordinal);
-                foreach (var assembly in s_Assemblies)
-                {
-                    foreach (var type in SafeTypes(assembly))
-                    {
-                        if (!string.IsNullOrEmpty(type.FullName))
-                            cache.TryAdd(type.FullName, type);
-                        if (!string.IsNullOrEmpty(type.Name))
-                            cache.TryAdd(type.Name, type);
-                    }
-                }
-                s_TypesByName = cache;
+                var found = TryGetTypeExact(s_Assemblies[i], className);
+                if (found != null) return found;
             }
-            return cache.TryGetValue(className, out var found) ? found : null;
+            // Any qualified or nested full name (`Namespace.Type` / `Outer+Inner`) is completely
+            // answered by Pass 1; do not scan unrelated assemblies or trigger GetTypes() on misses
+            // (such as stripped or editor-only MonoScripts in AssetBundles).
+            if (className.IndexOf('.') >= 0 || className.IndexOf('+') >= 0)
+                return null;
+
+            // Pass 2: unqualified simple name lookup (e.g., ScriptableObject.CreateInstance("Foo")
+            // matching `Namespace.Foo`). Inspect raw PE metadata without instantiating unrelated
+            // types or loading deferred dependency assemblies; fall back to SafeTypes only for
+            // dynamic assemblies without raw metadata.
+            for (int i = 0; i < s_Assemblies.Count; i++)
+            {
+                var assembly = s_Assemblies[i];
+                if (TryFindTypeBySimpleNameInMetadata(assembly, className, out var metaFound))
+                {
+                    if (metaFound != null) return metaFound;
+                    continue;
+                }
+                foreach (var type in SafeTypes(assembly))
+                    if (type.Name == className || type.FullName == className) return type;
+            }
+            return null;
+        }
+
+        static Type TryGetTypeExact(Assembly assembly, string fullName)
+        {
+            try
+            {
+                return assembly.GetType(fullName, throwOnError: false, ignoreCase: false);
+            }
+            catch (Exception e) when (e is TypeLoadException or FileNotFoundException or FileLoadException or BadImageFormatException)
+            {
+                Debug.LogWarning($"Unbound: {assembly.GetName().Name}: {e.Message}");
+                return null;
+            }
+        }
+
+        static unsafe bool TryFindTypeBySimpleNameInMetadata(Assembly assembly, string simpleName, out Type resolved)
+        {
+            resolved = null;
+            if (!System.Reflection.Metadata.AssemblyExtensions.TryGetRawMetadata(assembly, out byte* blob, out int length)
+                || blob == null || length <= 0)
+            {
+                return false;
+            }
+            var reader = new System.Reflection.Metadata.MetadataReader(blob, length);
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                var td = reader.GetTypeDefinition(handle);
+                if (td.Name.IsNil || !reader.StringComparer.Equals(td.Name, simpleName))
+                    continue;
+                string fullName = BuildMetadataTypeFullName(reader, td);
+                if (string.IsNullOrEmpty(fullName))
+                    continue;
+                var candidate = TryGetTypeExact(assembly, fullName);
+                if (candidate != null)
+                {
+                    resolved = candidate;
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        static string BuildMetadataTypeFullName(
+            System.Reflection.Metadata.MetadataReader reader,
+            System.Reflection.Metadata.TypeDefinition td)
+        {
+            var declaring = td.GetDeclaringType();
+            if (declaring.IsNil)
+            {
+                string name = reader.GetString(td.Name);
+                if (td.Namespace.IsNil) return name;
+                string ns = reader.GetString(td.Namespace);
+                return string.IsNullOrEmpty(ns) ? name : ns + "." + name;
+            }
+            var chain = new List<string>(4) { reader.GetString(td.Name) };
+            var cur = declaring;
+            string rootNs = "";
+            while (!cur.IsNil)
+            {
+                var curTd = reader.GetTypeDefinition(cur);
+                chain.Add(reader.GetString(curTd.Name));
+                var next = curTd.GetDeclaringType();
+                if (next.IsNil)
+                {
+                    if (!curTd.Namespace.IsNil)
+                        rootNs = reader.GetString(curTd.Namespace);
+                    break;
+                }
+                cur = next;
+            }
+            chain.Reverse();
+            string nested = string.Join("+", chain);
+            return string.IsNullOrEmpty(rootNs) ? nested : rootNs + "." + nested;
         }
 
         /// <summary>Unity's file id of a class in a DLL: the first four bytes of

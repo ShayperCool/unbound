@@ -261,6 +261,121 @@ namespace O083Iso
             Assert.False(PluginImporter.IsPluginPath(null));
         }
 
+        [Fact]
+        public void FindTypeByNameResolvesWithoutEagerGetTypesOrDeferredDependencyLoads()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-findtype-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevFilter = GameDomain.ImageFilter;
+            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var depName = "DeferredDep_" + suffix;
+            var unusedName = "UnusedPlugin_" + suffix;
+            var activeName = "ActiveGame_" + suffix;
+            int deferredResolveAttempts = 0;
+            Func<System.Runtime.Loader.AssemblyLoadContext, AssemblyName, Assembly> resolvingHandler = (_, asmName) =>
+            {
+                if (string.Equals(asmName?.Name, depName, StringComparison.Ordinal))
+                    System.Threading.Interlocked.Increment(ref deferredResolveAttempts);
+                return null;
+            };
+            try
+            {
+                GameDomain.ImageFilter = null;
+                var depDll = CompileAssembly(tempDir, depName, @"
+namespace DeferredNs
+{
+    public class DeferredBase { }
+}
+", Array.Empty<string>());
+                var unusedDll = CompileAssembly(tempDir, unusedName, @"
+namespace UnusedNs
+{
+    public class NeverTouched : DeferredNs.DeferredBase { }
+}
+", new[] { depDll });
+                // Remove the deferred dependency DLL after compilation so any eager GetTypes()
+                // on UnusedPlugin triggers AssemblyLoadContext.Resolving for DeferredDep.
+                File.Delete(depDll);
+
+                var activeDll = CompileAssembly(tempDir, activeName, @"
+public class GlobalTarget { }
+namespace Alpha
+{
+    public class QualifiedTarget
+    {
+        public class NestedTarget { }
+    }
+}
+namespace Beta
+{
+    public class SimpleOnlyTarget { }
+}
+", Array.Empty<string>());
+
+                var assemblies = new List<GameAssembly>
+                {
+                    new GameAssembly { Name = unusedName, Dll = unusedDll, Editor = false },
+                    new GameAssembly { Name = activeName, Dll = activeDll, Editor = false },
+                };
+
+                System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += resolvingHandler;
+                GameDomain.Load(assemblies, facadeDir: null, collectible: true);
+                VerifyFindTypeByNameLazy(activeName, unusedName, ref deferredResolveAttempts);
+
+                // Collectible domain reload must still collect cleanly (no leaked roots in caches).
+                Assert.True(EditStartupDomainReload.Reload());
+            }
+            finally
+            {
+                System.Runtime.Loader.AssemblyLoadContext.Default.Resolving -= resolvingHandler;
+                GameDomain.ImageFilter = prevFilter;
+                GameDomain.Load(new List<GameAssembly>(), facadeDir: null, collectible: false);
+                try { Directory.Delete(tempDir, true); } catch (Exception) { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void VerifyFindTypeByNameLazy(string activeName, string unusedName, ref int deferredResolveAttempts)
+        {
+            Assert.NotNull(GameDomain.Find(activeName));
+            Assert.NotNull(GameDomain.Find(unusedName));
+            Assert.Null(GameDomain.Find("NoSuchAssembly_" + activeName));
+
+            int safeCallsBefore = GameDomain.s_SafeTypesCallsForTests;
+            int deferredBefore = System.Threading.Volatile.Read(ref deferredResolveAttempts);
+
+            var qualified = GameDomain.FindTypeByName("Alpha.QualifiedTarget");
+            Assert.NotNull(qualified);
+            Assert.Equal("Alpha.QualifiedTarget", qualified.FullName);
+
+            var qualifiedNested = GameDomain.FindTypeByName("Alpha.QualifiedTarget+NestedTarget");
+            Assert.NotNull(qualifiedNested);
+            Assert.Equal("Alpha.QualifiedTarget+NestedTarget", qualifiedNested.FullName);
+
+            var global = GameDomain.FindTypeByName("GlobalTarget");
+            Assert.NotNull(global);
+            Assert.Equal("GlobalTarget", global.FullName);
+
+            var simple = GameDomain.FindTypeByName("SimpleOnlyTarget");
+            Assert.NotNull(simple);
+            Assert.Equal("Beta.SimpleOnlyTarget", simple.FullName);
+
+            var nestedSimple = GameDomain.FindTypeByName("NestedTarget");
+            Assert.NotNull(nestedSimple);
+            Assert.Equal("Alpha.QualifiedTarget+NestedTarget", nestedSimple.FullName);
+
+            Assert.Null(GameDomain.FindTypeByName("MissingNs.EditorOnlyScript"));
+            Assert.Null(GameDomain.FindTypeByName("MissingNs.EditorOnlyScript"));
+            Assert.Null(GameDomain.FindTypeByName("NoSuchSimpleType"));
+            Assert.Null(GameDomain.FindTypeByName(""));
+            Assert.Null(GameDomain.FindTypeByName(null));
+
+            // Must NEVER call Assembly.GetTypes() (SafeTypes) or trigger deferred dependency loads
+            // on unrelated assemblies while answering qualified, unqualified, or missing lookups.
+            Assert.Equal(safeCallsBefore, GameDomain.s_SafeTypesCallsForTests);
+            Assert.Equal(deferredBefore, System.Threading.Volatile.Read(ref deferredResolveAttempts));
+        }
+
         static string CompileAssembly(string dir, string name, string source, string[] extraReferences)
         {
             var refs = new List<MetadataReference>
