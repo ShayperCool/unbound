@@ -604,7 +604,7 @@ fn lzma_bundle_achieves_real_lz77_compression_and_decodes_in_both_backends() {
         }],
     };
     let (lzma_bytes, lzma_crc) = bundle.write_with_compression(1, false).unwrap();
-    let (_lz4hc_bytes, lz4hc_crc) = bundle.write_with_compression(3, false).unwrap();
+    let (lz4hc_bytes, lz4hc_crc) = bundle.write_with_compression(3, false).unwrap();
     assert_eq!(lzma_crc, lz4hc_crc);
 
     #[cfg(feature = "native-lzma")]
