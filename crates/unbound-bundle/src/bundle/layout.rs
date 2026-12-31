@@ -274,6 +274,12 @@ impl Layout {
         let archive_len = file_len
             .checked_sub(offset)
             .context("the offset lies past the file's end")?;
+        Self::read_from_file_slice(file, offset, archive_len)
+    }
+
+    /// Reads only the UnityFS header and block/directory info table from an open file slice
+    /// `[offset .. offset + archive_len)` (for example a `Stored` APK entry opened via fd).
+    pub fn read_from_file_slice(file: &File, offset: u64, archive_len: u64) -> Result<Layout> {
         let head_len = (archive_len.min(4096)) as usize;
         let mut head_buf = [0u8; 4096];
         let head = &mut head_buf[..head_len];

@@ -2988,6 +2988,7 @@ android {{
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
         noCompress += ['udocpack']
+        noCompress += ['.bundle']
     }}
 
     lint {{
@@ -3475,6 +3476,7 @@ android {{
     androidResources {{
         ignoreAssetsPattern = "{ignore_assets_pattern}"
         noCompress += ['udocpack']
+        noCompress += ['.bundle']
         noCompress += [{no_compress_list}]
     }}
 

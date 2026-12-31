@@ -50,9 +50,9 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 6;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 7;
 /// Bump whenever Gradle no-op output cache layout changes.
-pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 9;
+pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 10;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
 pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.
@@ -1081,7 +1081,11 @@ pub fn package_apk_incremental(
             let rel = entry.path().strip_prefix(assets_stage)?;
             let rel_slash = rel.to_string_lossy().replace('\\', "/");
             let zip_path = format!("assets/{rel_slash}");
-            let is_stored = zip_path.ends_with(".udocpack");
+            let is_stored = zip_path.ends_with(".udocpack")
+                || zip_path
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bundle"));
             let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
             asset_files.push((zip_path, entry.path().to_path_buf(), is_stored, known));
         }

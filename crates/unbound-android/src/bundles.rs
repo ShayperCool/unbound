@@ -2,7 +2,8 @@
 
 pub use unbound_mobile_runtime::bundles::{
     cache_form_request, close, close_request, decode_base64, documents, evict_all_caches, open,
-    open_file, open_owned, open_request, read_stream_slice, trim_caches_request,
+    open_file, open_file_slice, open_file_slice_request, open_owned, open_request,
+    read_stream_slice, resolve_bundle_path, trim_caches_request,
 };
 
 #[cfg(test)]

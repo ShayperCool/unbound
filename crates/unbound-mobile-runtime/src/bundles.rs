@@ -118,6 +118,43 @@ pub fn open_file(path: &str, offset: u64, crc: u32, data_dir: Option<&Path>) -> 
     Ok(register_archive(archive))
 }
 
+/// Opens an AssetBundle directly from a byte slice `[offset .. offset + archive_len)` of an
+/// already-open file descriptor (e.g. a `Stored` Android APK entry via
+/// `AAsset_openFileDescriptor64`) with zero extraction or full-file RAM copy.
+pub fn open_file_slice(
+    file: std::fs::File,
+    offset: u64,
+    archive_len: u64,
+    crc: u32,
+) -> Result<String> {
+    let archive = Archive::open_file_slice(file, offset, archive_len, crc)?;
+    Ok(register_archive(archive))
+}
+
+fn finish_open_request(opened: Result<String>, report_crc: bool) -> Result<String> {
+    match opened {
+        Err(error) if report_crc => match error.downcast_ref::<CrcMismatch>() {
+            Some(m) => Ok(json!({
+                "crcMismatch": { "expected": m.expected, "actual": m.actual }
+            })
+            .to_string()),
+            None => Err(error),
+        },
+        other => other,
+    }
+}
+
+/// Like [`open_file_slice`], formatting `CrcMismatch` as JSON when `report_crc` is true.
+pub fn open_file_slice_request(
+    file: std::fs::File,
+    offset: u64,
+    archive_len: u64,
+    crc: u32,
+    report_crc: bool,
+) -> Result<String> {
+    finish_open_request(open_file_slice(file, offset, archive_len, crc), report_crc)
+}
+
 /// Unloads an open AssetBundle by id.
 pub fn close(id: u64) {
     bundles()
@@ -203,16 +240,7 @@ pub fn open_request(request: &str, data_dir: Option<&Path>) -> Result<String> {
         }
         _ => bail!("bundle-open needs a path or data"),
     };
-    match opened {
-        Err(error) if r.report_crc => match error.downcast_ref::<CrcMismatch>() {
-            Some(m) => Ok(json!({
-                "crcMismatch": { "expected": m.expected, "actual": m.actual }
-            })
-            .to_string()),
-            None => Err(error),
-        },
-        other => other,
-    }
+    finish_open_request(opened, r.report_crc)
 }
 
 /// Handles `Native.Call("bundle-close", request)`.
@@ -658,5 +686,62 @@ mod tests {
         assert!(open_fixture.cached_serialized_index_count() >= 1);
 
         close(id);
+    }
+
+    #[test]
+    fn open_file_slice_request_reads_embedded_bundle_and_reports_crc_mismatch() {
+        let payload: Vec<u8> = (0..(300 * 1024usize))
+            .map(|i| ((i * 29 + (i >> 8)) & 0xff) as u8)
+            .collect();
+        let (raw, crc) = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-apk-slice".to_string(),
+                flags: 0,
+                data: payload.clone(),
+            }],
+        }
+        .write_with_compression(2, false)
+        .unwrap();
+
+        let prefix = b"SIMULATED-APK-PREFIX-0123456789";
+        let suffix = b"SIMULATED-APK-SUFFIX-9876543210";
+        let path = std::env::temp_dir().join(format!(
+            "unbound_mobile_bundle_slice_{}.apk",
+            std::process::id()
+        ));
+        let mut container = Vec::with_capacity(prefix.len() + raw.len() + suffix.len());
+        container.extend_from_slice(prefix);
+        container.extend_from_slice(&raw);
+        container.extend_from_slice(suffix);
+        std::fs::write(&path, &container).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        let reply = open_file_slice_request(file, prefix.len() as u64, raw.len() as u64, crc, true)
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        let id = parsed["id"].as_u64().unwrap();
+        let slice = read_stream_slice(id, "CAB-apk-slice", 128 * 1024 - 16, 64).unwrap();
+        assert_eq!(slice, &payload[128 * 1024 - 16..128 * 1024 + 48]);
+        close(id);
+
+        // Control: CRC mismatch with report_crc=true returns structured JSON without erroring.
+        let file_bad = std::fs::File::open(&path).unwrap();
+        let bad_reply = open_file_slice_request(
+            file_bad,
+            prefix.len() as u64,
+            raw.len() as u64,
+            crc ^ 1,
+            true,
+        )
+        .unwrap();
+        let bad_json: serde_json::Value = serde_json::from_str(&bad_reply).unwrap();
+        assert_eq!(
+            bad_json["crcMismatch"]["expected"].as_u64(),
+            Some((crc ^ 1) as u64)
+        );
+        assert_eq!(bad_json["crcMismatch"]["actual"].as_u64(), Some(crc as u64));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

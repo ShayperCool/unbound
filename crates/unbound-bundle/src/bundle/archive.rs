@@ -140,7 +140,24 @@ impl Archive {
         let archive_len = file_len
             .checked_sub(offset)
             .context("the offset lies past the file's end")?;
-        let layout = Layout::read_from_file(&file, offset, file_len)?;
+        Self::open_file_slice(file, offset, archive_len, crc)
+    }
+
+    /// Opens a UnityFS archive embedded in `[offset .. offset + archive_len)` of an already-open
+    /// file descriptor (such as a `Stored` Android APK entry via `AAsset_openFileDescriptor64`),
+    /// using zero-copy lazy chunked `pread` when supported.
+    pub fn open_file_slice(file: File, offset: u64, archive_len: u64, crc: u32) -> Result<Self> {
+        let file_len = file
+            .metadata()
+            .context("Unable to inspect archive file")?
+            .len();
+        let slice_end = offset
+            .checked_add(archive_len)
+            .context("archive slice overflows file bounds")?;
+        if slice_end > file_len {
+            anyhow::bail!("the archive slice lies past the file's end");
+        }
+        let layout = Layout::read_from_file_slice(&file, offset, archive_len)?;
         let (total_stored, total_uncompressed) = layout.validate(archive_len)?;
 
         #[cfg(unix)]

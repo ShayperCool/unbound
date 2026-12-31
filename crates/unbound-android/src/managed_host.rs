@@ -1701,13 +1701,9 @@ fn ensure_extracted_asset(pack_path: &str, local_file: &std::path::Path) -> Opti
     None
 }
 
-/// Resolves a local path under `<data_dir>` (e.g. a lazily skipped `.bundle` or scene) and
-/// extracts it from the APK if not yet present on disk.
-fn ensure_extracted_local_path(local_path: &std::path::Path) -> Option<PathBuf> {
-    if local_path.is_file() {
-        return Some(local_path.to_path_buf());
-    }
-    let pack_path = extracted_assets().lock().ok().and_then(|t| {
+/// Resolves the APK manifest `pack_path` corresponding to a `<data_dir>` local path, if any.
+fn resolve_pack_path_for_local_path(local_path: &std::path::Path) -> Option<String> {
+    extracted_assets().lock().ok().and_then(|t| {
         if let Some(p) = t.pack_path_by_local.get(local_path) {
             return Some(p.clone());
         }
@@ -1717,8 +1713,46 @@ fn ensure_extracted_local_path(local_path: &std::path::Path) -> Option<PathBuf> 
             return Some(rel.to_string_lossy().replace('\\', "/"));
         }
         None
-    })?;
+    })
+}
+
+/// Resolves a local path under `<data_dir>` (e.g. a lazily skipped `.bundle` or scene) and
+/// extracts it from the APK if not yet present on disk.
+fn ensure_extracted_local_path(local_path: &std::path::Path) -> Option<PathBuf> {
+    if local_path.is_file() {
+        return Some(local_path.to_path_buf());
+    }
+    let pack_path = resolve_pack_path_for_local_path(local_path)?;
     ensure_extracted_asset(&pack_path, local_path)
+}
+
+/// Queries the existence and byte size of a local path on disk or in the APK without extracting.
+fn stat_local_or_apk_asset(local_path: &std::path::Path) -> Option<u64> {
+    if let Ok(meta) = std::fs::metadata(local_path)
+        && meta.is_file()
+    {
+        return Some(meta.len());
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(pack_path) = resolve_pack_path_for_local_path(local_path)
+            && let Some(app) = ANDROID_APP_HANDLE.get()
+        {
+            return crate::asset_pack::packed_android_asset_size(app, &pack_path);
+        }
+    }
+    None
+}
+
+/// Attempts to open a `Stored` APK asset backing `local_path` as a direct file-descriptor slice
+/// `(File, offset, length)` without extracting to app-private storage.
+#[cfg(target_os = "android")]
+fn open_apk_fd_slice_for_local_path(
+    local_path: &std::path::Path,
+) -> Option<(std::fs::File, u64, u64)> {
+    let pack_path = resolve_pack_path_for_local_path(local_path)?;
+    let app = ANDROID_APP_HANDLE.get()?;
+    crate::asset_pack::open_packed_android_asset_fd(app, &pack_path)
 }
 
 /// Returns whether a manifest asset under `assets/unbound/` should be extracted upfront at cold
@@ -3149,6 +3183,20 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(reply.as_bytes().to_vec()) };
             0
         }
+        "asset-stat" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let size = req_json
+                .get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|p| stat_local_or_apk_asset(std::path::Path::new(p)));
+            let reply = match size {
+                Some(len) => serde_json::json!({ "exists": true, "size": len }).to_string(),
+                None => "{\"exists\":false}".to_string(),
+            };
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
         "bundle-open" => {
             let data_dir = extracted_assets()
                 .lock()
@@ -3158,13 +3206,59 @@ pub unsafe extern "C" fn unbound_android_call(
                 && let Some(p) = req_json.get("path").and_then(|v| v.as_str())
                 && !p.is_empty()
             {
-                let candidate = std::path::Path::new(p);
-                if !candidate.is_file() {
-                    if candidate.is_absolute() {
-                        let _ = ensure_extracted_local_path(candidate);
+                let resolved = crate::bundles::resolve_bundle_path(p, data_dir.as_deref());
+                if !resolved.is_file() {
+                    let lookup = if resolved.is_absolute() {
+                        resolved.clone()
                     } else if let Some(ref base) = data_dir {
-                        let _ = ensure_extracted_local_path(&base.join(candidate));
+                        base.join(&resolved)
+                    } else {
+                        resolved.clone()
+                    };
+                    #[cfg(target_os = "android")]
+                    if let Some((file, apk_off, apk_len)) =
+                        open_apk_fd_slice_for_local_path(&lookup)
+                    {
+                        let req_offset =
+                            req_json.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let req_crc = req_json
+                            .get("crc")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        let req_report_crc = req_json
+                            .get("reportCrc")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let Some(slice_len) = apk_len.checked_sub(req_offset) else {
+                            let msg = "the offset lies past the file's end".to_string();
+                            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                            return 1;
+                        };
+                        let Some(slice_off) = apk_off.checked_add(req_offset) else {
+                            let msg = "archive slice overflows file bounds".to_string();
+                            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                            return 1;
+                        };
+                        return match crate::bundles::open_file_slice_request(
+                            file,
+                            slice_off,
+                            slice_len,
+                            req_crc,
+                            req_report_crc,
+                        ) {
+                            Ok(reply) => {
+                                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                                0
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                                1
+                            }
+                        };
                     }
+                    let _ = ensure_extracted_local_path(&lookup);
                 }
             }
             match crate::bundles::open_request(&req_str, data_dir.as_deref()) {
@@ -3228,17 +3322,28 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         },
-        "bundle-cache-form" => match crate::bundles::cache_form_request(&req_str) {
-            Ok(reply) => {
-                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
-                0
+        "bundle-cache-form" => {
+            if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&req_str)
+                && let Some(src) = req_json.get("source").and_then(|v| v.as_str())
+                && !src.is_empty()
+            {
+                let p = std::path::Path::new(src);
+                if !p.is_file() {
+                    let _ = ensure_extracted_local_path(p);
+                }
             }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
-                1
+            match crate::bundles::cache_form_request(&req_str) {
+                Ok(reply) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
             }
-        },
+        }
         audio_method if audio_method.starts_with("audio-") => {
             match crate::audio::handle_audio_call(audio_method, &req_str) {
                 Some(Ok(json)) => {

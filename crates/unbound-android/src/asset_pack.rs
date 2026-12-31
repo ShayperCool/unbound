@@ -435,6 +435,56 @@ pub fn extract_packed_android_asset_direct(
     extract_android_asset_direct(app, &legacy_key, dst)
 }
 
+/// Opens a `Stored` manifest `pack_path` directly from APK `assets/` via
+/// `AAsset_openFileDescriptor64`, trying APK root `"<rel>"` first for non-colliding
+/// `StreamingAssets` entries and falling back to `"unbound/{pack_path}"`.
+/// Returns `Some((file, offset, length))` for zero-copy `pread` access when the APK entry is
+/// uncompressed (`Stored`), or `None` if absent or compressed.
+#[cfg(target_os = "android")]
+pub fn open_packed_android_asset_fd(
+    app: &winit::platform::android::activity::AndroidApp,
+    pack_path: &str,
+) -> Option<(std::fs::File, u64, u64)> {
+    use std::ffi::CString;
+    let try_open = |asset_path: &str| -> Option<(std::fs::File, u64, u64)> {
+        let c_path = CString::new(asset_path).ok()?;
+        let asset = app.asset_manager().open(&c_path)?;
+        let opened = asset.open_file_descriptor().ok()?;
+        let offset = u64::try_from(opened.offset).ok()?;
+        let size = u64::try_from(opened.size).ok()?;
+        Some((std::fs::File::from(opened.fd), offset, size))
+    };
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
+        && let Some(fd_slice) = try_open(&root_rel)
+    {
+        return Some(fd_slice);
+    }
+    let legacy_key = format!("unbound/{pack_path}");
+    try_open(&legacy_key)
+}
+
+/// Returns the uncompressed byte length of a manifest `pack_path` in APK `assets/` without
+/// extracting or decompressing its contents, or `None` if absent.
+#[cfg(target_os = "android")]
+pub fn packed_android_asset_size(
+    app: &winit::platform::android::activity::AndroidApp,
+    pack_path: &str,
+) -> Option<u64> {
+    use std::ffi::CString;
+    let try_stat = |asset_path: &str| -> Option<u64> {
+        let c_path = CString::new(asset_path).ok()?;
+        let asset = app.asset_manager().open(&c_path)?;
+        u64::try_from(asset.length()).ok()
+    };
+    if let Some(root_rel) = streaming_assets_apk_root_rel(pack_path)
+        && let Some(len) = try_stat(&root_rel)
+    {
+        return Some(len);
+    }
+    let legacy_key = format!("unbound/{pack_path}");
+    try_stat(&legacy_key)
+}
+
 /// Opens a `UDP1` `.udocpack` archive directly from APK `assets/` using `AAsset_openFileDescriptor64`
 /// (`pread` over the `Stored` APK entry with zero full-file RAM copy), falling back to an
 /// in-memory buffer only if the APK entry was compressed.

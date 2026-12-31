@@ -346,10 +346,15 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
             content.contains("noCompress += ['udocpack']"),
             "{label} must keep docs.udocpack Stored (noCompress += ['udocpack']) for zero-copy pread"
         );
+        assert!(
+            content.contains("noCompress += ['.bundle']"),
+            "{label} must keep UnityFS .bundle archives Stored (noCompress += ['.bundle']) for zero-copy APK fd pread"
+        );
     }
 
-    // Stage a small UDP1 docs.udocpack alongside shaders.ushader to verify direct APK ZIP
-    // packaging stores `.udocpack` uncompressed (`Stored`) while DEFLATE-compressing `shaders.ushader`.
+    // Stage a small UDP1 docs.udocpack and an internally LZ4-compressed `.bundle` alongside
+    // shaders.ushader to verify direct APK ZIP packaging stores `.udocpack` and `.bundle`
+    // uncompressed (`Stored`) while DEFLATE-compressing `shaders.ushader`.
     {
         let mut pb = unbound_bundle::udocpack::UdocPackBuilder::new(
             unbound_bundle::udocpack::UdocPackConfig::default(),
@@ -362,6 +367,13 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
             .unwrap();
         pb.write_to_file(&stage_assets.join("unbound/docs.udocpack"))
             .unwrap();
+        let sample_bundle_dir = stage_assets.join("aa/Android");
+        fs::create_dir_all(&sample_bundle_dir).unwrap();
+        fs::write(
+            sample_bundle_dir.join("sample.bundle"),
+            b"UnityFS\0sample-compressed-bundle-payload",
+        )
+        .unwrap();
     }
 
     // Verify direct APK ZIP packaging also DEFLATE-compresses `assets/unbound/shaders.ushader`.
@@ -419,6 +431,16 @@ fn gradle_and_apk_zip_never_store_ushader_uncompressed() {
             pack_entry.compression(),
             CompressionMethod::Stored,
             "assets/unbound/docs.udocpack must be Stored in APK for zero-copy pread"
+        );
+    }
+    {
+        let bundle_entry = archive
+            .by_name("assets/aa/Android/sample.bundle")
+            .expect("sample.bundle must be present in APK");
+        assert_eq!(
+            bundle_entry.compression(),
+            CompressionMethod::Stored,
+            "assets/aa/Android/sample.bundle must be Stored in APK for zero-copy fd pread"
         );
     }
 }

@@ -652,3 +652,111 @@ fn streaming_cache_form_rewrites_large_lzma_with_exact_content_and_crc() {
         );
     }
 }
+
+#[test]
+fn archive_open_file_slice_reads_embedded_archive_with_info_at_start_and_end() {
+    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cab = pattern(19, 96 * 1024);
+    let ress = pattern(73, 320 * 1024);
+    let (bundle_start, crc) = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![
+            BundleFile {
+                path: "CAB-slice".to_string(),
+                flags: NODE_SERIALIZED,
+                data: cab.clone(),
+            },
+            BundleFile {
+                path: "CAB-slice.resS".to_string(),
+                flags: 0,
+                data: ress.clone(),
+            },
+        ],
+    }
+    .write_with_compression(2, false)
+    .unwrap();
+
+    // Also synthesize an info_at_end (0x80) variant from the same UnityFS bytes to verify
+    // `Layout::read_from_file_slice` locates trailing info relative to `offset + archive_len`,
+    // NOT `file_len`, when trailing container bytes exist after the slice.
+    let mut bundle_end = bundle_start.clone();
+    {
+        let layout = Layout::read(&bundle_start).unwrap();
+        let header_size = layout.header_size;
+        let info_len = layout.data_start - header_size;
+        // Flags field is the last u32 before header padding.
+        let mut at = 0usize;
+        for _ in 0..3 {
+            while bundle_end[at] != 0 {
+                at += 1;
+            }
+            at += 1;
+            if at == 8 {
+                at += 4; // version
+            }
+        }
+        at += 8 + 4 + 4; // size + comp_info + uncomp_info
+        let flags = u32::from_be_bytes(bundle_end[at..at + 4].try_into().unwrap()) | 0x80;
+        bundle_end[at..at + 4].copy_from_slice(&flags.to_be_bytes());
+        let info_bytes = bundle_start[header_size..header_size + info_len].to_vec();
+        let data_bytes = bundle_start[layout.data_start..].to_vec();
+        bundle_end.truncate(header_size);
+        bundle_end.extend_from_slice(&data_bytes);
+        bundle_end.extend_from_slice(&info_bytes);
+    }
+
+    let prefix = b"APK-LEADING-HEADER-BYTES-0123456789";
+    let suffix = b"APK-TRAILING-CENTRAL-DIRECTORY-GARBAGE-9876543210";
+    for (label, raw) in [
+        ("info_at_start", &bundle_start),
+        ("info_at_end", &bundle_end),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "unbound_bundle_slice_{label}_{}.apk",
+            std::process::id()
+        ));
+        let mut container = Vec::with_capacity(prefix.len() + raw.len() + suffix.len());
+        container.extend_from_slice(prefix);
+        container.extend_from_slice(raw);
+        container.extend_from_slice(suffix);
+        std::fs::write(&path, &container).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let arch = Archive::open_file_slice(file, prefix.len() as u64, raw.len() as u64, crc)
+            .unwrap_or_else(|e| panic!("{label}: open_file_slice failed: {e:#}"));
+        #[cfg(unix)]
+        assert!(
+            matches!(arch.storage, ArchiveStorage::Chunked(_)),
+            "{label}: expected lazy Chunked storage for >256 KiB LZ4 slice"
+        );
+        assert_eq!(
+            arch.file_bytes("CAB-slice").unwrap().as_ref(),
+            cab.as_slice()
+        );
+        assert_eq!(
+            arch.file_bytes("CAB-slice.resS").unwrap().as_ref(),
+            ress.as_slice()
+        );
+
+        // Control: bad CRC and out-of-bounds slice length must both be rejected cleanly.
+        let file_bad_crc = File::open(&path).unwrap();
+        let crc_err =
+            Archive::open_file_slice(file_bad_crc, prefix.len() as u64, raw.len() as u64, crc ^ 1)
+                .err()
+                .expect("mismatched CRC must fail");
+        assert!(crc_err.downcast_ref::<CrcMismatch>().is_some());
+
+        let file_oob = File::open(&path).unwrap();
+        assert!(
+            Archive::open_file_slice(
+                file_oob,
+                prefix.len() as u64,
+                (raw.len() + suffix.len() + 1) as u64,
+                0
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
