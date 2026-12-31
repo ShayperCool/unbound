@@ -620,6 +620,22 @@ namespace Unbound.Runtime
                         if (m == null || m.m_Destroyed) { drop = true; break; }
                     }
                 }
+                if (!drop && table.SkinnedSlots.Count > 0)
+                {
+                    var skinned = CollectionsMarshal.AsSpan(table.SkinnedSlots);
+                    for (int i = 0; i < skinned.Length; i++)
+                    {
+                        ref readonly var s = ref skinned[i];
+                        if (s.Renderer == null || s.Renderer.m_Destroyed
+                            || (s.SourceMesh != null && s.SourceMesh.m_Destroyed)
+                            || (s.SkinnedMesh != null && s.SkinnedMesh.m_Destroyed)
+                            || (s.SkinRoot != null && s.SkinRoot.m_Destroyed))
+                        {
+                            drop = true;
+                            break;
+                        }
+                    }
+                }
                 if (drop) table.Clear();
             }
         }

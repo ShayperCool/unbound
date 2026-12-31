@@ -2467,5 +2467,87 @@ namespace UnityEngine.Tests
                 ShaderPassInfo.s_CallForTests = prevPassCall;
             }
         }
+
+        [Fact]
+        public void EndFrameShadowSlotCacheReleasesDestroyedSkinnedSlotReferences()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.ResetForTests();
+            try
+            {
+                ShaderPassInfo.s_CallForTests = name => JsonSerializer.Serialize(new
+                {
+                    shader = name,
+                    found = true,
+                    tags = new Dictionary<string, string>(),
+                    dependencies = new Dictionary<string, string>(),
+                    passes = new[]
+                    {
+                        new { name = "ForwardBase", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                    },
+                });
+                GraphicsSettings.defaultRenderPipeline = null;
+
+                var cam = MakeCamera();
+                cam.enabled = false;
+                cam.allowHDR = false;
+                cam.allowMSAA = false;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.targetTexture = Track(new RenderTexture(16, 16, 16));
+
+                var quadMesh = MakeSkinnedMesh("ReleaseSkinnedQuad", singleTriangle: false);
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestReleaseSkinned\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } } }"));
+                var mat = Track(new Material(shader) { name = "ReleaseSkinnedMat", renderQueue = 2000 });
+
+                var (weakSmr, weakRoot) = PopulateAndDestroySkinnedRenderer(cam, quadMesh, mat);
+
+                // EndFrameShadowSlotCache must evict any cached table whose SkinnedSlots reference
+                // a destroyed SkinnedMeshRenderer, Mesh, or SkinRoot so unloaded scene hierarchies
+                // are not retained across frames.
+                FrameBuilder.EndFrameShadowSlotCache();
+
+                for (int i = 0; i < 6 && (weakSmr.IsAlive || weakRoot.IsAlive); i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.False(weakSmr.IsAlive, "Destroyed SkinnedMeshRenderer remained strongly referenced in native draw table cache");
+                Assert.False(weakRoot.IsAlive, "Destroyed SkinRoot Transform remained strongly referenced in native draw table cache");
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference WeakSmr, WeakReference WeakRoot) PopulateAndDestroySkinnedRenderer(
+            Camera cam, Mesh quadMesh, Material mat)
+        {
+            var go = new GameObject("TransientSMR");
+            var boneGo = new GameObject("TransientSMR_Bone");
+            boneGo.transform.SetParent(go.transform, worldPositionStays: false);
+            var smr = go.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = quadMesh;
+            smr.bones = new[] { boneGo.transform };
+            smr.rootBone = boneGo.transform;
+            smr.sharedMaterial = mat;
+
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinningPass();
+            GfxStream.Flush();
+            cam.Render();
+            FrameBuilder.EndFrameShadowSlotCache();
+
+            var weakSmr = new WeakReference(smr);
+            var weakRoot = new WeakReference(boneGo.transform);
+
+            Object.DestroyImmediate(go);
+            return (weakSmr, weakRoot);
+        }
     }
 }
