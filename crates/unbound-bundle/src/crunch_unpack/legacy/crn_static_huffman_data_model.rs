@@ -37,6 +37,9 @@ impl DecoderTables {
 
         for &c in p_codesizes.iter().take(num_syms as usize) {
             if c != 0 {
+                if (c as usize) > MAX_EXPECTED_CODE_SIZE {
+                    return false;
+                }
                 num_codes[c as usize] += 1;
             }
         }
@@ -53,6 +56,9 @@ impl DecoderTables {
             if n == 0 {
                 self.max_codes[i - 1] = 0;
             } else {
+                if cur_code.checked_add(n).is_none_or(|end| end > (1u32 << i)) {
+                    return false;
+                }
                 min_code_size = min(min_code_size, i as u32);
                 max_code_size = max(max_code_size, i as u32);
 
@@ -68,6 +74,10 @@ impl DecoderTables {
                 total_used_syms += n;
             }
             cur_code <<= 1;
+        }
+
+        if total_used_syms == 0 {
+            return false;
         }
 
         self.total_used_syms = total_used_syms;

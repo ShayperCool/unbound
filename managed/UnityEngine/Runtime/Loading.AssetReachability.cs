@@ -60,7 +60,8 @@ namespace Unbound.Runtime
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_Walkers = new ConditionalWeakTable<Type, WalkerEntry>();
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_UnityObjectWalkers = new ConditionalWeakTable<Type, WalkerEntry>();
             static readonly ConditionalWeakTable<Type, WalkerEntry> s_TextAssetWalkers = new ConditionalWeakTable<Type, WalkerEntry>();
-            static readonly Assembly s_CoreLibAssembly = typeof(object).Assembly;
+            static readonly object s_StaticsClearLock = new object();
+            static int s_CacheEpoch;
             static readonly MethodInfo s_WalkRefListMethod = typeof(Reachability).GetMethod(nameof(WalkRefList), BindingFlags.Static | BindingFlags.NonPublic);
             static readonly MethodInfo s_GetHashSetComparerMethod = typeof(Reachability).GetMethod(nameof(GetHashSetComparer), BindingFlags.Static | BindingFlags.NonPublic);
             static readonly MethodInfo s_GetDictionaryComparerMethod = typeof(Reachability).GetMethod(nameof(GetDictionaryComparer), BindingFlags.Static | BindingFlags.NonPublic);
@@ -73,6 +74,8 @@ namespace Unbound.Runtime
             static readonly Func<object, WalkContext, bool> s_MaterialUnityWalker = static (obj, ctx) =>
             {
                 var mat = (Material)obj;
+                var singleTagShader = mat.ReachabilitySingleTagShader;
+                if (singleTagShader != null && ctx.Visit(singleTagShader)) return true;
                 if (!mat.HasReachabilityState) return false;
                 var shader = mat.ReachabilityShader;
                 if (shader != null && ctx.Visit(shader)) return true;
@@ -268,7 +271,7 @@ namespace Unbound.Runtime
                             if (cmpGetter != null)
                             {
                                 var cmp = cmpGetter(value);
-                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                if (cmp == null)
                                     return false;
                                 return Visit(cmp);
                             }
@@ -290,7 +293,7 @@ namespace Unbound.Runtime
                             if (cmpGetter != null)
                             {
                                 var cmp = cmpGetter(value);
-                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                if (cmp == null)
                                     return false;
                                 return Visit(cmp);
                             }
@@ -317,7 +320,7 @@ namespace Unbound.Runtime
                             if (cmpGetter != null)
                             {
                                 var cmp = cmpGetter(value);
-                                if (cmp == null || ReferenceEquals(cmp.GetType().Assembly, s_CoreLibAssembly))
+                                if (cmp == null)
                                     return false;
                                 return Visit(cmp);
                             }
@@ -363,14 +366,18 @@ namespace Unbound.Runtime
 
             internal static void ClearCaches()
             {
+                lock (s_StaticsClearLock)
+                {
+                    Interlocked.Increment(ref s_CacheEpoch);
+                    s_Statics.Clear();
+                    s_TextAssetStatics.Clear();
+                }
                 s_Fields.Clear();
                 s_UnityObjectFields.Clear();
                 s_TextAssetFields.Clear();
                 s_MayHoldReferences.Clear();
                 s_MayReachUnityObject.Clear();
                 s_MayReachTextAsset.Clear();
-                s_Statics.Clear();
-                s_TextAssetStatics.Clear();
                 s_EngineRootFields = null;
                 s_FastWalkers.Clear();
                 s_FastUnityObjectWalkers.Clear();
@@ -390,20 +397,23 @@ namespace Unbound.Runtime
             internal static void PrewarmAssemblyStaticsAsync()
             {
                 if (Interlocked.Exchange(ref s_PrewarmQueued, 1) != 0) return;
-                ThreadPool.UnsafeQueueUserWorkItem(static _ =>
+                int epoch = Volatile.Read(ref s_CacheEpoch);
+                ThreadPool.UnsafeQueueUserWorkItem(static state =>
                 {
+                    int expectedEpoch = (int)state;
                     try
                     {
                         var assemblies = AppDomain.CurrentDomain.GetAssemblies();
                         for (int i = 0; i < assemblies.Length; i++)
                         {
+                            if (Volatile.Read(ref s_CacheEpoch) != expectedEpoch) return;
                             var asm = assemblies[i];
                             if (!GameDomain.IsStaleCollectible(asm) && !s_Statics.ContainsKey(asm))
-                                UnityObjectStaticsOf(asm);
+                                UnityObjectStaticsOf(asm, expectedEpoch);
                         }
                     }
                     catch (Exception) { }
-                }, null);
+                }, epoch);
             }
 
             /// <summary>The engine classes whose statics hold active scene/graphics/settings state,
@@ -687,7 +697,7 @@ namespace Unbound.Runtime
 
             static WalkerEntry WalkerEntryFor(Type type, WalkPrune prune)
             {
-                if (!type.Assembly.IsCollectible)
+                if (!type.IsCollectible)
                 {
                     var fast = FastTableFor(prune);
                     if (fast.TryGetValue(type, out var cachedFast)) return cachedFast;
@@ -1139,9 +1149,11 @@ namespace Unbound.Runtime
                 return s_TextAssetStatics[assembly] = filtered.Count == 0 ? Array.Empty<FieldInfo>() : filtered.ToArray();
             }
 
-            static FieldInfo[] UnityObjectStaticsOf(Assembly assembly)
+            static FieldInfo[] UnityObjectStaticsOf(Assembly assembly, int expectedEpoch = -1)
             {
                 if (s_Statics.TryGetValue(assembly, out var cached)) return cached;
+                if (expectedEpoch >= 0 && (Volatile.Read(ref s_CacheEpoch) != expectedEpoch || GameDomain.IsStaleCollectible(assembly)))
+                    return Array.Empty<FieldInfo>();
                 var fields = new List<FieldInfo>();
                 var name = assembly.GetName().Name ?? "";
                 bool framework = assembly.IsDynamic || name == "System" || name.StartsWith("System.", StringComparison.Ordinal)
@@ -1155,6 +1167,8 @@ namespace Unbound.Runtime
                     catch (Exception) { types = Array.Empty<Type>(); }
                     for (int ti = 0; ti < types.Length; ti++)
                     {
+                        if (expectedEpoch >= 0 && Volatile.Read(ref s_CacheEpoch) != expectedEpoch)
+                            return Array.Empty<FieldInfo>();
                         var type = types[ti];
                         if (type == null || type.IsEnum || type.ContainsGenericParameters) continue;
                         if (type.BaseType == typeof(MulticastDelegate)) continue;
@@ -1184,7 +1198,18 @@ namespace Unbound.Runtime
                         }
                     }
                 }
-                return s_Statics[assembly] = fields.Count == 0 ? Array.Empty<FieldInfo>() : fields.ToArray();
+                var result = fields.Count == 0 ? Array.Empty<FieldInfo>() : fields.ToArray();
+                if (expectedEpoch >= 0)
+                {
+                    lock (s_StaticsClearLock)
+                    {
+                        if (Volatile.Read(ref s_CacheEpoch) != expectedEpoch || GameDomain.IsStaleCollectible(assembly))
+                            return result;
+                        s_Statics[assembly] = result;
+                        return result;
+                    }
+                }
+                return s_Statics[assembly] = result;
             }
         }
     }

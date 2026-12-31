@@ -766,4 +766,48 @@ fn compact_inlining_transcodes_crunch_textures_directly_to_native_gpu_blocks() {
     assert!(crate::crunch_unpack::unpack_crunch_blocks(65, &bad, 8, 4, 2).is_none());
     // Non-crunch format must return None immediately.
     assert!(crate::crunch_unpack::unpack_crunch_blocks(4, &bad, 8, 4, 2).is_none());
+
+    // Malformed offsets (tables_ofs, palette ofs, level_ofs past EOF), every byte-truncation
+    // prefix, and corrupted bitstream bytes must fail cleanly without panicking on both Unity
+    // and legacy Crunch decode paths.
+    for &(crunch_fmt, _, _, archive_hex) in CASES {
+        let valid = unhex(archive_hex);
+
+        // Every truncation prefix (0..len) must return None cleanly.
+        for cut in 0..valid.len() {
+            let res =
+                crate::crunch_unpack::unpack_crunch_blocks(crunch_fmt, &valid[..cut], 8, 4, 2);
+            assert!(res.is_none(), "truncated prefix {cut} for fmt {crunch_fmt}");
+        }
+
+        // Out-of-bounds offsets for color_endpoints (33..36), color_selectors (41..44),
+        // alpha_endpoints (49..52), alpha_selectors (57..60), tables_ofs (67..70),
+        // and level_ofs[0] (70..74) must be rejected without panicking.
+        for ofs_pos in [33usize, 41, 49, 57, 67] {
+            let mut mutated = valid.clone();
+            mutated[ofs_pos] = 0xFF;
+            mutated[ofs_pos + 1] = 0xFF;
+            mutated[ofs_pos + 2] = 0xFF;
+            assert!(
+                crate::crunch_unpack::unpack_crunch_blocks(crunch_fmt, &mutated, 8, 4, 2).is_none(),
+                "oob 24-bit offset at {ofs_pos} for fmt {crunch_fmt}"
+            );
+        }
+        {
+            let mut mutated = valid.clone();
+            mutated[70..74].copy_from_slice(&0x00FF_FFFFu32.to_be_bytes());
+            assert!(
+                crate::crunch_unpack::unpack_crunch_blocks(crunch_fmt, &mutated, 8, 4, 2).is_none(),
+                "oob level_ofs[0] for fmt {crunch_fmt}"
+            );
+        }
+
+        // Single-byte corruptions across the payload (tables, palettes, level bitstreams) must
+        // never panic (either cleanly reject or decode without OOB/overflow).
+        for pos in 70..valid.len() {
+            let mut mutated = valid.clone();
+            mutated[pos] ^= 0xFF;
+            let _ = crate::crunch_unpack::unpack_crunch_blocks(crunch_fmt, &mut mutated, 8, 4, 2);
+        }
+    }
 }

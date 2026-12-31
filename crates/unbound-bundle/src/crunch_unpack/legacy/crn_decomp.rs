@@ -148,6 +148,14 @@ impl CrnHeader {
         self.tables_size.assign_from_buffer(&p_data[65..]);
         self.tables_ofs.assign_from_buffer(&p_data[67..]);
         let levels = self.levels.cast_to_uint() as usize;
+        if self.width.cast_to_uint() == 0
+            || self.height.cast_to_uint() == 0
+            || levels == 0
+            || levels > CRNMAX_LEVELS as usize
+            || self.faces.cast_to_uint() == 0
+        {
+            return false;
+        }
         let level_end = match levels.checked_mul(4).and_then(|n| 70usize.checked_add(n)) {
             Some(end) if end <= data_size as usize => end,
             _ => return false,
@@ -157,10 +165,34 @@ impl CrnHeader {
         for i in 0..levels {
             self.level_ofs.push(CrnPackedUint { buf: [0, 0, 0, 0] });
             self.level_ofs[i].assign_from_buffer(&p_data[70 + (i * 4)..]);
+            if self.level_ofs[i].cast_to_uint() >= data_size {
+                return false;
+            }
         }
         if self.header_size.cast_to_uint() < CrnHeader::MIN_SIZE
             || data_size < self.data_size.cast_to_uint()
         {
+            return false;
+        }
+        let in_bounds = |ofs: u32, size: u32| -> bool {
+            ofs.checked_add(size).is_some_and(|end| end <= data_size)
+        };
+        if !in_bounds(
+            self.tables_ofs.cast_to_uint(),
+            self.tables_size.cast_to_uint(),
+        ) || !in_bounds(
+            self.color_endpoints.ofs.cast_to_uint(),
+            self.color_endpoints.size.cast_to_uint(),
+        ) || !in_bounds(
+            self.color_selectors.ofs.cast_to_uint(),
+            self.color_selectors.size.cast_to_uint(),
+        ) || !in_bounds(
+            self.alpha_endpoints.ofs.cast_to_uint(),
+            self.alpha_endpoints.size.cast_to_uint(),
+        ) || !in_bounds(
+            self.alpha_selectors.ofs.cast_to_uint(),
+            self.alpha_selectors.size.cast_to_uint(),
+        ) {
             return false;
         }
         true

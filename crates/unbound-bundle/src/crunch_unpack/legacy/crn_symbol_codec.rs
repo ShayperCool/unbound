@@ -27,13 +27,14 @@ impl Default for symbol_codec<'_> {
 
 impl<'slice> symbol_codec<'slice> {
     pub fn start_decoding(&mut self, p_buf: &'slice [u8], buf_size: u32) -> bool {
-        if buf_size == 0 {
+        if buf_size == 0 || (buf_size as usize) > p_buf.len() {
             return false;
         }
-        self.p_decode_buf = p_buf;
-        self.p_decode_buf_next = p_buf;
+        let slice = &p_buf[..buf_size as usize];
+        self.p_decode_buf = slice;
+        self.p_decode_buf_next = slice;
         self.decode_buf_size = buf_size;
-        self.p_decode_buf_end = (&p_buf[(buf_size - 1) as usize]) as *const u8;
+        self.p_decode_buf_end = (&slice[(buf_size - 1) as usize]) as *const u8;
         self.get_bits_init();
         true
     }
@@ -178,13 +179,13 @@ impl<'slice> symbol_codec<'slice> {
                 let mut c0: u32 = 0;
                 let mut c1: u32 = 0;
                 let mut p = self.p_decode_buf_next;
-                if (&(p[0]) as *const u8) <= self.p_decode_buf_end {
+                if !p.is_empty() && (&(p[0]) as *const u8) <= self.p_decode_buf_end {
                     c0 = p[0] as u32;
                     if (&(p[0]) as *const u8) < self.p_decode_buf_end {
                         p = &p[1..]
                     }
                 };
-                if (&(p[0]) as *const u8) <= self.p_decode_buf_end {
+                if !p.is_empty() && (&(p[0]) as *const u8) <= self.p_decode_buf_end {
                     c1 = p[0] as u32;
                     if (&(p[0]) as *const u8) < self.p_decode_buf_end {
                         p = &p[1..]
@@ -196,7 +197,9 @@ impl<'slice> symbol_codec<'slice> {
                 self.bit_buf |= c << (32 - self.bit_count);
             } else {
                 let c: u32;
-                if (&(self.p_decode_buf_next[0]) as *const u8) <= self.p_decode_buf_end {
+                if !self.p_decode_buf_next.is_empty()
+                    && (&(self.p_decode_buf_next[0]) as *const u8) <= self.p_decode_buf_end
+                {
                     c = self.p_decode_buf_next[0] as u32;
                     if (&(self.p_decode_buf_next[0]) as *const u8) < self.p_decode_buf_end {
                         self.p_decode_buf_next = &self.p_decode_buf_next[1..];
@@ -212,31 +215,58 @@ impl<'slice> symbol_codec<'slice> {
         let sym: u32;
         let mut len: u32;
         if k <= p_tables.table_max_code {
-            let t = p_tables.lookup[(self.bit_buf >> (32 - p_tables.table_bits)) as usize];
+            if p_tables.table_bits == 0 || p_tables.table_bits > 32 {
+                return Err(false);
+            }
+            let idx = (self.bit_buf >> (32 - p_tables.table_bits)) as usize;
+            let Some(&t) = p_tables.lookup.get(idx) else {
+                return Err(false);
+            };
             if t == u32::MAX {
                 return Err(false);
             }
             sym = t & (u16::MAX as u32);
             len = t >> 16;
-            if model.code_sizes[sym as usize] as u32 != len {
+            if len == 0
+                || len > 32
+                || model.code_sizes.get(sym as usize).copied().map(u32::from) != Some(len)
+            {
                 return Err(false);
             }
         } else {
             len = p_tables.decode_start_code_size;
+            if len == 0 {
+                return Err(false);
+            }
             loop {
-                if k <= p_tables.max_codes[(len - 1) as usize] {
+                let Some(&max_code) = p_tables.max_codes.get((len - 1) as usize) else {
+                    return Err(false);
+                };
+                if k <= max_code {
                     break;
                 }
                 len += 1;
             }
-            let val_ptr: i32 =
-                p_tables.val_ptrs[(len - 1) as usize] + (self.bit_buf >> (32 - len)) as i32;
-            if (val_ptr as u32) >= model.total_syms {
+            if len == 0 || len > 32 {
                 return Err(false);
             }
-            sym = p_tables.sorted_symbol_order[val_ptr as usize] as u32;
+            let Some(&vp) = p_tables.val_ptrs.get((len - 1) as usize) else {
+                return Err(false);
+            };
+            let val_ptr: i32 = vp.wrapping_add((self.bit_buf >> (32 - len)) as i32);
+            if val_ptr < 0 || (val_ptr as u32) >= model.total_syms {
+                return Err(false);
+            }
+            let Some(&s) = p_tables.sorted_symbol_order.get(val_ptr as usize) else {
+                return Err(false);
+            };
+            sym = s as u32;
         }
-        self.bit_buf <<= len;
+        if len >= 32 {
+            self.bit_buf = 0;
+        } else {
+            self.bit_buf <<= len;
+        }
         self.bit_count -= len as i32;
         Ok(sym)
     }
@@ -249,14 +279,19 @@ impl<'slice> symbol_codec<'slice> {
     }
 
     fn get_bits(&mut self, num_bits: u32) -> Result<u32, bool> {
+        if num_bits == 0 {
+            return Ok(0);
+        }
         if num_bits > 32 {
             return Err(false);
         }
         while self.bit_count < num_bits as i32 {
             let mut c: u32 = 0;
-            if self.p_decode_buf_next[0] as *const u8 <= self.p_decode_buf_end {
+            if !self.p_decode_buf_next.is_empty()
+                && (&self.p_decode_buf_next[0] as *const u8) <= self.p_decode_buf_end
+            {
                 c = self.p_decode_buf_next[0] as u32;
-                if (self.p_decode_buf_next[0] as *const u8) < self.p_decode_buf_end {
+                if (&self.p_decode_buf_next[0] as *const u8) < self.p_decode_buf_end {
                     self.p_decode_buf_next = &self.p_decode_buf_next[1..];
                 }
             }
@@ -267,7 +302,11 @@ impl<'slice> symbol_codec<'slice> {
             self.bit_buf |= c << (BIT_BUF_SIZE - self.bit_count as usize);
         }
         let result: u32 = self.bit_buf >> (BIT_BUF_SIZE - num_bits as usize);
-        self.bit_buf <<= num_bits;
+        if num_bits >= 32 {
+            self.bit_buf = 0;
+        } else {
+            self.bit_buf <<= num_bits;
+        }
         self.bit_count -= num_bits as i32;
         Ok(result)
     }

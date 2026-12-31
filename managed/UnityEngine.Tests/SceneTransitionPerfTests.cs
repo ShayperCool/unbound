@@ -207,6 +207,8 @@ namespace UnityEngine.Tests
             public Dictionary<int, float> PureCoreLibDict;
             public HashSet<string> CustomComparerSet;
             public Dictionary<string, int> CustomComparerDict;
+            public HashSet<string> DelegateComparerSet;
+            public object CollectibleListRoot;
             public Material RootMaterial;
             public GameObject PrefabRoot;
         }
@@ -234,6 +236,11 @@ namespace UnityEngine.Tests
             foreach (var f in typeof(RectTransform).GetFields(flags))
                 if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
                     Assert.Contains(f.Name, allowedRt);
+
+            var allowedMat = new HashSet<string> { "m_State", "m_SingleTagEnabledShader" };
+            foreach (var f in typeof(Material).GetFields(flags))
+                if (AssetDatabaseRuntime.Reachability.MayReachUnityObject(f.FieldType))
+                    Assert.Contains(f.Name, allowedMat);
 
             var matStateType = typeof(Material).GetNestedType("MaterialState", BindingFlags.NonPublic);
             Assert.NotNull(matStateType);
@@ -264,12 +271,13 @@ namespace UnityEngine.Tests
             var tex = Track(new Texture2D(2, 2) { name = "MatTex" });
             var setMat = Track(new Material(shader) { name = "SetComparerMat" });
             var dictMat = Track(new Material(shader) { name = "DictComparerMat" });
+            var delegateCmpMat = Track(new Material(shader) { name = "DelegateComparerMat" });
             var prefabMat = Track(new Material(shader) { name = "PrefabMat" });
             var prefabGo = Track(new GameObject("PrefabGo"));
             var prefabMr = prefabGo.AddComponent<MeshRenderer>();
             prefabMr.sharedMaterial = prefabMat;
 
-            foreach (var a in new Object[] { shader, parentMat, childMat, tex, setMat, dictMat, prefabMat, prefabGo, prefabMr })
+            foreach (var a in new Object[] { shader, parentMat, childMat, tex, setMat, dictMat, delegateCmpMat, prefabMat, prefabGo, prefabMr })
                 a.IsPersistentAsset = true;
 
             childMat.parent = parentMat;
@@ -282,6 +290,11 @@ namespace UnityEngine.Tests
             holder.PureCoreLibDict = pureDict;
             holder.CustomComparerSet = new HashSet<string>(new AssetHoldingStringComparer(setMat)) { "k" };
             holder.CustomComparerDict = new Dictionary<string, int>(new AssetHoldingStringComparer(dictMat)) { ["k"] = 1 };
+            // CoreLib DelegateEqualityComparer<T> from EqualityComparer<T>.Create can close over UnityEngine.Object.
+            holder.DelegateComparerSet = new HashSet<string>(
+                EqualityComparer<string>.Create(
+                    (a, b) => ReferenceEquals(delegateCmpMat, delegateCmpMat) && string.Equals(a, b, StringComparison.Ordinal),
+                    s => s?.GetHashCode() ?? 0)) { "d" };
             holder.RootMaterial = childMat;
             holder.PrefabRoot = prefabGo;
 
@@ -289,13 +302,14 @@ namespace UnityEngine.Tests
             var seen = AssetDatabaseRuntime.Reachability.Walk();
 
             // All genuinely reachable assets must be found (including through custom comparers,
-            // Material parent/shader/texture, and persistent prefab GameObject components).
+            // CoreLib DelegateEqualityComparer<T>, Material parent/shader/texture, and persistent prefab GameObject components).
             Assert.Contains(shader, seen);
             Assert.Contains(parentMat, seen);
             Assert.Contains(childMat, seen);
             Assert.Contains(tex, seen);
             Assert.Contains(setMat, seen);
             Assert.Contains(dictMat, seen);
+            Assert.Contains(delegateCmpMat, seen);
             Assert.Contains(prefabGo, seen);
             Assert.Contains(prefabMr, seen);
             Assert.Contains(prefabMat, seen);
@@ -305,6 +319,32 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain(pureDict, seen);
             // Exact Material walker must not push internal m_Textures dictionary into Seen.
             Assert.DoesNotContain(childMat.m_Textures, seen);
+
+            // Constructed generic types over collectible dynamic types (e.g. List<CollectibleType>)
+            // must NOT be cached in the permanent non-collectible ConcurrentDictionary table.
+            var dynAsm = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(
+                new AssemblyName("CollectibleReachabilityCheck"), System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect);
+            var dynMod = dynAsm.DefineDynamicModule("Main");
+            var dynTypeBuilder = dynMod.DefineType("DynamicItem", TypeAttributes.Public | TypeAttributes.Sealed);
+            dynTypeBuilder.DefineField("Mat", typeof(Material), FieldAttributes.Public);
+            var dynType = dynTypeBuilder.CreateType()!;
+            var collectibleListType = typeof(List<>).MakeGenericType(dynType);
+            Assert.True(collectibleListType.IsCollectible);
+            Assert.False(collectibleListType.Assembly.IsCollectible);
+            var listInstance = Activator.CreateInstance(collectibleListType)!;
+            var itemInstance = Activator.CreateInstance(dynType)!;
+            var dynMat = Track(new Material(shader) { name = "CollectibleListMat" });
+            dynMat.IsPersistentAsset = true;
+            dynType.GetField("Mat")!.SetValue(itemInstance, dynMat);
+            collectibleListType.GetMethod("Add")!.Invoke(listInstance, new[] { itemInstance });
+            var rootObjField = typeof(CustomContainerHolder).GetField(nameof(CustomContainerHolder.CollectibleListRoot));
+            rootObjField!.SetValue(holder, listInstance);
+            var seen2 = AssetDatabaseRuntime.Reachability.Walk();
+            Assert.Contains(dynMat, seen2);
+            var fastTable = (System.Collections.IDictionary)typeof(AssetDatabaseRuntime.Reachability)
+                .GetField("s_FastUnityObjectWalkers", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            Assert.False(fastTable.Contains(collectibleListType), "Constructed generic over a collectible type must not be stored in permanent ConcurrentDictionary.");
+            rootObjField.SetValue(holder, null);
         }
 
         [Fact]

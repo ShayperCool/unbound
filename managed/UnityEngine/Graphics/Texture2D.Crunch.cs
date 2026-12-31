@@ -71,6 +71,7 @@ namespace UnityEngine
         void EnterCrunchStore()
         {
             var raw = CrunchArchive().ToArray();
+            m_CrunchPreUnpacked = false;
             var offsets = new int[m_SourceMips + 1];
             for (int mip = 0; mip < m_SourceMips; mip++) offsets[mip + 1] = checked(offsets[mip] + SourceLevelSize(mip));
             m_CrunchArchiveLength = raw.Length;

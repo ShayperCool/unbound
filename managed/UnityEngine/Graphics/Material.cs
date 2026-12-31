@@ -249,6 +249,7 @@ namespace UnityEngine
         internal Dictionary<int, Matrix4x4> m_Matrices { get => m_State.m_Matrices; }
         internal Dictionary<int, TextureSlot> m_Textures { get => m_State.m_Textures; }
         internal bool HasReachabilityState => m_State != null;
+        internal Shader ReachabilitySingleTagShader => m_SingleTagEnabledShader;
         internal Shader ReachabilityShader => m_State.m_Shader;
         internal Material ReachabilityParent => m_State.m_Parent;
         internal Shader ReachabilitySheetShader => m_State.m_Sheet?.FilledFor;

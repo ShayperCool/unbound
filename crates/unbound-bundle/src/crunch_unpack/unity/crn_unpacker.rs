@@ -69,11 +69,15 @@ impl<'slice> CrnUnpacker<'slice> {
         true
     }
     pub fn init_tables(&mut self) -> bool {
-        let mut res: bool;
-        res = self.codec.start_decoding(
-            &self.p_data[self.p_header.tables_ofs.cast_to_uint() as usize..],
-            self.p_header.tables_size.cast_to_uint(),
-        );
+        let Some(tables_slice) = self
+            .p_data
+            .get(self.p_header.tables_ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res: bool = self
+            .codec
+            .start_decoding(tables_slice, self.p_header.tables_size.cast_to_uint());
         if !res {
             return res;
         }
@@ -162,11 +166,15 @@ impl<'slice> CrnUnpacker<'slice> {
             || self.p_header.format.cast_to_uint() == CrnFormat::Etc2 as u32
             || self.p_header.format.cast_to_uint() == CrnFormat::Etc2a as u32;
         self.color_endpoints.resize(num_color_endpoints as usize, 0);
-        let mut res: bool;
-        res = self.codec.start_decoding(
-            &self.p_data[self.p_header.color_endpoints.ofs.cast_to_uint() as usize..],
-            self.p_header.color_endpoints.size.cast_to_uint(),
-        );
+        let Some(ep_slice) = self
+            .p_data
+            .get(self.p_header.color_endpoints.ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res: bool = self
+            .codec
+            .start_decoding(ep_slice, self.p_header.color_endpoints.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -236,12 +244,15 @@ impl<'slice> CrnUnpacker<'slice> {
         let has_subblocks: bool = self.p_header.format.cast_to_uint() == CrnFormat::Etc1 as u32
             || self.p_header.format.cast_to_uint() == CrnFormat::Etc2 as u32
             || self.p_header.format.cast_to_uint() == CrnFormat::Etc2a as u32;
-        let mut res: bool;
-        // Return value here is ignored in the original code.
-        res = self.codec.start_decoding(
-            &self.p_data[(self.p_header.color_selectors.ofs.cast_to_uint() as usize)..],
-            self.p_header.color_selectors.size.cast_to_uint(),
-        );
+        let Some(sel_slice) = self
+            .p_data
+            .get((self.p_header.color_selectors.ofs.cast_to_uint() as usize)..)
+        else {
+            return false;
+        };
+        let mut res: bool = self
+            .codec
+            .start_decoding(sel_slice, self.p_header.color_selectors.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -297,11 +308,15 @@ impl<'slice> CrnUnpacker<'slice> {
     }
     pub fn decode_alpha_endpoints(&mut self) -> bool {
         let num_alpha_endpoints = self.p_header.alpha_endpoints.num.cast_to_uint();
-        let mut res: bool;
-        res = self.codec.start_decoding(
-            &self.p_data[self.p_header.alpha_endpoints.ofs.cast_to_uint() as usize..],
-            self.p_header.alpha_endpoints.size.cast_to_uint(),
-        );
+        let Some(ep_slice) = self
+            .p_data
+            .get(self.p_header.alpha_endpoints.ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res: bool = self
+            .codec
+            .start_decoding(ep_slice, self.p_header.alpha_endpoints.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -331,10 +346,15 @@ impl<'slice> CrnUnpacker<'slice> {
         true
     }
     pub fn decode_alpha_selectors(&mut self) -> bool {
-        let mut res = self.codec.start_decoding(
-            &self.p_data[self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..],
-            self.p_header.alpha_selectors.size.cast_to_uint(),
-        );
+        let Some(sel_slice) = self
+            .p_data
+            .get(self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res = self
+            .codec
+            .start_decoding(sel_slice, self.p_header.alpha_selectors.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -382,10 +402,15 @@ impl<'slice> CrnUnpacker<'slice> {
         true
     }
     pub fn decode_alpha_selectors_etc(&mut self) -> bool {
-        let mut res = self.codec.start_decoding(
-            &self.p_data[self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..],
-            self.p_header.alpha_selectors.size.cast_to_uint(),
-        );
+        let Some(sel_slice) = self
+            .p_data
+            .get(self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res = self
+            .codec
+            .start_decoding(sel_slice, self.p_header.alpha_selectors.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -456,10 +481,15 @@ impl<'slice> CrnUnpacker<'slice> {
         true
     }
     pub fn decode_alpha_selectors_etcs(&mut self) -> bool {
-        let mut res = self.codec.start_decoding(
-            &self.p_data[self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..],
-            self.p_header.alpha_selectors.size.cast_to_uint(),
-        );
+        let Some(sel_slice) = self
+            .p_data
+            .get(self.p_header.alpha_selectors.ofs.cast_to_uint() as usize..)
+        else {
+            return false;
+        };
+        let mut res = self
+            .codec
+            .start_decoding(sel_slice, self.p_header.alpha_selectors.size.cast_to_uint());
         if !res {
             return res;
         }
@@ -527,16 +557,23 @@ impl<'slice> CrnUnpacker<'slice> {
         row_pitch_in_bytes: u32,
         level_index: u32,
     ) -> Result<alloc::vec::Vec<u8>, &'static str> {
-        let cur_level_ofs = self.p_header.level_ofs[level_index as usize].cast_to_uint();
+        let level_idx = level_index as usize;
+        if level_idx >= self.p_header.level_ofs.len() {
+            return Err("Level index out of range.");
+        }
+        let cur_level_ofs = self.p_header.level_ofs[level_idx].cast_to_uint();
         let mut next_level_ofs = self.data_size;
-        if (level_index + 1) < (self.p_header.levels.cast_to_uint()) {
-            next_level_ofs = self.p_header.level_ofs[(level_index + 1) as usize].cast_to_uint();
+        if (level_idx + 1) < self.p_header.level_ofs.len() {
+            next_level_ofs = self.p_header.level_ofs[level_idx + 1].cast_to_uint();
         }
         if next_level_ofs <= cur_level_ofs {
             return Err("Level offset mismatch.");
         }
+        let Some(level_slice) = self.p_data.get(cur_level_ofs as usize..) else {
+            return Err("Level offset out of range.");
+        };
         self.unpack_level_2(
-            &self.p_data[cur_level_ofs as usize..],
+            level_slice,
             next_level_ofs - cur_level_ofs,
             dst_size_in_bytes,
             row_pitch_in_bytes,
@@ -636,10 +673,14 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_color_endpoints: u32 = self.color_endpoints.len() as u32;
+        let num_color_endpoints: usize = self.color_endpoints.len();
+        if num_color_endpoints == 0 || self.color_selectors.is_empty() {
+            return Err("Missing DXT1 Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 1)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 1) as isize;
         if self.block_buffer.len() < width as usize {
             self.block_buffer
                 .resize(width as usize, BlockBufferElement::default());
@@ -674,8 +715,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXT1 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                         buffer.color_endpoint_index = color_endpoint_index as u16;
                     } else if endpoint_reference == 1 {
@@ -688,20 +729,26 @@ impl<'slice> CrnUnpacker<'slice> {
                         Err(_) => return Err("Failed to decode DXT1 Texture."),
                     } as usize;
                     if visible {
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos,
-                            self.color_endpoints[color_endpoint_index]
-                        );
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos + 1,
-                            self.color_selectors[color_selector_index]
-                        );
+                        let Some(&color_ep) = self.color_endpoints.get(color_endpoint_index) else {
+                            return Err("DXT1 color endpoint index out of range.");
+                        };
+                        let Some(&color_sel) = self.color_selectors.get(color_selector_index)
+                        else {
+                            return Err("DXT1 color selector index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(2)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("DXT1 output write out of range.");
+                        }
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos, color_ep);
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos + 1, color_sel);
                     }
                     data_pos += 2;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
@@ -713,11 +760,19 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_color_endpoints: u32 = self.color_endpoints.len() as u32;
-        let num_alpha_endpoints: u32 = self.alpha_endpoints.len() as u32;
+        let num_color_endpoints: usize = self.color_endpoints.len();
+        let num_alpha_endpoints: usize = self.alpha_endpoints.len();
+        if num_color_endpoints == 0
+            || self.color_selectors.is_empty()
+            || num_alpha_endpoints == 0
+            || self.alpha_selectors.is_empty()
+        {
+            return Err("Missing DXT5 Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 2)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 2) as isize;
         if self.block_buffer.len() < width as usize {
             self.block_buffer
                 .resize(width as usize, BlockBufferElement::default());
@@ -753,8 +808,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXT5 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                         buffer.color_endpoint_index = color_endpoint_index as u16;
 
@@ -763,8 +818,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXT5 Texture."),
                         } as usize;
-                        if alpha0_endpoint_index >= num_alpha_endpoints as usize {
-                            alpha0_endpoint_index -= num_alpha_endpoints as usize;
+                        if alpha0_endpoint_index >= num_alpha_endpoints {
+                            alpha0_endpoint_index -= num_alpha_endpoints;
                         }
                         buffer.alpha0_endpoint_index = alpha0_endpoint_index as u16;
                     } else if endpoint_reference == 1 {
@@ -784,32 +839,49 @@ impl<'slice> CrnUnpacker<'slice> {
                         Err(_) => return Err("Failed to decode DXT5 Texture."),
                     } as usize;
                     if visible {
-                        let p_alpha0_selectors = &self.alpha_selectors[alpha0_selector_index * 3..];
+                        let Some(alpha_off) = alpha0_selector_index.checked_mul(3) else {
+                            return Err("DXT5 alpha selector index overflow.");
+                        };
+                        let Some(p_alpha0_selectors) = alpha_off
+                            .checked_add(3)
+                            .and_then(|end| self.alpha_selectors.get(alpha_off..end))
+                        else {
+                            return Err("DXT5 alpha selector index out of range.");
+                        };
+                        let Some(&alpha_ep) = self.alpha_endpoints.get(alpha0_endpoint_index)
+                        else {
+                            return Err("DXT5 alpha endpoint index out of range.");
+                        };
+                        let Some(&color_ep) = self.color_endpoints.get(color_endpoint_index) else {
+                            return Err("DXT5 color endpoint index out of range.");
+                        };
+                        let Some(&color_sel) = self.color_selectors.get(color_selector_index)
+                        else {
+                            return Err("DXT5 color selector index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(4)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("DXT5 output write out of range.");
+                        }
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos,
-                            self.alpha_endpoints[alpha0_endpoint_index] as u32
-                                | ((p_alpha0_selectors[0] as u32) << 16)
+                            alpha_ep as u32 | ((p_alpha0_selectors[0] as u32) << 16)
                         );
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos + 1,
                             (p_alpha0_selectors[1] as u32) | ((p_alpha0_selectors[2] as u32) << 16)
                         );
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos + 2,
-                            self.color_endpoints[color_endpoint_index]
-                        );
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos + 3,
-                            self.color_selectors[color_selector_index]
-                        );
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos + 2, color_ep);
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos + 3, color_sel);
                     }
                     data_pos += 4;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
@@ -821,10 +893,14 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_alpha_endpoints: u32 = self.alpha_endpoints.len() as u32;
+        let num_alpha_endpoints: usize = self.alpha_endpoints.len();
+        if num_alpha_endpoints == 0 || self.alpha_selectors.is_empty() {
+            return Err("Missing DXT5A Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 1)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 1) as isize;
         if self.block_buffer.len() < width as usize {
             self.block_buffer
                 .resize(width as usize, BlockBufferElement::default());
@@ -859,8 +935,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXT5A Texture."),
                         } as usize;
-                        if alpha0_endpoint_index >= num_alpha_endpoints as usize {
-                            alpha0_endpoint_index -= num_alpha_endpoints as usize;
+                        if alpha0_endpoint_index >= num_alpha_endpoints {
+                            alpha0_endpoint_index -= num_alpha_endpoints;
                         }
                         buffer.alpha0_endpoint_index = alpha0_endpoint_index as u16;
                     } else if endpoint_reference == 1 {
@@ -874,12 +950,30 @@ impl<'slice> CrnUnpacker<'slice> {
                         Err(_) => return Err("Failed to decode DXT5A Texture."),
                     } as usize;
                     if visible {
-                        let p_alpha0_selectors = &self.alpha_selectors[alpha0_selector_index * 3..];
+                        let Some(alpha_off) = alpha0_selector_index.checked_mul(3) else {
+                            return Err("DXT5A alpha selector index overflow.");
+                        };
+                        let Some(p_alpha0_selectors) = alpha_off
+                            .checked_add(3)
+                            .and_then(|end| self.alpha_selectors.get(alpha_off..end))
+                        else {
+                            return Err("DXT5A alpha selector index out of range.");
+                        };
+                        let Some(&alpha_ep) = self.alpha_endpoints.get(alpha0_endpoint_index)
+                        else {
+                            return Err("DXT5A alpha endpoint index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(2)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("DXT5A output write out of range.");
+                        }
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos,
-                            self.alpha_endpoints[alpha0_endpoint_index] as u32
-                                | ((p_alpha0_selectors[0] as u32) << 16)
+                            alpha_ep as u32 | ((p_alpha0_selectors[0] as u32) << 16)
                         );
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
@@ -889,7 +983,7 @@ impl<'slice> CrnUnpacker<'slice> {
                     }
                     data_pos += 2;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
@@ -901,10 +995,14 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_alpha_endpoints: u32 = self.alpha_endpoints.len() as u32;
+        let num_alpha_endpoints: usize = self.alpha_endpoints.len();
+        if num_alpha_endpoints == 0 || self.alpha_selectors.is_empty() {
+            return Err("Missing DXN Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 2)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 2) as isize;
         if self.block_buffer.len() < width as usize {
             self.block_buffer
                 .resize(width as usize, BlockBufferElement::default());
@@ -940,8 +1038,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXN Texture."),
                         } as usize;
-                        if alpha0_endpoint_index >= num_alpha_endpoints as usize {
-                            alpha0_endpoint_index -= num_alpha_endpoints as usize;
+                        if alpha0_endpoint_index >= num_alpha_endpoints {
+                            alpha0_endpoint_index -= num_alpha_endpoints;
                         }
                         buffer.alpha0_endpoint_index = alpha0_endpoint_index as u16;
 
@@ -950,8 +1048,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode DXN Texture."),
                         } as usize;
-                        if alpha1_endpoint_index >= num_alpha_endpoints as usize {
-                            alpha1_endpoint_index -= num_alpha_endpoints as usize;
+                        if alpha1_endpoint_index >= num_alpha_endpoints {
+                            alpha1_endpoint_index -= num_alpha_endpoints;
                         }
                         buffer.alpha1_endpoint_index = alpha1_endpoint_index as u16;
                     } else if endpoint_reference == 1 {
@@ -972,13 +1070,43 @@ impl<'slice> CrnUnpacker<'slice> {
                         Err(_) => return Err("Failed to decode DXN Texture."),
                     } as usize;
                     if visible {
-                        let p_alpha0_selectors = &self.alpha_selectors[alpha0_selector_index * 3..];
-                        let p_alpha1_selectors = &self.alpha_selectors[alpha1_selector_index * 3..];
+                        let Some(a0_off) = alpha0_selector_index.checked_mul(3) else {
+                            return Err("DXN alpha0 selector index overflow.");
+                        };
+                        let Some(p_alpha0_selectors) = a0_off
+                            .checked_add(3)
+                            .and_then(|end| self.alpha_selectors.get(a0_off..end))
+                        else {
+                            return Err("DXN alpha0 selector index out of range.");
+                        };
+                        let Some(a1_off) = alpha1_selector_index.checked_mul(3) else {
+                            return Err("DXN alpha1 selector index overflow.");
+                        };
+                        let Some(p_alpha1_selectors) = a1_off
+                            .checked_add(3)
+                            .and_then(|end| self.alpha_selectors.get(a1_off..end))
+                        else {
+                            return Err("DXN alpha1 selector index out of range.");
+                        };
+                        let Some(&alpha0_ep) = self.alpha_endpoints.get(alpha0_endpoint_index)
+                        else {
+                            return Err("DXN alpha0 endpoint index out of range.");
+                        };
+                        let Some(&alpha1_ep) = self.alpha_endpoints.get(alpha1_endpoint_index)
+                        else {
+                            return Err("DXN alpha1 endpoint index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(4)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("DXN output write out of range.");
+                        }
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos,
-                            self.alpha_endpoints[alpha0_endpoint_index] as u32
-                                | ((p_alpha0_selectors[0] as u32) << 16)
+                            alpha0_ep as u32 | ((p_alpha0_selectors[0] as u32) << 16)
                         );
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
@@ -988,8 +1116,7 @@ impl<'slice> CrnUnpacker<'slice> {
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos + 2,
-                            self.alpha_endpoints[alpha1_endpoint_index] as u32
-                                | ((p_alpha1_selectors[0] as u32) << 16)
+                            alpha1_ep as u32 | ((p_alpha1_selectors[0] as u32) << 16)
                         );
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
@@ -999,7 +1126,7 @@ impl<'slice> CrnUnpacker<'slice> {
                     }
                     data_pos += 4;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
@@ -1011,10 +1138,14 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_color_endpoints: u32 = self.color_endpoints.len() as u32;
+        let num_color_endpoints: usize = self.color_endpoints.len();
+        if num_color_endpoints == 0 || self.color_selectors.is_empty() {
+            return Err("Missing ETC1 Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 1)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 1) as isize;
         if self.block_buffer.len() < (width << 1) as usize {
             self.block_buffer
                 .resize((width << 1) as usize, BlockBufferElement::default());
@@ -1048,8 +1179,8 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode ETC1 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                         buffer.color_endpoint_index = color_endpoint_index as u16;
                     } else if (endpoint_reference & 3) == 1 {
@@ -1061,7 +1192,10 @@ impl<'slice> CrnUnpacker<'slice> {
                         color_endpoint_index = buffer.color_endpoint_index as usize;
                     }
                     endpoint_reference >>= 2;
-                    let e0 = self.color_endpoints[color_endpoint_index].to_le_bytes();
+                    let Some(&ep0) = self.color_endpoints.get(color_endpoint_index) else {
+                        return Err("ETC1 color endpoint 0 index out of range.");
+                    };
+                    let e0 = ep0.to_le_bytes();
                     let selector_index: usize = match self.codec.decode(&self.selector_delta_dm[0])
                     {
                         Ok(s) => s,
@@ -1073,15 +1207,18 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode ETC1 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                     }
                     diagonal_color_endpoint_index =
                         self.block_buffer[x << 1 | 1].color_endpoint_index as usize;
                     self.block_buffer[x << 1 | 1].color_endpoint_index =
                         color_endpoint_index as u16;
-                    let e1 = self.color_endpoints[color_endpoint_index].to_le_bytes();
+                    let Some(&ep1) = self.color_endpoints.get(color_endpoint_index) else {
+                        return Err("ETC1 color endpoint 1 index out of range.");
+                    };
+                    let e1 = ep1.to_le_bytes();
                     if visible {
                         let flip: u8 = endpoint_reference >> 1 ^ 1;
                         let mut diff: u8 = 1;
@@ -1102,19 +1239,28 @@ impl<'slice> CrnUnpacker<'slice> {
                             }
                         }
                         block_endpoint[3] = e0[3] << 5 | e1[3] << 2 | diff << 1 | flip;
+                        let Some(&color_sel) = self
+                            .color_selectors
+                            .get(selector_index.wrapping_shl(1) | (flip as usize))
+                        else {
+                            return Err("ETC1 color selector index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(2)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("ETC1 output write out of range.");
+                        }
                         p_dst[data_pos * 4] = block_endpoint[0];
                         p_dst[data_pos * 4 + 1] = block_endpoint[1];
                         p_dst[data_pos * 4 + 2] = block_endpoint[2];
                         p_dst[data_pos * 4 + 3] = block_endpoint[3];
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos + 1,
-                            self.color_selectors[selector_index << 1 | (flip as usize)]
-                        );
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos + 1, color_sel);
                     }
                     data_pos += 2;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
@@ -1126,11 +1272,19 @@ impl<'slice> CrnUnpacker<'slice> {
         output_width: u32,
         output_height: u32,
     ) -> Result<bool, &'static str> {
-        let num_color_endpoints: u32 = self.color_endpoints.len() as u32;
-        let num_alpha_endpoints: u32 = self.alpha_endpoints.len() as u32;
+        let num_color_endpoints: usize = self.color_endpoints.len();
+        let num_alpha_endpoints: usize = self.alpha_endpoints.len();
+        if num_color_endpoints == 0
+            || self.color_selectors.is_empty()
+            || num_alpha_endpoints == 0
+            || self.alpha_selectors.is_empty()
+        {
+            return Err("Missing ETC2A Crunch palettes.");
+        }
         let width: u32 = (output_width + 1) & !1;
         let height: u32 = (output_height + 1) & !1;
-        let delta_pitch_in_dwords: i32 = ((output_pitch_in_bytes >> 2) - (width << 2)) as i32;
+        let delta_pitch_in_dwords: isize =
+            (output_pitch_in_bytes >> 2) as isize - (width << 2) as isize;
         if self.block_buffer.len() < (width << 1) as usize {
             self.block_buffer
                 .resize((width << 1) as usize, BlockBufferElement::default());
@@ -1166,16 +1320,16 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode ETC2 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                         alpha0_endpoint_index += match self.codec.decode(&self.endpoint_delta_dm[1])
                         {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode ETC2 Texture."),
                         } as usize;
-                        if alpha0_endpoint_index >= num_alpha_endpoints as usize {
-                            alpha0_endpoint_index -= num_alpha_endpoints as usize;
+                        if alpha0_endpoint_index >= num_alpha_endpoints {
+                            alpha0_endpoint_index -= num_alpha_endpoints;
                         }
                         buffer.color_endpoint_index = color_endpoint_index as u16;
                         buffer.alpha0_endpoint_index = alpha0_endpoint_index as u16;
@@ -1192,7 +1346,10 @@ impl<'slice> CrnUnpacker<'slice> {
                         alpha0_endpoint_index = buffer.alpha0_endpoint_index as usize;
                     }
                     endpoint_reference >>= 2;
-                    let e0 = self.color_endpoints[color_endpoint_index].to_le_bytes();
+                    let Some(&ep0) = self.color_endpoints.get(color_endpoint_index) else {
+                        return Err("ETC2 color endpoint 0 index out of range.");
+                    };
+                    let e0 = ep0.to_le_bytes();
                     let color_selector_index: usize =
                         match self.codec.decode(&self.selector_delta_dm[0]) {
                             Ok(s) => s,
@@ -1209,11 +1366,14 @@ impl<'slice> CrnUnpacker<'slice> {
                             Ok(s) => s,
                             Err(_) => return Err("Failed to decode ETC2 Texture."),
                         } as usize;
-                        if color_endpoint_index >= num_color_endpoints as usize {
-                            color_endpoint_index -= num_color_endpoints as usize;
+                        if color_endpoint_index >= num_color_endpoints {
+                            color_endpoint_index -= num_color_endpoints;
                         }
                     }
-                    let e1 = self.color_endpoints[color_endpoint_index].to_le_bytes();
+                    let Some(&ep1) = self.color_endpoints.get(color_endpoint_index) else {
+                        return Err("ETC2 color endpoint 1 index out of range.");
+                    };
+                    let e1 = ep1.to_le_bytes();
                     diagonal_color_endpoint_index =
                         self.block_buffer[x << 1 | 1].color_endpoint_index as usize;
                     diagonal_alpha0_endpoint_index =
@@ -1242,16 +1402,39 @@ impl<'slice> CrnUnpacker<'slice> {
                             }
                         }
                         block_endpoint[3] = e0[3] << 5 | e1[3] << 2 | diff << 1 | flip;
-                        let p_alpha0_selectors: &[u16] = if flip != 0 {
-                            &self.alpha_selectors[alpha0_selector_index * 6 + 3..]
-                        } else {
-                            &self.alpha_selectors[alpha0_selector_index * 6..]
+                        let Some(alpha_off) = alpha0_selector_index
+                            .checked_mul(6)
+                            .and_then(|o| if flip != 0 { o.checked_add(3) } else { Some(o) })
+                        else {
+                            return Err("ETC2 alpha selector index overflow.");
                         };
+                        let Some(p_alpha0_selectors) = alpha_off
+                            .checked_add(3)
+                            .and_then(|end| self.alpha_selectors.get(alpha_off..end))
+                        else {
+                            return Err("ETC2 alpha selector index out of range.");
+                        };
+                        let Some(&alpha_ep) = self.alpha_endpoints.get(alpha0_endpoint_index)
+                        else {
+                            return Err("ETC2 alpha endpoint index out of range.");
+                        };
+                        let Some(&color_sel) = self
+                            .color_selectors
+                            .get(color_selector_index.wrapping_shl(1) | (flip as usize))
+                        else {
+                            return Err("ETC2 color selector index out of range.");
+                        };
+                        if data_pos
+                            .checked_add(4)
+                            .and_then(|end| end.checked_mul(4))
+                            .is_none_or(|end| end > p_dst.len())
+                        {
+                            return Err("ETC2 output write out of range.");
+                        }
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
                             data_pos,
-                            self.alpha_endpoints[alpha0_endpoint_index] as u32
-                                | ((p_alpha0_selectors[0] as u32) << 16)
+                            alpha_ep as u32 | ((p_alpha0_selectors[0] as u32) << 16)
                         );
                         WRITE_TO_INT_BUFFER!(
                             p_dst,
@@ -1262,15 +1445,11 @@ impl<'slice> CrnUnpacker<'slice> {
                         p_dst[(data_pos + 2) * 4 + 1] = block_endpoint[1];
                         p_dst[(data_pos + 2) * 4 + 2] = block_endpoint[2];
                         p_dst[(data_pos + 2) * 4 + 3] = block_endpoint[3];
-                        WRITE_TO_INT_BUFFER!(
-                            p_dst,
-                            data_pos + 3,
-                            self.color_selectors[color_selector_index << 1 | (flip as usize)]
-                        );
+                        WRITE_TO_INT_BUFFER!(p_dst, data_pos + 3, color_sel);
                     }
                     data_pos += 4;
                 }
-                data_pos += delta_pitch_in_dwords as usize;
+                data_pos = data_pos.wrapping_add_signed(delta_pitch_in_dwords);
             }
         }
         Ok(true)
