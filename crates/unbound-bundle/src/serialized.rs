@@ -1496,8 +1496,12 @@ fn merge_schema(a: FieldSchema, b: FieldSchema, class_id: i32, field_name: &str)
             Map(ma)
         }
         (PPtr, Map(m)) | (Map(m), PPtr) => {
-            let pptr_map = vec![("m_FileID".into(), SInt32), ("m_PathID".into(), SInt64)];
-            merge_schema(Map(pptr_map), Map(m), class_id, field_name)
+            if m.is_empty() {
+                PPtr
+            } else {
+                let pptr_map = vec![("m_FileID".into(), SInt32), ("m_PathID".into(), SInt64)];
+                merge_schema(Map(pptr_map), Map(m), class_id, field_name)
+            }
         }
         (SmallInt, SInt32) | (SInt32, SmallInt) => SInt32,
         (SmallInt | SInt32, SInt64) | (SInt64, SmallInt | SInt32) => SInt64,
@@ -1515,10 +1519,11 @@ fn merge_schema(a: FieldSchema, b: FieldSchema, class_id: i32, field_name: &str)
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
         ) => String,
-        (TypelessData, String) | (String, TypelessData) => TypelessData,
-        // Preserve structured maps/seqs if mixed with a scalar/null fallback.
+        // Preserve structured maps/seqs/PPtrs/binary blobs if mixed with a scalar/null fallback.
         (Map(m), _) | (_, Map(m)) => Map(m),
         (Seq(s), _) | (_, Seq(s)) => Seq(s),
+        (PPtr, _) | (_, PPtr) => PPtr,
+        (TypelessData, _) | (_, TypelessData) => TypelessData,
         (_, other) => other,
     }
 }
@@ -1556,9 +1561,9 @@ fn infer_schema_inner(
                 let s = infer_schema_inner(class_id, "data", item, elem_force_text, ref_schemas);
                 elem = merge_schema(elem, s, class_id, "data");
             }
-            if elem == FieldSchema::Null {
-                elem = FieldSchema::String;
-            }
+            // Leave empty sequences as `Seq(Null)` until `normalize_schema_for_wire` so merging
+            // across sibling array elements or `ref_schemas` preserves any concrete element type
+            // (e.g. `PPtr`, `SInt32`, `Float`) instead of downgrading to `String`.
             FieldSchema::Seq(Box::new(elem))
         }
         Value::Map(map) => {
@@ -1976,6 +1981,7 @@ fn write_value_by_schema(
 
 fn normalize_schema_for_wire(schema: &mut FieldSchema) {
     match schema {
+        FieldSchema::Null => *schema = FieldSchema::String,
         FieldSchema::SmallInt => *schema = FieldSchema::SInt32,
         FieldSchema::Seq(elem) => normalize_schema_for_wire(elem),
         FieldSchema::Map(fields) => {
@@ -3220,5 +3226,280 @@ mod tests {
             .expect("closure");
         let ids: Vec<i64> = closure.iter().map(|d| d.file_id).collect();
         assert_eq!(ids, vec![158, 159]);
+    }
+
+    #[test]
+    fn write_serialized_file_preserves_typed_seq_schemas_when_merged_with_empty_sequences() {
+        let pptr = |file_id: &str, path_id: &str| {
+            Value::Map(Map::from(vec![
+                ("m_FileID".to_string(), Value::Scalar(file_id.to_string())),
+                ("m_PathID".to_string(), Value::Scalar(path_id.to_string())),
+            ]))
+        };
+        let entry = |targets: Vec<Value>,
+                     reverse_targets: Vec<Value>,
+                     ints: Vec<Value>,
+                     floats: Vec<Value>,
+                     always_empty: Vec<Value>,
+                     nested: Vec<Value>| {
+            Value::Map(Map::from(vec![
+                ("m_Targets".to_string(), Value::Seq(targets)),
+                ("m_ReverseTargets".to_string(), Value::Seq(reverse_targets)),
+                ("m_Ints".to_string(), Value::Seq(ints)),
+                ("m_Floats".to_string(), Value::Seq(floats)),
+                ("m_AlwaysEmpty".to_string(), Value::Seq(always_empty)),
+                ("m_Nested".to_string(), Value::Seq(nested)),
+            ]))
+        };
+
+        let ref_entry = |rid: &str, refs: Vec<Value>| {
+            Value::Map(Map::from(vec![
+                ("rid".to_string(), Value::Scalar(rid.to_string())),
+                (
+                    "type".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("class".to_string(), Value::Scalar("RefNode".to_string())),
+                        ("ns".to_string(), Value::Scalar("Game".to_string())),
+                        (
+                            "asm".to_string(),
+                            Value::Scalar("Assembly-CSharp".to_string()),
+                        ),
+                    ])),
+                ),
+                (
+                    "data".to_string(),
+                    Value::Map(Map::from(vec![("m_Refs".to_string(), Value::Seq(refs))])),
+                ),
+            ]))
+        };
+
+        // Element 0 has non-empty PPtr/int/float/nested arrays; element 1 has empty `[]` for the
+        // same fields. Merging across elements must keep the concrete element schema rather than
+        // downgrading to `string` and dropping PPtrs.
+        let doc = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 42,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".to_string(), Value::Scalar("Pipeline".to_string())),
+                ("m_GameObject".to_string(), pptr("0", "10")),
+                ("m_Script".to_string(), pptr("1", "11500000")),
+                (
+                    "m_Groups".to_string(),
+                    Value::Seq(vec![Value::Map(Map::from(vec![(
+                        "m_Items".to_string(),
+                        Value::Seq(vec![
+                            entry(
+                                vec![pptr("0", "8075470048662599355")],
+                                vec![],
+                                vec![
+                                    Value::Scalar("7".to_string()),
+                                    Value::Scalar("9".to_string()),
+                                ],
+                                vec![Value::Scalar("0.5".to_string())],
+                                vec![],
+                                vec![Value::Seq(vec![pptr("0", "99")]), Value::Seq(vec![])],
+                            ),
+                            entry(
+                                vec![],
+                                vec![pptr("1", "2100000")],
+                                vec![],
+                                vec![],
+                                vec![],
+                                vec![Value::Seq(vec![]), Value::Seq(vec![pptr("0", "100")])],
+                            ),
+                        ]),
+                    )]))]),
+                ),
+                (
+                    "references".to_string(),
+                    Value::Map(Map::from(vec![(
+                        "RefIds".to_string(),
+                        Value::Seq(vec![ref_entry("1", vec![pptr("0", "555")])]),
+                    )])),
+                ),
+            ])),
+        };
+        let doc_empty_ref = unbound_yaml::Document {
+            class_id: 114,
+            file_id: 43,
+            stripped: false,
+            type_name: "MonoBehaviour".to_string(),
+            body: Value::Map(Map::from(vec![
+                (
+                    "m_Name".to_string(),
+                    Value::Scalar("PipelineEmptyRef".to_string()),
+                ),
+                ("m_GameObject".to_string(), pptr("0", "11")),
+                ("m_Script".to_string(), pptr("1", "11500000")),
+                (
+                    "references".to_string(),
+                    Value::Map(Map::from(vec![(
+                        "RefIds".to_string(),
+                        Value::Seq(vec![ref_entry("2", vec![])]),
+                    )])),
+                ),
+            ])),
+        };
+        let external = External {
+            guid: [0xAB; 16],
+            path: "archive:/CAB-ext/CAB-ext".to_string(),
+        };
+        let expected_guid = external.guid_hex();
+        let written = write_serialized_file("6000.0.71f1", 13, &[doc, doc_empty_ref], &[external])
+            .expect("write");
+
+        let sf = SerializedFile::parse(&written.bytes).expect("parse");
+        let decoded = sf
+            .documents_with_object_filter(|e| e.guid_hex(), |_, _| true)
+            .expect("decode documents");
+        assert_eq!(decoded.len(), 2);
+        let items = decoded[0]
+            .body
+            .get("m_Groups")
+            .and_then(Value::as_seq)
+            .and_then(|g| g.first())
+            .and_then(|g| g.get("m_Items"))
+            .and_then(Value::as_seq)
+            .expect("m_Groups[0].m_Items");
+        assert_eq!(items.len(), 2);
+
+        // Element 0's local PPtr array must survive merge with element 1's empty `[]`.
+        let targets0 = items[0]
+            .get("m_Targets")
+            .and_then(Value::as_seq)
+            .expect("m_Targets[0]");
+        assert_eq!(targets0.len(), 1);
+        assert_eq!(
+            targets0[0].get("fileID").and_then(Value::as_str),
+            Some("8075470048662599355"),
+            "m_Targets[0] PPtr must not be corrupted to string when sibling item has empty []"
+        );
+        assert_eq!(
+            items[1]
+                .get("m_Targets")
+                .and_then(Value::as_seq)
+                .map(<[_]>::len),
+            Some(0)
+        );
+
+        // Reversed order (`[]` then `[PPtr]`) must also preserve external PPtrs.
+        let rev1 = items[1]
+            .get("m_ReverseTargets")
+            .and_then(Value::as_seq)
+            .expect("m_ReverseTargets[1]");
+        assert_eq!(rev1.len(), 1);
+        assert_eq!(
+            rev1[0].get("fileID").and_then(Value::as_str),
+            Some("2100000")
+        );
+        assert_eq!(
+            rev1[0].get("guid").and_then(Value::as_str),
+            Some(expected_guid.as_str())
+        );
+
+        // Typed numeric arrays merged with empty `[]` keep exact values and wire types.
+        let ints0: Vec<&str> = items[0]
+            .get("m_Ints")
+            .and_then(Value::as_seq)
+            .expect("m_Ints")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(ints0, vec!["7", "9"]);
+        let floats0: Vec<&str> = items[0]
+            .get("m_Floats")
+            .and_then(Value::as_seq)
+            .expect("m_Floats")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(floats0, vec!["0.5"]);
+        assert_eq!(
+            items[0]
+                .get("m_AlwaysEmpty")
+                .and_then(Value::as_seq)
+                .map(<[_]>::len),
+            Some(0)
+        );
+
+        // Nested sequences mixing `[PPtr]` and `[]` in both orders must keep PPtrs.
+        let nested0 = items[0]
+            .get("m_Nested")
+            .and_then(Value::as_seq)
+            .expect("m_Nested[0]");
+        assert_eq!(
+            nested0[0]
+                .as_seq()
+                .and_then(|s| s.first())
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("99")
+        );
+        let nested1 = items[1]
+            .get("m_Nested")
+            .and_then(Value::as_seq)
+            .expect("m_Nested[1]");
+        assert_eq!(
+            nested1[1]
+                .as_seq()
+                .and_then(|s| s.first())
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("100")
+        );
+
+        // Cross-document `[SerializeReference]` ref_schemas must also preserve PPtr arrays when a
+        // later document encodes an empty `[]` for the same managed reference type.
+        let ref_ids0 = decoded[0]
+            .body
+            .get("references")
+            .and_then(|r| r.get("RefIds"))
+            .and_then(Value::as_seq)
+            .expect("doc0 RefIds");
+        assert_eq!(
+            ref_ids0[0]
+                .get("data")
+                .and_then(|d| d.get("m_Refs"))
+                .and_then(Value::as_seq)
+                .and_then(|s| s.first())
+                .and_then(|p| p.get("fileID"))
+                .and_then(Value::as_str),
+            Some("555")
+        );
+
+        // Verify the TypeTree itself kept concrete element types (not `string`) for PPtr/int/float.
+        let nodes = &sf.types[0].1;
+        let elem_type_of = |seq_field: &str| -> Option<&str> {
+            let pos = nodes.iter().position(|n| n.name == seq_field)?;
+            nodes
+                .get(pos + 3)
+                .filter(|n| n.name == "data")
+                .map(|n| n.type_name.as_str())
+        };
+        assert_eq!(elem_type_of("m_Targets"), Some("PPtr<Object>"));
+        assert_eq!(elem_type_of("m_ReverseTargets"), Some("PPtr<Object>"));
+        assert_eq!(elem_type_of("m_Ints"), Some("SInt32"));
+        assert_eq!(elem_type_of("m_Floats"), Some("float"));
+        assert_eq!(elem_type_of("m_AlwaysEmpty"), Some("string"));
+
+        // Direct merge_schema symmetry check for PPtr vs scalar/empty-map.
+        assert_eq!(
+            merge_schema(FieldSchema::PPtr, FieldSchema::String, 114, "x"),
+            FieldSchema::PPtr
+        );
+        assert_eq!(
+            merge_schema(FieldSchema::String, FieldSchema::PPtr, 114, "x"),
+            FieldSchema::PPtr
+        );
+        assert_eq!(
+            merge_schema(FieldSchema::PPtr, FieldSchema::Map(Vec::new()), 114, "x"),
+            FieldSchema::PPtr
+        );
+        assert_eq!(
+            merge_schema(FieldSchema::Map(Vec::new()), FieldSchema::PPtr, 114, "x"),
+            FieldSchema::PPtr
+        );
     }
 }
