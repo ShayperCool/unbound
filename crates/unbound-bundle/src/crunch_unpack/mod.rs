@@ -10,8 +10,8 @@
 #[allow(dead_code, clippy::all, warnings)]
 mod macros {
     macro_rules! CRND_HUFF_DECODE {
-        ($codec: expr, $model: expr, $symbol: expr) => {
-            $symbol = match $codec.decode($model) {
+        ($codec: expr, $model: expr, $sym: expr) => {
+            $sym = match $codec.decode($model) {
                 Ok(s) => s,
                 Err(_) => return false,
             }

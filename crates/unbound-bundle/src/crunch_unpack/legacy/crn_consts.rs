@@ -18,7 +18,7 @@ pub const CRNMAX_LEVELS: u32 = 16;
 // The crnd library assumes all allocation blocks have at least CRND_MIN_ALLOC_ALIGNMENT alignment.
 // pub const CRND_MIN_ALLOC_ALIGNMENT: usize = 8;
 
-// Code length encoding symbols:
+// Code length encoding tokens:
 // 0-16 - actual code lengths
 pub const MAX_CODELENGTH_CODES: usize = 21;
 
