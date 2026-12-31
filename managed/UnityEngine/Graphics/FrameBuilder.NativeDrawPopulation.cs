@@ -1098,7 +1098,12 @@ namespace Unbound.Runtime
             int rangeLow, int rangeHigh, bool reflections, bool anyTextMesh, bool hasWindTrees, CameraContext context)
         {
             if (r is SkinnedMeshRenderer smr)
-                return TryPopulateBuiltinSkinnedNativeSlot(table, slot, smr, stamp, rangeLow, rangeHigh, reflections, context);
+            {
+                if (TryPopulateBuiltinSkinnedNativeSlot(table, slot, smr, stamp, rangeLow, rangeHigh, reflections, context))
+                    return true;
+                table.RemoveSkinnedSlot(slot);
+                return false;
+            }
             if (r is not MeshRenderer mr
                 || !mr.HasNoPropertyBlocks
                 || !mr.HasNoVertexStreams
@@ -1272,7 +1277,20 @@ namespace Unbound.Runtime
             {
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence);
-                if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+                table.RecordSkinnedSlot(new CachedSkinnedSlot
+                {
+                    Slot = slot,
+                    Renderer = smr,
+                    SourceMesh = smr.m_Mesh,
+                    SkinnedMesh = mesh,
+                    MeshHandle = 0UL,
+                    SubMeshCount = mesh.subMeshCount,
+                    IndicesVersion = mesh.m_IndicesVersion,
+                    VertexCount = mesh.vertexCount,
+                    SkinRoot = skinRoot,
+                    UnscaledModel = unscaledModel,
+                    IsSkip = true,
+                });
                 table.SkinPass = SkinnedMeshRenderer.SkinPass;
                 table.Populated = true;
                 return true;
@@ -1347,7 +1365,20 @@ namespace Unbound.Runtime
                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                 rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence,
                 lighting: slotLighting.Flags != 0 ? &slotLighting : null, exactDistance: exactDist);
-            if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+            table.RecordSkinnedSlot(new CachedSkinnedSlot
+            {
+                Slot = slot,
+                Renderer = smr,
+                SourceMesh = smr.m_Mesh,
+                SkinnedMesh = mesh,
+                MeshHandle = meshHandle,
+                SubMeshCount = mesh.subMeshCount,
+                IndicesVersion = mesh.m_IndicesVersion,
+                VertexCount = mesh.vertexCount,
+                SkinRoot = skinRoot,
+                UnscaledModel = unscaledModel,
+                IsSkip = addedCount == 0,
+            });
             table.SkinPass = SkinnedMeshRenderer.SkinPass;
             table.EntryCount += addedCount;
             table.Populated = true;
@@ -1361,13 +1392,17 @@ namespace Unbound.Runtime
             {
                 if (r.shadowCastingMode == ShadowCastingMode.Off)
                 {
+                    if (r is SkinnedMeshRenderer) table.RemoveSkinnedSlot(slot);
                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                         ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, false, ZeroDistKey, ref s_Sequence);
                     table.Populated = true;
                     return true;
                 }
                 if (r.shadowCastingMode == ShadowCastingMode.TwoSided)
+                {
+                    if (r is SkinnedMeshRenderer) table.RemoveSkinnedSlot(slot);
                     return false;
+                }
             }
             else if (!IsMeshLike(r))
             {
@@ -1381,19 +1416,38 @@ namespace Unbound.Runtime
             if (r is SkinnedMeshRenderer smr)
             {
                 if (!smr.TryGetCurrentPassSkinnedMesh(out var skinMesh, out var skinRoot))
+                {
+                    table.RemoveSkinnedSlot(slot);
                     return false;
+                }
                 var fullSkinModel = skinRoot.LocalToWorldFast;
                 bool unscaledSkinModel = SkinnedMeshRenderer.UseUnscaledRigidRoot;
                 var skinModel = unscaledSkinModel ? SkinnedMeshRenderer.SkinRootRigidMatrix(skinRoot) : fullSkinModel;
                 if (!skinRoot.TryGetNativeTransformHandle(out var skinHeader, out var skinSlot, out var skinVersion))
+                {
+                    table.RemoveSkinnedSlot(slot);
                     return false;
+                }
                 var skinMats = smr.m_Materials;
                 int skinMatCount = skinMats.Length;
                 if (skinMatCount == 0)
                 {
                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                         ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, !isShadows, ZeroDistKey, ref s_Sequence);
-                    if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+                    table.RecordSkinnedSlot(new CachedSkinnedSlot
+                    {
+                        Slot = slot,
+                        Renderer = smr,
+                        SourceMesh = smr.m_Mesh,
+                        SkinnedMesh = skinMesh,
+                        MeshHandle = 0UL,
+                        SubMeshCount = skinMesh.subMeshCount,
+                        IndicesVersion = skinMesh.m_IndicesVersion,
+                        VertexCount = skinMesh.vertexCount,
+                        SkinRoot = skinRoot,
+                        UnscaledModel = unscaledSkinModel,
+                        IsSkip = true,
+                    });
                     table.SkinPass = SkinnedMeshRenderer.SkinPass;
                     table.Populated = true;
                     return true;
@@ -1401,7 +1455,11 @@ namespace Unbound.Runtime
                 for (int mi = 0; mi < skinMatCount; mi++)
                 {
                     var m = skinMats[mi];
-                    if (m is null || m.m_Destroyed) return false;
+                    if (m is null || m.m_Destroyed)
+                    {
+                        table.RemoveSkinnedSlot(slot);
+                        return false;
+                    }
                 }
                 if (s_PopulateEntriesScratch.Length < skinMatCount)
                     s_PopulateEntriesScratch = new NativeDrawEntry[Math.Max(skinMatCount, s_PopulateEntriesScratch.Length * 2)];
@@ -1463,7 +1521,20 @@ namespace Unbound.Runtime
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, skinHeader, skinSlot, skinVersion,
                     s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                     rangeLow, rangeHigh, !isShadows, ZeroDistKey, ref s_Sequence, exactDistance: exactDist);
-                if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+                table.RecordSkinnedSlot(new CachedSkinnedSlot
+                {
+                    Slot = slot,
+                    Renderer = smr,
+                    SourceMesh = smr.m_Mesh,
+                    SkinnedMesh = skinMesh,
+                    MeshHandle = meshHandle,
+                    SubMeshCount = skinMesh.subMeshCount,
+                    IndicesVersion = skinMesh.m_IndicesVersion,
+                    VertexCount = skinMesh.vertexCount,
+                    SkinRoot = skinRoot,
+                    UnscaledModel = unscaledSkinModel,
+                    IsSkip = addedCount == 0,
+                });
                 table.SkinPass = SkinnedMeshRenderer.SkinPass;
                 table.EntryCount += addedCount;
                 table.Populated = true;
@@ -1868,10 +1939,13 @@ namespace Unbound.Runtime
                 }
             }
 
-            if (r is SkinnedMeshRenderer skinned
-                && TryPopulateSkinnedNativeDrawTableSlot(table, slot, skinned, stamp, isShadows, passMode, passTags, rangeLow, rangeHigh,
+            if (r is SkinnedMeshRenderer skinned)
+            {
+                if (TryPopulateSkinnedNativeDrawTableSlot(table, slot, skinned, stamp, isShadows, passMode, passTags, rangeLow, rangeHigh,
                     useSortLayer, useQueue, useFrontToBack, backToFront, lightmaps, probes, proxyVolumes, reflections, context, tagged, excludeMotion))
-                return;
+                    return;
+                table.RemoveSkinnedSlot(slot);
+            }
 
             uint fbMinEnc = 0u;
             int fbMaxEnc = 0;
@@ -2057,7 +2131,20 @@ namespace Unbound.Runtime
             {
                 RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
                     ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
-                if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+                table.RecordSkinnedSlot(new CachedSkinnedSlot
+                {
+                    Slot = slot,
+                    Renderer = smr,
+                    SourceMesh = smr.m_Mesh,
+                    SkinnedMesh = mesh,
+                    MeshHandle = 0UL,
+                    SubMeshCount = mesh.subMeshCount,
+                    IndicesVersion = mesh.m_IndicesVersion,
+                    VertexCount = mesh.vertexCount,
+                    SkinRoot = skinRoot,
+                    UnscaledModel = unscaledModel,
+                    IsSkip = true,
+                });
                 table.SkinPass = SkinnedMeshRenderer.SkinPass;
                 table.Populated = true;
                 return true;
@@ -2152,7 +2239,20 @@ namespace Unbound.Runtime
                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                 rangeLow, rangeHigh, useQueue, distKey, ref s_Sequence,
                 lighting: slotLighting.Flags != 0 ? &slotLighting : null, exactDistance: exactDist);
-            if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+            table.RecordSkinnedSlot(new CachedSkinnedSlot
+            {
+                Slot = slot,
+                Renderer = smr,
+                SourceMesh = smr.m_Mesh,
+                SkinnedMesh = mesh,
+                MeshHandle = meshHandle,
+                SubMeshCount = mesh.subMeshCount,
+                IndicesVersion = mesh.m_IndicesVersion,
+                VertexCount = mesh.vertexCount,
+                SkinRoot = skinRoot,
+                UnscaledModel = unscaledModel,
+                IsSkip = addedCount == 0,
+            });
             table.SkinPass = SkinnedMeshRenderer.SkinPass;
             table.EntryCount += addedCount;
             table.Populated = true;

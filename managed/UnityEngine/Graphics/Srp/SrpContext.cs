@@ -2276,14 +2276,19 @@ namespace Unbound.Runtime
                 var p = probes[i];
                 data.Probes[i] = new VisibleReflectionProbe(p);
             }
-            if (SkinningNative.HasBatch && data.Visible.Count > 1)
+            if (data.Visible.Count > 0)
             {
                 s_SkinBatchScratch.Clear();
                 for (int i = 0; i < data.Visible.Count; i++)
                     if (data.Visible[i] is SkinnedMeshRenderer smr && smr.NeedsSkinForCurrentPass)
                         s_SkinBatchScratch.Add(smr);
-                if (s_SkinBatchScratch.Count >= 2)
+                if (s_SkinBatchScratch.Count >= 2 && SkinningNative.HasBatch)
                     SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinBatchScratch));
+                else
+                {
+                    for (int i = 0; i < s_SkinBatchScratch.Count; i++)
+                        s_SkinBatchScratch[i].DrawGeometry(out _);
+                }
                 s_SkinBatchScratch.Clear();
             }
             var id = (IntPtr)(++s_Next);

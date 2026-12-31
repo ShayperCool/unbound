@@ -19,8 +19,11 @@ namespace Unbound.Runtime
         internal static bool ShouldDirectSubmitSegment(bool canDirectSubmit, bool streamPending, uint byteLen) =>
             canDirectSubmit && (!streamPending || byteLen >= DirectSubmitMinBytes);
 
+        internal static long s_NativeDirectEmitCount;
+
         static unsafe void EmitNativeDirectResult(NativeDrawTableState table, List<string> passTags, in NativeShadowEmitResult res, bool setPassTags = true)
         {
+            s_NativeDirectEmitCount++;
             if (res.StreamBytesLen == 0 || res.SegmentCount == 0) return;
             ref readonly var seg = ref res.SegmentsPtr[0];
             if (res.SubmittedDirect != 0)
@@ -664,6 +667,7 @@ namespace Unbound.Runtime
                 {
                     fixed (uint* dst = s_UncachedSlotsScratch)
                         Buffer.MemoryCopy(res.UncachedPtr, dst, (long)uncachedCount * sizeof(uint), (long)uncachedCount * sizeof(uint));
+                    BatchSkinSlotArray(s_UncachedSlotsScratch, uncachedCount);
                 }
                 if (fallbackCount > 0)
                 {
@@ -1031,6 +1035,7 @@ namespace Unbound.Runtime
                                     continue;
                                 if (smrSlot >= 0)
                                 {
+                                    table.RemoveSkinnedSlot(smrSlot);
                                     RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)smrSlot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
                                         ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
                                     table.Populated = true;

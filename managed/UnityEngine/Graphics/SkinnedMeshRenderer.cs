@@ -892,10 +892,16 @@ namespace UnityEngine
             get => m_Mesh;
             set
             {
+                bool changed = !ReferenceEquals(m_Mesh, value);
                 MissingReferences.Clear(this, "m_Mesh");
                 m_Mesh = value;
                 FitWeights();
                 RenderWorldNative.InvalidateDynamicSync();
+                if (changed)
+                {
+                    if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+                    else s_AnyStateVersion++;
+                }
             }
         }
 
@@ -917,6 +923,7 @@ namespace UnityEngine
                 m_SkinCache.Valid = false;
                 m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
+                RenderWorldNative.UpdateRendererMeta(this);
             }
         }
 
@@ -925,11 +932,17 @@ namespace UnityEngine
             get => m_RootBone;
             set
             {
+                bool changed = !ReferenceEquals(m_RootBone, value);
                 m_RootBone = value;
                 if (value != null) value.MarkRenderLinked();
                 m_SkinCache.Valid = false;
                 m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
+                if (changed)
+                {
+                    if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+                    else s_AnyStateVersion++;
+                }
             }
         }
 
@@ -949,7 +962,18 @@ namespace UnityEngine
             }
         }
 
-        public bool forceMatrixRecalculationPerRender { get; set; }
+        bool m_ForceMatrixRecalculationPerRender;
+        public bool forceMatrixRecalculationPerRender
+        {
+            get => m_ForceMatrixRecalculationPerRender;
+            set
+            {
+                if (m_ForceMatrixRecalculationPerRender == value) return;
+                m_ForceMatrixRecalculationPerRender = value;
+                if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+                else s_AnyStateVersion++;
+            }
+        }
 
         public bool skinnedMotionVectors
         {

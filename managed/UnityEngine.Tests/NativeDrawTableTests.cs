@@ -2193,5 +2193,279 @@ namespace UnityEngine.Tests
                 GraphicsSettings.defaultRenderPipeline = prevRp;
             }
         }
+
+        Mesh MakeSkinnedMesh(string name, bool singleTriangle = false)
+        {
+            var mesh = Track(new Mesh
+            {
+                name = name,
+                vertices = singleTriangle
+                    ? new[]
+                    {
+                        new Vector3(-0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, 0.5f, 0f),
+                    }
+                    : new[]
+                    {
+                        new Vector3(-0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, -0.5f, 0f),
+                        new Vector3(0.5f, 0.5f, 0f),
+                        new Vector3(-0.5f, 0.5f, 0f),
+                    },
+                triangles = singleTriangle ? new[] { 0, 1, 2 } : new[] { 0, 1, 2, 0, 2, 3 },
+                boneWeights = singleTriangle
+                    ? new[]
+                    {
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    }
+                    : new[]
+                    {
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    },
+                bindposes = new[] { Matrix4x4.identity },
+            });
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        [Fact]
+        public void SkinnedMeshRendererPersistsDirectEmitAcrossSkinPassesAndInvalidatesOnMutations()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable, "libunbound_world DrawTable API should be loaded");
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+
+            var cam = MakeCamera();
+            var quadMesh = MakeSkinnedMesh("SkinnedQuad", singleTriangle: false);
+            var triMesh = MakeSkinnedMesh("SkinnedTri", singleTriangle: true);
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestDrawTableSkinned\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { name = "SkinnedMat", renderQueue = 2000 });
+
+            SkinnedMeshRenderer MakeSkinned(string name, Vector3 pos, out Transform bone)
+            {
+                var go = Track(new GameObject(name));
+                go.transform.position = pos;
+                var boneGo = Track(new GameObject(name + "_Bone"));
+                boneGo.transform.SetParent(go.transform, worldPositionStays: false);
+                bone = boneGo.transform;
+                var smr = go.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = quadMesh;
+                smr.bones = new[] { bone };
+                smr.rootBone = bone;
+                smr.sharedMaterial = mat;
+                return smr;
+            }
+
+            var smr1 = MakeSkinned("SMR1", new Vector3(-2f, 0f, 0f), out var bone1);
+            var smr2 = MakeSkinned("SMR2", new Vector3(2f, 0f, 0f), out var bone2);
+
+            (long Draws, long Tris, long DirectEmits, List<(ulong Material, Matrix4x4 Model)> Ops) RunSrpFrame()
+            {
+                Time.s_FrameCount++;
+                SkinnedMeshRenderer.SkinningPass();
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonOpaque,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                GfxStream.Flush();
+                long beforeDirect = FrameBuilder.s_NativeDirectEmitCount;
+                RenderStats.EndFrame();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                long directDelta = FrameBuilder.s_NativeDirectEmitCount - beforeDirect;
+                var ops = ReadDrawOps(GfxStream.Recorded);
+                RenderStats.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+                return (RenderStats.LastDraws, RenderStats.LastTriangles, directDelta, ops);
+            }
+
+            // Frame 1 populates both SkinnedMeshRenderer slots into the native DrawTable.
+            var f1 = RunSrpFrame();
+            Assert.Equal(2, f1.Draws);
+            Assert.Equal(4, f1.Tris);
+
+            // Frame 2 & 3 advance SkinPass and animate bone transforms: DrawTable must stay on the
+            // native EmittedDirect fast path without slot invalidation or fallback churn.
+            bone1.localPosition = new Vector3(0.25f, 0f, 0f);
+            bone2.localPosition = new Vector3(-0.25f, 0f, 0f);
+            var f2 = RunSrpFrame();
+            Assert.Equal(2, f2.Draws);
+            Assert.Equal(4, f2.Tris);
+            Assert.Equal(1, f2.DirectEmits);
+
+            bone1.localPosition = new Vector3(0.5f, 0.2f, 0f);
+            var f3 = RunSrpFrame();
+            Assert.Equal(2, f3.Draws);
+            Assert.Equal(4, f3.Tris);
+            Assert.Equal(1, f3.DirectEmits);
+            // Verify the deformed mesh was synced (not left dirty) on the direct-emit pass.
+            Assert.True(smr1.TryGetCurrentPassSkinnedMesh(out var skinned1, out _));
+            Assert.False(skinned1.m_Dirty);
+
+            // Control A: swapping sharedMesh to a 1-triangle mesh invalidates the slot and updates triangle count.
+            smr1.sharedMesh = triMesh;
+            var fMeshSwap = RunSrpFrame();
+            Assert.Equal(2, fMeshSwap.Draws);
+            Assert.Equal(3, fMeshSwap.Tris);
+            // Subsequent SkinPass with the new mesh returns immediately to EmittedDirect.
+            var fMeshSwapSteady = RunSrpFrame();
+            Assert.Equal(2, fMeshSwapSteady.Draws);
+            Assert.Equal(3, fMeshSwapSteady.Tris);
+            Assert.Equal(1, fMeshSwapSteady.DirectEmits);
+
+            // Control B: changing rootBone invalidates the slot and reflects the new root position in the draw matrix.
+            var altRootGo = Track(new GameObject("AltRoot"));
+            altRootGo.transform.position = new Vector3(7f, 1f, 0f);
+            smr1.rootBone = altRootGo.transform;
+            var fRootSwap = RunSrpFrame();
+            Assert.Equal(2, fRootSwap.Draws);
+            Assert.Contains(fRootSwap.Ops, op => Mathf.Abs(op.Model.m03 - 7f) < 1e-3f && Mathf.Abs(op.Model.m13 - 1f) < 1e-3f);
+
+            // Control C: single visible SkinnedMeshRenderer (after destroying smr2) also stays on EmittedDirect.
+            Object.DestroyImmediate(smr2.gameObject);
+            var fSinglePop = RunSrpFrame();
+            Assert.Equal(1, fSinglePop.Draws);
+            Assert.Equal(1, fSinglePop.Tris);
+            bone1.localPosition = new Vector3(0.75f, 0f, 0f);
+            var fSingleSteady = RunSrpFrame();
+            Assert.Equal(1, fSingleSteady.Draws);
+            Assert.Equal(1, fSingleSteady.Tris);
+            Assert.Equal(1, fSingleSteady.DirectEmits);
+
+            // Control D: mutating smr1.bones within the SAME SkinPass invalidates renderer meta
+            // immediately (toggling IsSkinned off removes the skinned draw slot on the same pass).
+            smr1.bones = Array.Empty<Transform>();
+            var ctxSamePass = new ScriptableRenderContext();
+            Assert.True(cam.TryGetCullingParameters(out var samePassCull));
+            var samePassCulling = ctxSamePass.Cull(ref samePassCull);
+            var samePassDrawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+            {
+                criteria = SortingCriteria.CommonOpaque,
+            })
+            {
+                enableInstancing = false,
+                perObjectData = PerObjectData.None,
+            };
+            var samePassFilter = new FilteringSettings(RenderQueueRange.opaque);
+            var samePassRlp = new RendererListParams(samePassCulling, samePassDrawing, samePassFilter);
+            var samePassRl = ctxSamePass.CreateRendererList(ref samePassRlp);
+            var samePassCb = new CommandBuffer();
+            samePassCb.DrawRendererList(samePassRl);
+            GfxStream.Flush();
+            long beforeSamePassDirect = FrameBuilder.s_NativeDirectEmitCount;
+            ctxSamePass.ExecuteCommandBuffer(samePassCb);
+            ctxSamePass.Submit();
+            samePassCb.Dispose();
+            FrameBuilder.EndFrameShadowSlotCache();
+            Assert.Equal(0L, FrameBuilder.s_NativeDirectEmitCount - beforeSamePassDirect);
+        }
+
+        [Fact]
+        public void BuiltinSkinnedSlotFallbackRemovesStaleCachedSkinnedSlotAndRecoversCleanly()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.ResetForTests();
+            try
+            {
+                ShaderPassInfo.s_CallForTests = name => JsonSerializer.Serialize(new
+                {
+                    shader = name,
+                    found = true,
+                    tags = new Dictionary<string, string>(),
+                    dependencies = new Dictionary<string, string>(),
+                    passes = new[]
+                    {
+                        new { name = "ForwardBase", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                    },
+                });
+                GraphicsSettings.defaultRenderPipeline = null;
+
+                var cam = MakeCamera();
+                cam.enabled = false;
+                cam.allowHDR = false;
+                cam.allowMSAA = false;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.targetTexture = Track(new RenderTexture(16, 16, 16));
+
+                var quadMesh = MakeSkinnedMesh("BuiltinSkinnedQuad", singleTriangle: false);
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestBuiltinSkinnedFallback\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } } }"));
+                var mat = Track(new Material(shader) { name = "BuiltinSkinnedMat", renderQueue = 2000 });
+
+                var go = Track(new GameObject("BuiltinSMR"));
+                var boneGo = Track(new GameObject("BuiltinSMR_Bone"));
+                boneGo.transform.SetParent(go.transform, worldPositionStays: false);
+                var smr = go.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = quadMesh;
+                smr.bones = new[] { boneGo.transform };
+                smr.rootBone = boneGo.transform;
+                smr.sharedMaterial = mat;
+
+                (int MatDraws, long DirectEmits) RunBuiltinFrame()
+                {
+                    Time.s_FrameCount++;
+                    SkinnedMeshRenderer.SkinningPass();
+                    GfxStream.Flush();
+                    long beforeDirect = FrameBuilder.s_NativeDirectEmitCount;
+                    cam.Render();
+                    long directDelta = FrameBuilder.s_NativeDirectEmitCount - beforeDirect;
+                    int matDraws = ReadDrawOps(GfxStream.Recorded).Count;
+                    FrameBuilder.EndFrameShadowSlotCache();
+                    return (matDraws, directDelta);
+                }
+
+                // Populate Built-in draw table with the cached SMR slot and verify steady direct emit.
+                var f1 = RunBuiltinFrame();
+                Assert.Equal(1, f1.MatDraws);
+                var f2 = RunBuiltinFrame();
+                Assert.Equal(1, f2.MatDraws);
+                Assert.True(f2.DirectEmits >= 1);
+
+                // Transition SMR to fallback (MaterialPropertyBlock forces Built-in fallback path) and
+                // advance SkinPass: stale CachedSkinnedSlot must be removed cleanly with no churn/crash.
+                var mpb = new MaterialPropertyBlock();
+                mpb.SetFloat("_Test", 1f);
+                smr.SetPropertyBlock(mpb);
+                var fFallback1 = RunBuiltinFrame();
+                Assert.Equal(1, fFallback1.MatDraws);
+                var fFallback2 = RunBuiltinFrame();
+                Assert.Equal(1, fFallback2.MatDraws);
+
+                // Clear property block and verify SMR returns cleanly to native direct emit.
+                smr.SetPropertyBlock(null);
+                var fRecoverPop = RunBuiltinFrame();
+                Assert.Equal(1, fRecoverPop.MatDraws);
+                var fRecoverDirect = RunBuiltinFrame();
+                Assert.Equal(1, fRecoverDirect.MatDraws);
+                Assert.True(fRecoverDirect.DirectEmits >= 1);
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+            }
+        }
     }
 }

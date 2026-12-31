@@ -343,6 +343,21 @@ namespace Unbound.Runtime
             internal bool HasPass;
         }
 
+        struct CachedSkinnedSlot
+        {
+            internal int Slot;
+            internal SkinnedMeshRenderer Renderer;
+            internal Mesh SourceMesh;
+            internal Mesh SkinnedMesh;
+            internal ulong MeshHandle;
+            internal int SubMeshCount;
+            internal int IndicesVersion;
+            internal int VertexCount;
+            internal Transform SkinRoot;
+            internal bool UnscaledModel;
+            internal bool IsSkip;
+        }
+
         sealed class NativeDrawTableState
         {
             internal readonly uint TableId;
@@ -379,7 +394,7 @@ namespace Unbound.Runtime
             internal float ScaleW = -1f;
             internal float ScaleH = -1f;
             internal int SkinPass = -1;
-            internal readonly List<int> SkinnedSlots = new List<int>(16);
+            internal readonly List<CachedSkinnedSlot> SkinnedSlots = new List<CachedSkinnedSlot>(16);
             internal bool HasTagged;
             internal bool TaggedPassTag;
             internal string TaggedTagName;
@@ -389,6 +404,34 @@ namespace Unbound.Runtime
             internal long LastUseTick;
 
             internal NativeDrawTableState(uint tableId) { TableId = tableId; }
+
+            internal void RecordSkinnedSlot(in CachedSkinnedSlot entry)
+            {
+                var span = CollectionsMarshal.AsSpan(SkinnedSlots);
+                for (int i = 0; i < span.Length; i++)
+                {
+                    if (span[i].Slot == entry.Slot)
+                    {
+                        span[i] = entry;
+                        return;
+                    }
+                }
+                SkinnedSlots.Add(entry);
+            }
+
+            internal void RemoveSkinnedSlot(int slot)
+            {
+                for (int i = SkinnedSlots.Count - 1; i >= 0; i--)
+                {
+                    if (SkinnedSlots[i].Slot == slot)
+                    {
+                        int last = SkinnedSlots.Count - 1;
+                        if (i != last) SkinnedSlots[i] = SkinnedSlots[last];
+                        SkinnedSlots.RemoveAt(last);
+                        return;
+                    }
+                }
+            }
 
             internal bool SameTagged(RendererLists.TaggedStates tagged)
             {
@@ -808,17 +851,87 @@ namespace Unbound.Runtime
             }
             else if (table.SkinnedSlots.Count > 0 && table.SkinPass != SkinnedMeshRenderer.SkinPass)
             {
-                long seq = s_Sequence;
-                for (int i = 0; i < table.SkinnedSlots.Count; i++)
-                {
-                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)table.SkinnedSlots[i], 0u,
-                        RenderWorldNative.DrawSlotFallback, null, 0, 0,
-                        ReadOnlySpan<NativeDrawEntry>.Empty, false, 0, 0, false, ZeroDistKey, ref seq);
-                }
-                table.SkinnedSlots.Clear();
-                table.SkinPass = SkinnedMeshRenderer.SkinPass;
+                RefreshCachedSkinnedSlots(table);
             }
             return table.Stamp;
+        }
+
+        static unsafe void RefreshCachedSkinnedSlots(NativeDrawTableState table)
+        {
+            // Batch-skin any cached skinned slots already marked visible this frame (e.g. Built-in RP
+            // fast path where culling stamped m_RenderedFrame without pre-skinning) or configured
+            // with updateWhenOffscreen so they stay on the retained native DrawTable fast path.
+            int frameCount = Time.frameCount;
+            s_BuiltinSkinBatch.Clear();
+            var slotsSpan = CollectionsMarshal.AsSpan(table.SkinnedSlots);
+            for (int i = 0; i < slotsSpan.Length; i++)
+            {
+                var smr = slotsSpan[i].Renderer;
+                if (smr != null && !smr.m_Destroyed && smr.m_NativeRenderSlot == slotsSpan[i].Slot
+                    && smr.NeedsSkinForCurrentPass
+                    && (smr.m_RenderedFrame == frameCount || smr.m_UpdateWhenOffscreen))
+                {
+                    s_BuiltinSkinBatch.Add(smr);
+                }
+            }
+            if (s_BuiltinSkinBatch.Count > 0)
+            {
+                try
+                {
+                    if (SkinningNative.HasBatch && s_BuiltinSkinBatch.Count >= 2)
+                        SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_BuiltinSkinBatch));
+                    else
+                    {
+                        for (int i = 0; i < s_BuiltinSkinBatch.Count; i++)
+                            s_BuiltinSkinBatch[i].DrawGeometry(out _);
+                    }
+                }
+                finally
+                {
+                    s_BuiltinSkinBatch.Clear();
+                }
+            }
+
+            long seq = s_Sequence;
+            bool useUnscaled = SkinnedMeshRenderer.UseUnscaledRigidRoot;
+            for (int i = table.SkinnedSlots.Count - 1; i >= 0; i--)
+            {
+                var cs = table.SkinnedSlots[i];
+                var smr = cs.Renderer;
+                bool keep = false;
+                if (smr != null && !smr.m_Destroyed && smr.m_NativeRenderSlot == cs.Slot
+                    && ReferenceEquals(smr.m_Mesh, cs.SourceMesh)
+                    && smr.TryGetCurrentPassSkinnedMesh(out var skinMesh, out var skinRoot)
+                    && ReferenceEquals(skinMesh, cs.SkinnedMesh)
+                    && ReferenceEquals(skinRoot, cs.SkinRoot)
+                    && useUnscaled == cs.UnscaledModel
+                    && skinMesh.subMeshCount == cs.SubMeshCount
+                    && skinMesh.m_IndicesVersion == cs.IndicesVersion
+                    && skinMesh.vertexCount == cs.VertexCount)
+                {
+                    if (cs.IsSkip)
+                    {
+                        keep = true;
+                    }
+                    else
+                    {
+                        // Upload this pass's deformed vertices under the retained GPU mesh handle
+                        // so DrawTable entries render fresh skinning without slot churn.
+                        if (skinMesh.SyncFast() == cs.MeshHandle)
+                            keep = true;
+                    }
+                }
+                if (!keep)
+                {
+                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)cs.Slot, 0u,
+                        RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                        ReadOnlySpan<NativeDrawEntry>.Empty, false, 0, 0, false, ZeroDistKey, ref seq);
+                    int last = table.SkinnedSlots.Count - 1;
+                    if (i != last) table.SkinnedSlots[i] = table.SkinnedSlots[last];
+                    table.SkinnedSlots.RemoveAt(last);
+                }
+            }
+            table.SkinPass = SkinnedMeshRenderer.SkinPass;
         }
 
         static uint GetOrRegisterDrawTableMaterial(NativeDrawTableState table, Material mat, byte passMode, List<string> passTags, RendererLists.TaggedStates tagged = null)
