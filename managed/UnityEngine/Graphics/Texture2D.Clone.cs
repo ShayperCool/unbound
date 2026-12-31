@@ -17,7 +17,10 @@ namespace UnityEngine
                 RefreshBlockCells();
             }
             // A block-compressed texture's copy takes its blocks (written ones included).
-            var blocks = SourceCrunch ? CrunchArchive().ToArray() : SourceBlocks ? CurrentBlocks() : m_SourceRaw;
+            bool preUnpackedCrunch = SourceCrunch && m_CrunchPreUnpacked && m_CrunchBlocks != null;
+            var blocks = preUnpackedCrunch
+                ? m_SourceRaw
+                : SourceCrunch ? CrunchArchive().ToArray() : SourceBlocks ? CurrentBlocks() : m_SourceRaw;
             if (m_Pixels == null && m_Hdr == null && m_Raw == null && !CellStore && m_AssetGuid != null)
                 FetchImportedPixels();
 
@@ -40,6 +43,8 @@ namespace UnityEngine
                 m_SourceFormat = m_SourceFormat,
                 m_SourceMips = m_SourceMips,
                 m_SourceRaw = Copy(blocks),
+                m_CrunchBlocks = preUnpackedCrunch ? Copy(m_CrunchBlocks) : null,
+                m_CrunchPreUnpacked = preUnpackedCrunch,
                 m_Pixels = Copy(m_Pixels),
                 m_Hdr = Copy(m_Hdr),
                 m_MipPixels = CopyLevels(m_MipPixels),

@@ -50,6 +50,7 @@ namespace UnityEngine
             internal byte[] m_CrunchBlocks;
             internal ulong m_CrunchHash;
             internal int m_CrunchArchiveLength = -1;
+            internal bool m_CrunchPreUnpacked;
             internal bool m_StreamingRead, m_Streaming, m_StreamsLevels, m_StreamingCopy;
             internal int m_StreamingPriority;
             internal int m_RequestedMipmapLevel = -1, m_MinimumMipmapLevel = -1, m_LoadedMipmapLevel;
@@ -118,7 +119,7 @@ namespace UnityEngine
         /// instead of <see cref="m_Pixels"/> until a script reads or writes pixels.</summary>
         internal byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
         byte[] m_SourceRaw { get => m_State.m_SourceRaw; set => m_State.m_SourceRaw = value; }
-        internal long RawBytes => (m_Raw?.LongLength ?? 0) + (m_UnreadableRaw?.LongLength ?? 0) + (m_SourceRaw?.LongLength ?? 0) + (m_Store?.LongLength ?? 0);
+        internal long RawBytes => (m_Raw?.LongLength ?? 0) + (m_UnreadableRaw?.LongLength ?? 0) + (m_SourceRaw?.LongLength ?? 0) + (m_Store?.LongLength ?? 0) + (m_CrunchBlocks?.LongLength ?? 0);
         internal bool m_PixelsDirty
         {
             get => m_State.m_PixelsDirty;
@@ -681,7 +682,12 @@ namespace UnityEngine
                 m_MipHdr = null;
                 m_GpuTexels = null;
                 m_UnreadableRaw = rawCopy;
-                if (!KeepUnreadableCpuCopy && m_NativeHandle != 0) m_SourceRaw = null;
+                if (!KeepUnreadableCpuCopy && m_NativeHandle != 0)
+                {
+                    m_SourceRaw = null;
+                    m_CrunchBlocks = null;
+                    m_CrunchPreUnpacked = false;
+                }
                 m_IsReadable = false;
             }
         }
@@ -1166,7 +1172,12 @@ namespace UnityEngine
             else
             {
                 m_UnreadableRaw = null;
-                if (m_NativeHandle != 0) m_SourceRaw = null;
+                if (m_NativeHandle != 0)
+                {
+                    m_SourceRaw = null;
+                    m_CrunchBlocks = null;
+                    m_CrunchPreUnpacked = false;
+                }
             }
             ReleaseLiveStore();
             m_Pixels = null;
@@ -1617,7 +1628,22 @@ namespace UnityEngine
         bool ReadSerializedBlocks(byte[] bytes)
         {
             var format = m_Format;
-            if (m_SourceFormat != null || BlockFormats.BlockBytes(format) == 0 || BlockFormats.IsCrunch(format)) return false;
+            if (m_SourceFormat != null)
+            {
+                if (!MatchesPreUnpackedCrunch(m_SourceFormat.Value, format))
+                    return false;
+                int crunchTotal = 0;
+                for (int mip = 0; mip < m_SourceMips; mip++) crunchTotal += SourceLevelSize(mip);
+                if (bytes.Length < crunchTotal) return false;
+                m_Format = TextureFormat.RGBA32;
+                m_CrunchBlocks = bytes.Length == crunchTotal
+                    ? (m_IsReadable ? (byte[])bytes.Clone() : bytes)
+                    : bytes[..crunchTotal];
+                m_CrunchPreUnpacked = true;
+                m_BlockCellsDirty = m_IsReadable;
+                return true;
+            }
+            if (BlockFormats.BlockBytes(format) == 0 || BlockFormats.IsCrunch(format)) return false;
             m_SourceFormat = format;
             m_SourceMips = m_MipCount;
             int total = 0;

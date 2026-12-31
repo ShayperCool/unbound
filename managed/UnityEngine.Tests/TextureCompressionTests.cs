@@ -1038,5 +1038,89 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        [Theory]
+        [InlineData(28, 10, 24)] // DXT1Crunched -> DXT1 (2 + 1 blocks * 8B)
+        [InlineData(29, 12, 48)] // DXT5Crunched -> DXT5 (2 + 1 blocks * 16B)
+        [InlineData(64, 34, 24)] // ETC_RGB4Crunched -> ETC_RGB4
+        [InlineData(64, 45, 24)] // ETC_RGB4Crunched -> ETC2_RGB
+        [InlineData(65, 47, 48)] // ETC2_RGBA8Crunched -> ETC2_RGBA8
+        public void PreUnpackedCrunchBlocksKeepFormatUploadDirectlyAndDropCpuCopy(
+            int sourceFormat, int blockFormat, int blockBytes)
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            string blockHex = Convert.ToHexString(new byte[blockBytes]).ToLowerInvariant();
+            string archiveHex = "4878004e00010203";
+            string MakeYaml(bool includeSourceArchive)
+            {
+                string srcLine = includeSourceArchive ? $"  m_SourceTextureData: {archiveHex}\n" : "";
+                return $@"Texture2D:
+  m_Name: crunch_preunpacked
+  m_Width: 8
+  m_Height: 4
+  m_TextureFormat: {blockFormat}
+  m_SourceTextureFormat: {sourceFormat}
+  m_SourceMipCount: 2
+  m_MipCount: 2
+  m_IsReadable: 0
+{srcLine}  image data: {blockHex}
+";
+            }
+            try
+            {
+                // Android standalone compact mode: uploads pre-unpacked blocks directly (no RGBA32
+                // expansion, no Crunch RPC) and drops CPU blocks after GPU upload.
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(ProjectInfo.IsStandalonePlayer);
+
+                var mobileTex = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    mobileTex.ReadSerialized(TestYaml.DocumentBody(MakeYaml(includeSourceArchive: false)), null);
+                    Assert.Equal((TextureFormat)sourceFormat, mobileTex.format);
+                    Assert.Equal(2, mobileTex.mipmapCount);
+                    Assert.False(mobileTex.isReadable);
+                    Assert.NotEqual(0UL, mobileTex.m_NativeHandle);
+                    Assert.Equal(0L, mobileTex.RawBytes);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(mobileTex);
+                }
+
+                // Editor compact mode: preserves m_SourceTextureData for GetRawTextureData() and
+                // supports cloning pre-unpacked Crunch textures without requiring Crunch RPC.
+                ProjectInfo.IsAndroidPlayer = false;
+                Assert.False(ProjectInfo.IsStandalonePlayer);
+                var editorTex = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+                Texture2D clone = null;
+                try
+                {
+                    editorTex.ReadSerialized(TestYaml.DocumentBody(MakeYaml(includeSourceArchive: true)), null);
+                    Assert.Equal((TextureFormat)sourceFormat, editorTex.format);
+                    Assert.Equal(2, editorTex.mipmapCount);
+                    Assert.NotEqual(0UL, editorTex.m_NativeHandle);
+                    Assert.Equal(Convert.FromHexString(archiveHex), editorTex.GetRawTextureData());
+                    clone = Object.Instantiate(editorTex);
+                    Assert.Equal((TextureFormat)sourceFormat, clone.format);
+                    Assert.NotEqual(0UL, clone.m_NativeHandle);
+                }
+                finally
+                {
+                    if (clone != null) Object.DestroyImmediate(clone);
+                    Object.DestroyImmediate(editorTex);
+                }
+            }
+            finally
+            {
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

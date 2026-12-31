@@ -231,6 +231,29 @@ pub(super) fn inline_texture_with_mode(
             set(map, "m_TextureFormat", Value::Scalar(format.to_string()));
             set(map, "m_MipCount", Value::Scalar(mips.to_string()));
             true
+        } else if let Some((block_format, unpacked_blocks)) =
+            crate::crunch_unpack::unpack_crunch_blocks(format, &pixels, width, height, mips)
+        {
+            // Transcode Crunch directly to native GPU compressed blocks (DXT1/DXT5/ETC1/ETC2)
+            // for all mips instead of expanding to RGBA32, preserving `m_SourceTextureFormat`
+            // (and `m_SourceTextureData` in Editor mode) for Unity API parity.
+            set(
+                map,
+                "m_SourceTextureFormat",
+                Value::Scalar(format.to_string()),
+            );
+            set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
+            if texture_mode != TextureInlineMode::Compact {
+                set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+            }
+            pixels = unpacked_blocks;
+            set(
+                map,
+                "m_TextureFormat",
+                Value::Scalar(block_format.to_string()),
+            );
+            set(map, "m_MipCount", Value::Scalar(mips.to_string()));
+            true
         } else {
             false
         }

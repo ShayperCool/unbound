@@ -4,6 +4,7 @@
 pub mod astc_hdr;
 pub mod audio_meta;
 pub mod bundle;
+mod crunch_unpack;
 pub mod font_features;
 pub mod font_wire;
 pub mod fsb5;

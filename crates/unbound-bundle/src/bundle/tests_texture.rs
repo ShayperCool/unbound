@@ -620,3 +620,150 @@ fn decode_eac_norm_rgba_f32_handles_eac_r_rg_measured_control_npot_and_errors() 
     assert!(decode_eac_norm_rgba_f32(43, &r_block, 4, 4, true).is_none());
     assert!(decode_eac_norm_rgba_f32(45, &rg_block, 4, 4, true).is_none());
 }
+
+#[test]
+fn compact_inlining_transcodes_crunch_textures_directly_to_native_gpu_blocks() {
+    // Synthetic 8x4 2-mip Crunch archives (mip 0: red [255,0,0,255], mip 1: green [0,255,0,128]).
+    const CASES: &[(i32, i32, usize, &str)] = &[
+        (
+            28,
+            10,
+            24, // 2 blocks (16B) + 1 block (8B)
+            "4878004e507900000092ec7000080004020100000000000000000000010000000000004e000018000200006600000c000100000000000000000000000000000000001e000072000000900000009100826100000000000425920081304000000000000acd9a660042608000000000001840000156608000000000001c900053000000000000008000cc000000000000020040",
+        ),
+        (
+            29,
+            12,
+            48, // 2 blocks (32B) + 1 block (16B)
+            "4878004e893d000000bfeccd00080004020102000000000000000000010000000000004e000018000200006600000c000100007200000c000200007e00000b00010032000089000000bb000000bd00826100000000000425920081304000000000000acd9a660042608000000000001840000206608000000000001f430000066000000000000010000156608000000000001c900053000000000000008000cc00000000000002000a60000000000000100019800000000000004020004000",
+        ),
+        (
+            64,
+            34,
+            24,
+            "4878004ed97a000000877efc0008000402010a000000000000000000010000000000004e00000d000200005b00000c000100000000000000000000000000000000001e0000670000008500000086008261000000000004299262c0001a640000000000001a0000001a640000000000001900029800000000000004000660000000000000101050",
+        ),
+        (
+            65,
+            47,
+            48,
+            "4878004e9173000000b54f740008000402010c000000000000000000010000000000004e00000d000200005b00000c000100006700000d000200007400000c00010031000080000000b1000000b3008261000000000004299262c0001a640000000000001a000002062080000000000522d63600009660800000000000199000001a640000000000001900029800000000000004000660000000000000100053000000000000008000cc0000000000000224004400",
+        ),
+    ];
+
+    let empty = Bundle {
+        unity_version: "6000.0.71f1".into(),
+        files: Vec::new(),
+    };
+
+    for &(crunch_fmt, expected_block_fmt, expected_block_bytes, archive_hex) in CASES {
+        // Standalone Compact mode: transcodes to native blocks and omits m_SourceTextureData.
+        let mut compact = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            (
+                "m_TextureFormat".into(),
+                Value::Scalar(crunch_fmt.to_string()),
+            ),
+            ("m_MipCount".into(), Value::Scalar("2".into())),
+            ("m_IsReadable".into(), Value::Scalar("0".into())),
+            ("image data".into(), Value::Scalar(archive_hex.into())),
+        ]));
+        inline_texture_with_mode(&empty, &mut compact, TextureInlineMode::Compact).unwrap();
+        let Value::Map(map) = compact else {
+            panic!("texture map")
+        };
+        assert_eq!(
+            scalar_i64(&map, "m_TextureFormat"),
+            Some(expected_block_fmt as i64)
+        );
+        assert_eq!(
+            scalar_i64(&map, "m_SourceTextureFormat"),
+            Some(crunch_fmt as i64)
+        );
+        assert_eq!(scalar_i64(&map, "m_SourceMipCount"), Some(2));
+        assert_eq!(scalar_i64(&map, "m_MipCount"), Some(2));
+        assert!(map.get("m_SourceTextureData").is_none());
+        let blocks = unhex(map.get("image data").and_then(Value::as_str).unwrap());
+        assert_eq!(blocks.len(), expected_block_bytes);
+
+        // Verify decoded pixels from unpacked blocks: mip 0 is red, mip 1 is green.
+        let decoded = decode_texture_mips(expected_block_fmt, &blocks, 8, 4, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.len(), (8 * 4 + 4 * 2) * 4);
+        assert!(decoded[0] > 240 && decoded[1] < 16 && decoded[2] < 16 && decoded[3] == 255);
+        let mip1_start = 8 * 4 * 4;
+        assert!(
+            decoded[mip1_start] < 16
+                && decoded[mip1_start + 1] > 240
+                && decoded[mip1_start + 2] < 16
+        );
+        if matches!(crunch_fmt, 29 | 65) {
+            assert!((decoded[mip1_start + 3] as i32 - 128).abs() <= 4);
+        }
+
+        // Editor CompactKeepDecodedSource mode: keeps m_SourceTextureData alongside unpacked blocks.
+        let mut editor = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            (
+                "m_TextureFormat".into(),
+                Value::Scalar(crunch_fmt.to_string()),
+            ),
+            ("m_MipCount".into(), Value::Scalar("2".into())),
+            ("m_IsReadable".into(), Value::Scalar("0".into())),
+            ("image data".into(), Value::Scalar(archive_hex.into())),
+        ]));
+        inline_texture_with_mode(
+            &empty,
+            &mut editor,
+            TextureInlineMode::CompactKeepDecodedSource,
+        )
+        .unwrap();
+        let Value::Map(ed_map) = editor else {
+            panic!("editor map")
+        };
+        assert_eq!(
+            scalar_i64(&ed_map, "m_TextureFormat"),
+            Some(expected_block_fmt as i64)
+        );
+        assert_eq!(
+            ed_map.get("m_SourceTextureData").and_then(Value::as_str),
+            Some(archive_hex)
+        );
+
+        // Readable Crunch texture in Compact mode must still decode to RGBA32 for CPU pixel APIs.
+        let mut readable = Value::Map(Map::from(vec![
+            ("m_Width".into(), Value::Scalar("8".into())),
+            ("m_Height".into(), Value::Scalar("4".into())),
+            (
+                "m_TextureFormat".into(),
+                Value::Scalar(crunch_fmt.to_string()),
+            ),
+            ("m_MipCount".into(), Value::Scalar("2".into())),
+            ("m_IsReadable".into(), Value::Scalar("1".into())),
+            ("image data".into(), Value::Scalar(archive_hex.into())),
+        ]));
+        inline_texture_with_mode(&empty, &mut readable, TextureInlineMode::Compact).unwrap();
+        let Value::Map(rd_map) = readable else {
+            panic!("readable map")
+        };
+        assert_eq!(scalar_i64(&rd_map, "m_TextureFormat"), Some(4));
+        assert_eq!(
+            scalar_i64(&rd_map, "m_SourceTextureFormat"),
+            Some(crunch_fmt as i64)
+        );
+    }
+
+    // Malformed header with high level count and bad signature must return None cleanly without panicking.
+    let mut bad = vec![0u8; 74];
+    bad[16] = 255;
+    assert!(crate::crunch_unpack::unpack_crunch_blocks(65, &bad, 8, 4, 2).is_none());
+    // Valid magic but out-of-bounds level table must also return None without panicking.
+    bad[0] = 0x48;
+    bad[1] = 0x78;
+    assert!(crate::crunch_unpack::unpack_crunch_blocks(65, &bad, 8, 4, 2).is_none());
+    // Non-crunch format must return None immediately.
+    assert!(crate::crunch_unpack::unpack_crunch_blocks(4, &bad, 8, 4, 2).is_none());
+}

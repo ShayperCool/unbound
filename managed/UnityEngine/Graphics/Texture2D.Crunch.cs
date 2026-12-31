@@ -9,13 +9,17 @@ namespace UnityEngine
     public sealed partial class Texture2D
     {
         bool SourceCrunch => m_SourceFormat is TextureFormat f && BlockFormats.IsCrunch(f);
-        // Mobile standalone hosts decode Crunch AssetBundle textures to RGBA32 on load and do not
-        // implement the desktop `texture-crunch-blocks` RPC; desktop hosts transcode Crunch blocks natively.
+        // Compact AssetBundle Crunch textures unpack directly into native GPU blocks during
+        // bundle load so both desktop and mobile upload compressed blocks without RGBA32 expansion;
+        // desktop hosts can also transcode raw Crunch archives on demand via `texture-crunch-blocks`.
         bool CanUploadSourceBlocks =>
-            SourceBlocks && (!SourceCrunch || (!Application.isMobilePlatform && Native.IsReady && !CrunchArchive().IsEmpty));
+            SourceBlocks && (!SourceCrunch
+                || (m_CrunchPreUnpacked && m_CrunchBlocks != null)
+                || (!Application.isMobilePlatform && Native.IsReady && !CrunchArchive().IsEmpty));
         byte[] m_CrunchBlocks { get => m_State.m_CrunchBlocks; set => m_State.m_CrunchBlocks = value; }
         ulong m_CrunchHash { get => m_State.m_CrunchHash; set => m_State.m_CrunchHash = value; }
         int m_CrunchArchiveLength { get => m_State.m_CrunchArchiveLength; set => m_State.m_CrunchArchiveLength = value; }
+        bool m_CrunchPreUnpacked { get => m_State.m_CrunchPreUnpacked; set => m_State.m_CrunchPreUnpacked = value; }
 
         ReadOnlySpan<byte> CrunchArchive()
         {
@@ -23,15 +27,26 @@ namespace UnityEngine
             return new ReadOnlySpan<byte>(raw, 0, m_CrunchArchiveLength >= 0 ? m_CrunchArchiveLength : raw.Length);
         }
 
+        static bool MatchesPreUnpackedCrunch(TextureFormat source, TextureFormat blocks) => (source, blocks) switch
+        {
+            (TextureFormat.DXT1Crunched, TextureFormat.DXT1) => true,
+            (TextureFormat.DXT5Crunched, TextureFormat.DXT5) => true,
+            (TextureFormat.ETC_RGB4Crunched, TextureFormat.ETC_RGB4 or TextureFormat.ETC2_RGB) => true,
+            (TextureFormat.ETC2_RGBA8Crunched, TextureFormat.ETC2_RGBA8) => true,
+            _ => false,
+        };
+
         void ResetCrunch()
         {
             m_CrunchBlocks = null;
             m_CrunchHash = 0;
             m_CrunchArchiveLength = -1;
+            m_CrunchPreUnpacked = false;
         }
 
         byte[] CrunchBlocks()
         {
+            if (m_CrunchPreUnpacked && m_CrunchBlocks != null) return m_CrunchBlocks;
             var archive = CrunchArchive();
             ulong hash = BlockFormats.Fnv1a(archive);
             if (m_CrunchBlocks != null && hash == m_CrunchHash) return m_CrunchBlocks;
@@ -93,6 +108,7 @@ namespace UnityEngine
             m_Raw = null;
             m_SourceRaw = data.ToArray();
             m_CrunchArchiveLength = data.Length;
+            m_CrunchPreUnpacked = false;
             m_CrunchBlocks = blocks;
             m_CrunchHash = BlockFormats.Fnv1a(data);
             DecodeAllBlocks();
