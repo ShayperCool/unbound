@@ -198,7 +198,7 @@ namespace Unbound.Runtime
                         SortingOrder = it.SortingOrder,
                         GroupLevelCount = glCount,
                         SortFlags = 0,
-                        MaterialInstanceId = it.Material != null ? it.Material.m_InstanceID : 0,
+                        MaterialInstanceId = TransparentTieBreakId(in it),
                     };
                 }
                 if (needPerObjLights && keptOrderCount > 0)

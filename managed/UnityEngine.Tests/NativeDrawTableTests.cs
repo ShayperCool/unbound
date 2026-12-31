@@ -1798,6 +1798,78 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void CanvasTransparentDrawsPreserveHierarchySequenceAcrossDistinctMaterials()
+        {
+            var shader = Shader.Find("UI/Default") ?? Shader.Create("Tests/CanvasTransparentOrder", 3000);
+            var bgMat = Track(new Material(shader) { name = "CanvasBgHigherId" });
+            var fgMat = Track(new Material(shader) { name = "CanvasFgLowerId" });
+
+            int origBgId = bgMat.m_InstanceID;
+            int origFgId = fgMat.m_InstanceID;
+            try
+            {
+                // Foreground UI element (later Sequence) uses a material with a LOWER signed
+                // instance ID than the background UI element (earlier Sequence). Within a
+                // ScreenSpaceCamera / WorldSpace Canvas all draws share (SortingLayer, SortingOrder,
+                // Queue, Distance) and must stay strictly in UI hierarchy Sequence order rather
+                // than sorting foreground behind background by material instance ID.
+                bgMat.m_InstanceID = 500;
+                fgMat.m_InstanceID = -120;
+
+                var bg = new FrameBuilder.DrawItem
+                {
+                    CanvasDraw = true,
+                    Material = bgMat,
+                    Queue = 3000,
+                    SortingLayer = 0,
+                    SortingOrder = 3,
+                    Distance = 100f,
+                    Sequence = 10,
+                };
+                var fg = new FrameBuilder.DrawItem
+                {
+                    CanvasDraw = true,
+                    Material = fgMat,
+                    Queue = 3000,
+                    SortingLayer = 0,
+                    SortingOrder = 3,
+                    Distance = 100f,
+                    Sequence = 11,
+                };
+
+                Assert.True(
+                    FrameBuilder.CompareForList(in bg, in fg, SortingCriteria.CommonTransparent) < 0,
+                    "CanvasDraw earlier Sequence must sort before later Sequence even when foreground material has lower instance ID");
+
+                var camItems = new List<FrameBuilder.DrawItem> { fg, bg };
+                FrameBuilder.SortForCamera(camItems, OpaqueSortMode.NoDistanceSort);
+                Assert.Same(bgMat, camItems[0].Material);
+                Assert.Same(fgMat, camItems[1].Material);
+
+                var listItems = new List<FrameBuilder.DrawItem> { fg, bg };
+                var order = new[] { 0, 1 };
+                FrameBuilder.SortRendererList(listItems, order, SortingCriteria.CommonTransparent);
+                Assert.Same(bgMat, listItems[order[0]].Material);
+                Assert.Same(fgMat, listItems[order[1]].Material);
+
+                // Control: non-Canvas transparent draws with the exact same materials still
+                // tie-break by signed material instance ID ascending.
+                var nonCanvasBg = bg;
+                nonCanvasBg.CanvasDraw = false;
+                var nonCanvasFg = fg;
+                nonCanvasFg.CanvasDraw = false;
+                Assert.True(
+                    FrameBuilder.CompareForList(in nonCanvasFg, in nonCanvasBg, SortingCriteria.CommonTransparent) < 0,
+                    "Control: non-Canvas transparent draws must still tie-break by signed material instance ID");
+            }
+            finally
+            {
+                bgMat.m_InstanceID = origBgId;
+                fgMat.m_InstanceID = origFgId;
+            }
+        }
+
+        [Fact]
         public void BuiltinForwardMixedNativeAndFallbackPreservesOrderAndTransparentQueueIsolation()
         {
             Assert.True(RenderWorldNative.HasDrawTable);

@@ -359,7 +359,7 @@ namespace Unbound.Runtime
                             GroupLevelStart = glStart,
                             GroupLevelCount = glCount,
                             SortFlags = sortFlags,
-                            MaterialInstanceId = matId,
+                            MaterialInstanceId = TransparentTieBreakId(in it),
                         };
                     }
                 }

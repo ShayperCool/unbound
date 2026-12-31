@@ -167,7 +167,7 @@ namespace Unbound.Runtime
                     Distance = it.Distance,
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
-                    MaterialInstanceId = it.Material != null ? it.Material.m_InstanceID : 0,
+                    MaterialInstanceId = TransparentTieBreakId(in it),
                 };
             }
 
@@ -445,7 +445,7 @@ namespace Unbound.Runtime
                     GroupLevelStart = groupStart,
                     GroupLevelCount = (ushort)groupLen,
                     SortFlags = sortFlags,
-                    MaterialInstanceId = matId,
+                    MaterialInstanceId = TransparentTieBreakId(in it),
                 };
             }
 
@@ -459,11 +459,20 @@ namespace Unbound.Runtime
             Array.Clear(s_SortForCameraScratch, 0, n);
         }
 
+        /// <summary>Tie-break key for equal-distance ungrouped transparent draws. Regular renderers
+        /// tie-break by signed material instance ID ascending (matching Unity 6000.0.71f1), while
+        /// Canvas UI draws return 0 so elements inside a ScreenSpaceCamera or WorldSpace Canvas
+        /// never reorder across distinct materials and always follow UI hierarchy sequence.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static int TransparentTieBreakId(in DrawItem it)
+            => (!it.CanvasDraw && it.Material != null) ? it.Material.m_InstanceID : 0;
+
         /// <summary>Transparent order: sorting layer, order in layer, queue, then back to front. A
         /// sorting group takes part as one unit with its own layer, order and distance; draws in
         /// the same group compare one level down. At equal distance, ungrouped draws order before
         /// grouped draws (preserving strict weak ordering and SortingGroup atomicity), then
-        /// ties order by signed material instance ID ascending and draw sequence ascending
+        /// ties order by signed material instance ID ascending (0 for Canvas draws so UI elements
+        /// stay strictly in hierarchy order across materials) and draw sequence ascending
         /// (matching Unity 6000.0.71f1).</summary>
         static int CompareTransparent(in DrawItem a, in DrawItem b)
         {
@@ -491,8 +500,8 @@ namespace Unbound.Runtime
                 if (c != 0) return c;
                 if (groupA && groupB) return a.Groups[level].Id.CompareTo(b.Groups[level].Id);
                 if (groupA != groupB) return groupA.CompareTo(groupB);
-                int idA = a.Material != null ? a.Material.m_InstanceID : 0;
-                int idB = b.Material != null ? b.Material.m_InstanceID : 0;
+                int idA = TransparentTieBreakId(in a);
+                int idB = TransparentTieBreakId(in b);
                 c = idA.CompareTo(idB);
                 if (c != 0) return c;
                 return a.Sequence.CompareTo(b.Sequence);
