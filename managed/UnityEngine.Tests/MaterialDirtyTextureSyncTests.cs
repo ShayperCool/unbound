@@ -561,14 +561,18 @@ namespace Unbound.Tests
                 + "    _SunSizeConvergence (\"Sun Size Convergence\", Range(1, 10)) = 5\n"
                 + "    _MyFloat (\"Float\", Float) = 0.75\n"
                 + "    [Gamma] _MyGammaFloat (\"Gamma Float\", Float) = 0.5\n"
+                + "    [Gamma] _NegGammaFloat (\"Neg Gamma Float\", Float) = -0.25\n"
                 + "    _MyInt (\"Int\", Integer) = 7\n"
                 + "    _MyColor (\"Color\", Color) = (0.5, 0.25, 0.1, 1)\n"
+                + "    _NegColor (\"Neg Color\", Color) = (2, 0.5, -0.25, 3)\n"
                 + "    [HDR] _MyHdrColor (\"HDR Color\", Color) = (0.5, 0.25, 0.1, 1)\n"
                 + "    _MyVec (\"Vec\", Vector) = (0.2, 0.4, 0.6, 0.8)\n"
                 + "    _MainTex (\"Tex\", 2D) = \"white\" {}\n"
+                + "    _MainTex_HDR (\"Tex HDR\", Vector) = (9, 9, 9, 9)\n"
                 + "}\n"
                 + "SubShader { Pass { } } }");
             var mat = new Material(shader);
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             var prevColorSpace = QualitySettings.activeColorSpace;
             try
             {
@@ -617,8 +621,9 @@ namespace Unbound.Tests
                 Assert.DoesNotContain(gammaProps, p => p.Name == "_UndeclaredGlobal");
                 Assert.DoesNotContain(gammaProps, p => p.Name == "_MainTex");
 
-                // Linear ColorSpace: Color and [Gamma] Float defaults convert sRGB->Linear;
-                // plain Float, [HDR] Color, and Vector remain unconverted.
+                // Linear ColorSpace: Color and [Gamma] Float defaults clamp negative channels to 0
+                // before sRGB->Linear conversion (matching materialcolortransfer), while plain
+                // Float, [HDR] Color, and Vector remain unconverted.
                 QualitySettings.s_ColorSpace = ColorSpace.Linear;
                 var linearProps = mat.CollectSyncedPropertiesForTests();
 
@@ -628,6 +633,9 @@ namespace Unbound.Tests
                 var linGfl = Assert.Single(linearProps, p => p.Name == "_MyGammaFloat");
                 Assert.Equal(Mathf.GammaToLinearSpace(0.5f), linGfl.Value.x, 4);
 
+                var linNegGfl = Assert.Single(linearProps, p => p.Name == "_NegGammaFloat");
+                Assert.Equal(0f, linNegGfl.Value.x, 5);
+
                 var linCol = Assert.Single(linearProps, p => p.Name == "_MyColor");
                 var expectedLinCol = new Color(0.5f, 0.25f, 0.1f, 1f).linear;
                 Assert.Equal(expectedLinCol.r, linCol.Value.x, 4);
@@ -635,13 +643,35 @@ namespace Unbound.Tests
                 Assert.Equal(expectedLinCol.b, linCol.Value.z, 4);
                 Assert.Equal(expectedLinCol.a, linCol.Value.w, 4);
 
+                var linNegCol = Assert.Single(linearProps, p => p.Name == "_NegColor");
+                Assert.Equal(Mathf.GammaToLinearSpace(2f), linNegCol.Value.x, 4);
+                Assert.Equal(Mathf.GammaToLinearSpace(0.5f), linNegCol.Value.y, 4);
+                Assert.Equal(0f, linNegCol.Value.z, 5);
+                Assert.Equal(3f, linNegCol.Value.w, 4);
+
                 var linHdr = Assert.Single(linearProps, p => p.Name == "_MyHdrColor");
                 Assert.Equal(0.5f, linHdr.Value.x, 4);
 
                 var linVec = Assert.Single(linearProps, p => p.Name == "_MyVec");
                 Assert.Equal(0.2f, linVec.Value.x, 4);
 
-                // Control 2: explicit material overrides replace defaults without emitting duplicates.
+                // Control 2: explicit SetColor with negative RGB is NOT clamped in Linear space
+                // (only omitted ShaderLab defaults clamp negative channels).
+                mat.SetColor("_NegColor", new Color(2f, 0.5f, -0.25f, 3f));
+                var explicitLinear = mat.CollectSyncedPropertiesForTests();
+                var explicitNegCol = Assert.Single(explicitLinear, p => p.Name == "_NegColor");
+                Assert.Equal(Mathf.GammaToLinearSpace(-0.25f), explicitNegCol.Value.z, 5);
+                Assert.True(explicitNegCol.Value.z < 0f);
+
+                // Control 3: bound texture with empty m_Vectors suppresses declared `<tex>_HDR`
+                // default so no duplicate `_HDR` vector entry is emitted.
+                mat.m_Vectors.Clear();
+                mat.SetTexture("_MainTex", tex);
+                var withTex = mat.CollectSyncedPropertiesForTests();
+                var hdrEntry = Assert.Single(withTex, p => p.Name == "_MainTex_HDR");
+                Assert.NotEqual(9f, hdrEntry.Value.x);
+
+                // Control 4: explicit material overrides replace defaults without emitting duplicates.
                 mat.SetFloat("_SunSizeConvergence", 8f);
                 mat.SetColor("_MyColor", new Color(0.8f, 0.6f, 0.4f, 1f));
                 QualitySettings.s_ColorSpace = ColorSpace.Gamma;
@@ -654,6 +684,7 @@ namespace Unbound.Tests
             finally
             {
                 QualitySettings.s_ColorSpace = prevColorSpace;
+                Object.DestroyImmediate(tex);
                 Object.DestroyImmediate(mat);
                 Object.DestroyImmediate(shader);
             }

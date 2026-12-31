@@ -446,7 +446,7 @@ namespace UnityEngine
             // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
             // with the texture, unless a vector of that name was set after it (matches the Unity
             // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
-            if (m_Vectors.Count > 0 && m_Textures.Count > 0)
+            if (m_Textures.Count > 0 && (m_Vectors.Count > 0 || m_Shader != null))
             {
                 foreach (var p in m_Textures)
                     if (!IsStaleSerializedTexture(p.Key)) HdrDecode.IdOf(p.Key);
@@ -460,8 +460,9 @@ namespace UnityEngine
             }
             // Shader-declared scalar/vector/color property defaults omitted from the material's
             // own maps: Unity initializes every declared material property to its ShaderLab
-            // default (taking precedence over Shader.SetGlobal* and applying Linear color /
-            // [Gamma] conversion when active; matches Unity 6000.0.71f1 Editor).
+            // default (taking precedence over Shader.SetGlobal*, clamping negative channels to 0
+            // before Linear conversion per tests/projects/materialcolortransfer; matches Unity
+            // 6000.0.71f1 Editor).
             if (m_Shader != null)
             {
                 foreach (var pair in m_Shader.PropertyLookup())
@@ -474,7 +475,12 @@ namespace UnityEngine
                         case ShaderPropertyType.Range:
                             if (!m_Floats.ContainsKey(id) && !m_Ints.ContainsKey(id)
                                 && !(m_ScriptSet.Contains(id) && m_Vectors.ContainsKey(id)))
-                                scratch.AddProp(id, 0, new Vector4(ConvertsPropertyFast(id, linear, bindings) ? Mathf.GammaToLinearSpace(prop.DefaultValue.x) : prop.DefaultValue.x, 0, 0, 0), 0, default);
+                            {
+                                float fv = prop.DefaultValue.x;
+                                if (ConvertsDeclaredDefault(id, prop, linear, bindings))
+                                    fv = Mathf.GammaToLinearSpace(fv < 0f ? 0f : fv);
+                                scratch.AddProp(id, 0, new Vector4(fv, 0, 0, 0), 0, default);
+                            }
                             break;
                         case ShaderPropertyType.Int:
                             if (!m_Ints.ContainsKey(id) && !m_Floats.ContainsKey(id)
@@ -485,7 +491,18 @@ namespace UnityEngine
                         case ShaderPropertyType.Vector:
                             if (!m_Vectors.ContainsKey(id) && !TextureDecodeWins(id)
                                 && !(m_ScriptSet.Contains(id) && (m_Floats.ContainsKey(id) || m_Ints.ContainsKey(id))))
-                                scratch.AddProp(id, 1, ConvertsPropertyFast(id, linear, bindings) ? (Vector4)((Color)prop.DefaultValue).linear : prop.DefaultValue, 0, default);
+                            {
+                                var dv = prop.DefaultValue;
+                                if (ConvertsDeclaredDefault(id, prop, linear, bindings))
+                                {
+                                    dv = new Vector4(
+                                        Mathf.GammaToLinearSpace(dv.x < 0f ? 0f : dv.x),
+                                        Mathf.GammaToLinearSpace(dv.y < 0f ? 0f : dv.y),
+                                        Mathf.GammaToLinearSpace(dv.z < 0f ? 0f : dv.z),
+                                        dv.w);
+                                }
+                                scratch.AddProp(id, 1, dv, 0, default);
+                            }
                             break;
                     }
                 }
@@ -532,6 +549,15 @@ namespace UnityEngine
                 int dataOffset = scratch.WriteArray(p.Value, out int components, out int length);
                 if (dataOffset >= 0) scratch.AddProp(p.Key, 6, default, 0, default, dataOffset, length, components);
             }
+        }
+
+        bool ConvertsDeclaredDefault(int id, ShaderPropertyInfo prop, bool linear, ShaderPassInfo bindings)
+        {
+            if (!linear || m_RawBindings.Contains(id)) return false;
+            if (bindings != null && bindings.Found && bindings.ColorProperties != null)
+                return bindings.ColorProperties.Contains(prop.Name);
+            return (prop.Flags & ShaderPropertyFlags.Gamma) != 0
+                || (prop.Type == ShaderPropertyType.Color && (prop.Flags & ShaderPropertyFlags.HDR) == 0);
         }
 
         internal (string Name, int Kind, Vector4 Value, ulong Texture)[] CollectSyncedPropertiesForTests()
