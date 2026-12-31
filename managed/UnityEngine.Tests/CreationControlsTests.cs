@@ -231,8 +231,8 @@ namespace UnityEngine.Tests
                 Physics2D.simulationMode = mode;
                 Object.DestroyImmediate(collider);
                 m_Objects.Remove(collider);
-                UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(empty);
-                UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(occupied);
+                SceneOperations.UnloadIfLoaded(empty);
+                SceneOperations.UnloadIfLoaded(occupied);
             }
         }
 
