@@ -1529,3 +1529,99 @@ fn bundle_audio_clips_hydrate_lazily_and_survive_bundle_close() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scene_prefetch_plan_is_non_blocking_and_execution_respects_cancellation() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_scene_prefetch_async_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let assets = dir.join("Assets");
+    std::fs::create_dir_all(&assets).unwrap();
+
+    let obj_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let scene_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let obj_file = assets.join("Prop.obj");
+    std::fs::write(&obj_file, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    std::fs::write(
+        assets.join("Prop.obj.meta"),
+        format!(
+            "fileFormatVersion: 2\nguid: {obj_guid}\nModelImporter:\n  serializedVersion: 22200\n"
+        ),
+    )
+    .unwrap();
+    let scene_file = assets.join("Level.unity");
+    std::fs::write(
+        &scene_file,
+        format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1\nGameObject:\n  m_Name: Root\n--- !u!33 &2\nMeshFilter:\n  m_Mesh: {{fileID: 4300000, guid: {obj_guid}, type: 3}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        assets.join("Level.unity.meta"),
+        format!("fileFormatVersion: 2\nguid: {scene_guid}\nDefaultImporter:\n"),
+    )
+    .unwrap();
+
+    let state = test_runtime_state(&dir, false);
+    let model_key = state
+        .imports
+        .entry_key(
+            &state.model_importer,
+            &obj_file,
+            &assets.join("Prop.obj.meta"),
+        )
+        .unwrap();
+    let model_kind = <unbound_assets::ModelImporter as unbound_assets::Importer>::KIND;
+
+    // 1. Planning returns preload GUIDs immediately without blocking on disk import or atlas_pack_lock.
+    {
+        let _held_atlas = state.atlas_pack_lock.lock_or_recover();
+        let plan = super::plan_scene_prefetch(&state, "Assets/Level.unity").expect("scene plan");
+        assert!(
+            plan.preload_guids.iter().any(|g| g == obj_guid),
+            "preload_guids must include referenced model"
+        );
+        assert!(
+            !state.imports.has_blob(model_kind, &model_key),
+            "planning must not synchronously import assets"
+        );
+
+        // 2. Cancelled generation before execution skips all disk imports and finishes cleanly.
+        let (cancelled_gen, cancel) = state
+            .scene_prefetch
+            .lock_or_recover()
+            .begin_generation_with_token();
+        state.scene_prefetch.lock_or_recover().clear(cancelled_gen);
+        assert!(cancel.is_cancelled());
+        super::execute_scene_prefetch_plan(&state, cancelled_gen, &cancel, plan, true);
+        assert!(
+            !state.imports.has_blob(model_kind, &model_key),
+            "cancelled scene prefetch must skip disk imports"
+        );
+    }
+
+    // 3. Uncancelled execution warms both the model cache and scene document prefetch cache.
+    let plan2 = super::plan_scene_prefetch(&state, "Assets/Level.unity").expect("scene plan 2");
+    let (gen2, cancel2) = state
+        .scene_prefetch
+        .lock_or_recover()
+        .begin_generation_with_token();
+    super::execute_scene_prefetch_plan(&state, gen2, &cancel2, plan2, false);
+    assert!(
+        state.imports.has_blob(model_kind, &model_key),
+        "uncancelled scene prefetch must warm referenced model"
+    );
+
+    // 4. Meta/bundle/raw keys skip cleanly without creating a generation.
+    assert!(super::plan_scene_prefetch(&state, "bundle:1:scene").is_none());
+    assert!(super::plan_scene_prefetch(&state, "meta:foo").is_none());
+    assert!(super::plan_scene_prefetch(&state, "raw:bar").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

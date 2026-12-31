@@ -88,7 +88,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             let r: Request = serde_json::from_str(request)?;
             let (generation, guids, warm_prefabs) =
-                prefetch_scene_assets(s, &r.key, r.pack_atlases)?;
+                prefetch_scene_assets_async(s, &r.key, r.pack_atlases)?;
             Ok(json!({ "generation": generation, "guids": guids, "warmPrefabs": warm_prefabs })
                 .to_string())
         }

@@ -293,25 +293,43 @@ pub(super) fn prefetch_audio_clip(
 ///   (excluding scene-only `PrefabInstance` prefabs that are expanded inline by `unbound-scene`).
 /// - `warm_prefabs`: uncached `m_SourcePrefab` GUIDs requiring a main-thread callback before the
 ///   scene can be expanded off the main thread.
-pub(super) fn prefetch_scene_assets(
-    s: &RuntimeState,
-    key: &str,
-    pack_atlases: bool,
-) -> Result<(u64, Vec<String>, Vec<String>)> {
+struct AsyncFinishGuard {
+    state: &'static RuntimeState,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for AsyncFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state
+                .scene_prefetch
+                .lock_or_recover()
+                .finish_generation(self.generation);
+        }
+    }
+}
+
+pub(super) struct ScenePrefetchPlan {
+    scene_file: PathBuf,
+    discovered_all: Vec<Guid>,
+    discovered_direct: HashSet<Guid>,
+    pub(super) preload_guids: Vec<String>,
+    pub(super) warm_prefabs: Vec<String>,
+}
+
+/// Fast synchronous discovery step for `scene-prefetch`: scans cached GUID references from the
+/// scene root to compute `preload_guids` and `warm_prefabs` without blocking on asset decoding,
+/// texture/model cache locking, or atlas indexing.
+pub(super) fn plan_scene_prefetch(s: &RuntimeState, key: &str) -> Option<ScenePrefetchPlan> {
     if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
-        return Ok((0, Vec::new(), Vec::new()));
+        return None;
     }
     let db = s.db();
-    let Some((scene_file, _)) = resolve_document_key(&db, key) else {
-        return Ok((0, Vec::new(), Vec::new()));
-    };
+    let (scene_file, _) = resolve_document_key(&db, key)?;
     if !scene_file.exists() {
-        return Ok((0, Vec::new(), Vec::new()));
+        return None;
     }
-    let (generation, cancel) = s
-        .scene_prefetch
-        .lock_or_recover()
-        .begin_generation_with_token();
     let discovered = crate::scene_prefetch::discover_referenced_guids_from_roots_cached(
         std::slice::from_ref(&scene_file),
         Some(&s.yaml_guid_cache),
@@ -319,15 +337,6 @@ pub(super) fn prefetch_scene_assets(
         |g| db.by_guid(g).map(|a| a.file.clone()),
     );
 
-    let loaded_textures: HashSet<Guid> = s.textures.read_or_recover().keys().copied().collect();
-    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock_or_recover().clone();
-    let loaded_models: HashSet<Guid> = s.models.lock_or_recover().entries.keys().copied().collect();
-    let mut texture_assets = Vec::new();
-    let mut audio_assets = Vec::new();
-    let mut model_assets = Vec::new();
-    let mut large_yaml_files = Vec::new();
-    let mut seen_yaml = HashSet::new();
-    seen_yaml.insert(scene_file.clone());
     let mut preload_entries: Vec<(u8, String)> = Vec::new();
     let mut warm_prefab_entries: Vec<(u8, String)> = Vec::new();
 
@@ -367,25 +376,52 @@ pub(super) fn prefetch_scene_assets(
                 preload_entries.push((tier, format!("{guid}")));
             }
         }
-        match kind {
-            "texture" => {
-                if !loaded_textures.contains(&guid) && !is_scripted {
-                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-                    texture_assets.push((asset.file.clone(), meta));
-                }
-            }
-            "audio" => {
-                if !loaded_audio.contains(&guid) {
-                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-                    audio_assets.push((asset.file.clone(), meta));
-                }
-            }
-            "model" => {
-                if !loaded_models.contains(&guid) && !is_scripted {
-                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-                    model_assets.push((asset.file.clone(), meta));
-                }
-            }
+    }
+    preload_entries.sort_by_key(|(tier, _)| *tier);
+    let preload_guids: Vec<String> = preload_entries.into_iter().map(|(_, g)| g).collect();
+    warm_prefab_entries.sort_by_key(|(order, _)| *order);
+    let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
+
+    Some(ScenePrefetchPlan {
+        scene_file,
+        discovered_all: discovered.all,
+        discovered_direct: discovered.direct,
+        preload_guids,
+        warm_prefabs,
+    })
+}
+
+/// Runs the asset classification and parallel warming phase for a [`ScenePrefetchPlan`].
+/// Always finishes `generation` in `s.scene_prefetch` when finished (or immediately if cancelled).
+pub(super) fn execute_scene_prefetch_plan(
+    s: &RuntimeState,
+    generation: u64,
+    cancel: &crate::scene_prefetch::CancelToken,
+    plan: ScenePrefetchPlan,
+    pack_atlases: bool,
+) {
+    if cancel.is_cancelled() {
+        s.scene_prefetch
+            .lock_or_recover()
+            .finish_generation(generation);
+        return;
+    }
+    let db = s.db();
+    let mut cand_textures = Vec::new();
+    let mut cand_audio = Vec::new();
+    let mut cand_models = Vec::new();
+    let mut large_yaml_files = Vec::new();
+    let mut seen_yaml = HashSet::new();
+    seen_yaml.insert(plan.scene_file.clone());
+
+    for &guid in &plan.discovered_all {
+        let Some(asset) = db.by_guid(guid) else {
+            continue;
+        };
+        match asset_kind(&asset.path) {
+            "texture" => cand_textures.push(guid),
+            "audio" => cand_audio.push(guid),
+            "model" => cand_models.push(guid),
             "yaml" => {
                 if large_yaml_files.len() < 64
                     && seen_yaml.insert(asset.file.clone())
@@ -394,7 +430,7 @@ pub(super) fn prefetch_scene_assets(
                     large_yaml_files.push(asset.file.clone());
                 }
             }
-            "prefab" if discovered.direct.contains(&guid) => {
+            "prefab" if plan.discovered_direct.contains(&guid) => {
                 if large_yaml_files.len() < 64
                     && seen_yaml.insert(asset.file.clone())
                     && should_cache_yaml_file(&asset.file)
@@ -405,12 +441,63 @@ pub(super) fn prefetch_scene_assets(
             _ => {}
         }
     }
-    preload_entries.sort_by_key(|(tier, _)| *tier);
-    let preload_guids: Vec<String> = preload_entries.into_iter().map(|(_, g)| g).collect();
-    warm_prefab_entries.sort_by_key(|(order, _)| *order);
-    let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
 
-    let discovered_set: HashSet<Guid> = discovered.all.iter().copied().collect();
+    let mut texture_assets = Vec::new();
+    if !cand_textures.is_empty() {
+        let unloaded: Vec<Guid> = {
+            let loaded = s.textures.read_or_recover();
+            cand_textures
+                .into_iter()
+                .filter(|g| !loaded.contains_key(g))
+                .collect()
+        };
+        for guid in unloaded {
+            if let Some(asset) = db.by_guid(guid)
+                && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none()
+            {
+                let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                texture_assets.push((asset.file.clone(), meta));
+            }
+        }
+    }
+
+    let mut audio_assets = Vec::new();
+    if !cand_audio.is_empty() {
+        let unloaded: Vec<Guid> = {
+            let loaded = s.loaded_audio_guids.lock_or_recover();
+            cand_audio
+                .into_iter()
+                .filter(|g| !loaded.contains(g))
+                .collect()
+        };
+        for guid in unloaded {
+            if let Some(asset) = db.by_guid(guid) {
+                let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                audio_assets.push((asset.file.clone(), meta));
+            }
+        }
+    }
+
+    let mut model_assets = Vec::new();
+    if !cand_models.is_empty() {
+        let unloaded: Vec<Guid> = {
+            let loaded = s.models.lock_or_recover();
+            cand_models
+                .into_iter()
+                .filter(|g| !loaded.entries.contains_key(g))
+                .collect()
+        };
+        for guid in unloaded {
+            if let Some(asset) = db.by_guid(guid)
+                && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none()
+            {
+                let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                model_assets.push((asset.file.clone(), meta));
+            }
+        }
+    }
+
+    let discovered_set: HashSet<Guid> = plan.discovered_all.into_iter().collect();
     let referenced_atlases: Vec<Guid> = if (pack_atlases || s.atlases.read_or_recover().is_some())
         && has_any_play_mode_atlases(s)
     {
@@ -419,11 +506,18 @@ pub(super) fn prefetch_scene_assets(
         Vec::new()
     };
 
+    if cancel.is_cancelled() {
+        s.scene_prefetch
+            .lock_or_recover()
+            .finish_generation(generation);
+        return;
+    }
+
     prefetch_discovered_batch(
         s,
         generation,
-        &cancel,
-        Some(&scene_file),
+        cancel,
+        Some(&plan.scene_file),
         &large_yaml_files,
         &texture_assets,
         &audio_assets,
@@ -432,6 +526,40 @@ pub(super) fn prefetch_scene_assets(
         &discovered_set,
         pack_atlases,
     );
+}
+
+/// Non-blocking native prefetch for a scene load (`scene-prefetch`): runs fast cached GUID
+/// discovery to compute `(generation, preload_guids, warm_prefabs)` synchronously, then spawns
+/// asset classification and parallel warming (textures, sprite atlas pages, large YAML assets,
+/// models, and audio clips) onto `prefetch_pool()` so scene deserialization, `ObjectGraphBuilder`,
+/// and managed boot overlap with native asset decoding.
+pub(super) fn prefetch_scene_assets_async(
+    s: &'static RuntimeState,
+    key: &str,
+    pack_atlases: bool,
+) -> Result<(u64, Vec<String>, Vec<String>)> {
+    let Some(mut plan) = plan_scene_prefetch(s, key) else {
+        return Ok((0, Vec::new(), Vec::new()));
+    };
+    let preload_guids = std::mem::take(&mut plan.preload_guids);
+    let warm_prefabs = std::mem::take(&mut plan.warm_prefabs);
+    let (generation, cancel) = s
+        .scene_prefetch
+        .lock_or_recover()
+        .begin_generation_with_token();
+    crate::scene_prefetch::prefetch_pool().spawn(move || {
+        // Keep the finish guard armed across the entire execution (finish_generation is idempotent)
+        // so any panic before prefetch_discovered_batch still clears `in_flight` cleanly.
+        let _guard = AsyncFinishGuard {
+            state: s,
+            generation,
+            armed: true,
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        execute_scene_prefetch_plan(s, generation, &cancel, plan, pack_atlases);
+    });
     Ok((generation, preload_guids, warm_prefabs))
 }
 
@@ -661,21 +789,6 @@ pub(super) fn prefetch_assets_by_guids_async(
 ) -> u64 {
     if raw_guids.is_empty() {
         return 0;
-    }
-    struct AsyncFinishGuard {
-        state: &'static RuntimeState,
-        generation: u64,
-        armed: bool,
-    }
-    impl Drop for AsyncFinishGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                self.state
-                    .scene_prefetch
-                    .lock_or_recover()
-                    .finish_generation(self.generation);
-            }
-        }
     }
     let (generation, cancel) = s
         .scene_prefetch
