@@ -110,7 +110,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SynchronousLoadScene_StartsBackgroundPrefetchAndOffMainDocLoadBeforeNextFrame()
+        public void SynchronousLoadScene_StartsBackgroundPrefetchAndHandsOffDocumentsWithoutMainThreadReload()
         {
             var prevCall = Native.CallOverride;
             var prevDocLoader = Native.DocumentLoaderOverride;
@@ -123,7 +123,7 @@ namespace UnityEngine.Tests
 
             try
             {
-                ProjectInfo.UnityVersion = "6000.0.71f1";
+                ProjectInfo.UnityVersion = TestRelease.Measured;
                 ProjectInfo.IsAndroidPlayer = true;
                 ProjectInfo.IsDesktopPlayer = false;
                 ProjectInfo.IsIosPlayer = false;
@@ -132,18 +132,25 @@ namespace UnityEngine.Tests
 
                 var prefetchStarted = new System.Threading.ManualResetEventSlim(false);
                 var offMainCalled = new System.Threading.ManualResetEventSlim(false);
-                int clearedGen = 0;
+                int prefetchCalls = 0;
+                int offMainCalls = 0;
+                int mainThreadDocCalls = 0;
+                int clearedGen42 = 0;
+                int clearedGen43 = 0;
+                int nextGen = 42;
 
                 Native.CallOverride = (method, req) =>
                 {
                     if (method == "scene-prefetch")
                     {
+                        int gen = System.Threading.Interlocked.Increment(ref prefetchCalls) == 1 ? nextGen : nextGen + 1;
                         prefetchStarted.Set();
-                        return "{\"generation\":42,\"guids\":[],\"warmPrefabs\":[]}";
+                        return $"{{\"generation\":{gen},\"guids\":[],\"warmPrefabs\":[]}}";
                     }
                     if (method == "scene-prefetch-clear")
                     {
-                        if (req.Contains("42")) System.Threading.Interlocked.Increment(ref clearedGen);
+                        if (req.Contains("42")) System.Threading.Interlocked.Increment(ref clearedGen42);
+                        if (req.Contains("43")) System.Threading.Interlocked.Increment(ref clearedGen43);
                         return "true";
                     }
                     throw new InvalidOperationException($"unexpected call: {method}");
@@ -151,7 +158,12 @@ namespace UnityEngine.Tests
                 Native.DocumentLoaderOverride = key =>
                 {
                     if (key.StartsWith("offmain:", StringComparison.Ordinal))
+                    {
+                        System.Threading.Interlocked.Increment(ref offMainCalls);
                         offMainCalled.Set();
+                        return new List<YDocument>();
+                    }
+                    System.Threading.Interlocked.Increment(ref mainThreadDocCalls);
                     return new List<YDocument>();
                 };
 
@@ -167,10 +179,49 @@ namespace UnityEngine.Tests
                 Assert.True(offMainCalled.Wait(TimeSpan.FromSeconds(2)),
                     "synchronous LoadScene must trigger off-main document loading on frame N");
 
-                // ResetPending / cleanup must release generation 42 cleanly.
+                // Advancing to frame N+1 and running PreparePending + ProcessPending must wait on
+                // and consume the early off-main documents without triggering a redundant
+                // main-thread LoadDocuments read, and clear generation 42 on completion.
+                Time.BeginFrame(1.0 / 60.0);
+                SceneManagerInternal.PreparePending();
+                SceneManagerInternal.ProcessPending();
+                Assert.Equal(1, System.Threading.Volatile.Read(ref prefetchCalls));
+                Assert.Equal(1, System.Threading.Volatile.Read(ref offMainCalls));
+                Assert.Equal(0, System.Threading.Volatile.Read(ref mainThreadDocCalls));
+                Assert.True(System.Threading.Volatile.Read(ref clearedGen42) >= 1,
+                    "completed synchronous LoadScene must clear prefetch generation 42");
+
+                // Queue a second synchronous load and abort via ResetPending to confirm cleanup
+                // releases generation 43 cleanly.
+                prefetchStarted.Reset();
+                offMainCalled.Reset();
+                SceneManager.LoadScene("Assets/Scenes/NextLevel.unity", LoadSceneMode.Additive);
+                Assert.True(prefetchStarted.Wait(TimeSpan.FromSeconds(2)));
+                Assert.True(offMainCalled.Wait(TimeSpan.FromSeconds(2)));
                 SceneManagerInternal.ResetPending();
-                Assert.True(System.Threading.Volatile.Read(ref clearedGen) >= 1,
-                    "pending synchronous LoadScene cleanup must clear prefetch generation 42");
+                Assert.True(System.Threading.Volatile.Read(ref clearedGen43) >= 1,
+                    "aborted synchronous LoadScene cleanup must clear prefetch generation 43");
+
+                // Negative control: under an unmeasured release family (Compat.SceneAsyncPreparationMeasured == false),
+                // synchronous LoadScene must NOT start early background prefetch or off-main doc loading on frame N.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.False(Compat.SceneAsyncPreparationMeasured);
+                    prefetchStarted.Reset();
+                    offMainCalled.Reset();
+                    int beforePrefetch = System.Threading.Volatile.Read(ref prefetchCalls);
+                    int beforeOffMain = System.Threading.Volatile.Read(ref offMainCalls);
+                    SceneManager.LoadScene("Assets/Scenes/NextLevel.unity", LoadSceneMode.Additive);
+                    Assert.False(prefetchStarted.Wait(TimeSpan.FromMilliseconds(100)),
+                        "unmeasured release must not start early sync scene-prefetch on frame N");
+                    Assert.Equal(beforePrefetch, System.Threading.Volatile.Read(ref prefetchCalls));
+                    Assert.Equal(beforeOffMain, System.Threading.Volatile.Read(ref offMainCalls));
+                    SceneManagerInternal.ResetPending();
+                }
+
+                // Contract control: TryLoadDocumentsOffMain must never throw when DocumentLoaderOverride faults.
+                Native.DocumentLoaderOverride = _ => throw new InvalidOperationException("simulated override fault");
+                Assert.Null(Native.TryLoadDocumentsOffMain("Assets/Scenes/NextLevel.unity"));
             }
             finally
             {

@@ -538,7 +538,12 @@ namespace Unbound.Runtime
         internal static System.Collections.Generic.List<YDocument> TryLoadDocumentsOffMain(string pathOrGuid)
         {
             if (string.IsNullOrEmpty(pathOrGuid)) return null;
-            if (DocumentLoaderOverride != null) return DocumentLoaderOverride("offmain:" + pathOrGuid);
+            var loader = DocumentLoaderOverride;
+            if (loader != null)
+            {
+                try { return loader("offmain:" + pathOrGuid); }
+                catch { return null; }
+            }
             var fn = s_Api.LoadDocuments;
             if (!s_Ready || fn == null) return null;
             try

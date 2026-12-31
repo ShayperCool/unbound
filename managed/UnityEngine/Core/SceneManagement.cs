@@ -685,7 +685,9 @@ namespace UnityEngine.SceneManagement
                 documents = null;
                 bundlePrefetchOwner = null;
                 System.Threading.Volatile.Write(ref prefetchedDocuments, null);
+                if (bgDocsTask != null && bgDocsTask.IsFaulted) _ = bgDocsTask.Exception;
                 bgDocsTask = null;
+                if (earlySyncTask != null && earlySyncTask.IsFaulted) _ = earlySyncTask.Exception;
                 earlySyncTask = null;
                 ulong gen = (ulong)System.Threading.Interlocked.Exchange(ref prefetchGen, 0UL);
                 if (gen != 0 && hasNativeRpc)
@@ -818,7 +820,11 @@ namespace UnityEngine.SceneManagement
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
                 if (earlySyncTask != null)
                 {
-                    try { if (!earlySyncTask.IsCompleted) earlySyncTask.Wait(); }
+                    try
+                    {
+                        if (!earlySyncTask.IsCompleted) earlySyncTask.Wait();
+                        else if (earlySyncTask.IsFaulted) _ = earlySyncTask.Exception;
+                    }
                     catch (Exception) { }
                     earlySyncTask = null;
                 }
