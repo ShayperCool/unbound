@@ -21,6 +21,8 @@ use unbound_yaml::{Document, Value};
 use walkdir::WalkDir;
 
 const ON_VALIDATE_NEEDLE: &[u8] = b"OnValidate";
+const ON_BEFORE_SERIALIZE_NEEDLE: &[u8] = b"OnBeforeSerialize";
+const SERIALIZATION_CALLBACK_NEEDLE: &[u8] = b"ISerializationCallbackReceiver";
 
 #[derive(Clone, Copy)]
 enum FingerprintFileKind {
@@ -119,7 +121,11 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
             }
             FingerprintFileKind::Dll => {
                 let mentions = read_cli_strings_heap(&path).is_some_and(|heap| {
-                    heap.split(|&b| b == 0).any(|tok| tok == ON_VALIDATE_NEEDLE)
+                    heap.split(|&b| b == 0).any(|tok| {
+                        tok == ON_VALIDATE_NEEDLE
+                            || tok == ON_BEFORE_SERIALIZE_NEEDLE
+                            || tok == SERIALIZATION_CALLBACK_NEEDLE
+                    })
                 });
                 let hash = crate::incremental::blake3_file_hex(&path).ok()?;
                 Some((key, hash, mentions))
@@ -136,7 +142,7 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
     }
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"unbound-on-validate-scripts-v2\0");
+    hasher.update(b"unbound-on-validate-scripts-v3\0");
     hasher.update(project.version.to_string().as_bytes());
     hasher.update(b"\0");
     hasher.update(platform.as_bytes());
@@ -157,10 +163,15 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
 
 fn cs_bytes_mention_on_validate(path: &Path, bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
-        return unbound_project::script_class::read_source_text(path)
-            .is_some_and(|text| text.contains("OnValidate"));
+        return unbound_project::script_class::read_source_text(path).is_some_and(|text| {
+            text.contains("OnValidate")
+                || text.contains("OnBeforeSerialize")
+                || text.contains("ISerializationCallbackReceiver")
+        });
     }
     contains_ascii_subslice(bytes, ON_VALIDATE_NEEDLE)
+        || contains_ascii_subslice(bytes, ON_BEFORE_SERIALIZE_NEEDLE)
+        || contains_ascii_subslice(bytes, SERIALIZATION_CALLBACK_NEEDLE)
 }
 
 fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -232,11 +243,81 @@ struct ScriptRefDto {
     file_id: i64,
 }
 
+/// Extracts `(replay_script_refs, has_absent_nested_or_array)` for non-stripped `class_id == 114`
+/// documents carrying `m_UnboundModificationLayers.replay` layers that may need Editor-domain
+/// prefab modification replay before standalone `.udoc` packing.
+pub(crate) fn collect_replay_doc_info(docs: &[Document]) -> (Vec<(String, i64)>, bool) {
+    let mut replay_refs: BTreeSet<(String, i64)> = BTreeSet::new();
+    let mut has_absent_nested_or_array = false;
+    for doc in docs {
+        if doc.stripped || doc.class_id != 114 {
+            continue;
+        }
+        let Some(mod_layers) = doc
+            .body
+            .get(unbound_scene::MODIFICATION_LAYERS)
+            .and_then(Value::as_map)
+        else {
+            continue;
+        };
+        let Some(replay) = mod_layers.get("replay").and_then(Value::as_seq) else {
+            continue;
+        };
+        if replay.is_empty() {
+            continue;
+        }
+        if let Some(script_map) = doc.body.get("m_Script").and_then(Value::as_map)
+            && let Some(guid) = script_map.get("guid").and_then(Value::as_str)
+            && !guid.is_empty()
+            && let Some(file_id) = script_map.get("fileID").and_then(Value::as_i64)
+        {
+            replay_refs.insert((guid.to_ascii_lowercase(), file_id));
+        }
+        if !has_absent_nested_or_array {
+            let base_map = mod_layers.get("base").and_then(Value::as_map);
+            'layers: for layer in replay {
+                let Some(ops) = layer.as_seq() else {
+                    continue;
+                };
+                for op in ops {
+                    let Some(pair) = op.as_seq() else {
+                        continue;
+                    };
+                    let Some(path) = pair.first().and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(dot) = path.find('.') else {
+                        continue;
+                    };
+                    if dot == 0 {
+                        continue;
+                    }
+                    let root = if path.starts_with("managedReferences[") {
+                        "references"
+                    } else {
+                        &path[..dot]
+                    };
+                    if base_map.and_then(|m| m.get(root)).is_none() {
+                        has_absent_nested_or_array = true;
+                        break 'layers;
+                    }
+                }
+            }
+        }
+    }
+    (
+        replay_refs.into_iter().collect(),
+        has_absent_nested_or_array,
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FilterOnValidateScriptsResponse {
     #[serde(default)]
     matching: Vec<ScriptRefDto>,
+    #[serde(default)]
+    matching_replay: Vec<ScriptRefDto>,
 }
 
 #[derive(Serialize)]
@@ -291,21 +372,42 @@ pub(crate) fn validate_documents_batch(
     editor_domain_prepared: &mut bool,
     candidates: &mut [ValidationCandidate<'_>],
 ) -> Result<usize> {
-    if skip_scripts || scripts_fingerprint.is_none() || candidates.is_empty() {
+    if skip_scripts || candidates.is_empty() {
         return Ok(0);
     }
 
-    let per_candidate_refs: Vec<Vec<(String, i64)>> = candidates
+    let per_candidate_replay: Vec<(Vec<(String, i64)>, bool)> = candidates
         .par_iter()
-        .map(|c| collect_doc_script_refs(c.docs))
+        .map(|c| collect_replay_doc_info(c.docs))
         .collect();
+    let any_has_absent_replay = per_candidate_replay.iter().any(|(_, absent)| *absent);
+    if scripts_fingerprint.is_none() && !any_has_absent_replay {
+        return Ok(0);
+    }
+
+    let per_candidate_refs: Vec<Vec<(String, i64)>> = if scripts_fingerprint.is_some() {
+        candidates
+            .par_iter()
+            .map(|c| collect_doc_script_refs(c.docs))
+            .collect()
+    } else {
+        vec![Vec::new(); candidates.len()]
+    };
     let mut all_refs: BTreeSet<(String, i64)> = BTreeSet::new();
     for refs in &per_candidate_refs {
         for r in refs {
             all_refs.insert(r.clone());
         }
     }
-    if all_refs.is_empty() {
+    let mut all_replay_refs: BTreeSet<(String, i64)> = BTreeSet::new();
+    if scripts_fingerprint.is_some() {
+        for (refs, _) in &per_candidate_replay {
+            for r in refs {
+                all_replay_refs.insert(r.clone());
+            }
+        }
+    }
+    if all_refs.is_empty() && all_replay_refs.is_empty() && !any_has_absent_replay {
         return Ok(0);
     }
 
@@ -323,33 +425,46 @@ pub(crate) fn validate_documents_batch(
         return Ok(0);
     };
 
-    let filter_req: Vec<ScriptRefDto> = all_refs
-        .into_iter()
-        .map(|(guid, file_id)| ScriptRefDto { guid, file_id })
-        .collect();
-    let filter_resp: FilterOnValidateScriptsResponse = runtime
-        .call(
-            "filter-on-validate-scripts",
-            &json!({ "scripts": filter_req }),
-        )
-        .context("filtering scripts with OnValidate() callbacks")?;
+    let mut matching_scripts: HashSet<(String, i64)> = HashSet::new();
+    let mut matching_replay_scripts: HashSet<(String, i64)> = HashSet::new();
+    if !all_refs.is_empty() || !all_replay_refs.is_empty() {
+        let filter_req: Vec<ScriptRefDto> = all_refs
+            .into_iter()
+            .map(|(guid, file_id)| ScriptRefDto { guid, file_id })
+            .collect();
+        let replay_filter_req: Vec<ScriptRefDto> = all_replay_refs
+            .into_iter()
+            .map(|(guid, file_id)| ScriptRefDto { guid, file_id })
+            .collect();
+        let filter_resp: FilterOnValidateScriptsResponse = runtime
+            .call(
+                "filter-on-validate-scripts",
+                &json!({ "scripts": filter_req, "replayScripts": replay_filter_req }),
+            )
+            .context("filtering scripts with OnValidate() / serialization callbacks")?;
 
-    let matching_scripts: HashSet<(String, i64)> = filter_resp
-        .matching
-        .into_iter()
-        .map(|s| (s.guid.to_ascii_lowercase(), s.file_id))
-        .collect();
-    if matching_scripts.is_empty() {
-        return Ok(0);
+        matching_scripts = filter_resp
+            .matching
+            .into_iter()
+            .map(|s| (s.guid.to_ascii_lowercase(), s.file_id))
+            .collect();
+        matching_replay_scripts = filter_resp
+            .matching_replay
+            .into_iter()
+            .map(|s| (s.guid.to_ascii_lowercase(), s.file_id))
+            .collect();
     }
 
-    let matching_indices: Vec<usize> = per_candidate_refs
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, refs)| {
-            refs.iter()
-                .any(|r| matching_scripts.contains(r))
-                .then_some(idx)
+    let matching_indices: Vec<usize> = (0..candidates.len())
+        .filter(|&idx| {
+            per_candidate_replay[idx].1
+                || per_candidate_refs[idx]
+                    .iter()
+                    .any(|r| matching_scripts.contains(r))
+                || per_candidate_replay[idx]
+                    .0
+                    .iter()
+                    .any(|r| matching_replay_scripts.contains(r))
         })
         .collect();
     if matching_indices.is_empty() {
@@ -626,5 +741,82 @@ MonoBehaviour:
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scripts_fingerprint_detects_serialization_callback_receiver() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-ser-cb-fp-{}-{}",
+            std::process::id(),
+            unique_tmp_suffix()
+        ));
+        fs::create_dir_all(base.join("Assets/Scripts")).unwrap();
+        let cb_script = base.join("Assets/Scripts/CustomSerializer.cs");
+        fs::write(
+            &cb_script,
+            "public class CustomSerializer : UnityEngine.MonoBehaviour, UnityEngine.ISerializationCallbackReceiver { public void OnBeforeSerialize() {} public void OnAfterDeserialize() {} }\n",
+        )
+        .unwrap();
+
+        let project = test_project(&base);
+        let fp1 = compute_on_validate_scripts_fingerprint(&project, "Android")
+            .expect("ISerializationCallbackReceiver must trigger build validation fingerprint");
+        fs::write(
+            &cb_script,
+            "public class CustomSerializer : UnityEngine.MonoBehaviour, UnityEngine.ISerializationCallbackReceiver { public void OnBeforeSerialize() { int x = 1; } public void OnAfterDeserialize() {} }\n",
+        )
+        .unwrap();
+        let fp2 = compute_on_validate_scripts_fingerprint(&project, "Android")
+            .expect("updated fingerprint expected");
+        assert_ne!(fp1, fp2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_replay_doc_info_detects_replay_scripts_and_absent_nested_overrides() {
+        let yaml_absent = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &100
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: aabbccdd11223344556677889900aabb, type: 3}
+  m_UnboundModificationLayers:
+    base: {}
+    replay:
+    - - - data.nodes.Array.size
+        - 1
+"#;
+        let docs_absent = unbound_yaml::parse_documents(yaml_absent).unwrap();
+        let (refs, has_absent) = collect_replay_doc_info(&docs_absent);
+        assert_eq!(
+            refs,
+            vec![("aabbccdd11223344556677889900aabb".to_string(), 11500000)]
+        );
+        assert!(
+            has_absent,
+            "dotted path absent from base must set has_absent"
+        );
+
+        // Control: root key `data` IS present in `base`, so `has_absent` is false while script ref is still reported.
+        let yaml_present = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &100
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: aabbccdd11223344556677889900aabb, type: 3}
+  m_UnboundModificationLayers:
+    base:
+      data:
+        format: 0
+    replay:
+    - - - data.format
+        - 2
+"#;
+        let docs_present = unbound_yaml::parse_documents(yaml_present).unwrap();
+        let (refs_present, has_absent_present) = collect_replay_doc_info(&docs_present);
+        assert_eq!(refs_present, refs);
+        assert!(
+            !has_absent_present,
+            "control: present root in base must not flag has_absent"
+        );
     }
 }

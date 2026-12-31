@@ -169,7 +169,19 @@ namespace UnityEngine
         /// <summary>True in standalone players and during Editor Play mode; false in Editor Edit mode.</summary>
         internal static bool IsPlayingRuntime => ProjectInfo.IsStandalonePlayer || Unbound.Runtime.EditorSession.IsPlaying;
 
-        public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return IsPlayingRuntime; } }
+        /// <summary>Temporarily reports <see cref="isPlaying"/> as <c>false</c> while replaying
+        /// disk <c>PrefabInstance</c> modifications over <see cref="ISerializationCallbackReceiver"/>
+        /// callbacks (matching Unity Editor's edit-mode asset import / prefab merge context).</summary>
+        [ThreadStatic] internal static bool s_ForceEditModeForPrefabMerge;
+
+        public static bool isPlaying
+        {
+            get
+            {
+                MainThreadCheck.Check("get_isPlaying");
+                return !s_ForceEditModeForPrefabMerge && IsPlayingRuntime;
+            }
+        }
         [Unbound.EditorFaithful("Unbound plays as the Editor on desktop and as a standalone player on mobile")]
         public static bool isEditor => !ProjectInfo.IsStandalonePlayer;
         internal static bool s_BatchMode;

@@ -59,6 +59,31 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Constructs an untracked throwaway instance of a script type for replaying
+        /// `PrefabInstance` modifications over `ISerializationCallbackReceiver.OnBeforeSerialize`
+        /// and C# constructor defaults without registering in `ObjectRegistry` or attaching to the
+        /// owning `GameObject`.</summary>
+        internal static object CreateScratchForReplay(Type type, object template)
+        {
+            t_Deserializing++;
+            t_Creating++;
+            try
+            {
+                if (typeof(UnityEngine.Object).IsAssignableFrom(type))
+                    return ObjectConstruction.CreateScratch(type, template as UnityEngine.Object);
+                return Activator.CreateInstance(type, nonPublic: true);
+            }
+            catch (TargetInvocationException e)
+            {
+                throw e.InnerException ?? e;
+            }
+            finally
+            {
+                t_Creating--;
+                t_Deserializing--;
+            }
+        }
+
         /// <summary>GameObject.AddComponent. On the measured release (Unity 6000.0.71f1,
         /// tests/projects/objecterrors and componentlogs) a type that cannot be added is refused
         /// with the engine's diagnostic and no component; other releases keep the earlier,

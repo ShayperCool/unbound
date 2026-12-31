@@ -434,6 +434,8 @@ pub const ADDED_COMPONENT_LAYERS: &str = "m_UnboundAddedComponentLayers";
 pub const MODIFICATION_LAYERS: &str = "m_UnboundModificationLayers";
 const MODIFICATION_LAYER_COUNTER: &str = "layer";
 const MODIFICATION_LAYER_FIELDS: &str = "fields";
+const MODIFICATION_LAYER_BASE: &str = "base";
+const MODIFICATION_LAYER_REPLAY: &str = "replay";
 /// Property paths whose first modification names the instance's root Transform.
 const ROOT_TRANSFORM_PROPERTIES: [&str; 3] = [
     "m_LocalPosition",
@@ -772,6 +774,124 @@ fn record_modification_layer(body: &mut Value, property: &str, layer: u64, pos: 
     path::set_creating_seqs(fields, property, Value::Scalar(stamp.to_string()));
 }
 
+/// Whether a `MonoBehaviour` modification property targets a built-in engine header field rather
+/// than a serialized script field.
+fn is_monobehaviour_header_property(property: &str) -> bool {
+    let root = property_root_key(property);
+    matches!(
+        root,
+        "m_ObjectHideFlags"
+            | "m_CorrespondingSourceObject"
+            | "m_PrefabInstance"
+            | "m_PrefabAsset"
+            | "m_GameObject"
+            | "m_Enabled"
+            | "m_EditorHideFlags"
+            | "m_Script"
+            | "m_Name"
+            | "m_EditorClassIdentifier"
+    )
+}
+
+/// Top-level document map key affected by a prefab modification property path.
+fn property_root_key(property: &str) -> &str {
+    if property.starts_with("managedReferences[") {
+        "references"
+    } else {
+        property.split('.').next().unwrap_or(property)
+    }
+}
+
+/// Compact replay operation `[propertyPath, valueOrObjectReference]` recorded under
+/// `m_UnboundModificationLayers.replay` so managed deserialization can replay `PrefabInstance`
+/// overrides on top of `ISerializationCallbackReceiver.OnBeforeSerialize()` and C# constructor
+/// defaults (matching Unity 6000.0.71f1).
+fn collect_replay_op(property: &str, m: &Value) -> Value {
+    let reference = m.get("objectReference").unwrap_or(&Value::Null);
+    let val = if reference.as_ref().is_some_and(|r| r.file_id != 0) {
+        reference.clone()
+    } else {
+        match m.get("value") {
+            Some(Value::Scalar(s)) => Value::Scalar(s.clone()),
+            _ => Value::Scalar(String::new()),
+        }
+    };
+    Value::Seq(vec![Value::Scalar(property.to_string()), val])
+}
+
+/// Records the pre-modification values of touched root keys and this `PrefabInstance` layer's
+/// ordered script-field modifications on a `MonoBehaviour` before the layer mutates `body`.
+fn record_modification_replay(body: &mut Value, ops: &[(&str, &Value)]) {
+    if ops.is_empty() {
+        return;
+    }
+    let Some(map) = body.as_map_mut() else {
+        return;
+    };
+
+    // Root keys already touched by an inner PrefabInstance layer must not overwrite `base`.
+    let mut prior_touched: FxHashSet<String> = FxHashSet::default();
+    if let Some(Value::Seq(layers)) = map
+        .get(MODIFICATION_LAYERS)
+        .and_then(|v| v.get(MODIFICATION_LAYER_REPLAY))
+    {
+        for layer in layers {
+            if let Value::Seq(entries) = layer {
+                for entry in entries {
+                    if let Value::Seq(pair) = entry
+                        && let Some(prop) = pair.first().and_then(Value::as_str)
+                    {
+                        prior_touched.insert(property_root_key(prop).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut new_base_entries: Vec<(String, Value)> = Vec::new();
+    let mut captured_now: FxHashSet<&str> = FxHashSet::default();
+    for &(property, _) in ops {
+        let root = property_root_key(property);
+        if !prior_touched.contains(root)
+            && captured_now.insert(root)
+            && let Some(existing) = map.get(root)
+        {
+            new_base_entries.push((root.to_string(), existing.clone()));
+        }
+    }
+
+    let layer_ops = Value::Seq(
+        ops.iter()
+            .map(|&(property, m)| collect_replay_op(property, m))
+            .collect(),
+    );
+
+    if map.get(MODIFICATION_LAYERS).is_none() {
+        map.insert(MODIFICATION_LAYERS, Value::Map(Map::default()));
+    }
+    let Some(Value::Map(layers)) = map.get_mut(MODIFICATION_LAYERS) else {
+        return;
+    };
+    if !new_base_entries.is_empty() {
+        if layers.get(MODIFICATION_LAYER_BASE).is_none() {
+            layers.insert(MODIFICATION_LAYER_BASE, Value::Map(Map::default()));
+        }
+        if let Some(Value::Map(base_map)) = layers.get_mut(MODIFICATION_LAYER_BASE) {
+            for (k, v) in new_base_entries {
+                if base_map.get(&k).is_none() {
+                    base_map.insert(&k, v);
+                }
+            }
+        }
+    }
+    if layers.get(MODIFICATION_LAYER_REPLAY).is_none() {
+        layers.insert(MODIFICATION_LAYER_REPLAY, Value::Seq(Vec::new()));
+    }
+    if let Some(Value::Seq(replay_layers)) = layers.get_mut(MODIFICATION_LAYER_REPLAY) {
+        replay_layers.push(layer_ops);
+    }
+}
+
 /// Advances and returns the per-object prefab override layer counter stored in
 /// [`MODIFICATION_LAYERS`] once per `apply_instance` pass.
 fn advance_modification_layer(body: &mut Value) -> u64 {
@@ -892,7 +1012,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
         }
         if !resolved.is_empty() && !objects.is_empty() {
             let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
-            let mut ref_decls: Vec<(i64, &Value)> = Vec::new();
+            let mut ref_decls: Vec<(i64, &str, &Value)> = Vec::new();
             let mut sizes: Vec<(usize, i64, &str, &Value)> = Vec::new();
             let mut others: Vec<(usize, i64, &str, &Value)> = Vec::new();
             for (pos, (target, property, m)) in resolved.into_iter().enumerate() {
@@ -900,19 +1020,52 @@ fn apply_instance<F: Fn(i64) -> i64>(
                     continue;
                 }
                 if path::is_managed_reference_decl(property) {
-                    ref_decls.push((target, m));
+                    ref_decls.push((target, property, m));
                 } else if path::is_array_size(property) {
                     sizes.push((path::array_depth(property), target, property, m));
                 } else {
                     others.push((pos, target, property, m));
                 }
             }
-            for (target, m) in ref_decls {
+            sizes.sort_by_key(|&(depth, _, _, _)| depth);
+
+            // Capture pre-modification root fields and ordered script modifications on each
+            // affected MonoBehaviour before mutating its body so managed deserialization can
+            // replay PrefabInstance overrides after `OnBeforeSerialize()` / C# field initializers.
+            let mut replay_by_obj: FxHashMap<usize, Vec<(&str, &Value)>> = FxHashMap::default();
+            for &(target, property, m) in &ref_decls {
+                if let Some(&i) = idx_map.get(&target)
+                    && objects[i].class_id == MONO_BEHAVIOUR
+                    && !is_monobehaviour_header_property(property)
+                {
+                    replay_by_obj.entry(i).or_default().push((property, m));
+                }
+            }
+            for &(_, target, property, m) in &sizes {
+                if let Some(&i) = idx_map.get(&target)
+                    && objects[i].class_id == MONO_BEHAVIOUR
+                    && !is_monobehaviour_header_property(property)
+                {
+                    replay_by_obj.entry(i).or_default().push((property, m));
+                }
+            }
+            for &(_, target, property, m) in &others {
+                if let Some(&i) = idx_map.get(&target)
+                    && objects[i].class_id == MONO_BEHAVIOUR
+                    && !is_monobehaviour_header_property(property)
+                {
+                    replay_by_obj.entry(i).or_default().push((property, m));
+                }
+            }
+            for (i, ops) in replay_by_obj {
+                record_modification_replay(&mut objects[i].body, &ops);
+            }
+
+            for (target, _, m) in ref_decls {
                 if let Some(&i) = idx_map.get(&target) {
                     apply_modification(&mut objects[i].body, m);
                 }
             }
-            sizes.sort_by_key(|&(depth, _, _, _)| depth);
             for (_, target, property, m) in sizes {
                 if let Some(&i) = idx_map.get(&target) {
                     apply_modification(&mut objects[i].body, m);

@@ -10,6 +10,9 @@ namespace Unbound.Runtime
     {
         [ThreadStatic] static Object t_RequestInstance;
         [ThreadStatic] static bool t_RequestConsumed;
+        [ThreadStatic] static Object t_ScratchInstance;
+
+        internal static bool IsScratchInstance(Object instance) => ReferenceEquals(t_ScratchInstance, instance);
 
         /// <summary>The loader is constructing an engine object it will read into: the object
         /// wakes once read, not in its constructor.</summary>
@@ -117,6 +120,50 @@ namespace Unbound.Runtime
 
         internal static Object CreateWithBacking(Type type, string gameObjectName = null) =>
             CreateBacked(type, catchConstructorException: true, gameObjectName);
+
+        /// <summary>Constructs a live, unregistered throwaway instance of a script type for
+        /// replaying `PrefabInstance` modifications over `ISerializationCallbackReceiver` callbacks
+        /// without registering in `ObjectRegistry`, firing `ObjectDispatch`, or emitting the
+        /// manual `new MonoBehaviour` warning.</summary>
+        internal static Object CreateScratch(Type type, Object template)
+        {
+            var plan = PlanFor(type);
+            var instance = (Object)RuntimeHelpers.GetUninitializedObject(type);
+            if (template != null)
+            {
+                instance.m_InstanceID = template.m_InstanceID != 0 ? template.m_InstanceID : 1;
+                if (instance is UnityEngine.Component comp && template is UnityEngine.Component templateComp)
+                    comp.m_GameObject = templateComp.m_GameObject;
+            }
+            else
+            {
+                instance.m_InstanceID = 1;
+            }
+
+            var prevScratch = t_ScratchInstance;
+            var prevInstance = t_RequestInstance;
+            var prevConsumed = t_RequestConsumed;
+            t_ScratchInstance = instance;
+            t_RequestInstance = instance;
+            t_RequestConsumed = false;
+            try
+            {
+                using var construction = MainThreadCheck.Construct(plan.IsEngineComponentNonMono ? null : type, null);
+                plan.RunCtor(instance);
+                return instance;
+            }
+            catch (Exception error)
+            {
+                UnityEngine.Debug.LogException(error);
+                return instance;
+            }
+            finally
+            {
+                t_ScratchInstance = prevScratch;
+                t_RequestInstance = prevInstance;
+                t_RequestConsumed = prevConsumed;
+            }
+        }
 
         static Object CreateBacked(Type type, bool catchConstructorException, string gameObjectName)
         {

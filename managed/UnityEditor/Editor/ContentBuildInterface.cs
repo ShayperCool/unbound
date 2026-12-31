@@ -2025,7 +2025,7 @@ namespace UnityEditor.Build.Content
             if (kind == null)
                 return;
 
-            if (inspected != null && inspected.Objects.Count > 0)
+            if (inspected != null && inspected.Objects.Count > 0 && kind != "prefab")
             {
                 bool hasCandidate = false;
                 for (int i = 0; i < inspected.Objects.Count; i++)
@@ -2034,7 +2034,7 @@ namespace UnityEditor.Build.Content
                     if (obj.ClassId != 114 || string.IsNullOrEmpty(obj.ScriptGuid))
                         continue;
                     var type = GameDomain.ResolveScript(obj.ScriptGuid, obj.ScriptLocalId);
-                    if (type != null && ScriptMessages.HasOnValidate(type))
+                    if (type != null && (ScriptMessages.HasOnValidate(type) || SerializationRules.HasSerializationCallback(type)))
                     {
                         hasCandidate = true;
                         break;
@@ -2048,7 +2048,7 @@ namespace UnityEditor.Build.Content
             {
                 if (!SceneLoader.TryReadDocuments(assetPath, out var docs, out _) || docs == null || docs.Count == 0)
                     return;
-                if (inspected == null && !DocumentsContainOnValidateScript(docs))
+                if (!DocumentsNeedBuildValidation(docs))
                     return;
                 var patches = BuildDocumentValidator.ValidateDocuments(docs, kind, guid, assetPath);
                 if (patches.Count == 0)
@@ -2072,7 +2072,7 @@ namespace UnityEditor.Build.Content
             {
                 if (!SceneLoader.TryReadDocuments(scenePath, out var docs, out _) || docs == null || docs.Count == 0)
                     return;
-                if (!DocumentsContainOnValidateScript(docs))
+                if (!DocumentsNeedBuildValidation(docs))
                     return;
                 string sceneGuid = AssetDatabase.AssetPathToGUID(scenePath) ?? "";
                 var patches = BuildDocumentValidator.ValidateDocuments(docs, "scene", sceneGuid, scenePath);
@@ -2085,7 +2085,7 @@ namespace UnityEditor.Build.Content
             }
         }
 
-        static bool DocumentsContainOnValidateScript(List<YDocument> docs)
+        static bool DocumentsNeedBuildValidation(List<YDocument> docs)
         {
             for (int i = 0; i < docs.Count; i++)
             {
@@ -2096,8 +2096,16 @@ namespace UnityEditor.Build.Content
                 if (script.IsNull || string.IsNullOrEmpty(script.Guid))
                     continue;
                 var type = GameDomain.ResolveScript(script.Guid, script.FileId);
-                if (type != null && ScriptMessages.HasOnValidate(type))
+                if (type == null)
+                    continue;
+                if (ScriptMessages.HasOnValidate(type))
                     return true;
+                if (doc.Body.Get(PrefabLinks.ModificationLayers) is { Kind: YKind.Map } modLayers
+                    && modLayers.Get("replay") is { Kind: YKind.Seq, Items: { Length: > 0 } } replayLayers
+                    && PrefabModificationReplay.NeedsReplay(type, modLayers, replayLayers))
+                {
+                    return true;
+                }
             }
             return false;
         }

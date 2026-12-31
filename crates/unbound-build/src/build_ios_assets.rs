@@ -36,7 +36,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 9;
 const IOS_UMESH_CACHE_VERSION: u32 = 8;
-const IOS_UDOC_CACHE_VERSION: u32 = 8;
+const IOS_UDOC_CACHE_VERSION: u32 = 9;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();

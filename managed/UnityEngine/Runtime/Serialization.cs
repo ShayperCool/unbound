@@ -98,15 +98,60 @@ namespace Unbound.Runtime
         static readonly ConcurrentDictionary<Type, SerializedMember[]> s_Members = new ConcurrentDictionary<Type, SerializedMember[]>();
         // Ephemeron table so collectible game AssemblyLoadContexts unload cleanly without strong static roots.
         static readonly ConditionalWeakTable<Type, Func<object>> s_Factories = new ConditionalWeakTable<Type, Func<object>>();
+        static readonly ConditionalWeakTable<Type, StrongBox<bool>> s_HasSerializationCallback = new ConditionalWeakTable<Type, StrongBox<bool>>();
 
         internal static void ClearCache()
         {
             s_Members.Clear();
             s_Factories.Clear();
+            s_HasSerializationCallback.Clear();
             YamlReader.ClearCache();
             LazyReferences.ClearCache();
             SerializedCopier.ClearCache();
             ObjectConstruction.ClearCache();
+        }
+
+        /// <summary>True when <paramref name="type"/> or any of its serialized fields (or
+        /// polymorphic <c>[SerializeReference]</c> slots) may implement
+        /// <see cref="ISerializationCallbackReceiver"/>.</summary>
+        internal static bool HasSerializationCallback(Type type)
+        {
+            if (type == null) return false;
+            if (s_HasSerializationCallback.TryGetValue(type, out var box)) return box.Value;
+            var visiting = new HashSet<Type>();
+            bool result = ComputeHasSerializationCallback(type, visiting, 0);
+            s_HasSerializationCallback.AddOrUpdate(type, new StrongBox<bool>(result));
+            return result;
+        }
+
+        static bool ComputeHasSerializationCallback(Type type, HashSet<Type> visiting, int depth)
+        {
+            if (type == null || depth > MaxDepth) return false;
+            if (typeof(ISerializationCallbackReceiver).IsAssignableFrom(type)) return true;
+            if (s_HasSerializationCallback.TryGetValue(type, out var cached)) return cached.Value;
+            if (!visiting.Add(type)) return false;
+            try
+            {
+                var members = Members(type);
+                for (int i = 0; i < members.Length; i++)
+                {
+                    var m = members[i];
+                    if (m.Shape == Shape.ManagedReference) return true;
+                    if (IsComposite(m.Shape) && ComputeHasSerializationCallback(m.Field.FieldType, visiting, depth + 1))
+                        return true;
+                    if (m.Shape == Shape.Array || m.Shape == Shape.List)
+                    {
+                        if (m.ElementShape == Shape.ManagedReference) return true;
+                        if (IsComposite(m.ElementShape) && ComputeHasSerializationCallback(m.ElementType, visiting, depth + 1))
+                            return true;
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                visiting.Remove(type);
+            }
         }
 
         static readonly Lazy<SerializedMember[]> s_GuiStateMembers = new Lazy<SerializedMember[]>(() => Build(typeof(GUIStyleState), true));
@@ -390,7 +435,7 @@ namespace Unbound.Runtime
     /// <summary>Reads Unity's YAML serialization into objects.</summary>
     internal sealed class YamlReader
     {
-        readonly IReferenceResolver m_Resolver;
+        IReferenceResolver m_Resolver;
         Dictionary<long, object> m_ManagedReferences;
         YNode m_ReferenceTable;
         Dictionary<long, YNode> m_RefIdIndex;
@@ -411,7 +456,19 @@ namespace Unbound.Runtime
         /// from its document body, then runs OnAfterDeserialize callbacks.</summary>
         internal void ReadScriptObject(object target, YNode body)
         {
-            m_ReferenceTable = body.Get("references");
+            var effectiveBody = body;
+            var savedResolver = m_Resolver;
+            bool replayed = false;
+            if (body.Get(PrefabLinks.ModificationLayers) is { Kind: YKind.Map } modLayersNode
+                && modLayersNode.Get("replay") is { Kind: YKind.Seq, Items: { Length: > 0 } } replayLayers
+                && PrefabModificationReplay.NeedsReplay(target.GetType(), modLayersNode, replayLayers))
+            {
+                effectiveBody = PrefabModificationReplay.Replay(
+                    target, body, modLayersNode, replayLayers, m_Resolver, out var replayResolver);
+                m_Resolver = replayResolver;
+                replayed = true;
+            }
+            m_ReferenceTable = effectiveBody.Get("references");
             m_RefIdIndexPopulated = false;
             m_RefIdIndex?.Clear();
             m_ManagedReferences?.Clear();
@@ -419,7 +476,8 @@ namespace Unbound.Runtime
             m_Script = target.GetType().Name;
             try
             {
-                ReadFields(target, target.GetType(), body, 0, modLayers: ModificationLayerFields(body));
+                ReadFields(target, target.GetType(), effectiveBody, 0,
+                    modLayers: replayed ? ModificationLayerFields(effectiveBody) : ModificationLayerFields(body));
                 if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
                 for (int i = 0; i < m_Callbacks.Count; i++)
                 {
@@ -429,6 +487,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                m_Resolver = savedResolver;
                 m_Script = null;
                 m_Field = null;
                 m_ReferenceTable = null;

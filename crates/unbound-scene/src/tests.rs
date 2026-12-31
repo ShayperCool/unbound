@@ -2649,3 +2649,154 @@ PrefabInstance:
     );
     assert!(scene_renderer.body.path("m_DanglingLocal.guid").is_none());
 }
+
+#[test]
+fn modification_layers_record_base_and_replay_across_nested_prefabs_and_strip_for_standalone() {
+    let base_guid = Guid::parse("0000000000000000000000000000aa01").unwrap();
+    let variant_guid = Guid::parse("0000000000000000000000000000aa02").unwrap();
+    let ref_guid = Guid::parse("0000000000000000000000000000aa99").unwrap();
+
+    let base = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: CallbackHost
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Father: {fileID: 0}
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000bb01, type: 3}
+  payload:
+    format: 0
+    bytes: 0102
+";
+    let variant = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &20
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 102, guid: 0000000000000000000000000000aa01, type: 3}
+      propertyPath: m_Enabled
+      value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000aa01, type: 3}
+      propertyPath: payload.format
+      value: 2
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000aa01, type: 3}
+      propertyPath: payload.nodes.Array.size
+      value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 0000000000000000000000000000aa01, type: 3}
+      propertyPath: linkedRef
+      value: 
+      objectReference: {fileID: 2100000, guid: 0000000000000000000000000000aa99, type: 2}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000aa01, type: 3}
+--- !u!4 &201 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 0000000000000000000000000000aa01, type: 3}
+  m_PrefabInstance: {fileID: 20}
+";
+    let scene = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &50
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 114, guid: 0000000000000000000000000000aa02, type: 3}
+      propertyPath: payload.nodes.Array.data[0].label
+      value: Outer
+      objectReference: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000aa02, type: 3}
+--- !u!4 &501 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 0000000000000000000000000000aa01, type: 3}
+  m_PrefabInstance: {fileID: 50}
+";
+    let fixture = Fixture(
+        [
+            (base_guid, parse_documents(base).unwrap()),
+            (variant_guid, parse_documents(variant).unwrap()),
+        ]
+        .into(),
+    );
+    let mut docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let mb = docs.iter().find(|d| d.class_id == 114).unwrap();
+    let mod_layers = mb
+        .body
+        .get(crate::flatten::MODIFICATION_LAYERS)
+        .expect("m_UnboundModificationLayers recorded on modified MonoBehaviour");
+
+    // Pre-modification `base` preserves the source prefab's `payload` and omits absent `linkedRef`.
+    let base_map = mod_layers.get("base").expect("base map");
+    assert_eq!(
+        base_map.path("payload.format").and_then(Value::as_i64),
+        Some(0)
+    );
+    assert_eq!(
+        base_map.path("payload.bytes").and_then(Value::as_str),
+        Some("0102")
+    );
+    assert!(base_map.get("linkedRef").is_none());
+    // Header property `m_Enabled` must not appear in `base` or `replay`.
+    assert!(base_map.get("m_Enabled").is_none());
+
+    // Two ordered replay layers: inner variant first, outer scene second.
+    let replay = mod_layers
+        .get("replay")
+        .and_then(Value::as_seq)
+        .expect("replay layers");
+    assert_eq!(replay.len(), 2);
+
+    let layer0 = replay[0].as_seq().unwrap();
+    let layer0_paths: Vec<&str> = layer0
+        .iter()
+        .map(|op| op.as_seq().unwrap()[0].as_str().unwrap())
+        .collect();
+    assert!(!layer0_paths.contains(&"m_Enabled"));
+    assert!(layer0_paths.contains(&"payload.nodes.Array.size"));
+    assert!(layer0_paths.contains(&"payload.format"));
+    let ref_op = layer0
+        .iter()
+        .find(|op| op.as_seq().unwrap()[0].as_str() == Some("linkedRef"))
+        .unwrap()
+        .as_seq()
+        .unwrap();
+    assert_eq!(
+        ref_op[1].get("guid").and_then(Value::as_guid),
+        Some(ref_guid)
+    );
+    assert_eq!(
+        ref_op[1].get("fileID").and_then(Value::as_i64),
+        Some(2100000)
+    );
+
+    let layer1 = replay[1].as_seq().unwrap();
+    assert_eq!(layer1.len(), 1);
+    assert_eq!(
+        layer1[0].as_seq().unwrap()[0].as_str(),
+        Some("payload.nodes.Array.data[0].label")
+    );
+    assert_eq!(layer1[0].as_seq().unwrap()[1].as_str(), Some("Outer"));
+
+    // Standalone stripping drops `base` and `replay` while retaining `fields` stamps if present.
+    crate::strip_standalone_editor_fields(&mut docs);
+    let mb_after = docs.iter().find(|d| d.class_id == 114).unwrap();
+    let stripped_layers = mb_after
+        .body
+        .get(crate::flatten::MODIFICATION_LAYERS)
+        .expect("fields stamps retained when non-empty");
+    assert!(stripped_layers.get("base").is_none());
+    assert!(stripped_layers.get("replay").is_none());
+    assert!(stripped_layers.get("fields").is_some());
+}

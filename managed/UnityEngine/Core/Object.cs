@@ -166,6 +166,8 @@ namespace UnityEngine
 
         public Object()
         {
+            if (ObjectConstruction.IsScratchInstance(this))
+                return;
             m_InstanceID = ObjectRegistry.Register(this);
             ObjectDispatch.Created(this);
             // Neither UnityEngine.Object nor a non-engine subclass deriving directly from it

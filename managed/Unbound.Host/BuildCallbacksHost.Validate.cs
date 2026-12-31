@@ -15,11 +15,13 @@ internal sealed class ScriptRefItem
 internal sealed class FilterOnValidateScriptsRequest
 {
     public List<ScriptRefItem> Scripts { get; set; } = new();
+    public List<ScriptRefItem> ReplayScripts { get; set; } = new();
 }
 
 internal sealed class FilterOnValidateScriptsResponse
 {
     public List<ScriptRefItem> Matching { get; set; } = new();
+    public List<ScriptRefItem> MatchingReplay { get; set; } = new();
 }
 
 internal sealed class ValidateBuildDocumentItem
@@ -59,18 +61,34 @@ public static partial class BuildCallbacksHost
         FilterOnValidateScriptsRequest request)
     {
         var resp = new FilterOnValidateScriptsResponse();
-        if (request?.Scripts == null || request.Scripts.Count == 0)
+        if (request == null)
             return resp;
 
-        var matching = BuildDocumentValidator.FilterOnValidateScripts(
-            request.Scripts.Select(s => (s.Guid ?? "", s.FileId)));
-        foreach (var (guid, fileId) in matching)
+        if (request.Scripts is { Count: > 0 })
         {
-            resp.Matching.Add(new ScriptRefItem
+            var matching = BuildDocumentValidator.FilterOnValidateScripts(
+                request.Scripts.Select(s => (s.Guid ?? "", s.FileId)));
+            foreach (var (guid, fileId) in matching)
             {
-                Guid = guid.ToLowerInvariant(),
-                FileId = fileId,
-            });
+                resp.Matching.Add(new ScriptRefItem
+                {
+                    Guid = guid.ToLowerInvariant(),
+                    FileId = fileId,
+                });
+            }
+        }
+        if (request.ReplayScripts is { Count: > 0 })
+        {
+            var matchingReplay = BuildDocumentValidator.FilterSerializationCallbackScripts(
+                request.ReplayScripts.Select(s => (s.Guid ?? "", s.FileId)));
+            foreach (var (guid, fileId) in matchingReplay)
+            {
+                resp.MatchingReplay.Add(new ScriptRefItem
+                {
+                    Guid = guid.ToLowerInvariant(),
+                    FileId = fileId,
+                });
+            }
         }
         return resp;
     }

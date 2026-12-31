@@ -47,7 +47,7 @@ pub const BINARY_MAGIC_V2: &[u8; 4] = b"UYB2";
 pub const BINARY_MAGIC: &[u8; 4] = b"UYB3";
 /// Bump whenever the `YBinary` encoding layout or interning output changes so cached encoded
 /// documents invalidate.
-pub const BINARY_FORMAT_VERSION: u32 = 5;
+pub const BINARY_FORMAT_VERSION: u32 = 6;
 
 /// Returns true when `bytes` starts with a supported `YBinary` magic (`UYB3` or legacy `UYB2`).
 #[inline]
@@ -620,6 +620,18 @@ fn strip_standalone_editor_fields_inner(
         } else {
             true
         };
+        // Strip `base` and `replay` from `m_UnboundModificationLayers` (used only for Editor/build-time
+        // prefab modification replay; already baked by `BuildDocumentValidator` before standalone packing).
+        // Preserve `fields` timestamps if non-empty for `[FormerlySerializedAs]` precedence.
+        let mut drop_empty_mod_layers = false;
+        if let Some((_, Value::Map(mod_layers))) = map
+            .0
+            .iter_mut()
+            .find(|(k, _)| k == crate::flatten::MODIFICATION_LAYERS)
+        {
+            mod_layers.0.retain(|(k, _)| k != "base" && k != "replay");
+            drop_empty_mod_layers = mod_layers.0.is_empty();
+        }
         map.0.retain(|(k, v)| match k.as_str() {
             "m_PrefabAsset" | "m_EditorHideFlags" | "m_EditorClassIdentifier" => false,
             "m_Icon" if is_game_object => false,
@@ -632,6 +644,7 @@ fn strip_standalone_editor_fields_inner(
             "m_CorrespondingSourceObject" => {
                 is_scene && !drop_scene_source_obj && !is_null_object_ref(v)
             }
+            k if drop_empty_mod_layers && k == crate::flatten::MODIFICATION_LAYERS => false,
             _ => true,
         });
     }

@@ -83,6 +83,23 @@ namespace UnityEditor
             return matching;
         }
 
+        /// <summary>Returns the subset of <paramref name="candidates"/> whose resolved script type
+        /// implements <see cref="ISerializationCallbackReceiver"/>.</summary>
+        internal static List<(string Guid, long FileId)> FilterSerializationCallbackScripts(
+            IEnumerable<(string Guid, long FileId)> candidates)
+        {
+            var matching = new List<(string Guid, long FileId)>();
+            if (candidates == null) return matching;
+            foreach (var (guid, fileId) in candidates)
+            {
+                if (string.IsNullOrEmpty(guid)) continue;
+                var type = GameDomain.ResolveScript(guid, fileId);
+                if (type != null && SerializationRules.HasSerializationCallback(type))
+                    matching.Add((guid, fileId));
+            }
+            return matching;
+        }
+
         /// <summary>Decodes a flattened <c>UYB2</c> file and runs <see cref="ValidateDocuments"/>.</summary>
         internal static unsafe List<ValidatedFieldPatch> ValidateUyb2File(
             string uyb2Path, string kind, string guid, string path)
@@ -124,6 +141,8 @@ namespace UnityEditor
                 : null;
 
             LoadedFile file = null;
+            bool prevForceEditMode = Application.s_ForceEditModeForPrefabMerge;
+            Application.s_ForceEditModeForPrefabMerge = true;
             try
             {
                 file = ObjectGraphBuilder.Build(
@@ -142,6 +161,7 @@ namespace UnityEditor
                 var seenIds = new HashSet<long>();
                 var localIds = new Dictionary<Object, long>(file.Objects.Count, ReferenceEqualityComparer.Instance);
                 bool hasAnyOnValidate = false;
+                Dictionary<long, HashSet<string>> replayedRootKeysById = null;
 
                 for (int i = 0; i < documents.Count; i++)
                 {
@@ -156,9 +176,17 @@ namespace UnityEditor
                     {
                         hasAnyOnValidate = true;
                     }
+                    if (obj is MonoBehaviour
+                        && doc.Body.Get(PrefabLinks.ModificationLayers) is { Kind: YKind.Map } modLayers
+                        && modLayers.Get("replay") is { Kind: YKind.Seq, Items: { Length: > 0 } } replayLayers
+                        && PrefabModificationReplay.NeedsReplay(obj.GetType(), modLayers, replayLayers))
+                    {
+                        replayedRootKeysById ??= new Dictionary<long, HashSet<string>>();
+                        replayedRootKeysById[doc.FileId] = PrefabModificationReplay.CollectTouchedRootKeys(replayLayers, obj.GetType());
+                    }
                 }
 
-                if (!hasAnyOnValidate)
+                if (!hasAnyOnValidate && replayedRootKeysById == null)
                     return patches;
 
                 // Include any secondary objects registered into file.Objects so local references resolve.
@@ -232,13 +260,16 @@ namespace UnityEditor
                         : (obj is GameObject ? s_GameObjectHeaderKeys : s_NativeComponentHeaderKeys);
 
                     YText patchMap = null;
+                    HashSet<string> replayedKeys = null;
+                    replayedRootKeysById?.TryGetValue(fileId, out replayedKeys);
                     for (int k = 0; k < afterMap.Keys.Count; k++)
                     {
                         string key = afterMap.Keys[k];
                         if (skipKeys.Contains(key)) continue;
                         var afterVal = afterMap.Values[k];
                         var beforeVal = beforeMap.Get(key);
-                        if (beforeVal != null && YTextEquals(beforeVal, afterVal))
+                        bool forceReplayKey = replayedKeys != null && replayedKeys.Contains(key);
+                        if (!forceReplayKey && beforeVal != null && YTextEquals(beforeVal, afterVal))
                             continue;
                         if (ContainsUnlocatedReference(afterVal))
                             continue;
@@ -256,6 +287,7 @@ namespace UnityEditor
             }
             finally
             {
+                Application.s_ForceEditModeForPrefabMerge = prevForceEditMode;
                 CleanupTemporaryFile(file);
             }
 
