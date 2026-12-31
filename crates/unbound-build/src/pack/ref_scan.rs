@@ -321,7 +321,7 @@ fn scan_value_guid_file_ids(
                 );
             }
         }
-        Value::Null | Value::Scalar(_) => {}
+        Value::Null | Value::Scalar(_) | Value::Bytes(_) => {}
     }
 }
 

@@ -20,6 +20,14 @@ fn print(value: &Value, indent: usize, max: usize) {
                 s
             }
         ),
+        Value::Bytes(b) => {
+            if full() {
+                println!("{pad}{}", unbound_yaml::to_lower_hex(b));
+            } else {
+                let preview = unbound_yaml::to_lower_hex(&b[..b.len().min(60)]);
+                println!("{pad}{preview} ({} bytes)", b.len());
+            }
+        }
         Value::Seq(items) => {
             println!("{pad}[{} items]", items.len());
             for item in items.iter().take(max) {

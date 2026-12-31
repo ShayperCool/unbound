@@ -131,6 +131,7 @@ fn set(map: &mut Map, key: &str, value: Value) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn hex(bytes: &[u8]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = vec![0u8; bytes.len() * 2];
@@ -202,6 +203,7 @@ fn take_stream_or_image_data(bundle: &impl StreamSource, map: &mut Map) -> Resul
         return Ok(pixels);
     }
     Ok(match get_mut(map, "image data") {
+        Some(Value::Bytes(b)) => std::mem::take(b),
         Some(Value::Scalar(h)) => {
             // Move and drop the inline hex string immediately before decoding so peak RAM
             // does not hold both the 2x hex payload and the decoded pixel buffer simultaneously.
@@ -244,7 +246,7 @@ pub(super) fn inline_texture_with_mode(
             );
             set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
             if texture_mode != TextureInlineMode::Compact {
-                set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+                set(map, "m_SourceTextureData", Value::Bytes(pixels));
             }
             pixels = unpacked_blocks;
             set(
@@ -273,13 +275,13 @@ pub(super) fn inline_texture_with_mode(
         );
         set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
         if texture_mode != TextureInlineMode::Compact || is_readable {
-            set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
+            set(map, "m_SourceTextureData", Value::Bytes(pixels));
         }
         pixels = decoded;
         set(map, "m_TextureFormat", Value::Scalar("4".into()));
         set(map, "m_MipCount", Value::Scalar(mips.to_string()));
     }
-    set(map, "image data", Value::Scalar(hex(&pixels)));
+    set(map, "image data", Value::Bytes(pixels));
     Ok(())
 }
 
@@ -335,7 +337,7 @@ pub(super) fn inline_cubemap(bundle: &impl StreamSource, body: &mut Value) -> Re
             set(map, "m_MipCount", Value::Scalar(mips.to_string()));
         }
     }
-    set(map, "image data", Value::Scalar(hex(&pixels)));
+    set(map, "image data", Value::Bytes(pixels));
     Ok(())
 }
 
@@ -343,14 +345,14 @@ pub(super) fn inline_cubemap(bundle: &impl StreamSource, body: &mut Value) -> Re
 /// in `m_DataSize`), from its stream (a `.resS` file) when it has one.
 fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
     let Value::Map(map) = body else { return };
-    let mut streamed: Option<String> = None;
+    let mut streamed: Option<Vec<u8>> = None;
     if let Some(Value::Map(stream)) = get_mut(map, "m_StreamData") {
         let offset = scalar_i64(stream, "offset").unwrap_or(0) as usize;
         let size = scalar_i64(stream, "size").unwrap_or(0) as usize;
         if let Some(Value::Scalar(p)) = stream.get("path")
             && !p.is_empty()
         {
-            streamed = bundle.stream_bytes(p, offset, size).map(|b| hex(&b));
+            streamed = bundle.stream_bytes(p, offset, size).map(|b| b.into_owned());
         }
         if streamed.is_some() {
             set(stream, "path", Value::Scalar(String::new()));
@@ -361,16 +363,16 @@ fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
         let bytes = match streamed {
             Some(b) => b,
             None => match get_mut(vertex, "m_DataSize") {
-                Some(Value::Scalar(h)) => std::mem::take(h),
-                _ => String::new(),
+                Some(Value::Bytes(b)) => std::mem::take(b),
+                Some(Value::Scalar(h)) => {
+                    let taken = std::mem::take(h);
+                    unhex(&taken)
+                }
+                _ => Vec::new(),
             },
         };
-        set(
-            vertex,
-            "m_DataSize",
-            Value::Scalar((bytes.len() / 2).to_string()),
-        );
-        set(vertex, "_typelessdata", Value::Scalar(bytes));
+        set(vertex, "m_DataSize", Value::Scalar(bytes.len().to_string()));
+        set(vertex, "_typelessdata", Value::Bytes(bytes));
     }
 }
 
@@ -420,15 +422,15 @@ pub(super) fn inline_sprite(body: &mut Value) {
             set_if_missing(vertex, "serializedVersion", Value::Scalar("3".into()));
             if vertex.get("_typelessdata").is_none() {
                 let bytes = match get_mut(vertex, "m_DataSize") {
-                    Some(Value::Scalar(h)) => std::mem::take(h),
-                    _ => String::new(),
+                    Some(Value::Bytes(b)) => std::mem::take(b),
+                    Some(Value::Scalar(h)) => {
+                        let taken = std::mem::take(h);
+                        unhex(&taken)
+                    }
+                    _ => Vec::new(),
                 };
-                set(
-                    vertex,
-                    "m_DataSize",
-                    Value::Scalar((bytes.len() / 2).to_string()),
-                );
-                set(vertex, "_typelessdata", Value::Scalar(bytes));
+                set(vertex, "m_DataSize", Value::Scalar(bytes.len().to_string()));
+                set(vertex, "_typelessdata", Value::Bytes(bytes));
             }
         }
     }

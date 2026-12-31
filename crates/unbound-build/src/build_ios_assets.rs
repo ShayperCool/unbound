@@ -3414,7 +3414,9 @@ fn collect_doc_external_guids(docs: &[unbound_yaml::Document], out: &mut Vec<Str
                     walk_value(v, out);
                 }
             }
-            unbound_yaml::Value::Null | unbound_yaml::Value::Scalar(_) => {}
+            unbound_yaml::Value::Null
+            | unbound_yaml::Value::Scalar(_)
+            | unbound_yaml::Value::Bytes(_) => {}
         }
     }
 
@@ -3742,7 +3744,7 @@ pub fn collect_serialize_reference_types(
 
     fn walk_value_for_aqn(val: &unbound_yaml::Value, out: &mut BTreeSet<(String, String)>) {
         match val {
-            unbound_yaml::Value::Null => {}
+            unbound_yaml::Value::Null | unbound_yaml::Value::Bytes(_) => {}
             unbound_yaml::Value::Scalar(s) => try_extract_assembly_qualified_type(s, out),
             unbound_yaml::Value::Seq(items) => {
                 for item in items {

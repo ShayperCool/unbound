@@ -1005,6 +1005,7 @@ mod tests {
         match value {
             Value::Null => serde_json::Value::Null,
             Value::Scalar(s) => serde_json::Value::String(s.clone()),
+            Value::Bytes(b) => serde_json::Value::String(unbound_yaml::to_lower_hex(b)),
             Value::Seq(items) => items.iter().map(json).collect(),
             Value::Map(map) => serde_json::Value::Object(
                 map.iter().map(|(k, v)| (k.to_string(), json(v))).collect(),
@@ -1246,10 +1247,13 @@ mod tests {
             mapping.get("m_Probesets").unwrap().as_seq().unwrap().len(),
             1
         );
-        let hex = raw.get("m_EnlightenData").unwrap().as_str().unwrap();
-        let decoded: Vec<u8> = (0..hex.len() / 2)
-            .map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap())
-            .collect();
+        let decoded: Vec<u8> = match raw.get("m_EnlightenData").unwrap() {
+            Value::Bytes(b) => b.clone(),
+            Value::Scalar(hex) => (0..hex.len() / 2)
+                .map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap())
+                .collect(),
+            other => panic!("unexpected m_EnlightenData: {other:?}"),
+        };
         let parsed = crate::bundle::Bundle::parse(&decoded).unwrap();
         assert_eq!(parsed.file("01/0102.ecm").unwrap().data, vec![1, 2, 3, 4]);
     }

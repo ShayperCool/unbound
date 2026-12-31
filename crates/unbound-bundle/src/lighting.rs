@@ -392,10 +392,11 @@ fn read_lighting_data_value_with_meta(
         })
         .collect();
     // The precomputed realtime GI payload (a bundle of per-system data; empty without it).
-    let has_realtime_gi = object
-        .get("m_EnlightenData")
-        .and_then(Value::as_str)
-        .is_some_and(|bytes| !bytes.is_empty());
+    let has_realtime_gi = match object.get("m_EnlightenData") {
+        Some(Value::Bytes(bytes)) => !bytes.is_empty(),
+        Some(Value::Scalar(hex)) => !hex.is_empty(),
+        _ => false,
+    };
     let (probes, external_probes, embedded_probes_path_id) =
         match object.get("m_LightProbes").and_then(&ptr) {
             Some(ObjectPtr {
@@ -428,7 +429,7 @@ fn read_lighting_data_value_with_meta(
     ))
 }
 
-/// A fixed array of four numbers: a sequence, or (SInt8 elements) the bytes as hex.
+/// A fixed array of four numbers: a sequence, raw bytes, or (SInt8 elements) the bytes as hex.
 fn four<T: std::str::FromStr + Default + Copy + From<i8>>(v: &Value, key: &str) -> Result<[T; 4]> {
     let field = v
         .get(key)
@@ -445,6 +446,15 @@ fn four<T: std::str::FromStr + Default + Copy + From<i8>>(v: &Value, key: &str) 
                 .as_str()
                 .and_then(|s| s.parse().ok())
                 .with_context(|| format!("a malformed {key}"))?;
+        }
+    } else if let Some(bytes) = field.as_bytes() {
+        anyhow::ensure!(
+            bytes.len() == 4,
+            "{key} must be 4 bytes, not {}",
+            bytes.len()
+        );
+        for (o, &b) in out.iter_mut().zip(bytes) {
+            *o = T::from(b as i8);
         }
     } else {
         let hex = field

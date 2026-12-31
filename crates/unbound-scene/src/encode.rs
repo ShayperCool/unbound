@@ -791,6 +791,8 @@ struct V3Pass1<'a> {
     map_shapes: Vec<u32>,
     /// Per-hex-candidate decision in traversal order (`true` = tag 5 RawBytes).
     hex_decisions: Vec<bool>,
+    /// Total raw byte payloads from `Value::Bytes` so the output buffer can be pre-sized.
+    raw_bytes_total: usize,
 }
 
 impl<'a> V3Pass1<'a> {
@@ -803,6 +805,7 @@ impl<'a> V3Pass1<'a> {
             shapes: Vec::with_capacity(64),
             map_shapes: Vec::with_capacity(doc_count.saturating_mul(4)),
             hex_decisions: Vec::new(),
+            raw_bytes_total: 0,
         }
     }
 
@@ -852,6 +855,9 @@ impl<'a> V3Pass1<'a> {
         match v {
             Value::Null => {}
             Value::Scalar(s) => self.scan_scalar(s, false),
+            Value::Bytes(raw) => {
+                self.raw_bytes_total = self.raw_bytes_total.saturating_add(raw.len() + 6);
+            }
             Value::Seq(items) => {
                 for item in items {
                     self.scan_value(item);
@@ -988,6 +994,11 @@ fn write_v3_value(
     match v {
         Value::Null => out.push(TAG_NULL),
         Value::Scalar(s) => write_v3_scalar(out, s, false, p1, hex_cursor),
+        Value::Bytes(raw) => {
+            out.push(TAG_RAW_BYTES);
+            write_uvarint(out, raw.len() as u64);
+            out.extend_from_slice(raw);
+        }
         Value::Seq(items) => {
             if items.len() <= TAG_INLINE_SEQ_MAX {
                 out.push(TAG_INLINE_SEQ_BASE + items.len() as u8);
@@ -1109,7 +1120,12 @@ pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
         p1.shapes[orig_idx as usize].final_id = new_id as u32;
     }
 
-    let mut out = Vec::with_capacity(docs.len().saturating_mul(64).max(256));
+    let mut out = Vec::with_capacity(
+        docs.len()
+            .saturating_mul(64)
+            .saturating_add(p1.raw_bytes_total)
+            .max(256),
+    );
     out.extend_from_slice(BINARY_MAGIC);
     write_uvarint(&mut out, string_order.len() as u64);
     for &orig_idx in &string_order {
@@ -1193,6 +1209,7 @@ impl<'a> V2Pass1<'a> {
         match v {
             Value::Null => self.body_bytes += 1,
             Value::Scalar(s) => self.record(s, false),
+            Value::Bytes(raw) => self.body_bytes += 5 + raw.len(),
             Value::Seq(items) => {
                 self.body_bytes += 5;
                 for item in items {
@@ -1326,6 +1343,11 @@ fn write_v2_value_indexed(out: &mut Vec<u8>, v: &Value, p1: &V2Pass1<'_>, hex_cu
     match v {
         Value::Null => out.push(0),
         Value::Scalar(s) => write_v2_scalar_indexed(out, s, p1),
+        Value::Bytes(raw) => {
+            out.push(5);
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(raw);
+        }
         Value::Seq(items) => {
             out.push(2);
             out.extend_from_slice(&(items.len() as u32).to_le_bytes());
@@ -1366,6 +1388,10 @@ fn value(out: &mut Vec<u8>, v: &Value) {
         Value::Scalar(s) => {
             out.push(1);
             string(out, s);
+        }
+        Value::Bytes(raw) => {
+            out.push(1);
+            string(out, &encode_lower_hex(raw));
         }
         Value::Seq(items) => {
             out.push(2);
@@ -4841,5 +4867,79 @@ mod tests {
         // Round-trip through UYB3 encode/decode.
         let encoded = encode_documents(&docs);
         assert_eq!(decode_documents(&encoded).unwrap(), docs);
+    }
+
+    #[test]
+    fn value_bytes_encodes_byte_identically_to_hex_blobs_in_uyb3_and_uyb2() {
+        let large: Vec<u8> = (0..4096usize).map(|i| (i * 37 + 11) as u8).collect();
+        let small: Vec<u8> = vec![0xde, 0xad, 0xbe, 0xef];
+        let hex_doc = Document {
+            class_id: 28,
+            file_id: 100,
+            stripped: false,
+            type_name: "Texture2D".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Atlas".into())),
+                (
+                    "image data".into(),
+                    Value::Scalar(unbound_yaml::to_lower_hex(&large)),
+                ),
+            ])),
+        };
+        let bytes_doc = Document {
+            class_id: 28,
+            file_id: 100,
+            stripped: false,
+            type_name: "Texture2D".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_Name".into(), Value::Scalar("Atlas".into())),
+                ("image data".into(), Value::Bytes(large.clone())),
+            ])),
+        };
+
+        // Wire output for large binary blobs is byte-identical between Value::Bytes and hex Scalar.
+        let v3_hex = encode_documents(std::slice::from_ref(&hex_doc));
+        let v3_bytes = encode_documents(std::slice::from_ref(&bytes_doc));
+        assert_eq!(v3_bytes, v3_hex, "UYB3 output must be byte-identical");
+        assert_eq!(decode_documents(&v3_bytes).unwrap(), vec![hex_doc.clone()]);
+
+        let v2_hex = encode_documents_v2(std::slice::from_ref(&hex_doc));
+        let v2_bytes = encode_documents_v2(std::slice::from_ref(&bytes_doc));
+        assert_eq!(v2_bytes, v2_hex, "UYB2 output must be byte-identical");
+        assert_eq!(decode_documents(&v2_bytes).unwrap(), vec![hex_doc]);
+
+        // Edge cases: empty and short (< 32B) Value::Bytes round-trip cleanly in UYB3 and UYB2.
+        let edge_doc = Document {
+            class_id: 43,
+            file_id: 200,
+            stripped: false,
+            type_name: "Mesh".into(),
+            body: Value::Map(Map::from(vec![
+                ("empty".into(), Value::Bytes(Vec::new())),
+                ("short".into(), Value::Bytes(small.clone())),
+            ])),
+        };
+        let expected_edge = Document {
+            class_id: 43,
+            file_id: 200,
+            stripped: false,
+            type_name: "Mesh".into(),
+            body: Value::Map(Map::from(vec![
+                ("empty".into(), Value::Scalar(String::new())),
+                ("short".into(), Value::Scalar("deadbeef".into())),
+            ])),
+        };
+        assert_eq!(
+            decode_documents(&encode_documents(std::slice::from_ref(&edge_doc))).unwrap(),
+            vec![expected_edge.clone()]
+        );
+        assert_eq!(
+            decode_documents(&encode_documents_v2(std::slice::from_ref(&edge_doc))).unwrap(),
+            vec![expected_edge]
+        );
+        assert_eq!(
+            encode_value(&Value::Bytes(small)),
+            encode_value(&Value::Scalar("deadbeef".into()))
+        );
     }
 }

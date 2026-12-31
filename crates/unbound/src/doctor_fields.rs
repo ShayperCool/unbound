@@ -268,6 +268,7 @@ impl Serialize for JsonNode<'_> {
         match self.0 {
             Value::Null => serializer.serialize_unit(),
             Value::Scalar(s) => serializer.serialize_str(s),
+            Value::Bytes(b) => serializer.serialize_str(&unbound_yaml::to_lower_hex(b)),
             Value::Seq(items) => {
                 let mut seq = serializer.serialize_seq(Some(items.len()))?;
                 for item in items {

@@ -1356,20 +1356,21 @@ fn normalize_yaml_doc_for_bundle(
         if has_stream_path {
             return;
         }
-        let mut extracted_hex: Option<String> = None;
+        let mut extracted_bytes: Option<Vec<u8>> = None;
         if let Some((_, Value::Map(vdata))) = map.0.iter_mut().find(|(k, _)| k == "m_VertexData")
             && let Some(pos) = vdata.0.iter().position(|(k, _)| k == "_typelessdata")
         {
             let (_, val) = vdata.0.remove(pos);
-            if let Value::Scalar(h) = val {
-                extracted_hex = Some(h);
+            match val {
+                Value::Bytes(b) => extracted_bytes = Some(b),
+                Value::Scalar(h) => extracted_bytes = Some(decode_hex_bytes(&h)),
+                _ => {}
             }
             if let Some((_, sz)) = vdata.0.iter_mut().find(|(k, _)| k == "m_DataSize") {
                 *sz = scalar(0);
             }
         }
-        if let Some(hex) = extracted_hex {
-            let bytes = decode_hex_bytes(&hex);
+        if let Some(bytes) = extracted_bytes {
             let (offset, size, path) = if !bytes.is_empty() {
                 while !res_s_buf.len().is_multiple_of(16) {
                     res_s_buf.push(0);
@@ -4367,18 +4368,19 @@ mod tests {
     }
 
     fn decode_hex_rgba(doc: &Document) -> Vec<u8> {
-        let hex = doc
-            .body
-            .get("image data")
-            .and_then(Value::as_str)
-            .expect("image data scalar");
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        let bytes = hex.as_bytes();
-        for pair in bytes.chunks_exact(2) {
-            let s = std::str::from_utf8(pair).unwrap();
-            out.push(u8::from_str_radix(s, 16).unwrap());
+        match doc.body.get("image data").expect("image data") {
+            Value::Bytes(b) => b.clone(),
+            Value::Scalar(hex) => {
+                let mut out = Vec::with_capacity(hex.len() / 2);
+                let bytes = hex.as_bytes();
+                for pair in bytes.chunks_exact(2) {
+                    let s = std::str::from_utf8(pair).unwrap();
+                    out.push(u8::from_str_radix(s, 16).unwrap());
+                }
+                out
+            }
+            other => panic!("unexpected image data value: {other:?}"),
         }
-        out
     }
 
     fn sample_rgba(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
@@ -5038,20 +5040,23 @@ mod tests {
         let decoded = archive.documents("CAB-mixed").unwrap();
         assert_eq!(decoded.len(), 2);
         assert_eq!(
-            decoded[0].body.get("image data").and_then(Value::as_str),
-            Some(alpha_pixels)
+            decoded[0].body.get("image data").and_then(Value::as_bytes),
+            Some(decode_hex_bytes(alpha_pixels).as_slice())
         );
         assert_eq!(
-            decoded[1].body.get("m_IndexBuffer").and_then(Value::as_str),
-            Some("000001000200")
+            decoded[1]
+                .body
+                .get("m_IndexBuffer")
+                .and_then(Value::as_bytes),
+            Some(&[0x00, 0x00, 0x01, 0x00, 0x02, 0x00][..])
         );
         assert_eq!(
             decoded[1]
                 .body
                 .get("m_VertexData")
                 .and_then(|v| v.get("_typelessdata"))
-                .and_then(Value::as_str),
-            Some(vert_hex.as_str())
+                .and_then(Value::as_bytes),
+            Some(decode_hex_bytes(&vert_hex).as_slice())
         );
     }
 
@@ -5170,8 +5175,8 @@ mod tests {
                 .body
                 .get("m_VertexData")
                 .and_then(|v| v.get("_typelessdata"))
-                .and_then(Value::as_str),
-            Some(vert_hex.as_str())
+                .and_then(Value::as_bytes),
+            Some(decode_hex_bytes(&vert_hex).as_slice())
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -5358,8 +5363,8 @@ mod tests {
         );
         assert_eq!(by_id[&12].class_id, 28);
         assert_eq!(
-            by_id[&12].body.get("image data").and_then(Value::as_str),
-            Some("ffffffff000000ff00ff00ffff0000ff")
+            by_id[&12].body.get("image data").and_then(Value::as_bytes),
+            Some(decode_hex_bytes("ffffffff000000ff00ff00ffff0000ff").as_slice())
         );
         assert_eq!(by_id[&13].class_id, 213);
         assert_eq!(
@@ -5377,8 +5382,8 @@ mod tests {
                 .get("m_RD")
                 .and_then(|v| v.get("m_VertexData"))
                 .and_then(|v| v.get("_typelessdata"))
-                .and_then(Value::as_str),
-            Some("01020304")
+                .and_then(Value::as_bytes),
+            Some(&[0x01, 0x02, 0x03, 0x04][..])
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -5577,14 +5582,14 @@ mod tests {
                 .and_then(Value::as_str),
             Some("6")
         );
-        let android_hex = android_cube
+        let android_bytes = android_cube
             .body
             .get("image data")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        assert!(!android_hex.is_empty());
+            .and_then(Value::as_bytes)
+            .unwrap_or(&[]);
+        assert!(!android_bytes.is_empty());
         assert!(
-            android_hex.bytes().any(|b| b != b'0'),
+            android_bytes.iter().any(|&b| b != 0),
             "Android cubemap pixel data must be non-black"
         );
 
@@ -5614,14 +5619,14 @@ mod tests {
             Some("0"),
             "Standalone Native HDR cubemap must be linear (m_ColorSpace = 0)"
         );
-        let desktop_hex = desktop_cube
+        let desktop_bytes = desktop_cube
             .body
             .get("image data")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        assert!(!desktop_hex.is_empty());
+            .and_then(Value::as_bytes)
+            .unwrap_or(&[]);
+        assert!(!desktop_bytes.is_empty());
         assert!(
-            desktop_hex.bytes().any(|b| b != b'0'),
+            desktop_bytes.iter().any(|&b| b != 0),
             "Standalone cubemap pixel data must be non-black"
         );
 

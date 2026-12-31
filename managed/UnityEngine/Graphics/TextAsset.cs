@@ -14,8 +14,12 @@ namespace UnityEngine
         {
             var script = body.Get("m_Script");
             if (script == null) return;
-            var hex = script.Kind == YKind.Map ? script.Str("_bytes") : null;
-            m_Bytes = hex != null ? Convert.FromHexString(hex) : Encoding.UTF8.GetBytes(script.AsString());
+            if (script.Kind == YKind.Map && script.Get("_bytes") != null)
+            {
+                m_Bytes = script.HexBytes("_bytes");
+                return;
+            }
+            m_Bytes = Encoding.UTF8.GetBytes(script.AsString());
         }
 
         byte[] m_Data = Array.Empty<byte>();

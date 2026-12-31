@@ -705,13 +705,21 @@ namespace UnityEngine
                 }
                 return;
             }
-            if (node.Kind == YKind.Scalar && node.Scalar is { Length: 8 } hex)
+            if (node.Kind == YKind.Scalar)
             {
-                for (int k = 0; k < 4; k++)
+                if (node.RawBytes is { Length: 4 } raw)
                 {
-                    if (byte.TryParse(hex.AsSpan(2 * k, 2), System.Globalization.NumberStyles.HexNumber,
-                        System.Globalization.CultureInfo.InvariantCulture, out byte b))
-                        dst[k] = (sbyte)b;
+                    for (int k = 0; k < 4; k++) dst[k] = (sbyte)raw[k];
+                    return;
+                }
+                if (node.AsString() is { Length: 8 } hex)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (byte.TryParse(hex.AsSpan(2 * k, 2), System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture, out byte b))
+                            dst[k] = (sbyte)b;
+                    }
                 }
             }
         }

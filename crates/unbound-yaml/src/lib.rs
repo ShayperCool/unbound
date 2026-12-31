@@ -3,7 +3,7 @@ mod parse;
 pub mod reads;
 mod value;
 
-pub use value::{Guid, Map, ObjectRef, Value, parse_float};
+pub use value::{Guid, Map, ObjectRef, Value, parse_float, to_lower_hex};
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;

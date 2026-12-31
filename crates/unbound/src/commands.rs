@@ -3716,6 +3716,9 @@ pub fn dump(file: &std::path::Path) -> anyhow::Result<()> {
         match value {
             unbound_yaml::Value::Null => serde_json::Value::Null,
             unbound_yaml::Value::Scalar(s) => serde_json::Value::String(s.clone()),
+            unbound_yaml::Value::Bytes(b) => {
+                serde_json::Value::String(unbound_yaml::to_lower_hex(b))
+            }
             unbound_yaml::Value::Seq(items) => items.iter().map(json).collect(),
             unbound_yaml::Value::Map(map) => serde_json::Value::Object(
                 map.iter().map(|(k, v)| (k.to_string(), json(v))).collect(),

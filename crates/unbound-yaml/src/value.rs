@@ -9,14 +9,20 @@ pub enum Value {
     Scalar(String),
     Seq(Vec<Value>),
     Map(Map),
+    /// Raw binary payload (e.g. decoded AssetBundle `TypelessData` / `ByteArray` / texture pixels /
+    /// mesh vertex streams) kept un-hexed until serialization so large blobs never incur 2x hex
+    /// string inflation. Kept at the end of the enum so existing postcard/serde discriminant tags
+    /// for `Null`/`Scalar`/`Seq`/`Map` stay unchanged. Encodes as `TAG_RAW_BYTES` in `UYB3`/`UYB2`.
+    Bytes(Vec<u8>),
 }
 
 impl Value {
-    /// The heap bytes this value holds (strings, vectors), roughly: for memory accounting.
+    /// The heap bytes this value holds (strings, byte buffers, vectors), roughly: for memory accounting.
     pub fn heap_size(&self) -> usize {
         match self {
             Value::Null => 0,
             Value::Scalar(s) => s.capacity(),
+            Value::Bytes(b) => b.capacity(),
             Value::Seq(items) => {
                 items.capacity() * std::mem::size_of::<Value>()
                     + items.iter().map(Value::heap_size).sum::<usize>()
@@ -31,11 +37,12 @@ impl Value {
             }
         }
     }
-    /// Releases excess capacity held by strings, sequences, and maps across this tree.
+    /// Releases excess capacity held by strings, byte buffers, sequences, and maps across this tree.
     pub fn shrink_to_fit(&mut self) {
         match self {
             Value::Null => {}
             Value::Scalar(s) => s.shrink_to_fit(),
+            Value::Bytes(b) => b.shrink_to_fit(),
             Value::Seq(items) => {
                 items.shrink_to_fit();
                 for item in items {
@@ -173,6 +180,13 @@ impl Value {
         }
     }
 
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub fn as_map(&self) -> Option<&Map> {
         match self {
             Value::Map(m) => Some(m),
@@ -245,5 +259,36 @@ pub fn parse_float(text: &str) -> Option<f64> {
         "-Infinity" | "-inf" => Some(f64::NEG_INFINITY),
         "NaN" | "nan" => Some(f64::NAN),
         _ => text.parse().ok(),
+    }
+}
+
+/// Encodes raw bytes as lowercase hexadecimal ASCII.
+pub fn to_lower_hex(raw: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; raw.len() * 2];
+    for (dst, &b) in out.chunks_exact_mut(2).zip(raw.iter()) {
+        dst[0] = HEX[(b >> 4) as usize];
+        dst[1] = HEX[(b & 0x0f) as usize];
+    }
+    String::from_utf8(out).expect("ASCII hex digits are valid UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_bytes_keeps_enum_compact_and_accounts_heap() {
+        assert_eq!(std::mem::size_of::<Value>(), 32);
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(&[0x00, 0x0a, 0xfe, 0xff]);
+        let mut v = Value::Bytes(buf);
+        assert_eq!(v.as_bytes(), Some(&[0x00, 0x0a, 0xfe, 0xff][..]));
+        assert_eq!(v.as_str(), None);
+        assert_eq!(v.heap_size(), 128);
+        v.shrink_to_fit();
+        assert_eq!(v.heap_size(), 4);
+        assert_eq!(to_lower_hex(v.as_bytes().unwrap()), "000afeff");
+        assert_eq!(to_lower_hex(&[]), "");
     }
 }

@@ -69,15 +69,12 @@ fn inlining_keeps_the_mip_count_and_original_format() {
     assert_eq!(scalar_i64(&map, "m_SourceMipCount"), Some(4));
     assert_eq!(scalar_i64(&map, "m_SourceTextureFormat"), Some(10));
     assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
-    assert_eq!(
-        map.get("m_SourceTextureData"),
-        Some(&Value::Scalar(hex(&chain())))
-    );
-    let Some(Value::Scalar(data)) = map.get("image data") else {
+    assert_eq!(map.get("m_SourceTextureData"), Some(&Value::Bytes(chain())));
+    let Some(Value::Bytes(data)) = map.get("image data") else {
         panic!("texture data")
     };
-    assert_eq!(data.len(), 172 * 2);
-    assert!(data.ends_with("ffffffff"));
+    assert_eq!(data.len(), 172);
+    assert!(data.ends_with(&[0xff, 0xff, 0xff, 0xff]));
 }
 
 #[test]
@@ -108,7 +105,7 @@ fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
     assert_eq!(scalar_i64(&map, "m_MipCount"), Some(4));
     assert!(map.get("m_SourceTextureFormat").is_none());
     assert!(map.get("m_SourceTextureData").is_none());
-    assert_eq!(map.get("image data"), Some(&Value::Scalar(hex(&raw))));
+    assert_eq!(map.get("image data"), Some(&Value::Bytes(raw.clone())));
 
     // Truncated mip chain still fails loudly in compact mode.
     let mut truncated = Value::Map(Map::from(vec![
@@ -153,10 +150,7 @@ fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
     };
     assert_eq!(scalar_i64(&editor_dxt_map, "m_TextureFormat"), Some(10));
     assert!(editor_dxt_map.get("m_SourceTextureData").is_none());
-    assert_eq!(
-        editor_dxt_map.get("image data"),
-        Some(&Value::Scalar(hex(&raw)))
-    );
+    assert_eq!(editor_dxt_map.get("image data"), Some(&Value::Bytes(raw)));
 
     let pvrtc_bytes = vec![0x5Au8; 32 * 2];
     let mut editor_pvrtc = Value::Map(Map::from(vec![
@@ -186,7 +180,7 @@ fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
     );
     assert_eq!(
         editor_pvrtc_map.get("m_SourceTextureData"),
-        Some(&Value::Scalar(hex(&pvrtc_bytes)))
+        Some(&Value::Bytes(pvrtc_bytes))
     );
 }
 
@@ -218,10 +212,9 @@ fn compact_inlining_decodes_pvrtc_mips_and_preserves_source_format() {
     assert_eq!(scalar_i64(&map, "m_SourceTextureFormat"), Some(32));
     assert_eq!(scalar_i64(&map, "m_MipCount"), Some(4));
     assert!(map.get("m_SourceTextureData").is_none());
-    let Some(Value::Scalar(data_hex)) = map.get("image data") else {
-        panic!("decoded hex")
+    let Some(Value::Bytes(rgba)) = map.get("image data") else {
+        panic!("decoded bytes")
     };
-    let rgba = unhex(data_hex);
     // 8*8 + 4*4 + 2*2 + 1*1 = 85 pixels = 340 bytes; RGB4 forces alpha = 255.
     assert_eq!(rgba.len(), 85 * 4);
     assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
@@ -259,10 +252,9 @@ fn inline_cubemap_decodes_multi_mip_pvrtc_and_errors_on_truncation() {
         panic!("cubemap map")
     };
     assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
-    let Some(Value::Scalar(data_hex)) = map.get("image data") else {
-        panic!("decoded cubemap hex")
+    let Some(Value::Bytes(rgba)) = map.get("image data") else {
+        panic!("decoded cubemap bytes")
     };
-    let rgba = unhex(data_hex);
     // 6 faces * (8*8 + 4*4) pixels * 4 bytes = 1920 bytes.
     assert_eq!(rgba.len(), 6 * (64 + 16) * 4);
 
@@ -318,10 +310,9 @@ fn inline_cubemap_decodes_six_compressed_astc_faces_to_rgba32() {
         panic!("cubemap map")
     };
     assert_eq!(scalar_i64(&map, "m_TextureFormat"), Some(4));
-    let Some(Value::Scalar(data_hex)) = map.get("image data") else {
-        panic!("decoded cubemap hex")
+    let Some(Value::Bytes(rgba)) = map.get("image data") else {
+        panic!("decoded cubemap bytes")
     };
-    let rgba = unhex(data_hex);
     assert_eq!(rgba.len(), 6 * 4 * 4 * 4);
     assert_eq!(&rgba[0..4], &[0xFF, 0x80, 0x40, 0xFF]);
 }
@@ -425,7 +416,7 @@ fn inline_sprite_normalizes_binary_sprite_layout() {
     assert_eq!(vd_m.get("m_DataSize"), Some(&Value::Scalar("6".into())));
     assert_eq!(
         vd_m.get("_typelessdata"),
-        Some(&Value::Scalar("001122334455".into()))
+        Some(&Value::Bytes(vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55]))
     );
 
     // Idempotent when called twice.
@@ -440,7 +431,7 @@ fn inline_sprite_normalizes_binary_sprite_layout() {
     assert_eq!(vd2.get("m_DataSize"), Some(&Value::Scalar("6".into())));
     assert_eq!(
         vd2.get("_typelessdata"),
-        Some(&Value::Scalar("001122334455".into()))
+        Some(&Value::Bytes(vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55]))
     );
 
     let mut true_body = Map::default();
@@ -555,10 +546,10 @@ fn compact_mode_keeps_non_readable_blocks_compact_and_decodes_readable_blocks() 
     assert_eq!(
         non_readable
             .get("image data")
-            .and_then(Value::as_str)
-            .map(str::len),
-        Some(16),
-        "8 compressed bytes = 16 hex chars"
+            .and_then(Value::as_bytes)
+            .map(<[u8]>::len),
+        Some(8),
+        "8 compressed bytes kept raw without hex inflation"
     );
 
     let mut readable = make_etc2_tex(1);
@@ -571,9 +562,9 @@ fn compact_mode_keeps_non_readable_blocks_compact_and_decodes_readable_blocks() 
     assert_eq!(
         readable
             .get("image data")
-            .and_then(Value::as_str)
-            .map(str::len),
-        Some(4 * 4 * 4 * 2),
+            .and_then(Value::as_bytes)
+            .map(<[u8]>::len),
+        Some(4 * 4 * 4),
     );
 }
 
@@ -684,7 +675,7 @@ fn compact_inlining_transcodes_crunch_textures_directly_to_native_gpu_blocks() {
         assert_eq!(scalar_i64(&map, "m_SourceMipCount"), Some(2));
         assert_eq!(scalar_i64(&map, "m_MipCount"), Some(2));
         assert!(map.get("m_SourceTextureData").is_none());
-        let blocks = unhex(map.get("image data").and_then(Value::as_str).unwrap());
+        let blocks = map.get("image data").and_then(Value::as_bytes).unwrap();
         assert_eq!(blocks.len(), expected_block_bytes);
 
         // Verify decoded pixels from unpacked blocks: mip 0 is red, mip 1 is green.
@@ -729,8 +720,8 @@ fn compact_inlining_transcodes_crunch_textures_directly_to_native_gpu_blocks() {
             Some(expected_block_fmt as i64)
         );
         assert_eq!(
-            ed_map.get("m_SourceTextureData").and_then(Value::as_str),
-            Some(archive_hex)
+            ed_map.get("m_SourceTextureData").and_then(Value::as_bytes),
+            Some(unhex(archive_hex).as_slice())
         );
 
         // Readable Crunch texture in Compact mode must still decode to RGBA32 for CPU pixel APIs.

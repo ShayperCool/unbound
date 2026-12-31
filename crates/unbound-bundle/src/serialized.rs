@@ -403,6 +403,7 @@ fn parse_type(
     Ok((class_id, nodes, names))
 }
 
+#[cfg(test)]
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = vec![0u8; bytes.len() * 2];
@@ -654,7 +655,7 @@ fn read_node(
         NodeKind::TypelessData => {
             // Raw bytes (texture image data): a count, then the bytes.
             let count = r.i32()?.max(0) as usize;
-            Value::Scalar(encode_hex(r.bytes(count)?))
+            Value::Bytes(r.bytes(count)?.to_vec())
         }
         NodeKind::Leaf(kind) => read_leaf(*kind, r)?,
         NodeKind::UnknownLeaf => bail!("unknown leaf type `{}`", nodes[i].type_name),
@@ -670,13 +671,12 @@ fn read_node(
                     Ok(text) => Value::Scalar(text.to_string()),
                     Err(_) => {
                         let mut raw = Map::default();
-                        raw.0
-                            .push(("_bytes".into(), Value::Scalar(encode_hex(bytes))));
+                        raw.0.push(("_bytes".into(), Value::Bytes(bytes.to_vec())));
                         Value::Map(raw)
                     }
                 }
             } else {
-                Value::Scalar(encode_hex(bytes))
+                Value::Bytes(bytes.to_vec())
             };
             if *array_align {
                 r.align();
@@ -928,7 +928,7 @@ pub fn is_binary(data: &[u8]) -> bool {
 
 /// Format version of [`documents`] output. Bump whenever the YAML document shape produced from a
 /// binary serialized file changes so cached encoded documents invalidate automatically.
-pub const DOCUMENTS_FORMAT_VERSION: u32 = 1;
+pub const DOCUMENTS_FORMAT_VERSION: u32 = 2;
 
 /// A binary asset file (one the Editor wrote with type trees, as `NavMesh.asset`) as the
 /// documents its YAML form would hold: each object under its path id, its class's name and its
@@ -1515,6 +1515,7 @@ fn merge_schema(a: FieldSchema, b: FieldSchema, class_id: i32, field_name: &str)
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
             Bool | SmallInt | SInt32 | SInt64 | Float | Double | String,
         ) => String,
+        (TypelessData, String) | (String, TypelessData) => TypelessData,
         // Preserve structured maps/seqs if mixed with a scalar/null fallback.
         (Map(m), _) | (_, Map(m)) => Map(m),
         (Seq(s), _) | (_, Seq(s)) => Seq(s),
@@ -1547,6 +1548,7 @@ fn infer_schema_inner(
                 infer_scalar_schema(class_id, field_name, s)
             }
         }
+        Value::Bytes(_) => FieldSchema::TypelessData,
         Value::Seq(items) => {
             let elem_force_text = force_text || is_always_text_seq_field(field_name);
             let mut elem = FieldSchema::Null;
@@ -1893,9 +1895,10 @@ fn write_value_by_schema(
             out.extend_from_slice(&v.to_le_bytes());
         }
         FieldSchema::TypelessData => {
-            let bytes = match value {
-                Value::Scalar(hex) => write_hex_bytes(hex),
-                _ => Vec::new(),
+            let bytes: std::borrow::Cow<'_, [u8]> = match value {
+                Value::Bytes(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+                Value::Scalar(hex) => std::borrow::Cow::Owned(write_hex_bytes(hex)),
+                _ => std::borrow::Cow::Borrowed(&[]),
             };
             out.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
             out.extend_from_slice(&bytes);
@@ -2523,8 +2526,8 @@ mod tests {
                 .unwrap()
                 .get("image data")
                 .unwrap()
-                .as_str(),
-            Some("ff0080ff")
+                .as_bytes(),
+            Some(&[0xff, 0x00, 0x80, 0xff][..])
         );
     }
 
@@ -2805,8 +2808,11 @@ mod tests {
             Some("0.5")
         );
         assert_eq!(
-            decoded[1].body.get("m_IndexBuffer").and_then(Value::as_str),
-            Some("000001000200")
+            decoded[1]
+                .body
+                .get("m_IndexBuffer")
+                .and_then(Value::as_bytes),
+            Some(&[0x00, 0x00, 0x01, 0x00, 0x02, 0x00][..])
         );
     }
 
@@ -2940,8 +2946,11 @@ mod tests {
         );
         assert_eq!(labels[1].as_str(), Some("0.5"));
         assert_eq!(
-            decoded[1].body.get("_typelessdata").and_then(Value::as_str),
-            Some("deadbeef01020304")
+            decoded[1]
+                .body
+                .get("_typelessdata")
+                .and_then(Value::as_bytes),
+            Some(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04][..])
         );
     }
 

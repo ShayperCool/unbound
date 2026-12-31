@@ -39,17 +39,28 @@ fn int(v: &Value, key: &str) -> i32 {
 
 /// A Texture2D or Cubemap's fields with its image data in the file (not streamed).
 pub fn read_texture(object: &Value) -> Result<SerializedTexture> {
-    let hex = object
-        .get("image data")
-        .and_then(Value::as_str)
-        .context("a texture without image data")?;
-    if hex.is_empty() {
-        bail!("the texture's image data is streamed from another file, which is not read yet");
-    }
-    let data = (0..hex.len() / 2)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .context("image data")?;
+    let data = match object.get("image data") {
+        Some(Value::Bytes(b)) => {
+            if b.is_empty() {
+                bail!(
+                    "the texture's image data is streamed from another file, which is not read yet"
+                );
+            }
+            b.clone()
+        }
+        Some(Value::Scalar(hex)) => {
+            if hex.is_empty() {
+                bail!(
+                    "the texture's image data is streamed from another file, which is not read yet"
+                );
+            }
+            (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .context("image data")?
+        }
+        _ => bail!("a texture without image data"),
+    };
     let settings = object.get("m_TextureSettings");
     let setting = |key: &str| settings.map_or(0, |s| int(s, key));
     Ok(SerializedTexture {

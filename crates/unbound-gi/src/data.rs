@@ -755,8 +755,9 @@ fn from_hex(text: &str) -> Result<Vec<u8>> {
 
 /// The precomputed realtime GI of a LightingDataAsset object, or None without any.
 pub fn read_precomputed(lighting_data: &Value) -> Result<Option<Precomputed>> {
-    let payload = match lighting_data.get("m_EnlightenData").and_then(Value::as_str) {
-        Some(text) if !text.is_empty() => from_hex(text)?,
+    let payload = match lighting_data.get("m_EnlightenData") {
+        Some(Value::Bytes(bytes)) if !bytes.is_empty() => bytes.clone(),
+        Some(Value::Scalar(text)) if !text.is_empty() => from_hex(text)?,
         _ => return Ok(None),
     };
     let bundle = Bundle::parse(&payload).context("reading the precomputed realtime GI payload")?;
@@ -1466,3 +1467,33 @@ crate::codec::codec_struct!(Precomputed {
     renderers,
     renderer_st,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_precomputed_accepts_value_bytes_enlighten_data() {
+        // Non-empty Value::Bytes must reach Bundle::parse (returning a parse error on bogus bytes)
+        // rather than silently returning Ok(None) as if m_EnlightenData were absent.
+        let non_empty = Value::Map(
+            vec![(
+                "m_EnlightenData".to_string(),
+                Value::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            )]
+            .into(),
+        );
+        let err = read_precomputed(&non_empty)
+            .expect_err("non-empty Value::Bytes m_EnlightenData must be parsed, not ignored");
+        assert!(
+            err.to_string()
+                .contains("reading the precomputed realtime GI payload"),
+            "unexpected error: {err:#}"
+        );
+
+        // Empty Value::Bytes stays None, matching empty Value::Scalar.
+        let empty =
+            Value::Map(vec![("m_EnlightenData".to_string(), Value::Bytes(Vec::new()))].into());
+        assert!(read_precomputed(&empty).unwrap().is_none());
+    }
+}

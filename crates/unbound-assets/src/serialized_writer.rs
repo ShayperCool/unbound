@@ -343,14 +343,21 @@ fn hex_bytes(text: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+fn raw_bytes<'a>(value: &'a Value) -> Result<std::borrow::Cow<'a, [u8]>> {
+    match value {
+        Value::Bytes(b) => Ok(std::borrow::Cow::Borrowed(b.as_slice())),
+        other => Ok(std::borrow::Cow::Owned(hex_bytes(scalar(other)?)?)),
+    }
+}
+
 fn write_node(t: &RawType, i: usize, value: &Value, out: &mut Vec<u8>) -> Result<()> {
     let node = &t.nodes[i];
     let type_name = t.name(node.type_offset);
     let kids = t.children(i);
     if type_name == "TypelessData" {
-        let bytes = hex_bytes(scalar(value)?)?;
+        let bytes = raw_bytes(value)?;
         out.extend((bytes.len() as i32).to_le_bytes());
-        out.extend(bytes);
+        out.extend_from_slice(&bytes);
     } else if kids.is_empty() {
         write_leaf(type_name, scalar(value)?, out)
             .with_context(|| format!("field `{}`", t.name(node.name_offset)))?;
@@ -364,18 +371,16 @@ fn write_node(t: &RawType, i: usize, value: &Value, out: &mut Vec<u8>) -> Result
         if t.children(element).is_empty() && matches!(element_type, "char" | "UInt8" | "SInt8") {
             let bytes = if type_name == "string" {
                 match value {
-                    Value::Map(raw) => hex_bytes(
-                        raw.get("_bytes")
-                            .and_then(Value::as_str)
-                            .context("a string's raw bytes")?,
-                    )?,
-                    other => scalar(other)?.as_bytes().to_vec(),
+                    Value::Map(raw) => {
+                        raw_bytes(raw.get("_bytes").context("a string's raw bytes")?)?
+                    }
+                    other => std::borrow::Cow::Borrowed(scalar(other)?.as_bytes()),
                 }
             } else {
-                hex_bytes(scalar(value)?)?
+                raw_bytes(value)?
             };
             out.extend((bytes.len() as i32).to_le_bytes());
-            out.extend(bytes);
+            out.extend_from_slice(&bytes);
         } else {
             let items: &[Value] = match value {
                 Value::Seq(items) => items,

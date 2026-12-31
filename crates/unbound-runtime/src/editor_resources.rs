@@ -298,11 +298,11 @@ pub fn font_data(unity_data: &Path, path_id: i64) -> Result<Vec<u8>> {
     match resources(unity_data)? {
         ResourceSource::Installed(r) => {
             let value = r.file.read(path_id)?;
-            let hex = value
-                .get("m_FontData")
-                .and_then(Value::as_str)
-                .context("the object has no font data")?;
-            decode_hex_bytes(hex)
+            match value.get("m_FontData") {
+                Some(Value::Bytes(b)) => Ok(b.clone()),
+                Some(Value::Scalar(hex)) => decode_hex_bytes(hex),
+                _ => anyhow::bail!("the object has no font data"),
+            }
         }
         ResourceSource::Baked(b) => {
             let obj = b
@@ -562,6 +562,7 @@ fn to_json(value: &Value, externals: &[String], self_guid: &str) -> Json {
     match value {
         Value::Null => Json::Null,
         Value::Scalar(s) => Json::String(s.clone()),
+        Value::Bytes(b) => Json::String(unbound_yaml::to_lower_hex(b)),
         Value::Seq(items) => Json::Array(
             items
                 .iter()

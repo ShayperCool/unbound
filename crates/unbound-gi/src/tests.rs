@@ -901,13 +901,13 @@ fn malformed_data_fails_without_panicking() {
     let bytes = std::fs::read(file).unwrap();
     let serialized = unbound_assets::serialized::SerializedFile::parse(&bytes).unwrap();
     let object = serialized.read(112000000).unwrap();
-    let payload = object
-        .get("m_EnlightenData")
-        .and_then(unbound_yaml::Value::as_str)
-        .unwrap();
-    let bundle_bytes: Vec<u8> = (0..payload.len() / 2)
-        .map(|k| u8::from_str_radix(&payload[2 * k..2 * k + 2], 16).unwrap())
-        .collect();
+    let bundle_bytes = match object.get("m_EnlightenData") {
+        Some(unbound_yaml::Value::Bytes(bytes)) => bytes.clone(),
+        Some(unbound_yaml::Value::Scalar(payload)) => (0..payload.len() / 2)
+            .map(|k| u8::from_str_radix(&payload[2 * k..2 * k + 2], 16).unwrap())
+            .collect(),
+        other => panic!("unexpected m_EnlightenData: {other:?}"),
+    };
     let bundle = unbound_assets::bundle::Bundle::parse(&bundle_bytes).unwrap();
     for f in &bundle.files {
         let full = &f.data;

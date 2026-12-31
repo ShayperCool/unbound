@@ -54,11 +54,11 @@ fn decode_hex(s: &str) -> Result<Vec<u8>> {
 }
 
 fn hex(v: &Value, key: &str) -> Result<Vec<u8>> {
-    let h = v
-        .get(key)
-        .and_then(Value::as_str)
-        .with_context(|| format!("no {key}"))?;
-    decode_hex(h)
+    match v.get(key) {
+        Some(Value::Bytes(b)) => Ok(b.clone()),
+        Some(Value::Scalar(h)) => decode_hex(h),
+        _ => bail!("no {key}"),
+    }
 }
 
 fn half(bits: u16) -> f32 {
@@ -120,6 +120,7 @@ fn float(v: &Value, key: &str) -> f32 {
 
 fn packed_bytes(v: &Value, key: &str) -> Result<Vec<u8>> {
     match v.get(key) {
+        Some(Value::Bytes(b)) => Ok(b.clone()),
         Some(Value::Seq(seq)) => Ok(seq
             .iter()
             .map(|e| e.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) as u8)

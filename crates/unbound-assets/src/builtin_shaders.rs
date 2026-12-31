@@ -624,16 +624,15 @@ fn use_pass_target(map: &DeclarationMap, target: &str, depth: u32) -> Option<Dec
 /// A serialized shader's declarations (`m_ParsedForm`).
 fn read_declarations(parsed: &Value) -> Declarations {
     let names = seq(parsed.get("m_KeywordNames"));
-    // One byte per keyword: bit 0 local, bit 1 dynamic (hexadecimal in the serialized form).
-    let flags = parsed
-        .get("m_KeywordFlags")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let flag = |i: usize| {
-        flags
+    // One byte per keyword: bit 0 local, bit 1 dynamic (raw bytes or hex in serialized form).
+    let flags_field = parsed.get("m_KeywordFlags");
+    let flag = |i: usize| match flags_field {
+        Some(Value::Bytes(bytes)) => bytes.get(i).copied().unwrap_or(0),
+        Some(Value::Scalar(hex)) => hex
             .get(i * 2..i * 2 + 2)
             .and_then(|h| u8::from_str_radix(h, 16).ok())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        _ => 0,
     };
     let keywords = names
         .iter()

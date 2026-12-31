@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Xunit;
@@ -171,6 +172,54 @@ namespace Unbound.Tests
         {
             Assert.Equal(new Vector4(1f, 1f, 0.75f, 1f), ProbeSet.ProbeOcclusion(
                 new[] { 2, 7, -1, -1 }, new[] { 0.25f, 0.5f, 0f, 0f }, new[] { 2, 2, -1, -1 }));
+        }
+
+        [Fact]
+        public void ReadSerializedReadsRawBytesProbeOcclusionIndicesAndChannels()
+        {
+            // Binary UYB3 encodes Value::Bytes fields (4-byte SInt8[4] probe occlusion arrays)
+            // as YKind.Scalar with RawBytes != null and Scalar == null.
+            YNode MapNode(params (string K, YNode V)[] entries) => new YNode
+            {
+                Kind = YKind.Map,
+                Keys = entries.Select(e => e.K).ToArray(),
+                Values = entries.Select(e => e.V).ToArray(),
+            };
+            YNode SeqNode(params YNode[] items) => new YNode { Kind = YKind.Seq, Items = items };
+            YNode Vec3(float x, float y, float z) => MapNode(
+                ("x", YNode.MakeFloat(x)),
+                ("y", YNode.MakeFloat(y)),
+                ("z", YNode.MakeFloat(z)));
+            YNode Raw4(params sbyte[] vals) => new YNode
+            {
+                Kind = YKind.Scalar,
+                RawBytes = new[] { (byte)vals[0], (byte)vals[1], (byte)vals[2], (byte)vals[3] },
+            };
+            YNode OccEntry(sbyte l0, float v0, sbyte c0) => MapNode(
+                ("m_ProbeOcclusionLightIndex", Raw4(l0, -1, -1, -1)),
+                ("m_Occlusion", SeqNode(YNode.MakeFloat(v0), YNode.MakeFloat(0f), YNode.MakeFloat(0f), YNode.MakeFloat(0f))),
+                ("m_OcclusionMaskChannel", Raw4(c0, -1, -1, -1)));
+
+            var body = MapNode(
+                ("m_Data", MapNode(
+                    ("m_Positions", SeqNode(
+                        Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1))))),
+                ("m_BakedLightOcclusion", SeqNode(
+                    OccEntry(0, 0.25f, 0),
+                    OccEntry(1, 0.50f, 1),
+                    OccEntry(0, 0.75f, 0),
+                    OccEntry(-1, 0f, -1))));
+
+            var probes = LightProbes.FromSet(null);
+            probes.ReadSerialized(body, null);
+            Assert.NotNull(probes.m_Self);
+            Assert.Equal(4, probes.m_Self.Occlusion.Length);
+            Assert.Equal(new Vector4(0.25f, 1f, 1f, 1f), probes.m_Self.Occlusion[0]);
+            Assert.Equal(new Vector4(1f, 0.50f, 1f, 1f), probes.m_Self.Occlusion[1]);
+            Assert.Equal(new Vector4(0.75f, 1f, 1f, 1f), probes.m_Self.Occlusion[2]);
+            Assert.Equal(Vector4.one, probes.m_Self.Occlusion[3]);
+            Assert.Equal((byte)0b0001, probes.m_Self.OcclusionChannels[0]);
+            Assert.Equal((byte)0b0010, probes.m_Self.OcclusionChannels[1]);
         }
     }
 }
