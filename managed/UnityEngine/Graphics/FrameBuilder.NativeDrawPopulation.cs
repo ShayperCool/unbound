@@ -1233,7 +1233,7 @@ namespace Unbound.Runtime
                     SortingLayer = sortLayerVal,
                     SortingOrder = sortOrder,
                     RendererPriority = mr.rendererPriority,
-                    MaterialInstanceId = mat.m_InstanceID,
+                    MaterialInstanceId = mat.SortMaterialInstanceId,
                     Model = hasModel ? model : default,
                 };
             }
@@ -1337,7 +1337,7 @@ namespace Unbound.Runtime
                     SortingLayer = sortLayerVal,
                     SortingOrder = sortOrder,
                     RendererPriority = smr.rendererPriority,
-                    MaterialInstanceId = mat.m_InstanceID,
+                    MaterialInstanceId = mat.SortMaterialInstanceId,
                     Model = model,
                 };
             }
@@ -1454,7 +1454,7 @@ namespace Unbound.Runtime
                         SortingLayer = sortLayerVal,
                         SortingOrder = sortOrder,
                         RendererPriority = smr.rendererPriority,
-                        MaterialInstanceId = dm.m_InstanceID,
+                        MaterialInstanceId = dm.SortMaterialInstanceId,
                         Model = skinModel,
                     };
                 }
@@ -1615,7 +1615,7 @@ namespace Unbound.Runtime
                     SortingLayer = mrSortLayer,
                     SortingOrder = mrSortOrder,
                     RendererPriority = mr.rendererPriority,
-                    MaterialInstanceId = dm.m_InstanceID,
+                    MaterialInstanceId = dm.SortMaterialInstanceId,
                     Model = hasModel ? model : default,
                 };
             }
@@ -1837,7 +1837,7 @@ namespace Unbound.Runtime
                                     SortingOrder = sortOrder,
                                     RendererPriority = priority,
                                     TaggedBlockIdx = cm.TaggedBlockIdx,
-                                    MaterialInstanceId = mat.m_InstanceID,
+                                    MaterialInstanceId = mat.SortMaterialInstanceId,
                                     Model = hasModel ? model : default,
                                 };
                             }
@@ -2137,7 +2137,7 @@ namespace Unbound.Runtime
                     SortingOrder = sortOrder,
                     RendererPriority = priority,
                     TaggedBlockIdx = cm.TaggedBlockIdx,
-                    MaterialInstanceId = mat.m_InstanceID,
+                    MaterialInstanceId = mat.SortMaterialInstanceId,
                     Model = model,
                 };
             }

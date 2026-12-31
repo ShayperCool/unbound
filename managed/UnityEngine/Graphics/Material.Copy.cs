@@ -175,6 +175,7 @@ namespace UnityEngine
         internal void ResetToCopyOf(Material source)
         {
             m_State.m_ProfilerBlockSource = null;
+            m_State.m_SortMaterialInstanceId = 0;
             source.Inherit();
             ClearForCopyOf(source);
             m_Tags.Clear();

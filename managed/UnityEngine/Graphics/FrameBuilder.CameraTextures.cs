@@ -42,6 +42,7 @@ namespace Unbound.Runtime
             Material copy;
             using (ObjectRegistry.AsAssets())
                 copy = new Material(material, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
+            copy.SortMaterialInstanceId = material.SortMaterialInstanceId;
             // Preserve existing replacement sorting across the public shader queue reset.
             // Custom-queue replacement ordering has not been measured.
             int queue = copy.rawRenderQueue;

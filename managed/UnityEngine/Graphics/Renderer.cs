@@ -556,8 +556,9 @@ namespace UnityEngine
             { MainThreadCheck.Check("IsPersistent");
                 if (m_Materials.Length == 0) m_Materials = new Material[1];
                 var owned = Own(m_Materials[0]);
-                if (!ReferenceEquals(owned, m_Materials[0])) Dirty();
+                bool changed = !ReferenceEquals(owned, m_Materials[0]);
                 m_Materials[0] = owned;
+                if (changed) Dirty();
                 return m_Materials[0];
             }
             set { MainThreadCheck.Check("SetMaterial"); sharedMaterial = value; }
@@ -571,8 +572,9 @@ namespace UnityEngine
                 for (int i = 0; i < m_Materials.Length; i++)
                 {
                     var owned = Own(m_Materials[i]);
-                    if (!ReferenceEquals(owned, m_Materials[i])) Dirty();
+                    bool changed = !ReferenceEquals(owned, m_Materials[i]);
                     m_Materials[i] = owned;
+                    if (changed) Dirty();
                 }
                 return (Material[])m_Materials.Clone();
             }
@@ -601,8 +603,9 @@ namespace UnityEngine
             for (int i = 0; i < m_Materials.Length; i++)
             {
                 var owned = Own(m_Materials[i]);
-                if (!ReferenceEquals(owned, m_Materials[i])) Dirty();
+                bool changed = !ReferenceEquals(owned, m_Materials[i]);
                 m_Materials[i] = owned;
+                if (changed) Dirty();
                 m.Add(owned);
             }
         }
@@ -696,6 +699,7 @@ namespace UnityEngine
                 else
                     using (ObjectRegistry.AsAssets())
                         drawn = new Material(source, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
+                drawn.SortMaterialInstanceId = source.SortMaterialInstanceId;
             }
             block.ApplyToMaterial(drawn);
             if (!inPlace)

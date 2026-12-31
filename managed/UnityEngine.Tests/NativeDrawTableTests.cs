@@ -2055,5 +2055,143 @@ namespace UnityEngine.Tests
                 QualitySettings.shadowDistance = prevDist;
             }
         }
+
+        [Fact]
+        public void TransparentEqualDistanceTieBreakUsesSourceMaterialIdAcrossMaterialPropertyBlocks()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable);
+            using var mock = MockStandardPasses();
+            var prevRp = GraphicsSettings.defaultRenderPipeline;
+            GraphicsSettings.defaultRenderPipeline = null;
+            try
+            {
+                var cam = MakeCamera();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.allowMSAA = false;
+                cam.allowHDR = false;
+
+                var rt = Track(new RenderTexture(32, 32, 24));
+                rt.Create();
+                cam.targetTexture = rt;
+
+                var mesh = MakeQuadMesh("TieBreakQuad");
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Unbound/TestMpbTieBreak\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+
+                // Asset material gets a positive instance ID; runtime material (`r.material`) gets a negative instance ID.
+                Material assetMat;
+                using (ObjectRegistry.AsAssets())
+                    assetMat = Track(new Material(shader) { name = "TieBreakAssetMat", renderQueue = 3000 });
+                Assert.True(assetMat.GetInstanceID() > 0, $"Expected positive asset material ID, got {assetMat.GetInstanceID()}");
+
+                // Register the asset-material renderer FIRST and the runtime-instance renderer SECOND at the exact same position.
+                // Without preserving source SortMaterialInstanceId on MPB copies, DrawnMaterial creates synthetic positive IDs in
+                // registration order, reversing Unity's signed sharedMaterial.GetInstanceID() ascending tie-breaker!
+                var assetMr = MakeMeshRenderer("AssetMpbFirst", new Vector3(0f, 0f, 5f), mesh, assetMat);
+                var runtimeMr = MakeMeshRenderer("RuntimeMpbSecond", new Vector3(0f, 0f, 5f), mesh, assetMat);
+                var runtimeMat = Track(runtimeMr.material); // instantiates negative runtime material
+                Assert.True(runtimeMat.GetInstanceID() < 0, $"Expected negative runtime material ID, got {runtimeMat.GetInstanceID()}");
+
+                // Attach distinct MaterialPropertyBlocks to both renderers.
+                var mpbAsset = new MaterialPropertyBlock();
+                mpbAsset.SetColor("_Color", Color.green);
+                assetMr.SetPropertyBlock(mpbAsset);
+
+                var mpbRuntime = new MaterialPropertyBlock();
+                mpbRuntime.SetColor("_Color", Color.blue);
+                runtimeMr.SetPropertyBlock(mpbRuntime);
+
+                // Verify DrawnMaterial keeps distinct GPU state IDs while preserving underlying source SortMaterialInstanceId.
+                var drawnAsset = assetMr.DrawnMaterial(0, assetMat);
+                var drawnRuntime = runtimeMr.DrawnMaterial(0, runtimeMat);
+                Assert.NotEqual(assetMat.GetInstanceID(), drawnAsset.GetInstanceID());
+                Assert.NotEqual(runtimeMat.GetInstanceID(), drawnRuntime.GetInstanceID());
+                Assert.Equal(assetMat.GetInstanceID(), drawnAsset.SortMaterialInstanceId);
+                Assert.Equal(runtimeMat.GetInstanceID(), drawnRuntime.SortMaterialInstanceId);
+                Assert.True(drawnRuntime.SortMaterialInstanceId < drawnAsset.SortMaterialInstanceId);
+
+                // Verify canvas clip variant also preserves SortMaterialInstanceId.
+                var clipVariant = runtimeMat.GetOrUpdateCanvasClipVariant("UNITY_UI_CLIP_RECT", true);
+                Assert.Equal(runtimeMat.GetInstanceID(), clipVariant.SortMaterialInstanceId);
+
+                ulong drawnAssetHandle = drawnAsset.Sync(profileDraw: false);
+                ulong drawnRuntimeHandle = drawnRuntime.Sync(profileDraw: false);
+                Assert.NotEqual(drawnAssetHandle, drawnRuntimeHandle);
+
+                // 1. Built-in Forward path (fallback MPB sort keys + CompareTransparent):
+                //    runtimeMat (negative ID) must draw FIRST, assetMat (positive ID) SECOND.
+                for (int frame = 0; frame < 2; frame++)
+                {
+                    GfxStream.Flush();
+                    GfxStream.BeginFrame(32, 32, ColorSpace.Gamma);
+                    FrameBuilder.RenderCamera(cam, automatic: false);
+                    var ops = ReadDrawOps(GfxStream.Recorded);
+                    GfxStream.EndFrame();
+                    FrameBuilder.EndFrameShadowSlotCache();
+
+                    Assert.Equal(2, ops.Count);
+                    Assert.Equal(drawnRuntimeHandle, ops[0].Material);
+                    Assert.Equal(drawnAssetHandle, ops[1].Material);
+                }
+
+                // 2. SRP transparent sorting path (`SortingCriteria.CommonTransparent`):
+                GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+                GraphicsSettings.useScriptableRenderPipelineBatching = false;
+                {
+                    var ctx = new ScriptableRenderContext();
+                    Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                    var culling = ctx.Cull(ref cullParams);
+                    var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                    {
+                        criteria = SortingCriteria.CommonTransparent,
+                    })
+                    {
+                        enableInstancing = false,
+                        perObjectData = PerObjectData.None,
+                    };
+                    var filtering = new FilteringSettings(RenderQueueRange.transparent);
+                    var rlp = new RendererListParams(culling, drawing, filtering);
+                    var rl = ctx.CreateRendererList(ref rlp);
+                    var cb = new CommandBuffer();
+                    cb.DrawRendererList(rl);
+                    GfxStream.Flush();
+                    ctx.ExecuteCommandBuffer(cb);
+                    ctx.Submit();
+                    cb.Dispose();
+                    var ops = ReadDrawOps(GfxStream.Recorded);
+                    FrameBuilder.EndFrameShadowSlotCache();
+
+                    Assert.Equal(2, ops.Count);
+                    Assert.Equal(drawnRuntimeHandle, ops[0].Material);
+                    Assert.Equal(drawnAssetHandle, ops[1].Material);
+                }
+
+                // 3. Control: swapping the source materials on the two renderers flips which renderer draws second.
+                GraphicsSettings.defaultRenderPipeline = null;
+                assetMr.sharedMaterial = runtimeMat;
+                runtimeMr.sharedMaterial = assetMat;
+                var swappedAssetMrHandle = assetMr.DrawnMaterial(0, runtimeMat).Sync(profileDraw: false);
+                var swappedRuntimeMrHandle = runtimeMr.DrawnMaterial(0, assetMat).Sync(profileDraw: false);
+                Assert.Equal(runtimeMat.GetInstanceID(), assetMr.DrawnMaterial(0, runtimeMat).SortMaterialInstanceId);
+                Assert.Equal(assetMat.GetInstanceID(), runtimeMr.DrawnMaterial(0, assetMat).SortMaterialInstanceId);
+
+                GfxStream.Flush();
+                GfxStream.BeginFrame(32, 32, ColorSpace.Gamma);
+                FrameBuilder.RenderCamera(cam, automatic: false);
+                var swappedOps = ReadDrawOps(GfxStream.Recorded);
+                GfxStream.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+
+                Assert.Equal(2, swappedOps.Count);
+                Assert.Equal(swappedAssetMrHandle, swappedOps[0].Material);
+                Assert.Equal(swappedRuntimeMrHandle, swappedOps[1].Material);
+            }
+            finally
+            {
+                GraphicsSettings.defaultRenderPipeline = prevRp;
+            }
+        }
     }
 }

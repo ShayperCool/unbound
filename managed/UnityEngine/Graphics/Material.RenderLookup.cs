@@ -372,6 +372,7 @@ namespace UnityEngine
             {
                 using (ObjectRegistry.AsAssets())
                     variant = new Material(this, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
+                variant.SortMaterialInstanceId = SortMaterialInstanceId;
                 s.m_CanvasClipVariant = variant;
                 s.m_CanvasClipVariantVersion = -1;
                 s.m_CanvasClipVariantSynced = false;
@@ -379,6 +380,7 @@ namespace UnityEngine
             if (s.m_CanvasClipVariantVersion != m_Version)
             {
                 variant.ResetToCopyOf(this);
+                variant.SortMaterialInstanceId = SortMaterialInstanceId;
                 s.m_CanvasClipVariantVersion = m_Version;
                 s.m_CanvasClipVariantSynced = false;
             }

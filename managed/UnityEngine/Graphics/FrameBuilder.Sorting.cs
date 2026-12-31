@@ -465,7 +465,7 @@ namespace Unbound.Runtime
         /// never reorder across distinct materials and always follow UI hierarchy sequence.</summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static int TransparentTieBreakId(in DrawItem it)
-            => (!it.CanvasDraw && it.Material != null) ? it.Material.m_InstanceID : 0;
+            => (!it.CanvasDraw && it.Material != null) ? it.Material.SortMaterialInstanceId : 0;
 
         /// <summary>Transparent order: sorting layer, order in layer, queue, then back to front. A
         /// sorting group takes part as one unit with its own layer, order and distance; draws in

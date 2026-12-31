@@ -120,6 +120,11 @@ namespace UnityEngine
             internal ProfilerExtraState m_ProfilerState;
             internal ProfilerStorage m_ProfilerStorage;
             internal Material m_ProfilerBlockSource;
+            /// <summary>Underlying source material's instance ID when this material is an internal
+            /// per-draw copy (e.g., <see cref="Renderer.DrawnMaterial"/> for a
+            /// <see cref="MaterialPropertyBlock"/>, canvas clip variant, or camera replacement
+            /// copy). 0 means use this material's own <see cref="Object.m_InstanceID"/>.</summary>
+            internal int m_SortMaterialInstanceId;
             internal int m_VariantKeyVersion = -1;
             internal int m_MobileAlbedoVersion = -1;
             internal int m_MobileAlbedoDestroyedEpoch = -1;
@@ -173,6 +178,15 @@ namespace UnityEngine
         };
 
         readonly MaterialState m_State = new MaterialState();
+
+        /// <summary>Signed material instance ID used for Unity-parity equal-distance transparent
+        /// tie-breaking. Internal per-draw copies (e.g. MPB copies) preserve their source
+        /// material's ID instead of exposing their own synthetic copy ID.</summary>
+        internal int SortMaterialInstanceId
+        {
+            get => m_State.m_SortMaterialInstanceId != 0 ? m_State.m_SortMaterialInstanceId : m_InstanceID;
+            set => m_State.m_SortMaterialInstanceId = value;
+        }
 
         internal Material ReloadWrapper() => (Material)CreateReloadWrapper();
 
