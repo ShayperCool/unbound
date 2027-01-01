@@ -6,7 +6,9 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import shlex
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -451,6 +453,7 @@ class ReleaseNotesRenderingTests(unittest.TestCase):
                         "managed_alloc_gates": {"passed": True, "exit_code": 0},
                     },
                 ),
+                mock.patch.object(perf, "build_tier2_benchmark"),
                 mock.patch.object(perf, "run_tier2_benchmarks", return_value=_sample_metrics()),
             ):
                 rc = perf.main(["--mode", "local", "--record-baseline", "v9.9.9"])
@@ -484,12 +487,112 @@ class MainBaselineGateTests(unittest.TestCase):
                         "rust_perf_gates": {"passed": tier1_passed, "exit_code": 0 if tier1_passed else 1},
                     },
                 ),
+                mock.patch.object(perf, "build_tier2_benchmark"),
                 mock.patch.object(perf, "run_tier2_benchmarks", return_value=curr_metrics),
             ):
                 rc = perf.main(full_argv)
             json_doc = json.loads(json_out.read_text(encoding="utf-8")) if json_out.is_file() else None
             md_text = md_out.read_text(encoding="utf-8") if md_out.is_file() else None
             return rc, json_doc, md_text
+
+    def test_ci_checkout(self):
+        # Exercise the actual CI arguments, including the gate threshold and the two
+        # builds. Stub only the native commands and the machine/revision identity.
+        workflow = (perf.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        command = workflow.split("python3 tools/perf/run_perf_suite.py", 1)[1].split("||", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            argv = shlex.split(command.replace("\\\n", " ").replace("${{ runner.temp }}", tmp))
+            opts = perf.parse_args(argv)
+            self.assertEqual(opts.mode, "ci")
+            self.assertTrue(opts.require_baseline)
+            self.assertEqual(opts.fail_on_timing_regression, 100)
+            self.assertIn(f"path: {opts.compare_checkout}", workflow)
+            base = root / opts.compare_checkout
+            (base / ".git").mkdir(parents=True)
+            argv[argv.index("--compare-checkout") + 1] = str(base)
+            hw = _sample_doc("v6.0.7", "ci-linux-x86_64")["hardware"]
+            head = _sample_metrics()
+            head["draw_batch_parse_5k_us"]["p95"] *= 10
+            seen = []
+
+            def invoke(cmd, cwd, **kwargs):
+                target = root / "head" if cwd == perf.ROOT else base / "target"
+                binary = target / "release" / "examples" / "perf_bench"
+                if cmd[0] == "cargo":
+                    self.assertIn("--release", cmd)
+                    self.assertEqual((kwargs["env"] or os.environ)["CARGO_TARGET_DIR"], str(target))
+                    binary.parent.mkdir(parents=True)
+                    binary.touch()
+                    return subprocess.CompletedProcess(cmd, 0)
+                self.assertEqual(cmd, [str(binary)])  # full samples on both sides
+                seen.append(cwd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(head if cwd == perf.ROOT else _sample_metrics()))
+
+            with (
+                mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root / "head")}),
+                mock.patch.object(perf, "build_hardware_passport", return_value=hw),
+                mock.patch.object(perf, "detect_git_sha", return_value="abc123456789"),
+                mock.patch.object(perf, "run_tier1_gates", return_value={}) as tier1,
+                mock.patch.object(subprocess, "run", side_effect=invoke),
+            ):
+                self.assertEqual(perf.main(argv), 1)
+            tier1.assert_called_once()
+            self.assertEqual(seen, [base] * 4 + [perf.ROOT] * 4)  # warmup and three runs
+            doc = json.loads(opts.json_out.read_text(encoding="utf-8"))
+            md = opts.markdown_out.read_text(encoding="utf-8")
+            comp = doc["comparison"]
+            self.assertEqual(comp["status"], "compared")
+            self.assertFalse(comp["passed"])
+            self.assertEqual(len(comp["timing_failures"]), 1)
+            self.assertEqual(comp["baseline_profile"], "ci-linux-x86_64")
+            self.assertEqual(comp["baseline_git_sha"], "abc123456789")
+            self.assertIn("abc123456789", md)
+            self.assertIn(hw["git_sha"], md)
+            self.assertIn("Comparison status: `compared`", md)
+            self.assertNotIn(tmp, md + json.dumps(doc))
+
+    def test_ci_no_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, doc, md = self._run_main_mocked(["--mode", "ci"], Path(tmp))
+            self.assertEqual(rc, 0)
+            self.assertEqual(doc["comparison"]["status"], "not_requested")
+            self.assertFalse(doc["comparison"]["passed"])
+            self.assertIn("not_requested", md)
+            with self.assertRaises(SystemExit):
+                perf.parse_args(["--mode", "ci", "--require-baseline"])
+
+    def test_missing_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, doc, md = self._run_main_mocked(
+                ["--mode", "ci", "--compare-checkout", tmp, "--require-baseline"], Path(tmp)
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(doc["comparison"]["status"], "missing_baseline")
+            self.assertIn("missing_baseline", md)
+            self.assertNotIn(tmp, md + json.dumps(doc))
+
+    def test_ci_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "v6.0.7"
+            folder.mkdir()
+            gpu = folder / "linux-x86_64-rtx4060.json"
+            gpu.write_text(json.dumps(_sample_doc("v6.0.7", gpu.stem)), encoding="utf-8")
+            argv = ["--mode", "ci", "--compare-baseline", "latest"]
+            for policy, expected in (("--allow-missing-baseline", 0), ("--require-baseline", 1)):
+                rc, doc, md = self._run_main_mocked([*argv, policy], root)
+                self.assertEqual(rc, expected)
+                self.assertEqual(doc["comparison"]["status"], "missing_baseline")
+                self.assertFalse(doc["comparison"]["passed"])
+                self.assertIn("missing_baseline", md)
+            # A renamed GPU file must not masquerade as a CI baseline.
+            gpu.rename(folder / "ci-linux-x86_64.json")
+            rc, doc, md = self._run_main_mocked([*argv, "--allow-missing-baseline"], root)
+            self.assertEqual(rc, 1)
+            self.assertEqual(doc["comparison"]["status"], "profile_mismatch")
+            self.assertEqual(doc["comparison"]["rows"], [])
+            self.assertIn("profile_mismatch", md)
 
     def test_ci_missing_baseline_fails_strictly_by_default_and_writes_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -58,6 +58,8 @@ _METRIC_FIELD_BY_KEY: dict[str, str | None] = {key: field for key, _, field, _, 
 
 COMPARISON_STATUS_COMPARED = "compared"
 COMPARISON_STATUS_MISSING_BASELINE = "missing_baseline"
+COMPARISON_STATUS_PROFILE_MISMATCH = "profile_mismatch"
+COMPARISON_STATUS_NOT_REQUESTED = "not_requested"
 COMPARISON_STATUS_INCOMPLETE_METRICS = "incomplete_metrics"
 
 FRAME_TIMING_KEYS = (
@@ -320,13 +322,13 @@ def make_profile_id(
     return pid
 
 
-def detect_git_sha() -> str:
-    sha = _run_cmd_capture(["git", "rev-parse", "--short=12", "HEAD"])
+def detect_git_sha(root: Path = ROOT) -> str:
+    sha = _run_cmd_capture(["git", "rev-parse", "--short=12", "HEAD"], cwd=root)
     return sha or "unknown"
 
 
-def detect_workspace_version() -> str:
-    cargo_toml = ROOT / "Cargo.toml"
+def detect_workspace_version(root: Path = ROOT) -> str:
+    cargo_toml = root / "Cargo.toml"
     try:
         text = cargo_toml.read_text(encoding="utf-8")
         m = re.search(r'^\s*version\s*=\s*"([^"]+)"', text, re.MULTILINE)
@@ -500,26 +502,28 @@ def aggregate_bench_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def run_tier2_benchmarks(
-    mode: str,
-    runs: int,
-    use_direct_cargo: bool,
-) -> dict[str, Any]:
+def build_tier2_benchmark(use_direct_cargo: bool, root: Path = ROOT) -> Path:
     build_cmd = _cargo_cmd(
         ["build", "--release", "--locked", "-p", "unbound-render", "--example", "perf_bench"],
         use_direct_cargo,
     )
     print(f"[tier2] building perf_bench (--release): {' '.join(build_cmd)}", file=sys.stderr)
-    build_proc = subprocess.run(build_cmd, cwd=ROOT, check=False)
+    if root == ROOT:
+        target_dir = _resolve_build_target_dir(use_direct_cargo)
+        build_env = None
+    else:
+        # CI builds the other revision in its own target, even under a global target override.
+        target_dir = root / "target"
+        build_env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
+        build_env.pop("CARGO_BUILD_BUILD_DIR", None)
+    build_proc = subprocess.run(build_cmd, cwd=root, env=build_env, check=False)
     if build_proc.returncode != 0:
         raise RuntimeError(f"Building perf_bench failed with exit code {build_proc.returncode}")
 
-    target_dir = _resolve_build_target_dir(use_direct_cargo)
     exe_suffix = ".exe" if os.name == "nt" else ""
     candidates = [
         target_dir / "release" / "examples" / f"perf_bench{exe_suffix}",
         target_dir / "build" / "release" / "examples" / f"perf_bench{exe_suffix}",
-        ROOT / "target" / "release" / "examples" / f"perf_bench{exe_suffix}",
     ]
     bench_bin = next((p for p in candidates if p.is_file()), None)
     if bench_bin is None:
@@ -527,19 +531,28 @@ def run_tier2_benchmarks(
             "Compiled perf_bench binary not found in expected release example directories"
         )
 
+    return bench_bin
+
+
+def run_tier2_benchmarks(
+    mode: str,
+    runs: int,
+    bench_bin: Path,
+    root: Path = ROOT,
+) -> dict[str, Any]:
     # Even on CI, use full samples so p95 is not the slowest call in each run.
     bench_args = [str(bench_bin)]
 
     # One warmup run (discarded) before measured runs.
     print(f"[tier2] warmup run ({mode})", file=sys.stderr)
-    subprocess.run(bench_args, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(bench_args, cwd=root, check=True, stdout=subprocess.DEVNULL)
 
     samples: list[dict[str, Any]] = []
     for idx in range(runs):
         print(f"[tier2] measured run {idx + 1}/{runs}", file=sys.stderr)
         proc = subprocess.run(
             bench_args,
-            cwd=ROOT,
+            cwd=root,
             capture_output=True,
             text=True,
             check=True,
@@ -631,6 +644,7 @@ def compare_baselines(
     Explicitly distinguishes:
       - ``"compared"``: baseline exists and all required metrics are present in both docs.
       - ``"missing_baseline"``: baseline is absent, current metrics are complete (``passed=False``).
+      - ``"profile_mismatch"``: the baseline is for different hardware (``passed=False``).
       - ``"incomplete_metrics"``: one or more required metrics are missing/invalid in either doc,
         or zero comparable rows were produced (``passed=False``).
     """
@@ -640,9 +654,27 @@ def compare_baselines(
     curr_version = curr_hw.get("version", "unknown") if isinstance(curr_hw, dict) else "unknown"
     safe_requested = sanitize_baseline_ref(requested_baseline)
     missing_current = find_missing_required_metrics(curr_metrics, required_metrics)
+    base_metrics = baseline_doc.get("metrics", baseline_doc) if isinstance(baseline_doc, dict) else {}
+    base_hw = baseline_doc.get("hardware", {}) if isinstance(baseline_doc, dict) else {}
+    base_profile = base_hw.get("profile_id", "unknown") if isinstance(base_hw, dict) else "unknown"
+    base_version = base_hw.get("version", "unknown") if isinstance(base_hw, dict) else "unknown"
+    profiles = {
+        "baseline_found": baseline_doc is not None,
+        "requested_baseline": safe_requested,
+        "baseline_profile": base_profile if baseline_doc is not None else None,
+        "baseline_version": base_version if baseline_doc is not None else None,
+        "current_profile": curr_profile,
+        "current_version": curr_version,
+        "baseline_git_sha": base_hw.get("git_sha") if isinstance(base_hw, dict) else None,
+        "current_git_sha": curr_hw.get("git_sha") if isinstance(curr_hw, dict) else None,
+        "timing_threshold_pct": fail_on_timing_regression_pct,
+    }
 
-    if baseline_doc is None:
-        if missing_current:
+    if baseline_doc is None or base_profile != curr_profile:
+        if baseline_doc is not None:
+            status = COMPARISON_STATUS_PROFILE_MISMATCH
+            reason = f"Baseline profile {base_profile!r} does not match {curr_profile!r}."
+        elif missing_current:
             status = COMPARISON_STATUS_INCOMPLETE_METRICS
             reason = (
                 f"No baseline found for {safe_requested!r} (profile {curr_profile!r}) "
@@ -655,14 +687,9 @@ def compare_baselines(
                 f"(profile {curr_profile!r})."
             )
         return {
+            **profiles,
             "status": status,
             "passed": False,
-            "baseline_found": False,
-            "requested_baseline": safe_requested,
-            "baseline_profile": None,
-            "baseline_version": None,
-            "current_profile": curr_profile,
-            "current_version": curr_version,
             "rows": [],
             "missing_baseline_metrics": [],
             "missing_current_metrics": missing_current,
@@ -672,10 +699,6 @@ def compare_baselines(
             "reason": reason,
         }
 
-    base_metrics = baseline_doc.get("metrics", baseline_doc) if isinstance(baseline_doc, dict) else {}
-    base_hw = baseline_doc.get("hardware", {}) if isinstance(baseline_doc, dict) else {}
-    base_profile = base_hw.get("profile_id", "unknown") if isinstance(base_hw, dict) else "unknown"
-    base_version = base_hw.get("version", "unknown") if isinstance(base_hw, dict) else "unknown"
     missing_baseline = find_missing_required_metrics(base_metrics, required_metrics)
 
     rows: list[dict[str, Any]] = []
@@ -787,14 +810,9 @@ def compare_baselines(
         reason = None
 
     return {
+        **profiles,
         "status": status,
         "passed": passed,
-        "baseline_found": True,
-        "requested_baseline": safe_requested,
-        "baseline_profile": base_profile,
-        "baseline_version": base_version,
-        "current_profile": curr_profile,
-        "current_version": curr_version,
         "rows": rows,
         "missing_baseline_metrics": missing_baseline,
         "missing_current_metrics": missing_current,
@@ -861,6 +879,16 @@ def render_comparison_markdown(comparison: dict[str, Any], tier1: dict[str, Any]
     comp_status = comparison.get("status", COMPARISON_STATUS_COMPARED)
     verdict = "PASS" if comparison.get("passed") else "FAIL"
     lines.append(f"Comparison status: `{comp_status}` ({verdict})")
+    if comparison.get("baseline_git_sha") and comparison.get("current_git_sha"):
+        lines.append("")
+        lines.append(f"Base `{comparison['baseline_git_sha']}` → current `{comparison['current_git_sha']}`")
+    if comp_status == COMPARISON_STATUS_COMPARED:
+        threshold = comparison.get("timing_threshold_pct")
+        lines.append("")
+        lines.append(
+            f"Timing gate: p50 and eligible p95 fail above +{threshold:g}%. Changes above +15% warn."
+            if threshold is not None else "Timing changes are informational."
+        )
     if comparison.get("reason"):
         lines.append(f"> {comparison['reason']}")
     lines.append("")
@@ -945,7 +973,7 @@ def resolve_baseline_path(
     baselines_root: Path = BASELINES_DIR,
 ) -> Path | None:
     direct = Path(version_or_path)
-    if direct.is_file():
+    if version_or_path != "latest" and direct.is_file():
         return direct
 
     if version_or_path == "latest":
@@ -1076,8 +1104,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--profile-id", default=None, help="Override anonymized hardware profile_id")
     parser.add_argument("--record-baseline", metavar="VERSION", default=None,
                         help="Write anonymized baseline JSON to benchmarks/baselines/<VERSION>/<profile_id>.json")
-    parser.add_argument("--compare-baseline", metavar="VERSION_OR_PATH", default=None,
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--compare-baseline", metavar="VERSION_OR_PATH", default=None,
                         help="Compare against baseline version (e.g. v6.0.7, latest) or JSON path")
+    source.add_argument("--compare-checkout", type=Path, metavar="DIR",
+                        help="Measure the base Git checkout and current revision on the same host. "
+                             "Requires a distinct base commit.")
     baseline_policy = parser.add_mutually_exclusive_group()
     baseline_policy.add_argument(
         "--require-baseline",
@@ -1104,7 +1136,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--skip-managed", action="store_true", help="Skip managed C# Tier 1 tests")
     parser.add_argument("--direct-cargo", action="store_true",
                         help="Invoke cargo directly instead of tools/build.py (auto-enabled on CI)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not (args.compare_baseline or args.compare_checkout) and (
+        args.require_baseline or args.fail_on_timing_regression is not None
+    ):
+        parser.error("A comparison gate requires --compare-baseline or --compare-checkout")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1135,7 +1172,24 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_tier1:
         tier1 = run_tier1_gates(use_direct_cargo=use_direct_cargo, skip_managed=args.skip_managed)
 
-    metrics = run_tier2_benchmarks(mode=args.mode, runs=runs, use_direct_cargo=use_direct_cargo)
+    # Finish both builds before sampling. The same harness, hardware and run count
+    # apply to both revisions. Only the current revision needs Tier 1 gates.
+    head_bin = build_tier2_benchmark(use_direct_cargo)
+    baseline_doc = None
+    if args.compare_checkout:
+        base = args.compare_checkout.resolve()
+        base_sha = detect_git_sha(base) if (base / ".git").exists() else "unknown"
+        if base_sha == "unknown" or base_sha == hardware["git_sha"] or hardware["git_sha"] == "unknown":
+            print("[FAIL] A distinct Git checkout is required for the Tier 2 baseline.", file=sys.stderr)
+        else:
+            base_bin = build_tier2_benchmark(use_direct_cargo, root=base)
+            print(f"[tier2] measuring base {base_sha}", file=sys.stderr)
+            base_hw = {**hardware, "git_sha": base_sha, "version": detect_workspace_version(base)}
+            baseline_doc = build_report_document(
+                base_hw, {}, run_tier2_benchmarks(args.mode, runs, base_bin, root=base)
+            )
+    print(f"[tier2] measuring current {hardware['git_sha']}", file=sys.stderr)
+    metrics = run_tier2_benchmarks(args.mode, runs, head_bin)
     report = build_report_document(hardware=hardware, tier1=tier1, metrics=metrics)
 
     exit_code = 0
@@ -1167,21 +1221,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Recorded anonymized baseline: {out_path.relative_to(ROOT)}", file=sys.stderr)
 
     markdown_text = ""
-    if args.compare_baseline:
-        safe_requested = sanitize_baseline_ref(args.compare_baseline)
-        base_path = resolve_baseline_path(
-            args.compare_baseline,
-            hardware["profile_id"],
-            baselines_root=BASELINES_DIR,
-        )
-        if base_path is None:
-            comparison = compare_baselines(
-                None,
-                report,
-                fail_on_timing_regression_pct=args.fail_on_timing_regression,
-                requested_baseline=args.compare_baseline,
+    if args.compare_baseline or args.compare_checkout:
+        requested = args.compare_baseline or "base checkout"
+        if args.compare_baseline:
+            base_path = resolve_baseline_path(
+                args.compare_baseline,
+                hardware["profile_id"],
+                baselines_root=BASELINES_DIR,
             )
-            report["comparison"] = comparison
+            if base_path is not None:
+                baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
+        comparison = compare_baselines(
+            baseline_doc,
+            report,
+            fail_on_timing_regression_pct=args.fail_on_timing_regression,
+            requested_baseline=requested,
+        )
+        report["comparison"] = comparison
+        if baseline_doc is None:
+            safe_requested = comparison["requested_baseline"]
             strict_missing = (
                 args.require_baseline
                 or args.compare_baseline != "latest"
@@ -1238,14 +1296,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             sys.stdout.write(markdown_text)
         else:
-            baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
-            comparison = compare_baselines(
-                baseline_doc,
-                report,
-                fail_on_timing_regression_pct=args.fail_on_timing_regression,
-                requested_baseline=args.compare_baseline,
-            )
-            report["comparison"] = comparison
             markdown_text = render_comparison_markdown(comparison, tier1=tier1)
             sys.stdout.write(markdown_text)
             if not comparison["passed"]:
@@ -1255,10 +1305,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 exit_code = 1
     else:
+        note = None
+        if args.mode == "ci":
+            report["comparison"] = {
+                "status": COMPARISON_STATUS_NOT_REQUESTED,
+                "passed": False,
+                "baseline_found": False,
+            }
+            note = f"Comparison status: `{COMPARISON_STATUS_NOT_REQUESTED}` — timing gate disabled."
         markdown_text = render_standalone_markdown(
             hardware["profile_id"],
             metrics,
             tier1=tier1,
+            note=note,
         )
         sys.stdout.write(markdown_text)
 

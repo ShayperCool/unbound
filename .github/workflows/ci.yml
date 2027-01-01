@@ -110,6 +110,8 @@ jobs:
           sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
           wait
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # Manual runs compare with the first parent.
       - name: Install system packages
         run: |
           sudo apt-get update
@@ -199,25 +201,46 @@ jobs:
           UNBOUND_OFFLINE: '1'
         run: dotnet test managed/UnityEngine.Tests/UnityEngine.Tests.csproj -c Release
 
-      - name: Run Tier 1 perf gates & Tier 2 release perf benchmarks
+      - name: Select Tier 2 base commit
+        id: perf-base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # A push can contain multiple commits. Prefer its previous tip over HEAD^.
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
+            BASE_SHA="$(git rev-parse HEAD^1)"
+          fi
+          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Tier 2 base on this host
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.perf-base.outputs.sha }}
+          path: .perf-base
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tests/
+
+      - name: Run Tier 1 perf gates & compare Tier 2 with the base commit
         env:
           UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           UNBOUND_OFFLINE: '1'
         run: |
-          # --allow-missing-baseline keeps CI green until benchmarks/baselines/<ver>/ci-linux-x86_64.json
-          # is recorded, while emitting a ::warning:: annotation and comparison.status=missing_baseline
-          # and still failing on Tier 1 regressions or incomplete/empty Tier 2 metrics.
-          # Remove --allow-missing-baseline once the ci-linux-x86_64 baseline is committed.
           rc=0
           python3 tools/perf/run_perf_suite.py \
             --mode ci \
             --direct-cargo \
-            --compare-baseline latest \
-            --allow-missing-baseline \
+            --compare-checkout .perf-base \
+            --require-baseline \
             --fail-on-timing-regression 100 \
             --markdown-out "${{ runner.temp }}/perf-summary.md" \
             --json-out "${{ runner.temp }}/perf-summary.json" || rc=$?
           if [ -f "${{ runner.temp }}/perf-summary.md" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             cat "${{ runner.temp }}/perf-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo 'Tier 2 comparison failed before a report was written.' >> "$GITHUB_STEP_SUMMARY"
+            rc=1
           fi
           exit "$rc"
