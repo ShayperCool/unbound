@@ -1,0 +1,31 @@
+{
+  "commands": [
+    "python3 tests/projects/assetasync/record.py \"$UNBOUND_PROBE_UNITY_VERSION\" --check"
+  ],
+  "summary": "assetasync: [0-9]+/[0-9]+ events match",
+  "engine_paths": [
+    "crates/unbound-bundle/src/bundle/archive.rs",
+    "crates/unbound-runtime/src/standalone_pack.rs",
+    "crates/unbound-runtime/src/state/dispatch.rs",
+    "crates/unbound-runtime/src/state/documents.rs",
+    "crates/unbound-runtime/src/state/media.rs",
+    "crates/unbound-runtime/src/state/prefetch.rs",
+    "managed/UnityEditor/Editor/EditorSession.cs",
+    "managed/UnityEngine/Audio/AudioClip.cs",
+    "managed/UnityEngine/Core/Resources.Async.cs",
+    "managed/UnityEngine/Core/Resources.cs",
+    "managed/UnityEngine/Core/SceneManagement.cs",
+    "managed/UnityEngine/Core/SceneOperationQueue.cs",
+    "managed/UnityEngine/Core/ScriptableObject.cs",
+    "managed/UnityEngine/Graphics/TextAsset.cs",
+    "managed/UnityEngine/Runtime/AssetBundles.Async.cs",
+    "managed/UnityEngine/Runtime/AssetBundles.cs",
+    "managed/UnityEngine/Runtime/AssetPreparation.cs",
+    "managed/UnityEngine/Runtime/Loading.AssetInfo.cs",
+    "managed/UnityEngine/Runtime/Loading.AssetLoading.cs",
+    "managed/UnityEngine/Runtime/Loading.AssetReimport.cs",
+    "managed/UnityEngine/Runtime/Loading.AssetUnloading.cs",
+    "managed/UnityEngine/Runtime/Native.cs",
+    "tests/projects/assetbundles/Reference/bundles/lz4/things"
+  ]
+}

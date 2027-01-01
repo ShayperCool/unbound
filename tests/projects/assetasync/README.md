@@ -1,6 +1,12 @@
 # Async asset requests, Linux Editor 6000.0.71f1
 
-Run `python3 tests/projects/assetasync/record.py 6000.0.71f1 run1` and repeat with
+With `UNBOUND_CLI` set, run
+`python3 tests/projects/assetasync/record.py 6000.0.71f1 --check` to compare
+all events in order. The EditMode host invokes the same scene setup and
+Play entry as the Editor. A mismatch prints the complete unified diff.
+
+For independent Editor captures, run
+`python3 tests/projects/assetasync/record.py 6000.0.71f1 run1` and repeat with
 `run2`. Each run uses a private project and the LZ4 fixture from assetbundles.
 Compare both event traces with `Reference/unity-6000.0.71f1.txt`. Polling avoids
 interleaving a coroutine resumed by completion with the registered handlers.
