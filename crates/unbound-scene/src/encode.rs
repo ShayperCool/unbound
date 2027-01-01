@@ -4942,4 +4942,100 @@ mod tests {
             encode_value(&Value::Scalar("deadbeef".into()))
         );
     }
+
+    #[test]
+    fn managed_reference_v1_scriptable_object_round_trips_through_strip_compact_and_uyb3() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a07b5cd0b1b829245bc8c4b6978793e8, type: 3}
+  m_Name: TestSettings
+  m_EditorClassIdentifier: 
+  m_StartupSelectors:
+  - id: 0
+  - id: 1
+  m_StringDatabase:
+    id: 5
+  references:
+    version: 1
+    00000000:
+      type: {class: FirstSelector, ns: Test.Settings, asm: Test.Asm}
+      data:
+        m_Arg: -lang=
+    00000001:
+      type: {class: SecondSelector, ns: Test.Settings, asm: Test.Asm}
+    00000005:
+      type: {class: StringDb, ns: Test.Settings, asm: Test.Asm}
+      data:
+        m_DefaultTableReference:
+          m_TableCollectionName: UI
+        m_UseFallback: 1
+        m_Nested:
+          id: 10
+    0000000A:
+      type: {class: NestedConfig, ns: Test.Settings, asm: Test.Asm}
+      data:
+        m_Code: en
+"#;
+        let mut docs = unbound_yaml::parse_documents(yaml).expect("parse v1 managed-ref yaml");
+        assert_eq!(docs.len(), 1);
+        let asset_guid = "1234567890abcdef1234567890abcdef";
+        strip_standalone_asset_editor_fields(&mut docs, Some(asset_guid));
+        let mut pinned = BTreeSet::new();
+        pinned.insert(11400000);
+        compact_standalone_local_file_ids(&mut docs, Some(asset_guid), &pinned);
+
+        let encoded = encode_documents(&docs);
+        let decoded = decode_documents(&encoded).expect("decode UYB3");
+        assert_eq!(decoded, docs);
+
+        let body = &decoded[0].body;
+        assert_eq!(
+            body.get("m_StringDatabase")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_i64),
+            Some(5)
+        );
+        let refs = body
+            .get("references")
+            .expect("references table must survive");
+        assert_eq!(refs.get("version").and_then(Value::as_i64), Some(1));
+        let entry5 = refs
+            .get("00000005")
+            .expect("hex-keyed v1 entry 00000005 must survive");
+        assert_eq!(
+            entry5
+                .get("data")
+                .and_then(|v| v.get("m_DefaultTableReference"))
+                .and_then(|v| v.get("m_TableCollectionName"))
+                .and_then(Value::as_str),
+            Some("UI")
+        );
+        assert_eq!(
+            entry5
+                .get("data")
+                .and_then(|v| v.get("m_Nested"))
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_i64),
+            Some(10)
+        );
+        let entry_a = refs
+            .get("0000000A")
+            .expect("uppercase hex v1 entry 0000000A must survive");
+        assert_eq!(
+            entry_a
+                .get("data")
+                .and_then(|v| v.get("m_Code"))
+                .and_then(Value::as_str),
+            Some("en")
+        );
+    }
 }
