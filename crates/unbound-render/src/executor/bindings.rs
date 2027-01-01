@@ -1220,22 +1220,32 @@ impl UnityRenderer {
     /// Drops cached program texture bind groups referencing `handle`.
     pub(super) fn evict_texture_groups(&mut self, handle: u64) {
         self.shaders.stencil_views.remove(&handle);
+        self.evict_texture_groups_matching(|h| h == handle);
+    }
+
+    /// A single pass over all graphics binding tables for one or many changed textures.
+    pub(super) fn evict_texture_groups_matching(&mut self, changed: impl Fn(u64) -> bool) {
         self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1).max(1);
         self.shaders.program_texture_groups.retain(|key, _| {
             !key.slots
                 .iter()
-                .any(|slot| handle::split(slot.raw).0 == handle)
+                .any(|slot| changed(handle::split(slot.raw).0))
         });
         for mat in self.resources.materials.values_mut() {
+            #[cfg(test)]
+            {
+                self.frame.perf.texture_eviction_material_visits += 1;
+            }
             mat.fast_texture_bgs
-                .retain(|_, entry| !entry.bound_handles.contains(&handle));
-            mat.srp_cache
-                .retain(|c| c.can_cross_batch && !c.bound_texture_handles.contains(&handle));
+                .retain(|_, entry| !entry.bound_handles.iter().copied().any(&changed));
+            mat.srp_cache.retain(|c| {
+                c.can_cross_batch && !c.bound_texture_handles.iter().copied().any(&changed)
+            });
         }
         self.shaders.program_buffer_groups.retain(|key, _| {
             !key.slots
                 .iter()
-                .any(|slot| slot.texture && slot.handle == handle)
+                .any(|slot| slot.texture && changed(slot.handle))
         });
     }
 

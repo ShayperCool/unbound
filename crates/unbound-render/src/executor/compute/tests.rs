@@ -416,7 +416,7 @@ fn depth_copy_group_caches_by_layout_and_view_and_evicts_on_release() {
             count: None,
         }],
     });
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+    let desc = wgpu::TextureDescriptor {
         label: Some("depth copy test tex"),
         size: wgpu::Extent3d {
             width: 8,
@@ -429,7 +429,8 @@ fn depth_copy_group_caches_by_layout_and_view_and_evicts_on_release() {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
-    });
+    };
+    let tex = device.create_texture(&desc);
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     let mut cache = BindingCache::default();
@@ -440,6 +441,16 @@ fn depth_copy_group_caches_by_layout_and_view_and_evicts_on_release() {
     let bg2 = cache.depth_copy_group(device, &layout, &view);
     assert_eq!(bg1, bg2, "repeated depth copy must reuse cached BindGroup");
     assert_eq!(cache.depth_copy_groups.len(), 1);
+
+    // A bulk eviction uses storage identity, retaining unrelated cached groups.
+    let changed = [device.create_texture(&desc), device.create_texture(&desc)];
+    for texture in &changed {
+        cache.depth_copy_group(device, &layout, &texture.create_view(&Default::default()));
+    }
+    assert_eq!(cache.depth_copy_groups.len(), 3);
+    cache.release_textures(changed.iter());
+    assert_eq!(cache.depth_copy_groups.len(), 1);
+    assert_eq!(cache.depth_copy_group(device, &layout, &view), bg1);
 
     // Releasing the backing texture must evict its cached depth copy bind group.
     cache.release_texture(&tex);

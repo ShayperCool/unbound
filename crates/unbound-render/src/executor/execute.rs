@@ -814,22 +814,7 @@ impl UnityRenderer {
                             self.signal_graphics_fence(sequence, !flushed);
                         }
                     }
-                    &Command::MipmapLimit(limit) => {
-                        let limit = limit.max(0) as u32;
-                        if limit != self.resources.mipmap_limit {
-                            self.resources.mipmap_limit = limit;
-                            let limited: Vec<u64> = self
-                                .resources
-                                .texture_mip_limits
-                                .iter()
-                                .filter(|(_, (_, fixed))| !fixed)
-                                .map(|(&handle, _)| handle)
-                                .collect();
-                            for handle in limited {
-                                self.apply_mip_base(handle);
-                            }
-                        }
-                    }
+                    &Command::MipmapLimit(limit) => self.set_mipmap_limit(limit.max(0) as u32),
                     &Command::SetShadowSamplingMode {
                         texture,
                         compare,

@@ -413,6 +413,7 @@ impl UnityRenderer {
                 full_resolution: HashMap::default(),
                 texture_mip_biases: HashMap::default(),
                 texture_mip_limits: HashMap::default(),
+                changed_mip_views: HashSet::default(),
                 mipmap_limit: 0,
                 defaults: defaults.into_iter().collect(),
                 defaults_srgb,
@@ -3248,20 +3249,54 @@ impl UnityRenderer {
             })
     }
 
-    /// Makes a texture's sampled views start at its [`Self::mip_base`]; the bind groups holding
-    /// its old views are dropped.
-    pub(super) fn apply_mip_base(&mut self, handle: u64) {
+    fn update_mip_view(texture: &mut GpuTexture, base: u32, generation: &mut u64) -> bool {
+        if !texture.set_mip_base(base) {
+            return false;
+        }
+        *generation += 1;
+        texture.generation = *generation;
+        true
+    }
+
+    fn apply_mip_base(&mut self, handle: u64) {
         let base = self.mip_base(handle);
-        let Some(texture) = self.resources.textures.get_mut(&handle) else {
-            return;
-        };
-        if texture.set_mip_base(base) {
-            self.resources.generation += 1;
-            texture.generation = self.resources.generation;
-            let storage = texture.texture.clone();
-            self.shaders.compute_bindings.release_texture(&storage);
+        if let Some(texture) = self.resources.textures.get_mut(&handle)
+            && Self::update_mip_view(texture, base, &mut self.resources.generation)
+        {
+            self.shaders
+                .compute_bindings
+                .release_texture(&texture.texture);
             self.evict_texture_groups(handle);
         }
+    }
+
+    /// Keep invalidation inside this command: earlier draws own their old groups,
+    /// and the next draw must already bind the new sampled views.
+    pub(super) fn set_mipmap_limit(&mut self, limit: u32) {
+        let resources = &mut self.resources;
+        if limit == resources.mipmap_limit {
+            return;
+        }
+        resources.mipmap_limit = limit;
+        for (&handle, &(max, fixed)) in &resources.texture_mip_limits {
+            if !fixed
+                && let Some(texture) = resources.textures.get_mut(&handle)
+                && Self::update_mip_view(texture, max.min(limit), &mut resources.generation)
+            {
+                resources.changed_mip_views.insert(handle);
+                self.shaders.stencil_views.remove(&handle);
+            }
+        }
+        if resources.changed_mip_views.is_empty() {
+            return;
+        }
+        let mut changed = std::mem::take(&mut resources.changed_mip_views);
+        self.shaders
+            .compute_bindings
+            .release_textures(changed.iter().map(|h| &resources.textures[h].texture));
+        self.evict_texture_groups_matching(|h| changed.contains(&h));
+        changed.clear();
+        self.resources.changed_mip_views = changed;
     }
 
     #[cfg(feature = "runtime-shader-compile")]

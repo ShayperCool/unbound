@@ -108,6 +108,9 @@ pub(in crate::executor) struct BindingCache {
     dirty_shadow_buffers: FxHashSet<u64>,
     /// Reusable scratch buffer for collecting dirty constant-buffer handles referenced by a draw.
     pub(super) dirty_shadow_scratch: Vec<u64>,
+    /// Storage identities for bulk view changes and their read-only copies.
+    changed_textures: FxHashSet<wgpu::Texture>,
+    evicted_scratch: FxHashSet<wgpu::Texture>,
     pub(super) scratch: Vec<(u32, Bound)>,
     pub(in crate::executor) formats: Vec<(usize, &'static str)>,
 }
@@ -353,28 +356,47 @@ impl BindingCache {
     }
 
     pub(in crate::executor) fn release_texture(&mut self, texture: &wgpu::Texture) {
-        let mut evicted_scratch: Vec<wgpu::Texture> = Vec::new();
+        self.release_matching_textures(|source| source == texture);
+    }
+
+    pub(in crate::executor) fn release_textures<'a>(
+        &mut self,
+        textures: impl Iterator<Item = &'a wgpu::Texture>,
+    ) {
+        if self.groups.is_empty() && self.rw_scratch.is_empty() && self.depth_copy_groups.is_empty()
+        {
+            return;
+        }
+        let mut changed = std::mem::take(&mut self.changed_textures);
+        changed.extend(textures.cloned());
+        self.release_matching_textures(|source| changed.contains(source));
+        changed.clear();
+        self.changed_textures = changed;
+    }
+
+    fn release_matching_textures(&mut self, changed: impl Fn(&wgpu::Texture) -> bool) {
         self.rw_scratch.retain(|k, (_, scratch, _)| {
-            if &k.source == texture {
-                evicted_scratch.push(scratch.clone());
+            if changed(&k.source) {
+                self.evicted_scratch.insert(scratch.clone());
                 false
             } else {
                 true
             }
         });
         self.depth_copy_groups
-            .retain(|_, (_, tex, _)| tex != texture);
+            .retain(|_, (_, tex, _)| !changed(tex));
         for groups in self.groups.values_mut() {
             groups.retain(|bindings, _| {
                 !bindings.iter().any(|(_, binding)| match binding {
                     Bound::View(Some(source), _) => {
-                        source == texture || evicted_scratch.iter().any(|s| s == source)
+                        changed(source) || self.evicted_scratch.contains(source)
                     }
-                    Bound::Sampler(Some(source), _) => source == texture,
+                    Bound::Sampler(Some(source), _) => changed(source),
                     _ => false,
                 })
             });
         }
+        self.evicted_scratch.clear();
     }
 
     pub(in crate::executor) fn release_sampler(&mut self, texture: &wgpu::Texture) {

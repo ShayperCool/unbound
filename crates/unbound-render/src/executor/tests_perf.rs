@@ -2999,3 +2999,185 @@ Shader "Test/UniformOnlySrp" {
     renderer.apply(Upload::ReleaseTexture(TEX_GREEN));
     renderer.apply(Upload::ReleaseTexture(RT));
 }
+
+// One material per texture. The last texture has a fixed limit, the others
+// switch between a red 2x2 level and a green 1x1 level.
+fn mip_limit_scene(r: &mut UnityRenderer, count: u64) {
+    r.shaders.compiled =
+        compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()));
+    r.shaders.resolver = Resolver::new(crate::shaderlab::ShaderIndex::from_in_memory(
+        vec![(
+            "Perf/UI".into(),
+            "UI.shader".into(),
+            // Exercise the shared program table, bypassing the special _MainTex group.
+            UI_SHADER.replace("_MainTex", "_MipTex"),
+        )],
+        None,
+    ));
+    r.apply(Upload::UploadMesh(1, make_fullscreen_quad(0.0, true)));
+    r.apply(Upload::UploadTexture(2, make_color_rt(8, 4, 0)));
+    for i in 0..count {
+        let handle = 100 + i;
+        let mut tex = make_rgba_tex(2, 2, 255, 0, 0);
+        tex.mip_count = 2;
+        tex.filter_mode = 0;
+        tex.data.extend_from_slice(&[0, 255, 0, 255]);
+        r.apply(Upload::UploadTexture(handle, tex));
+        r.apply(Upload::TextureMipLimit(handle, 1, i == count - 1));
+        r.apply(Upload::UpdateMaterial(
+            10000 + i,
+            owned::Material {
+                shader: "Perf/UI".into(),
+                properties: vec![
+                    (
+                        PropName::intern("_MipTex"),
+                        owned::PropertyValue::Texture {
+                            handle,
+                            st: [1., 1., 0., 0.],
+                        },
+                    ),
+                    (
+                        PropName::intern("_Color"),
+                        owned::PropertyValue::Vector([1.; 4]),
+                    ),
+                ],
+                ..Default::default()
+            },
+        ));
+    }
+    r.execute(mip_limit_draws(count, false));
+    assert_eq!(r.shaders.program_texture_groups.len(), count as usize);
+}
+
+fn mip_limit_draws(count: u64, switch_between_draws: bool) -> CommandBatch {
+    let mut batch = CommandBatch::new();
+    batch.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 4,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    batch.push(Command::SrpBatching(true));
+    batch.push(Command::SetTarget {
+        color: 2,
+        depth: 2,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    batch.push(Command::Viewport([0., 0., 8., 4.]));
+    batch.push(Command::Clear {
+        flags: commands::clear::COLOR | commands::clear::DEPTH,
+        color: [0.; 4],
+        depth: 1.,
+        stencil: 0,
+    });
+    let draw = |material| {
+        Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        })
+    };
+    if switch_between_draws {
+        batch.push(Command::Viewport([0., 0., 4., 4.]));
+        batch.push(draw(10000));
+        batch.push(Command::MipmapLimit(1));
+        batch.push(Command::Viewport([4., 0., 4., 4.]));
+        batch.push(draw(10000));
+    } else {
+        for i in 0..count {
+            batch.push(draw(10000 + i));
+        }
+    }
+    batch.push(Command::EndFrame);
+    batch
+}
+
+#[test]
+fn mipmap_limit_evicts_once_in_draw_order() {
+    let Some((mut r, _gpu)) = test_renderer() else {
+        return;
+    };
+    mip_limit_scene(&mut r, 3);
+    assert_eq!(r.resources.textures[&102].mip_base, 1);
+    let fixed = r.resources.textures[&102].generation;
+    let generation = r.resources.generation;
+    r.frame.perf = Default::default();
+    r.execute(mip_limit_draws(3, true));
+    let px = r.read_pixels(2, [0, 0, 8, 4], false).unwrap();
+    let row = [[255u8, 0, 0, 255].repeat(4), [0, 255, 0, 255].repeat(4)].concat();
+    assert_pixels_exact_with_tiles(&px, &row.repeat(4), 8, 4, 2, "draws around mip limit");
+    assert_eq!(r.resources.generation, generation + 2);
+    assert_eq!(r.resources.textures[&102].generation, fixed);
+    assert_eq!(r.shaders.program_texture_groups.len(), 2);
+    assert_eq!(r.frame.perf.bg_creates, 1);
+    let visits = r.frame.perf.texture_eviction_material_visits;
+    // A repeat and a higher limit capped by every texture must do no eviction.
+    let mut batch = CommandBatch::new();
+    batch.push(Command::MipmapLimit(1));
+    batch.push(Command::MipmapLimit(2));
+    r.execute(batch);
+    assert_eq!(r.resources.generation, generation + 2);
+    assert_eq!(r.frame.perf.texture_eviction_material_visits, visits);
+    r.execute(mip_limit_draws(3, false));
+    assert_eq!(r.frame.perf.bg_creates, 2);
+    assert_eq!(
+        visits, 3,
+        "one visit per material, regardless of changed texture count"
+    );
+
+    // Restoring full resolution must leave the fixed texture at level one.
+    let mut batch = CommandBatch::new();
+    batch.push(Command::MipmapLimit(-1));
+    r.execute(batch);
+    assert_eq!(r.resources.textures[&100].mip_base, 0);
+    assert_eq!(r.resources.textures[&101].mip_base, 0);
+    assert_eq!(r.resources.textures[&102].generation, fixed);
+    assert_eq!(r.shaders.program_texture_groups.len(), 1);
+    assert_eq!(r.frame.perf.texture_eviction_material_visits, 2 * visits);
+}
+
+#[test]
+#[ignore = "headless GPU mip-limit benchmark"]
+fn bench_mipmap_limit_quality_switch() {
+    let (mut r, _gpu) = test_renderer().expect("benchmark needs a headless GPU adapter");
+    const CHANGED: u64 = 2048;
+    mip_limit_scene(&mut r, CHANGED + 1);
+    let mut times = Vec::new();
+    for i in 0..23 {
+        let mut batch = CommandBatch::new();
+        batch.push(Command::MipmapLimit(1 - i % 2));
+        r.gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        r.frame.perf = Default::default();
+        let epoch = r.shaders.texture_group_epoch;
+        let start = Instant::now();
+        r.execute(batch);
+        let elapsed = start.elapsed();
+        let scans = r.shaders.texture_group_epoch - epoch;
+        let visits = r.frame.perf.texture_eviction_material_visits;
+        assert_eq!(scans, 1);
+        assert_eq!(visits as u64, CHANGED + 1);
+        r.execute(mip_limit_draws(CHANGED + 1, false));
+        let creates = r.frame.perf.bg_creates;
+        assert_eq!(creates, CHANGED);
+        if i >= 2 {
+            times.push(elapsed);
+            eprintln!("mip limit {elapsed:?} scans={scans} visits={visits} groups={creates}");
+        }
+    }
+    times.sort_unstable();
+    eprintln!("mip limit p50={:?} p95={:?}", times[10], times[19]);
+}

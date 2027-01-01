@@ -768,6 +768,8 @@ struct ResourceTables {
     /// Per texture, the most top mips the quality level's mipmap limit may drop, or (true) the
     /// mips a texture without a CPU copy dropped for good (absent: none).
     texture_mip_limits: HashMap<u64, (u32, bool)>,
+    /// Reused across quality changes. Only handles whose sampled views changed.
+    changed_mip_views: HashSet<u64>,
     /// `QualitySettings.globalTextureMipmapLimit` ([`Command::MipmapLimit`]).
     mipmap_limit: u32,
     defaults: HashMap<&'static str, GpuTexture>,
@@ -1203,6 +1205,8 @@ struct RenderPerfAccum {
     tex_uploads: u64,
     mat_updates: u64,
     bg_creates: u64,
+    #[cfg(test)]
+    texture_eviction_material_visits: usize,
 }
 
 struct FramePresentationAndTelemetry {
