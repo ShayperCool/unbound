@@ -479,10 +479,10 @@ namespace Unbound.Runtime
         internal delegate int CastQuery<TCommand>(in TCommand command, RaycastHit[] found, bool closest, int capacity);
 
         internal static JobHandle Casts<TCommand>(string api, NativeArray<TCommand> commands, NativeArray<RaycastHit> results, int minCommandsPerJob, int maxHits, JobHandle dependsOn,
-            CastQuery<TCommand> query) where TCommand : struct
+            CastQuery<TCommand> query, Action<JobHandle> beforePrepare = null) where TCommand : struct
         {
             if (!CheckCapacity(commands.Length, results.Length, maxHits)) return default;
-            return Schedule<TCommand, RaycastHit, RaycastHit>(api, commands, results, minCommandsPerJob, maxHits, dependsOn, query.Invoke, hit => hit);
+            return Schedule<TCommand, RaycastHit, RaycastHit>(api, commands, results, minCommandsPerJob, maxHits, dependsOn, query.Invoke, hit => hit, beforePrepare);
         }
 
         delegate int Query<TCommand, TFound>(in TCommand command, TFound[] found, bool closest, int capacity);
@@ -507,14 +507,12 @@ namespace Unbound.Runtime
             internal Func<TFound, TResult> Convert;
             internal readonly int MaxHits;
             internal GCHandle Handle;
-            internal bool Cancelled;
 
             internal BatchState(int maxHits) => MaxHits = maxHits;
             internal void Dispose() => Handle.Free();
 
             internal void Execute(NativeArray<TCommand> commands, NativeArray<TResult> results, int index)
             {
-                if (Cancelled) return;
                 var found = WorkerScratch<TFound>.Reserve(MaxHits);
                 using var prepared = PhysicsQueries.Prepared(Worlds);
                 PhysicsQueries.Reserve(MaxHits);
@@ -544,7 +542,7 @@ namespace Unbound.Runtime
         }
 
         static JobHandle Schedule<TCommand, TResult, TFound>(string api, NativeArray<TCommand> commands, NativeArray<TResult> results,
-            int minCommandsPerJob, int maxHits, JobHandle dependsOn, Query<TCommand, TFound> query, Func<TFound, TResult> convert)
+            int minCommandsPerJob, int maxHits, JobHandle dependsOn, Query<TCommand, TFound> query, Func<TFound, TResult> convert, Action<JobHandle> beforePrepare = null)
             where TCommand : struct where TResult : struct
         {
             if (commands.Length == 0) return dependsOn;
@@ -555,28 +553,27 @@ namespace Unbound.Runtime
             JobHandle handle;
             try
             {
-                // Scheduling validates dependencies and aliases before scene preparation can wait
-                // for earlier query reads. It does not complete the user's dependency handle.
+                // Validate dependencies and aliases before preparation can wait for previous
+                // query reads. A concurrent flush cannot launch the reserved job.
                 handle = new BatchJob<TCommand, TResult, TFound> { Commands = commands, Results = results, State = GCHandle.ToIntPtr(state.Handle) }
-                    .Schedule(commands.Length, Math.Clamp(minCommandsPerJob, 1, commands.Length), dependsOn);
+                    .Reserve(commands.Length, minCommandsPerJob, dependsOn, state.Dispose);
             }
             catch { state.Dispose(); throw; }
-            var record = JobSystem.RecordOf(handle);
-            record.Held = true;
-            record.OnFinished = state.Dispose;
             try
             {
+                beforePrepare?.Invoke(handle);
                 state.Worlds = PhysicsWorld.PrepareBatchWorlds();
+                PhysicsWorld.TrackQueryJob(handle);
             }
             catch
             {
-                state.Cancelled = true;
-                record.Held = false;
+                // Skip all participants but finish once to release the state and safety records.
+                JobSystem.RecordOf(handle).PrepareFailed = true;
+                JobSystem.Publish(handle);
                 handle.Complete();
                 throw;
             }
-            record.Held = false;
-            PhysicsWorld.TrackQueryJob(handle);
+            JobSystem.Publish(handle);
             return handle;
         }
 

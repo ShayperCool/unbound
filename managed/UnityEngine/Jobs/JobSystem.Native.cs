@@ -8,7 +8,7 @@ namespace Unbound.Runtime.Jobs
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct JobsApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         /// <summary>(prepare, execute, finish): the callbacks every job's user value goes to.</summary>
@@ -29,6 +29,8 @@ namespace Unbound.Runtime.Jobs
         internal delegate* unmanaged[SuppressGCTransition]<int> MaxWorkers;
         internal delegate* unmanaged[SuppressGCTransition]<int> WorkerCount;
         internal delegate* unmanaged<int, void> SetWorkerCount;
+        internal delegate* unmanaged[SuppressGCTransition]<nint, ulong, ulong> Reserve;
+        internal delegate* unmanaged[SuppressGCTransition]<ulong, int> Publish;
     }
 
     internal static unsafe partial class JobSystem

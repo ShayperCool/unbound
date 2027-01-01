@@ -421,6 +421,40 @@ fn a_released_handle_names_no_job() {
 }
 
 #[test]
+fn reserved_jobs_wait_for_publication_even_when_completed_directly() {
+    run(|| {
+        let dependency = schedule(noop().user(), 0);
+        let job = noop();
+        let handle = reserve(job.user(), dependency);
+        let key = Key::of(handle).unwrap();
+        flush();
+        wait(dependency);
+        start(handle);
+        let waiter = thread::spawn(move || wait(handle));
+        // Observe the waiter parked in the graph. A premature launch must fail this
+        // test even if execution has not yet reached the prepare callback.
+        loop {
+            let graph = graph();
+            let node = graph.node(key).unwrap();
+            assert_eq!(node.state, State::Reserved);
+            if node.waiters != 0 {
+                break;
+            }
+            drop(graph);
+            thread::yield_now();
+        }
+        assert_eq!(job.prepared.load(Ordering::SeqCst), 0);
+        assert!(publish(handle));
+        assert!(waiter.join().unwrap());
+        assert!(!publish(handle));
+        assert_eq!(job.executed.load(Ordering::SeqCst), 1);
+        assert_eq!(job.finished.load(Ordering::SeqCst), 1);
+        release(handle);
+        release(dependency);
+    });
+}
+
+#[test]
 fn held_jobs_stay_in_the_batch() {
     run(|| {
         let job = noop();

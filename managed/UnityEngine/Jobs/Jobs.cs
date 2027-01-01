@@ -283,6 +283,13 @@ namespace Unity.Jobs
             return data;
         }
 
+        // Engine jobs that validate their containers before preparing inputs on the caller.
+        internal static unsafe JobHandle Reserve<T>(this T jobData, int length, int batch, JobHandle dependency, Action cleanup) where T : struct, IJobParallelFor
+        {
+            var parameters = new JobsUtility.JobScheduleParameters(UnsafeUtility.AddressOf(ref jobData), GetReflectionData<T>(), dependency, ScheduleMode.Parallel);
+            return JobSystem.Schedule(ref parameters, JobSystem.Kind.ParallelFor, length, batch, reservationCleanup: cleanup);
+        }
+
         public static unsafe JobHandle Schedule<T>(this T jobData, int arrayLength, int innerloopBatchCount, JobHandle dependsOn = default) where T : struct, IJobParallelFor
         {
             var parameters = new JobsUtility.JobScheduleParameters(UnsafeUtility.AddressOf(ref jobData), GetReflectionData<T>(), dependsOn, ScheduleMode.Parallel);

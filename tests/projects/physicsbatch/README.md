@@ -49,6 +49,17 @@ The scale and invalid-argument observations are release/context measurements, no
 claims about all releases or every invalid container. Physics scene isolation is
 covered by managed controls; the fixed-scene reference uses the default scene.
 
+Unity 6000.0 restricts [scheduling and completion](https://docs.unity3d.com/6000.0/Documentation/Manual/job-system-jobs.html)
+to the main thread. [ScheduleBatchedJobs](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Unity.Jobs.JobHandle.ScheduleBatchedJobs.html)
+makes queued jobs available to workers. A separate 6000.0.71f1 Editor trial accepted
+a flush from another thread. The API does not specify an interleaving with world preparation.
+
+In Unbound, `FlushDuringBatchPreparationCannotRunOrLoseCleanup` pauses the scheduling
+thread between registration and preparation. Before the fix, a background flush drained
+the query ahead of the fence, before its cleanup was installed. The query now stays
+reserved until preparation and tracking finish. Both success and injected failure
+release the reservation's resources once.
+
 ## Running
 
 All disposable artifacts go under `$XDG_CACHE_HOME/unbound`. Every runner invocation

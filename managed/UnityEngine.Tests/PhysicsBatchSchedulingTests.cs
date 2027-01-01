@@ -1,7 +1,10 @@
 using System;
 using System.Threading;
+using Unbound.Runtime;
+using Unbound.Runtime.Jobs;
 using Unity.Collections;
 using Unity.Jobs;
+using Unity.Jobs.LowLevel.Unsafe;
 using UnityEngine.Jobs;
 using Xunit;
 
@@ -9,6 +12,83 @@ namespace UnityEngine.Tests
 {
     public partial class PhysicsCastBatchQueryTests
     {
+        struct FlushFence : IJob
+        {
+            public void Execute() { }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void FlushDuringBatchPreparationCannotRunOrLoseCleanup(bool fail)
+        {
+            var commands = Native<RaycastCommand>(1);
+            var results = Native<RaycastHit>(1);
+            int workers = JobsUtility.JobWorkerCount;
+            int main = PlayerLoopDriver.SetMainThreadToCurrent();
+            int executions = 0, releases = 0;
+            bool earlyFinish = false, cleanupInstalled = false;
+            JobHandle batch = default;
+            int Query(in RaycastCommand command, RaycastHit[] hits, bool closest, int capacity)
+            {
+                Interlocked.Increment(ref executions);
+                return 0;
+            }
+            void BeforePrepare(JobHandle handle)
+            {
+                var record = JobSystem.RecordOf(handle);
+                var cleanup = record.OnFinished;
+                cleanupInstalled = cleanup != null;
+                record.OnFinished = () =>
+                {
+                    Interlocked.Increment(ref releases);
+                    cleanup?.Invoke();
+                };
+
+                // Schedule the fence behind the query on the main thread. The one FIFO
+                // worker reaching it proves the background flush drained all earlier work.
+                var fence = new FlushFence().Schedule();
+                try
+                {
+                    var flush = new Thread(JobHandle.ScheduleBatchedJobs);
+                    flush.Start();
+                    Assert.True(flush.Join(TimeSpan.FromSeconds(20)));
+                    Assert.True(SpinWait.SpinUntil(() => JobSystem.HasRun(fence), TimeSpan.FromSeconds(20)));
+                    earlyFinish = record.Done || executions != 0 || releases != 0;
+                }
+                finally { fence.Complete(); }
+                if (fail) throw new InvalidOperationException("world preparation failed");
+            }
+            void Schedule() => batch = PhysicsBatchQueries.Casts("test", commands, results, 1, 1, default, Query, BeforePrepare);
+            try
+            {
+                JobsUtility.JobWorkerCount = 1;
+                int active = JobSystem.ActiveRecordCountForTests;
+                if (fail)
+                    Assert.Equal("world preparation failed", Assert.Throws<InvalidOperationException>(Schedule).Message);
+                else
+                {
+                    Schedule();
+                    JobHandle.ScheduleBatchedJobs();
+                    Assert.True(SpinWait.SpinUntil(() => JobSystem.HasRun(batch), TimeSpan.FromSeconds(20)));
+                    batch.Complete();
+                }
+                Assert.False(earlyFinish, $"Batch ran before preparation (cleanup installed: {cleanupInstalled})");
+                Assert.True(cleanupInstalled);
+                Assert.Equal(fail ? 0 : 1, executions);
+                Assert.Equal(1, releases);
+                Assert.Equal(active, JobSystem.ActiveRecordCountForTests);
+                commands[0] = default;
+                results[0] = default;
+            }
+            finally
+            {
+                batch.Complete();
+                JobsUtility.JobWorkerCount = workers;
+                PlayerLoopDriver.RestoreMainThreadId(main);
+            }
+        }
+
         struct BatchCommandWriter : IJob
         {
             public NativeArray<RaycastCommand> Commands;

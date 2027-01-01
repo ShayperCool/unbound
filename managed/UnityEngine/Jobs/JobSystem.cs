@@ -57,17 +57,6 @@ namespace Unbound.Runtime.Jobs
         /// range, then per job index the next batch it will take.</summary>
         public JobRanges* Ranges;
         public int Participants = 1;
-        bool m_Held;
-        /// <summary>Kept batched over flushes (an engine job preparing its native inputs).</summary>
-        public bool Held
-        {
-            get => m_Held;
-            set
-            {
-                m_Held = value;
-                JobSystem.UpdateHold(this);
-            }
-        }
         public bool Parallel;
         public bool Transform;
         public bool TransformReadOnly;
@@ -674,7 +663,6 @@ namespace Unbound.Runtime.Jobs
             record.BufferRangePatchData = IntPtr.Zero;
             record.Ranges = null;
             record.Participants = 1;
-            record.Held = false;
             record.Parallel = false;
             record.Transform = false;
             record.TransformReadOnly = false;
@@ -890,15 +878,24 @@ namespace Unbound.Runtime.Jobs
             }
         }
 
-        /// <summary>Hands a checked and prepared job to the native batch and returns its handle.</summary>
-        static JobHandle Register(JobRecord record)
+        /// <summary>Jobs needing caller-side setup enter the graph with cleanup installed, but
+        /// cannot run until Publish, including when another thread flushes or waits.</summary>
+        static JobHandle Register(JobRecord record, Action reservationCleanup)
         {
             ulong dependency = record.Dependencies.Count != 0 ? record.Dependencies[0].Id : 0;
-            record.Id = Api->Schedule(GCHandle.ToIntPtr(record.Self), dependency);
+            var user = GCHandle.ToIntPtr(record.Self);
+            record.OnFinished = reservationCleanup;
+            record.Id = reservationCleanup == null ? Api->Schedule(user, dependency) : Api->Reserve(user, dependency);
             var handle = record.Handle;
             if (record.Transform) Interlocked.Increment(ref s_PendingTransformJobs);
             lock (s_RecordsLock) SetRecordLocked(record.Id, record);
             return handle;
+        }
+
+        internal static void Publish(JobHandle handle)
+        {
+            if (Api->Publish(handle.jobGroup) == 0)
+                throw new InvalidOperationException("Unbound: cannot publish a job without an active reservation");
         }
 
         // ------------------------------------------------------------------ scheduling
@@ -925,7 +922,7 @@ namespace Unbound.Runtime.Jobs
         /// <summary>The containers a Schedule checks, reused by the thread's next Schedule.</summary>
         [ThreadStatic] static List<(JobLayout.Container Container, int Offset, AtomicSafetyHandle Handle, Safety.Node Node)> t_ScheduleHandles;
 
-        internal static JobHandle Schedule(ref JobsUtility.JobScheduleParameters parameters, Kind kind, int arrayLength, int innerloopBatchCount, IntPtr transforms = default, void* deferredList = null, AtomicSafetyHandle deferredListSafety = default, void* additionalData = null)
+        internal static JobHandle Schedule(ref JobsUtility.JobScheduleParameters parameters, Kind kind, int arrayLength, int innerloopBatchCount, IntPtr transforms = default, void* deferredList = null, AtomicSafetyHandle deferredListSafety = default, void* additionalData = null, Action reservationCleanup = null)
         {
             var reflection = Reflection(parameters.ReflectionData);
             if (reflection.Invoke == null)
@@ -1099,7 +1096,7 @@ namespace Unbound.Runtime.Jobs
                     if (additionalData != null) record.AdditionalData = (IntPtr)additionalData;
 
                     participants = record.Participants;
-                    jobHandle = Register(record);
+                    jobHandle = Register(record, reservationCleanup);
                     registered = true;
                 }
                 catch
@@ -1284,7 +1281,7 @@ namespace Unbound.Runtime.Jobs
                             record.InBeforeStart = false;
                             (stale ??= new List<JobRecord>()).Add(record);
                         }
-                        else if (!record.Held)
+                        else
                         {
                             s_BeforeStart.RemoveAt(i);
                             record.InBeforeStart = false;
@@ -1319,10 +1316,10 @@ namespace Unbound.Runtime.Jobs
             finally { UpdateHold(record); }
         }
 
-        /// <summary>Holds the native job in the batch while it is held or its BeforeStart work is due.</summary>
-        internal static void UpdateHold(JobRecord record)
+        /// <summary>Holds the native job in the batch while its BeforeStart work is due.</summary>
+        static void UpdateHold(JobRecord record)
         {
-            if (record.Id != 0) Api->SetHeld(record.Id, record.Held || Volatile.Read(ref record.BeforeStart) != null ? 1 : 0);
+            if (record.Id != 0) Api->SetHeld(record.Id, Volatile.Read(ref record.BeforeStart) != null ? 1 : 0);
         }
 
         /// <summary>Work the main thread does right before the scheduled job starts: when it is flushed

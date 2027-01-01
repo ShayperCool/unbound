@@ -212,6 +212,8 @@ pub struct Callbacks {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
+    /// Registered for dependencies, but even an explicit wait must not run it yet.
+    Reserved,
     /// Scheduled, waiting for a flush.
     Batched,
     /// Flushed, waiting for its dependencies.
@@ -336,7 +338,7 @@ struct Node {
     run: Arc<Run>,
     combination: bool,
     state: State,
-    /// Kept in the batch by a flush (engine jobs preparing their inputs).
+    /// Kept in the batch by a flush (jobs with main-thread work due before launch).
     held: bool,
     /// Dependencies not done.
     pending: u32,
@@ -604,6 +606,35 @@ pub fn schedule(user: usize, dependency: u64) -> u64 {
     let key = graph.insert(user, false, State::Batched, &[dependency]);
     graph.batch.push(key);
     key.handle()
+}
+
+/// Register dependency edges without making the job runnable. Unlike a batch hold,
+/// this also excludes explicit starts and waiters while the caller prepares its inputs.
+pub fn reserve(user: usize, dependency: u64) -> u64 {
+    graph()
+        .insert(user, false, State::Reserved, &[dependency])
+        .handle()
+}
+
+/// Publish the caller's completed setup under the same lock as flush and wait.
+pub fn publish(handle: u64) -> bool {
+    let Some(key) = Key::of(handle) else {
+        return false;
+    };
+    let mut graph = graph();
+    let Some(node) = graph.node_mut(key) else {
+        return false;
+    };
+    if node.state != State::Reserved {
+        return false;
+    }
+    node.state = State::Batched;
+    let wake = node.waiters != 0;
+    graph.batch.push(key);
+    if wake {
+        CHANGED.notify_all();
+    }
+    true
 }
 
 /// A job done when `dependencies` are (`JobHandle.CombineDependencies`), with nothing to run.

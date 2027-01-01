@@ -5,7 +5,7 @@
 use crate::Callbacks;
 
 /// The version of [`JobsApi`]; the managed side refuses a table of another version.
-pub const JOBS_API_VERSION: u32 = 1;
+pub const JOBS_API_VERSION: u32 = 2;
 
 #[repr(C)]
 pub struct JobsApi {
@@ -32,6 +32,9 @@ pub struct JobsApi {
     pub max_workers: extern "C" fn() -> i32,
     pub worker_count: extern "C" fn() -> i32,
     pub set_worker_count: extern "C" fn(i32),
+    /// Register a job that cannot run before publish, even on a waiting thread.
+    pub reserve: extern "C" fn(usize, u64) -> u64,
+    pub publish: extern "C" fn(u64) -> i32,
 }
 
 static API: JobsApi = JobsApi {
@@ -49,6 +52,8 @@ static API: JobsApi = JobsApi {
     max_workers,
     worker_count,
     set_worker_count,
+    reserve,
+    publish,
 };
 
 /// The table.
@@ -126,4 +131,12 @@ extern "C" fn wait(handle: u64) -> i32 {
 
 extern "C" fn release(handle: u64) {
     crate::release(handle);
+}
+
+extern "C" fn reserve(user: usize, dependency: u64) -> u64 {
+    crate::reserve(user, dependency)
+}
+
+extern "C" fn publish(handle: u64) -> i32 {
+    crate::publish(handle).into()
 }
