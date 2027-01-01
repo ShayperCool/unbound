@@ -617,11 +617,14 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The time on a clip's own curves for a normalized time of a state (already
-        /// read through <see cref="StateClipNormalized"/>).</summary>
-        internal static float ClipTime(AnimationClip clip, double normalized, bool loop)
+        /// read through <see cref="StateClipNormalized"/>). When <paramref name="reverse"/> is
+        /// true (negative state m_Speed), the normalized fraction is mirrored (1 - t), matching
+        /// Unity 6000.0.71f1.</summary>
+        internal static float ClipTime(AnimationClip clip, double normalized, bool loop, bool reverse = false)
         {
             float length = clip.length;
             double t = loop ? normalized - Math.Floor(normalized) : Math.Clamp(normalized, 0.0, 1.0);
+            if (reverse) t = 1.0 - t;
             return clip.StartTime + (float)(t * length);
         }
 

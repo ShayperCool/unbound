@@ -1002,7 +1002,10 @@ namespace UnityEngine
             // tests/projects/humanoid detail records).
             float weight = 1f;
             if (source.Transition != null && source.Next != null && !player.WholeBesideEmpty(layer, run, next ? source.Current : source.Next))
-                weight = next ? source.Transition.Progress : 1f - source.Transition.Progress;
+            {
+                float p = Math.Clamp(source.Transition.Progress, 0f, 1f);
+                weight = next ? p : 1f - p;
+            }
             player.ClipWeights(player.MotionOf(layer.Def, run.Def), weight, into);
         }
 

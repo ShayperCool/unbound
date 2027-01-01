@@ -1105,10 +1105,12 @@ namespace UnityEngine.Tests
             revAnim.cullingMode = AnimatorCullingMode.AlwaysAnimate;
             revAnim.runtimeAnimatorController = revCtrl;
 
-            revAnim.Play("Rev", 0, 0.95f);
+            // Unity 6000.0.71f1: negative static m_Speed advances normalizedTime positively (0.05 -> 0.95)
+            // while reversing clip sampling (1 - nt: 0.95 -> 0.05) and firing events in reverse order.
+            revAnim.Play("Rev", 0, 0.05f);
             revAnim.Update(0f);
             float posStart = revBone.transform.localPosition.x;
-            for (int f = 0; f < 54; f++) revAnim.Update(1f / 60f); // 0.95 -> 0.05 backwards
+            for (int f = 0; f < 54; f++) revAnim.Update(1f / 60f); // nt 0.05 -> 0.95 => clip 0.95 -> 0.05 backwards
             float posEnd = revBone.transform.localPosition.x;
 
             Assert.True(posStart > 9f && posEnd < 1f, $"Expected reverse curve 9.5 -> 0.5, got {posStart} -> {posEnd}");

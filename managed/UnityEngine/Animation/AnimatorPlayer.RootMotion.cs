@@ -241,8 +241,10 @@ namespace Unbound.Runtime
                 if (weight <= 0f || (!m_MayHold && layerIndex > 0 && layer.Evaluated <= 0f)) continue;
                 var bound = Bindings.Bind(clip);
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
-                var (d, q) = MotionDelta(bound, clip, ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length) + offset,
-                    ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset, pos, rot, euler);
+                double from = ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length) + offset;
+                double to = ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset;
+                if (run.Def.Speed < 0f) { from = 1.0 - from; to = 1.0 - to; }
+                var (d, q) = MotionDelta(bound, clip, from, to, pos, rot, euler);
                 AddRootStep(layerIndex, d, q, weight);
             }
             int layerCount = baseLayerOnly ? 1 : Layers.Length;
@@ -310,7 +312,7 @@ namespace Unbound.Runtime
             int synced = layer.Def.SyncedLayerIndex;
             var source = synced >= 0 && synced < Layers.Length ? Layers[synced] : layer;
             bool transitioning = source.Next != null && source.Transition != null;
-            float p = transitioning ? source.Transition.Progress : 0f;
+            float p = transitioning ? Math.Clamp(source.Transition.Progress, 0f, 1f) : 0f;
             float hold = 0f;
             if (Holds(layer, source.Current)) hold += 1f - p;
             if (transitioning && Holds(layer, source.Next)) hold += p;
@@ -533,8 +535,10 @@ namespace Unbound.Runtime
             {
                 if (layerIndex != 0 || contribution != run || weight <= 0f) continue;
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
-                var (d, q) = MotionDelta(Bindings.Bind(clip), clip, ClipSampling.StateClipNormalized(from, clip.length) + offset,
-                    ClipSampling.StateClipNormalized(match.Finish || match.PredictCurrentPose ? to : match.End, clip.length) + offset, pos, rot, euler);
+                double mFrom = ClipSampling.StateClipNormalized(from, clip.length) + offset;
+                double mTo = ClipSampling.StateClipNormalized(match.Finish || match.PredictCurrentPose ? to : match.End, clip.length) + offset;
+                if (run.Def.Speed < 0f) { mFrom = 1.0 - mFrom; mTo = 1.0 - mTo; }
+                var (d, q) = MotionDelta(Bindings.Bind(clip), clip, mFrom, mTo, pos, rot, euler);
                 toEnd += d * weight;
                 turnToEnd *= QuaternionMath.Slerp(Quaternion.identity, q, Mathf.Clamp01(weight));
             }
@@ -618,7 +622,7 @@ namespace Unbound.Runtime
                 {
                     Time = (float)ClipSampling.StateClipNormalized(end, clip.length),
                     PreviousTime = (float)ClipSampling.StateClipNormalized(run.Normalized, clip.length),
-                    Speed = SpeedOf(run.Def),
+                    Speed = HumanSpeed(run.Def),
                     CycleOffset = run.Def.CycleOffset + (float)MirrorShift(run.Def, clip),
                 };
                 var x = human.MatchPart(clip, clip.HumanClipMotion, input, (int)target);
@@ -692,10 +696,10 @@ namespace Unbound.Runtime
                 var (_, layerIndex, contribution, clip, weight, _) = m_Contributions[i];
                 if (layerIndex != 0 || contribution != run || weight <= 0f) continue;
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
-                var (d, dq) = MotionDelta(Bindings.Bind(clip), clip,
-                    ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset,
-                    ClipSampling.StateClipNormalized(targetNormalizedTime, clip.length) + offset,
-                    pos, rot, euler);
+                double mFrom = ClipSampling.StateClipNormalized(run.Normalized, clip.length) + offset;
+                double mTo = ClipSampling.StateClipNormalized(targetNormalizedTime, clip.length) + offset;
+                if (run.Def.Speed < 0f) { mFrom = 1.0 - mFrom; mTo = 1.0 - mTo; }
+                var (d, dq) = MotionDelta(Bindings.Bind(clip), clip, mFrom, mTo, pos, rot, euler);
                 toEnd += d * weight;
                 turnToEnd *= QuaternionMath.Slerp(Quaternion.identity, dq, Mathf.Clamp01(weight));
             }
@@ -830,7 +834,7 @@ namespace Unbound.Runtime
             bool next = LeavesHumanBelow(layer, source.Next);
             if (current == next) return current ? 0f : 1f;
             // The other state's weight, as the transition gives it to its clips.
-            float p = source.Transition.Progress;
+            float p = Math.Clamp(source.Transition.Progress, 0f, 1f);
             return current ? p : 1f - p;
         }
 
@@ -918,7 +922,9 @@ namespace Unbound.Runtime
                 : 0.0;
             double prevNorm = ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length);
             double curNorm = ClipSampling.StateClipNormalized(run.Normalized, clip.length);
-            var (d, q) = MotionDelta(bound, clip, prevNorm + offset, curNorm + offset, pos, rot);
+            double mFrom = prevNorm + offset, mTo = curNorm + offset;
+            if (run.Def.Speed < 0f) { mFrom = 1.0 - mFrom; mTo = 1.0 - mTo; }
+            var (d, q) = MotionDelta(bound, clip, mFrom, mTo, pos, rot);
             if (MathF.Abs(q.x) > 1e-5f || MathF.Abs(q.z) > 1e-5f)
                 Stubs.Ignored("AnimatorControllerPlayable cross-fade with non-yaw generic root rotation",
                     "blends the clip's 3D rotation delta (only yaw rotation is measured)");

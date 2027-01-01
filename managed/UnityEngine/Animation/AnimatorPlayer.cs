@@ -754,7 +754,7 @@ namespace Unbound.Runtime
         {
             run.Previous = run.Normalized;
             float length = StateLength(layer, run);
-            run.MotionPrevious = run.Def.TimeParameter < 0 && length > 0f ? run.Normalized - dt * SpeedOf(run.Def) / length : run.Normalized;
+            run.MotionPrevious = run.Def.TimeParameter < 0 && length > 0f ? run.Normalized - dt * NormalizedSpeed(run.Def) / length : run.Normalized;
         }
 
         void Advance(LayerRun layer, StateRun run, float dt)
@@ -768,10 +768,23 @@ namespace Unbound.Runtime
                 return;
             }
             float length = StateLength(layer, run);
-            run.Normalized = (float)(run.Normalized + dt * SpeedOf(def) / length);
+            run.Normalized = (float)(run.Normalized + dt * NormalizedSpeed(def) / length);
         }
 
         float SpeedOf(StateDef def) => def.Speed * (def.SpeedParameter >= 0 ? Floats[def.SpeedParameter] : 1f);
+
+        /// <summary>Rate at which a state's normalizedTime advances (measured on Unity 6000.0.71f1):
+        /// negative static m_Speed advances normalizedTime positively and reverses clip sampling
+        /// (1 - normalizedTime), whereas a negative speedParameter multiplier decreases normalizedTime.</summary>
+        float NormalizedSpeed(StateDef def) => Math.Abs(def.Speed) * (def.SpeedParameter >= 0 ? Floats[def.SpeedParameter] : 1f);
+
+        /// <summary>Speed passed to HumanRootMotion: carries |SpeedOf| magnitude and m_Speed's sign
+        /// so HumanRootMotion.ClipTime reverses only for negative m_Speed (not negative speedParameter).</summary>
+        float HumanSpeed(StateDef def)
+        {
+            float mag = Math.Abs(SpeedOf(def));
+            return def.Speed < 0f ? -mag : mag;
+        }
 
         /// <summary>Applies a Play or CrossFade request; returns the state it enters (null when the
         /// requested state already plays and continues).</summary>
@@ -965,7 +978,8 @@ namespace Unbound.Runtime
 
         /// <summary>The time (seconds) an update ran past the exit time a transition left at: the
         /// transition starts there, its destination and progress already that far (Unity's
-        /// sub-frame start; transitions on conditions alone start at the update's end).</summary>
+        /// sub-frame start; transitions on conditions alone start at the update's end). Signed
+        /// negative when leaving a state whose normalizedTime ran backwards (measured on Unity 6000.0.71f1).</summary>
         double ExitOvershoot(LayerRun layer, StateRun run, TransitionDef t)
         {
             if (!t.HasExitTime || run.Def.TimeParameter >= 0) return 0.0;
@@ -973,15 +987,27 @@ namespace Unbound.Runtime
             if (double.IsNaN(crossing)) return 0.0;
             float speed = Math.Abs(SpeedOf(run.Def));
             if (speed <= 1e-6f) return 0.0;
-            return Math.Max(0.0, (run.Normalized - crossing) * StateLength(layer, run) / speed);
+            return (run.Normalized - crossing) * StateLength(layer, run) / speed;
         }
 
         /// <summary>The normalized time of the exit time crossed this update, NaN when none is (see
-        /// <see cref="ExitTimeReached"/>).</summary>
+        /// <see cref="ExitTimeReached"/>). Decreasing normalizedTime (negative speedParameter)
+        /// matches Unity 6000.0.71f1: one-shot above 1; at 0 crosses every integer (ceil(to));
+        /// in (0, 1] crosses trunc(to) + exitTime when in [to, from).</summary>
         static double ExitCrossing(StateRun run, float exitTime)
         {
             double from = run.Previous, to = run.Normalized;
-            if (to < from) return double.NaN;
+            if (!double.IsFinite(from) || !double.IsFinite(to) || to == from) return double.NaN;
+            if (exitTime < 0f) exitTime = 0f;
+            if (to < from)
+            {
+                double backward = exitTime > 1f
+                    ? exitTime
+                    : exitTime == 0f
+                        ? Math.Ceiling(to)
+                        : Math.Truncate(to) + exitTime;
+                return to <= backward && backward < from ? backward : double.NaN;
+            }
             double crossing = exitTime > 1f ? exitTime : Math.Max(0.0, Math.Floor(from - exitTime) + 1.0) + exitTime;
             return from < crossing && crossing <= to ? crossing : double.NaN;
         }
@@ -1033,20 +1059,22 @@ namespace Unbound.Runtime
             if (dest == null) return;
             float duration = t.HasFixedDuration ? t.Duration : t.Duration * StateDuration(layer, from);
             var next = RentStateRun(dest, t.Offset);
-            if (overshoot > 0.0)
+            if (overshoot != 0.0)
             {
-                // The destination plays the rest of the update already.
+                // The destination plays the rest of the update already (or starts behind its offset
+                // by the negative overshoot when leaving a state whose normalizedTime decreased).
                 float length = StateLength(layer, next);
-                if (next.Def.TimeParameter < 0 && length > 0f) next.Normalized += overshoot * SpeedOf(next.Def) / length;
+                if (next.Def.TimeParameter < 0 && length > 0f) next.Normalized += overshoot * NormalizedSpeed(next.Def) / length;
             }
-            // Its events still start at the offset; its root motion covers the whole update.
-            double eventsFrom = next.Previous;
+            // Its events still start at the offset (or at its negative entry time when overshoot < 0);
+            // its root motion covers the whole update.
+            double eventsFrom = overshoot < 0.0 ? next.Normalized : next.Previous;
             Enter(layer, next, dt);
             next.Previous = eventsFrom;
             if (duration <= 0f || overshoot >= duration)
             {
                 float fromLength = StateLength(layer, from);
-                double end = from.Normalized - (fromLength > 0f && from.Def.TimeParameter < 0 ? overshoot * SpeedOf(from.Def) / fromLength : 0.0);
+                double end = from.Normalized - (fromLength > 0f && from.Def.TimeParameter < 0 ? overshoot * Math.Abs(SpeedOf(from.Def)) / fromLength : 0.0);
                 m_Left.Add((layer, from, end));
                 ExitRun(layer, from);
                 RetireStateRun(from);
@@ -1660,7 +1688,7 @@ namespace Unbound.Runtime
             Time = (float)ClipSampling.StateClipNormalized(run.Normalized, clip.length),
             // A state entered in this update steps the whole update (see Enter).
             PreviousTime = (float)ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length),
-            Speed = SpeedOf(run.Def),
+            Speed = HumanSpeed(run.Def),
             CycleOffset = run.Def.CycleOffset + (float)MirrorShift(run.Def, clip),
         };
 
@@ -1682,7 +1710,7 @@ namespace Unbound.Runtime
                 var source = layer.Def.SyncedLayerIndex >= 0 && layer.Def.SyncedLayerIndex < count ? Layers[layer.Def.SyncedLayerIndex] : layer;
                 if (source.Current == null) continue;
                 bool transitioning = source.Next != null && source.Transition != null;
-                float p = transitioning ? source.Transition.Progress : 0f;
+                float p = transitioning ? Math.Clamp(source.Transition.Progress, 0f, 1f) : 0f;
                 var completed = !transitioning && i == 0 ? source.Completed : null;
                 if (transitioning && AloneBesideEmpty(layer, i, source.Next, source.Current))
                     CollectCulledState(layer, i, source.Next, 1f);
@@ -1799,7 +1827,7 @@ namespace Unbound.Runtime
                 if (source.Current != null)
                 {
                     bool transitioning = source.Next != null && source.Transition != null;
-                    float p = transitioning ? source.Transition.Progress : 0f;
+                    float p = transitioning ? Math.Clamp(source.Transition.Progress, 0f, 1f) : 0f;
                     var completed = !transitioning && i == 0 ? source.Completed : null;
                     if (transitioning && AloneBesideEmpty(layer, i, source.Next, source.Current))
                         SampleAtFullWeight(layer, i, source.Next, 1f, pose, mask, objectMask);
@@ -2237,7 +2265,7 @@ namespace Unbound.Runtime
                         m_HumanClipShares.Add(weight / m_SamplingStateWeight);
                         goals.BeginClip(sample.Body, clip);
                     }
-                    ClipSampling.Sample(bound, ClipSampling.ClipTime(clip, time, clip.isLooping), weight, pose, mask, objectMask,
+                    ClipSampling.Sample(bound, ClipSampling.ClipTime(clip, time, clip.isLooping, run.Def.Speed < 0f), weight, pose, mask, objectMask,
                         layer.Def.Additive ? Bindings.AdditiveReference(bound) : null, loopPose: true, goals);
                     if (goals != null)
                     {
@@ -2456,7 +2484,9 @@ namespace Unbound.Runtime
                     var (layer, run, end) = left[i];
                     if (!(MotionOf(layer.Def, run.Def) is AnimationClip leftClip) || leftClip.m_Events.Count == 0) continue;
                     double leftOffset = leftClip.isLooping ? run.Def.CycleOffset + leftClip.m_CycleOffset + MirrorShift(run.Def, leftClip) : 0.0;
-                    FireClipEvents(leftClip, StateInfo(layer, run), 1f, Single(run.Previous + leftOffset), Single(end + leftOffset),
+                    double leftFrom = run.Previous + leftOffset, leftTo = end + leftOffset;
+                    if (run.Def.Speed < 0f) { leftFrom = 1.0 - leftFrom; leftTo = 1.0 - leftTo; }
+                    FireClipEvents(leftClip, StateInfo(layer, run), 1f, Single(leftFrom), Single(leftTo),
                         run.Fresh && !run.EventsStarted);
                 }
                 contributions.AddRange(m_Contributions);
@@ -2466,7 +2496,9 @@ namespace Unbound.Runtime
                     var clip = played.Asset;
                     if (clip.m_Events.Count == 0 || weight <= 0f) continue;
                     double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset + MirrorShift(run.Def, played) : 0.0;
-                    FireClipEvents(clip, StateInfo(layer, run), weight, Single(run.Previous + offset), Single(run.Normalized + offset),
+                    double from = run.Previous + offset, to = run.Normalized + offset;
+                    if (run.Def.Speed < 0f) { from = 1.0 - from; to = 1.0 - to; }
+                    FireClipEvents(clip, StateInfo(layer, run), weight, Single(from), Single(to),
                         run.Fresh && !run.EventsStarted);
                 }
             }
