@@ -33,9 +33,8 @@ namespace UnityEngine
         /// <summary>Its GameObject is active in the hierarchy (the engine enabled it).</summary>
         internal bool m_Active;
         internal bool m_Registered;
-        /// <summary>The physics scene it was last registered in, and its GameObject's scene then.</summary>
+        /// <summary>The physics scene it was last registered in.</summary>
         internal PhysicsWorld.Space m_Space;
-        internal int m_SceneHandle;
         internal bool m_ShapeDirty;
         internal bool m_GeometryDirty;
         internal bool m_StaticActorDirty;

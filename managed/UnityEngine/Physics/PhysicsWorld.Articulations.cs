@@ -454,10 +454,7 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             if (s_Stepping) return;
             if (body.m_Space == null) return;
-            if (s_Locals.Count > 0 && (s_MigrationPending ||
-                !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space) ||
-                body.m_Space.StructureDirty || body.m_Space.ArticulationsDirty))
-                Migrate();
+            MigrateIfNeeded();
             var space = body.m_Space;
             if (space == null) return;
             if (body.m_Link == 0 || space.StructureDirty || space.ArticulationsDirty)

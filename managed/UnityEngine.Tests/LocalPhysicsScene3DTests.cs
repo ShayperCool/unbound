@@ -13,7 +13,11 @@ namespace UnityEngine.Tests
     /// are found only by its queries. These isolation guarantees are documented.
     /// Keeping the default physics scene's behavior unchanged is inferred from that isolation.
     /// That MoveGameObjectToScene takes a body into the new scene's physics scene is also inferred
-    /// from it (SceneManager.MoveGameObjectToScene documents only the move), not measured.
+    /// from it. MoveGameObjectToScene documents a root move to a loaded scene. The
+    /// localphysics reference measures 3D velocity retention, not first-query timing.
+    /// https://docs.unity3d.com/6000.0/Documentation/Manual/physics-multi-scene.html
+    /// https://docs.unity3d.com/6000.0/Documentation/ScriptReference/SceneManagement.LocalPhysicsMode.html
+    /// https://docs.unity3d.com/6000.0/Documentation/ScriptReference/SceneManagement.SceneManager.MoveGameObjectToScene.html
     /// Local identities, unload timing and invalid-scene queries are not asserted.
     /// </summary>
     public class LocalPhysicsScene3DTests : IDisposable

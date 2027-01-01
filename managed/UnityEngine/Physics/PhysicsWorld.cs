@@ -228,6 +228,9 @@ namespace Unbound.Runtime
             var space = new Space(sceneHandle, s_NextLocalIndex++, 1);
             s_Locals.Add(space);
             s_ByScene[sceneHandle] = space;
+            // Components may have registered in the default space before the local
+            // world existed. Their GameObject scene handles have not changed.
+            s_MigrationPending = true;
         }
 
         /// <summary>The scene that owns a local physics scene is unloaded: the physics scene goes with
@@ -239,7 +242,7 @@ namespace Unbound.Runtime
         {
             CompleteQueryJobs();
             if (!s_ByScene.TryGetValue(sceneHandle, out var space)) return;
-            if (!s_Stepping) Migrate();
+            MigrateIfNeeded();
             using (Enter(space))
             {
                 foreach (var rb in s_Rigidbodies.ToArray()) Remove(rb);
@@ -277,10 +280,27 @@ namespace Unbound.Runtime
             s_Released[sceneHandle] = space;
         }
 
-        internal static bool s_MigrationPending;
+        static bool s_MigrationPending;
         static bool s_Migrating;
 
-        internal static void MarkSceneMembershipDirty() => s_MigrationPending = true;
+        internal static void MarkSceneMembershipDirty(GameObject go)
+        {
+            if (s_MigrationPending || s_Locals.Count == 0) return;
+            var destination = SpaceOf(go);
+            foreach (var component in go.m_Components)
+            {
+                var current = component switch
+                {
+                    Rigidbody { m_Registered: true } rb => rb.m_Space,
+                    Collider { m_Registered: true } c => c.m_Space,
+                    ArticulationBody body => body.m_Space,
+                    _ => null
+                };
+                if (current == null || ReferenceEquals(current, destination)) continue;
+                s_MigrationPending = true;
+                return;
+            }
+        }
 
         /// <summary>GameObjects moved to another scene (SceneManager.MoveGameObjectToScene, a scene
         /// merge, DontDestroyOnLoad or a new parent) take their bodies and colliders to that scene's
@@ -288,19 +308,23 @@ namespace Unbound.Runtime
         internal static void SceneMembershipChanged()
         {
             CompleteQueryJobs();
-            if (s_Locals.Count > 0 && !s_Stepping && !s_Migrating) Migrate();
+            MigrateIfNeeded();
         }
 
-        static void Migrate()
+        static readonly List<Rigidbody> s_MovingBodies = new();
+        static readonly List<ArticulationBody> s_MovingArticulations = new();
+        static readonly List<Collider> s_MovingColliders = new();
+
+        static void MigrateIfNeeded()
         {
-            s_MigrationScans++;
+            // A move inside a callback remains pending until the next safe access.
+            if (!s_MigrationPending || s_Stepping || s_Migrating) return;
             s_MigrationPending = false;
-            List<Rigidbody> bodies = null;
-            List<ArticulationBody> articulations = null;
-            List<Collider> colliders = null;
+            if (s_Locals.Count == 0) return;
+            s_MigrationScans++;
             Collect(s_Default);
             for (int i = 0; i < s_Locals.Count; i++) Collect(s_Locals[i]);
-            if (bodies == null && colliders == null && articulations == null) return;
+            if (s_MovingBodies.Count == 0 && s_MovingColliders.Count == 0 && s_MovingArticulations.Count == 0) return;
             // Leave the old physics scene (a body takes its shapes along), then join the new one
             // as an activation does: at the current transform, keeping the body's linear and
             // angular velocity (measured: tests/projects/localphysics `p3.into.*`,
@@ -309,40 +333,29 @@ namespace Unbound.Runtime
             s_Migrating = true;
             try
             {
-                if (bodies != null) foreach (var rb in bodies) Remove(rb);
-                if (colliders != null) foreach (var c in colliders) Remove(c);
-                if (articulations != null)
-                {
-                    foreach (var body in articulations) Remove(body, matchChildren: false);
-                    foreach (var body in articulations) Add(body);
-                }
-                if (bodies != null) foreach (var rb in bodies) Add(rb);
-                if (colliders != null) foreach (var c in colliders) Add(c);
+                foreach (var rb in s_MovingBodies) Remove(rb);
+                foreach (var c in s_MovingColliders) Remove(c);
+                foreach (var body in s_MovingArticulations) Remove(body, matchChildren: false);
+                foreach (var body in s_MovingArticulations) Add(body);
+                foreach (var rb in s_MovingBodies) Add(rb);
+                foreach (var c in s_MovingColliders) Add(c);
             }
             finally
             {
+                s_MovingBodies.Clear();
+                s_MovingArticulations.Clear();
+                s_MovingColliders.Clear();
                 s_Migrating = false;
             }
 
-            void Collect(Space space)
+            static void Collect(Space space)
             {
                 foreach (var rb in space.Rigidbodies)
-                {
-                    int scene = rb.m_GameObject.m_Scene.Value;
-                    if (scene == rb.m_SceneHandle) continue;
-                    if (ReferenceEquals(SpaceOf(rb.m_GameObject), space)) rb.m_SceneHandle = scene;
-                    else (bodies ??= new List<Rigidbody>()).Add(rb);
-                }
+                    if (!ReferenceEquals(SpaceOf(rb.m_GameObject), space)) s_MovingBodies.Add(rb);
                 foreach (var body in space.Articulations)
-                    if (!ReferenceEquals(SpaceOf(body.m_GameObject), space))
-                        (articulations ??= new List<ArticulationBody>()).Add(body);
+                    if (!ReferenceEquals(SpaceOf(body.m_GameObject), space)) s_MovingArticulations.Add(body);
                 foreach (var c in space.Colliders)
-                {
-                    int scene = c.m_GameObject.m_Scene.Value;
-                    if (scene == c.m_SceneHandle) continue;
-                    if (ReferenceEquals(SpaceOf(c.m_GameObject), space)) c.m_SceneHandle = scene;
-                    else (colliders ??= new List<Collider>()).Add(c);
-                }
+                    if (!ReferenceEquals(SpaceOf(c.m_GameObject), space)) s_MovingColliders.Add(c);
             }
         }
 
@@ -502,6 +515,7 @@ namespace Unbound.Runtime
             s_Locals.Clear();
             s_Orphaned.Clear();
             s_ByScene.Clear();
+            s_MigrationPending = false;
             s_Released.Clear();
             foreach (var world in s_PendingDestroy) B3.ua3_world_destroy(world);
             s_PendingDestroy.Clear();
@@ -640,7 +654,6 @@ namespace Unbound.Runtime
             if (rb.m_Registered) return;
             rb.m_Registered = true;
             rb.m_Space = s_Space;
-            rb.m_SceneHandle = rb.m_GameObject.m_Scene.Value;
             // Activation/import/cloning enters with the serialized type already set. Adding a
             // component then setting isKinematic transitions after its shapes, as before.
             if (rb.m_IsKinematic) s_InitiallyKinematic.Add(rb);
@@ -705,7 +718,6 @@ namespace Unbound.Runtime
             if (c.m_Registered) return false;
             c.m_Registered = true;
             c.m_Space = s_Space;
-            c.m_SceneHandle = c.m_GameObject.m_Scene.Value;
             c.m_ShapeDirty = true;
             var t = c.m_GameObject.m_Transform;
             c.m_UseAddedPose = true;
@@ -853,7 +865,7 @@ namespace Unbound.Runtime
         {
             CompleteQueryJobs();
             if (s_Stepping) return;
-            if (s_Locals.Count > 0 && !s_Migrating) Migrate();
+            MigrateIfNeeded();
             FlushSpace(s_Default);
             for (int i = 0; i < s_Locals.Count; i++) FlushSpace(s_Locals[i]);
         }
@@ -1688,7 +1700,7 @@ namespace Unbound.Runtime
                 Debug.LogError("Physics.Simulate cannot be called during a simulation step or its callbacks.");
                 return;
             }
-            if (s_Locals.Count > 0) Migrate();
+            MigrateIfNeeded();
             try
             {
                 using (Enter(space)) SimulateCurrent(deltaTime);

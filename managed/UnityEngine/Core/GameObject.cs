@@ -49,7 +49,18 @@ namespace UnityEngine
         /// <summary>The serialized StaticEditorFlags (m_StaticEditorFlags): ContributeGI (1)
         /// places a renderer in the realtime GI precompute.</summary>
         internal uint m_StaticEditorFlags;
-        internal SceneHandle m_Scene;
+        // Scene moves, reparenting and direct ownership changes during load/restore
+        // all pass here. Newly activated components register in their space directly.
+        internal SceneHandle m_Scene
+        {
+            get;
+            set
+            {
+                if (field == value) return;
+                field = value;
+                if (m_Components.Count != 0) PhysicsWorld.MarkSceneMembershipDirty(this);
+            }
+        }
         byte m_GoFlags = GoFlagHasTagIndex | GoFlagIsActive;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
