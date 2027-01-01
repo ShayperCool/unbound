@@ -280,9 +280,12 @@ namespace UnityEngine.Tests
                     Resources.LoadAsync<Material>("warm").completed += _ => callbacks++;
                 Time.s_FrameCount++;
                 SceneManagement.SceneManagerInternal.PreparePending();
-                Assert.False(AssetPreparation.Busy);
                 for (int i = 0; i < 256 && callbacks != 256; i++)
+                {
+                    SceneManagement.SceneManagerInternal.PreparePending();
                     SceneManagement.SceneManagerInternal.ProcessPending();
+                }
+                Assert.False(AssetPreparation.Busy);
                 Assert.Equal(256, callbacks);
                 Assert.Equal(1, s_FindCalls);
                 Assert.Single(s_LoadKeys);

@@ -235,7 +235,9 @@ namespace UnityEngine.Tests
             low.completed += _ => order.Add("low");
             high.completed += _ => order.Add("high");
             m_Resume.Set();
-            Pump(first);
+            Assert.True(SpinWait.SpinUntil(() => first.RequireState().Preparation.Poll(), 10000));
+            Time.s_FrameCount++;
+            SceneManagerInternal.PreparePending();
             high.priority = int.MaxValue;
             low.priority = int.MinValue;
             Pump(low);
@@ -349,6 +351,30 @@ namespace UnityEngine.Tests
             Assert.EndsWith("#42", reads[0].Item1);
             Assert.EndsWith("#43", reads[1].Item1);
             Assert.All(reads, read => Assert.NotEqual(m_Main, read.Item2));
+        }
+
+        [Fact]
+        public void WarmFirstBatchCannotLoseItsSlotToALaterColdRequest()
+        {
+            for (int i = 43; i < 106; i++) m_Bundle.m_Container.Add(($"assets/{i}.mat", 0, 0, i));
+            Native.DocumentLoaderOverride = key =>
+            {
+                var docs = new List<YDocument>();
+                if (key.Contains('#'))
+                    foreach (string id in key.Split('#')[1].Split(',')) docs.Add(Document(long.Parse(id)));
+                else docs.Add(Document(42));
+                return docs;
+            };
+            var warm = m_Bundle.LoadAllAssetsAsync<Material>();
+            Pump(warm);
+            Assert.Equal(64, warm.allAssets.Length);
+            m_Bundle.m_Container.Add(("assets/tail.mat", 0, 0, 106));
+            var all = m_Bundle.LoadAllAssetsAsync<Material>();
+            var later = Resources.LoadAsync<Material>("stone");
+            Pump(all);
+            Pump(later);
+            Assert.Equal(65, all.allAssets.Length);
+            Assert.IsType<Material>(later.asset);
         }
 
         [Fact]

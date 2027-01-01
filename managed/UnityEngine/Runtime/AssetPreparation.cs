@@ -41,9 +41,9 @@ namespace Unbound.Runtime
             catch (Exception ex) { m_Error = ex; }
             m_Ready = true;
             // A lookup hook may have reset Play before there was a worker to release us.
-            // A warm hit or a known miss has no worker payload to retain until integration.
-            Interlocked.CompareExchange(ref s_Active, null, this);
-            if (Cancelled) Release();
+            // Even a warm batch can have a cold continuation or be invalidated before
+            // integration. A later worker must never own the slot needed by the head.
+            if (Cancelled) ReleaseSlot();
             return true;
         }
 

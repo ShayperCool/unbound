@@ -349,6 +349,11 @@ namespace UnityEngine.SceneManagement
                 Integrate(request);
                 // Rounded to whole milliseconds, as the limit is.
                 if ((long)(m_Clock() - start + .5) >= limit) break;
+                // Give a queued asset the just-released slot in this pass. Warm bursts
+                // run up to the integration limit, cold work returns to the worker.
+                if (request.Kind == Kind.Asset && generation == m_Generation && m_Head < m_Requests.Count
+                    && !m_Requests[m_Head].Started && m_Requests[m_Head].Kind == Kind.Asset)
+                    Prepare(frame);
             }
         }
 
