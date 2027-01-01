@@ -117,7 +117,9 @@ public class UitkAnimClockProbe : MonoBehaviour
             later = group.schedule.Execute(() => delayed++);
             again = group.schedule.Execute(() => { self++; again.ExecuteLater(10); });
             repeat = group.schedule.Execute(() => { repeated++; if (repeated == 2) repeat.Pause(); }).Every(0);
-            group.schedule.Execute(() => until++).Until(() => until == 2);
+            var bounded = group.schedule.Execute(() => until++).Until(() => until == 2);
+            int everyTen = 0;
+            group.schedule.Execute(() => everyTen++).Every(10);
             var detached = child.schedule.Execute(() => moved++);
 
             void Step(long t)
@@ -125,6 +127,7 @@ public class UitkAnimClockProbe : MonoBehaviour
                 s_Clock = t;
                 update.Invoke(panel, null);
                 AddRow($"{{\"case\":\"scheduler.t{t}\",\"paused\":{paused},\"resumed\":{resumed},\"delayed\":{delayed},\"nested\":{nested},\"moved\":{moved},\"self\":{self},\"repeated\":{repeated},\"until\":{until},\"active\":\"{pause.isActive},{again.isActive},{repeat.isActive},{detached.isActive}\"}}");
+                AddRow($"{{\"case\":\"scheduler.controls{t}\",\"untilActive\":{(bounded.isActive ? "true" : "false")},\"everyTen\":{everyTen}}}");
             }
             Step(2000);
             group.Add(child);

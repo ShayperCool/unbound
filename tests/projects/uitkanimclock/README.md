@@ -37,3 +37,7 @@ the next update. The delayed sibling waits 10 ms. A one-shot that calls ExecuteL
 finishes, and an externally retained one-shot can be resumed after completion. The active flags
 track the paused, self-delaying, repeating and detached items respectively. These observations
 do not establish a general ordering guarantee for unrelated callbacks.
+
+The control rows show that the item using `Until` is already inactive immediately after its
+second callback. The item using `Every(10)` runs at 2000, 2010 and 2020 ms, skipping 2001 ms
+even though the first update coincides with its scheduling time.
