@@ -10465,3 +10465,7 @@ some.unexpanded=**UNSUPPORTED**
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "build_android_gradle/manifest/tests.rs"]
+mod manifest_tests;

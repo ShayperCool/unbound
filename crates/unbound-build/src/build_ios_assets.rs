@@ -6052,6 +6052,11 @@ InputManager:
         reconcile_ios_shader_bundle_into_resources(&dir, &bundle_path)
             .expect("reconcile iOS shader bundle");
 
+        // Preserve the exact resources.json bytes produced before shader reconciliation moved.
+        assert_eq!(
+            blake3_file_hex(&dir.join("resources.json")).unwrap(),
+            "812ec96af792c90cde7fa1a45247496f60af8a09a7347fe495195806aaa58691"
+        );
         let updated: PackedIosResourcesIndex =
             serde_json::from_str(&fs::read_to_string(dir.join("resources.json")).unwrap()).unwrap();
         let ssd = updated
@@ -7212,3 +7217,6 @@ InputManager:
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod package_tests;
