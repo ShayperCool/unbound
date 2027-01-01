@@ -160,18 +160,17 @@ namespace Unbound.Mcp
                 });
             }
 
-            var undoNames = new List<string>();
-            var redoNames = new List<string>();
-            Undo.GetRecords(undoNames, redoNames);
+            var undo = Undo.UndoRecords;
+            var redo = Undo.RedoRecords;
             var undoObj = new JsonObject
             {
                 ["canUndo"] = Undo.HasUndo(),
                 ["canRedo"] = Undo.HasRedo(),
                 ["currentGroup"] = Undo.GetCurrentGroup(),
-                ["undoCount"] = undoNames.Count,
-                ["redoCount"] = redoNames.Count,
-                ["latestUndo"] = undoNames.Count > 0 ? undoNames[undoNames.Count - 1] : null,
-                ["latestRedo"] = redoNames.Count > 0 ? redoNames[redoNames.Count - 1] : null,
+                ["undoCount"] = undo.Count,
+                ["redoCount"] = redo.Count,
+                ["latestUndo"] = undo.Latest,
+                ["latestRedo"] = redo.Latest,
             };
 
             var selectedIds = new JsonArray();

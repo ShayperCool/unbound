@@ -36,25 +36,34 @@ namespace UnityEditor
             public int Index;
             public string Name;
             public readonly List<Operation> Operations = new List<Operation>();
-            public string DisplayName => Name ?? Naming(publishedOnly: false) ?? "";
+            // Operation entries exclude the optional group label. Through includes this
+            // group and the stack below it, so popping needs no work even for empty groups.
+            public RecordWriter Entries;
+            public RecordSummary Through;
+            public int MaxIndex;
+            public string DisplayName => Name ?? Naming(publishedOnly: false)?.Name ?? "";
 
             /// <summary>The name the group shows before an undo: its own, else its naming flushed
             /// operation's; null while it has neither.</summary>
-            public string PublishedName => Name ?? Naming(publishedOnly: true);
+            public string PublishedName => Name ?? Naming(publishedOnly: true)?.Name;
 
             // The operation of highest rank names the group, the latest of them.
-            string Naming(bool publishedOnly)
+            public Operation Naming(bool publishedOnly, Operation naming = null)
             {
-                Operation naming = null;
                 foreach (var operation in Operations)
                     if ((!publishedOnly || operation.Published) && (naming == null || operation.NameRank >= naming.NameRank)) naming = operation;
-                return naming?.Name;
+                return naming;
             }
 
             public void Publish()
             {
                 int batch = ++s_Batch;
-                foreach (var operation in Operations) operation.Publish(batch);
+                Entries = default;
+                foreach (var operation in Operations)
+                {
+                    operation.Publish(batch);
+                    Entries.Append(operation);
+                }
             }
         }
 
@@ -92,7 +101,7 @@ namespace UnityEditor
             protected virtual bool ChangedSinceRecorded => true;
 
             /// <summary>The operation's own entries of Undo.GetRecords.</summary>
-            public virtual void List(List<string> entries) => entries.Add(Name);
+            public virtual void List(ref RecordWriter entries) => entries.Add(Name);
         }
 
         /// <summary>The last flush or complete registration numbered (<see cref="Operation.Batch"/>).</summary>
@@ -121,14 +130,21 @@ namespace UnityEditor
             if (s_Processing) return;
             operation.NoteChanges(undone: false);
             s_Redo.Clear();
-            Current(true).Operations.Add(operation);
+            var group = Current(true);
+            group.Operations.Add(operation);
             // Object and property records name their group once flushed; complete-object
             // registrations and other operations name their group at once (tests/projects/editor
             // undo.f0, tests/projects/terrainpaintcontext tpue.undo.*).
             if ((operation is StateOperation || operation is PropertiesOperation)
                 && (!Unbound.Runtime.Compat.EditorTerrainPaintContextMeasured || operation.Batch == Operation.Unlisted))
+            {
+                if (s_Unpublished.Count == 0)
+                    s_Pending = (s_Undo.Count - 1, group.Operations.Count - 1, group.Entries);
                 s_Unpublished.Add(operation);
+            }
             else operation.Published = true;
+            group.Entries.Append(operation);
+            UpdatePrefix(s_Undo, s_Undo.Count - 1);
             if (operation is StateOperation state) s_Unflushed.Add(state);
         }
 
@@ -139,6 +155,9 @@ namespace UnityEditor
 
         /// <summary>Operations recorded since the last flush: they name their group from it on.</summary>
         static readonly List<Operation> s_Unpublished = new List<Operation>();
+        // Flushing can insert a batch before already-listed operations. Replay only the
+        // suffix since the first pending record, even on repeated flushes in a long drag.
+        static (int Group, int Operation, RecordWriter Before) s_Pending;
 
         /// <summary>Marks the objects recorded since the last flush dirty when they changed, and
         /// passes the property changes recorded since to Undo.postprocessModifications (a handler's
@@ -167,10 +186,8 @@ namespace UnityEditor
 
         internal static void ClearForDomainReload()
         {
-            s_Undo.Clear();
-            s_Redo.Clear();
+            ClearAll();
             s_Unflushed.Clear();
-            s_Unpublished.Clear();
             s_Recorded.Clear();
         }
 
@@ -186,7 +203,11 @@ namespace UnityEditor
             return "";
         }
 
-        public static void SetCurrentGroupName(string name) => Current(true).Name = name;
+        public static void SetCurrentGroupName(string name)
+        {
+            Current(true).Name = name;
+            UpdatePrefix(s_Undo, s_Undo.Count - 1);
+        }
 
         /// <summary>Closes the current group: its records name it from now on (tests/projects/serializedundo
         /// split.applied).</summary>
@@ -202,6 +223,16 @@ namespace UnityEditor
             int batch = ++s_Batch;
             foreach (var operation in s_Unpublished) operation.Publish(batch);
             s_Unpublished.Clear();
+            for (int i = s_Pending.Group; i < s_Undo.Count; i++)
+            {
+                var group = s_Undo[i];
+                bool first = i == s_Pending.Group;
+                group.Entries = first ? s_Pending.Before : default;
+                for (int j = first ? s_Pending.Operation : 0; j < group.Operations.Count; j++)
+                    group.Entries.Append(group.Operations[j]);
+                UpdatePrefix(s_Undo, i);
+            }
+            s_Pending = default;
         }
 
         // ------------------------------------------------------------------ the record list
@@ -242,24 +273,75 @@ namespace UnityEditor
             for (int i = s_Redo.Count - 1; i >= 0; i--) AddEntries(s_Redo[i], undoRecords);
         }
 
-        static void AddEntries(Group group, List<string> entries)
+        internal readonly record struct RecordSummary(int Count, string Latest);
+        internal static RecordSummary UndoRecords => s_Undo.Count == 0 ? default : s_Undo[^1].Through;
+        internal static RecordSummary RedoRecords => s_Redo.Count == 0 ? default : s_Redo[^1].Through;
+
+        // The detailed list and the per-group summary share the same entry rules. Only
+        // GetRecords supplies a destination. In particular, a null name is still an entry.
+        struct RecordWriter(List<string> output)
         {
-            if (group.Name != null) entries.Add(group.Name);
-            int batch = Operation.OwnEntries;
-            foreach (var operation in group.Operations)
+            public int Count;
+            public string Latest;
+            int m_Batch;
+
+            public void Add(string name)
             {
-                // A record that is not listed (unchanged, or not flushed yet) does not part the
-                // records of one flush around it.
-                if (operation.Batch == Operation.Unlisted) continue;
-                if (operation.Batch == Operation.OwnEntries) operation.List(entries);
+                output?.Add(name);
+                Count++;
+                Latest = name;
+            }
+
+            public void Append(Operation operation)
+            {
+                // Skipping an unchanged record does not split a flush around it.
+                if (operation.Batch == Operation.Unlisted) return;
+                if (operation.Batch == Operation.OwnEntries) operation.List(ref this);
                 else
                 {
                     string name = string.IsNullOrEmpty(operation.Name) ? UnnamedRecord : operation.Name;
-                    if (operation.Batch == batch) entries[^1] = name;
-                    else entries.Add(name);
+                    if (operation.Batch != m_Batch) Add(name);
+                    else
+                    {
+                        Latest = name;
+                        if (output != null) output[^1] = name;
+                    }
                 }
-                batch = operation.Batch;
+                m_Batch = operation.Batch;
             }
+        }
+
+        static void AddEntries(Group group, List<string> entries)
+        {
+            var writer = new RecordWriter(entries);
+            if (group.Name != null) writer.Add(group.Name);
+            foreach (var operation in group.Operations) writer.Append(operation);
+        }
+
+        static void UpdatePrefix(List<Group> stack, int i)
+        {
+            var group = stack[i];
+            var previous = i == 0 ? default : stack[i - 1].Through;
+            int count = group.Entries.Count + (group.Name == null ? 0 : 1);
+            // Redo is listed top to bottom. Its last entry comes from the bottommost
+            // nonempty group, whereas Undo's comes from the topmost nonempty group.
+            string latest = count == 0 || (stack == s_Redo && previous.Count > 0) ? previous.Latest
+                : group.Entries.Count > 0 ? group.Entries.Latest : group.Name;
+            group.Through = new RecordSummary(previous.Count + count, latest);
+            group.MaxIndex = i == 0 ? group.Index : Math.Max(stack[i - 1].MaxIndex, group.Index);
+        }
+
+        static void RebuildEntries(Group group)
+        {
+            group.Entries = default;
+            foreach (var operation in group.Operations) group.Entries.Append(operation);
+        }
+
+        // A structural edit invalidates the partial group saved for the next flush.
+        static void InvalidatePending(int first)
+        {
+            if (s_Unpublished.Count != 0 && first <= s_Pending.Group)
+                s_Pending = (first, 0, default);
         }
 
         // ------------------------------------------------------------------ recording
@@ -434,6 +516,8 @@ namespace UnityEditor
                 last.AfterContext = afterContext;
                 last.AfterDataMode = afterDataMode;
                 last.Name = after.Length > 1 ? "Select Multiple from Project" : "Selection Change";
+                group.Entries.Latest = last.Name;
+                UpdatePrefix(s_Undo, s_Undo.Count - 1);
                 return;
             }
             Add(new SelectionOperation
@@ -473,9 +557,11 @@ namespace UnityEditor
             if (s_Undo.Count == 0) return;
             var group = s_Undo[^1];
             s_Undo.RemoveAt(s_Undo.Count - 1);
+            InvalidatePending(s_Undo.Count);
             group.Publish();
             Apply(group, redo: false);
             s_Redo.Add(group);
+            UpdatePrefix(s_Redo, s_Redo.Count - 1);
             s_Current++;
             Notify(group, false);
         }
@@ -487,6 +573,7 @@ namespace UnityEditor
             s_Redo.RemoveAt(s_Redo.Count - 1);
             Apply(group, redo: true);
             s_Undo.Add(group);
+            UpdatePrefix(s_Undo, s_Undo.Count - 1);
             s_Current++;
             Notify(group, true);
         }
@@ -547,24 +634,36 @@ namespace UnityEditor
 
         public static void CollapseUndoOperations(int groupIndex)
         {
-            Group into = null;
-            for (int i = 0; i < s_Undo.Count; i++)
+            // Usually just the newest groups. A named empty group followed by Redo can
+            // leave indices out of order, so stop only when the whole prefix is older.
+            int first = s_Undo.Count;
+            while (first > 0 && s_Undo[first - 1].MaxIndex >= groupIndex) first--;
+            if (first >= s_Undo.Count - 1) return;
+            var into = s_Undo[first];
+            var naming = into.Name == null ? into.Naming(publishedOnly: true) : null;
+            int keep = first + 1;
+            for (int i = keep; i < s_Undo.Count; i++)
             {
-                if (s_Undo[i].Index < groupIndex) continue;
-                if (into == null) { into = s_Undo[i]; continue; }
+                var group = s_Undo[i];
+                if (group.Index < groupIndex) { s_Undo[keep++] = group; continue; }
                 // A group that takes later groups keeps its name (tests/projects/editor undo.f2).
-                into.Name ??= into.PublishedName;
-                into.Operations.AddRange(s_Undo[i].Operations);
-                into.Name ??= s_Undo[i].Name;
-                s_Undo.RemoveAt(i--);
+                into.Name ??= naming?.Name ?? group.Name;
+                if (into.Name == null) naming = group.Naming(publishedOnly: true, naming);
+                into.Operations.AddRange(group.Operations);
+                foreach (var operation in group.Operations) into.Entries.Append(operation);
             }
+            if (keep == s_Undo.Count) return;
+            s_Undo.RemoveRange(keep, s_Undo.Count - keep);
+            InvalidatePending(first);
+            for (int i = first; i < keep; i++) UpdatePrefix(s_Undo, i);
         }
 
         public static void RevertAllInCurrentGroup()
         {
             var group = Current(false);
             if (group == null) return;
-            s_Undo.Remove(group);
+            s_Undo.RemoveAt(s_Undo.Count - 1);
+            InvalidatePending(s_Undo.Count);
             Apply(group, redo: false);
         }
 
@@ -574,6 +673,7 @@ namespace UnityEditor
             {
                 var top = s_Undo[^1];
                 s_Undo.RemoveAt(s_Undo.Count - 1);
+                InvalidatePending(s_Undo.Count);
                 Apply(top, redo: false);
             }
         }
@@ -583,11 +683,28 @@ namespace UnityEditor
             s_Undo.Clear();
             s_Redo.Clear();
             s_Unpublished.Clear();
+            s_Pending = default;
         }
 
         public static void ClearUndo(Object identifier)
         {
-            foreach (var group in s_Undo.Concat(s_Redo)) group.Operations.RemoveAll(o => o.Concerns(identifier));
+            void Clear(List<Group> stack)
+            {
+                bool changed = false;
+                for (int i = 0; i < stack.Count; i++)
+                {
+                    var group = stack[i];
+                    if (group.Operations.RemoveAll(o => o.Concerns(identifier)) > 0)
+                    {
+                        if (stack == s_Undo) InvalidatePending(i);
+                        RebuildEntries(group);
+                        changed = true;
+                    }
+                    if (changed) UpdatePrefix(stack, i);
+                }
+            }
+            Clear(s_Undo);
+            Clear(s_Redo);
         }
 
         /// <summary>An operation Unbound's own editing code undoes and redoes (a prefab apply).</summary>
@@ -734,9 +851,9 @@ namespace UnityEditor
             public bool Registered;
 
             /// <summary>A registered object is two entries of its name; unnamed, these two.</summary>
-            public override void List(List<string> entries)
+            public override void List(ref RecordWriter entries)
             {
-                if (!Registered) base.List(entries);
+                if (!Registered) base.List(ref entries);
                 else if (string.IsNullOrEmpty(Name)) { entries.Add("Create Object"); entries.Add("Update Object"); }
                 else { entries.Add(Name); entries.Add(Name); }
             }
@@ -816,10 +933,10 @@ namespace UnityEditor
             public GUID AssetGuid;
 
             /// <summary>Listed after a selection clear (measured for a GameObject that was not selected).</summary>
-            public override void List(List<string> entries)
+            public override void List(ref RecordWriter entries)
             {
                 entries.Add("Clear Selection");
-                base.List(entries);
+                base.List(ref entries);
             }
 
             /// <summary>A destroyed component changes its GameObject's structure (measured:

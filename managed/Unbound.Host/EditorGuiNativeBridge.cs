@@ -2802,18 +2802,17 @@ public static unsafe partial class EditorGuiNativeBridge
                 }));
             }
 
-            var undoNames = new List<string>();
-            var redoNames = new List<string>();
-            Undo.GetRecords(undoNames, redoNames);
+            var undo = Undo.UndoRecords;
+            var redo = Undo.RedoRecords;
             var undoVal = BinVal.Obj(new Dictionary<string, BinVal>
             {
                 ["canUndo"] = BinVal.Bool(Undo.HasUndo()),
                 ["canRedo"] = BinVal.Bool(Undo.HasRedo()),
                 ["currentGroup"] = BinVal.I64(Undo.GetCurrentGroup()),
-                ["undoCount"] = BinVal.I64(undoNames.Count),
-                ["redoCount"] = BinVal.I64(redoNames.Count),
-                ["latestUndo"] = undoNames.Count > 0 ? BinVal.Str(undoNames[^1]) : BinVal.Null,
-                ["latestRedo"] = redoNames.Count > 0 ? BinVal.Str(redoNames[^1]) : BinVal.Null,
+                ["undoCount"] = BinVal.I64(undo.Count),
+                ["redoCount"] = BinVal.I64(redo.Count),
+                ["latestUndo"] = BinVal.Str(undo.Latest),
+                ["latestRedo"] = BinVal.Str(redo.Latest),
             });
 
             var camVal = BuildEditorCameraBinVal();
