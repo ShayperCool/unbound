@@ -245,6 +245,8 @@ namespace UnityEditor
             var overridden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var writtenGuids = new List<string>();
             var seenWrittenGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // The native refresh reports actual consumers, including nonstandard suffixes.
+            bool offlineRefresh = RefreshForTests != null || !Native.IsReady;
             bool wroteShader = false;
             try
             {
@@ -265,7 +267,7 @@ namespace UnityEditor
                         Debug.LogWarning($"Overriding existing asset with new GUID from package, this may break links within your project to package assets ({path})");
                     }
                     if (seenWrittenGuids.Add(item.Guid)) writtenGuids.Add(item.Guid);
-                    if (AssetDatabase.IsShaderSourcePath(path)) wroteShader = true;
+                    if (offlineRefresh && AssetDatabase.IsShaderSourcePath(path)) wroteShader = true;
                     var file = AssetDatabase.FileOf(path);
                     if (item.Asset == null) Directory.CreateDirectory(file);
                     else

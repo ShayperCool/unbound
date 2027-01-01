@@ -215,9 +215,9 @@ namespace Unbound.Runtime
 
         static readonly object s_Lock = new object();
         /// <summary>Answers whose every part is known, or unknown for a reason that does not pass
-        /// (an unmeasured release, a GLSL pass): kept for the session. Authored shader, compute and
-        /// include edits require a restart; content hot reload is not implemented. Generated files
-        /// use content-hashed paths, and previously missing shaders are asked for again.</summary>
+        /// (an unmeasured release, a GLSL pass), are kept until an asset refresh reports changed
+        /// shader sources or include dependencies. Generated files use content-hashed paths,
+        /// and previously missing shaders are asked for again.</summary>
         static readonly Dictionary<(string, string), ShaderDeclarations> s_Kept = new Dictionary<(string, string), ShaderDeclarations>();
         /// <summary>Answers that may change (transient, or no such shader yet), with the frame they
         /// were asked in: asked again at most once a frame.</summary>
@@ -244,9 +244,7 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Drops cached shader and compute declaration answers after live `.shader`,
-        /// `.cginc`, `.hlsl`, or `.compute` asset changes so subsequent queries read the updated
-        /// host declarations immediately.</summary>
+        /// <summary>Drops cached declarations after a shader source or include changes.</summary>
         internal static void InvalidateCache()
         {
             lock (s_Lock)
