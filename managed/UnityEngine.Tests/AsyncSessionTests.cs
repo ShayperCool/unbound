@@ -1,5 +1,4 @@
 using System;
-using System.Reflection;
 using Unbound.Runtime;
 using UnityEngine.SceneManagement;
 using Xunit;
@@ -9,6 +8,7 @@ namespace UnityEngine.Tests
     [Collection("Frames")]
     public sealed class AsyncSessionTests : IDisposable
     {
+        readonly int m_Frame = Time.s_FrameCount;
         readonly Func<string, bool, System.Collections.Generic.List<(string, string)>> m_Finder = Resources.PackedFinder;
 
         public AsyncSessionTests()
@@ -19,11 +19,12 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
+            Time.s_FrameCount = m_Frame;
             Resources.PackedFinder = m_Finder;
             SceneManagerInternal.ResetPending();
         }
 
-        static void Tick() => typeof(AsyncOperations).GetMethod("Run", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+        static void Tick() => PreloadFrame();
 
         [Fact]
         public void OnlyCurrentPlayCompletes()
