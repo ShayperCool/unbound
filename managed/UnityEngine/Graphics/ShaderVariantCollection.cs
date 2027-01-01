@@ -52,7 +52,7 @@ namespace UnityEngine
         int m_VariantCount;
         int m_Warmed;
         bool m_IsWarmed;
-        (Shader Shader, Variant Variant)[] m_WarmPlan;
+        (Shader Shader, PassType Pass, string Keywords)[] m_WarmPlan;
 
         void InvalidateWarmup()
         {
@@ -115,19 +115,14 @@ namespace UnityEngine
             if (variantCount <= 0) return false;
             if (m_WarmPlan == null)
             {
-                m_WarmPlan = new (Shader, Variant)[m_VariantCount];
+                m_WarmPlan = new (Shader, PassType, string)[m_VariantCount];
                 int i = 0;
                 foreach (var pair in m_Shaders)
-                    foreach (var variant in pair.Value) m_WarmPlan[i++] = (pair.Key, variant);
+                    foreach (var variant in pair.Value) m_WarmPlan[i++] = (pair.Key, variant.Pass, variant.Keywords);
                 // Missing asset references occupy the remaining entries and are counted only.
             }
             int end = m_Warmed + Math.Min(variantCount, m_VariantCount - m_Warmed);
-            while (m_Warmed < end)
-            {
-                var next = m_WarmPlan[m_Warmed];
-                if (next.Shader != null) ShaderWarmup.Prepare(next.Shader, next.Variant.Pass, next.Variant.Keywords);
-                m_Warmed++;
-            }
+            ShaderWarmup.PrepareBatch(m_WarmPlan.AsSpan(m_Warmed, end - m_Warmed), ref m_Warmed);
             m_IsWarmed = m_Warmed == m_VariantCount;
             return m_IsWarmed;
         }

@@ -34,6 +34,7 @@ namespace Unbound.Tests
         {
             ShaderWarmup.s_PrepareForTests = null;
             ShaderWarmup.s_SendForTests = null;
+            ShaderWarmup.s_FlushForTests = null;
             ShaderPassInfo.ResetForTests();
             ShaderDeclarations.s_CallForTests = null;
             ShaderDeclarations.s_FrameForTests = null;
@@ -990,6 +991,105 @@ LightingSettings:
             ShaderWarmup.s_PrepareForTests = (_, _, _) => { };
             c.WarmUp();
             Assert.True(c.isWarmedUp);
+        }
+
+        [Fact]
+        public void WarmUpBatchesMultipleVariantsIntoSingleFlushAndSingleNativeCall()
+        {
+            var s1 = Declared(new string[] { null }, new[] { "A", "B" });
+            var s2 = Declared(new string[] { null }, new[] { "C" });
+            ShaderWarmup.s_PrepareForTests = null;
+            ShaderPassInfo.s_CallForTests = name =>
+                "{\"shader\":\"" + name + "\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[{\"name\":\"\",\"tags\":{}}]}";
+            int flushes = 0;
+            var sent = new List<string>();
+            ShaderWarmup.s_FlushForTests = () => flushes++;
+            ShaderWarmup.s_SendForTests = sent.Add;
+
+            var c = new ShaderVariantCollection();
+            c.Add(V(s1, PassType.Normal));
+            c.Add(V(s1, PassType.Normal, "A"));
+            c.Add(V(s1, PassType.Normal, "B"));
+            c.Add(V(s2, PassType.Normal, "C"));
+
+            c.WarmUp();
+
+            Assert.True(c.isWarmedUp);
+            Assert.Equal(4, c.warmedUpVariantCount);
+            Assert.Equal(1, flushes);
+            Assert.Single(sent);
+
+            using var outer = JsonDocument.Parse(sent[0]);
+            var shaderField = outer.RootElement.GetProperty("shader").GetString();
+            Assert.NotNull(shaderField);
+            Assert.StartsWith(ShaderWarmup.BatchShaderPrefix, shaderField, StringComparison.Ordinal);
+            var payload = shaderField.Substring(ShaderWarmup.BatchShaderPrefix.Length);
+            using var items = JsonDocument.Parse(payload);
+            Assert.Equal(JsonValueKind.Array, items.RootElement.ValueKind);
+            Assert.Equal(4, items.RootElement.GetArrayLength());
+            foreach (var item in items.RootElement.EnumerateArray())
+            {
+                Assert.False(item.GetProperty("all_variants").GetBoolean());
+                Assert.Equal(1, item.GetProperty("passes").GetArrayLength());
+                Assert.Equal(0, item.GetProperty("passes")[0].GetInt32());
+            }
+
+            // Re-warming an already-warm collection must not flush or send again.
+            c.WarmUp();
+            Assert.Equal(1, flushes);
+            Assert.Single(sent);
+        }
+
+        [Fact]
+        public void WarmUpProgressivelyBatchesSliceAndSingleVariantStaysUnwrapped()
+        {
+            var shader = Declared(new string[] { null }, new[] { "A", "B", "C" });
+            ShaderWarmup.s_PrepareForTests = null;
+            ShaderPassInfo.s_CallForTests = name =>
+                "{\"shader\":\"" + name + "\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[{\"name\":\"\",\"tags\":{}}]}";
+            int flushes = 0;
+            var sent = new List<string>();
+            ShaderWarmup.s_FlushForTests = () => flushes++;
+            ShaderWarmup.s_SendForTests = sent.Add;
+
+            var c = new ShaderVariantCollection();
+            c.Add(V(shader, PassType.Normal, "A"));
+            c.Add(V(shader, PassType.Normal, "B"));
+            c.Add(V(shader, PassType.Normal, "C"));
+
+            // Slice of 2 -> single flush + single batched RPC containing 2 items.
+            Assert.False(c.WarmUpProgressively(2));
+            Assert.Equal(2, c.warmedUpVariantCount);
+            Assert.Equal(1, flushes);
+            Assert.Single(sent);
+            using (var first = JsonDocument.Parse(sent[0]))
+            {
+                var field = first.RootElement.GetProperty("shader").GetString();
+                Assert.StartsWith(ShaderWarmup.BatchShaderPrefix, field, StringComparison.Ordinal);
+                using var arr = JsonDocument.Parse(field.Substring(ShaderWarmup.BatchShaderPrefix.Length));
+                Assert.Equal(2, arr.RootElement.GetArrayLength());
+            }
+
+            // Remaining 1 variant -> single flush + unwrapped single-variant RPC (no batch wrapper).
+            Assert.True(c.WarmUpProgressively(5));
+            Assert.True(c.isWarmedUp);
+            Assert.Equal(3, c.warmedUpVariantCount);
+            Assert.Equal(2, flushes);
+            Assert.Equal(2, sent.Count);
+            using (var second = JsonDocument.Parse(sent[1]))
+            {
+                Assert.Equal(shader.name, second.RootElement.GetProperty("shader").GetString());
+                Assert.False(second.RootElement.GetProperty("all_variants").GetBoolean());
+            }
+
+            // Control: if the batched native send throws, warmedUpVariantCount does not advance.
+            c.Clear();
+            c.Add(V(shader, PassType.Normal, "A"));
+            c.Add(V(shader, PassType.Normal, "B"));
+            ShaderWarmup.s_SendForTests = _ => throw new InvalidOperationException("simulated batch failure");
+            Assert.Throws<InvalidOperationException>(() => c.WarmUp());
+            Assert.Equal(0, c.warmedUpVariantCount);
+            Assert.False(c.isWarmedUp);
         }
 
         [Fact]
