@@ -1059,16 +1059,20 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_tmp_font_keeps_runtime_source_even_if_also_referenced_by_editor() {
-        let yaml = b"MonoBehaviour:
-  m_SourceFontFile_EditorRef: {fileID: 12800000, guid: 00000000000000000000000000000001,
-    type: 3}
-  m_SourceFontFile: {fileID: 12800000, guid: 00000000000000000000000000000001, type: 3}
+    fn dynamic_tmp_font_follows_runtime_source_independently_of_editor_reference() {
+        for editor_guid in [Guid(1), Guid(3)] {
+            let yaml = format!(
+                "MonoBehaviour:
+  m_SourceFontFile_EditorRef: {{fileID: 12800000, guid: {editor_guid},
+    type: 3}}
+  m_SourceFontFile: {{fileID: 12800000, guid: 00000000000000000000000000000001, type: 3}}
   m_AtlasPopulationMode: 1
-  custom_m_SourceFontFile_EditorRef: {fileID: 12800000, guid: 00000000000000000000000000000002, type: 3}";
-        let mut out = Vec::new();
-        scan_guid_references(yaml, &mut out);
-        assert_eq!(out, [Guid(1), Guid(2)]);
+  custom_m_SourceFontFile_EditorRef: {{fileID: 12800000, guid: 00000000000000000000000000000002, type: 3}}"
+            );
+            let mut out = Vec::new();
+            scan_guid_references(yaml.as_bytes(), &mut out);
+            assert_eq!(out, [Guid(1), Guid(2)], "{yaml}");
+        }
     }
 
     #[test]
