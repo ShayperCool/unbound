@@ -982,9 +982,12 @@ pub(super) fn load_documents_off_main(s: &RuntimeState, key: &str) -> Result<Vec
     if file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
-        && is_binary_asset_file(&file).unwrap_or(true)
+        && is_binary_asset_file(&file)?
     {
-        return Ok(Vec::new());
+        match load_binary_asset_documents(&s.imports, &file) {
+            Err(err) if err.is::<NotBinarySerializedFile>() => {}
+            result => return result,
+        }
     }
     Ok(load_yaml_documents_cached_inner(s, &file, true)?.unwrap_or_default())
 }

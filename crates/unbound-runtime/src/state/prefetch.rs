@@ -586,6 +586,7 @@ pub(super) struct CollectedPrefetchBatch {
 pub(super) fn collect_prefetch_assets(
     s: &RuntimeState,
     raw_guids: &[String],
+    include_single: bool,
 ) -> Option<CollectedPrefetchBatch> {
     if raw_guids.is_empty() {
         return None;
@@ -736,7 +737,10 @@ pub(super) fn collect_prefetch_assets(
                 .any(|g| !guard.as_ref().is_some_and(|set| set.is_resolved(*g)))
     };
 
-    if texture_assets.len() + audio_assets.len() + model_assets.len() <= 1 && !has_unpacked_atlas {
+    if texture_assets.len() + audio_assets.len() + model_assets.len()
+        <= usize::from(!include_single)
+        && !has_unpacked_atlas
+    {
         return None;
     }
 
@@ -749,14 +753,10 @@ pub(super) fn collect_prefetch_assets(
     })
 }
 
-/// Pure-native parallel prefetch of transitively referenced textures, audio clips, and sprite
-/// atlases reachable from one or more root asset GUIDs (`Resources.Load`, `Resources.LoadAll`,
-/// or top-level prefab / ScriptableObject loads). Returns `0` immediately when fewer than two
-/// textures/audio assets and no unpacked atlases are discovered, avoiding thread-pool overhead on
-/// small or already-loaded assets.
-#[cfg_attr(not(test), allow(dead_code))]
+/// A Resources request already runs on a worker. Finish the batch before handing it to
+/// integration, including the common case of one texture, audio clip or model.
 pub(super) fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u64> {
-    let Some(batch) = collect_prefetch_assets(s, raw_guids) else {
+    let Some(batch) = collect_prefetch_assets(s, raw_guids, true) else {
         return Ok(0);
     };
 
@@ -803,7 +803,7 @@ pub(super) fn prefetch_assets_by_guids_async(
         if cancel.is_cancelled() {
             return;
         }
-        let Some(batch) = collect_prefetch_assets(s, &raw_guids) else {
+        let Some(batch) = collect_prefetch_assets(s, &raw_guids, false) else {
             return;
         };
         if cancel.is_cancelled() {

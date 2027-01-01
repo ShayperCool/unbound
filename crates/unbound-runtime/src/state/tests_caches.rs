@@ -1037,6 +1037,19 @@ fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
     let model_kind = <unbound_assets::ModelImporter as unbound_assets::Importer>::KIND;
     assert!(!state.imports.has_blob(model_kind, &key_a));
     assert!(!state.imports.has_blob(model_kind, &key_b));
+    // A single async request must prepare even one model before it signals readiness.
+    // The opportunistic, non-waiting prefetch still skips this small batch.
+    let one = [obj_a_guid.to_string()];
+    assert!(super::collect_prefetch_assets(&state, &one, false).is_none());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| super::prefetch_assets_by_guids(&state, &one).unwrap());
+        assert_ne!(worker.thread().id(), std::thread::current().id());
+        let generation = worker.join().unwrap();
+        assert_ne!(generation, 0);
+        state.scene_prefetch.lock_or_recover().clear(generation);
+    });
+    assert!(state.imports.has_blob(model_kind, &key_a));
+    assert!(!state.imports.has_blob(model_kind, &key_b));
     let generation = super::prefetch_assets_by_guids(&state, &[root_guid.to_string()]).unwrap();
     assert!(generation > 0);
     assert!(state.imports.has_blob(model_kind, &key_a));

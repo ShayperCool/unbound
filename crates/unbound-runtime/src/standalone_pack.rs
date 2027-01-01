@@ -1650,6 +1650,8 @@ impl StandalonePack {
         #[derive(Deserialize)]
         struct Req {
             guids: Vec<String>,
+            #[serde(default)]
+            wait: bool,
         }
         let r: Req = serde_json::from_str(request)?;
         if r.guids.is_empty() {
@@ -1679,7 +1681,15 @@ impl StandalonePack {
             return Ok(r#"{"generation":0}"#.to_string());
         }
         let generation = self.prefetch_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.spawn_prefetch_batch(generation, tex_indices, doc_indices);
+        if r.wait {
+            // The request worker reads its own .udoc through offmain: and owns its
+            // decoded tree. Only texture imports need a native handoff buffer.
+            for idx in tex_indices {
+                self.decode_and_cache_prefetched_texture(generation, idx);
+            }
+        } else {
+            self.spawn_prefetch_batch(generation, tex_indices, doc_indices);
+        }
         Ok(json!({ "generation": generation }).to_string())
     }
 

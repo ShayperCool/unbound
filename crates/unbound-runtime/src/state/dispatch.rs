@@ -96,9 +96,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             #[derive(Deserialize)]
             struct Request {
                 guids: Vec<String>,
+                #[serde(default)]
+                wait: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            let generation = prefetch_assets_by_guids_async(s, r.guids);
+            let generation = if r.wait {
+                prefetch_assets_by_guids(s, &r.guids)?
+            } else {
+                prefetch_assets_by_guids_async(s, r.guids)
+            };
             Ok(json!({ "generation": generation }).to_string())
         }
         "warm-prefab" => {
