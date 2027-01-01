@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-17";
+    const string FormatVersion = "unbound-compiler-18";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -776,7 +776,7 @@ public sealed partial class CompilerService
                 ? batch.RequestAnalyzersSnapshot
                 : SourceGenerators.CaptureSnapshot(AnalyzerPaths(spec, request), batch.AnalyzerFileMemo);
 
-            var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.RuleSet, generatorSnapshot, batch);
+            var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.Inputs, generatorSnapshot, batch);
             if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
                 && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
             {
@@ -1317,7 +1317,7 @@ public sealed partial class CompilerService
     /// the release's language version, the assembly's unsafe and optimization flags, the release's
     /// arguments, then the response file's (a later option wins: Unity 6000.0.71f1,
     /// tests/projects/gameinterop rsp.*).</summary>
-    sealed record Options(CSharpParseOptions Parse, CSharpCompilationOptions Compilation, List<Diagnostic> Errors, List<string> Ignored, string? RuleSet);
+    sealed record Options(CSharpParseOptions Parse, CSharpCompilationOptions Compilation, List<Diagnostic> Errors, List<string> Ignored, string Inputs);
 
     sealed record ParsedCommandLine(
         LanguageVersion Language,
@@ -1326,7 +1326,7 @@ public sealed partial class CompilerService
         CSharpCompilationOptions CompilationSingleThread,
         List<Diagnostic> Errors,
         List<string> Ignored,
-        string? RuleSet);
+        string Inputs);
 
     static string EnsureDirectoryPrefix(string path)
     {
@@ -1351,15 +1351,23 @@ public sealed partial class CompilerService
     {
         ParsedCommandLine ParseShared()
         {
-            var args = new List<string> { "-target:library", "-langversion:" + request.LanguageVersion, spec.Optimize ? "-optimize+" : "-optimize-" };
+            var baseDirectory = string.IsNullOrEmpty(request.ProjectPath) ? Directory.GetCurrentDirectory() : Path.GetFullPath(request.ProjectPath);
+            var inputs = new CommandLineInputs(baseDirectory);
+            var args = inputs.Arguments;
+            args.Add("-target:library");
+            args.Add("-langversion:" + request.LanguageVersion);
+            args.Add(spec.Optimize ? "-optimize+" : "-optimize-");
             if (spec.AllowUnsafe) args.Add("-unsafe");
-            args.AddRange(request.CompilerOptions);
+            foreach (var option in request.CompilerOptions) inputs.Add(option);
+            int responseStart = args.Count;
             // The compiler reads each of the response file's lines as a command line of its own.
             foreach (var argument in spec.ResponseArguments)
-                args.AddRange(CommandLineParser.SplitCommandLineIntoArguments(argument, removeHashComments: false));
-            var parsed = CSharpCommandLineParser.Default.Parse(args, string.IsNullOrEmpty(request.ProjectPath) ? Directory.GetCurrentDirectory() : request.ProjectPath, sdkDirectory: null);
+                foreach (var item in CommandLineParser.SplitCommandLineIntoArguments(argument, removeHashComments: false))
+                    inputs.Add(item);
+            var parsed = CSharpCommandLineParser.Default.Parse(args, baseDirectory, sdkDirectory: null);
             // Without source files or an output the parser warns; those are not the options' fault.
-            var errors = parsed.Errors.Where(d => d.Severity == DiagnosticSeverity.Error && d.Id is not ("CS2008" or "CS1562")).ToList();
+            var errors = inputs.Errors;
+            errors.AddRange(parsed.Errors.Where(d => d.Severity == DiagnosticSeverity.Error && d.Id is not ("CS2008" or "CS1562")));
             var language = parsed.ParseOptions.LanguageVersion;
             // The release's compiler is older than Unbound's: "latest", "preview" and the like mean its
             // newest version, and a version past it is refused as that compiler refuses it.
@@ -1372,7 +1380,7 @@ public sealed partial class CompilerService
                         $"Invalid option '{value}' for /langversion: the release's compiler knows C# up to {request.LanguageVersionMax}", "Compiler", DiagnosticSeverity.Error, true), Location.None));
                 language = max;
             }
-            var ignored = spec.ResponseArguments.Where(a =>
+            var ignored = args.Skip(responseStart).Where(a =>
             {
                 if (a.Length < 2 || (a[0] != '-' && a[0] != '/')) return false;
                 var name = a.Substring(1).Split(':', 2)[0].TrimEnd('+', '-');
@@ -1409,7 +1417,7 @@ public sealed partial class CompilerService
                     sourceReferenceResolver: sourceResolver,
                     assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default);
             var compilationSingleThread = compilationConcurrent.WithConcurrentBuild(false);
-            return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilationConcurrent, compilationSingleThread, errors, ignored, parsed.RuleSetPath);
+            return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilationConcurrent, compilationSingleThread, errors, ignored, inputs.KeyBlock(parsed));
         }
 
         ParsedCommandLine shared;
@@ -1424,7 +1432,7 @@ public sealed partial class CompilerService
         }
         var parse = new CSharpParseOptions(shared.Language, DocumentationMode.None, SourceCodeKind.Regular,
             shared.PreprocessorSymbols.Length == 0 ? spec.Defines : spec.Defines.Concat(shared.PreprocessorSymbols));
-        return new Options(parse, concurrentBuild ? shared.CompilationConcurrent : shared.CompilationSingleThread, shared.Errors, shared.Ignored, shared.RuleSet);
+        return new Options(parse, concurrentBuild ? shared.CompilationConcurrent : shared.CompilationSingleThread, shared.Errors, shared.Ignored, shared.Inputs);
     }
 
     MetadataReference GetInterfaceReference(string assemblyName)
@@ -1498,15 +1506,13 @@ public sealed partial class CompilerService
         CompileRequest request,
         List<(string Path, SourceFile File)> sources,
         AssemblyResult[] dependencies,
-        string? ruleSet,
+        string commandLineInputs,
         GeneratorSnapshot generatorSnapshot,
         CompileBatch batch)
     {
         var hashCache = batch.HashCache;
         var builder = new StringBuilder(1024);
-        // A rule set file's contents decide diagnostics: an edit of it compiles again (not of a
-        // rule set it includes).
-        if (ruleSet != null) builder.Append("ruleset ").Append(File.Exists(ruleSet) ? hashCache.GetHash(ruleSet) : "missing").Append('\n');
+        builder.Append(commandLineInputs);
         builder.Append(CompilerIdentity).Append('\n');
         builder.Append(spec.Name).Append('\n');
         builder.Append(request.LanguageVersion).Append('\n');

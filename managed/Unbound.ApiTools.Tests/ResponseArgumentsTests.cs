@@ -41,6 +41,147 @@ public static class Probe
         return (string)assembly.GetType("Probe")!.GetField(name)!.GetValue(null)!;
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NestedResponseEditsReachWarmAndDiskCaches(bool reopen)
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Probe.cs");
+            File.WriteAllText(file, Source);
+            var folder = Directory.CreateDirectory(Path.Combine(root, "options")).FullName;
+            File.WriteAllText(Path.Combine(folder, "first.rsp"), "-d:RSP_A @\"second file.rsp\" # @ignored.rsp");
+            var inner = Path.Combine(root, "second file.rsp");
+            File.WriteAllText(inner, "-d:OTHER");
+            var stamp = File.GetLastWriteTimeUtc(inner);
+            var request = Request(root, file, "@options/first.rsp");
+            request.ProjectPath = root;
+            var service = new CompilerService();
+            AssemblyResult Run() => Assert.Single(service.Compile(request).Assemblies);
+            Assert.Equal("none", Constant(Run(), "Defines"));
+            File.WriteAllText(Path.Combine(folder, "second file.rsp"), "-d:RSP_B");
+            Assert.Equal("unchanged", Run().Status);
+
+            File.WriteAllText(inner, "-d:RSP_B");
+            File.SetLastWriteTimeUtc(inner, stamp);
+            if (reopen) service = new CompilerService();
+            var changed = Run();
+            Assert.Equal("compiled", changed.Status);
+            Assert.Equal("A,B", Constant(changed, "Defines"));
+            File.Delete(inner);
+            Assert.Contains(Run().Errors, e => e.Id == "CS2011");
+            File.WriteAllText(inner, "-d:RSP_B");
+            Assert.Equal("A,B", Constant(Run(), "Defines"));
+            request.CacheDir += "-clean";
+            service = new CompilerService();
+            Assert.Equal(File.ReadAllBytes(changed.Dll!), File.ReadAllBytes(Run().Dll!));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void ResponseCyclesFailButRepeatedArgumentsKeepTheirOrder()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Probe.cs");
+            File.WriteAllText(file, Source + "unsafe class Pointer { int* p; }");
+            var request = Request(root, file, "@a.rsp");
+            request.ProjectPath = root;
+            var service = new CompilerService();
+            File.WriteAllText(Path.Combine(root, "a.rsp"), "@b.rsp -unsafe- @b.rsp");
+            var inner = Path.Combine(root, "b.rsp");
+            File.WriteAllText(inner, "@./a.rsp");
+            var cycle = Assert.Single(service.Compile(request).Assemblies);
+            Assert.Equal("failed", cycle.Status);
+            Assert.Contains(cycle.Errors, e => e.Message.Contains("a.rsp") && e.Message.Contains("cycle"));
+            File.WriteAllText(inner, "-unsafe+");
+            Assert.Equal("compiled", Assert.Single(service.Compile(request).Assemblies).Status);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TransitiveRuleSetChangesInvalidateBothKeys(bool reopen)
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Probe.cs");
+            File.WriteAllText(file, "class Probe { static void M() { int unused = 1; } }");
+            var folder = Directory.CreateDirectory(Path.Combine(root, "rules")).FullName;
+            static string Include(string path) =>
+                $"<RuleSet Name=\"r\" ToolsVersion=\"16.0\"><Include Path=\"{path}\" Action=\"Default\"/></RuleSet>";
+            File.WriteAllText(Path.Combine(root, "options.rsp"), "-ruleset:outer.ruleset");
+            File.WriteAllText(Path.Combine(root, "outer.ruleset"), Include("rules/middle.ruleset"));
+            File.WriteAllText(Path.Combine(folder, "middle.ruleset"), Include("inner.ruleset"));
+            var inner = Path.Combine(folder, "inner.ruleset");
+            void Rules(string action) => File.WriteAllText(inner,
+                "<RuleSet Name=\"r\" ToolsVersion=\"16.0\"><Rules AnalyzerId=\"Microsoft.CodeAnalysis.CSharp\" RuleNamespace=\"Microsoft.CodeAnalysis.CSharp\">"
+                + $"<Rule Id=\"CS0219\" Action=\"{action}\" /></Rules></RuleSet>");
+            var request = Request(root, file);
+            request.ProjectPath = root;
+            request.CompilerOptions.Add("@options.rsp");
+            var service = new CompilerService();
+            AssemblyResult Run() => Assert.Single(service.Compile(request).Assemblies);
+            Rules("None");
+            var clean = Run();
+            Assert.Equal("compiled", clean.Status);
+            Assert.DoesNotContain(clean.WarningList, w => w.Id == "CS0219");
+            Rules("Error");
+            if (reopen)
+            {
+                service = new CompilerService();
+                request.Assemblies[0].Defines.Add("UNRELATED");
+            }
+            var failed = Run();
+            Assert.Equal("failed", failed.Status);
+            Assert.Contains(failed.Errors, e => e.Id == "CS0219");
+            File.WriteAllText(inner, "<RuleSet");
+            Assert.Contains(Run().Errors, e => e.Id == "CS8035");
+            File.Delete(inner);
+            Assert.Contains(Run().WarningList, w => w.Id == "CS0219");
+            Rules("None");
+            var restored = Run();
+            Assert.Empty(restored.Errors);
+            Assert.DoesNotContain(restored.WarningList, w => w.Id == "CS0219");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void AnalyzerConfigDependenciesIncludeMissingAndQuotedPaths()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Probe.cs");
+            File.WriteAllText(file, Source);
+            File.WriteAllText(Path.Combine(root, "config.rsp"), "-analyzerconfig:\"my rules.globalconfig\"");
+            var config = Path.Combine(root, "my rules.globalconfig");
+            var request = Request(root, file, "@config.rsp");
+            request.ProjectPath = root;
+            var service = new CompilerService();
+            AssemblyResult Run() => Assert.Single(service.Compile(request).Assemblies);
+            var missing = Run().Dll;
+            File.WriteAllText(config, "is_global = true\n");
+            var first = Run().Dll;
+            Assert.NotEqual(missing, first);
+            Assert.Equal("unchanged", Run().Status);
+            File.AppendAllText(config, "dotnet_diagnostic.CS0219.severity = warning\n");
+            service = new CompilerService();
+            Assert.NotEqual(first, Run().Dll);
+            File.Delete(config);
+            Assert.Equal(missing, Run().Dll);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public void ResponseArgumentsFollowTheRequestOptions()
     {
