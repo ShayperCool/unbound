@@ -81,11 +81,14 @@ namespace Unbound.Runtime
         internal Shape ElementShape;
         internal Delegate FastSetter;
         internal bool FastSetterInitialized;
+        internal int FastSetterTouches;
         internal TypeCode FastSetterEnumCode;
         internal Func<object, object> FastObjectGetter;
         internal bool FastObjectGetterInitialized;
+        internal int FastObjectGetterTouches;
         internal Action<object, YNode, YamlReader, int, YNode> FastInlineStructReader;
         internal bool FastInlineStructReaderInitialized;
+        internal int FastInlineStructReaderTouches;
     }
 
     /// <summary>
@@ -914,6 +917,11 @@ namespace Unbound.Runtime
             _ => false,
         };
 
+        /// <summary>Number of accesses a serialized field must reach before emitting and JITting
+        /// a specialized <see cref="DynamicMethod"/> accessor; cold one-shot boot/config fields
+        /// use reflection directly to avoid cold-boot <c>Reflection.Emit</c> + JIT storms.</summary>
+        internal const int FastAccessorCompileThreshold = 8;
+
         static Func<object, object> GetFastObjectGetter(SerializedMember member)
         {
             if (System.Threading.Volatile.Read(ref member.FastObjectGetterInitialized)) return member.FastObjectGetter;
@@ -929,6 +937,8 @@ namespace Unbound.Runtime
                 System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
                 return null;
             }
+            if (System.Threading.Interlocked.Increment(ref member.FastObjectGetterTouches) != FastAccessorCompileThreshold)
+                return null;
             try
             {
                 var dm = new DynamicMethod(
@@ -994,6 +1004,8 @@ namespace Unbound.Runtime
                 System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
                 return null;
             }
+            if (System.Threading.Interlocked.Increment(ref member.FastSetterTouches) != FastAccessorCompileThreshold)
+                return null;
             var fieldType = field.FieldType;
             TypeCode enumCode = TypeCode.Empty;
             Type valueParam;
@@ -1304,6 +1316,8 @@ namespace Unbound.Runtime
                 System.Threading.Volatile.Write(ref member.FastInlineStructReaderInitialized, true);
                 return null;
             }
+            if (System.Threading.Interlocked.Increment(ref member.FastInlineStructReaderTouches) != FastAccessorCompileThreshold)
+                return null;
             try
             {
                 var helper = s_ReadStructInPlaceGenericDef.MakeGenericMethod(fieldType);
@@ -1415,7 +1429,10 @@ namespace Unbound.Runtime
                     }
                     if (member.Shape == Shape.UnityObject)
                         TrackMissingReference(member.Name, node, value as Object);
-                    if (GetFastSetter(member) is Action<object, object> objSetter)
+                    // TryReadAndSetFast already counted this write against FastSetterTouches; read
+                    // the cached setter directly here without double-counting cold touches.
+                    if (System.Threading.Volatile.Read(ref member.FastSetterInitialized)
+                        && member.FastSetter is Action<object, object> objSetter)
                         objSetter(target, value);
                     else
                         member.Field.SetValue(target, value);
