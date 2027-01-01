@@ -1258,5 +1258,306 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(camGo);
             }
         }
+
+        [Fact]
+        public void CloseFitDirectionalShadowSliceMatchesMeasuredUnity6000()
+        {
+            using var releasePin = TestRelease.Pin("6000.0.71f1");
+            var camGo = new GameObject("closefit-slice-cam");
+            var lightGo = new GameObject("closefit-slice-light");
+            try
+            {
+                var cam = camGo.AddComponent<Camera>();
+                cam.fieldOfView = 10f;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 1000f;
+                cam.aspect = 540f / 960f;
+                camGo.transform.position = new Vector3(0f, 15f, -3f);
+                camGo.transform.LookAt(Vector3.zero);
+
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                lightGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+                var lightToWorld = light.LocalToWorldNoScale;
+
+                // Board (0,0,0) scale (2,0.1,2) + Rod (0,0.6,0) rot (0,35,0) scale (0.06,0.06,1.2)
+                var boardBounds = new Bounds(Vector3.zero, new Vector3(2f, 0.1f, 2f));
+                boardBounds.Encapsulate(new Vector3(-0.3688f, 0.57f, -0.5087f));
+                boardBounds.Encapsulate(new Vector3(0.3688f, 0.63f, 0.5087f));
+
+                // 1. Narrow FOV portrait single cascade: tight fit to receiver AABB vs StableFit control (~42x wider).
+                var ctx = FrameBuilder.ContextOf(cam);
+                Assert.True(CullingResults.DirectionalShadowSliceCloseFit(ctx, lightToWorld, 0, 1, new Vector3(1f, 0f, 0f),
+                    1024, 100f, in boardBounds, out var closeView, out var closeProj, out float closeNear, 3f));
+                Assert.Equal(0.3f, closeNear, 5);
+                var closeW2s = FrameBuilder.BuiltinShadowTileTransform(1024, 1024, 1024, 0) * closeProj * closeView;
+
+                // Measured Unity 6000.0.71f1 narrow_close_hard_540x960 w2s[0] (within 1e-4 across all 16 entries).
+                AssertMatrixClose(new Matrix4x4(
+                    new Vector4(0.373462081f, -0.162572473f, -0.009935151f, 0f),
+                    new Vector4(-2.968e-8f, 0.272828907f, -0.023680504f, 0f),
+                    new Vector4(0.215618417f, 0.281583756f, 0.017208181f, 0f),
+                    new Vector4(0.497070313f, 0.422851563f, 0.970293164f, 1f)), closeW2s, 2e-4f);
+
+                // Control: StableFit on the exact same narrow-FOV camera covers ~42x wider ortho span.
+                Assert.True(CullingResults.DirectionalShadowSlice(ctx, lightToWorld, 0, 1, new Vector3(1f, 0f, 0f),
+                    1024, 100f, out _, out var stableProj, out _, out _, nearPlaneOffset: 3f));
+                float closeHalf = Mathf.Max(1f / closeProj.m00, 1f / closeProj.m11);
+                float stableHalf = 1f / stableProj.m00;
+                Assert.InRange(closeHalf, 1.15f, 1.25f);
+                Assert.True(stableHalf > closeHalf * 35f, $"Expected StableFit half ({stableHalf}) >> CloseFit half ({closeHalf})");
+
+                // 2. Non-square receiver AABB (1.5 x 0.1 x 0.3 board + rod): asymmetric ortho m00 != m11.
+                var rectBounds = new Bounds(Vector3.zero, new Vector3(1.5f, 0.1f, 0.3f));
+                rectBounds.Encapsulate(new Vector3(-0.3688f, 0.57f, -0.5087f));
+                rectBounds.Encapsulate(new Vector3(0.3688f, 0.63f, 0.5087f));
+                Assert.True(CullingResults.DirectionalShadowSliceCloseFit(ctx, lightToWorld, 0, 1, new Vector3(1f, 0f, 0f),
+                    1024, 100f, in rectBounds, out var rectView, out var rectProj, out _, 3f));
+                Assert.NotEqual(rectProj.m00, rectProj.m11);
+                var rectW2s = FrameBuilder.BuiltinShadowTileTransform(1024, 1024, 1024, 0) * rectProj * rectView;
+                AssertMatrixClose(new Matrix4x4(
+                    new Vector4(0.474015534f, -0.224760324f, -0.010123524f, 0f),
+                    new Vector4(-3.767e-8f, 0.377192497f, -0.024129491f, 0f),
+                    new Vector4(0.273672998f, 0.389296263f, 0.017534452f, 0f),
+                    new Vector4(0.498046905f, 0.393554717f, 0.979261637f, 1f)), rectW2s, 2e-4f);
+
+                // 3. Multi-cascade CloseFit: empty near cascade returns false; populated cascade matches Unity 6000.0.71f1.
+                cam.fieldOfView = 45f;
+                cam.aspect = 1f;
+                var wideCtx = FrameBuilder.ContextOf(cam);
+                var wideBoard = new Bounds(Vector3.zero, new Vector3(30f, 0.1f, 30f));
+                wideBoard.Encapsulate(new Vector3(-0.3688f, 0.57f, -0.5087f));
+                wideBoard.Encapsulate(new Vector3(0.3688f, 0.63f, 0.5087f));
+                var split2 = new Vector3(0.33333334f, 0f, 0f);
+                Assert.False(CullingResults.DirectionalShadowSliceCloseFit(wideCtx, lightToWorld, 0, 2, split2,
+                    256, 30f, in wideBoard, out _, out _, out _, 3f));
+                Assert.True(CullingResults.DirectionalShadowSliceCloseFit(wideCtx, lightToWorld, 1, 2, split2,
+                    256, 30f, in wideBoard, out var c2View, out var c2Proj, out float c2Near, 3f));
+                Assert.Equal(10.2f, c2Near, 3);
+                var c2W2s = FrameBuilder.BuiltinShadowTileTransform(512, 256, 256, 1) * c2Proj * c2View;
+                AssertMatrixClose(new Matrix4x4(
+                    new Vector4(0.023641592f, -0.027124990f, -0.007382527f, 0f),
+                    new Vector4(-1.879e-9f, 0.045521122f, -0.017596306f, 0f),
+                    new Vector4(0.013649479f, 0.046981856f, 0.012786907f, 0f),
+                    new Vector4(0.73046875f, 0.46484378f, 0.843003392f, 1f)), c2W2s, 2e-4f);
+            }
+            finally
+            {
+                Object.DestroyImmediate(lightGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
+
+        [Fact]
+        public void CloseFitBuiltinGlobalsAndReceiverControlsMatchMeasuredUnity6000()
+        {
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            int savedCascades = QualitySettings.shadowCascades;
+            var savedShadows = QualitySettings.shadows;
+            var savedProjection = QualitySettings.shadowProjection;
+            var savedRes = QualitySettings.shadowResolution;
+            float savedDistance = QualitySettings.shadowDistance;
+            float savedNearOffset = QualitySettings.shadowNearPlaneOffset;
+            var savedStream = GfxStream.Current;
+
+            var camGo = new GameObject("closefit-globals-cam");
+            var lightGo = new GameObject("closefit-globals-light");
+            var boardGo = new GameObject("closefit-board");
+            var extraGo = new GameObject("closefit-extra");
+            var cubeMesh = new Mesh();
+            cubeMesh.vertices = new[]
+            {
+                new Vector3(-0.5f, -0.5f, -0.5f), new Vector3(0.5f, -0.5f, -0.5f),
+                new Vector3(0.5f, 0.5f, -0.5f), new Vector3(-0.5f, 0.5f, -0.5f),
+                new Vector3(-0.5f, -0.5f, 0.5f), new Vector3(0.5f, -0.5f, 0.5f),
+                new Vector3(0.5f, 0.5f, 0.5f), new Vector3(-0.5f, 0.5f, 0.5f),
+            };
+            cubeMesh.triangles = new[] { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7 };
+            cubeMesh.RecalculateBounds();
+            var opaqueShader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestCloseFitOpaque\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } } }");
+            var opaqueMat = new Material(opaqueShader) { renderQueue = 2000 };
+            var transparentMat = new Material(opaqueShader) { renderQueue = 3000 };
+            try
+            {
+                using var releasePin = TestRelease.Pin("6000.0.71f1");
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{\"RenderType\":\"Opaque\"},\"passes\":["
+                    + "{\"name\":\"Forward\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":false},"
+                    + "{\"name\":\"Shadow\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                    + "]}";
+                Assert.NotNull(Shader.Find("Hidden/Internal-ScreenSpaceShadows"));
+
+                var cam = camGo.AddComponent<Camera>();
+                cam.fieldOfView = 10f;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 1000f;
+                cam.aspect = 540f / 960f;
+                camGo.transform.position = new Vector3(0f, 15f, -3f);
+                camGo.transform.LookAt(Vector3.zero);
+
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Hard;
+                light.shadowBias = 0.05f;
+                light.shadowNormalBias = 0.4f;
+                light.shadowStrength = 1f;
+                light.shadowResolution = LightShadowResolution.Medium;
+                lightGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+
+                boardGo.transform.position = Vector3.zero;
+                boardGo.transform.localScale = new Vector3(2f, 0.1f, 2f);
+                boardGo.AddComponent<MeshFilter>().sharedMesh = cubeMesh;
+                var boardMr = boardGo.AddComponent<MeshRenderer>();
+                boardMr.sharedMaterial = opaqueMat;
+                boardMr.receiveShadows = true;
+
+                extraGo.transform.position = new Vector3(1.2f, 0f, 0f);
+                extraGo.transform.localScale = Vector3.one;
+                extraGo.AddComponent<MeshFilter>().sharedMesh = cubeMesh;
+                var extraMr = extraGo.AddComponent<MeshRenderer>();
+                extraMr.sharedMaterial = opaqueMat;
+                extraMr.receiveShadows = true;
+                extraGo.SetActive(false);
+
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+                QualitySettings.shadowCascades = 1;
+                QualitySettings.shadowDistance = 100f;
+                QualitySettings.shadowNearPlaneOffset = 3f;
+                QualitySettings.shadowResolution = ShadowResolution.Medium;
+
+                (Dictionary<string, (Vector4 Vec, float[] Array, ulong Tex)> Globals, bool HasScreenShadows) RenderAndCapture(bool deferred = false)
+                {
+                    var ctx = FrameBuilder.ContextOf(cam);
+                    FrameBuilder.CollectCameraItems(ctx);
+                    ForwardLights.BeginCamera(cam);
+                    bool hasScreenShadows = false;
+                    var globals = CaptureShadowGlobals(() =>
+                    {
+                        FrameBuilder.RenderShadowsForTests(cam, ctx, 540, 960, deferred);
+                        hasScreenShadows = FrameBuilder.HasScreenShadowsForTests;
+                    });
+                    FrameBuilder.ReleaseShadowTemporariesForTests();
+                    return (globals, hasScreenShadows);
+                }
+
+                // 1. Baseline CloseFit globals: linear Z fade (0,0,0,0), data.w = -4, split sphere w = 1e18,
+                //    unused splits padded by 1.01x, and tight normalBias (~0.00091).
+                var (baseGlobals, baseHasShadows) = RenderAndCapture();
+                Assert.True(baseHasShadows);
+                Assert.Equal(Vector4.zero, baseGlobals["unity_ShadowFadeCenterAndType"].Vec);
+                Assert.Equal(-4f, baseGlobals["_LightShadowData"].Vec.w, 4);
+                Assert.Equal(1e18f, baseGlobals["unity_ShadowSplitSqRadii"].Vec.x);
+                Assert.Equal(new Vector4(0.3f, 100f, 101f, 102.01f), baseGlobals["_LightSplitsNear"].Vec);
+                Assert.Equal(new Vector4(100f, 101f, 102.01f, 103.0301f), baseGlobals["_LightSplitsFar"].Vec);
+                float hardNormalBias = baseGlobals["unity_LightShadowBias"].Vec.z;
+                Assert.InRange(hardNormalBias, 0.00085f, 0.00100f);
+
+                // Soft screen-space shadows multiply normalBias by 3.65x.
+                light.shadows = LightShadows.Soft;
+                var (softGlobals, softHasShadows) = RenderAndCapture();
+                Assert.True(softHasShadows);
+                Assert.Equal(hardNormalBias * 3.65f, softGlobals["unity_LightShadowBias"].Vec.z, 5);
+                light.shadows = LightShadows.Hard;
+
+                // 2. Receiver controls: enabling an extra opaque receiver widens the fit; disabling
+                //    receiveShadows, making it transparent (queue 3000), or moving it offscreen
+                //    all restore the exact baseline normalBias & worldToShadow matrix.
+                extraGo.SetActive(true);
+                var (extraOnGlobals, _) = RenderAndCapture();
+                Assert.True(extraOnGlobals["unity_LightShadowBias"].Vec.z > hardNormalBias * 1.05f,
+                    "Visible opaque receiver must widen CloseFit bounds");
+
+                extraMr.receiveShadows = false;
+                var (extraNoRecv, _) = RenderAndCapture();
+                Assert.Equal(hardNormalBias, extraNoRecv["unity_LightShadowBias"].Vec.z, 6);
+
+                extraMr.receiveShadows = true;
+                extraMr.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+                var (extraShadowsOnly, _) = RenderAndCapture();
+                Assert.Equal(hardNormalBias, extraShadowsOnly["unity_LightShadowBias"].Vec.z, 6);
+                extraMr.shadowCastingMode = ShadowCastingMode.On;
+
+                extraMr.sharedMaterial = transparentMat;
+                var (extraTransp, _) = RenderAndCapture();
+                Assert.Equal(hardNormalBias, extraTransp["unity_LightShadowBias"].Vec.z, 6);
+
+                extraMr.sharedMaterial = opaqueMat;
+                extraGo.transform.position = new Vector3(50f, 0f, 0f);
+                var (extraOffscreen, _) = RenderAndCapture();
+                Assert.Equal(hardNormalBias, extraOffscreen["unity_LightShadowBias"].Vec.z, 6);
+                extraGo.SetActive(false);
+
+                // 3. No opaque receivers at all: CloseFit skips shadows cleanly.
+                boardMr.receiveShadows = false;
+                var (_, noReceiversHasShadows) = RenderAndCapture();
+                Assert.False(noReceiversHasShadows);
+                boardMr.receiveShadows = true;
+
+                // 4. Multi-cascade CloseFit with empty cascade 0 leaves w2s[0] row3=(0,0,0,1) and rows 0..2 zero.
+                cam.fieldOfView = 45f;
+                cam.aspect = 1f;
+                boardGo.transform.localScale = new Vector3(30f, 0.1f, 30f);
+                QualitySettings.shadowCascades = 2;
+                QualitySettings.shadowDistance = 30f;
+                var (c2Globals, c2HasShadows) = RenderAndCapture();
+                Assert.True(c2HasShadows);
+                var w2s = c2Globals["unity_WorldToShadow"].Array;
+                for (int k = 0; k < 15; k++) Assert.Equal(0f, w2s[k]);
+                Assert.Equal(1f, w2s[15]);
+                Assert.NotEqual(0f, w2s[16]); // cascade 1 populated
+
+                // 5. Controls: StableFit AND unmeasured release keep radial fade (w = 1) and data.w = -2.5.
+                QualitySettings.shadowCascades = 1;
+                QualitySettings.shadowProjection = ShadowProjection.StableFit;
+                var (stableGlobals, stableHasShadows) = RenderAndCapture();
+                Assert.True(stableHasShadows);
+                Assert.Equal(1f, stableGlobals["unity_ShadowFadeCenterAndType"].Vec.w);
+                Assert.Equal(-2.5f, stableGlobals["_LightShadowData"].Vec.w, 4);
+
+                QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var (unmeasuredGlobals, unmeasuredHasShadows) = RenderAndCapture();
+                    Assert.True(unmeasuredHasShadows);
+                    Assert.Equal(1f, unmeasuredGlobals["unity_ShadowFadeCenterAndType"].Vec.w);
+                    Assert.Equal(-2.5f, unmeasuredGlobals["_LightShadowData"].Vec.w, 4);
+                }
+            }
+            finally
+            {
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                QualitySettings.shadowCascades = savedCascades;
+                QualitySettings.shadows = savedShadows;
+                QualitySettings.shadowProjection = savedProjection;
+                QualitySettings.shadowResolution = savedRes;
+                QualitySettings.shadowDistance = savedDistance;
+                QualitySettings.shadowNearPlaneOffset = savedNearOffset;
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
+                Object.DestroyImmediate(transparentMat);
+                Object.DestroyImmediate(opaqueMat);
+                Object.DestroyImmediate(opaqueShader);
+                Object.DestroyImmediate(cubeMesh);
+                Object.DestroyImmediate(extraGo);
+                Object.DestroyImmediate(boardGo);
+                Object.DestroyImmediate(lightGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
+
+        static void AssertMatrixClose(in Matrix4x4 expected, in Matrix4x4 actual, float tolerance)
+        {
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                    Assert.True(Mathf.Abs(expected[r, c] - actual[r, c]) <= tolerance,
+                        $"Matrix[{r},{c}] expected {expected[r, c]:G9}, got {actual[r, c]:G9} (diff {Mathf.Abs(expected[r, c] - actual[r, c]):G9})");
+        }
     }
 }

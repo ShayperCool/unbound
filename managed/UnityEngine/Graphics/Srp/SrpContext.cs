@@ -362,6 +362,24 @@ namespace UnityEngine.Rendering
             split.cullingMatrix = worldToProjection;
         }
 
+        /// <summary>Caster culling planes for a directional close-fit cascade: the shadow ortho
+        /// box's four side planes and far plane (omitting the near plane so upstream casters
+        /// closer to the light than <c>zNear</c> still cast shadows onto receivers).</summary>
+        internal static void SetCloseFitCasterCullingPlanes(ref ShadowSplitData split, Matrix4x4 worldToProjection, float near)
+        {
+            Span<Plane> planes = stackalloc Plane[6];
+            Camera.FrustumPlanes(in worldToProjection, planes);
+            split.cullingPlaneCount = 5;
+            split.SetCullingPlane(0, planes[0]);
+            split.SetCullingPlane(1, planes[1]);
+            split.SetCullingPlane(2, planes[2]);
+            split.SetCullingPlane(3, planes[3]);
+            split.SetCullingPlane(4, planes[5]);
+            split.cullingSphere = new Vector4(0f, 0f, 0f, float.NegativeInfinity);
+            split.cullingNearPlane = near;
+            split.cullingMatrix = worldToProjection;
+        }
+
         /// <summary>
         /// A directional light's cascade: as the Editor computes it (measured in
         /// tests/projects/urp, ShadowMatrixProbe). The shadow distance's slice covers the share
@@ -543,6 +561,258 @@ namespace UnityEngine.Rendering
             // near plane less the culling parameters' offset (tests/projects/urp slice-shares).
             cullingNear = from + (far - from) * (fromRatio * share);
             return true;
+        }
+
+        /// <summary>Built-in pipeline <see cref="ShadowProjection.CloseFit"/> directional shadow
+        /// cascade: intersects the cascade's view frustum slice with the visible opaque shadow
+        /// receivers' world bounds (padded by 0.01 per side), sweeps each surviving intersection
+        /// vertex toward the light to exit the padded receiver bounds, and fits a texel-snapped
+        /// orthographic projection to the resulting light-space AABB (with a <c>1 + 10/res</c>
+        /// XY guard band when <paramref name="splitCount"/> &gt; 1). Returns false when the
+        /// cascade slice does not intersect the padded receiver bounds. Matches Unity 6000.0.71f1
+        /// across single- and multi-cascade narrow/wide/portrait/landscape captures.</summary>
+        internal static bool DirectionalShadowSliceCloseFit(Unbound.Runtime.FrameBuilder.CameraContext context, Matrix4x4 lightLocalToWorld,
+            int splitIndex, int splitCount, Vector3 splitRatio, int shadowResolution, float distance, in Bounds receiverBounds,
+            out Matrix4x4 viewMatrix, out Matrix4x4 projMatrix, out float cullingNear, float nearPlaneOffset = BuiltInNearPlaneOffset)
+        {
+            if (context == null)
+            {
+                viewMatrix = projMatrix = Matrix4x4.identity;
+                cullingNear = 0f;
+                return false;
+            }
+            return DirectionalShadowSliceCloseFit(context.Projection, context.CameraToWorld, context.NearClip, context.FarClip,
+                lightLocalToWorld, splitIndex, splitCount, splitRatio, shadowResolution, distance, in receiverBounds,
+                out viewMatrix, out projMatrix, out cullingNear, nearPlaneOffset);
+        }
+
+        internal static bool DirectionalShadowSliceCloseFit(in Matrix4x4 projectionMatrix, in Matrix4x4 cameraToWorldMatrix,
+            float near, float far, Matrix4x4 lightLocalToWorld, int splitIndex, int splitCount, Vector3 splitRatio,
+            int shadowResolution, float distance, in Bounds receiverBounds,
+            out Matrix4x4 viewMatrix, out Matrix4x4 projMatrix, out float cullingNear, float nearPlaneOffset = BuiltInNearPlaneOffset)
+        {
+            viewMatrix = projMatrix = Matrix4x4.identity;
+            cullingNear = 0f;
+            if (splitCount < 1 || splitIndex < 0 || splitIndex >= splitCount || shadowResolution <= 0) return false;
+            if (distance <= near || far <= near) return false;
+
+            float share = (distance - near) / (far - near);
+            float Ratio(int i) => i >= splitCount - 1 ? 1f : i switch { 0 => splitRatio.x, 1 => splitRatio.y, _ => splitRatio.z };
+            float fromRatio = splitIndex > 0 ? Ratio(splitIndex - 1) : 0f;
+            float toRatio = Ratio(splitIndex);
+            cullingNear = near + fromRatio * (distance - near);
+
+            var inverseProjection = Matrix4x4.Inverse(projectionMatrix);
+            Span<Vector3> slice = stackalloc Vector3[8];
+            FrustumSlicePoints(in inverseProjection, far, fromRatio, toRatio, share, slice);
+            Vector3 sliceCenter = Vector3.zero;
+            for (int i = 0; i < 8; i++)
+            {
+                slice[i] = cameraToWorldMatrix.MultiplyPoint3x4(slice[i]);
+                sliceCenter += slice[i];
+            }
+            sliceCenter *= 0.125f;
+
+            // Unity 6000.0.71f1 pads the aggregated opaque receiver AABB by 0.01 world units on
+            // every side before intersecting with the frustum slice.
+            const float ReceiverBoundsPadding = 0.01f;
+            Vector3 bmin = receiverBounds.min - new Vector3(ReceiverBoundsPadding, ReceiverBoundsPadding, ReceiverBoundsPadding);
+            Vector3 bmax = receiverBounds.max + new Vector3(ReceiverBoundsPadding, ReceiverBoundsPadding, ReceiverBoundsPadding);
+
+            // Build the 6 inward-pointing planes of the frustum slice polyhedron.
+            Span<Plane> frustumPlanes = stackalloc Plane[6];
+            int frustumPlaneCount = 0;
+            for (int f = 0; f < 6; f++)
+            {
+                int i0 = s_FrustumQuadFaces[f * 4];
+                int i1 = s_FrustumQuadFaces[f * 4 + 1];
+                int i2 = s_FrustumQuadFaces[f * 4 + 2];
+                int i3 = s_FrustumQuadFaces[f * 4 + 3];
+                Vector3 p0 = slice[i0];
+                Vector3 n = Vector3.Cross(slice[i1] - p0, slice[i2] - p0);
+                if (n.sqrMagnitude < 1e-12f)
+                    n = Vector3.Cross(slice[i2] - p0, slice[i3] - p0);
+                float sqrMag = n.sqrMagnitude;
+                if (sqrMag < 1e-12f) continue;
+                n /= MathF.Sqrt(sqrMag);
+                if (Vector3.Dot(n, sliceCenter - p0) < 0f) n = -n;
+                frustumPlanes[frustumPlaneCount++] = new Plane(n, -Vector3.Dot(n, p0));
+            }
+            if (frustumPlaneCount == 0) return false;
+
+            Span<Plane> aabbPlanes = stackalloc Plane[6];
+            aabbPlanes[0] = new Plane(new Vector3(1f, 0f, 0f), -bmin.x);
+            aabbPlanes[1] = new Plane(new Vector3(-1f, 0f, 0f), bmax.x);
+            aabbPlanes[2] = new Plane(new Vector3(0f, 1f, 0f), -bmin.y);
+            aabbPlanes[3] = new Plane(new Vector3(0f, -1f, 0f), bmax.y);
+            aabbPlanes[4] = new Plane(new Vector3(0f, 0f, 1f), -bmin.z);
+            aabbPlanes[5] = new Plane(new Vector3(0f, 0f, -1f), bmax.z);
+
+            Vector3 right = ((Vector3)lightLocalToWorld.GetColumn(0)).normalized;
+            Vector3 up = ((Vector3)lightLocalToWorld.GetColumn(1)).normalized;
+            Vector3 forward = ((Vector3)lightLocalToWorld.GetColumn(2)).normalized;
+            Vector3 sweepDir = -forward;
+
+            bool anyPoint = false;
+            float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+            float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+            float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+
+            Span<Vector3> bufA = stackalloc Vector3[16];
+            Span<Vector3> bufB = stackalloc Vector3[16];
+
+            // Clip the 6 frustum slice faces against the 6 padded receiver AABB planes.
+            for (int f = 0; f < 6; f++)
+            {
+                bufA[0] = slice[s_FrustumQuadFaces[f * 4]];
+                bufA[1] = slice[s_FrustumQuadFaces[f * 4 + 1]];
+                bufA[2] = slice[s_FrustumQuadFaces[f * 4 + 2]];
+                bufA[3] = slice[s_FrustumQuadFaces[f * 4 + 3]];
+                int count = ClipPolygonByPlanes(bufA, bufB, 4, aabbPlanes, out bool inB);
+                if (count < 3) continue;
+                var pts = inB ? bufB : bufA;
+                AccumulateCloseFitPoints(pts.Slice(0, count), right, up, forward, sweepDir, bmin, bmax,
+                    ref anyPoint, ref minX, ref maxX, ref minY, ref maxY, ref minZ, ref maxZ);
+            }
+
+            // Clip the 6 padded receiver AABB faces against the frustum slice planes.
+            Span<Vector3> aabbCorners = stackalloc Vector3[8];
+            aabbCorners[0] = new Vector3(bmin.x, bmin.y, bmin.z);
+            aabbCorners[1] = new Vector3(bmax.x, bmin.y, bmin.z);
+            aabbCorners[2] = new Vector3(bmax.x, bmax.y, bmin.z);
+            aabbCorners[3] = new Vector3(bmin.x, bmax.y, bmin.z);
+            aabbCorners[4] = new Vector3(bmin.x, bmin.y, bmax.z);
+            aabbCorners[5] = new Vector3(bmax.x, bmin.y, bmax.z);
+            aabbCorners[6] = new Vector3(bmax.x, bmax.y, bmax.z);
+            aabbCorners[7] = new Vector3(bmin.x, bmax.y, bmax.z);
+            var activeFrustumPlanes = frustumPlanes.Slice(0, frustumPlaneCount);
+            for (int f = 0; f < 6; f++)
+            {
+                bufA[0] = aabbCorners[s_FrustumQuadFaces[f * 4]];
+                bufA[1] = aabbCorners[s_FrustumQuadFaces[f * 4 + 1]];
+                bufA[2] = aabbCorners[s_FrustumQuadFaces[f * 4 + 2]];
+                bufA[3] = aabbCorners[s_FrustumQuadFaces[f * 4 + 3]];
+                int count = ClipPolygonByPlanes(bufA, bufB, 4, activeFrustumPlanes, out bool inB);
+                if (count < 3) continue;
+                var pts = inB ? bufB : bufA;
+                AccumulateCloseFitPoints(pts.Slice(0, count), right, up, forward, sweepDir, bmin, bmax,
+                    ref anyPoint, ref minX, ref maxX, ref minY, ref maxY, ref minZ, ref maxZ);
+            }
+
+            if (!anyPoint) return false;
+            float sizeX = maxX - minX, sizeY = maxY - minY, sizeZ = maxZ - minZ;
+            if (sizeX <= 1e-6f || sizeY <= 1e-6f) return false;
+            if (splitCount > 1)
+            {
+                float guard = 1f + 10f / shadowResolution;
+                sizeX *= guard;
+                sizeY *= guard;
+            }
+            float texelX = sizeX / shadowResolution;
+            float texelY = sizeY / shadowResolution;
+            float cx = (float)Math.Truncate(0.5f * (minX + maxX) / texelX) * texelX;
+            float cy = (float)Math.Truncate(0.5f * (minY + maxY) / texelY) * texelY;
+            float cz = 0.5f * (minZ + maxZ);
+            float halfZ = 0.5f * sizeZ;
+            var eye = cx * right + cy * up + (cz - 1.2f * halfZ) * forward;
+            viewMatrix = new Matrix4x4(
+                new Vector4(right.x, up.x, -forward.x, 0f),
+                new Vector4(right.y, up.y, -forward.y, 0f),
+                new Vector4(right.z, up.z, -forward.z, 0f),
+                new Vector4(-Vector3.Dot(right, eye), -Vector3.Dot(up, eye), Vector3.Dot(forward, eye), 1f));
+            float zNear = 0.1f * halfZ - 10f * Math.Max(nearPlaneOffset, 0f);
+            float zFar = 2.3f * halfZ;
+            if (zFar <= zNear + 1e-4f) zFar = zNear + 1e-4f;
+            projMatrix = Matrix4x4.Ortho(-0.5f * sizeX, 0.5f * sizeX, -0.5f * sizeY, 0.5f * sizeY, zNear, zFar);
+            return true;
+        }
+
+        static readonly int[] s_FrustumQuadFaces =
+        {
+            0, 1, 2, 3,
+            4, 7, 6, 5,
+            0, 4, 5, 1,
+            3, 2, 6, 7,
+            0, 3, 7, 4,
+            1, 5, 6, 2,
+        };
+
+        static int ClipPolygonByPlanes(Span<Vector3> bufA, Span<Vector3> bufB, int count, ReadOnlySpan<Plane> planes, out bool inB)
+        {
+            const float ClipEpsilon = 1e-5f;
+            inB = false;
+            for (int p = 0; p < planes.Length; p++)
+            {
+                if (count < 3) return 0;
+                var src = inB ? bufB : bufA;
+                var dst = inB ? bufA : bufB;
+                var pl = planes[p];
+                int outCount = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    Vector3 a = src[i];
+                    Vector3 b = src[i + 1 == count ? 0 : i + 1];
+                    float da = Vector3.Dot(pl.normal, a) + pl.distance;
+                    float db = Vector3.Dot(pl.normal, b) + pl.distance;
+                    bool inA = da >= -ClipEpsilon;
+                    bool inBp = db >= -ClipEpsilon;
+                    if (inA && outCount < dst.Length)
+                        dst[outCount++] = a;
+                    if (inA != inBp && outCount < dst.Length)
+                    {
+                        float denom = da - db;
+                        float t = Math.Abs(denom) > 1e-12f ? Math.Clamp(da / denom, 0f, 1f) : 0.5f;
+                        dst[outCount++] = a + (b - a) * t;
+                    }
+                }
+                count = outCount;
+                inB = !inB;
+            }
+            return count;
+        }
+
+        static void AccumulateCloseFitPoints(ReadOnlySpan<Vector3> points, Vector3 right, Vector3 up, Vector3 forward, Vector3 sweepDir,
+            Vector3 bmin, Vector3 bmax, ref bool anyPoint, ref float minX, ref float maxX, ref float minY, ref float maxY, ref float minZ, ref float maxZ)
+        {
+            for (int i = 0; i < points.Length; i++)
+            {
+                Vector3 p = points[i];
+                float lx = Vector3.Dot(p, right);
+                float ly = Vector3.Dot(p, up);
+                float lz = Vector3.Dot(p, forward);
+                if (!anyPoint)
+                {
+                    anyPoint = true;
+                    minX = maxX = lx;
+                    minY = maxY = ly;
+                    minZ = maxZ = lz;
+                }
+                else
+                {
+                    if (lx < minX) minX = lx;
+                    if (lx > maxX) maxX = lx;
+                    if (ly < minY) minY = ly;
+                    if (ly > maxY) maxY = ly;
+                    if (lz < minZ) minZ = lz;
+                    if (lz > maxZ) maxZ = lz;
+                }
+                // Sweep along -lightForward to exit the padded receiver AABB (extends minZ only).
+                float px = Math.Clamp(p.x, bmin.x, bmax.x);
+                float py = Math.Clamp(p.y, bmin.y, bmax.y);
+                float pz = Math.Clamp(p.z, bmin.z, bmax.z);
+                float tExit = float.PositiveInfinity;
+                if (sweepDir.x > 1e-7f) tExit = Math.Min(tExit, (bmax.x - px) / sweepDir.x);
+                else if (sweepDir.x < -1e-7f) tExit = Math.Min(tExit, (bmin.x - px) / sweepDir.x);
+                if (sweepDir.y > 1e-7f) tExit = Math.Min(tExit, (bmax.y - py) / sweepDir.y);
+                else if (sweepDir.y < -1e-7f) tExit = Math.Min(tExit, (bmin.y - py) / sweepDir.y);
+                if (sweepDir.z > 1e-7f) tExit = Math.Min(tExit, (bmax.z - pz) / sweepDir.z);
+                else if (sweepDir.z < -1e-7f) tExit = Math.Min(tExit, (bmin.z - pz) / sweepDir.z);
+                if (tExit > 0f && float.IsFinite(tExit))
+                {
+                    float sweptZ = lz - tExit;
+                    if (sweptZ < minZ) minZ = sweptZ;
+                }
+            }
         }
 
         /// <summary>The near plane offset the built-in pipeline's cascades keep: 0.1 radii minus 30, as

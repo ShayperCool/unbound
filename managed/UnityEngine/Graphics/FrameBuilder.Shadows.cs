@@ -536,6 +536,9 @@ namespace Unbound.Runtime
             int tile = cascades == 1 ? atlas : atlas / 2;
             int atlasHeight = BuiltinShadowAtlasHeight(atlas, cascades);
             bool soft = light.shadows == LightShadows.Soft && QualitySettings.shadows == ShadowQuality.All;
+            bool closeFit = Compat.RenderingMeasured && QualitySettings.shadowProjection == ShadowProjection.CloseFit;
+            Bounds receiverBounds = default;
+            if (closeFit && !TryComputeCloseFitReceiverBounds(context, light, out receiverBounds)) return null;
 
             // The camera's depth texture is only needed when collecting shadows in screen space.
             var depth = collectScreenSpace ? CameraDepth(context, width, height) : null;
@@ -559,10 +562,14 @@ namespace Unbound.Runtime
             var forward = light.transform.forward;
             Array.Clear(s_WorldToShadow, 0, s_WorldToShadow.Length);
             Array.Clear(s_SplitSpheres, 0, s_SplitSpheres.Length);
+            if (closeFit)
+            {
+                for (int c = 0; c < 4; c++) s_WorldToShadow[c * 16 + 15] = 1f;
+            }
             Vector4 splitsNear = default, splitsFar = default, radii = default;
             float near = context.NearClip;
             var parameters = default(ScriptableCullingParameters);
-            if (Compat.RenderingMeasured)
+            if (Compat.RenderingMeasured && !closeFit)
             {
                 Span<Plane> planes = stackalloc Plane[6];
                 Camera.BuiltinCullingPlanes(in context.Projection, in context.View, context.Position, context.Forward, context.NearClip, context.FarClip, context.HasExactCullingClips, planes);
@@ -577,17 +584,38 @@ namespace Unbound.Runtime
             // The whole atlas is cleared, then each cascade draws into its tile.
             SetupCamera(shadowTarget, new Rect(0, 0, atlas, atlasHeight), CameraClearFlags.Depth, Color.black, Matrix4x4.identity, Matrix4x4.identity, 0);
             RunLightEvent(camera, light, LightEvent.BeforeShadowMap, shadowMap);
+            float Ratio(int i) => i >= cascades - 1 ? 1f : i switch { 0 => ratios.x, 1 => ratios.y, _ => ratios.z };
             for (int c = 0; c < cascades; c++)
             {
-                if (!CullingResults.DirectionalShadowSlice(context, lightToWorld, c, cascades, ratios, tile, distance, out var view, out var projection, out var sphere, out float cullingNear, nearPlaneOffset: nearPlaneOffset))
-                    continue;
+                splitsNear[c] = c == 0 ? near : near + Ratio(c - 1) * (distance - near);
+                splitsFar[c] = near + Ratio(c) * (distance - near);
+                Matrix4x4 view, projection;
+                Vector4 sphere;
+                float cullingNear;
+                if (closeFit)
+                {
+                    const float CloseFitSplitRadiusSq = 1e18f;
+                    s_SplitSpheres[c * 4 + 3] = CloseFitSplitRadiusSq;
+                    radii[c] = CloseFitSplitRadiusSq;
+                    if (!CullingResults.DirectionalShadowSliceCloseFit(context, lightToWorld, c, cascades, ratios, tile, distance, in receiverBounds,
+                        out view, out projection, out cullingNear, nearPlaneOffset: nearPlaneOffset))
+                        continue;
+                    sphere = default;
+                }
+                else
+                {
+                    if (!CullingResults.DirectionalShadowSlice(context, lightToWorld, c, cascades, ratios, tile, distance,
+                        out view, out projection, out sphere, out cullingNear, nearPlaneOffset: nearPlaneOffset))
+                        continue;
+                }
                 var rect = cascades == 1 ? new Rect(0, 0, atlas, atlas) : new Rect((c % 2) * tile, (c / 2) * tile, tile, tile);
                 var cascadePass = (ShadowMapPass)((int)ShadowMapPass.DirectionalCascade0 << c);
                 SetupCamera(shadowTarget, rect, CameraClearFlags.Nothing, Color.black, view, projection, 0);
                 RunLightEvent(camera, light, LightEvent.BeforeShadowMapPass, shadowMap, cascadePass);
-                float half = 1f / Mathf.Max(projection.m00, 1e-8f);
+                float halfX = 1f / Mathf.Max(projection.m00, 1e-8f);
+                float halfY = 1f / Mathf.Max(projection.m11, 1e-8f);
                 float range = 2f / Mathf.Max(-projection.m22, 1e-8f);
-                float texel = 2f * half / tile;
+                float texel = 2f * Mathf.Max(halfX, halfY) / tile;
                 // The normal offset is the bias in texels, 3.65 times wider for the screen-space
                 // soft PCF filter's kernel; direct shadow map sampling (UNITY_NO_SCREENSPACE_SHADOWS)
                 // keeps 1x (measured: tests/projects/lighting's shadow_globals_* and
@@ -600,7 +628,12 @@ namespace Unbound.Runtime
                 GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, new Vector4(-forward.x, -forward.y, -forward.z, 0f));
                 var split = default(ShadowSplitData);
                 if (Compat.RenderingMeasured)
-                    CullingResults.CasterCullingPlanes(ref parameters, context.Position, context.NearClip, cullingNear, sphere, forward, ref split);
+                {
+                    if (closeFit)
+                        CullingResults.SetCloseFitCasterCullingPlanes(ref split, projection * view, cullingNear);
+                    else
+                        CullingResults.CasterCullingPlanes(ref parameters, context.Position, context.NearClip, cullingNear, sphere, forward, ref split);
+                }
                 DrawCasters(split);
                 RunLightEvent(camera, light, LightEvent.AfterShadowMapPass, shadowMap, cascadePass);
                 // Clip space to the cascade's tile of the atlas, depth as the shadow map stores it.
@@ -608,14 +641,22 @@ namespace Unbound.Runtime
                 var m = toTexture * projection * view;
                 if (c == 0) firstWorldToShadow = m;
                 for (int k = 0; k < 16; k++) s_WorldToShadow[c * 16 + k] = m[k % 4, k / 4];
-                s_SplitSpheres[c * 4] = sphere.x;
-                s_SplitSpheres[c * 4 + 1] = sphere.y;
-                s_SplitSpheres[c * 4 + 2] = sphere.z;
-                s_SplitSpheres[c * 4 + 3] = sphere.w * sphere.w;
-                radii[c] = sphere.w * sphere.w;
-                float Ratio(int i) => i >= cascades - 1 ? 1f : i switch { 0 => ratios.x, 1 => ratios.y, _ => ratios.z };
-                splitsNear[c] = c == 0 ? near : near + Ratio(c - 1) * (distance - near);
-                splitsFar[c] = near + Ratio(c) * (distance - near);
+                if (!closeFit)
+                {
+                    s_SplitSpheres[c * 4] = sphere.x;
+                    s_SplitSpheres[c * 4 + 1] = sphere.y;
+                    s_SplitSpheres[c * 4 + 2] = sphere.z;
+                    s_SplitSpheres[c * 4 + 3] = sphere.w * sphere.w;
+                    radii[c] = sphere.w * sphere.w;
+                }
+            }
+            if (closeFit)
+            {
+                for (int c = cascades; c < 4; c++)
+                {
+                    splitsNear[c] = splitsFar[c - 1];
+                    splitsFar[c] = splitsNear[c] * 1.01f;
+                }
             }
 
             GfxStream.Keyword("SHADOWS_DEPTH", false);
@@ -1291,17 +1332,119 @@ namespace Unbound.Runtime
             if (twoSided) GfxStream.CullOverride(null);
         }
 
+        /// <summary>Computes the aggregated world-space AABB of all camera-visible opaque
+        /// (<c>renderQueue &lt;= 2500</c>) shadow-receiving geometry for
+        /// <see cref="ShadowProjection.CloseFit"/> without allocating. Returns false when no
+        /// visible opaque receiver exists.</summary>
+        static bool TryComputeCloseFitReceiverBounds(CameraContext context, Light light, out Bounds receiverBounds)
+        {
+            receiverBounds = default;
+            int lightMask = light.cullingMask;
+            bool any = false;
+            Vector3 min = default, max = default;
+            if (s_DeferredBuiltinItemsPending)
+            {
+                int visCount = context.BuiltinVisibleCount;
+                var visSlots = context.BuiltinVisibleSlots;
+                if (visSlots != null && visCount > 0)
+                {
+                    for (int i = 0; i < visCount; i++)
+                    {
+                        var r = RenderRegistry.Renderers.SlotAt((int)(visSlots[i] & RenderWorldNative.SlotMask));
+                        if (!r || !r.receiveShadows || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                        if ((lightMask & (1 << r.m_GameObject.m_Layer)) == 0) continue;
+                        if (!HasOpaqueMaterialAndGeometry(r)) continue;
+                        var b = r.bounds;
+                        if (!IsFiniteBounds(in b)) continue;
+                        EncapsulateBounds(in b, ref any, ref min, ref max);
+                    }
+                }
+            }
+            else
+            {
+                var items = CollectionsMarshal.AsSpan(s_Items);
+                for (int i = 0; i < items.Length; i++)
+                {
+                    ref readonly var item = ref items[i];
+                    if (item.Queue > (int)RenderQueue.GeometryLast) continue;
+                    if (!ReceivesShadows(in item)) continue;
+                    if ((lightMask & (1 << LayerOf(in item))) == 0) continue;
+                    var b = BoundsOf(in item);
+                    if (!IsFiniteBounds(in b)) continue;
+                    EncapsulateBounds(in b, ref any, ref min, ref max);
+                }
+            }
+            if (!any) return false;
+            receiverBounds.SetMinMax(min, max);
+            return true;
+        }
+
+        static bool HasOpaqueMaterialAndGeometry(Renderer r)
+        {
+            if (r is MeshRenderer mr)
+            {
+                if (mr.CachedFilterMesh() == null && !mr.UsesCombinedStaticMesh(out _)
+                    && !(TextMesh.HasAnyLive && TextMesh.Of(r.m_GameObject) != null))
+                    return false;
+            }
+            else if (r is SkinnedMeshRenderer smr && smr.sharedMesh == null)
+            {
+                return false;
+            }
+            var mats = r.m_Materials;
+            if (mats == null || mats.Length == 0) return false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                var m = mats[i];
+                if (m != null && m.renderQueue <= (int)RenderQueue.GeometryLast) return true;
+            }
+            return false;
+        }
+
+        static bool IsFiniteBounds(in Bounds b) =>
+            float.IsFinite(b.center.x) && float.IsFinite(b.center.y) && float.IsFinite(b.center.z)
+            && float.IsFinite(b.extents.x) && float.IsFinite(b.extents.y) && float.IsFinite(b.extents.z);
+
+        static void EncapsulateBounds(in Bounds b, ref bool any, ref Vector3 min, ref Vector3 max)
+        {
+            var bmin = b.min;
+            var bmax = b.max;
+            if (!any)
+            {
+                any = true;
+                min = bmin;
+                max = bmax;
+                return;
+            }
+            if (bmin.x < min.x) min.x = bmin.x;
+            if (bmin.y < min.y) min.y = bmin.y;
+            if (bmin.z < min.z) min.z = bmin.z;
+            if (bmax.x > max.x) max.x = bmax.x;
+            if (bmax.y > max.y) max.y = bmax.y;
+            if (bmax.z > max.z) max.z = bmax.z;
+        }
+
         /// <summary>_LightShadowData: the light's shadow darkness (1 - strength), the far plane over
-        /// the shadow distance, and the fade from half to 0.7 of the distance (measured).</summary>
+        /// the shadow distance, and the fade scale/offset (StableFit: sphere fade from 0.5 to 0.7
+        /// of distance, offset -2.5; CloseFit: linear Z fade from 0.8 to 1.0 of distance, offset
+        /// -4.0; measured on Unity 6000.0.71f1).</summary>
         static Vector4 LightShadowData(Light light, CameraContext context)
         {
             float distance = Mathf.Max(Mathf.Min(QualitySettings.shadowDistance, context.FarClip), 1e-4f);
-            return new Vector4(1f - light.shadowStrength, context.FarClip / distance, 1f / (0.2f * distance), -2.5f);
+            float fadeOffset = Compat.RenderingMeasured && QualitySettings.shadowProjection == ShadowProjection.CloseFit ? -4f : -2.5f;
+            return new Vector4(1f - light.shadowStrength, context.FarClip / distance, 1f / (0.2f * distance), fadeOffset);
         }
 
-        /// <summary>The fade's center: 0.3 of the shadow distance along the view (measured).</summary>
+        /// <summary>The fade's center and type: StableFit fades radially from 0.3 of the shadow
+        /// distance along the view (w = 1); CloseFit fades linearly in view Z (0, 0, 0, 0; measured
+        /// on Unity 6000.0.71f1).</summary>
         static void SetShadowFade(CameraContext context)
         {
+            if (Compat.RenderingMeasured && QualitySettings.shadowProjection == ShadowProjection.CloseFit)
+            {
+                GfxStream.GlobalVector(s_ShadowFadeCenterAndTypeId, Vector4.zero);
+                return;
+            }
             float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             var fadeCenter = context.Position + context.Forward * (0.3f * distance);
             GfxStream.GlobalVector(s_ShadowFadeCenterAndTypeId, new Vector4(fadeCenter.x, fadeCenter.y, fadeCenter.z, 1f));

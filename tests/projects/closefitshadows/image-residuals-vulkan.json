@@ -1,0 +1,32 @@
+{
+  "control_narrow_stable_hard": {
+    "pixels": 1,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along shadow/geometry edges: 1 pixel by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "control_receiver_bounds": {
+    "pixels": 28,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along CloseFit shadow edges: up to 28 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "narrow_close_hard": {
+    "pixels": 28,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along CloseFit shadow edges: up to 28 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "narrow_close_soft": {
+    "pixels": 26,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along CloseFit soft shadow penumbra: up to 26 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "wide_close_cascades2": {
+    "pixels": 5,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along 2-cascade CloseFit shadow edges: up to 5 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "wide_close_cascades4": {
+    "pixels": 6,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along 4-cascade CloseFit soft shadow edges: up to 6 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  }
+}
