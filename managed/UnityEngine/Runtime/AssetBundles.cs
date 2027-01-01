@@ -1,9 +1,12 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Unbound.Runtime;
+using BundleEntry = (string Name, int PreloadIndex, int PreloadSize, long Asset);
 
 namespace UnityEngine
 {
@@ -17,7 +20,7 @@ namespace UnityEngine
     {
         internal ulong m_NativeId;
         internal readonly List<string> m_Files = new List<string>();
-        internal readonly List<(string Name, int PreloadIndex, int PreloadSize, long Asset)> m_Container = new List<(string, int, int, long)>();
+        internal readonly List<BundleEntry> m_Container = new();
         internal readonly List<long> m_PreloadTable = new List<long>();
         internal readonly List<bool> m_PreloadIsLocal = new List<bool>();
         internal string m_AssetFile;
@@ -726,6 +729,7 @@ namespace UnityEngine
 
         internal void ReadContentsDocument(YNode body)
         {
+            ClearNameIndexes();
             m_Name = body.Str("m_Name");
             if (string.IsNullOrEmpty(m_Name)) m_Name = body.Str("m_AssetBundleName");
             m_IsStreamedScene = body.Bool("m_IsStreamedSceneAssetBundle");
@@ -751,7 +755,10 @@ namespace UnityEngine
 
         // ------------------------------------------------------------ assets
 
-        Object Resolve(long fileId) => m_AssetFile == null || fileId == 0 ? null : BundleFiles.Load("bundle:" + m_AssetFile, fileId);
+        string m_AssetGuid;
+        string AssetGuid => m_AssetFile == null ? null : m_AssetGuid ??= "bundle:" + m_AssetFile;
+
+        Object Resolve(long fileId) => m_AssetFile == null || fileId == 0 ? null : BundleFiles.Load(AssetGuid, fileId);
 
         // m_PathFlags bits: a name without '/' may be an asset's file name without its extension (1)
         // or with it (2); the name is lower-cased before it is compared (4), as BuildPipeline stores
@@ -759,38 +766,123 @@ namespace UnityEngine
         const int PathFlagFileName = 1, PathFlagFileNameWithExtension = 2, PathFlagLowerCase = 4;
         const int PathFlagsAll = PathFlagFileName | PathFlagFileNameWithExtension | PathFlagLowerCase;
 
+        // Stored paths are immutable once the header has been read. The indexes borrow slices of
+        // those strings, so even long file names cost no additional string storage.
+        sealed class NameComparer : IEqualityComparer<ReadOnlyMemory<char>>
+        {
+            internal static readonly NameComparer Instance = new();
+            public bool Equals(ReadOnlyMemory<char> x, ReadOnlyMemory<char> y) => x.Span.SequenceEqual(y.Span);
+            public int GetHashCode(ReadOnlyMemory<char> key) => string.GetHashCode(key.Span);
+        }
+
+        // Most names have just one match. Keep that entry inline and allocate a list only for
+        // repeated names. Like the previous scan, a lookup snapshots its matches before loading.
+        internal readonly struct NameMatches : IReadOnlyList<BundleEntry>
+        {
+            readonly BundleEntry m_First;
+            readonly List<BundleEntry> m_Others;
+
+            internal NameMatches(BundleEntry first, List<BundleEntry> others = null)
+                => (m_First, m_Others) = (first, others);
+
+            internal NameMatches Append(BundleEntry entry)
+            {
+                var others = m_Others ?? new List<BundleEntry>();
+                others.Add(entry);
+                return new NameMatches(m_First, others);
+            }
+
+            public int Count => m_First.Name == null ? 0 : 1 + (m_Others?.Count ?? 0);
+            public BundleEntry this[int index]
+            {
+                get
+                {
+                    if ((uint)index >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+                    return index == 0 ? m_First : m_Others[index - 1];
+                }
+            }
+
+            public IEnumerator<BundleEntry> GetEnumerator()
+            {
+                for (int i = 0; i < Count; i++) yield return this[i];
+            }
+
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        enum NameKind { Path, Stem, File }
+
+        sealed class NameIndex : Dictionary<ReadOnlyMemory<char>, NameMatches>
+        {
+            internal NameIndex(List<BundleEntry> entries, NameKind kind) : base(entries.Count, NameComparer.Instance)
+            {
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var key = entries[i].Name.AsMemory();
+                    if (kind != NameKind.Path)
+                    {
+                        key = key.Slice(key.Span.LastIndexOf('/') + 1);
+                        if (kind == NameKind.Stem)
+                            key = key.Slice(0, Path.GetFileNameWithoutExtension(key.Span).Length);
+                    }
+                    ref var matches = ref CollectionsMarshal.GetValueRefOrAddDefault(this, key, out bool exists);
+                    matches = exists ? matches.Append(entries[i]) : new NameMatches(entries[i]);
+                }
+            }
+        }
+
+        NameIndex m_ExactNames, m_FileNames, m_FileNamesWithExtension;
+
+        void ClearNameIndexes()
+        {
+            m_ExactNames = m_FileNames = m_FileNamesWithExtension = null;
+            m_AssetGuid = null;
+        }
+
         /// <summary>The container entries a name finds, as Unity 6000.0.71f1 looks them up
         /// (tests/projects/bundlenames): backslashes read as '/', lower case when the bundle's names
         /// are, then the stored names compared exactly. Only when that finds none and the name has
         /// no '/', the entries whose file name (without, then with its extension) equals it.</summary>
-        internal List<(string Name, int PreloadIndex, int PreloadSize, long Asset)> Lookup(string name)
+        internal NameMatches Lookup(string name)
         {
-            var query = name.Replace('\\', '/');
-            if ((m_PathFlags & PathFlagLowerCase) != 0) query = AsciiLower(query);
-            var found = m_Container.FindAll(c => string.Equals(c.Name, query, StringComparison.Ordinal));
-            if (found.Count > 0 || query.IndexOf('/') >= 0) return found;
-            if ((m_PathFlags & PathFlagFileName) != 0)
-                found = m_Container.FindAll(c => string.Equals(Path.GetFileNameWithoutExtension(FileName(c.Name)), query, StringComparison.Ordinal));
-            if (found.Count == 0 && (m_PathFlags & PathFlagFileNameWithExtension) != 0)
-                found = m_Container.FindAll(c => string.Equals(FileName(c.Name), query, StringComparison.Ordinal));
-            return found;
+            bool lower = (m_PathFlags & PathFlagLowerCase) != 0;
+            if (!name.Contains('\\') && (!lower || !name.AsSpan().ContainsAnyInRange('A', 'Z')))
+                return LookupNormalized(name.AsMemory());
+
+            var buffer = ArrayPool<char>.Shared.Rent(name.Length);
+            try
+            {
+                for (int i = 0; i < name.Length; i++)
+                    buffer[i] = name[i] == '\\' ? '/' : lower ? AsciiLower(name[i]) : name[i];
+                return LookupNormalized(buffer.AsMemory(0, name.Length));
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buffer);
+            }
         }
 
-        static string FileName(string path) => path.Substring(path.LastIndexOf('/') + 1);
+        NameMatches LookupNormalized(ReadOnlyMemory<char> query)
+        {
+            if (m_Container.Count == 0) return default;
+            var exact = m_ExactNames ??= new NameIndex(m_Container, NameKind.Path);
+            if (exact.TryGetValue(query, out var matches) || query.Span.Contains('/')) return matches;
+            if ((m_PathFlags & PathFlagFileName) != 0)
+            {
+                var stems = m_FileNames ??= new NameIndex(m_Container, NameKind.Stem);
+                if (stems.TryGetValue(query, out matches)) return matches;
+            }
+            if ((m_PathFlags & PathFlagFileNameWithExtension) != 0)
+            {
+                var files = m_FileNamesWithExtension ??= new NameIndex(m_Container, NameKind.File);
+                files.TryGetValue(query, out matches);
+            }
+            return matches;
+        }
 
         /// <summary>Lower case for ASCII letters only, independently of the current culture; other
         /// characters stay (asset names: tests/projects/bundlenames; bundle names: manifestadapters).</summary>
         internal static char AsciiLower(char c) => c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
-
-        static string AsciiLower(string s)
-        {
-            int i = 0;
-            while (i < s.Length && AsciiLower(s[i]) == s[i]) i++;
-            if (i == s.Length) return s;
-            var chars = s.ToCharArray();
-            for (; i < chars.Length; i++) chars[i] = AsciiLower(chars[i]);
-            return new string(chars);
-        }
 
         static Object Typed(Object o, Type type)
         {
@@ -816,7 +908,7 @@ namespace UnityEngine
         public Object LoadAsset(string name) => LoadAsset(name, typeof(Object));
         public T LoadAsset<T>(string name) where T : Object => (T)LoadAsset(name, typeof(T));
 
-        void PreloadSubset((string Name, int PreloadIndex, int PreloadSize, long Asset) entry)
+        void PreloadSubset(BundleEntry entry)
         {
             if (m_AssetFile == null || entry.Asset == 0) return;
             var ids = new List<long>(1 + Math.Max(0, entry.PreloadSize)) { entry.Asset };
@@ -827,7 +919,7 @@ namespace UnityEngine
                 if (id != 0 && (i >= m_PreloadIsLocal.Count || m_PreloadIsLocal[i]) && seen.Add(id))
                     ids.Add(id);
             }
-            BundleFiles.LoadSubset("bundle:" + m_AssetFile, ids);
+            BundleFiles.LoadSubset(AssetGuid, ids);
         }
 
         public Object LoadAsset(string name, Type type)
@@ -835,9 +927,11 @@ namespace UnityEngine
             CheckName(name);
             if (type == null) throw new NullReferenceException("The input type cannot be null.");
             ThrowIfUnloaded();
-            string fileGuid = m_AssetFile != null ? "bundle:" + m_AssetFile : null;
-            foreach (var entry in Lookup(name))
+            string fileGuid = AssetGuid;
+            var matches = Lookup(name);
+            for (int index = 0; index < matches.Count; index++)
             {
+                var entry = matches[index];
                 if (fileGuid != null && BundleFiles.TryGetLoaded(fileGuid, entry.Asset, out var existing))
                 {
                     var direct = Typed(existing, type);
@@ -867,8 +961,10 @@ namespace UnityEngine
             CheckName(name);
             ThrowIfUnloaded();
             var result = new List<Object>();
-            foreach (var entry in Lookup(name))
+            var matches = Lookup(name);
+            for (int index = 0; index < matches.Count; index++)
             {
+                var entry = matches[index];
                 PreloadSubset(entry);
                 var main = Resolve(entry.Asset);
                 var o = Typed(main, type);
@@ -917,7 +1013,7 @@ namespace UnityEngine
                     if (assetId != 0 && seen.Add(assetId)) allSeeds.Add(assetId);
                 }
                 if (allSeeds.Count > 0)
-                    BundleFiles.LoadSubset("bundle:" + m_AssetFile, allSeeds);
+                    BundleFiles.LoadSubset(AssetGuid, allSeeds);
             }
             var result = new List<Object>();
             foreach (var entry in m_Container)
@@ -1007,6 +1103,7 @@ namespace UnityEngine
             for (int i = 0; i < m_Files.Count; i++) BundleFiles.Unregister(m_Files[i], unloadAllLoadedObjects);
             m_Files.Clear();
             m_Files.TrimExcess();
+            ClearNameIndexes();
             m_Container.Clear();
             m_Container.TrimExcess();
             m_PreloadTable.Clear();
