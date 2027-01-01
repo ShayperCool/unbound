@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -58,6 +60,48 @@ namespace UnityEngine.Tests
             var bundle = Bundle(7, "data", "assets/a/data.asset");
             Assert.Single(bundle.Lookup("data"));
             Assert.Empty(bundle.Lookup("x"));
+        }
+
+        [Fact]
+        public void LookupPreservesPriorityAndRepeatedEntries()
+        {
+            // Keep the existing container order, including nonadjacent duplicate paths.
+            // Unity does not promise a particular winner for ambiguous file names.
+            var bundle = new AssetBundle();
+            bundle.m_Container.Add(("assets/z/icon.png", 0, 1, 10));
+            bundle.m_Container.Add(("assets/a/icon.png.asset", 1, 1, 20));
+            bundle.m_Container.Add(("assets/b/icon.png", 2, 1, 30));
+            bundle.m_Container.Add(("assets/z/icon.png", 3, 1, 40));
+            Assert.Equal(new long[] { 10, 40 }, bundle.Lookup(@"Assets\Z\Icon.png").Select(e => e.Asset));
+            Assert.Equal(new long[] { 10, 30, 40 }, bundle.Lookup("ICON").Select(e => e.Asset));
+            // An extensionless match takes precedence over a file name with its extension.
+            Assert.Equal(20, Assert.Single(bundle.Lookup("Icon.png")).Asset);
+            Assert.False(bundle.Contains(@"z\icon.png"));
+        }
+
+        [Theory]
+        [InlineData(100)]
+        [InlineData(10_000)]
+        public void WarmNameLookupsAllocateNothing(int size)
+        {
+            var bundle = new AssetBundle();
+            for (int i = 0; i < size; i++)
+                bundle.m_Container.Add(($"assets/audio/item{i:D5}.wav", 0, 0, i + 1));
+
+            static int Hits(AssetBundle b) =>
+                b.Lookup("assets/audio/item00000.wav").Count + b.Lookup("item00000").Count
+                + b.Lookup("item00000.wav").Count + b.Lookup("missing").Count
+                + (b.Contains(@"Assets\Audio\Item00000.wav") ? 1 : 0)
+                + (b.Contains("ITEM00000.WAV") ? 1 : 0);
+
+            for (int i = 0; i < 5; i++) Assert.Equal(5, Hits(bundle));
+            AllocationMeasurement.EmptyAllocationContext();
+            int hits = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 20; i++) hits += Hits(bundle);
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(100, hits);
+            Assert.Equal(0L, bytes);
         }
 
         [Fact]

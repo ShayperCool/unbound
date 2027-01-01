@@ -250,6 +250,64 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void AmbiguousNamesKeepTypeFilteringOrderAndUnloadIsolation()
+        {
+            // The first three paths reproduce the 6000.0.71f1 Editor control. The last
+            // entry repeats an asset to check ordered deduplication independently.
+            var header = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: duplicates
+  m_PathFlags: 7
+  m_Container:
+  - first: assets/a/note.txt
+    second:
+      asset: {fileID: 10}
+  - first: assets/b/note.png
+    second:
+      asset: {fileID: 20}
+  - first: assets/z/note.txt
+    second:
+      asset: {fileID: 30}
+  - first: assets/z/note.txt
+    second:
+      asset: {fileID: 10}
+"));
+            s_OpenFiles = new[] { "CAB-duplicates" };
+            s_LoadDocuments = MakeBundleDocProvider(header, new[] { header,
+                TextDoc(10, "note", "first"), TextureDoc(20, "note"), TextDoc(30, "note", "last") });
+            var bundle = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotNull(bundle);
+            var first = Assert.IsType<TextAsset>(bundle.LoadAsset("NoTe"));
+            Assert.Equal("first", first.text);
+            var last = bundle.LoadAsset<TextAsset>(@"Assets\Z\Note.txt");
+            Assert.Equal("last", last.text);
+            var texture = bundle.LoadAsset<Texture2D>("NOTE");
+            Assert.NotNull(texture);
+            Assert.Same(texture, bundle.LoadAsset("Note.png"));
+            Assert.Null(bundle.LoadAsset<Texture2D>("note.txt"));
+            Assert.Equal(new[] { first, last }, bundle.LoadAssetWithSubAssets<TextAsset>("NOTE.TXT"));
+            Assert.Equal(new Object[] { first, texture, last }, bundle.LoadAssetWithSubAssets("note"));
+            Assert.Equal(new Object[] { first, texture, last }, bundle.LoadAllAssets());
+            Assert.Null(bundle.LoadAsset("missing"));
+            Assert.Empty(bundle.LoadAssetWithSubAssets("missing"));
+
+            bundle.Unload(false);
+            Assert.False(bundle.Contains("Note"));
+            Assert.False(bundle.Contains("assets/a/note.txt"));
+            Assert.Throws<NullReferenceException>(() => bundle.LoadAsset("note"));
+            Assert.Throws<NullReferenceException>(() => bundle.LoadAssetWithSubAssets("note"));
+            Assert.Equal("first", first.text);
+
+            var reloaded = AssetBundle.LoadFromMemory(bundleHeader);
+            Assert.NotSame(first, reloaded.LoadAsset("note"));
+            Assert.Equal("first", reloaded.LoadAsset<TextAsset>("note").text);
+            reloaded.Unload(true);
+            Assert.False(reloaded.Contains("note.txt"));
+            Object.DestroyImmediate(first, true);
+            Object.DestroyImmediate(last, true);
+            Object.DestroyImmediate(texture, true);
+        }
+
+        [Fact]
         public void UnloadFalseReleasesBundleMetadataWhileKeepingLoadedAssetsUsableAndUnloadTrueDestroysThem()
         {
             var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
@@ -926,6 +984,9 @@ namespace UnityEngine.Tests
                 Assert.Contains(sprites, s => s.name == "sheet_0");
                 Assert.Contains(sprites, s => s.name == "sheet_1");
                 Assert.DoesNotContain(sprites, s => s.name == "other_0");
+
+                Assert.Equal(sprites, bundle.LoadAssetWithSubAssets<Sprite>("SHEET"));
+                Assert.Equal(sprites, bundle.LoadAssetWithSubAssets<Sprite>("Sheet.png"));
 
                 var allObjs = bundle.LoadAssetWithSubAssets("assets/sheet.png", typeof(Object));
                 Assert.Equal(3, allObjs.Length);
