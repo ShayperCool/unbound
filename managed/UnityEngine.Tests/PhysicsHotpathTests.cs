@@ -50,7 +50,7 @@ namespace UnityEngine.Tests
     /// lifecycle cleanup, plus 2D Box2D baseline timing.
     /// </summary>
     [Collection("Physics")]
-    public sealed unsafe class PhysicsHotpathTests : IDisposable
+    public sealed unsafe partial class PhysicsHotpathTests : IDisposable
     {
         const float Dt = 0.02f;
         readonly ITestOutputHelper m_Output;

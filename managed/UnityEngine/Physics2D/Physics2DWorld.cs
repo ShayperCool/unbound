@@ -127,6 +127,7 @@ namespace Unbound.Runtime
         static bool s_MembershipPending;
         static long s_LayerVersion = 1;
         static long s_MassVersion = 1;
+        internal static long s_EffectorPairVisits;
         internal static long s_SyncFullRuns;
         internal static long s_SyncSkippedRuns;
         internal static void NotifyLayerChanged() => s_LayerVersion++;
@@ -1700,6 +1701,7 @@ namespace Unbound.Runtime
         internal static IEnumerable<Pair> PairsOf(Collider2D c)
         {
             var pairs = SpaceOf(c).ContactPairs;
+            s_EffectorPairVisits += pairs.Count;
             for (int i = 0; i < pairs.Count; i++)
             {
                 var p = pairs[i];

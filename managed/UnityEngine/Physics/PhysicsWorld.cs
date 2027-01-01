@@ -158,6 +158,7 @@ namespace Unbound.Runtime
         static long s_LayerVersion = 1;
         static long s_MaterialVersion = 1;
         static long s_MassVersion = 1;
+        internal static long s_MigrationScans;
         internal static long s_SyncFullRuns;
         internal static long s_SyncSkippedRuns;
         internal static long WheelTopologyVersion => s_WheelTopologyVersion;
@@ -292,6 +293,7 @@ namespace Unbound.Runtime
 
         static void Migrate()
         {
+            s_MigrationScans++;
             s_MigrationPending = false;
             List<Rigidbody> bodies = null;
             List<ArticulationBody> articulations = null;

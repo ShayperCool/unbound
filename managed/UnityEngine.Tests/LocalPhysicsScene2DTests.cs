@@ -281,6 +281,91 @@ namespace UnityEngine.Tests
             Assert.Same(sameScene, joint.connectedBody);
         }
 
+        static BoxCollider2D Volume(GameObject owner, float x, float width)
+        {
+            var source = owner.AddComponent<BoxCollider2D>();
+            source.isTrigger = true;
+            source.usedByEffector = true;
+            source.offset = new Vector2(x, 0f);
+            source.size = new Vector2(width, 4f);
+            return source;
+        }
+
+        [Fact]
+        public void VolumeForcesKeepCompoundSelectionAndVariationOrderAcrossExits()
+        {
+            var scene = LocalScene();
+            var physics = scene.GetPhysicsScene2D();
+            var wind = Make("Wind", Vector2.zero, scene);
+            Volume(wind, 4f, 2f); // First source sees only the right body.
+            Volume(wind, 0f, 12f);
+            var area = wind.AddComponent<AreaEffector2D>();
+            area.forceMagnitude = 10f;
+            area.forceVariation = 5f;
+            var random = area.m_Random;
+            var radial = Make("Radial", Vector2.zero, scene);
+            Volume(radial, 1f, 1f); // First contact selects the second fixture.
+            Volume(radial, -1f, 1f);
+            var point = radial.AddComponent<PointEffector2D>();
+            point.forceTarget = EffectorSelection2D.Collider;
+            point.forceMagnitude = 3f;
+
+            var compound = Box("Compound", Vector2.zero, scene);
+            compound.gravityScale = 0f;
+            var left = compound.GetComponent<BoxCollider2D>();
+            left.offset = Vector2.left;
+            compound.gameObject.AddComponent<BoxCollider2D>().offset = Vector2.right;
+            var right = Box("Right", Vector2.right * 4f, scene);
+            right.gravityScale = 0f;
+
+            Step(physics, 1);
+            // Once per body, in source order. The earliest attached fixture on the
+            // compound points left even though the right-hand source was visited first.
+            Assert.Equal(10f + 5f * random.NextValue(), right.totalForce.x);
+            Assert.Equal(10f + 5f * random.NextValue() - 3f, compound.totalForce.x);
+            right.totalForce = compound.totalForce = Vector2.zero;
+            right.position = Vector2.right * 20f;
+            left.enabled = false;
+            left.enabled = true; // Rebuilt at the end of the fixture list.
+            Step(physics, 1);
+            Assert.Equal(Vector2.zero, right.totalForce);
+            Assert.Equal(10f + 5f * random.NextValue() + 3f, compound.totalForce.x);
+            compound.totalForce = Vector2.zero;
+            compound.position = Vector2.right * 25f;
+            Step(physics, 1);
+            Assert.Equal(Vector2.zero, compound.totalForce);
+            Assert.Equal(random, area.m_Random);
+        }
+
+        [Fact]
+        public void BuoyancyCountsEachShapeOnceInTheSteppedScene()
+        {
+            var a = LocalScene();
+            var b = LocalScene();
+            var water = Make("Water", Vector2.zero, a);
+            Volume(water, 0f, 6f);
+            Volume(water, 0f, 6f);
+            var buoyancy = water.AddComponent<BuoyancyEffector2D>();
+            buoyancy.surfaceLevel = 2f;
+            buoyancy.flowMagnitude = 4f;
+            var body = Box("Floating", Vector2.zero, a);
+            body.gravityScale = 0f;
+            body.gameObject.AddComponent<BoxCollider2D>().offset = Vector2.right * 2f;
+            var other = Box("Other", Vector2.zero, b);
+            other.gravityScale = 0f;
+            Step(a.GetPhysicsScene2D(), 1);
+            Assert.Equal(8f, body.totalForce.x);
+            body.totalForce = Vector2.zero;
+            long visits = Unbound.Runtime.Physics2DWorld.s_EffectorPairVisits;
+            Step(b.GetPhysicsScene2D(), 1);
+            Assert.Equal(visits, Unbound.Runtime.Physics2DWorld.s_EffectorPairVisits);
+            Assert.Equal(Vector2.zero, body.totalForce);
+            Assert.Equal(Vector2.zero, other.totalForce);
+            body.position = Vector2.right * 10f;
+            Step(a.GetPhysicsScene2D(), 1);
+            Assert.Equal(Vector2.zero, body.totalForce);
+        }
+
         [Fact]
         public void EffectorsActOnlyInTheStepOfTheirPhysicsScene()
         {

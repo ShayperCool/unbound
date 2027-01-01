@@ -250,6 +250,58 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void FirstQueryFollowsSceneTransfers()
+        {
+            var a = LocalScene();
+            var b = LocalScene();
+            var at = new Vector3(150f, 5f, 0f);
+            var ball = Ball("Transferred", at);
+            var collider = ball.GetComponent<SphereCollider>();
+            var buffer = new Collider[2];
+            var parent = In(a, () => Floor("Parent", at + Vector3.right * 20f));
+            var first = a.GetPhysicsScene();
+            var second = b.GetPhysicsScene();
+            Physics.SyncTransforms();
+            long before = Unbound.Runtime.PhysicsWorld.s_MigrationScans;
+
+            // Reparent defers 3D membership until physics access. Moving the root back
+            // through a scene merge has to carry both the body and its shape.
+            ball.transform.SetParent(parent.transform, true);
+            Check(first, Physics.defaultPhysicsScene);
+            Assert.Equal(before + 1, Unbound.Runtime.PhysicsWorld.s_MigrationScans);
+            SceneManager.MergeScenes(a, b);
+            Check(second, first);
+            Object.DontDestroyOnLoad(parent);
+            Check(Physics.defaultPhysicsScene, second);
+            SceneManager.MoveGameObjectToScene(parent, b);
+            Check(second, Physics.defaultPhysicsScene);
+
+            void Check(PhysicsScene destination, PhysicsScene source)
+            {
+                Assert.Equal(1, destination.OverlapSphere(at, .25f, buffer, Physics.AllLayers, QueryTriggerInteraction.UseGlobal));
+                Assert.Same(collider, buffer[0]);
+                Assert.False(source.Raycast(at + Vector3.up * 2f, Vector3.down, 4f));
+                Assert.Same(collider.m_Space, ball.GetComponent<Rigidbody>().m_Space);
+            }
+        }
+
+        [Fact]
+        public void LocalWorldCreationRechecksRegisteredComponents()
+        {
+            // Internal load ordering control: ownership changes without a new GameObject scene handle.
+            var scene = SceneManager.CreateScene("LateLocal" + s_Created++);
+            m_Scenes.Add(scene);
+            var at = new Vector3(180f, 5f, 0f);
+            var ball = In(scene, () => Ball("AlreadyRegistered", at));
+            var start = at + Vector3.up * 2f;
+            Assert.True(Physics.Raycast(start, Vector3.down, 4f));
+            Unbound.Runtime.PhysicsWorld.CreateLocal(scene.handle);
+            Assert.True(scene.GetPhysicsScene().Raycast(start, Vector3.down, out var hit, 4f));
+            Assert.Same(ball.GetComponent<Collider>(), hit.collider);
+            Assert.False(Physics.Raycast(start, Vector3.down, 4f));
+        }
+
+        [Fact]
         public void MoveGameObjectToSceneMovesItsBody()
         {
             var local = LocalScene();
