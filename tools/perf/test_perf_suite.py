@@ -538,19 +538,56 @@ class MainBaselineGateTests(unittest.TestCase):
             ):
                 self.assertEqual(perf.main(argv), 1)
             tier1.assert_called_once()
-            self.assertEqual(seen, [base] * 4 + [perf.ROOT] * 4)  # warmup and three runs
+            # Warmup and three runs per side, then repeat in reverse order to confirm p95.
+            self.assertEqual(seen, [base] * 4 + [perf.ROOT] * 8 + [base] * 4)
             doc = json.loads(opts.json_out.read_text(encoding="utf-8"))
             md = opts.markdown_out.read_text(encoding="utf-8")
             comp = doc["comparison"]
             self.assertEqual(comp["status"], "compared")
             self.assertFalse(comp["passed"])
             self.assertEqual(len(comp["timing_failures"]), 1)
+            self.assertEqual(len(comp["first_attempt"]["timing_failures"]), 1)
             self.assertEqual(comp["baseline_profile"], "ci-linux-x86_64")
             self.assertEqual(comp["baseline_git_sha"], "abc123456789")
             self.assertIn("abc123456789", md)
             self.assertIn(hw["git_sha"], md)
             self.assertIn("Comparison status: `compared`", md)
             self.assertNotIn(tmp, md + json.dumps(doc))
+
+    def test_p95_retry(self):
+        baseline = _sample_metrics()
+        for metric in baseline.values():
+            if isinstance(metric, dict):
+                metric["sample_count"] = 25
+        spike = deepcopy(baseline)
+        spike["draw_batch_parse_5k_us"]["p95"] *= 10
+        other = deepcopy(baseline)
+        other["transform_hierarchy_4k_us"]["p95"] *= 10
+        alloc = deepcopy(spike)
+        alloc["draw_batch_parse_1k_us"]["alloc_count"] = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            out = Path(tmp) / "summary.json"
+            for attempt, repeat, expected in ((spike, other, 0), (spike, alloc, 1), (alloc, None, 1)):
+                samples = [baseline, attempt] + ([repeat, baseline] if repeat else [])
+                with (
+                    self.subTest(retry=repeat is not None, expected=expected),
+                    mock.patch.object(perf, "detect_git_sha", side_effect=["123456789abc", "abc123456789"]),
+                    mock.patch.object(perf, "build_tier2_benchmark"),
+                    mock.patch.object(perf, "run_tier2_benchmarks", side_effect=samples) as run,
+                ):
+                    rc = perf.main(["--mode", "ci", "--skip-tier1", "--compare-checkout", tmp,
+                                    "--fail-on-timing-regression", "100", "--json-out", str(out)])
+                    self.assertEqual(rc, expected)
+                    self.assertEqual(run.call_count, len(samples))
+                    comp = json.loads(out.read_text(encoding="utf-8"))["comparison"]
+                    self.assertEqual(bool(comp["deterministic_failures"]), bool(expected))
+                    if not expected:
+                        self.assertTrue(comp["passed"])
+                        self.assertEqual(comp["timing_failures"], [])
+                        self.assertEqual(len(comp["first_attempt"]["timing_failures"]), 1)
+                        self.assertTrue(any(r["status"] == "WARN" for r in comp["rows"]))
+                        self.assertIn("Draw batch parse (5k) p95", perf.render_comparison_markdown(comp))
 
     def test_ci_no_source(self):
         with tempfile.TemporaryDirectory() as tmp:

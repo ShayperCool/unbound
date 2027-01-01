@@ -635,6 +635,7 @@ def compare_baselines(
     fail_on_timing_regression_pct: float | None = None,
     required_metrics: Sequence[str] = REQUIRED_METRIC_KEYS,
     requested_baseline: str | None = None,
+    confirm_p95: set[str] | None = None,
 ) -> dict[str, Any]:
     """Compare current metrics against a recorded baseline and classify regressions.
 
@@ -726,10 +727,14 @@ def compare_baselines(
 
         row_status = "OK"
         if kind == "timing" and fail_on_timing_regression_pct is not None and delta_pct > fail_on_timing_regression_pct:
-            row_status = "FAIL"
-            timing_failures.append(
-                f"{label}: +{delta_pct:.1f}% exceeds threshold +{fail_on_timing_regression_pct:.1f}%"
-            )
+            if field == "p95" and confirm_p95 is not None and key not in confirm_p95:
+                # This spike appeared only on the second pair of measurements.
+                row_status = "WARN"
+            else:
+                row_status = "FAIL"
+                timing_failures.append(
+                    f"{label}: +{delta_pct:.1f}% exceeds threshold +{fail_on_timing_regression_pct:.1f}%"
+                )
         elif delta_pct > 15.0:
             row_status = "WARN"
         elif delta_pct < -5.0:
@@ -883,11 +888,19 @@ def render_comparison_markdown(comparison: dict[str, Any], tier1: dict[str, Any]
         threshold = comparison.get("timing_threshold_pct")
         lines.append("")
         lines.append(
-            f"Timing gate: p50 and eligible p95 fail above +{threshold:g}%. Changes above +15% warn."
+            f"Timing gate: p50 and eligible p95 fail above +{threshold:g}%. Smaller increases above +15% warn."
             if threshold is not None else "Timing changes are informational."
         )
     if comparison.get("reason"):
         lines.append(f"> {comparison['reason']}")
+    if first := comparison.get("first_attempt"):
+        lines.extend([
+            "",
+            "Repeated both measurements. A p95 regression must exceed the threshold twice to fail.",
+            "The first measurement flagged these regressions.",
+        ])
+        lines.extend(f"- {msg}" for msg in first["timing_failures"])
+        lines.extend(["", "#### Second measurement"])
     lines.append("")
     if tier1:
         gate_parts = [
@@ -1106,7 +1119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Compare against baseline version (e.g. v6.0.7, latest) or JSON path")
     source.add_argument("--compare-checkout", type=Path, metavar="DIR",
                         help="Measure the base Git checkout and current revision on the same host. "
-                             "Requires a distinct base commit.")
+                             "Requires a distinct base commit. Repeat p95-only failures once.")
     baseline_policy = parser.add_mutually_exclusive_group()
     baseline_policy.add_argument(
         "--require-baseline",
@@ -1177,8 +1190,19 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_tier1:
         tier1 = run_tier1_gates(use_direct_cargo=use_direct_cargo, skip_managed=args.skip_managed)
 
+    exit_code = 0
+    for gate_name, gate_info in tier1.items():
+        if not gate_info.get("passed"):
+            print(f"[FAIL] Tier 1 gate failed: {gate_name}", file=sys.stderr)
+            exit_code = 1
+
     # Finish both builds before sampling. The same harness, hardware and run count
     # apply to both revisions. Only the current revision needs Tier 1 gates.
+    def measure(hw: dict, binary: Path, root: Path = ROOT) -> dict:
+        print(f"[tier2] measuring {hw['git_sha']}", file=sys.stderr)
+        metrics = run_tier2_benchmarks(args.mode, runs, binary, root=root)
+        return build_report_document(hw, tier1 if root == ROOT else {}, metrics)
+
     head_bin = build_tier2_benchmark(use_direct_cargo, head_target)
     baseline_doc = None
     if args.compare_checkout:
@@ -1187,23 +1211,39 @@ def main(argv: list[str] | None = None) -> int:
             print("[FAIL] A distinct Git checkout is required for the Tier 2 baseline.", file=sys.stderr)
         else:
             base_bin = build_tier2_benchmark(use_direct_cargo, base_target, root=base)
-            print(f"[tier2] measuring base {base_sha}", file=sys.stderr)
             base_hw = {**hardware, "git_sha": base_sha, "version": detect_workspace_version(base)}
-            baseline_doc = build_report_document(
-                base_hw, {}, run_tier2_benchmarks(args.mode, runs, base_bin, root=base)
-            )
-    print(f"[tier2] measuring current {hardware['git_sha']}", file=sys.stderr)
-    metrics = run_tier2_benchmarks(args.mode, runs, head_bin)
-    report = build_report_document(hardware=hardware, tier1=tier1, metrics=metrics)
+            baseline_doc = measure(base_hw, base_bin, base)
+    report = measure(hardware, head_bin)
 
-    exit_code = 0
-    for gate_name, gate_info in tier1.items():
-        if not gate_info.get("passed"):
-            print(f"[FAIL] Tier 1 gate failed: {gate_name}", file=sys.stderr)
-            exit_code = 1
+    comparison = None
+    if baseline_doc is not None:
+        comparison = compare_baselines(
+            baseline_doc, report, args.fail_on_timing_regression, requested_baseline="base checkout"
+        )
+        # A scheduling interruption can dominate a short p95. Confirm the same
+        # metrics with a fresh pair in reverse order. Never retry away other failures.
+        failures = {
+            r["key"] for r in comparison["rows"] if r["field"] == "p95" and r["status"] == "FAIL"
+        }
+        if (
+            exit_code == 0
+            and failures
+            and len(failures) == len(comparison["timing_failures"])
+            and comparison["status"] == COMPARISON_STATUS_COMPARED
+            and not comparison["deterministic_failures"]
+        ):
+            print("[WARN] Repeating both measurements to confirm p95 regressions.", file=sys.stderr)
+            first = comparison
+            report = measure(hardware, head_bin)
+            baseline_doc = measure(base_hw, base_bin, base)
+            comparison = compare_baselines(
+                baseline_doc, report, args.fail_on_timing_regression,
+                requested_baseline="base checkout", confirm_p95=failures,
+            )
+            comparison["first_attempt"] = first
 
     if args.record_baseline:
-        missing_for_record = find_missing_required_metrics(metrics)
+        missing_for_record = find_missing_required_metrics(report["metrics"])
         if exit_code != 0:
             print(
                 "[FAIL] Refusing to record baseline because Tier 1 gates failed.",
@@ -1235,12 +1275,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             if base_path is not None:
                 baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
-        comparison = compare_baselines(
-            baseline_doc,
-            report,
-            fail_on_timing_regression_pct=args.fail_on_timing_regression,
-            requested_baseline=requested,
-        )
+        if comparison is None:
+            comparison = compare_baselines(
+                baseline_doc,
+                report,
+                fail_on_timing_regression_pct=args.fail_on_timing_regression,
+                requested_baseline=requested,
+            )
         report["comparison"] = comparison
         if baseline_doc is None:
             safe_requested = comparison["requested_baseline"]
@@ -1294,7 +1335,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             markdown_text = render_standalone_markdown(
                 hardware["profile_id"],
-                metrics,
+                report["metrics"],
                 tier1=tier1,
                 note=note,
             )
@@ -1319,7 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
             note = f"Comparison status: `{COMPARISON_STATUS_NOT_REQUESTED}` — timing gate disabled."
         markdown_text = render_standalone_markdown(
             hardware["profile_id"],
-            metrics,
+            report["metrics"],
             tier1=tier1,
             note=note,
         )
