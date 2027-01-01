@@ -3747,7 +3747,7 @@ fn document_prompt_cancel_from_hub_preserves_session() {
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     });
-    let _ = app.ui_frame(input);
+    app.ui_frame(input).textures_delta.clear();
     assert!(app.state.document_prompt.is_none());
     assert!(!app.state.exit_in_flight && !bridge.exit_to_hub());
     assert!(bridge.pop_native_command().is_none());
@@ -3786,9 +3786,11 @@ fn document_prompt_keyboard_discard_and_immediate_hub_exit() {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             modals::show_document_prompt(ui.ctx(), &mut app.state, &bridge)
-        });
+        })
+        .textures_delta
+        .clear();
     }
     let queued = bridge.pop_native_command().expect("focused discard button");
     assert_eq!(queued.decision, Some(DocumentDecision::Discard(docs)));
