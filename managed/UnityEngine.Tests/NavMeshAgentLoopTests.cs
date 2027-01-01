@@ -67,6 +67,93 @@ namespace UnityEngine.Tests
             return go.AddComponent<NavMeshAgent>();
         }
 
+        [Fact]
+        public void PathRequestQueueDoesNotAllocateAcrossBursts()
+        {
+            // Inactive agents exercise the queue and its stale-head removal without
+            // allocating paths or running the crowd simulation.
+            var agents = new NavMeshAgent[1000];
+            for (int i = 0; i < agents.Length; i++)
+            {
+                var go = new GameObject("inactive");
+                m_Objects.Add(go);
+                go.SetActive(false);
+                agents[i] = go.AddComponent<NavMeshAgent>();
+            }
+            AgentSystem.RequestPath(agents[0]);
+            AgentSystem.Step();
+            for (int burst = 0; burst < 2; burst++)
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                foreach (var agent in agents) AgentSystem.RequestPath(agent);
+                foreach (var agent in agents) AgentSystem.RequestPath(agent);
+                AgentSystem.Step();
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+                foreach (var agent in agents)
+                    Assert.False(AgentSystem.TryRetargetPendingPath(agent, 0, out _));
+            }
+        }
+
+        [Fact]
+        public void PathRequestQueueKeepsPartialSearchAndRequeuesChangedPolygonAtTail()
+        {
+            using var pinned = TestRelease.Pin(TestRelease.Measured);
+            int budget = NavMesh.pathfindingIterationsPerFrame;
+            try
+            {
+                NavMesh.pathfindingIterationsPerFrame = 1;
+                var first = Agent(new Vector3(-5f, 0f, 0f));
+                var removed = Agent(new Vector3(-5f, 0f, -1f));
+                var resubmitted = Agent(new Vector3(-5f, 0f, 1f));
+                var queued = Agent(new Vector3(-5f, 0f, 2f));
+                var east = Center + new Vector3(5f, 0f, 0f);
+                var north = Center + new Vector3(0f, 0f, 5f);
+                Assert.NotEqual(PolygonOf(first, east), PolygonOf(first, north));
+                foreach (var agent in new[] { first, removed, resubmitted, queued })
+                {
+                    agent.speed = 0f;
+                    Assert.True(agent.SetDestination(east));
+                    Assert.True(agent.pathPending);
+                }
+
+                AgentSystem.Step();
+                Assert.True(AgentSystem.PathSearchStarted(first));
+                Assert.True(first.SetDestination(east));
+                AgentSystem.Step();
+                Assert.True(AgentSystem.PathSearchStarted(first));
+                Assert.False(AgentSystem.PathSearchStarted(removed));
+
+                Object.DestroyImmediate(removed.gameObject);
+                Assert.False(AgentSystem.TryRetargetPendingPath(removed, 0, out _));
+                resubmitted.enabled = false;
+                Assert.False(AgentSystem.TryRetargetPendingPath(resubmitted, 0, out _));
+                resubmitted.enabled = true;
+                Assert.True(resubmitted.SetDestination(east));
+                // Updating a waiting request in place keeps its turn. Changing the
+                // active search's polygon moves it behind the resubmitted request.
+                var updated = east + new Vector3(0f, 0f, 0.5f);
+                Assert.True(queued.SetDestination(north));
+                Assert.True(queued.SetDestination(updated));
+                Assert.True(first.SetDestination(north));
+                Assert.False(AgentSystem.PathSearchStarted(first));
+
+                foreach (var agent in new[] { queued, resubmitted, first })
+                {
+                    Assert.True(agent.pathPending);
+                    AgentSystem.Step();
+                    Assert.True(AgentSystem.PathSearchStarted(agent));
+                    for (int i = 0; i < 32 && agent.pathPending; i++) AgentSystem.Step();
+                    Assert.False(agent.pathPending);
+                    Assert.True(agent.hasPath);
+                    Assert.Equal(NavMeshPathStatus.PathComplete, agent.pathStatus);
+                    var goal = agent == first ? north : agent == queued ? updated : east;
+                    Assert.Equal(goal.x, agent.pathEndPosition.x, 3);
+                    Assert.Equal(goal.z, agent.pathEndPosition.z, 3);
+                }
+            }
+            finally { NavMesh.pathfindingIterationsPerFrame = budget; }
+        }
+
         static long PolygonOf(NavMeshAgent agent, Vector3 position)
         {
             Assert.True(NavMesh.Nearest(agent.m_Surface, position, NavMesh.AgentExtents(0), agent.Filter, out var polyRef, out _));

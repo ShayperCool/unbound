@@ -50,6 +50,9 @@ namespace UnityEngine.AI
         Vector3 m_ReportedDestination;
         bool m_HasDestination;
         bool m_PathPending;
+        // The agent is its own queue slot. In the circular FIFO even the sole
+        // request has a successor (itself), so a null link means unqueued.
+        internal NavMeshAgent m_NextRequest, m_PreviousRequest;
         NavMeshPath m_RequestedPath;
         internal enum AssignmentRequest { None, Queued, Searching }
         internal AssignmentRequest PendingAssignment { get; private set; }
@@ -1040,7 +1043,7 @@ namespace Unbound.Runtime
     internal static class AgentSystem
     {
         static readonly List<NavMeshAgent> s_Agents = new List<NavMeshAgent>();
-        static readonly List<NavMeshAgent> s_PathRequests = new List<NavMeshAgent>();
+        static NavMeshAgent s_FirstRequest;
         static readonly Dictionary<NavWorld.Surface, DtCrowd> s_Crowds = new Dictionary<NavWorld.Surface, DtCrowd>();
         static int s_CrowdVersion = -1;
         static int s_TileVersion = -1;
@@ -1206,9 +1209,7 @@ namespace Unbound.Runtime
                 ag.corridor.Reset(startRef, NavMesh.V(start));
                 WaitForPath(agent);
                 agent.SetPathPending(false);
-                s_PathRequests.Remove(agent);
-                RemoveSearch(agent);
-                s_Restarted.Remove(agent);
+                CancelRequest(agent);
                 agent.SetPathEnd(start);
                 agent.CatchUpStaleness();
                 return true;
@@ -1268,9 +1269,7 @@ namespace Unbound.Runtime
             WaitForPath(agent);
             agent.m_Velocity = Vector3.zero;
             agent.SetPathPending(false);
-            s_PathRequests.Remove(agent);
-            RemoveSearch(agent);
-            s_Restarted.Remove(agent);
+            CancelRequest(agent);
             agent.RetainInvalidPathEnd(end);
             agent.CatchUpStaleness();
         }
@@ -1308,9 +1307,7 @@ namespace Unbound.Runtime
         internal static void Remove(NavMeshAgent agent)
         {
             s_Agents.Remove(agent);
-            s_PathRequests.Remove(agent);
-            RemoveSearch(agent);
-            s_Restarted.Remove(agent);
+            CancelRequest(agent);
             Detach(agent);
             FreeSlot(agent);
         }
@@ -1911,9 +1908,7 @@ namespace Unbound.Runtime
             var point = NavMesh.V(target);
             int end = hadPath ? RemainingPathIndex(agent.m_Surface, ag, targetPoly, point) : ag.corridor.GetFirstPoly() == targetPoly ? 0 : -1;
             if (end < 0) return;
-            s_PathRequests.Remove(agent);
-            RemoveSearch(agent);
-            s_Restarted.Remove(agent);
+            CancelRequest(agent);
             Follow(agent, ag.corridor.GetPath(), end + 1, point, NavMeshPathStatus.PathComplete);
         }
 
@@ -1943,7 +1938,38 @@ namespace Unbound.Runtime
         {
             RemoveSearch(agent);
             s_Restarted.Remove(agent);
-            if (!s_PathRequests.Contains(agent)) s_PathRequests.Add(agent);
+            if (agent.m_NextRequest is not null) return;
+            var first = s_FirstRequest;
+            if (first is null)
+            {
+                s_FirstRequest = agent.m_PreviousRequest = agent.m_NextRequest = agent;
+                return;
+            }
+            var last = first.m_PreviousRequest;
+            agent.m_PreviousRequest = last;
+            agent.m_NextRequest = first;
+            first.m_PreviousRequest = last.m_NextRequest = agent;
+        }
+
+        // Use reference identity throughout: a destroyed Unity object compares
+        // equal to null but its slot still needs unlinking.
+        static void UnlinkRequest(NavMeshAgent agent)
+        {
+            var next = agent.m_NextRequest;
+            if (next is null) return;
+            var previous = agent.m_PreviousRequest;
+            previous.m_NextRequest = next;
+            next.m_PreviousRequest = previous;
+            if (ReferenceEquals(s_FirstRequest, agent))
+                s_FirstRequest = ReferenceEquals(next, agent) ? null : next;
+            agent.m_PreviousRequest = agent.m_NextRequest = null;
+        }
+
+        static void CancelRequest(NavMeshAgent agent)
+        {
+            UnlinkRequest(agent);
+            RemoveSearch(agent);
+            s_Restarted.Remove(agent);
         }
 
         static void RemoveSearch(NavMeshAgent agent)
@@ -1966,10 +1992,10 @@ namespace Unbound.Runtime
         internal static bool TryRetargetPendingPath(NavMeshAgent agent, long polygon, out bool requeued)
         {
             requeued = false;
-            if (!s_Searches.TryGetValue(agent, out var search)) return s_PathRequests.Contains(agent);
+            if (!s_Searches.TryGetValue(agent, out var search)) return agent.m_NextRequest is not null;
             if (search.EndPolygon != polygon)
             {
-                s_PathRequests.Remove(agent);
+                UnlinkRequest(agent);
                 RequestPath(agent);
                 requeued = true;
             }
@@ -1990,17 +2016,11 @@ namespace Unbound.Runtime
         {
             SyncWorld();
             int budget = NavMesh.pathfindingIterationsPerFrame;
-            while (s_PathRequests.Count > 0 && budget > 0)
+            while (s_FirstRequest is { } agent && budget > 0)
             {
-                var agent = s_PathRequests[0];
                 if (agent == null || agent.m_Crowd == null || !agent.pathPending)
                 {
-                    s_PathRequests.RemoveAt(0);
-                    if (agent != null)
-                    {
-                        RemoveSearch(agent);
-                        s_Restarted.Remove(agent);
-                    }
+                    CancelRequest(agent);
                     continue;
                 }
                 bool started = s_Searches.TryGetValue(agent, out var search);
@@ -2010,7 +2030,7 @@ namespace Unbound.Runtime
                     search = NavMesh.PathSearch.Begin(agent.m_Surface, PathOrigin(agent), agent.RequestedDestination, targetExtents, agent.Filter, agent.agentTypeID);
                     if (search == null)
                     {
-                        s_PathRequests.RemoveAt(0);
+                        UnlinkRequest(agent);
                         agent.SetPathPending(false);
                         if (Compat.NavMeshPathAssignmentMeasured && agent.FollowingPath)
                         {
@@ -2039,7 +2059,7 @@ namespace Unbound.Runtime
                     }
                     break;
                 }
-                s_PathRequests.RemoveAt(0);
+                UnlinkRequest(agent);
                 RemoveSearch(agent);
                 if (search.Result == null)
                 {
