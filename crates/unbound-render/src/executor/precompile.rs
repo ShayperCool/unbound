@@ -496,6 +496,9 @@ impl UnityRenderer {
         let mut seen_kernels: HashSet<KernelKey> = HashSet::default();
         let mut seen_variants: HashMap<VariantKey, usize> = HashMap::default();
         let mut seen_pipelines: HashSet<(u32, PipelineKey)> = HashSet::default();
+        // Materials mutated inline via `Command::UpdateMaterial` in this batch: skip only draws
+        // referencing those handles instead of aborting precompilation for all other materials.
+        let mut dirty_materials: HashSet<u64> = HashSet::default();
 
         let mut scan = ScanState {
             color_space: self.targets.color_space,
@@ -659,10 +662,11 @@ impl UnityRenderer {
                         scan.graphics_stopped = true;
                     }
                 }
-                Command::UpdateMaterial(_) => {
-                    // A mid-batch material update may change shaders or keywords for later draws;
-                    // stop speculative precompilation so subsequent draws resolve with updated state.
-                    scan.graphics_stopped = true;
+                &Command::UpdateMaterial(u) => {
+                    // A mid-batch material update may change shaders, keywords, or property-driven
+                    // render state for `u.handle`. Mark only that handle dirty so subsequent draws
+                    // referencing other materials still precompile in parallel.
+                    dirty_materials.insert(u.handle);
                 }
                 &Command::DotsDraw(dots) => {
                     let flip = dots.header[commands::DOTS_HEADER_FLAGS]
@@ -757,7 +761,7 @@ impl UnityRenderer {
                         shape.index16 = true;
                     }
 
-                    if scan.graphics_stopped {
+                    if scan.graphics_stopped || dirty_materials.contains(&draw.material) {
                         continue;
                     }
                     let Some(target) = scan.target else {
@@ -2685,6 +2689,275 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(
             ctrl_px[0] >= 195 && ctrl_px[1] >= 195 && ctrl_px[2] >= 195,
             "control bundled [RIM_ON] must render bright rim, got {ctrl_px:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_precompile_skips_only_updated_material_and_precompiles_rest_with_exact_pixels() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        let make_compiled = |rgb: &str| {
+            unbound_shaders::Compiled {
+            vertex: "@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }".into(),
+            fragment: format!(
+                "@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>({rgb}, 1.0); }}"
+            ),
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            main_texture: false,
+            extra_vertex_inputs: false,
+            vertex_inputs: true,
+            framebuffer_fetch: 0,
+            keywords: Vec::new(),
+            fragment_without_depth: None,
+            gles_pretranslated: None,
+            native_fragment_outputs: 1,
+            native_fragment_output_kinds: Vec::new(),
+            native_stages: None,
+        }
+        };
+        let src_a = "Shader \"Test/InlineA\" { SubShader { Pass { Cull Off ZWrite Off ZTest Always HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_ia\nENDHLSL } } }";
+        let src_b = "Shader \"Test/InlineB\" { SubShader { Pass { Cull Off ZWrite Off ZTest Always HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_ib\nENDHLSL } } }";
+        let src_c = "Shader \"Test/InlineC\" { SubShader { Pass { Cull Off ZWrite Off ZTest Always HLSLPROGRAM\n// __UNBOUND_PRECOMPILED__:pk_ic\nENDHLSL } } }";
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/InlineA".into(),
+                    guid: None,
+                    virtual_path: "precompiled/InlineA.shader".into(),
+                    stripped_shaderlab: src_a.into(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/InlineB".into(),
+                    guid: None,
+                    virtual_path: "precompiled/InlineB.shader".into(),
+                    stripped_shaderlab: src_b.into(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Test/InlineC".into(),
+                    guid: None,
+                    virtual_path: "precompiled/InlineC.shader".into(),
+                    stripped_shaderlab: src_c.into(),
+                },
+            ],
+            variants: vec![
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/InlineA".into(),
+                    program_key: "pk_ia".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.9, 0.1, 0.1"),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/InlineB".into(),
+                    program_key: "pk_ib".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.1, 0.9, 0.1"),
+                },
+                unbound_shaders::bundle::PrecompiledVariant {
+                    shader_name: "Test/InlineC".into(),
+                    program_key: "pk_ic".into(),
+                    keywords: Vec::new(),
+                    linear: false,
+                    uav_formats: Vec::new(),
+                    compiled: make_compiled("0.1, 0.2, 0.9"),
+                },
+            ],
+            compute_kernels: Vec::new(),
+        };
+        let precompiled =
+            Arc::new(unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle));
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precompile-inline-mat-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("InlineA.shader"), src_a).expect("write InlineA");
+        std::fs::write(dir.join("InlineB.shader"), src_b).expect("write InlineB");
+        std::fs::write(dir.join("InlineC.shader"), src_c).expect("write InlineC");
+        renderer.shaders.resolver =
+            Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+        renderer.shaders.compiled = compiled::CompiledPrograms::new(None)
+            .with_precompiled(precompiled)
+            .with_worker_gpu_create(!renderer.gpu.is_gles);
+
+        renderer.apply(Upload::UploadTexture(
+            101,
+            owned::Texture {
+                width: 16,
+                height: 16,
+                layers: 1,
+                mip_count: 1,
+                format: texture_format::LINEAR_RGBA8,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        renderer.apply(Upload::UploadMesh(
+            1,
+            owned::Mesh {
+                positions: vec![
+                    crate::protocol::Vector3 {
+                        x: -1.0,
+                        y: -1.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 3.0,
+                        y: -1.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: -1.0,
+                        y: 3.0,
+                        z: 0.0,
+                    },
+                ],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: std::array::from_fn(|_| Vec::new()),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            20,
+            owned::Material {
+                shader: "Test/InlineA".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            21,
+            owned::Material {
+                shader: "Test/InlineB".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            22,
+            owned::Material {
+                shader: "Test/InlineA".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+
+        // Build a cold frame batch that mutates material 22 inline (InlineA -> InlineC) BEFORE
+        // drawing unrelated cold materials 20 (InlineA), 21 (InlineB), and mutated 22 (InlineC).
+        let mut batch = CommandBatch::new();
+        let empty_targets = batch.push_targets(&[]);
+        let empty_props = batch.push_properties(std::iter::empty());
+        let empty_kws = batch.push_names(std::iter::empty());
+        batch.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: 101,
+            depth: commands::NO_TEXTURE,
+            mip: 0,
+            slice: 0,
+            extra: empty_targets,
+        });
+        batch.push(Command::Clear {
+            flags: 1,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::UpdateMaterial(commands::UpdateMaterial {
+            handle: 22,
+            shader: PropName::from("Test/InlineC"),
+            render_queue: 2000,
+            keywords: empty_kws,
+            properties: empty_props,
+        }));
+        for mat in [20u64, 21, 22] {
+            batch.push(Command::Draw(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: mat,
+                main_texture: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                pass: -1,
+                properties: empty_props,
+            }));
+        }
+        batch.push(Command::EndFrame);
+
+        // Must discover the 2 unmutated cold variants (InlineA, InlineB) while skipping mutated 22.
+        let build_pso = !renderer.gpu.is_gles;
+        assert_eq!(
+            renderer.collect_precompile_jobs(&batch, build_pso).len(),
+            2,
+            "inline UpdateMaterial(22) must not abort parallel precompile for materials 20 and 21"
+        );
+        renderer.precompile_batch(&batch);
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/InlineA"),
+            (1, usize::from(build_pso))
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/InlineB"),
+            (1, usize::from(build_pso))
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/InlineC"),
+            (0, 0),
+            "mutated material 22 must wait for execution to pick up its updated shader InlineC"
+        );
+
+        // Executing the batch must still render material 22 with its updated InlineC blue color!
+        renderer.execute(batch);
+        let px = renderer
+            .read_pixels(101, [8, 8, 1, 1], false)
+            .expect("readback RT pixel");
+        assert!(
+            px[2] >= 210 && px[0] <= 40 && px[1] <= 70,
+            "inline-updated material 22 must render InlineC blue, got {px:?}"
+        );
+        assert_eq!(
+            renderer.shaders.compiled.prepared_counts("Test/InlineC"),
+            (1, 1)
         );
 
         let _ = std::fs::remove_dir_all(&dir);
