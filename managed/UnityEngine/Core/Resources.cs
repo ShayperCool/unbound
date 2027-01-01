@@ -279,26 +279,71 @@ namespace UnityEngine
             System.Threading.Interlocked.Increment(ref s_UnloadGcCount);
         }
 
+        /// <summary>Managed heap floor above which mobile <see cref="UnloadAfterSingleLoad"/> runs
+        /// a compacting Gen2 GC and native cache trim even when no unreachable assets were detached
+        /// (e.g., rapid same-level reloads). Below this floor (and below 60% of CoreCLR's available
+        /// managed heap budget), rapid same-level reloads skip blocking Gen2 GC and keep hot native
+        /// decode caches warm.</summary>
+        internal const long MobileUnloadForceGcHeapBytes = 96L * 1024 * 1024;
+
+        /// <summary>Optional test hook to inject deterministic mobile memory-pressure states.</summary>
+        internal static Func<bool> MobileUnloadPressureOverride;
+
+        internal static bool IsMobileUnloadUnderMemoryPressure(
+            long managedHeapBytes,
+            long committedHeapBytes,
+            long totalAvailableMemoryBytes)
+        {
+            long currentHeap = Math.Max(managedHeapBytes, committedHeapBytes);
+            long threshold = MobileUnloadForceGcHeapBytes;
+            if (totalAvailableMemoryBytes > 0)
+            {
+                long budgetThreshold = (totalAvailableMemoryBytes / 10L) * 6L;
+                if (budgetThreshold > 0 && budgetThreshold < threshold)
+                    threshold = budgetThreshold;
+            }
+            return currentHeap >= threshold;
+        }
+
+        static bool IsMobileUnloadUnderMemoryPressure()
+        {
+            var probe = MobileUnloadPressureOverride;
+            if (probe != null) return probe();
+            var info = GC.GetGCMemoryInfo();
+            return IsMobileUnloadUnderMemoryPressure(
+                GC.GetTotalMemory(forceFullCollection: false),
+                info.HeapSizeBytes,
+                info.TotalAvailableMemoryBytes);
+        }
+
+        /// <summary>Directly trims native decode and document caches on the host (independent of
+        /// whether any <see cref="AssetBundle"/> has been opened).</summary>
+        internal static void TrimNativeCaches() => Unbound.Runtime.Native.TrimNativeCaches();
+
         /// <summary>The unused-asset unload itself: runs a single shared reachability walk across
         /// both <see cref="AssetDatabaseRuntime"/> and <see cref="BundleFiles"/> and at most one
         /// blocking Gen2 GC pass to verify weak-reference unreachability.</summary>
         internal static void UnloadUnusedAssetsNow() => UnloadUnusedAssetsNow(forceGc: false);
 
-        internal static void UnloadUnusedAssetsNow(bool forceGc)
+        internal static void UnloadUnusedAssetsNow(bool forceGc) =>
+            UnloadUnusedAssetsNow(forceGc, compactGc: forceGc, trimNativeWhenNoUnloads: true);
+
+        internal static void UnloadUnusedAssetsNow(bool forceGc, bool compactGc, bool trimNativeWhenNoUnloads)
         {
             UnloadUnusedAssetsInternal();
             DetachAllUnusedCandidates(out var detachedAssets, out var detachedBundleAssets);
             bool hasDetached = (detachedAssets != null && detachedAssets.Count > 0)
                 || (detachedBundleAssets != null && detachedBundleAssets.Count > 0);
             if (forceGc || hasDetached)
-                RunUnloadGcCollect(compact: forceGc);
+                RunUnloadGcCollect(compact: compactGc);
             int assetUnloaded = detachedAssets != null
                 ? AssetDatabaseRuntime.FinalizeDetached(detachedAssets, compactRegistry: false)
                 : 0;
             int bundleUnloaded = detachedBundleAssets != null
                 ? BundleFiles.FinalizeDetached(detachedBundleAssets, compactRegistry: false)
                 : 0;
-            if (forceGc || assetUnloaded > 0 || bundleUnloaded > 0)
+            bool didUnload = assetUnloaded > 0 || bundleUnloaded > 0;
+            if (forceGc || didUnload)
             {
                 BundleFiles.TrimCaches();
                 ObjectRegistry.Compact();
@@ -310,7 +355,8 @@ namespace UnityEngine
                 }
             }
             CookedMeshCache.PurgeDeadEntries();
-            BundleFiles.TrimNativeCaches();
+            if (trimNativeWhenNoUnloads || forceGc || didUnload)
+                BundleFiles.TrimNativeCaches();
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -337,11 +383,25 @@ namespace UnityEngine
         /// EditorSettings.forceAssetUnloadAndGCOnSceneLoad: it unloads unused assets and collects
         /// the managed heap): runs one unified reachability walk and one Gen2 GC pass across both
         /// AssetDatabase and open-bundle assets (measured: tests/projects/sceneunload, the outgoing
-        /// scene's and unreferenced Resources assets are gone the frame after the load).</summary>
+        /// scene's and unreferenced Resources assets are gone the frame after the load). On mobile
+        /// standalone players, rapid same-level reloads with zero detached assets and managed memory
+        /// well below budget skip blocking Gen2 GC and preserve warm native decode caches.</summary>
         internal static void UnloadAfterSingleLoad()
         {
             long started = Unbound.Runtime.Trace.ScenesOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            UnloadUnusedAssetsNow(forceGc: true);
+            bool isMobile = ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer;
+            if (isMobile)
+            {
+                bool underPressure = IsMobileUnloadUnderMemoryPressure();
+                UnloadUnusedAssetsNow(
+                    forceGc: underPressure,
+                    compactGc: underPressure,
+                    trimNativeWhenNoUnloads: underPressure);
+            }
+            else
+            {
+                UnloadUnusedAssetsNow(forceGc: true, compactGc: true, trimNativeWhenNoUnloads: true);
+            }
             if (Unbound.Runtime.Trace.ScenesOn)
                 Unbound.Runtime.Trace.Scenes($"unused assets unloaded after a Single load in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
         }

@@ -544,6 +544,8 @@ namespace Unbound.Runtime
                 try { return loader("offmain:" + pathOrGuid); }
                 catch { return null; }
             }
+            if (BuildSceneDocumentCache.TryGet(pathOrGuid, LoadDocuments, null, out var cached))
+                return cached;
             var fn = s_Api.LoadDocuments;
             if (!s_Ready || fn == null) return null;
             try
@@ -558,6 +560,8 @@ namespace Unbound.Runtime
                     long tDecode = StageProfile.BeginTimestamp();
                     var decoded = YBinary.DecodeDocuments(buffer.Data, buffer.Length);
                     if (tDecode != 0L) StageProfile.AddYBinDecodeTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tDecode);
+                    if (decoded != null && BuildSceneDocumentCache.IsEligibleKey(pathOrGuid))
+                        BuildSceneDocumentCache.Store(pathOrGuid, LoadDocuments, null, decoded);
                     return decoded;
                 }
                 finally
@@ -686,6 +690,15 @@ namespace Unbound.Runtime
             {
                 Call("scene-prefetch-clear", generation == 0 ? "{}" : $"{{\"generation\":{generation}}}");
             }
+            catch { }
+        }
+
+        /// <summary>Asks the native host to trim transient decode, document, and AssetBundle
+        /// caches regardless of whether any AssetBundle has been opened.</summary>
+        internal static void TrimNativeCaches()
+        {
+            if (!HasCall && CallOverride == null) return;
+            try { Call("bundle-trim-caches", "{}"); }
             catch { }
         }
 

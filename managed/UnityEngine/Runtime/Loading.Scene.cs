@@ -31,7 +31,9 @@ namespace Unbound.Runtime
             long tRead = StageProfile.BeginTimestamp();
             string key = scene.LoadKey ?? scene.Path;
             var reader = DocumentReader;
-            if (BundleSceneDocumentCache.TryGet(key, reader, out var cached))
+            var loaderOverride = Native.DocumentLoaderOverride;
+            if (BundleSceneDocumentCache.TryGet(key, reader, out var cached)
+                || BuildSceneDocumentCache.TryGet(key, reader, loaderOverride, out cached))
             {
                 if (tRead != 0L) StageProfile.AddSceneReadDocsTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tRead);
                 return cached;
@@ -39,8 +41,13 @@ namespace Unbound.Runtime
             try
             {
                 var docs = reader(key);
-                if (docs != null && BundleSceneDocumentCache.TryGetLoadedBundle(key, out _, out var owner))
-                    BundleSceneDocumentCache.Store(key, owner, reader, docs);
+                if (docs != null)
+                {
+                    if (BundleSceneDocumentCache.TryGetLoadedBundle(key, out _, out var owner))
+                        BundleSceneDocumentCache.Store(key, owner, reader, docs);
+                    else if (BuildSceneDocumentCache.IsEligibleKey(key))
+                        BuildSceneDocumentCache.Store(key, reader, loaderOverride, docs);
+                }
                 return docs;
             }
             catch (Exception e)
@@ -373,6 +380,7 @@ namespace Unbound.Runtime
                 s_Entries.Clear();
                 s_TotalBytes = 0;
             }
+            BuildSceneDocumentCache.Clear();
         }
 
         /// <summary>Parses a full streamed-scene bundle key (<c>bundle:&lt;id&gt;/&lt;file&gt;</c>).
@@ -663,6 +671,154 @@ namespace Unbound.Runtime
                     }
                     return;
                 }
+            }
+        }
+    }
+
+    /// <summary>Strictly bounded, thread-safe LRU cache of immutable decoded <see cref="YDocument"/>
+    /// lists for packed standalone build scenes (<c>Assets/.../*.unity</c>). Avoids repeating
+    /// <c>.udocpack</c> reads and <see cref="YBinary.DecodeDocuments"/> allocations when reloading
+    /// the same build scene in standalone/mobile players, while staying strictly bounded (2 scenes,
+    /// 4 MiB max), disabled in Editor mode so disk edits are never shadowed, and cleared on
+    /// <see cref="Application.lowMemory"/> or session reset.</summary>
+    internal static class BuildSceneDocumentCache
+    {
+        internal const int MaxEntries = 2;
+        internal const long MaxTotalBytes = 4L * 1024 * 1024;
+
+        sealed class Entry
+        {
+            internal string Key;
+            internal Func<string, List<YDocument>> Reader;
+            internal Func<string, List<YDocument>> LoaderOverride;
+            internal List<YDocument> Documents;
+            internal long EstimatedBytes;
+            internal long LastUsedStamp;
+        }
+
+        static readonly object s_Lock = new object();
+        static readonly List<Entry> s_Entries = new List<Entry>(MaxEntries);
+        static long s_TotalBytes;
+        static long s_Clock;
+        static long s_Hits;
+        static long s_Misses;
+
+        static BuildSceneDocumentCache()
+        {
+            Application.lowMemory += Clear;
+        }
+
+        internal static int Count { get { lock (s_Lock) return s_Entries.Count; } }
+        internal static long TotalEstimatedBytes { get { lock (s_Lock) return s_TotalBytes; } }
+        internal static long HitCount { get { lock (s_Lock) return s_Hits; } }
+        internal static long MissCount { get { lock (s_Lock) return s_Misses; } }
+
+        internal static void ResetStats()
+        {
+            lock (s_Lock)
+            {
+                s_Hits = 0;
+                s_Misses = 0;
+            }
+        }
+
+        internal static void Clear()
+        {
+            lock (s_Lock)
+            {
+                s_Entries.Clear();
+                s_TotalBytes = 0;
+            }
+        }
+
+        internal static bool IsEligibleKey(string key) =>
+            ProjectInfo.IsStandalonePlayer
+            && !string.IsNullOrEmpty(key)
+            && !key.StartsWith("bundle:", StringComparison.Ordinal)
+            && !key.StartsWith("meta:", StringComparison.Ordinal)
+            && !key.StartsWith("raw:", StringComparison.Ordinal)
+            && !key.StartsWith("subdoc:", StringComparison.Ordinal)
+            && !key.StartsWith("offmain:", StringComparison.Ordinal)
+            && key.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
+
+        static string NormalizeKey(string key) =>
+            key.IndexOf('\\') >= 0 ? key.Replace('\\', '/') : key;
+
+        internal static bool TryGet(
+            string key,
+            Func<string, List<YDocument>> reader,
+            Func<string, List<YDocument>> loaderOverride,
+            out List<YDocument> documents)
+        {
+            documents = null;
+            if (!IsEligibleKey(key))
+                return false;
+            string norm = NormalizeKey(key);
+            lock (s_Lock)
+            {
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    var entry = s_Entries[i];
+                    if (string.Equals(entry.Key, norm, StringComparison.Ordinal)
+                        && Equals(entry.Reader, reader)
+                        && Equals(entry.LoaderOverride, loaderOverride))
+                    {
+                        entry.LastUsedStamp = ++s_Clock;
+                        s_Hits++;
+                        documents = entry.Documents;
+                        return true;
+                    }
+                }
+                s_Misses++;
+                return false;
+            }
+        }
+
+        internal static void Store(
+            string key,
+            Func<string, List<YDocument>> reader,
+            Func<string, List<YDocument>> loaderOverride,
+            List<YDocument> documents)
+        {
+            if (documents == null || !IsEligibleKey(key))
+                return;
+            long estimatedBytes = BundleSceneDocumentCache.EstimateDocumentsBytes(documents, MaxTotalBytes + 1);
+            if (estimatedBytes > MaxTotalBytes)
+                return;
+            string norm = NormalizeKey(key);
+            lock (s_Lock)
+            {
+                for (int i = s_Entries.Count - 1; i >= 0; i--)
+                {
+                    var existing = s_Entries[i];
+                    if (string.Equals(existing.Key, norm, StringComparison.Ordinal))
+                    {
+                        s_TotalBytes -= existing.EstimatedBytes;
+                        s_Entries.RemoveAt(i);
+                    }
+                }
+                while (s_Entries.Count >= MaxEntries || s_TotalBytes + estimatedBytes > MaxTotalBytes)
+                {
+                    if (s_Entries.Count == 0) break;
+                    int oldest = 0;
+                    for (int i = 1; i < s_Entries.Count; i++)
+                        if (s_Entries[i].LastUsedStamp < s_Entries[oldest].LastUsedStamp)
+                            oldest = i;
+                    s_TotalBytes -= s_Entries[oldest].EstimatedBytes;
+                    s_Entries.RemoveAt(oldest);
+                }
+                if (s_TotalBytes + estimatedBytes > MaxTotalBytes)
+                    return;
+                s_Entries.Add(new Entry
+                {
+                    Key = norm,
+                    Reader = reader,
+                    LoaderOverride = loaderOverride,
+                    Documents = documents,
+                    EstimatedBytes = estimatedBytes,
+                    LastUsedStamp = ++s_Clock,
+                });
+                s_TotalBytes += estimatedBytes;
             }
         }
     }

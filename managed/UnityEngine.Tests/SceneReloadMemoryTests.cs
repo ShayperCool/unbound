@@ -795,5 +795,243 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
             }
         }
+
+        [Fact]
+        public void BuildSceneDocumentCache_HitsOnReload_RespectsCaps_AndClearsOnLowMemory()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var prevReader = SceneLoader.DocumentReader;
+            var prevLoaderOverride = Native.DocumentLoaderOverride;
+            try
+            {
+                BuildSceneDocumentCache.Clear();
+                BuildSceneDocumentCache.ResetStats();
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+
+                int readCalls = 0;
+                Func<string, List<YDocument>> readerA = key =>
+                {
+                    readCalls++;
+                    return new List<YDocument>
+                    {
+                        new YDocument
+                        {
+                            ClassId = 1,
+                            FileId = readCalls,
+                            TypeName = "GameObject",
+                            Body = new YNode
+                            {
+                                Kind = YKind.Map,
+                                Keys = new[] { "m_Name" },
+                                Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = key } },
+                            },
+                        },
+                    };
+                };
+
+                // Control: in Editor mode (!IsStandalonePlayer), build scenes are never cached so
+                // edits on disk are never shadowed.
+                ProjectInfo.IsAndroidPlayer = false;
+                SceneLoader.DocumentReader = readerA;
+                var scene1 = new SceneData { Name = "Level1", Path = "Assets/Scenes/Level1.unity" };
+                var ed1 = SceneLoader.ReadDocuments(scene1);
+                var ed2 = SceneLoader.ReadDocuments(scene1);
+                Assert.NotSame(ed1, ed2);
+                Assert.Equal(2, readCalls);
+                Assert.Equal(0, BuildSceneDocumentCache.Count);
+
+                // Standalone Android player: repeated reloads of the exact same build scene hit
+                // BuildSceneDocumentCache via both SceneLoader.ReadDocuments and Native.TryLoadDocumentsOffMain.
+                ProjectInfo.IsAndroidPlayer = true;
+                readCalls = 0;
+                var first = SceneLoader.ReadDocuments(scene1);
+                Assert.Equal(1, readCalls);
+                Assert.Equal(1, BuildSceneDocumentCache.Count);
+                Assert.True(BuildSceneDocumentCache.TotalEstimatedBytes > 0);
+                Assert.True(BuildSceneDocumentCache.TotalEstimatedBytes <= BuildSceneDocumentCache.MaxTotalBytes);
+
+                var second = SceneLoader.ReadDocuments(scene1);
+                Assert.Same(first, second);
+                Assert.Equal(1, readCalls);
+                Assert.True(BuildSceneDocumentCache.HitCount >= 1);
+
+                // Swapping DocumentReader must NOT return stale documents from readerA.
+                int readerBCalls = 0;
+                SceneLoader.DocumentReader = key =>
+                {
+                    readerBCalls++;
+                    return new List<YDocument> { new YDocument { ClassId = 1, FileId = 999, TypeName = "GameObject", Body = new YNode() } };
+                };
+                var fromB = SceneLoader.ReadDocuments(scene1);
+                Assert.NotSame(first, fromB);
+                Assert.Equal(1, readerBCalls);
+
+                // Native.TryLoadDocumentsOffMain hits BuildSceneDocumentCache on standalone native
+                // builds (DocumentLoaderOverride == null) and skips non-.unity asset keys (GUIDs).
+                BuildSceneDocumentCache.Clear();
+                Native.DocumentLoaderOverride = null;
+                var stageADocs = new List<YDocument>
+                {
+                    new YDocument
+                    {
+                        ClassId = 1,
+                        FileId = 101,
+                        TypeName = "GameObject",
+                        Body = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "m_Name" },
+                            Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "StageA" } },
+                        },
+                    },
+                };
+                BuildSceneDocumentCache.Store("Assets/Scenes/StageA.unity", Native.LoadDocuments, null, stageADocs);
+                var omHit = Native.TryLoadDocumentsOffMain("Assets/Scenes/StageA.unity");
+                Assert.Same(stageADocs, omHit);
+                // Non-scene asset GUID is never eligible for BuildSceneDocumentCache.
+                Assert.False(BuildSceneDocumentCache.IsEligibleKey("0123456789abcdef0123456789abcdef"));
+                Assert.False(BuildSceneDocumentCache.IsEligibleKey("bundle:1/CAB-level"));
+                BuildSceneDocumentCache.Store("0123456789abcdef0123456789abcdef", Native.LoadDocuments, null, stageADocs);
+                Assert.Equal(1, BuildSceneDocumentCache.Count);
+
+                // Bounded entry cap (MaxEntries = 2) evicts LRU on a 3rd distinct scene.
+                var stageBDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 102, TypeName = "GameObject", Body = new YNode() } };
+                var stageCDocs = new List<YDocument> { new YDocument { ClassId = 1, FileId = 103, TypeName = "GameObject", Body = new YNode() } };
+                BuildSceneDocumentCache.Store("Assets/Scenes/StageB.unity", Native.LoadDocuments, null, stageBDocs);
+                Assert.Equal(2, BuildSceneDocumentCache.Count);
+                BuildSceneDocumentCache.Store("Assets/Scenes/StageC.unity", Native.LoadDocuments, null, stageCDocs);
+                Assert.Equal(BuildSceneDocumentCache.MaxEntries, BuildSceneDocumentCache.Count);
+                Assert.False(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageA.unity", Native.LoadDocuments, null, out _));
+                Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageB.unity", Native.LoadDocuments, null, out _));
+                Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageC.unity", Native.LoadDocuments, null, out _));
+
+                // Oversized scene (> 4 MiB) is rejected without evicting existing cached scenes.
+                var hugeScene = new List<YDocument>
+                {
+                    new YDocument
+                    {
+                        ClassId = 1,
+                        FileId = 777,
+                        TypeName = "GameObject",
+                        Body = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "blob" },
+                            Values = new[] { new YNode { Kind = YKind.Scalar, RawBytes = new byte[BuildSceneDocumentCache.MaxTotalBytes + 128] } },
+                        },
+                    },
+                };
+                BuildSceneDocumentCache.Store("Assets/Scenes/Huge.unity", Native.LoadDocuments, null, hugeScene);
+                Assert.Equal(BuildSceneDocumentCache.MaxEntries, BuildSceneDocumentCache.Count);
+                Assert.False(BuildSceneDocumentCache.TryGet("Assets/Scenes/Huge.unity", Native.LoadDocuments, null, out _));
+                Assert.True(BuildSceneDocumentCache.TryGet("Assets/Scenes/StageC.unity", Native.LoadDocuments, null, out _));
+
+                // Application.lowMemory clears the entire cache immediately.
+                Application.Internal_LowMemory();
+                Assert.Equal(0, BuildSceneDocumentCache.Count);
+                Assert.Equal(0, BuildSceneDocumentCache.TotalEstimatedBytes);
+            }
+            finally
+            {
+                BuildSceneDocumentCache.Clear();
+                SceneLoader.DocumentReader = prevReader;
+                Native.DocumentLoaderOverride = prevLoaderOverride;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static int SeedDeadAssetAndDrop(string guid, string path)
+        {
+            var mat = new Material { name = "DeadSingleReloadMat", IsPersistentAsset = true };
+            int id = mat.GetInstanceID();
+            var file = new LoadedFile { Guid = guid, Path = path, MainObject = mat };
+            file.Objects[2100000] = mat;
+            AssetDatabaseRuntime.AddLoaded(file);
+            return id;
+        }
+
+        [Fact]
+        public void MobileUnloadAfterSingleLoad_SkipsGcAndNativeTrimWhenIdleUnderBudget_AndRunsWhenDetachedOrPressured()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var prevCallOverride = Native.CallOverride;
+            var prevPressureOverride = Resources.MobileUnloadPressureOverride;
+            const string deadGuid = "c0de0000000000000000000000009911";
+            int trimCalls = 0;
+            try
+            {
+                // Verify threshold calculation directly.
+                Assert.False(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 32L * 1024 * 1024,
+                    committedHeapBytes: 48L * 1024 * 1024,
+                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
+                    committedHeapBytes: Resources.MobileUnloadForceGcHeapBytes,
+                    totalAvailableMemoryBytes: 320L * 1024 * 1024));
+                // Tight 120 MiB budget -> 60% = 72 MiB (< 96 MiB floor).
+                Assert.True(Resources.IsMobileUnloadUnderMemoryPressure(
+                    managedHeapBytes: 75L * 1024 * 1024,
+                    committedHeapBytes: 75L * 1024 * 1024,
+                    totalAvailableMemoryBytes: 120L * 1024 * 1024));
+
+                Native.CallOverride = (op, _) =>
+                {
+                    if (op == "bundle-trim-caches") trimCalls++;
+                    return "{}";
+                };
+
+                // Direct Resources.TrimNativeCaches() always trims regardless of platform or bundles.
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Resources.TrimNativeCaches();
+                Assert.Equal(1, trimCalls);
+
+                // Android rapid same-level reload with zero unreachable assets and memory below budget:
+                // skips blocking Gen2 GC and preserves warm native decode caches.
+                ProjectInfo.IsAndroidPlayer = true;
+                Resources.MobileUnloadPressureOverride = () => false;
+                Resources.UnloadUnusedAssetsNow(forceGc: false);
+                trimCalls = 0;
+                int gcBefore = Resources.s_UnloadGcCount;
+
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore, Resources.s_UnloadGcCount);
+                Assert.Equal(0, trimCalls);
+
+                // Control 1: when unreachable assets exist, mobile UnloadAfterSingleLoad still
+                // collects, unloads the dead asset, and trims native caches.
+                int deadId = SeedDeadAssetAndDrop(deadGuid, "Assets/Resources/DeadSingleReloadMat.mat");
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
+                Assert.Equal(1, trimCalls);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(deadGuid));
+                Assert.Null(ObjectRegistry.FindById(deadId));
+
+                // Control 2: under memory pressure, mobile UnloadAfterSingleLoad forces GC + trim
+                // even with zero unreachable assets.
+                Resources.MobileUnloadPressureOverride = () => true;
+                gcBefore = Resources.s_UnloadGcCount;
+                trimCalls = 0;
+                Resources.UnloadAfterSingleLoad();
+                Assert.Equal(gcBefore + 1, Resources.s_UnloadGcCount);
+                Assert.Equal(1, trimCalls);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(deadGuid);
+                Resources.MobileUnloadPressureOverride = prevPressureOverride;
+                Native.CallOverride = prevCallOverride;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }
