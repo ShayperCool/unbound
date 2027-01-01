@@ -248,8 +248,10 @@ namespace UnityEngine.Tests
         /// <summary>Leaving Play mode within a session raises Application.quitting between
         /// ExitingPlayMode and EnteredEditMode and cancels the exit token, which the next Play mode
         /// gets anew (tests/projects/tmpatlas quit.*).</summary>
-        [Fact]
-        public void LeavingPlayModeRaisesApplicationQuittingAndTheNextPlayModeGetsANewExitToken()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void LeavingPlayModeRaisesApplicationQuittingAndTheNextPlayModeGetsANewExitToken(bool interactive)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
@@ -259,6 +261,10 @@ namespace UnityEngine.Tests
             persistent.Roots.Clear();
             bool playing = EditorSession.IsPlaying, startedInEdit = EditorSession.StartedInEditMode;
             var finder = Resources.PackedFinder;
+            bool wasInteractive = EditorSession.InteractiveEditMode;
+            using var archive = System.Text.Json.JsonDocument.Parse("""{"id":8719,"files":[]}""");
+            var bundle = AssetBundle.FromOpened(archive.RootElement, "empty", out _);
+            AssetBundleRequest nested = null;
             var calls = new List<string>();
             Action<UnityEditor.PlayModeStateChange> state = s => calls.Add(s.ToString());
             Action quitting = () => calls.Add("Application.quitting");
@@ -266,23 +272,34 @@ namespace UnityEngine.Tests
             Application.quitting += quitting;
             try
             {
+                EditorSession.InteractiveEditMode = interactive;
                 EditorSession.StartedInEditMode = true;
                 EditorSession.IsPlaying = true;
                 SceneManagerInternal.ResetPending();
                 Resources.PackedFinder = (_, _) => new();
-                Resources.LoadAsync("missing").completed += _ => calls.Add("completed");
+                Resources.LoadAsync("missing").completed += _ =>
+                {
+                    calls.Add("completed");
+                    nested = bundle.LoadAssetAsync("missing");
+                    nested.completed += _ => calls.Add("nested");
+                };
                 var token = Application.exitCancellationToken;
                 EditorSession.Request(false);
                 EditorSession.ApplyRequest();
                 Assert.Equal(new[] { "ExitingPlayMode", "completed", "Application.quitting", "EnteredEditMode" }, calls);
+                Assert.NotNull(nested);
+                Assert.False(nested.isDone);
+                if (interactive) Assert.Equal(0UL, bundle.m_NativeId);
                 Assert.True(token.IsCancellationRequested);
                 Application.Internal_PlayModeStarting();
                 Assert.False(Application.exitCancellationToken.IsCancellationRequested);
             }
             finally
             {
+                EditorSession.InteractiveEditMode = wasInteractive;
                 Resources.PackedFinder = finder;
                 SceneManagerInternal.ResetPending();
+                if (bundle != null) bundle.Unload(true);
                 UnityEditor.EditorApplication.playModeStateChanged -= state;
                 Application.quitting -= quitting;
                 if (SceneRegistry.Active != null && SceneRegistry.Active.Path == "") SceneRegistry.Forget(SceneRegistry.Active);

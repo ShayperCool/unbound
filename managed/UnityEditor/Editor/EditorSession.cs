@@ -2334,6 +2334,9 @@ namespace Unbound.Editor
                     msQuit = PlayPerfMs(tQuit);
                     long tDestroy = PlayPerfNow();
                     DestroyPlayModeObjects();
+                    // Unload normally finishes pending bundle requests. Retire the remaining
+                    // Play queue first so teardown cannot revive requests from exit callbacks.
+                    SceneManagerInternal.ResetPending();
                     AssetBundle.UnloadAllAssetBundles(unloadAllObjects: true);
                     s_PrePlayDetachedRoots.Clear();
                     StaticBatchingUtility.ResetDomainState();
