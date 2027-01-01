@@ -928,6 +928,7 @@ impl CachedIlPassManifest {
 pub(crate) fn cached_il_passes(
     entry: &Path,
     inputs: &BTreeMap<String, (PathBuf, bool)>,
+    input_hashes: &HashMap<PathBuf, String>,
     rewrite: impl FnOnce(&Path) -> Result<MobileIlRewriteReport>,
 ) -> Result<(CachedIlPassManifest, bool)> {
     cache_dir::load_or_build(
@@ -947,9 +948,28 @@ pub(crate) fn cached_il_passes(
                 if Path::new(name).file_name() != Some(name.as_ref()) {
                     bail!("invalid assembly file name {name:?}");
                 }
-                fs::copy(src, dlls.join(name)).with_context(|| {
+                let dst = dlls.join(name);
+                fs::copy(src, &dst).with_context(|| {
                     format!("staging input assembly {} for IL passes", src.display())
                 })?;
+                // fs::copy inherits the plugin's permissions. The rewrite and PE
+                // normalization operate in place on this private copy.
+                let mut permissions = fs::metadata(&dst)?.permissions();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    permissions.set_mode(permissions.mode() | 0o600);
+                }
+                #[cfg(not(unix))]
+                permissions.set_readonly(false);
+                fs::set_permissions(&dst, permissions)?;
+                // The source may have changed after the build computed the key.
+                if input_hashes.get(src) != Some(&hash_file_blake3(&dst)?) {
+                    bail!(
+                        "input assembly changed while staging IL passes: {}",
+                        src.display()
+                    );
+                }
             }
             let report = rewrite(&dlls)?;
             Ok(CachedIlPassManifest::from_report(
@@ -1289,9 +1309,10 @@ mod il_cache_tests {
         let input = base.join("Game.dll");
         fs::create_dir_all(&base).unwrap();
         fs::write(&input, b"unmodified").unwrap();
+        let hashes = hash_files_parallel(std::slice::from_ref(&input));
         let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, false))]);
         let build = |expect_hit| {
-            let (loaded, hit) = cached_il_passes(&entry, &inputs, |dir| {
+            let (loaded, hit) = cached_il_passes(&entry, &inputs, &hashes, |dir| {
                 assert_eq!(fs::read(dir.join("Game.dll"))?, b"unmodified");
                 fs::write(dir.join("Game.dll"), b"valid replacement")?;
                 fs::write(dir.join("Generated.dll"), b"generated")?;
@@ -1364,10 +1385,11 @@ mod il_cache_tests {
         fs::write(entry.join("manifest.json"), b"partial").unwrap();
         let input = base.join("Game.dll");
         fs::write(&input, b"original").unwrap();
+        let hashes = hash_files_parallel(std::slice::from_ref(&input));
         let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, true))]);
         let barrier = std::sync::Barrier::new(2);
         let publish = |id: u8| {
-            let (manifest, _) = cached_il_passes(&entry, &inputs, |dir| {
+            let (manifest, _) = cached_il_passes(&entry, &inputs, &hashes, |dir| {
                 fs::write(dir.join("Game.dll"), [id])?;
                 barrier.wait();
                 Ok(MobileIlRewriteReport {
@@ -1387,7 +1409,8 @@ mod il_cache_tests {
                 [winner as u8]
             );
             let (again, hit) =
-                cached_il_passes(&entry, &inputs, |_| panic!("expected a cache hit")).unwrap();
+                cached_il_passes(&entry, &inputs, &hashes, |_| panic!("expected a cache hit"))
+                    .unwrap();
             assert!(hit);
             assert_eq!(again.rewritten, winner);
         });
@@ -1402,27 +1425,97 @@ mod il_cache_tests {
         let entry = base.join("entry");
         let input = base.join("Game.dll");
         fs::write(&input, b"original").unwrap();
+        let hashes = hash_files_parallel(std::slice::from_ref(&input));
         let inputs = BTreeMap::from([("Game.dll".to_owned(), (input, true))]);
         assert!(
-            cached_il_passes(&entry, &inputs, |dir| {
+            cached_il_passes(&entry, &inputs, &hashes, |dir| {
                 fs::remove_file(dir.join("Game.dll"))?;
                 Ok(Default::default())
             })
             .is_err()
         );
         assert!(!entry.exists());
-        assert!(cached_il_passes(&entry, &inputs, |_| bail!("failed rewrite")).is_err());
+        assert!(cached_il_passes(&entry, &inputs, &hashes, |_| bail!("failed rewrite")).is_err());
         assert!(!entry.exists());
         let empty = BTreeMap::new();
-        let (_, hit) = cached_il_passes(&entry, &empty, |_| Ok(Default::default())).unwrap();
-        assert!(!hit);
         let (_, hit) =
-            cached_il_passes(&entry, &empty, |_| panic!("expected a cache hit")).unwrap();
+            cached_il_passes(&entry, &empty, &HashMap::new(), |_| Ok(Default::default())).unwrap();
+        assert!(!hit);
+        let (_, hit) = cached_il_passes(&entry, &empty, &HashMap::new(), |_| {
+            panic!("expected a cache hit")
+        })
+        .unwrap();
         assert!(hit);
         let (repaired, hit) =
-            cached_il_passes(&entry, &inputs, |_| Ok(Default::default())).unwrap();
+            cached_il_passes(&entry, &inputs, &hashes, |_| Ok(Default::default())).unwrap();
         assert!(!hit);
         assert_eq!(repaired.output_dlls.len(), 1);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn il_cache_stages_read_only_plugins_as_writable_copies() {
+        let base = std::env::temp_dir().join(format!("unbound-il-perms-{}", unique_tmp_suffix()));
+        fs::create_dir_all(&base).unwrap();
+        let entry = base.join("entry");
+        let input = base.join("Plugin.dll");
+        fs::write(&input, b"original").unwrap();
+        let original = fs::metadata(&input).unwrap().permissions();
+        let mut read_only = original.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            read_only.set_mode(0o555);
+        }
+        #[cfg(not(unix))]
+        read_only.set_readonly(true);
+        fs::set_permissions(&input, read_only).unwrap();
+        let inputs = BTreeMap::from([("Plugin.dll".to_owned(), (input.clone(), true))]);
+        let hashes = hash_files_parallel(std::slice::from_ref(&input));
+        cached_il_passes(&entry, &inputs, &hashes, |dir| {
+            let staged = dir.join("Plugin.dll");
+            let permissions = fs::metadata(&staged)?.permissions();
+            assert!(!permissions.readonly());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(permissions.mode() & 0o777, 0o755);
+            }
+            fs::write(staged, b"rewritten")?;
+            Ok(Default::default())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(entry.join("dlls/Plugin.dll")).unwrap(),
+            b"rewritten"
+        );
+        assert_eq!(fs::read(&input).unwrap(), b"original");
+        assert!(fs::metadata(&input).unwrap().permissions().readonly());
+        fs::set_permissions(&input, original).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn il_cache_rejects_inputs_replaced_after_hashing() {
+        let base = std::env::temp_dir().join(format!("unbound-il-swap-{}", unique_tmp_suffix()));
+        fs::create_dir_all(&base).unwrap();
+        let entry = base.join("entry");
+        let input = base.join("Plugin.dll");
+        fs::write(&input, b"original").unwrap();
+        let inputs = BTreeMap::from([("Plugin.dll".to_owned(), (input.clone(), true))]);
+        let hashes = hash_files_parallel(std::slice::from_ref(&input));
+        fs::write(&input, b"switched").unwrap();
+        let result = cached_il_passes(&entry, &inputs, &hashes, |_| panic!("unexpected rewrite"));
+        assert!(result.unwrap_err().to_string().contains("Plugin.dll"));
+        assert!(!entry.exists());
+        fs::write(&input, b"original").unwrap();
+        let (_, hit) =
+            cached_il_passes(&entry, &inputs, &hashes, |_| Ok(Default::default())).unwrap();
+        assert!(!hit);
+        assert_eq!(
+            fs::read(entry.join("dlls/Plugin.dll")).unwrap(),
+            b"original"
+        );
         fs::remove_dir_all(base).unwrap();
     }
 }

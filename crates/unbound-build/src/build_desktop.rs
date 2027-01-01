@@ -5240,19 +5240,20 @@ fn compile_and_stage_desktop_managed(
     let il_key = il_hasher.finalize().to_hex()[..32].to_string();
     let il_entry_dir = cache.il_passes_dir.join(&il_key);
 
-    let (cached_manifest, reused) = cached_il_passes(&il_entry_dir, &input_dlls, |dlls| {
-        let report = crate::il_passes::rewrite_mobile_assemblies(
-            runtime,
-            target.as_str(),
-            dlls,
-            facade_cache_dir.as_deref(),
-            &project.version.to_string(),
-            &search_dirs,
-            &plugin_dll_names,
-        )?;
-        normalize_staged_game_dlls(dlls, target.pe_machine())?;
-        Ok(report)
-    })?;
+    let (cached_manifest, reused) =
+        cached_il_passes(&il_entry_dir, &input_dlls, &input_hashes, |dlls| {
+            let report = crate::il_passes::rewrite_mobile_assemblies(
+                runtime,
+                target.as_str(),
+                dlls,
+                facade_cache_dir.as_deref(),
+                &project.version.to_string(),
+                &search_dirs,
+                &plugin_dll_names,
+            )?;
+            normalize_staged_game_dlls(dlls, target.pe_machine())?;
+            Ok(report)
+        })?;
     if reused {
         println!(
             "Reused cached IL-rewritten desktop assemblies ({} DLL(s))",
