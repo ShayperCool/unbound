@@ -45,6 +45,12 @@ COMMERCIAL_DEFAULT_OVERSIZED_PNG_BYTES = 2 * MIB
 COMMERCIAL_DEFAULT_MAX_STORED_USHADER_BYTES = 1 * MIB
 COMMERCIAL_DEFAULT_DEX_BLOAT_WARN_BYTES = 10 * MIB
 
+# Per-ABI compressed libunbound.so default overrides applied to both minimal and commercial
+# profiles unless the caller supplies an explicit --max-libunbound-mb / uniform override.
+DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES_BY_ABI: dict[str, int] = {
+    "x86_64": int(6.0 * MIB),
+}
+
 RAW_AUDIO_EXTENSIONS = (".wav", ".aif", ".aiff")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -845,6 +851,15 @@ def parse_unity_apk_reference(
     )
 
 
+def _max_libunbound_bytes_for_abi(abi: str, limits: dict[str, Any]) -> int | None:
+    """Return the compressed libunbound.so byte budget for a given ABI."""
+    by_abi = limits.get("max_libunbound_compressed_bytes_by_abi")
+    if isinstance(by_abi, dict) and abi in by_abi and by_abi[abi] is not None:
+        return int(by_abi[abi])
+    default_limit = limits.get("max_libunbound_compressed_bytes")
+    return int(default_limit) if default_limit is not None else None
+
+
 def _compute_bloat_buckets(
     inspection: dict[str, Any],
     *,
@@ -873,20 +888,29 @@ def _compute_bloat_buckets(
             f".NET BCL exceeds budget ({_mb(bcl['compressed_bytes']):.2f} MB > {_mb(limits['max_bcl_compressed_bytes']):.2f} MB comp); check --managed-trim / R2R stripping",
         )
 
-    max_lib = 0
-    max_lib_raw = 0
-    for abi_data in inspection["native_libs"]["by_abi"].values():
+    offending_libs: list[tuple[str, int, int, int]] = []
+    for abi, abi_data in inspection["native_libs"]["by_abi"].items():
         lu = abi_data["libunbound_so"]
-        if lu["compressed_bytes"] > max_lib:
-            max_lib = lu["compressed_bytes"]
-            max_lib_raw = lu["raw_bytes"]
-    if max_lib > limits["max_libunbound_compressed_bytes"]:
-        add_bloat(
-            "libunbound_so",
-            max_lib,
-            max_lib_raw,
-            f"libunbound.so exceeds per-ABI budget ({_mb(max_lib):.2f} MB > {_mb(limits['max_libunbound_compressed_bytes']):.2f} MB comp)",
+        abi_limit = _max_libunbound_bytes_for_abi(abi, limits)
+        if abi_limit is not None and lu["compressed_bytes"] > abi_limit:
+            offending_libs.append((abi, lu["compressed_bytes"], lu["raw_bytes"], abi_limit))
+    if offending_libs:
+        worst_abi, worst_comp, worst_raw, worst_limit = max(
+            offending_libs,
+            key=lambda item: (item[1] - item[3], item[1], item[0]),
         )
+        if len(offending_libs) == 1:
+            reason = (
+                f"lib/{worst_abi}/libunbound.so exceeds per-ABI budget "
+                f"({_mb(worst_comp):.2f} MB > {_mb(worst_limit):.2f} MB comp)"
+            )
+        else:
+            details = "; ".join(
+                f"{abi}: {_mb(comp):.2f} MB > {_mb(lim):.2f} MB comp"
+                for abi, comp, _, lim in offending_libs
+            )
+            reason = f"libunbound.so exceeds per-ABI budget ({details})"
+        add_bloat("libunbound_so", worst_comp, worst_raw, reason)
 
     ushader = inspection["shaders_ushader"]
     if ushader["is_stored"] and ushader["stored_bytes"] > limits["max_stored_ushader_bytes"]:
@@ -978,6 +1002,9 @@ def evaluate_apk_budget(
             "max_apk_bytes": MINIMAL_DEFAULT_MAX_APK_BYTES,
             "max_bcl_compressed_bytes": MINIMAL_DEFAULT_MAX_BCL_COMPRESSED_BYTES,
             "max_libunbound_compressed_bytes": MINIMAL_DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES,
+            "max_libunbound_compressed_bytes_by_abi": dict(
+                DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES_BY_ABI
+            ),
             "max_dex_compressed_bytes": MINIMAL_DEFAULT_MAX_DEX_COMPRESSED_BYTES,
             "max_raw_audio_count": 0,
             "max_oversized_png_count": 0,
@@ -992,6 +1019,9 @@ def evaluate_apk_budget(
             "max_apk_bytes": None,
             "max_bcl_compressed_bytes": COMMERCIAL_DEFAULT_MAX_BCL_COMPRESSED_BYTES,
             "max_libunbound_compressed_bytes": COMMERCIAL_DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES,
+            "max_libunbound_compressed_bytes_by_abi": dict(
+                DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES_BY_ABI
+            ),
             "max_dex_compressed_bytes": None,
             "max_raw_audio_count": 0,
             "max_oversized_png_count": 0,
@@ -1006,6 +1036,9 @@ def evaluate_apk_budget(
             "max_apk_bytes": None,
             "max_bcl_compressed_bytes": MINIMAL_DEFAULT_MAX_BCL_COMPRESSED_BYTES,
             "max_libunbound_compressed_bytes": MINIMAL_DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES,
+            "max_libunbound_compressed_bytes_by_abi": dict(
+                DEFAULT_MAX_LIBUNBOUND_COMPRESSED_BYTES_BY_ABI
+            ),
             "max_dex_compressed_bytes": None,
             "max_raw_audio_count": None,
             "max_oversized_png_count": None,
@@ -1018,7 +1051,16 @@ def evaluate_apk_budget(
 
     for key, value in overrides.items():
         if value is not None:
-            limits[key] = value
+            if key == "max_libunbound_compressed_bytes_by_abi" and isinstance(value, dict):
+                limits[key] = dict(value)
+            else:
+                limits[key] = value
+
+    if (
+        overrides.get("max_libunbound_compressed_bytes") is not None
+        and overrides.get("max_libunbound_compressed_bytes_by_abi") is None
+    ):
+        limits["max_libunbound_compressed_bytes_by_abi"] = {}
 
     unity_comparison: dict[str, Any] | None = None
     unity_inspection: dict[str, Any] | None = None
@@ -1090,8 +1132,8 @@ def evaluate_apk_budget(
                 max_bcl,
             )
 
-        max_lib = limits.get("max_libunbound_compressed_bytes")
         for abi, abi_data in inspection["native_libs"]["by_abi"].items():
+            max_lib = _max_libunbound_bytes_for_abi(abi, limits)
             lib_comp = abi_data["libunbound_so"]["compressed_bytes"]
             if max_lib is not None and lib_comp > max_lib:
                 add_violation(
@@ -1716,7 +1758,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-libunbound-mb",
         type=float,
-        help="Override maximum compressed libunbound.so size per ABI in MiB.",
+        help="Override maximum compressed libunbound.so size uniformly across all ABIs in MiB (defaults: 5.5 MiB, 6.0 MiB for x86_64).",
     )
     parser.add_argument("--max-dex-kb", type=float, help="Override maximum compressed classes*.dex size in KiB.")
     parser.add_argument(

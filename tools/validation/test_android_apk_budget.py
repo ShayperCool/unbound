@@ -313,19 +313,180 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
             ("base/dex/classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
             ("base/dex/classes2.dex", b"D" * (32 * KIB), zipfile.ZIP_STORED),
             ("base/lib/arm64-v8a/libunbound.so", b"A" * (3 * MIB), zipfile.ZIP_STORED),
-            ("base/lib/x86_64/libunbound.so", b"X" * (6 * MIB), zipfile.ZIP_STORED),
+            ("base/lib/x86_64/libunbound.so", b"X" * int(6.5 * MIB), zipfile.ZIP_STORED),
             ("base/lib/x86_64/libplugin.so", b"O" * (100 * KIB), zipfile.ZIP_STORED),
         ]
         aab = _write_apk(self.root / "app.aab", entries)
         insp = guard.inspect_apk(aab)
         self.assertEqual(insp["native_libs"]["abis"], ["arm64-v8a", "x86_64"])
-        self.assertEqual(insp["native_libs"]["max_libunbound_so_compressed_bytes"], 6 * MIB)
+        self.assertEqual(insp["native_libs"]["max_libunbound_so_compressed_bytes"], int(6.5 * MIB))
         self.assertEqual(insp["dex"]["count"], 2)
         self.assertEqual(insp["dex"]["compressed_bytes"], 48 * KIB)
 
         res = guard.evaluate_apk_budget(insp, profile="minimal")
         self.assertFalse(res["passed"])
         self.assertIn("LIBUNBOUND_SIZE_EXCEEDED", {v["code"] for v in res["violations"]})
+
+    def test_x86_64_libunbound_per_abi_budget_and_mixed_abis(self) -> None:
+        # x86_64 defaults to 6.0 MiB in both minimal and commercial profiles while preserving
+        # backwards-compatible max_libunbound_compressed_bytes (5.5 MiB) for other ABIs.
+        for profile in ("minimal", "commercial"):
+            apk_556 = _write_apk(
+                self.root / f"x86_64_556_{profile}.apk",
+                [
+                    ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                    ("lib/x86_64/libunbound.so", b"X" * int(5.56 * MIB), zipfile.ZIP_STORED),
+                ],
+            )
+            res_556 = guard.evaluate_apk_budget(guard.inspect_apk(apk_556), profile=profile)
+            self.assertTrue(res_556["passed"], res_556["violations"])
+            self.assertEqual(res_556["bloat_buckets"], [])
+            self.assertEqual(res_556["limits"]["max_libunbound_compressed_bytes"], int(5.5 * MIB))
+            self.assertEqual(
+                res_556["limits"]["max_libunbound_compressed_bytes_by_abi"],
+                {"x86_64": int(6.0 * MIB)},
+            )
+
+            apk_exact = _write_apk(
+                self.root / f"x86_64_exact_{profile}.apk",
+                [
+                    ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                    ("lib/x86_64/libunbound.so", b"X" * int(6.0 * MIB), zipfile.ZIP_STORED),
+                ],
+            )
+            res_exact = guard.evaluate_apk_budget(guard.inspect_apk(apk_exact), profile=profile)
+            self.assertTrue(res_exact["passed"], res_exact["violations"])
+            self.assertEqual(res_exact["bloat_buckets"], [])
+
+            apk_over = _write_apk(
+                self.root / f"x86_64_over_{profile}.apk",
+                [
+                    ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                    ("lib/x86_64/libunbound.so", b"X" * (int(6.0 * MIB) + 1), zipfile.ZIP_STORED),
+                ],
+            )
+            res_over = guard.evaluate_apk_budget(guard.inspect_apk(apk_over), profile=profile)
+            self.assertFalse(res_over["passed"])
+            self.assertEqual(len(res_over["violations"]), 1)
+            self.assertEqual(res_over["violations"][0]["code"], "LIBUNBOUND_SIZE_EXCEEDED")
+            self.assertEqual(res_over["violations"][0]["bucket"], "lib/x86_64/libunbound.so")
+            self.assertEqual(res_over["violations"][0]["limit"], int(6.0 * MIB))
+            self.assertEqual([b["bucket"] for b in res_over["bloat_buckets"]], ["libunbound_so"])
+
+        # Other non-x86_64 ABIs (e.g. armeabi-v7a) keep the 5.5 MiB default limit.
+        apk_v7_over = _write_apk(
+            self.root / "v7_over.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/armeabi-v7a/libunbound.so", b"V" * (int(5.5 * MIB) + 1), zipfile.ZIP_STORED),
+            ],
+        )
+        res_v7 = guard.evaluate_apk_budget(guard.inspect_apk(apk_v7_over), profile="minimal")
+        self.assertFalse(res_v7["passed"])
+        self.assertEqual(res_v7["violations"][0]["limit"], int(5.5 * MIB))
+
+        # Mixed arm64-v8a (5.5 MiB) + x86_64 (6.0 MiB) passes with no bloat bucket.
+        apk_mixed_ok = _write_apk(
+            self.root / "mixed_ok.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"A" * int(5.5 * MIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(6.0 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        res_mixed_ok = guard.evaluate_apk_budget(guard.inspect_apk(apk_mixed_ok), profile="minimal")
+        self.assertTrue(res_mixed_ok["passed"], res_mixed_ok["violations"])
+        self.assertEqual(res_mixed_ok["bloat_buckets"], [])
+
+        # Mixed arm64-v8a (5.6 MiB) + x86_64 (5.9 MiB): arm64-v8a still fails and triggers
+        # the bloat bucket even though x86_64 is larger in bytes and within its 6.0 MiB limit.
+        apk_mixed_arm_fail = _write_apk(
+            self.root / "mixed_arm_fail.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"A" * int(5.6 * MIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(5.9 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        res_arm_fail = guard.evaluate_apk_budget(
+            guard.inspect_apk(apk_mixed_arm_fail), profile="minimal"
+        )
+        self.assertFalse(res_arm_fail["passed"])
+        self.assertEqual(len(res_arm_fail["violations"]), 1)
+        self.assertEqual(res_arm_fail["violations"][0]["code"], "LIBUNBOUND_SIZE_EXCEEDED")
+        self.assertEqual(res_arm_fail["violations"][0]["bucket"], "lib/arm64-v8a/libunbound.so")
+        self.assertEqual(res_arm_fail["violations"][0]["limit"], int(5.5 * MIB))
+        self.assertEqual([b["bucket"] for b in res_arm_fail["bloat_buckets"]], ["libunbound_so"])
+        self.assertIn("arm64-v8a", res_arm_fail["bloat_buckets"][0]["reason"])
+
+        # Mixed where both ABIs exceed their distinct per-ABI budgets.
+        apk_mixed_both_fail = _write_apk(
+            self.root / "mixed_both_fail.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"A" * int(5.6 * MIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(6.2 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        res_both_fail = guard.evaluate_apk_budget(
+            guard.inspect_apk(apk_mixed_both_fail), profile="commercial"
+        )
+        self.assertFalse(res_both_fail["passed"])
+        viol_limits = {v["bucket"]: v["limit"] for v in res_both_fail["violations"]}
+        self.assertEqual(
+            viol_limits,
+            {
+                "lib/arm64-v8a/libunbound.so": int(5.5 * MIB),
+                "lib/x86_64/libunbound.so": int(6.0 * MIB),
+            },
+        )
+        self.assertEqual([b["bucket"] for b in res_both_fail["bloat_buckets"]], ["libunbound_so"])
+        self.assertIn("arm64-v8a", res_both_fail["bloat_buckets"][0]["reason"])
+        self.assertIn("x86_64", res_both_fail["bloat_buckets"][0]["reason"])
+
+        # Report-only profile ("none") also uses the per-ABI budget in bloat_buckets.
+        none_ok = guard.evaluate_apk_budget(guard.inspect_apk(apk_mixed_ok), profile="none")
+        self.assertTrue(none_ok["passed"])
+        self.assertEqual(none_ok["bloat_buckets"], [])
+        none_arm = guard.evaluate_apk_budget(guard.inspect_apk(apk_mixed_arm_fail), profile="none")
+        self.assertTrue(none_arm["passed"])
+        self.assertEqual([b["bucket"] for b in none_arm["bloat_buckets"]], ["libunbound_so"])
+
+    def test_explicit_max_libunbound_override_applies_uniformly_to_x86_64(self) -> None:
+        apk_52 = _write_apk(
+            self.root / "x86_64_52.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(5.2 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        res = guard.evaluate_apk_budget(
+            guard.inspect_apk(apk_52),
+            profile="minimal",
+            overrides={"max_libunbound_compressed_bytes": int(5.0 * MIB)},
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["limits"]["max_libunbound_compressed_bytes"], int(5.0 * MIB))
+        self.assertEqual(res["limits"]["max_libunbound_compressed_bytes_by_abi"], {})
+        self.assertEqual(res["violations"][0]["code"], "LIBUNBOUND_SIZE_EXCEEDED")
+        self.assertEqual(res["violations"][0]["limit"], int(5.0 * MIB))
+        self.assertEqual([b["bucket"] for b in res["bloat_buckets"]], ["libunbound_so"])
+
+        # Loosening override also applies uniformly to x86_64 (not capped at 6.0 MiB).
+        apk_65 = _write_apk(
+            self.root / "x86_64_65.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(6.5 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        res_loose = guard.evaluate_apk_budget(
+            guard.inspect_apk(apk_65),
+            profile="minimal",
+            overrides={"max_libunbound_compressed_bytes": int(7.0 * MIB)},
+        )
+        self.assertTrue(res_loose["passed"], res_loose["violations"])
+        self.assertEqual(res_loose["bloat_buckets"], [])
 
     def test_commercial_profile_with_unity_apk_path_and_bytes_and_bloat_buckets(self) -> None:
         unity_apk = _write_apk(
@@ -862,6 +1023,35 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertFalse(data["passed"])
         self.assertEqual(data["violations"][0]["code"], "APK_TOTAL_SIZE_EXCEEDED")
 
+    def test_cli_max_libunbound_mb_override_applies_to_x86_64(self) -> None:
+        apk = _write_apk(
+            self.root / "x86_64_cli.apk",
+            [
+                ("classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+                ("lib/x86_64/libunbound.so", b"X" * int(5.2 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        # Default x86_64 budget (6.0 MiB) passes 5.2 MiB.
+        rc_ok, stdout_ok, stderr_ok = self._run_cli([str(apk), "--profile", "minimal", "--json"])
+        self.assertEqual(rc_ok, 0, stderr_ok)
+        self.assertTrue(json.loads(stdout_ok)["passed"])
+
+        # Explicit --max-libunbound-mb 5.0 must fail the 5.2 MiB x86_64 library.
+        rc_fail, stdout_fail, _ = self._run_cli([
+            str(apk),
+            "--profile",
+            "minimal",
+            "--max-libunbound-mb",
+            "5.0",
+            "--json",
+        ])
+        self.assertEqual(rc_fail, 1)
+        payload = json.loads(stdout_fail)
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["violations"][0]["code"], "LIBUNBOUND_SIZE_EXCEEDED")
+        self.assertEqual(payload["violations"][0]["limit"], int(5.0 * MIB))
+        self.assertEqual([b["bucket"] for b in payload["bloat_buckets"]], ["libunbound_so"])
+
     def test_cli_fairness_check_pass_and_fail(self) -> None:
         valid_report = self.root / "fair_ok.json"
         valid_report.write_text(
@@ -986,7 +1176,8 @@ class AndroidProfileLtoGuardTests(unittest.TestCase):
         # Keep hot per-frame and boot decompression crates (`unbound-bundle`, `liblzma`,
         # `liblzma-sys`, `lz4_flex`, `flate2`, `zlib-rs`, `wgpu*`, `unbound-render`, etc.) at
         # `opt-level = 3`, while keeping cold/size-sensitive crates on the profile default
-        # `opt-level = "z"` so stripped compressed `libunbound.so` stays <= 5.50 MiB.
+        # `opt-level = "z"` so stripped compressed `libunbound.so` stays within per-ABI budget
+        # (<= 5.50 MiB for arm64-v8a, <= 6.00 MiB for x86_64).
         for hot_crate in (
             "unbound-bundle",
             "liblzma",
