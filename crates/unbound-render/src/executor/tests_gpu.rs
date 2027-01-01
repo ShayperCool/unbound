@@ -3985,6 +3985,8 @@ Shader "Tests/SrpCacheManyOverrides" {
 
 #[test]
 fn material_stream_masks_tracks_unlit_vs_lit_and_clears_on_update() {
+    use crate::protocol::RenderBackend;
+
     let _gpu = crate::gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -4040,6 +4042,7 @@ Shader "Tests/LitStreamMask" {
     let dir = std::env::temp_dir().join(format!("unbound_stream_mask_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = ScopedTempDir(dir.clone());
     std::fs::write(dir.join("UnlitStreamMask.shader"), unlit_shader).unwrap();
     std::fs::write(dir.join("LitStreamMask.shader"), lit_shader).unwrap();
     let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
@@ -4062,7 +4065,6 @@ Shader "Tests/LitStreamMask" {
         None,
     );
     let (rt_h, mesh_h, mat_unlit, mat_lit) = (501u64, 502u64, 503u64, 504u64);
-    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
     renderer.apply(Upload::UploadTexture(
         rt_h,
         owned::Texture {
@@ -4093,31 +4095,6 @@ Shader "Tests/LitStreamMask" {
             packed: 0,
         },
     ));
-    renderer.apply(Upload::UploadMesh(
-        mesh_h,
-        owned::Mesh {
-            positions: vec![v3(-1.0, -1.0, 0.0), v3(1.0, -1.0, 0.0), v3(0.0, 1.0, 0.0)],
-            normals: vec![v3(0.0, 0.0, 1.0); 3],
-            tangents: Vec::new(),
-            colors: vec![
-                crate::protocol::Vector4 {
-                    x: 1.0,
-                    y: 1.0,
-                    z: 1.0,
-                    w: 1.0,
-                };
-                3
-            ],
-            uv: Default::default(),
-            indices: vec![0, 1, 2],
-            submeshes: vec![crate::protocol::SubMeshPacket {
-                index_start: 0,
-                index_count: 3,
-                topology: 0,
-                base_vertex: 0,
-            }],
-        },
-    ));
     renderer.apply(Upload::UpdateMaterial(
         mat_unlit,
         owned::Material {
@@ -4133,41 +4110,70 @@ Shader "Tests/LitStreamMask" {
         },
     ));
 
-    let mut batch = CommandBatch::new();
-    batch.push(Command::BeginFrame {
-        screen_width: 8,
-        screen_height: 8,
-        color_space: 0,
-        fixed_game_view: false,
-    });
-    batch.push(Command::SetTarget {
-        color: rt_h,
-        depth: 0,
-        mip: 0,
-        slice: 0,
-        extra: commands::ArenaRange::EMPTY,
-    });
-    batch.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
-    for mat in [mat_unlit, mat_lit] {
-        batch.push(Command::Draw(commands::Draw {
-            mesh: mesh_h,
-            submesh: 0,
-            material: mat,
-            pass: 0,
-            model: IDENTITY,
-            color: [1.0; 4],
-            tint: commands::DrawTint::None,
-            properties: commands::ArenaRange::EMPTY,
-            main_texture: 0,
-            clip: None,
-            flip_winding: false,
-            raw_winding: false,
-        }));
-    }
-    batch.push(Command::EndFrame);
-    renderer.execute(batch);
-
     let masks = renderer.material_stream_masks();
+    let backend = crate::backend::GpuBackend::new();
+    backend.install(renderer);
+    let draw = |materials: &[u64]| {
+        // Use the batch packer's actual backend decision. Missing normals would bind
+        // the default -Z instead of the particle's +Z.
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let keep = backend.material_needs_normal_tangent(materials[0]);
+        backend.upload_mesh_prepacked(
+            mesh_h,
+            owned::pack_particle_mesh_soa(
+                &[[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+                if keep { &normals } else { &[] },
+                &[],
+                &[[255; 4]; 4],
+                [&[]; 8],
+                &[0, 1, 2, 0, 2, 3],
+                6,
+            ),
+        );
+        let mut batch = CommandBatch::new();
+        batch.push(Command::BeginFrame {
+            screen_width: 8,
+            screen_height: 8,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        batch.push(Command::SetTarget {
+            color: rt_h,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+        batch.push(Command::Clear {
+            flags: commands::clear::COLOR,
+            color: [0.0; 4],
+            depth: 1.0,
+            stencil: 0,
+        });
+        for &mat in materials {
+            batch.push(Command::Draw(commands::Draw {
+                mesh: mesh_h,
+                submesh: 0,
+                material: mat,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+                main_texture: 0,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+            }));
+        }
+        batch.push(Command::EndFrame);
+        backend.submit_commands(batch);
+
+        backend.read_pixels(rt_h, [0, 0, 8, 8], false).unwrap()
+    };
+    let lit_pixels = draw(&[mat_unlit, mat_lit]);
+    assert_eq!(&lit_pixels[4 * (4 * 8 + 4)..][..4], &[128, 128, 255, 255]);
     {
         let guard = masks.read().unwrap();
         let unlit_mask = *guard
@@ -4188,19 +4194,51 @@ Shader "Tests/LitStreamMask" {
         );
     }
 
-    // Control: updating the unlit material to the lit shader invalidates its cached mask.
-    renderer.apply(Upload::UpdateMaterial(
+    assert!(!backend.material_needs_normal_tangent(mat_unlit));
+
+    // Same name and material handle, only the shader source changes. The first
+    // packing decision precedes publication of any mask from the new programs.
+    std::fs::write(
+        dir.join("UnlitStreamMask.shader"),
+        lit_shader.replace("Tests/LitStreamMask", "Tests/UnlitStreamMask"),
+    )
+    .unwrap();
+    backend.invalidate_shaders();
+    let empty_after_reload = masks.read().unwrap().is_empty();
+    for frame in ["first", "second"] {
+        let pixels = draw(&[mat_unlit]);
+        super::tests_perf::assert_pixels_exact_with_tiles(&pixels, &lit_pixels, 8, 8, 2, frame);
+        assert!(backend.material_needs_normal_tangent(mat_unlit));
+        assert_ne!(
+            masks.read().unwrap()[&mat_unlit] & crate::resources::VERTEX_STREAM_NT,
+            0
+        );
+    }
+    assert!(empty_after_reload);
+
+    // Control: changing a material's shader also invalidates its cached mask.
+    backend.update_material(
         mat_unlit,
         owned::Material {
             shader: "Tests/LitStreamMask".into(),
             ..Default::default()
         },
-    ));
+    );
+    backend.flush();
     assert!(
         !masks.read().unwrap().contains_key(&mat_unlit),
         "updating a material must clear its published vertex stream mask"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    // A render pipeline switch also reselects every material's SubShader.
+    draw(&[mat_lit]);
+    assert!(masks.read().unwrap().contains_key(&mat_lit));
+    let mut batch = CommandBatch::new();
+    batch.push(Command::RenderPipeline(PropName::intern(
+        "UniversalPipeline",
+    )));
+    backend.submit_commands(batch);
+    backend.flush();
+    assert!(masks.read().unwrap().is_empty());
 }
 
 #[test]

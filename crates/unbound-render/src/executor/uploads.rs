@@ -3298,7 +3298,7 @@ impl UnityRenderer {
     }
 
     fn reset_shader_bindings(&mut self) {
-        self.shaders.error_program = None;
+        self.rebuild_material_programs();
         self.shaders.program_texture_groups.clear();
         self.shaders.program_buffer_groups.clear();
         self.shaders.fast_buffer_bgs.clear();
@@ -3310,13 +3310,20 @@ impl UnityRenderer {
                 WarnKind::ShaderPassError | WarnKind::ShaderPassMissing
             )
         });
-        let handles: Vec<u64> = self.resources.materials.keys().copied().collect();
-        for handle in handles {
-            let material = self.resources.materials[&handle].resolved.material.clone();
-            let resolved = self.shaders.resolver.resolve(&material);
-            self.resources
-                .materials
-                .insert(handle, GpuMaterial::new(resolved));
+    }
+
+    /// The render thread is the sole publisher. Clearing the shared map in place
+    /// starts a new program generation for all readers, including the backend
+    /// holding its original Arc. Until a real draw publishes again, particle
+    /// packing keeps the configured normal and tangent streams.
+    pub(super) fn rebuild_material_programs(&mut self) {
+        if let Ok(mut masks) = self.resources.material_stream_masks.write() {
+            masks.clear();
+        }
+        self.shaders.error_program = None;
+        for mat in self.resources.materials.values_mut() {
+            let resolved = self.shaders.resolver.resolve(&mat.resolved.material);
+            *mat = GpuMaterial::new(resolved);
         }
     }
 }

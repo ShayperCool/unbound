@@ -5699,8 +5699,10 @@ SubShader { Pass {
     assert_eq!(draw(&mut renderer, 1), [255, 0, 0, 255].repeat(64));
     let white = draw(&mut renderer, 2);
     assert_eq!(white, [255; 4].repeat(64));
+    let masks = renderer.material_stream_masks();
     std::fs::write(dir.join("Unused.h"), "// unused").unwrap();
     assert!(!renderer.refresh_shader_includes(None, &[]));
+    assert!(masks.read().unwrap().contains_key(&1));
     let file = dir.join(leaf);
     for tint in [Some("0,1,0,1"), None, Some("0,0,1,1")] {
         match tint {
@@ -5713,6 +5715,8 @@ SubShader { Pass {
                 &[]
             )
         );
+        // The dependent shader must publish its new streams before packing can omit any.
+        assert!(!masks.read().unwrap().contains_key(&1));
         assert_eq!(
             renderer
                 .shaders

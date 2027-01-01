@@ -1355,7 +1355,7 @@ fn make_checker_2x2_tex(filter_mode: i32) -> owned::Texture {
     tex
 }
 
-fn assert_pixels_exact_with_tiles(
+pub(super) fn assert_pixels_exact_with_tiles(
     actual: &[u8],
     expected: &[u8],
     w: usize,

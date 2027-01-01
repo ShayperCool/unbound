@@ -717,17 +717,7 @@ impl UnityRenderer {
                     &Command::RenderPipeline(tag) => {
                         if self.shaders.resolver.set_pipeline(tag.as_str()) {
                             // Materials draw with the SubShader the new pipeline runs.
-                            self.shaders.error_program = None;
-                            let handles: Vec<u64> =
-                                self.resources.materials.keys().copied().collect();
-                            for handle in handles {
-                                let material =
-                                    self.resources.materials[&handle].resolved.material.clone();
-                                let resolved = self.shaders.resolver.resolve(&material);
-                                self.resources
-                                    .materials
-                                    .insert(handle, GpuMaterial::new(resolved));
-                            }
+                            self.rebuild_material_programs();
                         }
                     }
                     &Command::UpdateMaterial(u) => {
