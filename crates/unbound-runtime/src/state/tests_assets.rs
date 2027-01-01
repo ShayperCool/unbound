@@ -408,6 +408,21 @@ SubShader { Pass {
 }
 
 #[cfg(feature = "runtime-shader-compile")]
+fn write_live_shader_metas(paths: &[&Path]) {
+    // These are already imported assets. Creating a new importer requires global host state.
+    for (i, path) in paths.iter().enumerate() {
+        std::fs::write(
+            unbound_assets::new_meta::meta_path(path),
+            format!(
+                "fileFormatVersion: 2\nguid: {:032x}\nDefaultImporter:\n",
+                i + 1
+            ),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(feature = "runtime-shader-compile")]
 #[test]
 fn compute_pragma_includes_refresh_before_dispatch() {
     let dir = std::env::temp_dir().join(format!(
@@ -423,6 +438,7 @@ fn compute_pragma_includes_refresh_before_dispatch() {
     let leaf = assets.join("Kernels.inc");
     std::fs::write(&file, "#include_with_pragmas \"Kernels.inc\"\n").unwrap();
     std::fs::write(&leaf, "#pragma kernel First\n").unwrap();
+    write_live_shader_metas(&[&file, &leaf]);
     let live = live_declarations(&dir);
     let state = test_runtime_state(&dir, false);
     state.set_shader_declarations(Some(live.clone()));
@@ -467,16 +483,7 @@ void Run(uint3 id : SV_DispatchThreadID) { Result[id.x] = 1.0; }
         std::fs::write(&outer, format!("#include \"Nested/Width.{ext}\"\n")).unwrap();
         std::fs::write(&leaf, "#define WIDTH 4\n").unwrap();
         std::fs::write(&unused, "// unrelated\n").unwrap();
-        for (i, path) in [&file, &outer, &leaf, &unused].into_iter().enumerate() {
-            std::fs::write(
-                unbound_assets::new_meta::meta_path(path),
-                format!(
-                    "fileFormatVersion: 2\nguid: {:032x}\nDefaultImporter:\n",
-                    i + 1
-                ),
-            )
-            .unwrap();
-        }
+        write_live_shader_metas(&[&file, &outer, &leaf, &unused]);
         let state = test_runtime_state(&dir, false);
         let live = live_declarations(&dir);
         state.set_shader_declarations(Some(live.clone()));
