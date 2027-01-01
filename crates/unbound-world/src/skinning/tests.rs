@@ -999,3 +999,98 @@ fn recalculate_normals_handles_multi_submesh_base_vertex_degenerate_nan_oob_and_
         "null positions error must not clear out_normals"
     );
 }
+
+#[test]
+fn retained_deformed_snapshot_double_buffers_recycles_and_survives_output_destroy() {
+    let _guard = super::retained::test_global_lock();
+    let positions = [[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let src_desc = NativeSkinSourceDesc {
+        vertex_count: positions.len() as u32,
+        flags: 0,
+        positions: positions.as_ptr(),
+        normals: std::ptr::null(),
+        tangents: std::ptr::null(),
+        fixed_weights: std::ptr::null(),
+        fixed_weights_len: 0,
+        var_counts: std::ptr::null(),
+        var_counts_len: 0,
+        var_offsets: std::ptr::null(),
+        var_offsets_len: 0,
+        var_influences: std::ptr::null(),
+        var_influences_len: 0,
+        blend_shape_count: 0,
+        blend_shape_frame_counts: std::ptr::null(),
+        blend_frames: std::ptr::null(),
+        blend_frame_total: 0,
+    };
+
+    let src_id = ffi_source_upsert(0, &src_desc);
+    let out_id = ffi_output_create();
+    assert_ne!(src_id, 0);
+    assert_ne!(out_id, 0);
+
+    let make_translate = |tx: f32| -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            tx, 0.0, 0.0, 1.0,
+        ]
+    };
+
+    let run_frame = |tx: f32| {
+        let mat = make_translate(tx);
+        let mut bounds = NativeSkinBounds::default();
+        let job = NativeRetainedSkinJob {
+            source_id: src_id,
+            output_id: out_id,
+            flags: SKIN_FLAG_IS_SKINNED | SKIN_FLAG_SAME_NORMAL_MAT,
+            max_bones: 4,
+            bone_count: 0,
+            blend_weight_count: 0,
+            matrices: std::ptr::null(),
+            normal_matrices: std::ptr::null(),
+            fallback: mat,
+            normal_fallback: identity_mat(),
+            blend_weights: std::ptr::null(),
+            out_bounds: &mut bounds,
+        };
+        assert_eq!(ffi_skin_batch_retained(&job, 1), 1);
+        snapshot_deformed_output(out_id).expect("snapshot after retained skinning")
+    };
+
+    // Frame 1: capture snapshot and keep it alive (simulating render-thread upload in flight).
+    let snap1 = run_frame(10.0);
+    let snap1_ptr = snap1.positions.as_ptr();
+    assert_eq!(snap1.positions, vec![[11.0, 2.0, 3.0], [14.0, 5.0, 6.0]]);
+
+    // Frame 2 while Frame 1 is still referenced: must double-buffer and never mutate snap1.
+    let snap2 = run_frame(20.0);
+    assert_ne!(
+        snap2.positions.as_ptr(),
+        snap1_ptr,
+        "Frame 2 must write into a distinct backing buffer while Frame 1 snapshot is in flight"
+    );
+    assert_eq!(snap1.positions, vec![[11.0, 2.0, 3.0], [14.0, 5.0, 6.0]]);
+    assert_eq!(snap2.positions, vec![[21.0, 2.0, 3.0], [24.0, 5.0, 6.0]]);
+
+    // Render thread finishes Frame 1 -> drops snap1; Frame 3 while Frame 2 is still referenced
+    // must recycle snap1's backing buffer without reallocating.
+    drop(snap1);
+    let snap3 = run_frame(30.0);
+    assert_eq!(
+        snap3.positions.as_ptr(),
+        snap1_ptr,
+        "Frame 3 should recycle the released Frame 1 buffer instead of reallocating"
+    );
+    assert_eq!(snap2.positions, vec![[21.0, 2.0, 3.0], [24.0, 5.0, 6.0]]);
+    assert_eq!(snap3.positions, vec![[31.0, 2.0, 3.0], [34.0, 5.0, 6.0]]);
+
+    // Destroying the output removes it from the store while in-flight snapshots remain valid.
+    ffi_output_destroy(out_id);
+    assert!(snapshot_deformed_output(out_id).is_none());
+    assert_eq!(snap2.positions, vec![[21.0, 2.0, 3.0], [24.0, 5.0, 6.0]]);
+    assert_eq!(snap3.positions, vec![[31.0, 2.0, 3.0], [34.0, 5.0, 6.0]]);
+
+    ffi_source_destroy(src_id);
+}

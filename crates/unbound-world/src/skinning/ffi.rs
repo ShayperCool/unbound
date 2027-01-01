@@ -331,9 +331,10 @@ extern "C" fn ffi_output_readback(
         let Some(output) = store.outputs.get(&output_id) else {
             return 0;
         };
-        let vc = output.positions.len();
-        let has_normals = output.normals.len() == vc && vc > 0;
-        let has_tangents = output.tangents.len() == vc && vc > 0;
+        let front = &output.front;
+        let vc = front.positions.len();
+        let has_normals = front.normals.len() == vc && vc > 0;
+        let has_tangents = front.tangents.len() == vc && vc > 0;
         if !out_info.is_null() {
             unsafe {
                 *out_info = NativeSkinOutputInfo {
@@ -352,17 +353,17 @@ extern "C" fn ffi_output_readback(
             }
             if !dst_positions.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(output.positions.as_ptr(), dst_positions, vc);
+                    std::ptr::copy_nonoverlapping(front.positions.as_ptr(), dst_positions, vc);
                 }
             }
             if has_normals && !dst_normals.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(output.normals.as_ptr(), dst_normals, vc);
+                    std::ptr::copy_nonoverlapping(front.normals.as_ptr(), dst_normals, vc);
                 }
             }
             if has_tangents && !dst_tangents.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(output.tangents.as_ptr(), dst_tangents, vc);
+                    std::ptr::copy_nonoverlapping(front.tangents.as_ptr(), dst_tangents, vc);
                 }
             }
         }

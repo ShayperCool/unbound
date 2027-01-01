@@ -40,7 +40,9 @@ pub use bones::{
 };
 pub use dispatch::{recalculate_normals_submesh, skin_batch, skin_mesh, transform_vertices};
 pub use ffi::api;
-pub use retained::{reset_retained_store, with_deformed_output};
+pub use retained::{
+    DeformedOutputSnapshot, reset_retained_store, snapshot_deformed_output, with_deformed_output,
+};
 pub use types::{
     BONE_ASSEMBLY_FLAG_RESOLVE_RENDERER, BONE_ASSEMBLY_FLAG_ROOTED, NativeBlendShapeTerm,
     NativeBoneAssemblyJob, NativeBoneTransform, NativeBoneWeight, NativeBoneWeight1,

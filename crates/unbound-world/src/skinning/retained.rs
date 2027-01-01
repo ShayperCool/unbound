@@ -1,5 +1,5 @@
 use crate::fast_hash::{FastU64Map, FastU64Set};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::dispatch::{shrink_dispatch_scratch, skin_batch, skin_mesh};
 use super::types::{
@@ -36,37 +36,75 @@ pub(super) struct NativeSkinSource {
     blend_shapes: Vec<RetainedBlendShape>,
 }
 
+/// Immutable snapshot of a skinned mesh's deformed vertex streams handed off zero-copy
+/// to the render thread via `Arc`.
+#[derive(Debug, Default)]
+pub struct DeformedOutputSnapshot {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 4]>,
+}
+
 pub(super) struct NativeSkinOutput {
-    pub(super) positions: Vec<[f32; 3]>,
-    pub(super) normals: Vec<[f32; 3]>,
-    pub(super) tangents: Vec<[f32; 4]>,
+    /// Active front buffer containing the most recently skinned frame. Shared via `Arc` with
+    /// in-flight render-thread uploads (`MAX_IN_FLIGHT_FRAMES = 1`) so uploads read zero-copy
+    /// without locking `SKIN_STORE`.
+    pub(super) front: Arc<DeformedOutputSnapshot>,
+    /// Recycled spare buffer swapped into `front` on the next skin pass whenever the render
+    /// thread still holds an `Arc` clone of `front`.
+    pub(super) back: Option<Arc<DeformedOutputSnapshot>>,
     pub(super) bounds: NativeSkinBounds,
 }
 
 impl NativeSkinOutput {
     pub(super) fn new() -> Self {
         Self {
-            positions: Vec::new(),
-            normals: Vec::new(),
-            tangents: Vec::new(),
+            front: Arc::new(DeformedOutputSnapshot::default()),
+            back: None,
             bounds: NativeSkinBounds::default(),
         }
     }
 
-    fn prepare_for_source(&mut self, src: &NativeSkinSource) {
+    /// Acquires exclusive mutable access to the active output buffer via Acquire-synchronized
+    /// `Arc::get_mut`. If a render thread still holds `front`, swaps in the recycled `back`
+    /// buffer (or allocates once on the first overlapping frame) so Frame N+1's skinning write
+    /// never races with Frame N's GPU upload.
+    fn acquire_writable_front(&mut self) -> &mut DeformedOutputSnapshot {
+        if Arc::get_mut(&mut self.front).is_some() {
+            return Arc::get_mut(&mut self.front).expect("front Arc verified unique");
+        }
+        if self.back.as_mut().and_then(Arc::get_mut).is_some() {
+            let spare = self.back.take().expect("back present");
+            let in_flight = std::mem::replace(&mut self.front, spare);
+            self.back = Some(in_flight);
+            return Arc::get_mut(&mut self.front).expect("swapped back Arc verified unique");
+        }
+        let fresh = Arc::new(DeformedOutputSnapshot::default());
+        let in_flight = std::mem::replace(&mut self.front, fresh);
+        if self.back.is_none() {
+            self.back = Some(in_flight);
+        }
+        Arc::get_mut(&mut self.front).expect("fresh Arc is unique")
+    }
+
+    fn prepare_for_source(&mut self, src: &NativeSkinSource) -> &mut DeformedOutputSnapshot {
         let vc = src.positions.len();
-        self.positions.resize(vc, [0.0; 3]);
-        if src.normals.len() == vc && vc > 0 {
-            self.normals.resize(vc, [0.0; 3]);
-        } else {
-            self.normals.clear();
-        }
-        if src.tangents.len() == vc && vc > 0 {
-            self.tangents.resize(vc, [0.0; 4]);
-        } else {
-            self.tangents.clear();
-        }
+        let has_normals = src.normals.len() == vc && vc > 0;
+        let has_tangents = src.tangents.len() == vc && vc > 0;
         self.bounds = NativeSkinBounds::default();
+        let buf = self.acquire_writable_front();
+        buf.positions.resize(vc, [0.0; 3]);
+        if has_normals {
+            buf.normals.resize(vc, [0.0; 3]);
+        } else {
+            buf.normals.clear();
+        }
+        if has_tangents {
+            buf.tangents.resize(vc, [0.0; 4]);
+        } else {
+            buf.tangents.clear();
+        }
+        buf
     }
 }
 
@@ -403,10 +441,10 @@ fn build_retained_native_job(
     term_count: usize,
     out_bounds: *mut NativeSkinBounds,
 ) -> NativeSkinJob {
-    dst.prepare_for_source(src);
+    let dst_buf = dst.prepare_for_source(src);
     let vc = src.positions.len();
-    let has_normals = dst.normals.len() == vc && vc > 0;
-    let has_tangents = dst.tangents.len() == vc && vc > 0;
+    let has_normals = dst_buf.normals.len() == vc && vc > 0;
+    let has_tangents = dst_buf.tangents.len() == vc && vc > 0;
 
     let is_skinned = (rj.flags & SKIN_FLAG_IS_SKINNED) != 0;
     let variable = is_skinned && src.has_variable_weights;
@@ -431,7 +469,7 @@ fn build_retained_native_job(
             std::ptr::null()
         },
         dst_positions: if vc > 0 {
-            dst.positions.as_mut_ptr()
+            dst_buf.positions.as_mut_ptr()
         } else {
             std::ptr::null_mut()
         },
@@ -441,7 +479,7 @@ fn build_retained_native_job(
             std::ptr::null()
         },
         dst_normals: if has_normals {
-            dst.normals.as_mut_ptr()
+            dst_buf.normals.as_mut_ptr()
         } else {
             std::ptr::null_mut()
         },
@@ -451,7 +489,7 @@ fn build_retained_native_job(
             std::ptr::null()
         },
         dst_tangents: if has_tangents {
-            dst.tangents.as_mut_ptr()
+            dst_buf.tangents.as_mut_ptr()
         } else {
             std::ptr::null_mut()
         },
@@ -642,7 +680,25 @@ pub fn with_deformed_output<R>(
     }
     let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
     let output = store.outputs.get(&output_id)?;
-    Some(f(&output.positions, &output.normals, &output.tangents))
+    Some(f(
+        &output.front.positions,
+        &output.front.normals,
+        &output.front.tangents,
+    ))
+}
+
+/// Acquires a zero-copy `Arc` handle to the latest deformed vertex snapshot for `output_id`.
+///
+/// While this `Arc` is alive on the render thread, the next retained skin pass for `output_id`
+/// writes into a recycled back buffer rather than mutating this snapshot, keeping threaded
+/// deformed-mesh uploads race-free and allocation-free in steady state.
+pub fn snapshot_deformed_output(output_id: u64) -> Option<Arc<DeformedOutputSnapshot>> {
+    if output_id == 0 {
+        return None;
+    }
+    let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    let output = store.outputs.get(&output_id)?;
+    Some(Arc::clone(&output.front))
 }
 
 /// Drops all retained native skinning sources and outputs (called on engine/test reset).
