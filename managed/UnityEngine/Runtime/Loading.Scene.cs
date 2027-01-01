@@ -63,13 +63,13 @@ namespace Unbound.Runtime
             SceneData scene,
             List<YDocument> documents,
             bool? firstOverride = null,
-            bool capturePrefabBaselines = true)
+            bool capturePrefabBaselines = true,
+            bool deferSettings = false)
         {
             long tBuild = StageProfile.BeginTimestamp();
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
             scene.File = file;
-            foreach (var doc in documents)
-                if (!doc.Stripped) SceneSettings.Apply(doc, file, scene, firstOverride);
+            if (!deferSettings) ApplySettings(scene, documents, firstOverride);
             foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
             SceneRegistry.BumpHierarchyRevision();
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
@@ -82,6 +82,13 @@ namespace Unbound.Runtime
             }
             if (tBuild != 0L) StageProfile.AddSceneGraphBuildTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tBuild);
             return file;
+        }
+
+        // Batch restore defers global lighting and navigation until every graph has built.
+        internal static void ApplySettings(SceneData scene, List<YDocument> documents, bool? firstOverride)
+        {
+            foreach (var doc in documents)
+                if (!doc.Stripped) SceneSettings.Apply(doc, scene.File, scene, firstOverride);
         }
 
         static string s_BootPrefetchKey;

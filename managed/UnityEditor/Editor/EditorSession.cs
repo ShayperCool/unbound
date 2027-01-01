@@ -115,6 +115,7 @@ namespace Unbound.Editor
             internal bool IsActive;
             internal string SnapshotFile;
             internal bool IsProjectFile;
+            internal byte[] Digest;
         }
 
         internal sealed class EditSceneSnapshotSet
@@ -365,6 +366,7 @@ namespace Unbound.Editor
                     if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
                     string snapshotFile = null;
                     bool isProjectFile = false;
+                    byte[] digest = null;
                     if (scene.IsLoaded)
                     {
                         // For clean file-backed scenes, reload directly from the original project
@@ -387,7 +389,9 @@ namespace Unbound.Editor
                                 throw new InvalidOperationException(reason);
                             }
                             snapshotFile = Path.Combine(dir, $"scene_{idx}.unity");
-                            File.WriteAllText(snapshotFile, yaml);
+                            var bytes = Encoding.UTF8.GetBytes(yaml);
+                            File.WriteAllBytes(snapshotFile, bytes);
+                            digest = SHA256.HashData(bytes);
                         }
                     }
                     set.Entries.Add(new EditSceneSnapshotEntry
@@ -401,6 +405,7 @@ namespace Unbound.Editor
                         IsActive = ReferenceEquals(scene, SceneRegistry.Active),
                         SnapshotFile = snapshotFile,
                         IsProjectFile = isProjectFile,
+                        Digest = digest,
                     });
                     idx++;
                 }
@@ -415,15 +420,77 @@ namespace Unbound.Editor
             }
         }
 
-        internal static Dictionary<SceneData, IReadOnlyList<GameObject>> RestoreOpenScenesSnapshot(
-            EditSceneSnapshotSet snapshot, bool playModeEntry, bool deleteTempFiles)
+        // An unloaded entry has no file. Even an empty loaded scene has a serialized
+        // document set. Never interpret missing or truncated input as an empty scene.
+        static List<YDocument>[] ReadSnapshot(EditSceneSnapshotSet snapshot)
         {
+            var documents = new List<YDocument>[snapshot.Entries.Count];
+            for (int i = 0; i < documents.Length; i++)
+            {
+                var entry = snapshot.Entries[i];
+                if (!entry.IsLoaded) continue;
+                try
+                {
+                    using var file = File.OpenRead(entry.SnapshotFile);
+                    if (entry.Digest != null && !SHA256.HashData(file).AsSpan().SequenceEqual(entry.Digest))
+                        throw new InvalidDataException("Scene backup contents changed.");
+                    var docs = LoadSnapshotDocuments(entry.SnapshotFile, entry.IsProjectFile);
+                    if (docs == null || docs.Count == 0)
+                        throw new InvalidDataException("No scene documents.");
+                    documents[i] = docs;
+                }
+                catch (Exception ex)
+                {
+                    throw new IOException($"Cannot read '{entry.SnapshotFile}'. Backup retained at '{snapshot.Directory}' for retry. {ex.Message}", ex);
+                }
+            }
+            return documents;
+        }
+
+        internal static Dictionary<SceneData, IReadOnlyList<GameObject>> RestoreOpenScenesSnapshot(
+            EditSceneSnapshotSet snapshot, bool playModeEntry, bool deleteTempFiles,
+            List<YDocument>[] prepared = null)
+        {
+            ArgumentNullException.ThrowIfNull(snapshot);
             long tTotal = PlayPerfNow();
-            long tDestroy = PlayPerfNow();
-            double msDestroy = 0, msLoadDocs = 0, msBuild = 0, msActivate = 0, msEditSnap = 0;
+            var documents = prepared ?? ReadSnapshot(snapshot);
+            double msLoadDocs = PlayPerfMs(tTotal);
+            long tBuild = PlayPerfNow();
+            double msActivate = 0, msEditSnap = 0;
             var builtRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
+            var staged = new List<SceneData>(snapshot.Entries.Count);
+            bool published = false;
             try
             {
+                SceneData activeScene = null, firstLoaded = null;
+                for (int i = 0; i < documents.Length; i++)
+                {
+                    var entry = snapshot.Entries[i];
+                    int buildIndex = !string.IsNullOrEmpty(entry.Path)
+                        ? SceneUtility.GetBuildIndexByScenePath(entry.Path)
+                        : entry.BuildIndex;
+                    var scene = SceneRegistry.Create(entry.Name ?? "", entry.Path ?? "", buildIndex);
+                    staged.Add(scene);
+                    scene.OpenedInEditor = !playModeEntry;
+                    if (entry.IsLoaded)
+                    {
+                        var file = SceneLoader.BuildPrepared(scene, documents[i],
+                            capturePrefabBaselines: !playModeEntry && entry.IsProjectFile,
+                            deferSettings: true);
+                        builtRoots[scene] = file.Roots;
+                        if (playModeEntry)
+                            foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
+                        firstLoaded ??= scene;
+                    }
+                    scene.IsLoaded = entry.IsLoaded;
+                    scene.LoadingState = !entry.IsLoaded ? Scene.LoadingState.NotLoaded
+                        : playModeEntry ? Scene.LoadingState.Loading : Scene.LoadingState.Loaded;
+                    scene.IsDirty = entry.IsDirty;
+                    scene.DirtyID = entry.DirtyID;
+                    if (entry.IsActive) activeScene = scene;
+                }
+                double msBuild = PlayPerfMs(tBuild);
+                long tDestroy = PlayPerfNow();
                 foreach (var existing in SceneRegistry.Loaded.ToArray())
                 {
                     if (existing == null || SceneRegistry.IsDontDestroyOnLoad(existing)) continue;
@@ -440,64 +507,13 @@ namespace Unbound.Editor
                 }
                 SceneRegistry.ClearPlayModeScenes();
                 LightmapSettings.Reset();
-                msDestroy = PlayPerfMs(tDestroy);
+                double msDestroy = PlayPerfMs(tDestroy);
 
-                if (snapshot == null || snapshot.Entries.Count == 0)
-                {
-                    SceneRegistry.EnsureActive();
-                    return builtRoots;
-                }
-
-                SceneData activeScene = null;
-                SceneData firstLoaded = null;
-                var restoredDirtyStates = new List<(SceneData Scene, bool IsDirty, int DirtyID)>(snapshot.Entries.Count);
-                int loadedIndex = 0;
-                foreach (var entry in snapshot.Entries)
-                {
-                    int buildIndex = !string.IsNullOrEmpty(entry.Path)
-                        ? SceneUtility.GetBuildIndexByScenePath(entry.Path)
-                        : entry.BuildIndex;
-                    var scene = SceneRegistry.Create(entry.Name ?? "", entry.Path ?? "", buildIndex);
-                    scene.OpenedInEditor = !playModeEntry;
-                    SceneRegistry.Loaded.Add(scene);
-                    if (entry.IsLoaded)
-                    {
-                        scene.LoadingState = playModeEntry ? Scene.LoadingState.Loading : Scene.LoadingState.Loaded;
-                        scene.IsLoaded = true;
-                        if (!string.IsNullOrEmpty(entry.SnapshotFile) && File.Exists(entry.SnapshotFile))
-                        {
-                            // Use Native.LoadDocuments when available so PrefabInstance documents
-                            // and their property overrides are expanded identically to scene_open.
-                            long tLoad = PlayPerfNow();
-                            List<YDocument> docs = LoadSnapshotDocuments(entry.SnapshotFile, entry.IsProjectFile);
-                            msLoadDocs += PlayPerfMs(tLoad);
-                            long tBuild = PlayPerfNow();
-                            var file = SceneLoader.BuildPrepared(
-                                scene,
-                                docs,
-                                firstOverride: loadedIndex == 0,
-                                capturePrefabBaselines: !playModeEntry && entry.IsProjectFile);
-                            msBuild += PlayPerfMs(tBuild);
-                            builtRoots[scene] = file.Roots;
-                            if (playModeEntry)
-                                foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
-                        }
-                        scene.IsDirty = entry.IsDirty;
-                        scene.DirtyID = entry.DirtyID;
-                        restoredDirtyStates.Add((scene, entry.IsDirty, entry.DirtyID));
-                        if (firstLoaded == null) firstLoaded = scene;
-                        loadedIndex++;
-                    }
-                    else
-                    {
-                        scene.IsLoaded = false;
-                        scene.LoadingState = Scene.LoadingState.NotLoaded;
-                        scene.IsDirty = entry.IsDirty;
-                        scene.DirtyID = entry.DirtyID;
-                        restoredDirtyStates.Add((scene, entry.IsDirty, entry.DirtyID));
-                    }
-                    if (entry.IsActive) activeScene = scene;
-                }
+                SceneRegistry.Loaded.AddRange(staged);
+                published = true;
+                for (int i = 0; i < staged.Count; i++)
+                    if (staged[i].IsLoaded)
+                        SceneLoader.ApplySettings(staged[i], documents[i], staged[i] == firstLoaded);
                 SceneRegistry.Active = activeScene ?? firstLoaded ?? SceneRegistry.EnsureActive();
                 // In Edit mode, activate restored roots so Cameras, Lights, Renderers, Canvases,
                 // and [ExecuteAlways] scripts are registered and live (matching SceneLoader.LoadPrepared).
@@ -511,10 +527,10 @@ namespace Unbound.Editor
                     QueuePlayerLoopUpdate();
                     Undo.FlushDirtiness();
                     msActivate = PlayPerfMs(tAct);
-                    foreach (var (scene, wasDirty, dirtyId) in restoredDirtyStates)
+                    for (int i = 0; i < staged.Count; i++)
                     {
-                        scene.IsDirty = wasDirty;
-                        scene.DirtyID = dirtyId;
+                        staged[i].IsDirty = snapshot.Entries[i].IsDirty;
+                        staged[i].DirtyID = snapshot.Entries[i].DirtyID;
                     }
                     long tSnap = PlayPerfNow();
                     if (!InteractiveEditMode)
@@ -531,17 +547,27 @@ namespace Unbound.Editor
                     msEditSnap = PlayPerfMs(tSnap);
                 }
                 PlayPerfLog($"RestoreSnapshot(play={playModeEntry}) total={PlayPerfMs(tTotal):F1}ms destroy={msDestroy:F1}ms loadDocs={msLoadDocs:F1}ms build={msBuild:F1}ms activate={msActivate:F1}ms editSnap={msEditSnap:F1}ms");
-                return builtRoots;
             }
-            finally
+            catch (Exception ex)
             {
-                if (deleteTempFiles && snapshot != null && !string.IsNullOrEmpty(snapshot.Directory))
+                if (!published)
                 {
-                    try { if (Directory.Exists(snapshot.Directory)) Directory.Delete(snapshot.Directory, recursive: true); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
+                    foreach (var scene in staged)
+                    {
+                        foreach (var root in scene.Roots.ToArray())
+                            if (root != null) Object.DestroyImmediate(root);
+                        SceneRegistry.Forget(scene);
+                    }
                 }
+                throw new IOException($"Restore failed. Backup retained at '{snapshot.Directory}' for retry. {ex.Message}", ex);
             }
+            if (deleteTempFiles && !string.IsNullOrEmpty(snapshot.Directory))
+            {
+                try { Directory.Delete(snapshot.Directory, recursive: true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return builtRoots;
         }
 
         internal static bool IsPlaying
@@ -2150,6 +2176,8 @@ namespace Unbound.Editor
             // Snapshot every currently open scene (including unsaved edits and isDirty flags) into
             // a private directory inside UnboundDirectory before Play mode touches anything.
             long tSnap = PlayPerfNow();
+            if (s_InteractivePlaySnapshot != null)
+                throw new InvalidOperationException($"Restore the previous Play backup first: {s_InteractivePlaySnapshot.Directory}");
             s_InteractivePlaySnapshot = CaptureOpenScenesSnapshot("PlaySnapshots");
             double msSnap = PlayPerfMs(tSnap);
 
@@ -2252,6 +2280,9 @@ namespace Unbound.Editor
             if (InteractiveEditMode)
             {
                 long tAll = PlayPerfNow();
+                var snapshot = s_InteractivePlaySnapshot
+                    ?? throw new InvalidOperationException("Cannot leave interactive Play without an Edit mode backup.");
+                var documents = ReadSnapshot(snapshot);
                 EditModeView.CancelInteraction();
                 BeginLeavingPlayMode();
                 long tQuit = PlayPerfNow();
@@ -2276,10 +2307,18 @@ namespace Unbound.Editor
                 VirtualWallClock.ResetOnExitPlayMode();
                 AudioListener.pause = false;
                 EndLeavingPlayMode();
-                var snapshot = s_InteractivePlaySnapshot;
-                s_InteractivePlaySnapshot = null;
                 long tRestore = PlayPerfNow();
-                RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true);
+                try
+                {
+                    RestoreOpenScenesSnapshot(snapshot, playModeEntry: false, deleteTempFiles: true, documents);
+                }
+                catch
+                {
+                    // Keep Stop available for retry even if graph construction failed after teardown.
+                    IsPlaying = true;
+                    throw;
+                }
+                s_InteractivePlaySnapshot = null;
                 double msRestore = PlayPerfMs(tRestore);
                 PruneDestroyedRenderRegistrations();
                 if (Selection.activeObject != null && Selection.activeObject.m_Destroyed)
