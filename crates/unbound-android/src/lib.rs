@@ -92,7 +92,7 @@ mod android_tracing {
     struct AndroidTracingSubscriber;
     impl Subscriber for AndroidTracingSubscriber {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() <= Level::WARN
+            crate::android_tracing_allows(*metadata.level(), metadata.target())
         }
         fn new_span(&self, _: &Attributes<'_>) -> Id {
             Id::from_u64(1)
@@ -101,16 +101,16 @@ mod android_tracing {
         fn record_follows_from(&self, _: &Id, _: &Id) {}
         fn event(&self, event: &Event<'_>) {
             let meta = event.metadata();
-            if *meta.level() > Level::WARN {
+            if !crate::android_tracing_allows(*meta.level(), meta.target()) {
                 return;
             }
             let mut v = MsgVisitor(String::new());
             event.record(&mut v);
             let msg = format!("[{}][{}] {}", meta.level(), meta.target(), v.0);
-            if *meta.level() == Level::ERROR {
-                crate::android_log_error(&msg);
-            } else {
-                crate::android_log_warn(&msg);
+            match *meta.level() {
+                Level::ERROR => crate::android_log_error(&msg),
+                Level::WARN => crate::android_log_warn(&msg),
+                _ => crate::android_log_info(&msg),
             }
         }
         fn enter(&self, _: &Id) {}
@@ -120,6 +120,28 @@ mod android_tracing {
     pub(crate) fn install() {
         let _ = tracing::subscriber::set_global_default(AndroidTracingSubscriber);
     }
+}
+
+/// Explicit allow-list of `tracing` targets forwarded to Android logcat at `Level::INFO`.
+///
+/// Only one-shot startup, shader warmup, persistent GL/GLES program cache, and deduplicated
+/// compressed-texture transcode telemetry targets are permitted so per-frame paths remain silent
+/// and logcat stays well within `< 3 MiB` over 5 minutes.
+const ANDROID_INFO_TELEMETRY_TARGETS: &[&str] = &[
+    "unbound_render::executor::warmup",
+    "unbound_render::resources::formats",
+    "unbound_render::gles_program_cache",
+];
+
+/// Returns `true` when a tracing event at `level` from `target` should be forwarded to Android
+/// logcat (`ERROR`/`WARN` always pass; `INFO` passes only for [`ANDROID_INFO_TELEMETRY_TARGETS`];
+/// `DEBUG`/`TRACE` are always suppressed).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn android_tracing_allows(level: tracing::Level, target: &str) -> bool {
+    if level <= tracing::Level::WARN {
+        return true;
+    }
+    level == tracing::Level::INFO && ANDROID_INFO_TELEMETRY_TARGETS.contains(&target)
 }
 
 pub(crate) fn android_log_info(msg: &str) {
@@ -705,5 +727,50 @@ mod tests {
         assert!(should_trim_for_memory_level(40)); // TRIM_MEMORY_BACKGROUND
         assert!(should_trim_for_memory_level(60)); // TRIM_MEMORY_MODERATE
         assert!(should_trim_for_memory_level(80)); // TRIM_MEMORY_COMPLETE
+    }
+
+    #[test]
+    fn android_tracing_allows_targeted_info_telemetry_and_blocks_per_frame_noise() {
+        use tracing::Level;
+
+        // Allowed 1-line startup / warmup / deduplicated transcode targets pass at INFO.
+        assert!(android_tracing_allows(
+            Level::INFO,
+            "unbound_render::executor::warmup"
+        ));
+        assert!(android_tracing_allows(
+            Level::INFO,
+            "unbound_render::resources::formats"
+        ));
+        assert!(android_tracing_allows(
+            Level::INFO,
+            "unbound_render::gles_program_cache"
+        ));
+
+        // Controls: unrelated / hot-path / third-party targets MUST remain blocked at INFO.
+        assert!(!android_tracing_allows(
+            Level::INFO,
+            "unbound_render::executor::execute"
+        ));
+        assert!(!android_tracing_allows(
+            Level::INFO,
+            "unbound_render::executor::encode"
+        ));
+        assert!(!android_tracing_allows(Level::INFO, "wgpu_core::device"));
+        assert!(!android_tracing_allows(Level::INFO, "unbound_android"));
+
+        // DEBUG and TRACE are always suppressed, even for allow-listed targets.
+        assert!(!android_tracing_allows(
+            Level::DEBUG,
+            "unbound_render::executor::warmup"
+        ));
+        assert!(!android_tracing_allows(
+            Level::TRACE,
+            "unbound_render::resources::formats"
+        ));
+
+        // WARN and ERROR always pass regardless of target.
+        assert!(android_tracing_allows(Level::WARN, "wgpu_core::device"));
+        assert!(android_tracing_allows(Level::ERROR, "any::module"));
     }
 }

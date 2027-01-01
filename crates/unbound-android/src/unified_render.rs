@@ -1,6 +1,8 @@
 //! Unified Android rendering runtime backed by `unbound-render` (`GpuBackend` + `UnityRenderer` +
 //! `SurfacePresenter`) and host-precompiled `shaders.ushader` bundles on Vulkan / OpenGL ES 3.
 
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -24,7 +26,7 @@ use unbound_render::{
     backend::{GpuBackend, RenderThreadPresenter},
     device::RenderResources,
     executor::{Presented, UnityRenderer},
-    protocol::RenderBackend,
+    protocol::{RenderBackend, commands::CommandBatch},
     surface::{PresentMode, SurfacePresenter},
 };
 #[cfg(target_os = "android")]
@@ -888,6 +890,24 @@ fn init_android_render_stack(
     })
 }
 
+/// Parses `UNBOUND_DIRECT_SWAPCHAIN` (`"0"` / `"false"` disables direct-to-swapchain rendering
+/// for A/B testing; enabled by default).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn parse_direct_swapchain_env(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_direct_swapchain_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_direct_swapchain_env(std::env::var("UNBOUND_DIRECT_SWAPCHAIN").ok().as_deref())
+    })
+}
+
 /// Swapchain presenter + GPU device resources owned exclusively on `"Unbound Render"`.
 ///
 /// Keeping `SurfacePresenter` on the exact same thread as `UnityRenderer` enforces EGL's
@@ -899,6 +919,11 @@ struct AndroidRenderThreadPresenter {
     resources: RenderResources,
     latest: Arc<Mutex<Option<Presented>>>,
     telemetry: Arc<PresentTelemetry>,
+    screen_readback_requested: Arc<AtomicBool>,
+    direct_swapchain_enabled: bool,
+    /// Last logged mode (`Some(true)` = direct-to-swapchain, `Some(false)` = offscreen fallback)
+    /// so mode transitions emit one concise startup/transition line without per-frame log spam.
+    direct_mode_logged: Option<bool>,
 }
 
 #[cfg(target_os = "android")]
@@ -909,6 +934,13 @@ impl AndroidRenderThreadPresenter {
                 android_present_policy_for_vsync_count(unbound_mobile_runtime::rpc::vsync_count())
                     .to_surface_mode();
             sp.set_present_mode(desired);
+        }
+    }
+
+    fn record_presented_frame(&self, pres_us: u64) {
+        let count = self.telemetry.record_present(pres_us);
+        if count == 1 {
+            unbound_graphics::stage_profile::emit_first_frame_present(pres_us as f64 / 1000.0);
         }
     }
 
@@ -931,17 +963,65 @@ impl AndroidRenderThreadPresenter {
         let t0 = std::time::Instant::now();
         if sp.present_frame_direct(frame.as_ref()) {
             let pres_us = t0.elapsed().as_micros() as u64;
-            let count = self.telemetry.record_present(pres_us);
-            if count == 1 {
-                unbound_graphics::stage_profile::emit_first_frame_present(pres_us as f64 / 1000.0);
-            }
+            self.record_presented_frame(pres_us);
         }
     }
 }
 
 #[cfg(target_os = "android")]
 impl RenderThreadPresenter<UnityRenderer> for AndroidRenderThreadPresenter {
-    fn on_end_frame(&mut self, _renderer: &mut UnityRenderer, _end_frames: usize) {
+    fn on_before_execute(
+        &mut self,
+        renderer: &mut UnityRenderer,
+        commands: &CommandBatch,
+        end_frames: usize,
+    ) {
+        if !self.direct_swapchain_enabled || self.screen_readback_requested.load(Ordering::Acquire)
+        {
+            renderer.set_direct_swapchain_target(None);
+            return;
+        }
+        self.sync_present_mode();
+        let Some(sp) = self.presenter.as_mut() else {
+            return;
+        };
+        if !sp.has_surface() {
+            renderer.set_direct_swapchain_target(None);
+            return;
+        }
+        if let Some(plan) = renderer.plan_direct_swapchain(commands, end_frames)
+            && let Some(target) = sp.begin_direct_frame(plan, true, true)
+        {
+            renderer.set_direct_swapchain_target(Some(target));
+            if self.direct_mode_logged != Some(true) {
+                self.direct_mode_logged = Some(true);
+                crate::android_log_info(&format!(
+                    "Unbound: direct-to-swapchain active ({}x{}, format={:?}, color_space={})",
+                    plan.size.0, plan.size.1, plan.expected_format, plan.color_space
+                ));
+            }
+            return;
+        }
+        renderer.set_direct_swapchain_target(None);
+        if self.direct_mode_logged != Some(false) {
+            self.direct_mode_logged = Some(false);
+            crate::android_log_info(
+                "Unbound: direct-to-swapchain using offscreen present fallback",
+            );
+        }
+    }
+
+    fn on_end_frame(&mut self, renderer: &mut UnityRenderer, _end_frames: usize) {
+        if let Some(sp) = self.presenter.as_mut()
+            && sp.has_active_direct_frame()
+        {
+            let t0 = std::time::Instant::now();
+            if sp.present_direct_frame(renderer.frame_number()) {
+                let pres_us = t0.elapsed().as_micros() as u64;
+                self.record_presented_frame(pres_us);
+            }
+            return;
+        }
         self.present_latest();
     }
 
@@ -1071,6 +1151,8 @@ impl AndroidUnifiedRenderer {
         let rt_telemetry = Arc::clone(&telemetry);
         let rt_backend = Arc::clone(&backend);
         let rt_latest = Arc::clone(&latest);
+        let rt_screen_readback = backend.screen_readback_requested();
+        let direct_swapchain_enabled = android_direct_swapchain_enabled();
         let (backend_kind, gpu_identity, surface_size_vals) =
             backend.install_on_render_thread(move || {
                 let init = init_android_render_stack(
@@ -1094,6 +1176,9 @@ impl AndroidUnifiedRenderer {
                     resources: init.resources,
                     latest: rt_latest,
                     telemetry: rt_telemetry,
+                    screen_readback_requested: rt_screen_readback,
+                    direct_swapchain_enabled,
+                    direct_mode_logged: None,
                 };
                 Ok::<_, anyhow::Error>((
                     init.renderer,
@@ -1176,6 +1261,7 @@ impl AndroidUnifiedRenderer {
         match &mut self.mode {
             AndroidRenderMode::Threaded { backend, .. } => {
                 let _ = backend.call_with_presenter(|renderer, presenter| {
+                    renderer.set_direct_swapchain_target(None);
                     renderer.flush_deferred();
                     plugins::notify_before_reset();
                     if let Some(p) = presenter.and_then(|p| {
@@ -2748,5 +2834,17 @@ mod selection_rules_tests {
         assert_eq!(size.load(), (1080, 2400));
         size.store(2400, 1080);
         assert_eq!(size.load(), (2400, 1080));
+    }
+
+    #[test]
+    fn parse_direct_swapchain_env_defaults_enabled_and_honors_disable() {
+        assert!(super::parse_direct_swapchain_env(None));
+        assert!(super::parse_direct_swapchain_env(Some("")));
+        assert!(super::parse_direct_swapchain_env(Some("1")));
+        assert!(super::parse_direct_swapchain_env(Some("true")));
+        assert!(!super::parse_direct_swapchain_env(Some("0")));
+        assert!(!super::parse_direct_swapchain_env(Some(" 0 ")));
+        assert!(!super::parse_direct_swapchain_env(Some("false")));
+        assert!(!super::parse_direct_swapchain_env(Some("FALSE")));
     }
 }
