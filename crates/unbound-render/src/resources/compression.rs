@@ -539,13 +539,19 @@ fn try_transcode_ldr_astc_to_etc2(t: &owned::Texture) -> Option<owned::Texture> 
     let mips = t.mip_count.max(1) as u32;
 
     // Pre-validate slice layout and compute total decoded RGBA8 size before allocating.
-    let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity((images * mips) as usize);
+    // Every valid ASTC slice occupies at least one 16-byte block, so bound `slice_count` before
+    // pre-allocating to prevent oversized allocations from malformed headers.
+    let slice_count = usize::try_from(images.checked_mul(mips)?).ok()?;
+    if slice_count > t.data.len() / 16 {
+        return None;
+    }
+    let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(slice_count);
     let mut src_offset = 0usize;
     let mut total_rgba = 0usize;
     for _ in 0..images {
         for level in 0..mips {
-            let w = (width >> level).max(1);
-            let h = (height >> level).max(1);
+            let w = width.checked_shr(level).unwrap_or(0).max(1);
+            let h = height.checked_shr(level).unwrap_or(0).max(1);
             let src_len = (w.div_ceil(side) as usize)
                 .checked_mul(h.div_ceil(side) as usize)?
                 .checked_mul(16)?;

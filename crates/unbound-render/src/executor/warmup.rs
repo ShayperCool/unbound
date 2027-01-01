@@ -73,6 +73,8 @@ fn skip_all_variants_pass(
         return false;
     }
 
+    let is_srp_only = lm.eq_ignore_ascii_case("SRPDefaultUnlit");
+
     let is_urp_only = lm.eq_ignore_ascii_case("UniversalForward")
         || lm.eq_ignore_ascii_case("UniversalForwardOnly")
         || lm.eq_ignore_ascii_case("UniversalGBuffer")
@@ -80,8 +82,7 @@ fn skip_all_variants_pass(
         || lm.eq_ignore_ascii_case("UniversalDecal")
         || lm.eq_ignore_ascii_case("DepthNormals")
         || lm.eq_ignore_ascii_case("DepthNormalsOnly")
-        || lm.eq_ignore_ascii_case("NormalsRendering")
-        || lm.eq_ignore_ascii_case("SRPDefaultUnlit");
+        || lm.eq_ignore_ascii_case("NormalsRendering");
 
     let is_builtin_only = lm.eq_ignore_ascii_case("ForwardBase")
         || lm.eq_ignore_ascii_case("ForwardAdd")
@@ -103,13 +104,13 @@ fn skip_all_variants_pass(
         || lm.eq_ignore_ascii_case("DepthForwardOnly");
 
     if active_pipeline.is_empty() {
-        // Built-in RP: skip URP-only and HDRP-only passes.
-        is_urp_only || is_hdrp_only
+        // Built-in RP: skip SRP-only, URP-only, and HDRP-only passes.
+        is_srp_only || is_urp_only || is_hdrp_only
     } else if active_pipeline.eq_ignore_ascii_case("UniversalPipeline") {
-        // URP: skip Built-in-only and HDRP-only passes.
+        // URP: skip Built-in-only and HDRP-only passes (SRPDefaultUnlit is shared by URP & HDRP).
         is_builtin_only || is_hdrp_only
     } else if active_pipeline.eq_ignore_ascii_case("HDRenderPipeline") {
-        // HDRP: skip Built-in-only and URP-only passes.
+        // HDRP: skip Built-in-only and URP-only passes (SRPDefaultUnlit is shared by URP & HDRP).
         is_builtin_only || is_urp_only
     } else {
         false
@@ -1475,6 +1476,26 @@ mod tests {
             "",
             "UniversalPipeline",
             true
+        ));
+
+        // SRPDefaultUnlit is shared by URP and HDRP, and skipped only on Built-in RP.
+        assert!(skip_all_variants_pass(
+            Some("SRPDefaultUnlit"),
+            "",
+            "",
+            false
+        ));
+        assert!(!skip_all_variants_pass(
+            Some("SRPDefaultUnlit"),
+            "",
+            "UniversalPipeline",
+            true
+        ));
+        assert!(!skip_all_variants_pass(
+            Some("SRPDefaultUnlit"),
+            "",
+            "HDRenderPipeline",
+            false
         ));
     }
 

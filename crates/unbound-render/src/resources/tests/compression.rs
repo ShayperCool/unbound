@@ -2010,6 +2010,78 @@ fn astc_to_etc2_transcode_selection_quality_and_controls() {
         .expect("HDR ASTC without ASTC_HDR must decode to RGBA_HALF");
     assert_eq!(hdr_fallback.format, texture_format::RGBA_HALF);
 
+    // 4b. Controls: malformed/truncated ASTC payloads, oversized mip_count (>= 32), and
+    // render_target packets cleanly fall back without panicking; cubemaps where only a later
+    // face has alpha < 255 transcode the whole cubemap to ETC2 RGBA8.
+    let truncated_pkt = owned::Texture {
+        width: 16,
+        height: 16,
+        format: texture_format::ASTC_COLOR_FIRST,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        data: vec![0u8; 16], // 16x16 ASTC 4x4 needs 16 blocks (256 bytes)
+        ..owned::Texture::default()
+    };
+    let truncated_res = resolve_block_packet(&truncated_pkt, F::TEXTURE_COMPRESSION_ETC2)
+        .expect("truncated ASTC must fall back to decode_blocks cleanly");
+    assert_eq!(truncated_res.format, texture_format::SRGB_RGBA8);
+
+    let huge_mips_pkt = owned::Texture {
+        width: 8,
+        height: 8,
+        format: texture_format::ASTC_COLOR_FIRST,
+        mip_count: 64,
+        layers: 1,
+        dimension: 2,
+        data: vec![0u8; 4 * 16],
+        ..owned::Texture::default()
+    };
+    let huge_mips_res = resolve_block_packet(&huge_mips_pkt, F::TEXTURE_COMPRESSION_ETC2)
+        .expect("oversized mip_count ASTC must fall back cleanly without shift overflow");
+    assert_eq!(huge_mips_res.format, texture_format::SRGB_RGBA8);
+
+    let rt_pkt = owned::Texture {
+        width: 8,
+        height: 8,
+        format: texture_format::ASTC_COLOR_FIRST,
+        mip_count: 1,
+        layers: 1,
+        dimension: 2,
+        render_target: true,
+        data: vec![0u8; 4 * 16],
+        ..owned::Texture::default()
+    };
+    let rt_res = resolve_block_packet(&rt_pkt, F::TEXTURE_COMPRESSION_ETC2)
+        .expect("render_target ASTC must not transcode to ETC2");
+    assert_eq!(rt_res.format, texture_format::SRGB_RGBA8);
+
+    let face_opaque =
+        unbound_assets::texture::compress_astc_rgba(&[200, 100, 50, 255].repeat(64), 8, 8, 4, 50)
+            .expect("compress opaque cube face");
+    let face_alpha =
+        unbound_assets::texture::compress_astc_rgba(&[200, 100, 50, 128].repeat(64), 8, 8, 4, 50)
+            .expect("compress alpha cube face");
+    let mut cube_data = Vec::with_capacity(face_opaque.len() * 6);
+    for _ in 0..5 {
+        cube_data.extend_from_slice(&face_opaque);
+    }
+    cube_data.extend_from_slice(&face_alpha);
+    let cube_pkt = owned::Texture {
+        width: 8,
+        height: 8,
+        format: texture_format::ASTC_COLOR_FIRST,
+        mip_count: 1,
+        layers: 6,
+        dimension: 4, // Cubemap
+        data: cube_data,
+        ..owned::Texture::default()
+    };
+    let cube_res = resolve_block_packet(&cube_pkt, F::TEXTURE_COMPRESSION_ETC2)
+        .expect("cubemap ASTC with alpha on face 5 must transcode to ETC2 RGBA8");
+    assert_eq!(cube_res.format, texture_format::ETC_RGBA_COLOR);
+    assert_eq!(cube_res.data.len(), 6 * 2 * 2 * 16);
+
     // 5. Large-texture (1024x1024) parallel ETC2 RGB8 + RGBA8 encode accuracy and timing.
     let (lw, lh) = (1024u32, 1024u32);
     let mut large_rgba = Vec::with_capacity((lw * lh * 4) as usize);

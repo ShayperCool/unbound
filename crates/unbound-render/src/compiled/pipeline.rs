@@ -746,6 +746,7 @@ pub(crate) fn build_render_pipeline_for_program(
                         try_create_pretranslated_gles_module(device, &label, &entry, stage)
                     })
                     .unwrap_or_else(|| {
+                        WGSL_STAGE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
                         // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
                         let _pso_scope = crate::stage_profile::scope_pso();
