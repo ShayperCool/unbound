@@ -594,12 +594,22 @@ namespace UnityEngine.Rendering
             viewMatrix = projMatrix = Matrix4x4.identity;
             cullingNear = 0f;
             if (splitCount < 1 || splitIndex < 0 || splitIndex >= splitCount || shadowResolution <= 0) return false;
-            if (distance <= near || far <= near) return false;
+            if (!float.IsFinite(near) || !float.IsFinite(far) || !float.IsFinite(distance)
+                || !(distance > near) || !(far > near))
+                return false;
+            var bc = receiverBounds.center;
+            var be = receiverBounds.extents;
+            if (!float.IsFinite(bc.x) || !float.IsFinite(bc.y) || !float.IsFinite(bc.z)
+                || !float.IsFinite(be.x) || !float.IsFinite(be.y) || !float.IsFinite(be.z)
+                || !(be.x >= 0f) || !(be.y >= 0f) || !(be.z >= 0f))
+                return false;
 
             float share = (distance - near) / (far - near);
             float Ratio(int i) => i >= splitCount - 1 ? 1f : i switch { 0 => splitRatio.x, 1 => splitRatio.y, _ => splitRatio.z };
             float fromRatio = splitIndex > 0 ? Ratio(splitIndex - 1) : 0f;
             float toRatio = Ratio(splitIndex);
+            if (!float.IsFinite(fromRatio) || !float.IsFinite(toRatio) || !(toRatio > fromRatio))
+                return false;
             cullingNear = near + fromRatio * (distance - near);
 
             var inverseProjection = Matrix4x4.Inverse(projectionMatrix);
@@ -701,7 +711,9 @@ namespace UnityEngine.Rendering
 
             if (!anyPoint) return false;
             float sizeX = maxX - minX, sizeY = maxY - minY, sizeZ = maxZ - minZ;
-            if (sizeX <= 1e-6f || sizeY <= 1e-6f) return false;
+            if (!float.IsFinite(sizeX) || !float.IsFinite(sizeY) || !float.IsFinite(sizeZ)
+                || !(sizeX > 1e-6f) || !(sizeY > 1e-6f))
+                return false;
             if (splitCount > 1)
             {
                 float guard = 1f + 10f / shadowResolution;
@@ -720,7 +732,8 @@ namespace UnityEngine.Rendering
                 new Vector4(right.y, up.y, -forward.y, 0f),
                 new Vector4(right.z, up.z, -forward.z, 0f),
                 new Vector4(-Vector3.Dot(right, eye), -Vector3.Dot(up, eye), Vector3.Dot(forward, eye), 1f));
-            float zNear = 0.1f * halfZ - 10f * Math.Max(nearPlaneOffset, 0f);
+            float clampedNearOffset = nearPlaneOffset > 0f && float.IsFinite(nearPlaneOffset) ? nearPlaneOffset : 0f;
+            float zNear = 0.1f * halfZ - 10f * clampedNearOffset;
             float zFar = 2.3f * halfZ;
             if (zFar <= zNear + 1e-4f) zFar = zNear + 1e-4f;
             projMatrix = Matrix4x4.Ortho(-0.5f * sizeX, 0.5f * sizeX, -0.5f * sizeY, 0.5f * sizeY, zNear, zFar);

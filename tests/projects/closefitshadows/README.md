@@ -18,8 +18,10 @@ bounding controls.
 - `control_receiver_bounds.png`: narrow-FOV `CloseFit` with extra `receiveShadows = false`,
   transparent (`renderQueue = 3000`), and offscreen meshes verifying none bloat the shadow fit.
 - `control_no_receivers.png`: zero opaque receivers under `CloseFit` (shadows skipped cleanly).
-- `events.txt`: records `unity_ShadowFadeCenterAndType.w`, `_LightShadowData.w` for `CloseFit`
-  versus `StableFit`, and error count (`0`).
+- `fade_close_band.png` and `control_fade_stable_band.png`: receiver strip spanning the far
+  shadow-fade zone (`shadowDistance = 25`), contrasting `CloseFit` linear-Z fade (`-4`, `w = 0`)
+  against `StableFit` radial fade (`-2.5`, `w = 1`).
+- `events.txt`: records error count (`0`).
 
 ## Running and recording
 

@@ -30,6 +30,8 @@ EXPECTED_PNGS = (
     'wide_close_cascades4.png',
     'control_receiver_bounds.png',
     'control_no_receivers.png',
+    'fade_close_band.png',
+    'control_fade_stable_band.png',
 )
 EXPECTED_FILES = ('events.txt', *EXPECTED_PNGS)
 LAUNCHER = Path.home()/'.cache/compat/with-heavy-job'

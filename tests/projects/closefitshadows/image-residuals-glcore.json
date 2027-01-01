@@ -1,4 +1,9 @@
 {
+  "control_fade_stable_band": {
+    "pixels": 4,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along StableFit shadow fade gradient: up to 4 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
   "control_narrow_stable_hard": {
     "pixels": 7,
     "worst": 1,
@@ -8,6 +13,11 @@
     "pixels": 30,
     "worst": 1,
     "reason": "1-LSB sRGB rounding along CloseFit shadow edges: up to 30 pixels by 1/255; 6000.0.71f1, Linux GPU"
+  },
+  "fade_close_band": {
+    "pixels": 3,
+    "worst": 1,
+    "reason": "1-LSB sRGB rounding along CloseFit shadow fade gradient: up to 3 pixels by 1/255; 6000.0.71f1, Linux GPU"
   },
   "narrow_close_hard": {
     "pixels": 30,

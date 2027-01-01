@@ -1526,6 +1526,59 @@ namespace UnityEngine.Tests
                     Assert.Equal(1f, unmeasuredGlobals["unity_ShadowFadeCenterAndType"].Vec.w);
                     Assert.Equal(-2.5f, unmeasuredGlobals["_LightShadowData"].Vec.w, 4);
                 }
+
+                // 6. Deferred fast path safety: stale BuiltinVisibleLayoutEpoch and queued Graphics.DrawMesh
+                //    receivers fall back to materialized items instead of using stale slots.
+                cam.fieldOfView = 10f;
+                cam.aspect = 540f / 960f;
+                boardGo.transform.localScale = new Vector3(2f, 0.1f, 2f);
+                QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+                QualitySettings.shadowCascades = 1;
+                QualitySettings.shadowDistance = 100f;
+                extraGo.transform.position = new Vector3(1.2f, 0f, 0f);
+                extraGo.SetActive(true);
+                extraMr.enabled = false;
+                uint[] fakeSlots = new uint[RenderRegistry.Renderers.Count];
+                int fakeCount = 0;
+                for (int s = 0; s < fakeSlots.Length; s++)
+                {
+                    if (RenderRegistry.Renderers.SlotAt(s) != null)
+                        fakeSlots[fakeCount++] = (uint)s;
+                }
+
+                // Stale layout epoch forces materialization and still skips the disabled extraMr.
+                var staleCtx = FrameBuilder.ContextOf(cam);
+                ForwardLights.BeginCamera(cam);
+                bool staleMaterialized = false;
+                bool staleHasShadows = false;
+                var staleGlobals = CaptureShadowGlobals(() =>
+                {
+                    FrameBuilder.RenderCloseFitDeferredForTests(cam, staleCtx, 540, 960, fakeSlots, fakeCount, staleEpoch: true, out staleMaterialized);
+                    staleHasShadows = FrameBuilder.HasScreenShadowsForTests;
+                });
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+                Assert.True(staleMaterialized);
+                Assert.True(staleHasShadows);
+                Assert.Equal(hardNormalBias, staleGlobals["unity_LightShadowBias"].Vec.z, 6);
+
+                // Queued Graphics.DrawMesh receiver while deferred forces materialization and widens CloseFit bounds.
+                var queuedCtx = FrameBuilder.ContextOf(cam);
+                ForwardLights.BeginCamera(cam);
+                Graphics.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(1.2f, 0f, 0f), Quaternion.identity, Vector3.one), opaqueMat, 0);
+                bool queuedMaterialized = false;
+                bool queuedHasShadows = false;
+                var queuedGlobals = CaptureShadowGlobals(() =>
+                {
+                    FrameBuilder.RenderCloseFitDeferredForTests(cam, queuedCtx, 540, 960, fakeSlots, fakeCount, staleEpoch: false, out queuedMaterialized);
+                    queuedHasShadows = FrameBuilder.HasScreenShadowsForTests;
+                });
+                FrameBuilder.ReleaseShadowTemporariesForTests();
+                Assert.True(queuedMaterialized);
+                Assert.True(queuedHasShadows);
+                Assert.True(queuedGlobals["unity_LightShadowBias"].Vec.z > hardNormalBias * 1.05f,
+                    "Queued opaque DrawMesh receiver must force materialization and widen CloseFit bounds");
+                extraMr.enabled = true;
+                extraGo.SetActive(false);
             }
             finally
             {
@@ -1550,6 +1603,46 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(lightGo);
                 Object.DestroyImmediate(camGo);
             }
+        }
+
+        [Fact]
+        public void CloseFitDirectionalShadowSliceRejectsDegenerateAndNaNInputs()
+        {
+            var proj = Matrix4x4.Perspective(45f, 1f, 0.3f, 100f);
+            var camToWorld = Matrix4x4.TRS(new Vector3(0f, 5f, -5f), Quaternion.LookRotation(new Vector3(0f, -5f, 5f).normalized, Vector3.up), new Vector3(1f, 1f, -1f));
+            var lightToWorld = Matrix4x4.TRS(Vector3.zero, Quaternion.Euler(50f, -30f, 0f), Vector3.one);
+            var bounds = new Bounds(Vector3.zero, new Vector3(4f, 1f, 4f));
+
+            // Degenerate cascade split ratios (zero-width or inverted).
+            Assert.False(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 0, 2, new Vector3(0f, 0f, 0f), 1024, 50f, in bounds,
+                out _, out _, out _));
+            Assert.False(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 1, 2, new Vector3(1f, 0f, 0f), 1024, 50f, in bounds,
+                out _, out _, out _));
+            Assert.False(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 1, 4, new Vector3(0.5f, 0.3f, 0.8f), 1024, 50f, in bounds,
+                out _, out _, out _));
+
+            // NaN inputs and bounds fail cleanly without producing NaN matrices.
+            Assert.False(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 0, 1, Vector3.zero, 1024, float.NaN, in bounds,
+                out _, out _, out _));
+            var nanBounds = new Bounds(new Vector3(float.NaN, 0f, 0f), Vector3.one);
+            Assert.False(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 0, 1, Vector3.zero, 1024, 50f, in nanBounds,
+                out _, out _, out _));
+
+            // NaN nearPlaneOffset clamps safely to 0 and succeeds with finite matrices.
+            Assert.True(CullingResults.DirectionalShadowSliceCloseFit(
+                in proj, in camToWorld, 0.3f, 100f, lightToWorld, 0, 1, Vector3.zero, 1024, 50f, in bounds,
+                out var view, out var p, out _, nearPlaneOffset: float.NaN));
+            for (int r = 0; r < 4; r++)
+                for (int c = 0; c < 4; c++)
+                {
+                    Assert.True(float.IsFinite(view[r, c]));
+                    Assert.True(float.IsFinite(p[r, c]));
+                }
         }
 
         static void AssertMatrixClose(in Matrix4x4 expected, in Matrix4x4 actual, float tolerance)

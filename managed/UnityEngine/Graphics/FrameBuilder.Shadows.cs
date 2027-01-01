@@ -1217,6 +1217,42 @@ namespace Unbound.Runtime
         internal static bool HasScreenShadowsForTests => s_ScreenShadows;
         internal static void RenderShadowsForTests(Camera camera, CameraContext context, int width, int height, bool deferred = false) =>
             RenderShadows(camera, context, width, height, deferred);
+
+        internal static void RenderCloseFitDeferredForTests(
+            Camera camera, CameraContext context, int width, int height,
+            uint[] visibleSlots, int visibleCount, bool staleEpoch, out bool materialized)
+        {
+            bool prevPending = s_DeferredBuiltinItemsPending;
+            var prevCam = s_DeferredBuiltinItemsCamera;
+            var prevCtx = s_DeferredBuiltinItemsContext;
+            var prevSlots = context.BuiltinVisibleSlots;
+            int prevCount = context.BuiltinVisibleCount;
+            int prevEpoch = context.BuiltinVisibleLayoutEpoch;
+            try
+            {
+                s_Items.Clear();
+                context.BuiltinVisibleSlots = visibleSlots;
+                context.BuiltinVisibleCount = visibleCount;
+                context.BuiltinVisibleLayoutEpoch = staleEpoch
+                    ? RenderRegistry.Renderers.SlotLayoutEpoch - 1
+                    : RenderRegistry.Renderers.SlotLayoutEpoch;
+                s_DeferredBuiltinItemsPending = true;
+                s_DeferredBuiltinItemsCamera = camera;
+                s_DeferredBuiltinItemsContext = context;
+                RenderShadows(camera, context, width, height, deferred: false);
+                materialized = !s_DeferredBuiltinItemsPending;
+            }
+            finally
+            {
+                s_DeferredBuiltinItemsPending = prevPending;
+                s_DeferredBuiltinItemsCamera = prevCam;
+                s_DeferredBuiltinItemsContext = prevCtx;
+                context.BuiltinVisibleSlots = prevSlots;
+                context.BuiltinVisibleCount = prevCount;
+                context.BuiltinVisibleLayoutEpoch = prevEpoch;
+                s_Queued.Clear();
+            }
+        }
         static readonly DrawPropertyBuffer s_AddPassShadowTestScratch = new DrawPropertyBuffer(8);
         static readonly Vector4[] s_ShadowOffsetsScratch = new Vector4[4];
 
@@ -1344,6 +1380,27 @@ namespace Unbound.Runtime
             Vector3 min = default, max = default;
             if (s_DeferredBuiltinItemsPending)
             {
+                bool canUseDeferredSlots = s_Queued.Count == 0
+                    && Immediate.Queued.Count == 0
+                    && context.BuiltinVisibleCount >= 0
+                    && context.BuiltinVisibleLayoutEpoch == RenderRegistry.Renderers.SlotLayoutEpoch
+                    && RenderRegistry.Renderers.EnsureNativeSynced();
+                if (canUseDeferredSlots)
+                {
+                    for (int si = 0; si < Sources.Count; si++)
+                    {
+                        if (Sources[si] is not CanvasSystem)
+                        {
+                            canUseDeferredSlots = false;
+                            break;
+                        }
+                    }
+                }
+                if (!canUseDeferredSlots)
+                    EnsureBuiltinItemsMaterialized();
+            }
+            if (s_DeferredBuiltinItemsPending)
+            {
                 int visCount = context.BuiltinVisibleCount;
                 var visSlots = context.BuiltinVisibleSlots;
                 if (visSlots != null && visCount > 0)
@@ -1351,7 +1408,10 @@ namespace Unbound.Runtime
                     for (int i = 0; i < visCount; i++)
                     {
                         var r = RenderRegistry.Renderers.SlotAt((int)(visSlots[i] & RenderWorldNative.SlotMask));
-                        if (!r || !r.receiveShadows || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                        if (!r || !r.enabled || r.forceRenderingOff
+                            || r.m_GameObject == null || !r.m_GameObject.activeInHierarchy
+                            || !r.receiveShadows || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly)
+                            continue;
                         if ((lightMask & (1 << r.m_GameObject.m_Layer)) == 0) continue;
                         if (!HasOpaqueMaterialAndGeometry(r)) continue;
                         var b = r.bounds;
@@ -1381,19 +1441,34 @@ namespace Unbound.Runtime
 
         static bool HasOpaqueMaterialAndGeometry(Renderer r)
         {
+            int maxMats = int.MaxValue;
             if (r is MeshRenderer mr)
             {
-                if (mr.CachedFilterMesh() == null && !mr.UsesCombinedStaticMesh(out _)
-                    && !(TextMesh.HasAnyLive && TextMesh.Of(r.m_GameObject) != null))
+                var filterMesh = mr.CachedFilterMesh();
+                if (filterMesh != null)
+                {
+                    if (filterMesh.subMeshCount <= 0) return false;
+                    maxMats = filterMesh.subMeshCount;
+                }
+                else if (mr.UsesCombinedStaticMesh(out var combined))
+                {
+                    if (combined == null || combined.subMeshCount <= 0) return false;
+                }
+                else if (!(TextMesh.HasAnyLive && TextMesh.Of(r.m_GameObject) != null))
+                {
                     return false;
+                }
             }
-            else if (r is SkinnedMeshRenderer smr && smr.sharedMesh == null)
+            else if (r is SkinnedMeshRenderer smr)
             {
-                return false;
+                var sm = smr.sharedMesh;
+                if (sm == null || sm.subMeshCount <= 0) return false;
+                maxMats = sm.subMeshCount;
             }
             var mats = r.m_Materials;
             if (mats == null || mats.Length == 0) return false;
-            for (int i = 0; i < mats.Length; i++)
+            int count = Math.Min(mats.Length, maxMats);
+            for (int i = 0; i < count; i++)
             {
                 var m = mats[i];
                 if (m != null && m.renderQueue <= (int)RenderQueue.GeometryLast) return true;

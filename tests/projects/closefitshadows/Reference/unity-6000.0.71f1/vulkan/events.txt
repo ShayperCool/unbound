@@ -1,5 +1,1 @@
-close_fade_type=0
-close_data_w=0
-stable_fade_type=0
-stable_data_w=0
 error_count=0

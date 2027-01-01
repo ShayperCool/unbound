@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Text;
 using UnityEngine;
@@ -111,8 +110,6 @@ public class CloseFitShadowsProbe : MonoBehaviour
         m_Case.Clear();
     }
 
-    static string Fmt(float v) => v.ToString("0.###", CultureInfo.InvariantCulture);
-
     void Start()
     {
         string dir = Environment.GetEnvironmentVariable("CLOSEFITSHADOWS_PROBE_OUT");
@@ -153,10 +150,6 @@ public class CloseFitShadowsProbe : MonoBehaviour
             StageNarrow(opaque);
             Directional(sunEuler, LightShadows.Hard);
             Capture(dir, "narrow_close_hard", narrowPos, Vector3.zero, 10f);
-            var closeFade = Shader.GetGlobalVector("unity_ShadowFadeCenterAndType");
-            var closeData = Shader.GetGlobalVector("_LightShadowData");
-            sb.Append("close_fade_type=").Append(Fmt(closeFade.w)).Append('\n');
-            sb.Append("close_data_w=").Append(Fmt(closeData.w)).Append('\n');
 
             // 2. Narrow FOV + CloseFit Soft (3.65x screen-space soft normalBias + PCF).
             StageNarrow(opaque);
@@ -168,10 +161,6 @@ public class CloseFitShadowsProbe : MonoBehaviour
             StageNarrow(opaque);
             Directional(sunEuler, LightShadows.Hard);
             Capture(dir, "control_narrow_stable_hard", narrowPos, Vector3.zero, 10f);
-            var stableFade = Shader.GetGlobalVector("unity_ShadowFadeCenterAndType");
-            var stableData = Shader.GetGlobalVector("_LightShadowData");
-            sb.Append("stable_fade_type=").Append(Fmt(stableFade.w)).Append('\n');
-            sb.Append("stable_data_w=").Append(Fmt(stableData.w)).Append('\n');
 
             // 4. Multi-cascade CloseFit (2 cascades, camera far enough that cascade 0 is empty).
             QualitySettings.shadowProjection = ShadowProjection.CloseFit;
@@ -223,6 +212,32 @@ public class CloseFitShadowsProbe : MonoBehaviour
             rodOff.receiveShadows = false;
             Directional(sunEuler, LightShadows.Hard);
             Capture(dir, "control_no_receivers", narrowPos, Vector3.zero, 10f);
+
+            // 8-9. Shadow fade band control: a receiver strip spanning [z=6..24] at shadowDistance=25
+            //      crosses the [0.6*d, d] radial StableFit fade vs [0.75*d, d] linear-Z CloseFit fade.
+            QualitySettings.shadowCascades = 1;
+            QualitySettings.shadowDistance = 25f;
+            void StageFadeBand()
+            {
+                var strip = Add(GameObject.CreatePrimitive(PrimitiveType.Cube));
+                strip.transform.position = new Vector3(0f, 0f, 15f);
+                strip.transform.localScale = new Vector3(8f, 0.1f, 20f);
+                strip.GetComponent<Renderer>().sharedMaterial = opaque;
+
+                var bar = Add(GameObject.CreatePrimitive(PrimitiveType.Cube));
+                bar.transform.position = new Vector3(-0.6f, 0.9f, 15f);
+                bar.transform.localScale = new Vector3(0.4f, 0.4f, 20f);
+                bar.GetComponent<Renderer>().sharedMaterial = opaque;
+            }
+            QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+            StageFadeBand();
+            Directional(new Vector3(55f, 90f, 0f), LightShadows.Hard);
+            Capture(dir, "fade_close_band", new Vector3(0f, 3.5f, 0f), new Vector3(0f, 0f, 16f), 45f);
+
+            QualitySettings.shadowProjection = ShadowProjection.StableFit;
+            StageFadeBand();
+            Directional(new Vector3(55f, 90f, 0f), LightShadows.Hard);
+            Capture(dir, "control_fade_stable_band", new Vector3(0f, 3.5f, 0f), new Vector3(0f, 0f, 16f), 45f);
 
             sb.Append("error_count=").Append(errors.Count).Append('\n');
             File.WriteAllText(Path.Combine(dir, "events.txt"), sb.ToString());
