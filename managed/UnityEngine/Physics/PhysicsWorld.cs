@@ -292,9 +292,17 @@ namespace Unbound.Runtime
                 s_Space.HasGravity = false;
                 s_Space.LastTransformSyncVersion = -1;
                 s_Space.LastAnimatedPhysicsStamp = -1;
+                s_Space.ConsumedAnimatedPhysicsStamp = -1;
                 s_Space.LastLayerSyncVersion = -1;
                 s_Space.LastMaterialSyncVersion = -1;
                 s_Space.LastMassSyncVersion = -1;
+                if (s_Space.RbWatchCount > 0) Array.Clear(s_Space.RbWatches, 0, s_Space.RbWatchCount);
+                if (s_Space.ColWatchCount > 0) Array.Clear(s_Space.ColWatches, 0, s_Space.ColWatchCount);
+                s_Space.RbWatchCount = 0;
+                s_Space.ColWatchCount = 0;
+                s_Space.LastWatchTopologyVersion = -1;
+                s_Space.WatchDirty = true;
+                s_Space.HasPendingBodyPostSync = false;
             }
         }
 
