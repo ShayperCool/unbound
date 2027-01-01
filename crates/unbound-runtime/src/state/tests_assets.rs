@@ -349,6 +349,62 @@ fn shader_source_classification() {
 
 #[cfg(feature = "runtime-shader-compile")]
 #[test]
+fn pass_only_includes_track_missing_and_shadowed_paths() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-pass-includes-{}-{}",
+        std::process::id(),
+        unbound_project::assetdb::now_unix_ns()
+    ));
+    let assets = dir.join("Assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(
+        assets.join("Tint.shader"),
+        r#"Shader "Tests/Tint" {
+SubShader { Pass {
+    HLSLPROGRAM
+    #pragma vertex V
+    #pragma fragment F
+    #include "Tint.hlsl"
+    float4 V(float4 p : POSITION) : SV_POSITION { return p; }
+    float4 F() : SV_Target { return 1; }
+    ENDHLSL
+} }
+}"#,
+    )
+    .unwrap();
+    let live = live_declarations(&dir);
+    let state = test_runtime_state(&dir, false);
+    state.set_shader_declarations(Some(live.clone()));
+    state.refresh_assets();
+    let uses_color = || {
+        let json: serde_json::Value =
+            serde_json::from_str(&live.shader_passes("Tests/Tint", "")).unwrap();
+        assert_eq!(json["found"], true);
+        json["uses_sprite_color"].as_bool().unwrap()
+    };
+    assert!(uses_color(), "missing files use conservative batching");
+    let fallback = dir.join("Tint.hlsl");
+    let local = assets.join("Tint.hlsl");
+    std::fs::write(&fallback, "// no sprite tint").unwrap();
+    assert!(state.refresh_with_shader_changes(false).1);
+    assert!(!uses_color());
+    std::fs::write(&local, "float4 unity_SpriteColor;").unwrap();
+    assert!(state.refresh_with_shader_changes(false).1);
+    assert!(uses_color());
+    std::fs::write(&fallback, "// shadowed edit").unwrap();
+    assert!(!state.refresh_with_shader_changes(false).1);
+    std::fs::write(&local, "// no sprite tint").unwrap();
+    assert!(state.refresh_with_shader_changes(false).1);
+    assert!(!uses_color());
+    std::fs::remove_file(local).unwrap();
+    assert!(state.refresh_with_shader_changes(false).1);
+    assert!(!uses_color());
+    assert_eq!(live.preprocess_runs(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
 fn nested_includes_reload_like_clean_compiles() {
     for ext in ["inc", "h", "hlslinc", "hlsl", "cginc", "custom"] {
         let dir = std::env::temp_dir().join(format!(

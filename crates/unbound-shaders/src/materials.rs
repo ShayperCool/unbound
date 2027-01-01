@@ -415,8 +415,8 @@ impl Resolver {
         self.describe_with_deps(name).0
     }
 
-    /// Like [`Self::describe`], also returning any `#include`d files inspected on disk so callers
-    /// caching the JSON response can track them as cache dependencies.
+    /// Like [`Self::describe`], also returning include candidates inspected on disk.
+    /// Missing candidates matter too: creating one can shadow a lower-priority file.
     pub fn describe_with_deps(&mut self, name: &str) -> (String, Vec<PathBuf>) {
         let known = self.index.get(name).is_some();
         let measured = self.index.measured_selection();
@@ -974,9 +974,22 @@ fn is_builtin_rp_cginclude_without_sprite_color(inc: &str) -> bool {
     )
 }
 
-fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+fn resolve_include_for_scan(
+    inc: &str,
+    cur_file: &Path,
+    roots: &[PathBuf],
+    deps: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
     use crate::preprocess::{
         is_absolute_include_path, lexical_normalize, normalize_contained_relative, path_within_root,
+    };
+    let mut found = |candidate: &Path| {
+        if candidate.is_file() {
+            true
+        } else {
+            deps.push(candidate.to_owned());
+            false
+        }
     };
     let rel = inc.replace('\\', "/");
     if rel.is_empty() || is_absolute_include_path(&rel) {
@@ -999,28 +1012,27 @@ fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Op
             }
             None
         });
-        if enclosing.is_none_or(|bound| path_within_root(&candidate, &bound)) && candidate.is_file()
-        {
+        if enclosing.is_none_or(|bound| path_within_root(&candidate, &bound)) && found(&candidate) {
             return Some(candidate);
         }
     }
     let contained = normalize_contained_relative(&rel)?;
     for root in roots {
         let candidate = root.join(&contained);
-        if candidate.is_file() {
+        if found(&candidate) {
             return Some(candidate);
         }
         if let Some(root_name) = root.file_name()
             && let Ok(stripped) = contained.strip_prefix(root_name)
         {
             let candidate = root.join(stripped);
-            if candidate.is_file() {
+            if found(&candidate) {
                 return Some(candidate);
             }
         }
         if let Some(parent) = root.parent() {
             let candidate = parent.join(&contained);
-            if candidate.is_file() {
+            if found(&candidate) {
                 return Some(candidate);
             }
         }
@@ -1066,7 +1078,7 @@ fn program_uses_sprite_color(
         if inc.is_empty() || is_builtin_rp_cginclude_without_sprite_color(inc) {
             continue;
         }
-        let Some(path) = resolve_include_for_scan(inc, cur_file, roots) else {
+        let Some(path) = resolve_include_for_scan(inc, cur_file, roots, deps) else {
             return true;
         };
         if !seen.insert(path.clone()) {

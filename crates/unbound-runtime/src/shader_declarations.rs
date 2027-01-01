@@ -120,7 +120,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 12;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 13;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -1835,6 +1835,9 @@ impl State {
             {
                 self.lru_tick = self.lru_tick.wrapping_add(1);
                 cached.last_use = self.lru_tick;
+                // An edit to one variant retires the consumer's edges. Re-establish
+                // the edges of other variants whose cached answers still validate.
+                self.includes.record(Path::new(name), &cached.deps);
                 let answer = cached.answer.to_string_value();
                 let reason = cached.reason.to_string();
                 self.warn_reason(&reason);
@@ -2003,9 +2006,19 @@ impl State {
         }
 
         let mut recorder = DepRecorder::default();
-        for path in lookups.values().flatten().chain(extra_deps.iter()) {
+        for path in lookups.values().flatten() {
             let (hash, stamp) = self.file_hashes.hash_file_with_stamp(path)?;
             recorder.record_resolved_hash_with_stamp(path.clone(), hash, stamp);
+        }
+        // Pass inspection scans includes before any shader needs to compile.
+        for path in extra_deps {
+            if let Some((hash, stamp)) = self.file_hashes.hash_file_with_stamp(path) {
+                recorder.record_resolved_hash_with_stamp(path.clone(), hash, stamp);
+            } else if !path.is_file() {
+                recorder.record_absent(path.clone());
+            } else {
+                return None;
+            }
         }
         Some((recorder.into_deps(), lookups.into_iter().collect()))
     }
@@ -2017,6 +2030,7 @@ impl State {
         {
             self.lru_tick = self.lru_tick.wrapping_add(1);
             cached.last_use = self.lru_tick;
+            self.includes.record(Path::new(shader), &cached.deps);
             return cached.answer.to_string_value();
         }
         let cache_path = self.cache_dir(inputs).map(|dir| {
@@ -2029,6 +2043,7 @@ impl State {
             && let Some((cached, answer)) = read_cached_passes(path)
             && self.passes_entry_valid(inputs, pipeline, &cached)
         {
+            self.includes.record(Path::new(shader), &cached.deps);
             self.insert_shader_passes_mem(mem_key, cached);
             return answer;
         }
@@ -2043,6 +2058,7 @@ impl State {
             if let Some(path) = &cache_path {
                 write_cached_passes_parts(path, &deps, &lookups, &answer);
             }
+            self.includes.record(Path::new(shader), &deps);
             let entry = CachedShaderPasses::new(deps, lookups, &answer);
             self.insert_shader_passes_mem(mem_key, entry);
         }
@@ -2063,6 +2079,7 @@ impl State {
         {
             self.lru_tick = self.lru_tick.wrapping_add(1);
             entry.last_use = self.lru_tick;
+            self.includes.record(&path, &entry.deps);
             return Some(Ok(entry.size));
         }
         let source = match std::fs::read_to_string(&path) {
