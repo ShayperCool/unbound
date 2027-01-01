@@ -290,6 +290,14 @@ namespace Unbound.Runtime
                         {
                             if (asset is ScriptableObject) reader ??= new YamlReader(file);
                             ReadAsset(asset, doc, file, reader);
+                            if (ProjectInfo.IsAndroidPlayer
+                                && Native.IsReady
+                                && (kind == Kind.Asset || kind == Kind.Bundle)
+                                && asset is Mesh mesh
+                                && !mesh.isReadable)
+                            {
+                                mesh.TryUploadAndDehydrateSerializedAsset(guid, doc.FileId);
+                            }
                         }
                         catch (Exception e)
                         {

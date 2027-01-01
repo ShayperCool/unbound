@@ -1580,6 +1580,46 @@ namespace Unbound.Runtime
             return sb.ToString();
         }
 
+        static string SingleIdDocumentKey(Entry entry, long fileId, string mode)
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            return string.Concat("bundle:", mode, ":", entry.Bundle.m_NativeId.ToString(inv), "/", entry.File, "#", fileId.ToString(inv));
+        }
+
+        /// <summary>Loads a single Mesh document from an open AssetBundle for transparent on-demand
+        /// rehydration of a dehydrated non-readable bundle mesh (e.g. when MeshCollider or
+        /// ParticleSystem reads its CPU geometry).</summary>
+        internal static YDocument TryLoadMeshDocument(string guid, long fileId)
+        {
+            if (fileId == 0 || string.IsNullOrEmpty(guid) || !s_Files.TryGetValue(guid, out var entry))
+                return null;
+            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out var cachedDocs))
+            {
+                for (int i = 0; i < cachedDocs.Count; i++)
+                    if (cachedDocs[i].FileId == fileId) return cachedDocs[i];
+            }
+            if (!entry.ClosureUnsupported && entry.Bundle != null && entry.Bundle.m_NativeId != 0)
+            {
+                try
+                {
+                    var docs = Native.LoadDocuments(SingleIdDocumentKey(entry, fileId, "ids"));
+                    if (docs != null)
+                        for (int i = 0; i < docs.Count; i++)
+                            if (docs[i].FileId == fileId) return docs[i];
+                    return null;
+                }
+                catch (InvalidOperationException) { }
+            }
+            if (entry.Bundle != null && entry.Bundle.m_NativeId != 0)
+            {
+                var allDocs = Documents(entry.Bundle, entry.File);
+                if (allDocs != null)
+                    for (int i = 0; i < allDocs.Count; i++)
+                        if (allDocs[i].FileId == fileId) return allDocs[i];
+            }
+            return null;
+        }
+
         /// <summary>Selectively decodes and builds the transitive local PPtr closure reachable from
         /// <paramref name="ids"/> so <see cref="UnityEngine.AssetBundle.LoadAsset"/> and external
         /// bundle references avoid decoding unrelated assets in large shared bundles. Returns false

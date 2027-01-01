@@ -37,7 +37,15 @@ namespace Unbound.Runtime
             // The mass and center of mass the sprung masses were shared for.
             internal float Mass = float.NaN;
             internal Vector3 Center;
+            // Last configuration sent to ua3_vehicle_configure so unchanged FixedUpdate steps skip it.
+            internal WheelDef[] LastDefs = Array.Empty<WheelDef>();
+            internal bool Configured;
+            internal float LastThreshold;
+            internal int LastBelow, LastAbove;
+            internal bool LastExpansionLimited;
         }
+
+        internal static long s_ConfigureCallCount;
 
         static readonly ConditionalWeakTable<Rigidbody, Vehicle> s_Vehicles = new ConditionalWeakTable<Rigidbody, Vehicle>();
         static readonly List<Rigidbody> s_Bodies = new List<Rigidbody>();
@@ -83,16 +91,118 @@ namespace Unbound.Runtime
 
         static float Scale(WheelCollider w) => Mathf.Abs(w.transform.lossyScale.y);
 
+        static bool HasUnitScaleAncestors(Transform rbTransform)
+        {
+            for (var p = rbTransform.m_Parent; p != null; p = p.m_Parent)
+            {
+                var s = p.localScale;
+                if (s.x != 1f || s.y != 1f || s.z != 1f) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Computes a wheel's position in <paramref name="rb"/>'s unscaled frame and its
+        /// world Y scale directly along the local parent chain from <paramref name="wheelTransform"/>
+        /// to <paramref name="rbTransform"/> whenever <paramref name="rbTransform"/>'s ancestors have
+        /// unit scale. Avoiding the world-space round-trip makes the result invariant to the body's
+        /// world position and rotation so unchanged moving vehicles skip <c>ua3_vehicle_configure</c>.</summary>
+        static bool TryLocalChain(Transform wheelTransform, Transform rbTransform, Vector3 center, out Vector3 localTop, out float scaleY)
+        {
+            localTop = default;
+            scaleY = 0f;
+            if (!HasUnitScaleAncestors(rbTransform)) return false;
+
+            if (ReferenceEquals(wheelTransform, rbTransform))
+            {
+                var rs = rbTransform.localScale;
+                localTop = Vector3.Scale(center, rs);
+                scaleY = Mathf.Abs(rs.y);
+                return true;
+            }
+
+            if (ReferenceEquals(wheelTransform.m_Parent, rbTransform))
+            {
+                var ws = wheelTransform.localScale;
+                var wr = wheelTransform.localRotation;
+                var rs = rbTransform.localScale;
+                localTop = Vector3.Scale(rs, wheelTransform.localPosition + wr * Vector3.Scale(ws, center));
+                if ((rs.x == rs.y && rs.y == rs.z)
+                    || (wr.x == 0f && wr.y == 0f && wr.z == 0f))
+                {
+                    scaleY = Mathf.Abs(rs.y * ws.y);
+                }
+                else
+                {
+                    var m = Matrix4x4.Scale(rs) * Matrix4x4.TRS(Vector3.zero, wr, ws);
+                    scaleY = Mathf.Abs((Matrix4x4.Rotate(Quaternion.Inverse(wr)) * m).m11);
+                }
+                return true;
+            }
+
+            Vector3 p = center;
+            bool simpleScale = true;
+            bool anyRotatedBelow = false;
+            float accumY = 1f;
+            var rsAll = rbTransform.localScale;
+            var cur = wheelTransform;
+            int depth = 0;
+            while (cur != null && !ReferenceEquals(cur, rbTransform))
+            {
+                if (++depth > 32) return false;
+                var s = cur.localScale;
+                var r = cur.localRotation;
+                p = cur.localPosition + r * Vector3.Scale(s, p);
+                if (simpleScale)
+                {
+                    if (anyRotatedBelow && (s.x != s.y || s.y != s.z))
+                        simpleScale = false;
+                    accumY *= s.y;
+                    if (r.x != 0f || r.y != 0f || r.z != 0f)
+                        anyRotatedBelow = true;
+                }
+                cur = cur.m_Parent;
+            }
+            if (!ReferenceEquals(cur, rbTransform)) return false;
+            if (anyRotatedBelow && (rsAll.x != rsAll.y || rsAll.y != rsAll.z))
+                simpleScale = false;
+            localTop = Vector3.Scale(rsAll, p);
+            if (simpleScale)
+            {
+                scaleY = Mathf.Abs(rsAll.y * accumY);
+            }
+            else
+            {
+                var mat = Matrix4x4.identity;
+                var rot = Quaternion.identity;
+                for (var t = wheelTransform; !ReferenceEquals(t, rbTransform); t = t.m_Parent)
+                {
+                    mat = Matrix4x4.TRS(Vector3.zero, t.localRotation, t.localScale) * mat;
+                    rot = t.localRotation * rot;
+                }
+                mat = Matrix4x4.Scale(rsAll) * mat;
+                scaleY = Mathf.Abs((Matrix4x4.Rotate(Quaternion.Inverse(rot)) * mat).m11);
+            }
+            return true;
+        }
+
         /// <summary>The wheel's position in the body's frame at full compression (its center).</summary>
         static Vector3 BodyLocalTop(WheelCollider w, Rigidbody rb)
         {
+            if (TryLocalChain(w.transform, rb.transform, w.m_Center, out var localTop, out _))
+                return localTop;
             var world = w.transform.TransformPoint(w.m_Center);
             return Quaternion.Inverse(rb.transform.rotation) * (world - rb.transform.position);
         }
 
-        static void Travel(WheelCollider c, out float radius, out float maxCompression, out float maxDroop)
+        static void Travel(WheelCollider c, Rigidbody rb, out Vector3 localTop, out float radius, out float maxCompression, out float maxDroop)
         {
-            float scale = Scale(c);
+            float scale;
+            if (!TryLocalChain(c.transform, rb.transform, c.m_Center, out localTop, out scale))
+            {
+                var world = c.transform.TransformPoint(c.m_Center);
+                localTop = Quaternion.Inverse(rb.transform.rotation) * (world - rb.transform.position);
+                scale = Scale(c);
+            }
             radius = Mathf.Max(1e-5f, c.m_Radius * scale);
             float travel = Mathf.Max(0f, c.m_SuspensionDistance * scale);
             float target = Mathf.Clamp01(c.m_SuspensionSpring.targetPosition);
@@ -185,6 +295,7 @@ namespace Unbound.Runtime
                 else ua3_vehicle_destroy(v.Native);
             }
             v.Native = 0;
+            v.Configured = false;
         }
 
         /// <summary>Clears cached native vehicle state when its owning body is torn down
@@ -197,6 +308,7 @@ namespace Unbound.Runtime
             v.Native = 0;
             v.Body = 0;
             v.WheelsVersion = -1;
+            v.Configured = false;
         }
 
         /// <summary>Updates the owning body's vehicle when a wheel becomes active: re-enabling a
@@ -384,9 +496,9 @@ namespace Unbound.Runtime
                 return;
             }
             var t = rb.transform;
-            Travel(c, out _, out float maxCompression, out _);
+            Travel(c, rb, out var localTop, out _, out float maxCompression, out _);
             float jounce = c.m_Simulated ? c.m_Jounce : 0f;
-            var local = BodyLocalTop(c, rb) - Up * maxCompression + Up * jounce;
+            var local = localTop - Up * maxCompression + Up * jounce;
             position = t.position + t.rotation * local;
             float steer = c.m_Simulated ? c.m_PoseSteer : 0f;
             var q3 = QuaternionMath.AngleAxis(steer * Mathf.Rad2Deg, Up);
@@ -536,23 +648,18 @@ namespace Unbound.Runtime
                 WheelDef* d = defs + i;
                 if (c == null || c.m_Destroyed)
                 {
-                    d->Centre = Vector3.zero;
+                    *d = default;
                     d->Travel = -Up;
-                    d->ForcePoint = Vector3.zero;
                     d->Radius = 0.5f;
                     d->Mass = 20f;
                     d->DampingRate = 0.25f;
-                    d->Spring = 0f;
-                    d->Damper = 0f;
                     d->MaxCompression = 0.15f;
                     d->MaxDroop = 0.15f;
                     d->SprungMass = 1e-5f;
-                    d->LayerMask = 0;
-                    d->Enabled = 0;
                     continue;
                 }
-                Travel(c, out float radius, out float maxCompression, out float maxDroop);
-                var centre = BodyLocalTop(c, rb) - Up * maxCompression - cm;
+                Travel(c, rb, out var localTop, out float radius, out float maxCompression, out float maxDroop);
+                var centre = localTop - Up * maxCompression - cm;
                 d->Centre = centre;
                 d->Travel = -Up;
                 d->ForcePoint = centre + Up * (c.m_ForceAppPointDistance - radius);
@@ -571,7 +678,30 @@ namespace Unbound.Runtime
                 d->Enabled = c.m_Registered ? 1 : 0;
                 if (c.m_Registered) expansionLimited |= c.m_SuspensionExpansionLimited;
             }
-            ua3_vehicle_configure(v.Native, defs, n, v.Threshold, v.Below, v.Above, expansionLimited ? 1 : 0);
+            bool configChanged = !v.Configured
+                || v.LastDefs.Length != n
+                || BitConverter.SingleToInt32Bits(v.LastThreshold) != BitConverter.SingleToInt32Bits(v.Threshold)
+                || v.LastBelow != v.Below
+                || v.LastAbove != v.Above
+                || v.LastExpansionLimited != expansionLimited;
+            if (!configChanged && n > 0)
+            {
+                var currBytes = MemoryMarshal.AsBytes(new ReadOnlySpan<WheelDef>(defs, n));
+                var prevBytes = MemoryMarshal.AsBytes(v.LastDefs.AsSpan(0, n));
+                configChanged = !currBytes.SequenceEqual(prevBytes);
+            }
+            if (configChanged)
+            {
+                ua3_vehicle_configure(v.Native, defs, n, v.Threshold, v.Below, v.Above, expansionLimited ? 1 : 0);
+                s_ConfigureCallCount++;
+                if (v.LastDefs.Length != n) v.LastDefs = n > 0 ? new WheelDef[n] : Array.Empty<WheelDef>();
+                if (n > 0) new ReadOnlySpan<WheelDef>(defs, n).CopyTo(v.LastDefs);
+                v.Configured = true;
+                v.LastThreshold = v.Threshold;
+                v.LastBelow = v.Below;
+                v.LastAbove = v.Above;
+                v.LastExpansionLimited = expansionLimited;
+            }
             for (int i = 0; i < n; i++)
             {
                 var c = wheels[i];
@@ -652,6 +782,8 @@ namespace Unbound.Runtime
                 v.LiveIndex = -1;
                 v.PendingVelocityReset = false;
                 v.WheelsVersion = -1;
+                v.Configured = false;
+                v.LastDefs = Array.Empty<WheelDef>();
             }
             s_Vehicles.Clear();
         }

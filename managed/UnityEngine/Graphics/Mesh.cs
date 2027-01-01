@@ -103,7 +103,14 @@ namespace UnityEngine
         internal bool m_DeformedOnlyDirty;
 
         bool CanPreserveDeformedOnly(int count) =>
-            (!m_Dirty || m_DeformedOnlyDirty) && m_FullUploadedVertexCount == count && count > 0;
+            (!m_Dirty || m_DeformedOnlyDirty)
+            && !m_DeferredModel
+            && !m_CpuDataReleased
+            && m_StreamVertexCount < 0
+            && m_StreamIndexCount < 0
+            && !m_HasStreamedSubMeshCounts
+            && m_FullUploadedVertexCount == count
+            && count > 0;
 
         // Retained native skinning source handle (owned by this Mesh, synced lazily on m_DeformVersion).
         internal ulong m_NativeSkinSourceId;
@@ -137,8 +144,28 @@ namespace UnityEngine
                 m_NativeSkinSourceId = updated;
                 m_NativeSkinSourceDeformVersion = m_DeformVersion;
                 m_NativeSkinSourceResetEpoch = epoch;
+                if (!m_IsReadable)
+                {
+                    // Source geometry is retained natively, while SkinnedMeshRenderer still reads
+                    // m_Vertices/m_Normals/m_Tangents/m_BoneWeights/m_BlendShapes for metadata,
+                    // rigid bounds, cloning, and BakeMesh. Only drop scratch/cache buffers here.
+                    m_CachedFlatTriangles = null;
+                    m_CachedFlatTrianglesVersion = -1;
+                    ReleaseCachedScratchArrays();
+                }
             }
             return updated;
+        }
+
+        void ReleaseNativeSkinDeformedCpuArrays()
+        {
+            m_Vertices = Array.Empty<Vector3>();
+            m_Normals = null;
+            m_Tangents = null;
+            m_NativeSkinReadbackPending = true;
+            m_CachedFlatTriangles = null;
+            m_CachedFlatTrianglesVersion = -1;
+            ReleaseCachedScratchArrays();
         }
 
         internal void EnsureNativeSkinReadback()
@@ -268,6 +295,106 @@ namespace UnityEngine
         /// <c>GetTriangles(List&lt;int&gt;, submesh)</c>, whereas standalone players drop CPU copies
         /// after GPU upload to save RAM (matching Unity 6000.0 Mesh.UploadMeshData).</summary>
         static bool KeepUnreadableCpuCopy => !ProjectInfo.IsStandalonePlayer;
+
+        internal string m_SerializedGuid;
+        internal long m_SerializedFileId;
+
+        /// <summary>Reloads a dehydrated serialized Mesh asset document on demand (tests may replace it).</summary>
+        internal static Func<string, long, YDocument> LoadSerializedMeshDocument = DefaultLoadSerializedMeshDocument;
+
+        static readonly Func<Mesh, bool> s_SerializedMeshHydrator = TryHydrateSerializedMesh;
+        static readonly Func<Mesh, bool> s_SerializedMeshHydratorOrFallback = TryHydrateSerializedMeshOrFallback;
+        static Func<Mesh, bool> s_WrappedDeferredHydrator;
+
+        static YDocument DefaultLoadSerializedMeshDocument(string guid, long fileId)
+        {
+            if (string.IsNullOrEmpty(guid)) return null;
+            if (guid.StartsWith("bundle:", StringComparison.Ordinal))
+                return BundleFiles.TryLoadMeshDocument(guid, fileId);
+            var single = Native.TryLoadSingleDocument(guid, fileId);
+            if (single != null) return single;
+            var docs = Native.LoadDocuments(guid);
+            if (docs == null) return null;
+            for (int i = 0; i < docs.Count; i++)
+            {
+                var doc = docs[i];
+                if (fileId != 0 ? doc.FileId == fileId : doc.ClassId == 43)
+                    return doc;
+            }
+            return null;
+        }
+
+        static void EnsureSerializedMeshHydratorInstalled()
+        {
+            var current = DeferredMeshHydrator;
+            if (ReferenceEquals(current, s_SerializedMeshHydrator)
+                || ReferenceEquals(current, s_SerializedMeshHydratorOrFallback))
+                return;
+            if (current == null)
+            {
+                s_WrappedDeferredHydrator = null;
+                DeferredMeshHydrator = s_SerializedMeshHydrator;
+                return;
+            }
+            s_WrappedDeferredHydrator = current;
+            DeferredMeshHydrator = s_SerializedMeshHydratorOrFallback;
+        }
+
+        static bool TryHydrateSerializedMeshOrFallback(Mesh mesh)
+        {
+            if (TryHydrateSerializedMesh(mesh)) return true;
+            var fallback = s_WrappedDeferredHydrator;
+            return fallback != null && fallback(mesh);
+        }
+
+        static bool TryHydrateSerializedMesh(Mesh mesh)
+        {
+            if (mesh == null || string.IsNullOrEmpty(mesh.m_SerializedGuid)) return false;
+            string serGuid = mesh.m_SerializedGuid;
+            long serFileId = mesh.m_SerializedFileId;
+            mesh.m_SerializedGuid = null;
+            mesh.m_SerializedFileId = 0;
+            var doc = LoadSerializedMeshDocument(serGuid, serFileId);
+            if (doc != null)
+            {
+                bool prevReading = mesh.m_Reading;
+                mesh.m_Reading = true;
+                mesh.m_Layout = null;
+                try { mesh.ReadUnitySerialized(doc.Body); }
+                finally { mesh.m_Reading = prevReading; }
+            }
+            return true;
+        }
+
+        /// <summary>Uploads a freshly loaded non-readable serialized <c>.asset</c> or AssetBundle
+        /// Mesh to the GPU and releases its managed CPU vertex/index arrays while preserving
+        /// bounds, submesh metadata, vertex layout, and transparent on-demand CPU rehydration via
+        /// <see cref="EnsureModelLoaded"/> for engine subsystems (e.g. MeshCollider).</summary>
+        internal bool TryUploadAndDehydrateSerializedAsset(string guid, long fileId, int minVertices = 1)
+        {
+            if (m_IsReadable
+                || !Native.IsReady
+                || string.IsNullOrEmpty(guid) || fileId == 0
+                || m_DeferredModel || m_CpuDataReleased || !string.IsNullOrEmpty(m_ModelGuid)
+                || m_Vertices.Length < minVertices
+                || m_StreamVertexCount >= 0 || m_StreamIndexCount >= 0 || m_HasStreamedSubMeshCounts
+                || m_BoneWeights != null || RuntimeSkinWeights != null || HasBindposes
+                || m_BlendShapes.Count > 0 || m_NativeSkinSourceId != 0 || m_NativeSkinReadbackPending
+                || HasGraphicsBufferSync
+                || m_VertexBufferTarget != GraphicsBuffer.Target.Vertex
+                || m_IndexBufferTarget != GraphicsBuffer.Target.Index)
+                return false;
+            Sync();
+            if (!CanReleaseUploadedCpuArrays()) return false;
+            m_SerializedGuid = guid;
+            m_SerializedFileId = fileId;
+            m_DeferredVertexCount = m_Vertices.Length;
+            m_DeferredChannels = CurrentChannelMask();
+            ClearUploadedCpuArrays(preserveCustomLayout: true);
+            m_DeferredModel = true;
+            EnsureSerializedMeshHydratorInstalled();
+            return true;
+        }
 
         internal bool m_CpuDataReleased;
         internal int m_ReleasedVertexCount;
@@ -463,6 +590,8 @@ namespace UnityEngine
             }
             m_DeferredModel = false;
             m_ModelGuid = null;
+            m_SerializedGuid = null;
+            m_SerializedFileId = 0;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             bool canReuse = reuseArrays && !m_BorrowedChannels;
@@ -718,6 +847,8 @@ namespace UnityEngine
             if (saved.m_DeferredModel)
             {
                 RevertToDeferred(saved);
+                m_SerializedGuid = saved.m_SerializedGuid;
+                m_SerializedFileId = saved.m_SerializedFileId;
                 return;
             }
             CopyGeometryFrom(saved);
@@ -979,7 +1110,7 @@ namespace UnityEngine
             EnsureModelLoaded();
             ClearReleasedCpuState();
             bool resized = m_Vertices.Length != value.Length;
-            bool canPartial = !resized && CanPreserveDeformedOnly(value.Length);
+            bool canPartial = !resized && m_HasPositionChannel && CanPreserveDeformedOnly(value.Length);
             m_Vertices = value;
             if (resized) InvalidateBlendShapeBuffers();
             m_HasPositionChannel = true;
@@ -2225,6 +2356,8 @@ namespace UnityEngine
             }
             m_DeferredModel = false;
             m_ModelGuid = null;
+            m_SerializedGuid = null;
+            m_SerializedFileId = 0;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -2519,7 +2652,7 @@ namespace UnityEngine
             m_Normals = normals;
             m_PositionsVersion++;
             InvalidatePackedChannel(VertexAttribute.Normal);
-            Changed(indices: false);
+            Changed(indices: false, positionsChanged: false);
             if (canPartial) m_DeformedOnlyDirty = true;
         }
 
@@ -2577,7 +2710,7 @@ namespace UnityEngine
             }
             m_Tangents = tangents;
             InvalidatePackedChannel(VertexAttribute.Tangent);
-            Changed(indices: false);
+            Changed(indices: false, positionsChanged: false);
             if (canPartial) m_DeformedOnlyDirty = true;
         }
 
@@ -2970,6 +3103,8 @@ namespace UnityEngine
         {
             m_DeferredModel = false;
             m_ModelGuid = null;
+            m_SerializedGuid = null;
+            m_SerializedFileId = 0;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -3013,6 +3148,8 @@ namespace UnityEngine
         {
             m_DeferredModel = false;
             m_ModelGuid = null;
+            m_SerializedGuid = null;
+            m_SerializedFileId = 0;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearReleasedCpuState();
@@ -3155,13 +3292,16 @@ namespace UnityEngine
                 if (m_DeferredModel)
                 {
                     bool uploadedDirectly = false;
-                    try
+                    if (!string.IsNullOrEmpty(m_ModelGuid))
                     {
-                        uploadedDirectly = UploadDeferredModelMesh(m_Handle, m_ModelGuid, m_ModelMeshIndex);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogWarning($"Unbound: uploading deferred mesh '{m_Name}': {e.Message}");
+                        try
+                        {
+                            uploadedDirectly = UploadDeferredModelMesh(m_Handle, m_ModelGuid, m_ModelMeshIndex);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: uploading deferred mesh '{m_Name}': {e.Message}");
+                        }
                     }
                     if (uploadedDirectly)
                     {
@@ -3203,9 +3343,16 @@ namespace UnityEngine
                 m_DeformedOnlyDirty = false;
                 m_SyncVersion++;
                 Native.UploadMeshDeformedNative(m_Handle, m_NativeSkinOutputId);
+                if (!m_IsReadable
+                    && SkinningNative.HasRetained
+                    && (m_Vertices.Length > 0 || m_Normals != null || m_Tangents != null))
+                {
+                    ReleaseNativeSkinDeformedCpuArrays();
+                }
                 SyncGraphicsBinding();
                 return m_Handle;
             }
+            bool wasNativeSkinOutput = m_NativeSkinReadbackPending && m_NativeSkinOutputId != 0;
             if (m_NativeSkinReadbackPending)
                 EnsureNativeSkinReadback();
             int count = streaming ? m_StreamVertexCount : m_Vertices.Length;
@@ -3309,6 +3456,15 @@ namespace UnityEngine
                 s_UploadSubmeshes = null;
             if (reDehydrateDeferredAfterUpload)
                 ReDehydrateDeferredModelAfterUpload(savedDeferredVertexCount, savedDeferredChannels);
+            else if (wasNativeSkinOutput
+                && !m_IsReadable
+                && !streaming
+                && !HasGraphicsBufferSync
+                && m_FullUploadedVertexCount == m_NativeSkinVertexCount
+                && m_NativeSkinVertexCount > 0
+                && Native.HasUploadMeshDeformedNative
+                && SkinningNative.HasRetained)
+                ReleaseNativeSkinDeformedCpuArrays();
             SyncGraphicsBinding();
             return m_Handle;
         }
@@ -3617,6 +3773,8 @@ namespace UnityEngine
             }
             m_NativeSkinOutputId = 0;
             m_NativeSkinReadbackPending = false;
+            m_SerializedGuid = null;
+            m_SerializedFileId = 0;
             m_FullUploadedVertexCount = -1;
             m_DeformedOnlyDirty = false;
         }
