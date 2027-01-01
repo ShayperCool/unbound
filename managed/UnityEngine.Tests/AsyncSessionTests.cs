@@ -54,6 +54,55 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void CompletedRequestStillAcceptsLateSubscribersAcrossReset()
+        {
+            int calls = 0;
+            var request = Resources.LoadAsync("completed");
+            request.completed += _ => calls++;
+            Tick();
+            SceneManagerInternal.ResetPending();
+            Assert.True(request.isDone);
+            request.completed += _ => calls++;
+            Assert.Equal(2, calls);
+        }
+
+        static void PreloadFrame()
+        {
+            Time.s_FrameCount++;
+            SceneManagerInternal.PreparePending();
+            foreach (var action in PlayerLoopDriver.Registered(typeof(PlayerLoop.EarlyUpdate.UpdatePreloading))) action();
+        }
+
+        [Fact]
+        public void ResourceStartedBySceneQueueResetWaitsForNextPreloadingPass()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var saved = (EditorSession.IsPlaying, Time.s_FrameCount);
+            try
+            {
+                EditorSession.IsPlaying = true;
+                int calls = 0;
+                ResourceRequest next = null;
+                var first = Resources.UnloadUnusedAssets();
+                first.completed += _ =>
+                {
+                    SceneManagerInternal.ResetPending();
+                    next = Resources.LoadAsync("next");
+                    next.completed += _ => calls++;
+                };
+                PreloadFrame();
+                Assert.True(first.isDone);
+                Assert.NotNull(next);
+                Assert.False(next.isDone);
+                Assert.Equal(0, calls);
+                PreloadFrame();
+                Assert.True(next.isDone);
+                Assert.Equal(1, calls);
+            }
+            finally { (EditorSession.IsPlaying, Time.s_FrameCount) = saved; }
+        }
+
+        [Fact]
         public void ResetDuringDeliveryDiscardsRemainingWork()
         {
             int stale = 0, discarded = 0, current = 0;

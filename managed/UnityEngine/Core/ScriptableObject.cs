@@ -365,9 +365,8 @@ namespace UnityEngine
             add
             {
                 var state = RequireState();
-                if (state.Generation?.Retired == true) return;
                 if (state.IsDone) value(this);
-                else m_completeCallback += value;
+                else if (state.Generation?.Retired != true) m_completeCallback += value;
             }
             remove => m_completeCallback -= value;
         }

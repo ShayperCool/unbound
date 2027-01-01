@@ -372,6 +372,7 @@ namespace UnityEngine.SceneManagement
 
         void Integrate(Request request)
         {
+            var generation = m_Generation;
             m_Requests.RemoveAt(0);
             m_Current = request;
             try
@@ -381,7 +382,7 @@ namespace UnityEngine.SceneManagement
                     WaitBackgroundTask(request);
                     Prepare(request);
                 }
-                if (m_Current == request) request.Work();
+                if (!generation.Retired) request.Work();
             }
             catch (Exception e) { Debug.LogException(e); }
             finally
@@ -434,7 +435,8 @@ namespace UnityEngine.SceneManagement
         {
             m_Generation.Retired = true;
             m_Generation = new();
-            m_Current = null;
+            // The current integration owns its slot until it unwinds. Resource loads made
+            // inside its callbacks must still wait for the next preloading pass.
             if (m_Requests.Count == 0) return;
             var requests = m_Requests;
             m_Requests = new();
