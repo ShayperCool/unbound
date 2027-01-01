@@ -1773,7 +1773,7 @@ namespace Unbound.Runtime.Playables
         {
             if (output == null) return;
             EnsureRegistered();
-            if (old != null && s_ByAnimator.TryGetValue(old, out var list))
+            if (old is not null && s_ByAnimator.TryGetValue(old, out var list))
             {
                 list.Remove(output);
                 ForgetCulled(old);

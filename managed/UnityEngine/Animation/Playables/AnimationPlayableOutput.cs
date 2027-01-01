@@ -13,7 +13,7 @@ namespace Unbound.Runtime.Playables
         /// <summary>The output was destroyed: the Animator forgets it.</summary>
         public void Dispose()
         {
-            if (Output != null && Target != null) AnimationOutputs.TargetChanged(Output, Target, null);
+            if (Output != null && Target is not null) AnimationOutputs.TargetChanged(Output, Target, null);
             Target = null;
         }
 
@@ -77,7 +77,9 @@ namespace UnityEngine.Animations
         public void SetTarget(Animator value)
         {
             var state = State;
-            if (state.Target == value) return;
+            // A destroyed Animator cannot be a new target, but its wrapper can still own a registration.
+            if (value == null) value = null;
+            if (ReferenceEquals(state.Target, value)) return;
             var old = state.Target;
             state.Target = value;
             state.Output = PlayableGraphData.Get(m_Handle);
