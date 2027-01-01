@@ -89,7 +89,11 @@ pub fn handle_common_mobile_call(method: &str, request: &str) -> Option<Result<S
         "clipboard-get" => Some(Ok(clipboard_get())),
         "clipboard-set" => Some(clipboard_set(request)),
         "vsync" => Some(vsync_set(request)),
-        "cursor" | "keyboard-configuration" | "realtime-gi-release" => Some(Ok("{}".to_string())),
+        "cursor"
+        | "keyboard-configuration"
+        | "realtime-gi-release"
+        | "bundle-audio-prepare"
+        | "bundle-audio-release" => Some(Ok("{}".to_string())),
         "gamepads-poll"
         | "shader-messages"
         | "compute-messages"
@@ -495,6 +499,18 @@ mod tests {
         .unwrap();
         assert_eq!(mm["errors"], json!([]));
         assert_eq!(mm["warnings"], json!([]));
+        assert_eq!(
+            handle_common_mobile_call("bundle-audio-prepare", "bundle:1/CAB-a.resource:0:64")
+                .unwrap()
+                .unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            handle_common_mobile_call("bundle-audio-release", "bundle:1/CAB-a.resource:0:64")
+                .unwrap()
+                .unwrap(),
+            "{}"
+        );
         assert!(handle_common_mobile_call("totally-unknown-rpc", "{}").is_none());
     }
 
