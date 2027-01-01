@@ -241,6 +241,15 @@ namespace Unbound.Runtime
             }
         }
 
+        // Pure metadata query. Only TryInfoCore on the main thread updates the caches.
+        internal static AssetInfo ReadNativeInfo(string key)
+        {
+            var req = IsPlainHexGuid(key)
+                ? "{\"guid\":\"" + key + "\"}"
+                : "{\"guid\":\"" + JsonEncodedText.Encode(key) + "\"}";
+            return ParseAssetInfo(Native.Call("asset-info", req));
+        }
+
         static bool TryInfoCore(string guid, out AssetInfo info, out string error)
         {
             if (InfoOverride != null)
@@ -267,13 +276,10 @@ namespace Unbound.Runtime
                 error = $"native `asset-info` failed: no asset {key}";
                 return false;
             }
-            var req = IsPlainHexGuid(key)
-                ? "{\"guid\":\"" + key + "\"}"
-                : "{\"guid\":\"" + JsonEncodedText.Encode(key) + "\"}";
             bool connected = Native.IsReady || Native.CallOverride != null;
             try
             {
-                info = ParseAssetInfo(Native.Call("asset-info", req));
+                info = ReadNativeInfo(key);
                 if (info != null)
                 {
                     CachePositiveInfo(key, null, info);

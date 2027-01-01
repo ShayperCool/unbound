@@ -642,12 +642,12 @@ namespace Unbound.Runtime
 
         /// <summary>Pre-warms transitively referenced textures, audio clips, and sprite atlases
         /// for one or more root asset GUIDs on the native worker pool.</summary>
-        internal static ulong PrefetchAssets(System.Collections.Generic.IReadOnlyList<string> guids)
+        internal static ulong PrefetchAssets(System.Collections.Generic.IReadOnlyList<string> guids, bool wait = false)
         {
             if (((!s_Ready || s_Api.Call == null) && CallOverride == null) || guids == null || guids.Count == 0 || UnityEngine.ProjectInfo.IsIosPlayer) return 0;
             try
             {
-                var payload = System.Text.Json.JsonSerializer.Serialize(new { guids });
+                var payload = System.Text.Json.JsonSerializer.Serialize(new { guids, wait });
                 var json = Call("assets-prefetch", payload);
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 return doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;

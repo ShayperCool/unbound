@@ -75,9 +75,10 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The main object of an asset (Resources.Load, AssetDatabase.LoadAssetAtPath).</summary>
-        internal static Object LoadMain(string guid, Type expected) => Reloaded(LoadMainObject(guid, expected));
+        internal static Object LoadMain(string guid, Type expected, List<YDocument> prepared = null) =>
+            Reloaded(LoadMainObject(guid, expected, prepared));
 
-        static Object LoadMainObject(string guid, Type expected)
+        static Object LoadMainObject(string guid, Type expected, List<YDocument> prepared)
         {
             guid = CanonicalizeGuid(guid);
             if (!s_Files.ContainsKey(guid)
@@ -92,7 +93,7 @@ namespace Unbound.Runtime
                     return deferredRoot;
                 }
             }
-            var file = LoadFile(guid);
+            var file = LoadFile(guid, prepared);
             if (file == null) return null;
             if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, file.Guid ?? guid);
             if (file.DeferredPrefabRoot != null
@@ -521,7 +522,7 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static LoadedFile LoadFile(string guid)
+        internal static LoadedFile LoadFile(string guid, List<YDocument> prepared = null)
         {
             if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
                 EditorHooks.Current.RecordObservedScriptedAsset(guid);
@@ -617,7 +618,7 @@ namespace Unbound.Runtime
                         // While its documents are read (the prefabs it nests imported on the way),
                         // the asset has no objects a reference could take.
                         if (postprocessed) s_ReadingForPostprocessors.Add(guid);
-                        try { documents = Native.LoadDocuments(postprocessed ? "raw:" + guid : guid); }
+                        try { documents = postprocessed ? Native.LoadDocuments("raw:" + guid) : prepared ?? Native.LoadDocuments(guid); }
                         finally { s_ReadingForPostprocessors.Remove(guid); }
                         if (model) LogModelImportErrors(guid);
                         using (postprocessed && model ? EditorHooks.Current.DeferModelMaterialImport(info.Path) : null)
@@ -638,7 +639,7 @@ namespace Unbound.Runtime
                         break;
                     }
                     case "yaml":
-                        file = ObjectGraphBuilder.Build(Native.LoadDocuments(guid), info.Path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish, deferScriptableCallbacks: true);
+                        file = ObjectGraphBuilder.Build(prepared ?? Native.LoadDocuments(guid), info.Path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish, deferScriptableCallbacks: true);
                         if (info.MainFileId != 0 && file.Objects.TryGetValue(info.MainFileId, out var main)) file.MainObject = main;
                         // A sprite atlas v2 is referenced by the object its importer makes, named
                         // after the asset file even when SpriteAtlasAsset.m_Name differs.

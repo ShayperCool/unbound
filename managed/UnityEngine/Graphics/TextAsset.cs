@@ -56,6 +56,12 @@ namespace UnityEngine
         /// <summary>The file an imported asset was made from (null for other text assets).</summary>
         string m_SourceFile;
 
+        internal void AcceptPreparedBytes(string file, byte[] bytes)
+        {
+            // A synchronous reader or GetData view may already own the current buffer.
+            if (m_File == file) m_Bytes = bytes;
+        }
+
         internal void RelocateSourceFile(string newFile)
         {
             if (m_SourceFile == null || string.IsNullOrEmpty(newFile)) return;

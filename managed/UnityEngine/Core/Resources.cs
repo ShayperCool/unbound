@@ -15,6 +15,9 @@ namespace UnityEngine
         {
             public string Guid { get; set; }
             public string Path { get; set; }
+            internal AssetDatabaseRuntime.AssetInfo Info;
+            internal List<YDocument> Documents;
+            internal byte[] Bytes;
         }
 
         /// <summary>Optional offline finder installed by standalone/mobile hosts (e.g. Unbound.IosHost)
@@ -69,9 +72,16 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("Load");
             if (systemTypeInstance == null) throw new ArgumentNullException(nameof(systemTypeInstance));
-            foreach (var entry in Find(path, folder: false))
+            return Resolve(Find(path, folder: false), systemTypeInstance);
+        }
+
+        static Object Resolve(List<Entry> entries, Type systemTypeInstance)
+        {
+            foreach (var entry in entries)
             {
-                var obj = AssetDatabaseRuntime.LoadMain(entry.Guid, systemTypeInstance);
+                var obj = AssetDatabaseRuntime.LoadMain(entry.Guid, systemTypeInstance, entry.Documents);
+                if (obj is TextAsset text && entry.Bytes != null)
+                    text.AcceptPreparedBytes(entry.Info.File, entry.Bytes);
                 if (obj != null) return obj;
                 // An object of a missing script: said once and given as null (MissingScripts);
                 // the search goes on.
@@ -93,9 +103,10 @@ namespace UnityEngine
 
         internal static ResourceRequest LoadAsyncInternal(string path, Type type)
         {
+            MainThreadCheck.Check("LoadAsync");
+            if (type == null) throw new ArgumentNullException("systemTypeInstance");
             var request = new ResourceRequest { m_Path = path, m_Type = type };
-            var asset = LoadInternal(path, type);
-            AsyncOperation.BindState(request, new ResourceRequestState { Asset = asset });
+            AsyncOperation.BindState(request, new ResourceRequestState { Preparation = new PendingResource(path, type) });
             AsyncOperations.CompleteAsAssetLoad(request);
             return request;
         }
@@ -448,7 +459,15 @@ namespace UnityEngine
         {
             // The public result getter remains virtual, including on a zero-constructed request.
             if (Compat.UncreatedObjectWrappersMeasured && m_Path == null) throw new ArgumentNullException("path");
-            if (TryGetState<ResourceRequestState>() is { } state) return state.Asset;
+            if (TryGetState<ResourceRequestState>() is { } state)
+            {
+                // Unlike a bundle getter this makes the value available synchronously but
+                // leaves callback delivery and isDone to preloading (assetasync, 6000.0).
+                if (!state.IsDone && state.Generation?.Retired == true) return null;
+                if (state.Preparation != null && state.Preparation.Finish(state)
+                    && Compat.SceneAsyncPreparationMeasured) state.Progress = 1f;
+                return state.Asset;
+            }
             return m_Path != null && m_Type != null ? Resources.Load(m_Path, m_Type) : null;
         }
     }
