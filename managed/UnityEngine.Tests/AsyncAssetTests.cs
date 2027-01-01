@@ -328,10 +328,12 @@ namespace UnityEngine.Tests
         [InlineData("model", false)]
         public void AsyncPrefabConsumesPreparedHierarchyEvenWithAnExistingStub(string kind, bool createStub)
         {
-            var saved = AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests;
+            var saved = (AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests, Native.CallOverride);
             try
             {
                 AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = true;
+                if (kind == "model")
+                    Native.CallOverride = (method, _) => method == "model-messages" ? "{\"errors\":[]}" : null;
                 AssetDatabaseRuntime.InfoOverride = guid => new()
                 {
                     Guid = guid, Path = "Assets/Resources/stone." + kind, Kind = kind,
@@ -353,7 +355,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, m_Reads);
                 Assert.NotEqual(m_Main, m_Reader);
             }
-            finally { AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = saved; }
+            finally { (AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests, Native.CallOverride) = saved; }
         }
 
         [Fact]
