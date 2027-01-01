@@ -1,7 +1,7 @@
 //! The render backend the managed engine talks to. Once the GPU device is installed, a dedicated
 //! render thread (`Unbound Render`, an Unbound design: the measured Editor renders on its main
 //! thread, tests/projects/nativegfx) owns [`UnityRenderer`] and executes uploads and command
-//! streams in strict FIFO order while the game thread builds the next frame (up to one frame in
+//! streams in strict FIFO order while the game thread builds the next frame (up to two frames in
 //! flight). Synchronous readbacks and queries flush in order on the render thread. Native plugin
 //! callbacks and native-texture interop retire the render thread (outside `-force-gfx-mt`) and
 //! transfer ownership of [`UnityRenderer`] directly to a main-thread slot so plugin thread
@@ -28,9 +28,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 /// Maximum completed frames (`Command::EndFrame`) allowed to be queued ahead of the render thread.
-/// One frame in flight overlaps managed frame building with GPU command encoding/submission
-/// without growing latency or command-buffer memory unboundedly.
-const MAX_IN_FLIGHT_FRAMES: usize = 1;
+/// Two frames in flight match `desired_maximum_frame_latency = 2` so managed simulation overlaps
+/// with GPU command encoding and `eglSwapBuffers` / swapchain present jitter without growing
+/// latency or command-buffer memory unboundedly.
+const MAX_IN_FLIGHT_FRAMES: usize = 2;
 
 /// Maximum completed frames (`Command::EndFrame`) retained in [`BackendState::Pending`] before
 /// older frames are folded into persistent state and dropped. Prevents unbounded RAM growth in
@@ -501,8 +502,18 @@ fn recycle_raw_command_buffer(mut buf: Vec<u8>) {
 /// Keeping the swapchain presenter on the same thread as [`UnityRenderer`] satisfies EGL's
 /// single-thread `EGLContext` affinity without cross-thread context switches while letting
 /// the host main thread overlap Frame N+1 simulation with Frame N draw + present
-/// (`MAX_IN_FLIGHT_FRAMES = 1`).
+/// (`MAX_IN_FLIGHT_FRAMES = 2`).
 pub trait RenderThreadPresenter<R = UnityRenderer>: Send + 'static {
+    /// Runs on `"Unbound Render"` immediately before `renderer.execute(commands)` for a batch
+    /// containing `end_frames > 0`, enabling direct-to-swapchain surface acquisition when eligible.
+    fn on_before_execute(
+        &mut self,
+        _renderer: &mut R,
+        _commands: &CommandBatch,
+        _end_frames: usize,
+    ) {
+    }
+
     /// Runs on `"Unbound Render"` immediately after `renderer.execute(commands)` finishes a batch
     /// containing `end_frames > 0`, strictly BEFORE `in_flight_frames` is decremented.
     fn on_end_frame(&mut self, renderer: &mut R, end_frames: usize);
@@ -737,6 +748,11 @@ impl<R: Rendering> Worker<R> {
                     commands,
                     end_frames,
                 } => {
+                    if end_frames > 0
+                        && let Some(p) = presenter.as_mut()
+                    {
+                        p.on_before_execute(&mut renderer, &commands, end_frames);
+                    }
                     // Plugin callbacks among them (multithreaded rendering) log after the batch.
                     unbound_plugin_api::while_rendering(|| renderer.execute(commands));
                     if end_frames > 0 {
@@ -752,6 +768,11 @@ impl<R: Rendering> Worker<R> {
                     recycle_raw_command_buffer(bytes);
                     match parsed {
                         Ok(commands) => {
+                            if end_frames > 0
+                                && let Some(p) = presenter.as_mut()
+                            {
+                                p.on_before_execute(&mut renderer, &commands, end_frames);
+                            }
                             unbound_plugin_api::while_rendering(|| renderer.execute(commands));
                             if end_frames > 0 {
                                 staged_bytes = 0;
@@ -1511,6 +1532,10 @@ struct Backend<R: Rendering> {
     /// Coalesces non-blocking async readback polls posted onto a thread-pinned render worker so
     /// polling every frame never builds a backlog in `RenderQueue`.
     readback_poll_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Set to `true` as soon as the host requests any readback of screen (`texture == 0`), so
+    /// queued frames not yet executed on `"Unbound Render"` immediately disable direct-to-swapchain
+    /// rendering and preserve exact offscreen screen pixels for `ReadPixels` / `ScreenCapture`.
+    screen_readback_requested: Arc<std::sync::atomic::AtomicBool>,
     /// Each installed renderer has its own program generation. Replace the map
     /// on device recreation so even late writes by an old renderer are isolated.
     material_stream_masks: std::sync::RwLock<Option<MaterialStreamMasks>>,
@@ -1571,6 +1596,7 @@ impl<R: Rendering> Default for Backend<R> {
             fence_completed: std::sync::RwLock::new(None),
             readback_hub: std::sync::RwLock::new(None),
             readback_poll_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            screen_readback_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             material_stream_masks: Default::default(),
             deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
             particle_gpu_index_cache: Mutex::new(
@@ -1752,9 +1778,9 @@ impl GpuBackend {
     /// Runs `op` synchronously on `"Unbound Render"` in strict FIFO order with mutable access to
     /// both [`UnityRenderer`] and the installed [`RenderThreadPresenter`] (if any).
     ///
-    /// Uses non-frame `RenderQueue::push()`, so it never blocks on `in_flight_frames == 1` and
-    /// cleanly drains any in-flight frame first (used for Android `SuspendSurface` /
-    /// `RecreateSurface` lifecycle barriers).
+    /// Uses non-frame `RenderQueue::push()`, so it never blocks on
+    /// `in_flight_frames >= MAX_IN_FLIGHT_FRAMES` and cleanly drains any in-flight frames first
+    /// (used for Android `SuspendSurface` / `RecreateSurface` lifecycle barriers).
     pub fn call_with_presenter<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut UnityRenderer, Option<&mut dyn RenderThreadPresenter<UnityRenderer>>) -> T
@@ -1780,6 +1806,13 @@ impl GpuBackend {
     /// the backend to `Pending` so a future device creation can cleanly reinstall.
     pub fn shutdown_render_thread(&self) {
         self.0.shutdown_to_pending();
+    }
+
+    /// Returns the shared atomic flag flipped to `true` as soon as any screen (`texture == 0`)
+    /// readback is requested, so render-thread presenters can switch queued frames onto the
+    /// offscreen screen ring before they execute.
+    pub fn screen_readback_requested(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.0.screen_readback_requested)
     }
 
     /// Waits until every upload and command submitted before this call has finished executing on
@@ -2135,6 +2168,8 @@ impl<R: Rendering> Backend<R> {
             worker.shutdown();
         }
         self.thread_pinned_presenter
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.screen_readback_requested
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
@@ -2757,6 +2792,11 @@ impl RenderBackend for GpuBackend {
         if !self.0.is_installed() {
             return 0;
         }
+        if texture == 0 {
+            self.0
+                .screen_readback_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let Some(hub) = self.0.readback_hub() else {
             return 0;
         };
@@ -3100,6 +3140,11 @@ impl RenderBackend for GpuBackend {
     }
 
     fn read_pixels(&self, texture: u64, rect: [i32; 4], float: bool) -> Option<Vec<u8>> {
+        if texture == 0 {
+            self.0
+                .screen_readback_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.0.call(move |r| r.read_pixels(texture, rect, float))?
     }
 
@@ -3111,6 +3156,11 @@ impl RenderBackend for GpuBackend {
         rect: [i32; 4],
         options: TextureReadOptions,
     ) -> Option<Vec<u8>> {
+        if texture == 0 {
+            self.0
+                .screen_readback_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.0
             .call(move |r| r.read_texture(texture, mip, layer, rect, options))?
     }
@@ -3232,12 +3282,13 @@ SubShader {
     }
 
     #[test]
-    fn render_queue_backpressures_second_end_frame_until_first_completes() {
+    fn render_queue_allows_two_in_flight_frames_and_backpressures_third() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
+        assert_eq!(MAX_IN_FLIGHT_FRAMES, 2);
         let queue = RenderQueue::<UnityRenderer>::new();
-        // Frame 1 Enqueues immediately (0 -> 1 in flight) and mid-frame chunks do not block.
+        // Mid-frame chunks and Frames 1 & 2 enqueue immediately (0 -> 1 -> 2 in flight).
         assert!(
             queue
                 .push_commands(vec![Command::ColorSpace(1)].into(), 0)
@@ -3248,9 +3299,15 @@ SubShader {
                 .push_commands(vec![Command::EndFrame].into(), 1)
                 .is_ok()
         );
+        assert!(
+            queue
+                .push_commands(vec![Command::EndFrame].into(), 1)
+                .is_ok()
+        );
 
-        let pushed_second = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&pushed_second);
+        // Frame 3 MUST block until one of the two in-flight frames completes.
+        let pushed_third = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&pushed_third);
         let q2 = Arc::clone(&queue);
         let producer = std::thread::spawn(move || {
             assert!(q2.push_commands(vec![Command::EndFrame].into(), 1).is_ok());
@@ -3259,22 +3316,25 @@ SubShader {
 
         // Give the producer a moment to hit the backpressure wait.
         std::thread::sleep(Duration::from_millis(25));
-        assert!(!pushed_second.load(Ordering::SeqCst));
+        assert!(!pushed_third.load(Ordering::SeqCst));
 
-        // FIFO: first item is ColorSpace(1) (0 end frames), second is EndFrame (1 end frame).
+        // FIFO: first item is ColorSpace(1) (0 end frames), second is Frame 1 (1 end frame).
         let first = queue.pop().unwrap();
         assert!(matches!(first, RenderMsg::Commands { end_frames: 0, .. }));
-        assert!(!pushed_second.load(Ordering::SeqCst));
+        assert!(!pushed_third.load(Ordering::SeqCst));
 
         let second = queue.pop().unwrap();
         assert!(matches!(second, RenderMsg::Commands { end_frames: 1, .. }));
         queue.complete_frames(1);
 
         producer.join().unwrap();
-        assert!(pushed_second.load(Ordering::SeqCst));
+        assert!(pushed_third.load(Ordering::SeqCst));
 
         let third = queue.pop().unwrap();
         assert!(matches!(third, RenderMsg::Commands { end_frames: 1, .. }));
+        queue.complete_frames(1);
+        let fourth = queue.pop().unwrap();
+        assert!(matches!(fourth, RenderMsg::Commands { end_frames: 1, .. }));
         queue.complete_frames(1);
         queue.close();
         assert!(queue.pop().is_none());
@@ -3285,10 +3345,16 @@ SubShader {
         use std::time::Duration;
 
         let queue = RenderQueue::<UnityRenderer>::new();
-        // Queue a lend request and an in-flight frame, then close (simulating worker unwind).
+        // Queue a lend request and two in-flight frames (filling MAX_IN_FLIGHT_FRAMES == 2), then
+        // spawn a third EndFrame producer that blocks on `frame_slot` before closing the queue.
         let (take_tx, take_rx) = mpsc::sync_channel(1);
         let (_return_tx, return_rx) = mpsc::sync_channel(1);
         assert!(queue.push(RenderMsg::Lend { take_tx, return_rx }).is_ok());
+        assert!(
+            queue
+                .push_commands(vec![Command::EndFrame].into(), 1)
+                .is_ok()
+        );
         assert!(
             queue
                 .push_commands(vec![Command::EndFrame].into(), 1)
@@ -4703,6 +4769,18 @@ SubShader {
         }
 
         impl RenderThreadPresenter<GatedRenderer> for GatedPresenter {
+            fn on_before_execute(
+                &mut self,
+                _r: &mut GatedRenderer,
+                _commands: &CommandBatch,
+                _end_frames: usize,
+            ) {
+                self.order
+                    .lock()
+                    .unwrap()
+                    .push(format!("before_exec:{}", self.presents + 1));
+            }
+
             fn on_end_frame(&mut self, _r: &mut GatedRenderer, _end_frames: usize) {
                 self.presents += 1;
                 self.order
@@ -4762,40 +4840,50 @@ SubShader {
                 .unwrap();
         }
 
-        // Submit Frame 1 -> occupies the single in-flight frame slot (`in_flight_frames == 1`).
+        // Submit Frame 1 -> occupies slot 1 (`in_flight_frames == 1`).
         backend.submit(vec![Command::ColorSpace(1), Command::EndFrame].into());
         // Wait until Frame 1 is actively executing on "Unbound Render".
         frame1_entered.wait();
 
-        // Another producer submitting Frame 2 MUST block on `MAX_IN_FLIGHT_FRAMES == 1` even
-        // while Frame 1 is in `on_end_frame` (present must complete BEFORE `complete_frames`).
-        let frame2_submitted = Arc::new(AtomicBool::new(false));
-        let f2_flag = Arc::clone(&frame2_submitted);
-        let b2 = Arc::clone(&backend);
-        let frame2_thread = std::thread::spawn(move || {
-            b2.submit(vec![Command::ColorSpace(2), Command::EndFrame].into());
-            f2_flag.store(true, Ordering::Release);
+        // Submit Frame 2 -> MUST overlap immediately without blocking (`in_flight_frames == 2`).
+        backend.submit(vec![Command::ColorSpace(2), Command::EndFrame].into());
+
+        // A producer submitting Frame 3 MUST block on `MAX_IN_FLIGHT_FRAMES == 2` even while
+        // Frame 1 is in `on_end_frame` (present must complete BEFORE `complete_frames`).
+        let frame3_submitted = Arc::new(AtomicBool::new(false));
+        let f3_flag = Arc::clone(&frame3_submitted);
+        let b3_frame = Arc::clone(&backend);
+        let frame3_thread = std::thread::spawn(move || {
+            b3_frame.submit(vec![Command::ColorSpace(3), Command::EndFrame].into());
+            f3_flag.store(true, Ordering::Release);
         });
 
         // Meanwhile, enqueue a synchronous non-frame `call_with_presenter` (SuspendSurface)
-        // barrier while `in_flight_frames == 1`! It MUST push without blocking on `frame_slot`.
+        // barrier AND a synchronous `call` (sync readback) barrier while `in_flight_frames == 2`!
+        // Neither may block on `frame_slot`.
         let barrier_done = Arc::new(AtomicBool::new(false));
         let bd_flag = Arc::clone(&barrier_done);
-        let b3 = Arc::clone(&backend);
-        let ord3 = Arc::clone(&order);
+        let b_barrier = Arc::clone(&backend);
+        let ord_barrier = Arc::clone(&order);
         let barrier_thread = std::thread::spawn(move || {
-            let res = b3.call_with_presenter(move |_r, _p| {
-                ord3.lock().unwrap().push("suspend_barrier".into());
+            let ord_suspend = Arc::clone(&ord_barrier);
+            let res = b_barrier.call_with_presenter(move |_r, _p| {
+                ord_suspend.lock().unwrap().push("suspend_barrier".into());
                 42u32
             });
             assert_eq!(res, Some(42));
+            let readback_res = b_barrier.call(move |_r| {
+                ord_barrier.lock().unwrap().push("sync_readback".into());
+                7u32
+            });
+            assert_eq!(readback_res, Some(7));
             bd_flag.store(true, Ordering::Release);
         });
 
         std::thread::sleep(Duration::from_millis(25));
         assert!(
-            !frame2_submitted.load(Ordering::Acquire),
-            "Frame 2 must stay backpressured while Frame 1 is executing"
+            !frame3_submitted.load(Ordering::Acquire),
+            "Frame 3 must stay backpressured while 2 frames are in flight"
         );
         assert!(!barrier_done.load(Ordering::Acquire));
 
@@ -4810,33 +4898,42 @@ SubShader {
         }
         std::thread::sleep(Duration::from_millis(20));
         assert!(
-            !frame2_submitted.load(Ordering::Acquire),
-            "Frame 2 MUST remain backpressured until Frame 1's on_end_frame present finishes"
+            !frame3_submitted.load(Ordering::Acquire),
+            "Frame 3 MUST remain backpressured until Frame 1's on_end_frame present finishes"
         );
 
-        // Release Frame 1 present -> unblocks `complete_frames(1)`, barrier, and Frame 2.
+        // Release Frame 1 present -> unblocks `complete_frames(1)`, drains Frame 2, barrier,
+        // readback, and Frame 3 without deadlock.
         {
             let (lock, cv) = &*present1_release;
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }
         barrier_thread.join().unwrap();
-        frame2_thread.join().unwrap();
+        frame3_thread.join().unwrap();
         assert!(barrier_done.load(Ordering::Acquire));
-        assert!(frame2_submitted.load(Ordering::Acquire));
+        assert!(frame3_submitted.load(Ordering::Acquire));
         backend.shutdown_to_pending();
 
         let ord = order.lock().unwrap().clone();
         let pos = |s: &str| ord.iter().position(|x| x == s).unwrap();
+        assert!(pos("before_exec:1") < pos("exec:1"));
         assert!(pos("exec:1") < pos("present_start:1"));
         assert!(pos("present_start:1") < pos("present_done:1"));
+        assert!(pos("present_done:1") < pos("before_exec:2"));
+        assert!(pos("before_exec:2") < pos("exec:2"));
+        assert!(pos("exec:2") < pos("present_done:2"));
         assert!(
-            pos("present_done:1") < pos("suspend_barrier"),
-            "suspend barrier must drain Frame 1 execute + present before running: {ord:?}"
+            pos("present_done:2") < pos("suspend_barrier"),
+            "suspend barrier must drain both in-flight frames before running: {ord:?}"
         );
         assert!(
-            pos("suspend_barrier") < pos("exec:2"),
-            "non-frame barrier pushed while Frame 2 was waiting on frame_slot runs before Frame 2: {ord:?}"
+            pos("suspend_barrier") < pos("sync_readback"),
+            "sync readback barrier runs in strict FIFO order after suspend barrier: {ord:?}"
+        );
+        assert!(
+            pos("suspend_barrier") < pos("exec:3"),
+            "non-frame barrier pushed while Frame 3 was waiting on frame_slot runs before Frame 3: {ord:?}"
         );
     }
 
@@ -4975,12 +5072,15 @@ SubShader {
             "threaded backend must accept try_upload_mesh_deformed_native without Vec fallback"
         );
 
-        // Control: Frame N+1 overwrites the SAME `output_id` with Pose B (+99, +88, +77) BEFORE
-        // Frame N has even been dequeued or uploaded on "Unbound Render"!
+        // Control: Frame N+1 AND Frame N+2 overwrite the SAME `output_id` with Pose B and Pose C
+        // BEFORE Frame N has even been dequeued or uploaded on "Unbound Render" (covers
+        // `MAX_IN_FLIGHT_FRAMES == 2` where 2 frames are queued while a 3rd skins)!
         run_skin(99.0, 88.0, 77.0);
         assert!(backend.try_upload_mesh_deformed_native(42, output_id));
+        run_skin(44.0, 55.0, 66.0);
+        assert!(backend.try_upload_mesh_deformed_native(42, output_id));
 
-        // Release render thread and flush both Frame N and Frame N+1 uploads.
+        // Release render thread and flush all 3 overlapping frames.
         {
             let (lock, cv) = &*gate;
             *lock.lock().unwrap() = true;
@@ -4988,32 +5088,51 @@ SubShader {
         }
         backend.flush();
 
-        // Steady-state recycling check: Frame N+2 and N+3 must reuse the existing double-buffered
-        // snapshot Arcs (zero fresh allocations after the two buffers warm up).
+        // Steady-state recycling check: subsequent frame reuses an already-allocated snapshot Arc.
         run_skin(5.0, 6.0, 7.0);
         assert!(backend.try_upload_mesh_deformed_native(42, output_id));
         backend.flush();
 
         let cap = captured.lock().unwrap().clone();
-        assert_eq!(cap.len(), 3);
-        // Frame N received exact Pose A (uncorrupted by Frame N+1's concurrent overwrite).
+        assert_eq!(cap.len(), 4);
+        // Frame N received exact Pose A (uncorrupted by Frame N+1/N+2 concurrent overwrites).
         assert_eq!(cap[0].0, 42);
         assert_eq!(cap[0].1, vec![[11.0, 20.0, 30.0], [10.0, 22.0, 30.0]]);
-        // Frame N+1 received exact Pose B in a distinct double-buffered Arc.
+        // Frame N+1 received exact Pose B in a distinct snapshot Arc.
         assert_eq!(cap[1].0, 42);
         assert_eq!(cap[1].1, vec![[100.0, 88.0, 77.0], [99.0, 90.0, 77.0]]);
-        assert_ne!(
-            cap[0].2, cap[1].2,
-            "overlapping Frame N and N+1 must use distinct snapshot buffers"
-        );
-        // Frame N+2 reused one of the two already-allocated buffers.
-        assert_eq!(cap[2].1, vec![[6.0, 6.0, 7.0], [5.0, 8.0, 7.0]]);
+        // Frame N+2 received exact Pose C in a third distinct snapshot Arc.
+        assert_eq!(cap[2].0, 42);
+        assert_eq!(cap[2].1, vec![[45.0, 55.0, 66.0], [44.0, 57.0, 66.0]]);
+        assert_ne!(cap[0].2, cap[1].2);
+        assert_ne!(cap[1].2, cap[2].2);
+        assert_ne!(cap[0].2, cap[2].2);
+        // Steady-state frame reused one of the existing snapshot buffers.
+        assert_eq!(cap[3].1, vec![[6.0, 6.0, 7.0], [5.0, 8.0, 7.0]]);
         assert!(
-            cap[2].2 == cap[0].2 || cap[2].2 == cap[1].2,
-            "steady-state frame must recycle double-buffered snapshot Arc"
+            cap[3].2 == cap[0].2 || cap[3].2 == cap[1].2 || cap[3].2 == cap[2].2,
+            "steady-state frame must recycle snapshot Arc"
         );
 
         unbound_world::skinning::reset_retained_store();
+    }
+
+    #[test]
+    fn screen_readback_flag_triggers_only_for_screen_handle_zero() {
+        use std::sync::atomic::Ordering;
+
+        let backend = GpuBackend::new();
+        let flag = backend.screen_readback_requested();
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Control: reading an offscreen render texture (`handle != 0`) does NOT disable direct swapchain.
+        let _ = backend.read_pixels(99, [0, 0, 4, 4], false);
+        let _ = backend.read_texture(99, 0, 0, [0, 0, 4, 4], TextureReadOptions::default());
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Screen readback (`handle == 0`) immediately sets the shared atomic flag.
+        let _ = backend.read_pixels(0, [0, 0, 4, 4], false);
+        assert!(flag.load(Ordering::Acquire));
     }
 
     #[test]
