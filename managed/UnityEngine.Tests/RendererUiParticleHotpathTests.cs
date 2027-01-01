@@ -642,6 +642,62 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ParticleJobMessageAddedByDeltaReachesExistingAndNewInstances()
+        {
+            // The engine starts CoreCLR with modifiable debug assemblies. Ordinary test hosts
+            // don't, so run this single test in a host with the same setting.
+            if (!System.Reflection.Metadata.MetadataUpdater.IsSupported)
+            {
+                Assert.NotEqual("debug", Environment.GetEnvironmentVariable("DOTNET_MODIFIABLE_ASSEMBLIES"));
+                var host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ??
+                    System.IO.Path.Combine(Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? "", "dotnet");
+                var start = new System.Diagnostics.ProcessStartInfo(host)
+                {
+                    UseShellExecute = false,
+                    ArgumentList = { "vstest", GetType().Assembly.Location,
+                        "--Tests:" + nameof(ParticleJobMessageAddedByDeltaReachesExistingAndNewInstances) },
+                    Environment = { ["DOTNET_MODIFIABLE_ASSEMBLIES"] = "debug" },
+                };
+                using var process = System.Diagnostics.Process.Start(start);
+                process.WaitForExit();
+                Assert.Equal(0, process.ExitCode);
+                return;
+            }
+
+            const string name = "ParticleJobDelta";
+            var before = WideFloatsTests.Compilation("public class Listener : UnityEngine.MonoBehaviour { public int calls; }",
+                Microsoft.CodeAnalysis.OptimizationLevel.Debug, name, engine: true);
+            var (image, pdb) = WideFloatsTests.Emit(before);
+            var assembly = System.Reflection.Assembly.Load(image, pdb);
+            var type = assembly.GetType("Listener", throwOnError: true);
+            var field = type.GetField("calls");
+            Component Attach(out ParticleSystem system)
+            {
+                var go = Track(new GameObject("JobDelta"));
+                system = go.AddComponent<ParticleSystem>();
+                return go.AddComponent(type);
+            }
+            var existing = Attach(out var first);
+            first.Simulate(0.02f, false, false);
+            Assert.Equal(0, field.GetValue(existing));
+
+            var session = new Unbound.Compiler.EditAndContinue();
+            session.Begin(name, before, image, pdb);
+            var delta = session.Emit(name, WideFloatsTests.Compilation(
+                "public class Listener : UnityEngine.MonoBehaviour { public int calls; void OnParticleUpdateJobScheduled() => calls++; }",
+                Microsoft.CodeAnalysis.OptimizationLevel.Debug, name, engine: true));
+            Assert.NotNull(delta);
+            System.Reflection.Metadata.MetadataUpdater.ApplyUpdate(assembly, delta.Metadata, delta.IL, delta.Pdb);
+            GameDomain.AfterCodeUpdate();
+            Assert.NotNull(ScriptMessages.Find(type, ParticleSystemManager.JobMessage, Type.EmptyTypes));
+
+            var added = Attach(out var second);
+            first.Simulate(0.02f, false, false);
+            second.Simulate(0.02f, false, false);
+            Assert.Equal((1, 1), ((int)field.GetValue(existing), (int)field.GetValue(added)));
+        }
+
+        [Fact]
         public void ParticleSystemSimulate_StillDeliversJobMessageWhenListenerAdded()
         {
             var go = Track(new GameObject("JobMessageControl"));
@@ -649,7 +705,7 @@ namespace UnityEngine.Tests
             var ps = go.AddComponent<ParticleSystem>();
             ConfigureTestParticleSystem(ps, randomCurves: false, worldSpace: false, withOrbital: false);
 
-            // Populate m_CachedNoJobMb with IdleWidgetBehaviour
+            // Warm the negative lookup for the idle component.
             ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
             ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
 
@@ -658,6 +714,25 @@ namespace UnityEngine.Tests
             ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
             ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
             Assert.Equal(2, listener.Calls);
+
+            // Unity 6000.0.71f1 particlejobs messages.Adisabled receives the same messages as A.
+            listener.enabled = false;
+            ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
+            Assert.Equal(3, listener.Calls);
+            listener.enabled = true;
+            ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
+            Assert.Equal(4, listener.Calls);
+            Object.DestroyImmediate(listener);
+            ps.Simulate(0.02f, withChildren: false, restart: false, fixedTimeStep: true);
+            Assert.Equal(4, listener.Calls);
+
+            var replacement = go.AddComponent<JobListenerBehaviour>();
+            ParticleSystemManager.SendJobMessage(ps);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1024; i++) ParticleSystemManager.SendJobMessage(ps);
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - start);
+            Assert.Equal(1025, replacement.Calls);
+            Assert.Equal(4, listener.Calls);
         }
 
         [Theory]

@@ -2067,7 +2067,6 @@ namespace UnityEngine
             m_StopEmitting = true;
             m_StopPending = false;
             m_CullingMissed = 0f;
-            m_CachedNoJobMb = null;
         }
 
         internal override void OnEngineDestroy()
@@ -2095,7 +2094,6 @@ namespace UnityEngine
             m_CollisionEvents.TrimExcess();
             m_CullingRenderer = null;
             m_SubEmitterParent = null;
-            m_CachedNoJobMb = null;
             // Release all 23 module data objects (curves, gradients, lists, cross-object refs).
             // Destroyed module handles return fallback values via ModuleHasNoOwner (6000.0.71f1),
             // and writes / playback queries throw MissingReferenceException via ThrowIfDestroyed().
@@ -2384,10 +2382,6 @@ namespace UnityEngine
 
         /// <summary>The system's ParticleSystemRenderer, looked up again only when it is gone or
         /// belongs to another object.</summary>
-        /// <summary>Cached sole MonoBehaviour on this GameObject known not to declare
-        /// OnParticleUpdateJobScheduled, so Simulate/UpdateAll skips dictionary lookups.</summary>
-        internal MonoBehaviour m_CachedNoJobMb;
-
         ParticleSystemRenderer m_CullingRenderer;
 
         internal ParticleSystemRenderer CullingRenderer
@@ -2835,46 +2829,12 @@ namespace Unbound.Runtime
         /// included, in component order; a paused system, a stopped one after its stopping frame and
         /// one that never played get none (6000.0.71f1, tests/projects/particlejobs messages.*,
         /// messagePhases.*).</summary>
-        static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_HasJobMessage =
-            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
-
-        static bool TypeHasJobMessage(Type type)
-        {
-            if (s_HasJobMessage.TryGetValue(type, out bool has)) return has;
-            has = ScriptMessages.Find(type, JobMessage, Type.EmptyTypes) != null;
-            s_HasJobMessage[type] = has;
-            return has;
-        }
-
         internal static void SendJobMessage(ParticleSystem ps)
         {
             var go = ps.m_GameObject;
             if (go == null || ps.m_Destroyed) return;
-            var components = go.m_Components;
-            int count = components.Count;
-            bool hasAny = false;
-            int mbCount = 0;
-            MonoBehaviour singleMb = null;
-            for (int i = 0; i < count; i++)
-            {
-                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
-                mbCount++;
-                if (mbCount == 1)
-                {
-                    if (ReferenceEquals(mb, ps.m_CachedNoJobMb)) continue;
-                    singleMb = mb;
-                }
-                if (TypeHasJobMessage(mb.GetType()))
-                {
-                    hasAny = true;
-                    break;
-                }
-            }
-            if (!hasAny)
-            {
-                if (mbCount == 1 && singleMb != null) ps.m_CachedNoJobMb = singleMb;
-                return;
-            }
+            // SendFast walks live components once. CachedMessages shares the script table's
+            // epoch, including a negative lookup before an in-place code update.
             s_JobMessageDepth++;
             try { Messaging.SendFast(go, JobMessage); }
             finally { s_JobMessageDepth--; }
@@ -2984,10 +2944,7 @@ namespace Unbound.Runtime
                 var ps = s_Systems[i];
                 if (ps == null || ps.m_Destroyed || !ps.m_Registered)
                     s_Systems.RemoveAt(i);
-                else
-                    ps.m_CachedNoJobMb = null;
             }
-            s_HasJobMessage.Clear();
             Array.Clear(s_Snapshot);
             s_Updated.Clear();
             s_CompletionPending = false;

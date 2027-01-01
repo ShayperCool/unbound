@@ -2091,6 +2091,16 @@ namespace Unbound.Runtime
         /// caches are rebuilt and behaviours re-register their messages (an added Update runs).</summary>
         internal static void AfterCodeUpdate()
         {
+            // MetadataUpdater.ApplyUpdate alone leaves CoreCLR's cached RuntimeType methods
+            // stale. Run CoreLib's registered cache handlers before rebuilding script tables.
+            // A null type list covers the whole batch, including inherited callbacks.
+            foreach (var handler in typeof(object).Assembly.GetCustomAttributes<System.Reflection.Metadata.MetadataUpdateHandlerAttribute>())
+            {
+                var clear = handler.HandlerType.GetMethod("ClearCache",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(Type[]) }, null);
+                clear?.Invoke(null, new object[] { null });
+            }
+
             s_TypeNameCache.Clear();
             TypeResolver.ClearCache();
             SerializationRules.ClearCache();

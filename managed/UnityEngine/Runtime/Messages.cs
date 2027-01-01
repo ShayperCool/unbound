@@ -27,7 +27,7 @@ namespace Unbound.Runtime
         internal bool OpaqueImageEffect;
         internal Action<MonoBehaviour> OnBecameVisible, OnBecameInvisible, OnWillRenderObject;
         internal Action<MonoBehaviour> OnDrawGizmos, OnDrawGizmosSelected;
-        internal Action<MonoBehaviour> Start;
+        internal Action<MonoBehaviour> Start, OnParticleUpdateJobScheduled;
         internal Func<MonoBehaviour, IEnumerator> StartCoroutine;
         internal Action<MonoBehaviour, bool> OnApplicationPause, OnApplicationFocus;
         internal int ExecutionOrder;
@@ -133,7 +133,7 @@ namespace Unbound.Runtime
             MethodInfo onRectDims = null, onChildRectDims = null, onCanvasHier = null;
             MethodInfo onBeforeParent = null, onParent = null, onChildren = null, onCanvasGroup = null;
             MethodInfo image = null, start = null;
-            bool hasParticleUpdateNoParams = false;
+            MethodInfo particleUpdate = null;
             bool hasParticleUpdateWithParams = false;
 
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
@@ -253,8 +253,8 @@ namespace Unbound.Runtime
                                     image = method;
                             }
                             break;
-                        case "OnParticleUpdateJobScheduled":
-                            if (method.GetParameters().Length == 0) hasParticleUpdateNoParams = true;
+                        case ParticleSystemManager.JobMessage:
+                            if (method.GetParameters().Length == 0) particleUpdate ??= method;
                             else hasParticleUpdateWithParams = true;
                             break;
                     }
@@ -308,7 +308,9 @@ namespace Unbound.Runtime
             // A message Unity sends without arguments, declared by the script only with
             // parameters, is ignored with a script error once per script class
             // (6000.0.71f1, tests/projects/particlejobs messages.parameter, logs).
-            if (!hasParticleUpdateNoParams && hasParticleUpdateWithParams)
+            if (particleUpdate != null)
+                m.OnParticleUpdateJobScheduled = Compile<Action<MonoBehaviour>>(particleUpdate, typeof(void));
+            else if (hasParticleUpdateWithParams)
                 Debug.LogError("Script error: OnParticleUpdateJobScheduled\nThe message may not have any parameters.\nThe message will be ignored.");
             return m;
         }
@@ -655,6 +657,7 @@ namespace Unbound.Runtime
                     "OnTransformParentChanged" => mb.CachedMessages.OnTransformParentChanged,
                     "OnTransformChildrenChanged" => mb.CachedMessages.OnTransformChildrenChanged,
                     "OnCanvasGroupChanged" => mb.CachedMessages.OnCanvasGroupChanged,
+                    ParticleSystemManager.JobMessage => mb.CachedMessages.OnParticleUpdateJobScheduled,
                     _ => ResolveFastFallback(mb.GetType(), methodName),
                 };
                 if (call == null) continue;
