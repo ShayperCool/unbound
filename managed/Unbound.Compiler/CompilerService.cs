@@ -716,6 +716,19 @@ public sealed partial class CompilerService
         _ilpp.ReleaseMemory();
     }
 
+    // Roslyn always emits a portable PDB, including for optimized script assemblies.
+    static bool HasArtifacts(string? dll, string? pdb, string? refDll) =>
+        File.Exists(dll) && File.Exists(pdb) && File.Exists(refDll);
+
+    static bool HasArtifacts(AssemblyResult result, string? refDll)
+    {
+        if (!result.PostProcessed) return HasArtifacts(result.Dll, result.Pdb, refDll);
+        // IL post-processing replaces the public output paths and can deliberately omit its
+        // own PDB. The underlying compiler artifacts must still be available for processing.
+        return HasArtifacts(result.UnprocessedDll, Path.ChangeExtension(result.UnprocessedDll, ".pdb"), refDll)
+            && File.Exists(result.Dll) && (result.Pdb == null || File.Exists(result.Pdb));
+    }
+
     AssemblyResult CompileOne(
         AssemblySpec spec,
         CompileRequest request,
@@ -777,8 +790,7 @@ public sealed partial class CompilerService
                 : SourceGenerators.CaptureSnapshot(AnalyzerPaths(spec, request), batch.AnalyzerFileMemo);
 
             var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.Inputs, generatorSnapshot, batch);
-            if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
-                && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
+            if (state.Key == key && state.Result != null && HasArtifacts(state.Result, state.RefDll))
             {
                 ClearPendingBytes(sources);
                 return Done(state.Result, "unchanged", watch);
@@ -792,7 +804,7 @@ public sealed partial class CompilerService
             var warnings = Path.Combine(dir, key + ".warnings.json");
             result.Dll = dll;
             result.Pdb = pdb;
-            if (File.Exists(dll) && File.Exists(pdb) && File.Exists(refDll) && ReadWarnings(warnings) is { } stored)
+            if (HasArtifacts(dll, pdb, refDll) && ReadWarnings(warnings) is { } stored)
             {
                 ClearPendingBytes(sources);
                 result.WarningList = stored;
@@ -827,7 +839,7 @@ public sealed partial class CompilerService
                     var hitPdb = Path.Combine(dir, hitKey + ".pdb");
                     var hitRefDll = Path.Combine(dir, hitKey + ".ref.dll");
                     var hitWarnings = Path.Combine(dir, hitKey + ".warnings.json");
-                    if (File.Exists(hitDll) && File.Exists(hitPdb) && File.Exists(hitRefDll)
+                    if (HasArtifacts(hitDll, hitPdb, hitRefDll)
                         && ReadWarnings(hitWarnings) is { } hitStored)
                     {
                         ClearPendingBytes(sources);

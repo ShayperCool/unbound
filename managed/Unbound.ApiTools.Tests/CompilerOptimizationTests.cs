@@ -371,7 +371,8 @@ public class CompilerOptimizationTests
                     public override ILPostProcessResult Process(ICompiledAssembly compiledAssembly)
                     {
                         var pe = compiledAssembly.InMemoryAssembly.PeData;
-                        var pdb = compiledAssembly.InMemoryAssembly.PdbData;
+                        var pdb = System.Array.IndexOf(compiledAssembly.Defines, "STRIP_PDB") >= 0
+                            ? null : compiledAssembly.InMemoryAssembly.PdbData;
                         File.AppendAllText(@"{{willReadMarker.Replace("\"", "\"\"")}}", $"{compiledAssembly.Name}:{pe.Length}\n");
                         return new ILPostProcessResult(new InMemoryAssembly(pe, pdb));
                     }
@@ -423,6 +424,32 @@ public class CompilerOptimizationTests
             Assert.True(r2Map["TargetMatch"].PostProcessed);
             Assert.Equal(r1Map["TargetMatch"].Dll, r2Map["TargetMatch"].Dll);
             Assert.Single(File.ReadAllLines(willReadMarker));
+
+            // The post-processor consumed a portable PDB and emitted one of its own.
+            // Each cache has to recover its own missing output on the first retry.
+            var processed = r2Map["TargetMatch"];
+            var pdb = processed.Pdb!;
+            var rawPdb = Path.ChangeExtension(processed.UnprocessedDll!, ".pdb");
+            var expected = File.ReadAllBytes(pdb);
+            File.Delete(rawPdb);
+            Assert.Equal(1, s2.Compile(MakeReq()).Compiled);
+            Assert.Equal(expected, File.ReadAllBytes(rawPdb));
+            File.Delete(pdb);
+            var repaired = s2.Compile(MakeReq()).Assemblies.Single(a => a.Name == "TargetMatch");
+            Assert.Equal(pdb, repaired.Pdb);
+            Assert.Equal(expected, File.ReadAllBytes(pdb));
+            Assert.Equal(2, File.ReadAllLines(willReadMarker).Length);
+
+            var stripped = MakeReq();
+            stripped.Assemblies[1].Defines.Add("STRIP_PDB");
+            foreach (var compiler in new[] { s2, s2, new CompilerService() })
+            {
+                var noPdb = compiler.Compile(stripped).Assemblies[1];
+                Assert.True(noPdb.PostProcessed);
+                Assert.Null(noPdb.Pdb);
+                Assert.True(File.Exists(noPdb.Dll));
+            }
+            Assert.Equal(3, File.ReadAllLines(willReadMarker).Length);
         }
         finally
         {

@@ -30,7 +30,7 @@ namespace Unbound.Compiler;
 public sealed class ILPostProcessing
 {
     /// <summary>Bump when processing the same inputs would give different outputs.</summary>
-    const string FormatVersion = "unbound-ilpp-1";
+    const string FormatVersion = "unbound-ilpp-2";
 
     readonly ConcurrentDictionary<string, (long, long, string)> _fileHashes = new();
 
@@ -238,8 +238,12 @@ public sealed class ILPostProcessing
             if (File.Exists(unchangedMarker)) return;
             if (File.Exists(outputDll))
             {
-                Use(result, outputDll, File.Exists(outputPdb) ? outputPdb : null);
-                return;
+                bool hasPdb = File.Exists(outputPdb);
+                if (hasPdb || File.Exists(outputDll + ".no-pdb"))
+                {
+                    Use(result, outputDll, hasPdb ? outputPdb : null);
+                    return;
+                }
             }
             pending.Add((spec, refs, outputDll, outputPdb, unchangedMarker));
         });
@@ -434,8 +438,11 @@ public sealed class ILPostProcessing
             File.WriteAllText(unchangedMarker, "");
             return;
         }
-        WriteAtomically(outputDll, compiled.InMemoryAssembly.PeData);
+        // Publish the DLL last. A processor may intentionally strip the PDB, which must be
+        // distinguishable from a partial cache entry on the next invocation.
         if (compiled.InMemoryAssembly.PdbData != null) WriteAtomically(outputPdb, compiled.InMemoryAssembly.PdbData);
+        else WriteAtomically(outputDll + ".no-pdb", Array.Empty<byte>());
+        WriteAtomically(outputDll, compiled.InMemoryAssembly.PeData);
         Use(result, outputDll, compiled.InMemoryAssembly.PdbData != null ? outputPdb : null);
     }
 

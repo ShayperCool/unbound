@@ -37,6 +37,44 @@ public class TargetSwitchCacheTests
         }
     }
 
+    [Theory]
+    [InlineData(".dll", false)]
+    [InlineData(".ref.dll", false)]
+    [InlineData(".pdb", false)]
+    [InlineData(".pdb", true)]
+    public void MissingArtifactsAreRebuiltOnWarmAndDiskHits(string extension, bool optimize)
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var file = Path.Combine(root, "Plain.cs");
+            File.WriteAllText(file, "public static class Plain { public static int V() => 42; }");
+            var request = new CompileRequest
+            {
+                CacheDir = Path.Combine(root, "cache"),
+                BclReferences = BclRefs(),
+                Assemblies = { new AssemblySpec { Name = "Plain", Sources = { file }, Optimize = optimize } },
+            };
+            var service = new CompilerService();
+            AssemblyResult Run() => Assert.Single(service.Compile(request).Assemblies);
+            var built = Run();
+            var path = Path.ChangeExtension(built.Dll!, extension);
+            var expected = File.ReadAllBytes(path);
+            Assert.Equal("unchanged", Run().Status);
+            for (int i = 0; i < 2; i++)
+            {
+                File.Delete(path);
+                if (i == 1) service = new CompilerService();
+                var repaired = Run();
+                Assert.Equal("compiled", repaired.Status);
+                Assert.True(File.Exists(repaired.Pdb));
+                Assert.Equal(expected, File.ReadAllBytes(path));
+                Assert.Equal("unchanged", Run().Status);
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public void TargetSwitchReusesTargetInsensitiveAssembliesAndRecompilesSensitiveOnes()
     {
