@@ -1057,6 +1057,7 @@ pub(crate) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
         shader_file_cache: RwLock::new(None),
+        pending_managed_shader_refresh: AtomicBool::new(false),
         asset_watcher,
         has_symlinks: AtomicBool::new(has_symlinks),
         builtin_shader_roots: Vec::new(),

@@ -375,7 +375,7 @@ SubShader { Pass {
     let live = live_declarations(&dir);
     let state = test_runtime_state(&dir, false);
     state.set_shader_declarations(Some(live.clone()));
-    state.refresh_assets();
+    state.refresh_for_managed();
     let uses_color = || {
         let json: serde_json::Value =
             serde_json::from_str(&live.shader_passes("Tests/Tint", "")).unwrap();
@@ -394,7 +394,11 @@ SubShader { Pass {
     std::fs::write(&fallback, "// shadowed edit").unwrap();
     assert!(!state.refresh_with_shader_changes(false).1);
     std::fs::write(&local, "// no sprite tint").unwrap();
-    assert!(state.refresh_with_shader_changes(false).1);
+    // A native-only refresh consumes the event. The next managed one must still
+    // invalidate its pass lookup once, even though no listing entries have changed.
+    state.refresh_assets();
+    assert!(state.refresh_for_managed().1);
+    assert!(!state.refresh_for_managed().1);
     assert!(!uses_color());
     std::fs::remove_file(local).unwrap();
     assert!(state.refresh_with_shader_changes(false).1);
@@ -879,6 +883,7 @@ fn incremental_refresh_handles_add_edit_delete_rename_nested_dirs_symlinks_packa
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
         shader_file_cache: RwLock::new(None),
+        pending_managed_shader_refresh: AtomicBool::new(false),
         asset_watcher,
         has_symlinks: AtomicBool::new(false),
         builtin_shader_roots: Vec::new(),
@@ -1287,6 +1292,7 @@ fn symlinked_assets_root_disables_watcher_and_detects_edits_via_fallback() {
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
         shader_file_cache: RwLock::new(None),
+        pending_managed_shader_refresh: AtomicBool::new(false),
         asset_watcher: None,
         has_symlinks: AtomicBool::new(true),
         builtin_shader_roots: Vec::new(),

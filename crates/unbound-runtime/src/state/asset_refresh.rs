@@ -755,7 +755,20 @@ impl RuntimeState {
     /// looked at. Returns each path that changed: what it is now, or for a gone asset its former
     /// GUID as `removed` (none when the GUID is listed again elsewhere: the asset moved).
     pub(crate) fn refresh_assets(&self) -> Vec<serde_json::Value> {
-        self.refresh_with_shader_changes(false).0
+        let (assets, shaders) = self.refresh_with_shader_changes(false);
+        if shaders {
+            self.pending_managed_shader_refresh
+                .store(true, Ordering::Release);
+        }
+        assets
+    }
+
+    pub(super) fn refresh_for_managed(&self) -> (Vec<serde_json::Value>, bool) {
+        let (assets, shaders) = self.refresh_with_shader_changes(false);
+        let pending = self
+            .pending_managed_shader_refresh
+            .swap(false, Ordering::AcqRel);
+        (assets, shaders || pending)
     }
 
     #[cfg(test)]

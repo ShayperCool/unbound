@@ -235,6 +235,8 @@ pub struct RuntimeState {
     /// `refresh_assets()` so unchanged shader files are neither re-read nor re-hashed while
     /// in-place shader/include edits without `.meta` changes still invalidate live shader caches.
     shader_file_cache: RwLock<Option<HashMap<String, CachedShaderDigest>>>,
+    /// Native-only refreshes may consume watcher events before the managed asset database.
+    pending_managed_shader_refresh: AtomicBool,
     /// Optional OS-backed dirty-path watcher over `scan_roots` for O(changed) `refresh_assets()`.
     /// Falls back seamlessly to the single-pass parallel incremental scan when unavailable,
     /// overflowed, read-only, or when symlinks exist under `scan_roots`.
@@ -783,6 +785,7 @@ pub(crate) fn initialize_with_db_and_watcher(
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
         shader_file_cache: RwLock::new(None),
+        pending_managed_shader_refresh: AtomicBool::new(false),
         asset_watcher,
         has_symlinks: AtomicBool::new(has_symlinks),
         builtin_shader_roots: builtin_shader_roots(
@@ -889,6 +892,7 @@ pub fn initialize_standalone(
         shaders: RwLock::new(None),
         startup_time: std::time::SystemTime::now(),
         shader_file_cache: RwLock::new(None),
+        pending_managed_shader_refresh: AtomicBool::new(false),
         asset_watcher: None,
         has_symlinks: AtomicBool::new(false),
         builtin_shader_roots: Vec::new(),

@@ -456,7 +456,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             Ok(if changed { "1" } else { "0" }.into())
         }
         "asset-refresh" => {
-            let (assets, shaders) = s.refresh_with_shader_changes(false);
+            let (assets, shaders) = s.refresh_for_managed();
             Ok(json!({ "assets": assets, "shadersChanged": shaders }).to_string())
         }
         "startup-new-metas" => {
