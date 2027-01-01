@@ -197,6 +197,51 @@ namespace UnityEngine.Tests
             Frame();
         }
 
+        sealed class WarmPreparation : AssetPreparation
+        {
+            protected override bool NeedsWorker() => false;
+            protected override void Prepare() => throw new InvalidOperationException();
+            protected override bool Integrate(AsyncOperationState state) => true;
+        }
+
+        [Fact]
+        public void WarmBurstCanUseTheWholePreloadingPass()
+        {
+            var queue = new SceneOperationQueue(() => 0);
+            int callbacks = 0;
+            for (int i = 0; i < 256; i++)
+            {
+                var op = AsyncOperation.BindState(new ResourceRequest(), new ResourceRequestState
+                {
+                    Preparation = new WarmPreparation()
+                });
+                queue.Enqueue(op, null, () => { }, SceneOperationQueue.Kind.Asset, true, 0);
+                op.completed += _ => callbacks++;
+            }
+            queue.Prepare(1);
+            queue.Process(1);
+            Assert.Equal(256, callbacks);
+            Assert.False(queue.HasWork);
+        }
+
+        [Fact]
+        public void WaitingForTheSlotDoesNotFreezeQueuedPriority()
+        {
+            var first = Start("resource");
+            WhileBlocked(first);
+            var order = new List<string>();
+            var low = Resources.LoadAsync("missing");
+            var high = Resources.LoadAsync("missing");
+            low.completed += _ => order.Add("low");
+            high.completed += _ => order.Add("high");
+            m_Resume.Set();
+            Pump(first);
+            high.priority = int.MaxValue;
+            low.priority = int.MinValue;
+            Pump(low);
+            Assert.Equal(new[] { "high", "low" }, order);
+        }
+
         [Fact]
         public void MissingRequestsRespectQueuedPriorityAndDeliverEmptyResults()
         {

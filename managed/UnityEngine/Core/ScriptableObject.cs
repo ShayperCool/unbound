@@ -338,7 +338,11 @@ namespace UnityEngine
             set
             {
                 var state = RequireState();
-                if ((state.Capabilities & OperationCapabilities.Priority) != 0) state.Priority = value;
+                if ((state.Capabilities & OperationCapabilities.Priority) != 0 && state.Priority != value)
+                {
+                    state.Priority = value;
+                    if (state.Generation != null) state.Generation.PriorityRevision++;
+                }
             }
         }
 
@@ -461,6 +465,7 @@ namespace Unbound.Runtime
     internal sealed class AsyncOperationGeneration
     {
         internal bool Retired;
+        internal long PriorityRevision;
     }
 
     /// <summary>Runtime state for a bound <see cref="AsyncOperation"/>, keyed by <see cref="AsyncOperation.m_Ptr"/>.</summary>

@@ -50,6 +50,7 @@ namespace UnityEngine.SceneManagement
             internal Func<double, Func<double>, float?> StepPreload;
             internal Task BackgroundTask;
             internal int Frame, ForcedFrame, ArmedFrame;
+            internal long Sequence;
             internal Kind Kind;
             internal bool Started, Prepared, Armed, Forced;
             internal bool Load => Kind == Kind.Load;
@@ -57,10 +58,11 @@ namespace UnityEngine.SceneManagement
             internal bool BlocksLoader => Kind == Kind.UnloadUnused;
         }
 
-        // Taken requests come first, in the order the loader took them; untaken ones follow in
-        // request order.
+        // Prepared prefix, optionally one active request, then the eligible priority range.
+        // Slide the head instead of shifting the whole queue on each integration.
         List<Request> m_Requests = new();
-        readonly List<Request> m_Preparation = new List<Request>();
+        int m_Head, m_NextPrepare, m_SortedEnd;
+        long m_Sequence, m_SortedRevision;
         // Milliseconds on a monotonic clock: the main thread's own by default; tests drive it.
         readonly Func<double> m_Clock;
         AsyncOperationGeneration m_Generation = new();
@@ -73,15 +75,15 @@ namespace UnityEngine.SceneManagement
         static readonly double MillisecondsPerTick = 1000.0 / Stopwatch.Frequency;
 
         /// <summary>A request is queued or integrating.</summary>
-        internal bool HasWork => m_Current != null || m_Requests.Count != 0;
+        internal bool HasWork => m_Current != null || m_Head < m_Requests.Count;
 
         internal bool IsUnloading
         {
             get
             {
                 if (m_Current != null && m_Current.Kind == Kind.Unload && m_Current.Scene.IsLoaded) return true;
-                foreach (var request in m_Requests)
-                    if (request.Kind == Kind.Unload && request.Scene.IsLoaded) return true;
+                for (int i = m_Head; i < m_Requests.Count; i++)
+                    if (m_Requests[i].Kind == Kind.Unload && m_Requests[i].Scene.IsLoaded) return true;
                 return false;
             }
         }
@@ -99,15 +101,16 @@ namespace UnityEngine.SceneManagement
             // The LoadScene API forces earlier asynchronous work, including held activations,
             // to complete at its next-frame load. Keep allowSceneActivation's public value.
             if (forced)
-                foreach (var pending in m_Requests)
+                for (int i = m_Head; i < m_Requests.Count; i++)
                 {
+                    var pending = m_Requests[i];
                     if (pending.Forced) continue;
                     pending.Forced = true;
                     pending.ForcedFrame = frame + 1;
                 }
-            bool started = LoaderIdle();
+            bool started = LoaderIdle() && (kind != Kind.Asset || !AssetPreparation.Busy);
             m_Requests.Add(new Request { Operation = operation, Scene = scene, Work = work, Kind = kind,
-                Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare,
+                Sequence = m_Sequence++, Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare,
                 StartBackgroundPrepare = load ? startBackgroundPrepare : null,
                 StepPreload = load && !forced ? stepPreload : null,
                 Cleanup = cleanup, Started = started });
@@ -117,9 +120,10 @@ namespace UnityEngine.SceneManagement
         /// <summary>A request behind a LoadScene request is forced with it.</summary>
         internal void EnqueueAfterLast(AsyncOperation operation, Action work, Kind kind, int frame)
         {
-            var last = m_Requests.Count > 0 ? m_Requests[m_Requests.Count - 1] : null;
+            var last = m_Requests.Count > m_Head ? m_Requests[^1] : null;
+            var generation = m_Generation;
             Enqueue(operation, null, work, kind, async: true, frame);
-            if (last != null && last.Forced)
+            if (!generation.Retired && last != null && last.Forced)
             {
                 var added = m_Requests[m_Requests.Count - 1];
                 added.Forced = true;
@@ -127,78 +131,68 @@ namespace UnityEngine.SceneManagement
             }
         }
 
-        bool LoaderIdle()
-        {
-            foreach (var request in m_Requests)
-                if (!request.Started || !request.Prepared || request.BlocksLoader) return false;
-            return true;
-        }
+        bool LoaderIdle() => m_NextPrepare == m_Requests.Count
+            && (m_Head == m_NextPrepare || !m_Requests[^1].BlocksLoader);
 
-        /// <summary>The loader's work between frames: it prepares every request made before this
-        /// frame that it can take.</summary>
+        /// <summary>Take eligible work before this frame in priority order, preserving
+        /// already started work and the forced LoadScene prefix. A blocked asset worker
+        /// leaves subsequent requests eligible for reprioritization.</summary>
         internal void Prepare(int frame)
         {
             if (!Compat.SceneAsyncPreparationMeasured || m_Preparing) return;
             m_Preparing = true;
             var generation = m_Generation;
+            int end = m_Requests.Count;
             try
             {
-                foreach (var request in m_Requests) m_Preparation.Add(request);
-                for (int i = 0; i < m_Preparation.Count && generation == m_Generation; i++)
+                if (m_NextPrepare > m_Head && m_Requests[m_NextPrepare - 1].BlocksLoader) return;
+                while (m_NextPrepare < end && !generation.Retired)
                 {
-                    var request = m_Preparation[i];
-                    if (request.Started && request.Prepared && request.BlocksLoader) return;
-                    if (request.Started && !request.Prepared)
+                    var request = m_Requests[m_NextPrepare];
+                    if (frame <= request.Frame) return;
+                    if (!request.Started)
                     {
-                        if (frame <= request.Frame || WaitsForEarlier(request)) return;
-                        if (!TryPrepare(request)) return;
-                        if (request.BlocksLoader) return;
+                        if (!request.Forced)
+                        {
+                            SortEligible(frame, end);
+                            request = m_Requests[m_NextPrepare];
+                            if (request.Kind == Kind.Asset && request.Operation.RequireState().Preparation != null
+                                && AssetPreparation.Busy) return;
+                        }
+                        request.Started = true;
                     }
-                }
-                while (generation == m_Generation)
-                {
-                    var next = Take(frame);
-                    if (next == null || WaitsForEarlier(next)) return;
-                    if (!TryPrepare(next)) return;
-                    if (next.BlocksLoader) return;
+                    // An unused-asset unload waits for all earlier integrations.
+                    if (request.BlocksLoader && m_NextPrepare != m_Head) return;
+                    if (!TryPrepare(request) || generation.Retired) return;
+                    m_NextPrepare++;
+                    if (request.BlocksLoader) return;
                 }
             }
-            finally { m_Preparation.Clear(); m_Preparing = false; }
+            finally { m_Preparing = false; }
         }
 
-        /// <summary>An unused-asset unload is prepared once everything queued before it has
-        /// integrated: after a Single load it completes the frame after the load (measured:
-        /// tests/projects/sceneunload `singleasync/done`).</summary>
-        bool WaitsForEarlier(Request request) => request.BlocksLoader && m_Requests.Count != 0 && m_Requests[0] != request;
-
-        /// <summary>The untaken request made before this frame with the highest priority, the
-        /// earliest among equals, moved behind the taken ones. Nothing is taken past an untaken
-        /// LoadScene request (or work forced with one): it keeps its place, so its next-frame
-        /// load is not delayed by later asynchronous requests.</summary>
-        Request Take(int frame)
+        // New arrivals append in frame order. Reuse the sorted suffix across passes
+        // while a worker is busy. Sequence breaks ties even after a priority change.
+        void SortEligible(int frame, int end)
         {
-            int first = -1, best = -1;
-            for (int i = 0; i < m_Requests.Count; i++)
+            if (m_NextPrepare < m_SortedEnd && m_SortedRevision == m_Generation.PriorityRevision
+                && (m_SortedEnd == end || m_Requests[m_SortedEnd].Frame >= frame)) return;
+            int stop = m_NextPrepare + 1;
+            while (stop < end && !m_Requests[stop].Forced && m_Requests[stop].Frame < frame) stop++;
+            if (stop > m_NextPrepare + 1)
+                m_Requests.Sort(m_NextPrepare, stop - m_NextPrepare, PriorityOrder.Instance);
+            m_SortedEnd = stop;
+            m_SortedRevision = m_Generation.PriorityRevision;
+        }
+
+        sealed class PriorityOrder : IComparer<Request>
+        {
+            internal static readonly PriorityOrder Instance = new();
+            public int Compare(Request left, Request right)
             {
-                var request = m_Requests[i];
-                if (request.Started) continue;
-                if (first < 0) first = i;
-                if (request.Forced)
-                {
-                    if (best < 0 && request.Frame < frame) best = i;
-                    break;
-                }
-                if (request.Frame < frame && (best < 0 || request.Operation.priority > m_Requests[best].Operation.priority)) best = i;
+                int order = right.Operation.priority.CompareTo(left.Operation.priority);
+                return order != 0 ? order : left.Sequence.CompareTo(right.Sequence);
             }
-            if (best < 0) return null;
-            var taken = m_Requests[best];
-            taken.Started = true;
-            if (best != first)
-            {
-                m_Requests.RemoveAt(best);
-                m_Requests.Insert(first, taken);
-            }
-            return taken;
         }
 
         bool TryPrepare(Request request)
@@ -308,7 +302,7 @@ namespace UnityEngine.SceneManagement
 
         internal void Process(int frame)
         {
-            if (m_Processing) return;
+            if (m_Processing || m_Preparing) return;
             m_Processing = true;
             try
             {
@@ -323,11 +317,11 @@ namespace UnityEngine.SceneManagement
             int limit = LoadingLimitMilliseconds(Application.backgroundLoadingPriority);
             double start = m_Clock();
             // Work queued inside callbacks waits for a later pass, including reentry.
-            int count = m_Requests.Count;
+            int count = m_Requests.Count - m_Head;
             var generation = m_Generation;
-            while (count-- > 0 && m_Requests.Count != 0 && generation == m_Generation)
+            while (count-- > 0 && m_Head < m_Requests.Count && generation == m_Generation)
             {
-                var request = m_Requests[0];
+                var request = m_Requests[m_Head];
                 if (request.Forced)
                 {
                     if (frame < request.ForcedFrame) break;
@@ -360,11 +354,11 @@ namespace UnityEngine.SceneManagement
 
         void ProcessOnePass(int frame)
         {
-            int count = m_Requests.Count;
+            int count = m_Requests.Count - m_Head;
             var generation = m_Generation;
-            while (count-- > 0 && m_Requests.Count != 0 && generation == m_Generation)
+            while (count-- > 0 && m_Head < m_Requests.Count && generation == m_Generation)
             {
-                var request = m_Requests[0];
+                var request = m_Requests[m_Head];
                 if (request.Forced && frame < request.ForcedFrame) break;
                 if (!request.Forced && request.Load && !request.Operation.allowSceneActivation)
                 {
@@ -378,7 +372,15 @@ namespace UnityEngine.SceneManagement
         void Integrate(Request request)
         {
             var generation = m_Generation;
-            m_Requests.RemoveAt(0);
+            m_Requests[m_Head++] = null;
+            m_NextPrepare = Math.Max(m_NextPrepare, m_Head);
+            if (m_Head >= m_Requests.Count - m_Head)
+            {
+                m_Requests.RemoveRange(0, m_Head);
+                m_NextPrepare -= m_Head;
+                m_SortedEnd = Math.Max(0, m_SortedEnd - m_Head);
+                m_Head = 0;
+            }
             m_Current = request;
             try
             {
@@ -444,9 +446,12 @@ namespace UnityEngine.SceneManagement
             // inside its callbacks must still wait for the next preloading pass.
             if (m_Requests.Count == 0) return;
             var requests = m_Requests;
+            int head = m_Head;
             m_Requests = new();
-            foreach (var request in requests)
+            m_Head = m_NextPrepare = m_SortedEnd = 0;
+            for (int i = head; i < requests.Count; i++)
             {
+                var request = requests[i];
                 InvokeCleanup(request);
                 request.Operation.DiscardIfIncomplete();
             }

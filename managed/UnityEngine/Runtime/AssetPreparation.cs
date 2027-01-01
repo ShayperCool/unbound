@@ -11,6 +11,7 @@ namespace Unbound.Runtime
     internal abstract class AssetPreparation : IThreadPoolWorkItem
     {
         static AssetPreparation s_Active;
+        internal static bool Busy => Volatile.Read(ref s_Active) != null;
         bool m_Started, m_Integrating;
         volatile bool m_Ready, m_Cancelled;
         Exception m_Error;
@@ -40,7 +41,9 @@ namespace Unbound.Runtime
             catch (Exception ex) { m_Error = ex; }
             m_Ready = true;
             // A lookup hook may have reset Play before there was a worker to release us.
-            if (Cancelled) ReleaseSlot();
+            // A warm hit or a known miss has no worker payload to retain until integration.
+            Interlocked.CompareExchange(ref s_Active, null, this);
+            if (Cancelled) Release();
             return true;
         }
 
