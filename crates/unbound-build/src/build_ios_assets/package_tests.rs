@@ -105,3 +105,65 @@ fn package_contents_and_hash() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn model_waves_deduplicate_dependencies() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-ios-waves-{}",
+        crate::incremental::unique_tmp_suffix()
+    ));
+    fs::create_dir_all(dir.join("Assets"))?;
+    fs::create_dir_all(dir.join("Packages/com.example.models/Runtime"))?;
+    fs::create_dir_all(dir.join("ProjectSettings"))?;
+    fs::write(
+        dir.join("Packages/manifest.json"),
+        r#"{"dependencies":{"com.example.models":"file:com.example.models"}}"#,
+    )?;
+    fs::write(
+        dir.join("Packages/com.example.models/package.json"),
+        r#"{"name":"com.example.models","version":"1.0.0"}"#,
+    )?;
+    fs::write(
+        dir.join("ProjectSettings/ProjectVersion.txt"),
+        "m_EditorVersion: 6000.0.71f1\n",
+    )?;
+    let late = "abcdef00000000000000000000000003";
+    for (name, guid) in [
+        ("Assets/Z.obj", "abcdef00000000000000000000000001"),
+        ("Assets/A.obj", "abcdef00000000000000000000000002"),
+        ("Packages/com.example.models/Runtime/Late.obj", late),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, "v 0 0 0\n")?;
+        fs::write(
+            path.with_added_extension("meta"),
+            format!("fileFormatVersion: 2\nguid: {guid}\n"),
+        )?;
+    }
+    let project = Project::open_with_options(
+        &dir,
+        &unbound_project::OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )?;
+    let mut plan = PackagingPlan::discover(&project, &project.asset_db(), &[], &[])?;
+    let first = plan.next_model_wave(&project)?;
+    assert_eq!(
+        first
+            .iter()
+            .map(|job| job.rel_str.as_str())
+            .collect::<Vec<_>>(),
+        ["Assets/A.obj", "Assets/Z.obj"]
+    );
+    // A model can reference a previously unseen package asset, itself, or a duplicate.
+    plan.enqueue_dependencies(&[late.to_uppercase(), first[0].guid.clone(), late.into()]);
+    let second = plan.next_model_wave(&project)?;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].guid, late);
+    assert!(plan.reachable_guids.contains(late));
+    plan.enqueue_dependencies(&[late.into()]);
+    assert!(plan.next_model_wave(&project)?.is_empty());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
