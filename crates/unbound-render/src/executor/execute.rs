@@ -2,13 +2,26 @@
 
 use super::*;
 
+/// Bound each GL context-pin burst on multi-threaded hosts so long warmup shader compiles still
+/// yield regularly to the presenting thread well below wgpu-hal's context lock timeout.
+const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl UnityRenderer {
+    /// Returns the GL context-pin burst deadline duration when a separate presenting thread can
+    /// compete for the EGL context, or `None` on single-threaded hosts (Android `Direct` mode,
+    /// `wasm32`) so `run_burst` skips per-command `Instant::now()` (`clock_gettime`) syscalls.
+    pub(super) const fn gles_pin_burst_duration(
+        is_single_threaded_host: bool,
+    ) -> Option<std::time::Duration> {
+        if is_single_threaded_host {
+            None
+        } else {
+            Some(GL_PIN_BURST)
+        }
+    }
+
     /// Executes commands: plans them, then encodes and queues the work.
     pub fn execute(&mut self, batch: CommandBatch) {
-        // Bound each GL context-pin burst so long warmup shader compiles still yield regularly
-        // to the presenting thread well below wgpu-hal's context lock timeout.
-        const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
-
         let perf_enabled = crate::stage_profile::is_enabled();
         let perf_exec_t0 = perf_enabled.then(Instant::now);
         if self.shaders.compiled.has_in_flight_async() {
@@ -2422,12 +2435,19 @@ impl UnityRenderer {
         };
         if pin_gles {
             crate::gl_interop::deferring_forgets(|| {
-                loop {
-                    let deadline = Some(std::time::Instant::now() + GL_PIN_BURST);
-                    if device.with_gles_context_pinned(|| run_burst(deadline)) {
-                        break;
+                if let Some(burst) = Self::gles_pin_burst_duration(cfg!(any(
+                    target_os = "android",
+                    target_arch = "wasm32"
+                ))) {
+                    loop {
+                        let deadline = Some(std::time::Instant::now() + burst);
+                        if device.with_gles_context_pinned(|| run_burst(deadline)) {
+                            break;
+                        }
+                        std::thread::yield_now();
                     }
-                    std::thread::yield_now();
+                } else {
+                    let _ = device.with_gles_context_pinned(|| run_burst(None));
                 }
             });
         } else {
@@ -2619,5 +2639,22 @@ impl UnityRenderer {
             }
         }
         self.batch.depth_reads = reads;
+    }
+}
+
+#[cfg(test)]
+mod gles_pin_burst_tests {
+    use super::*;
+
+    #[test]
+    fn gles_pin_burst_skips_deadline_on_single_threaded_hosts() {
+        // Android Direct mode and wasm32 have no competing presenting thread, so `run_burst`
+        // receives `deadline = None` and avoids per-command `Instant::now()` syscalls.
+        assert_eq!(UnityRenderer::gles_pin_burst_duration(true), None);
+        // Control: multi-threaded desktop GL keeps the 50 ms preemption deadline.
+        assert_eq!(
+            UnityRenderer::gles_pin_burst_duration(false),
+            Some(std::time::Duration::from_millis(50))
+        );
     }
 }
