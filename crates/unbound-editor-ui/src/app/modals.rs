@@ -22,7 +22,7 @@ pub(super) fn show_document_prompt(
     let exit = matches!(prompt.queued.command, NativeGuiCommand::EditorExit { .. });
     let mut decision = None;
     let mut cancel = false;
-    let modal = egui::Modal::new(egui::Id::new("scene_documents")).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique("scene_documents")).show(ctx, |ui| {
         ui.set_min_width(410.0);
         ui.heading(if save_only {
             "Save Scene As"
