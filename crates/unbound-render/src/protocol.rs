@@ -1688,9 +1688,15 @@ pub trait RenderBackend: Send + Sync {
     fn shader_warmup(&self, _request: ShaderWarmupRequest) -> Result<String, String> {
         Err("no renderer".into())
     }
-    /// Rescans shader roots and invalidates compiled shader/material caches after live `.shader`,
-    /// `.cginc`, `.hlsl`, or `.compute` asset changes.
+    /// Rescan shader roots after top-level shader assets change.
     fn invalidate_shaders(&self) {}
+    /// Refresh just the live consumers of changed includes (all recorded paths on a full scan).
+    fn refresh_shader_includes(
+        &self,
+        _dirty: Option<&std::collections::HashSet<std::path::PathBuf>>,
+    ) -> bool {
+        false
+    }
     /// Runs `work` (a plugin's load or device events) with the native plugins' OpenGL context
     /// current on this thread, without it when there is none.
     fn with_plugin_context(&self, work: &mut dyn FnMut()) {

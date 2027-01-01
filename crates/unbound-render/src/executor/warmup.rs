@@ -329,7 +329,7 @@ impl UnityRenderer {
                     {
                         if let Some(settings) = worker_settings.as_ref() {
                             let compiler = local_compiler.get_or_insert_with(|| {
-                                ShaderCompiler::new(settings.clone()).map_err(|e| format!("{e:#}"))
+                                settings.compiler().map_err(|e| format!("{e:#}"))
                             });
                             match compiler {
                                 Ok(compiler) => compiler

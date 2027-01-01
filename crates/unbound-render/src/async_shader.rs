@@ -333,7 +333,7 @@ pub(crate) enum AsyncResult {
 /// channel, joins all workers cleanly, and releases any remaining pending telemetry count.
 pub(crate) struct AsyncShaderPool {
     #[cfg(feature = "runtime-shader-compile")]
-    shader_settings: Option<unbound_shaders::Settings>,
+    shader_settings: Option<crate::compiled::LiveCompilerSettings>,
     /// Optional per-instance override used by unit tests to isolate async behavior from global state.
     enabled_override: Option<Arc<AtomicBool>>,
     /// Optional per-job delay injected only in unit tests to deterministically observe `Pending`.
@@ -353,7 +353,7 @@ pub(crate) struct AsyncShaderPool {
 impl AsyncShaderPool {
     pub(crate) fn new(
         #[cfg(feature = "runtime-shader-compile")] shader_settings: Option<
-            unbound_shaders::Settings,
+            crate::compiled::LiveCompilerSettings,
         >,
     ) -> Self {
         let (result_tx, result_rx) = mpsc::channel();
@@ -557,7 +557,9 @@ fn worker_loop(
     rx: Arc<Mutex<mpsc::Receiver<AsyncJob>>>,
     result_tx: mpsc::Sender<AsyncResult>,
     cancelled: Arc<AtomicBool>,
-    #[cfg(feature = "runtime-shader-compile")] settings: Option<unbound_shaders::Settings>,
+    #[cfg(feature = "runtime-shader-compile")] settings: Option<
+        crate::compiled::LiveCompilerSettings,
+    >,
     #[cfg(test)] delay_ms: u64,
 ) {
     #[cfg(feature = "runtime-shader-compile")]
@@ -659,15 +661,15 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 fn run_variant_job(
     job: VariantJob,
     cancelled: &AtomicBool,
-    settings: &Option<unbound_shaders::Settings>,
+    settings: &Option<crate::compiled::LiveCompilerSettings>,
     compiler: &mut Option<unbound_shaders::ShaderCompiler>,
     compiler_init_attempted: &mut bool,
 ) -> AsyncResult {
     {
         if !*compiler_init_attempted {
             *compiler_init_attempted = true;
-            if let Some(s) = settings.clone() {
-                match unbound_shaders::ShaderCompiler::new(s) {
+            if let Some(s) = settings {
+                match s.compiler() {
                     Ok(c) => *compiler = Some(c),
                     Err(e) => {
                         tracing::warn!("async shader worker failed to start compiler: {e:#}");

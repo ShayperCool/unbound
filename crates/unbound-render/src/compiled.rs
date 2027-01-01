@@ -598,13 +598,29 @@ pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
     }
 }
 
+/// All compilers producing variants for a renderer contribute to the same include index.
+/// Their local compile caches remain independent and are retired before removing old edges.
+#[cfg(feature = "runtime-shader-compile")]
+#[derive(Clone)]
+pub(crate) struct LiveCompilerSettings {
+    settings: Settings,
+    pub(crate) includes: unbound_shaders::LiveIncludes,
+}
+
+#[cfg(feature = "runtime-shader-compile")]
+impl LiveCompilerSettings {
+    pub(crate) fn compiler(&self) -> anyhow::Result<ShaderCompiler> {
+        Ok(ShaderCompiler::new(self.settings.clone())?.with_live_includes(self.includes.clone()))
+    }
+}
+
 /// Compiled programs and this frame's uniform blocks.
 pub struct CompiledPrograms {
     #[cfg(feature = "runtime-shader-compile")]
     compiler: Option<ShaderCompiler>,
     /// Un-keyed compiler settings preserved for scoped parallel batch pre-compilation workers.
     #[cfg(feature = "runtime-shader-compile")]
-    worker_settings: Option<Settings>,
+    worker_settings: Option<LiveCompilerSettings>,
     precompiled: Option<Arc<PrecompiledShaderIndex>>,
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
@@ -846,11 +862,12 @@ pub fn sample_type(kind: unbound_shaders::SampleKind) -> wgpu::TextureSampleType
 impl CompiledPrograms {
     pub fn new(settings: Option<Settings>) -> CompiledPrograms {
         #[cfg(feature = "runtime-shader-compile")]
-        let async_settings = settings.clone();
+        let settings = settings.map(|settings| LiveCompilerSettings {
+            settings,
+            includes: Default::default(),
+        });
         #[cfg(feature = "runtime-shader-compile")]
-        let worker_settings_candidate = settings.clone();
-        #[cfg(feature = "runtime-shader-compile")]
-        let compiler = settings.and_then(|s| match ShaderCompiler::new(s) {
+        let compiler = settings.as_ref().and_then(|s| match s.compiler() {
             Ok(c) => Some(c),
             Err(e) => {
                 tracing::warn!("project shaders cannot be compiled: {e:#}");
@@ -858,14 +875,14 @@ impl CompiledPrograms {
             }
         });
         #[cfg(feature = "runtime-shader-compile")]
-        let worker_settings = compiler.as_ref().and(worker_settings_candidate);
+        let worker_settings = compiler.as_ref().and(settings);
         #[cfg(not(feature = "runtime-shader-compile"))]
         let _ = settings;
         CompiledPrograms {
             #[cfg(feature = "runtime-shader-compile")]
             compiler,
             #[cfg(feature = "runtime-shader-compile")]
-            worker_settings,
+            worker_settings: worker_settings.clone(),
             precompiled: None,
             programs: Vec::new(),
             ids: HashMap::default(),
@@ -881,7 +898,7 @@ impl CompiledPrograms {
                 != unbound_graphics::GraphicsDevice::OpenGLCore,
             async_pool: crate::async_shader::AsyncShaderPool::new(
                 #[cfg(feature = "runtime-shader-compile")]
-                async_settings,
+                worker_settings,
             ),
             caches: UniformCaches::default(),
             used_mask: Vec::new(),
@@ -936,7 +953,7 @@ impl CompiledPrograms {
 
     #[cfg(feature = "runtime-shader-compile")]
     #[inline]
-    pub(crate) fn worker_settings(&self) -> Option<&Settings> {
+    pub(crate) fn worker_settings(&self) -> Option<&LiveCompilerSettings> {
         self.worker_settings.as_ref()
     }
 
@@ -1027,14 +1044,68 @@ impl CompiledPrograms {
         self.compiler.as_mut()
     }
 
-    /// Drops compiled shader variants, pipelines, failure caches, and compiler/worker caches so
-    /// newly imported or edited `.shader`/`.cginc`/`.hlsl` files recompile cleanly on next draw.
+    /// Invalidate the affected passes, including previous failures. Compact the dense program
+    /// table to avoid leaking old GPU objects across edits. A deduplicated program survives
+    /// while any unaffected alias still references it. The caller drops material ID caches.
+    #[cfg(feature = "runtime-shader-compile")]
+    pub(crate) fn invalidate_consumers(
+        &mut self,
+        files: &std::collections::HashSet<std::path::PathBuf>,
+    ) {
+        self.async_pool.reset_for_shader_reload();
+        let affected = self
+            .worker_settings
+            .as_ref()
+            .unwrap()
+            .includes
+            .forget(files);
+        if let Some(compiler) = &mut self.compiler {
+            compiler.clear_caches();
+        }
+        self.failed
+            .retain(|key| !affected.contains(&key.program_hash));
+        self.variant_cache
+            .retain(|key, _| !affected.contains(&key.program_hash));
+        self.canonical_variants
+            .retain(|key, _| !affected.contains(&key.program_hash));
+
+        let mut remap = vec![None; self.programs.len()];
+        for &id in self.variant_cache.values() {
+            remap[id as usize] = Some(0);
+        }
+        let mut next = 0;
+        for slot in remap.iter_mut().flatten() {
+            *slot = next;
+            next += 1;
+        }
+        let mut live = remap.iter();
+        self.programs.retain(|_| live.next().unwrap().is_some());
+        let update = |id: &mut u32| match remap[*id as usize] {
+            Some(new) => {
+                *id = new;
+                true
+            }
+            None => false,
+        };
+        self.variant_cache.retain(|_, id| update(id));
+        self.canonical_variants.retain(|_, id| update(id));
+        self.resolved_program_cache.retain(|_, id| update(id));
+        self.ids.retain(|_, id| update(id));
+        self.reset_program_ids();
+        self.used_mask.resize(self.programs.len(), false);
+    }
+
+    /// Drop compiled programs and pending work after a top-level shader asset changes.
     pub fn invalidate_shaders(&mut self) {
         #[cfg(feature = "runtime-shader-compile")]
         if let Some(compiler) = self.compiler.as_mut() {
             compiler.clear_caches();
         }
         self.async_pool.reset_for_shader_reload();
+        #[cfg(feature = "runtime-shader-compile")]
+        if let Some(settings) = &self.worker_settings {
+            settings.includes.clear();
+        }
         self.programs.clear();
         self.ids.clear();
         self.variant_cache.clear();
@@ -1042,8 +1113,12 @@ impl CompiledPrograms {
         self.resolved_program_cache.clear();
         self.precompiled_shader_keywords.clear();
         self.failed.clear();
-        self.failed_pipelines.clear();
         self.dedup_stats = CompiledDedupStats::default();
+        self.reset_program_ids();
+    }
+
+    fn reset_program_ids(&mut self) {
+        self.failed_pipelines.clear();
         self.cyan_placeholder = None;
         self.caches.clear();
         self.used_mask.clear();

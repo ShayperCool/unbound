@@ -2462,6 +2462,14 @@ impl RenderBackend for GpuBackend {
         }
     }
 
+    #[cfg(feature = "runtime-shader-compile")]
+    fn refresh_shader_includes(&self, dirty: Option<&std::collections::HashSet<PathBuf>>) -> bool {
+        let dirty = dirty.cloned();
+        self.0
+            .call(move |renderer| renderer.refresh_shader_includes(dirty.as_ref()))
+            .unwrap_or(false)
+    }
+
     fn invalidate_shaders(&self) {
         if self.0.is_direct_active() {
             let _ = self.0.with_direct(Rendering::invalidate_shaders);

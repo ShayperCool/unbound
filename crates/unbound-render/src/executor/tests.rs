@@ -5584,3 +5584,146 @@ Shader "Test/{name}" {{
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[cfg(feature = "runtime-shader-compile")]
+#[test]
+fn nested_include_reload_updates_live_pixels_and_preserves_unrelated_variants() {
+    let source = r#"Shader "Test/LiveInclude" {
+SubShader { Pass {
+    Cull Off ZWrite Off ZTest Always
+    HLSLPROGRAM
+    #pragma vertex V
+    #pragma fragment F
+    #include "Outer.cginc"
+    float4 V(float4 p : POSITION) : SV_POSITION { return float4(p.xy, 0.5, 1); }
+    float4 F() : SV_Target { return TINT; }
+    ENDHLSL
+} }
+}"#;
+    let control = source
+        .replace("LiveInclude", "Unaffected")
+        .replace("#include \"Outer.cginc\"", "#define TINT float4(1,1,1,1)");
+    let Some((mut renderer, _lock, dir)) = test_renderer_with_shaders(
+        "live_include",
+        &[
+            ("Live.shader", source),
+            ("Other.shader", &control),
+            ("Outer.cginc", "#include \"Nested.hlslinc\"\n"),
+            ("Nested.hlslinc", "#define TINT float4(1,0,0,1)\n"),
+        ],
+        vec![],
+    ) else {
+        eprintln!("no headless GPU adapter");
+        return;
+    };
+    renderer.apply(Upload::UploadMesh(1, fullscreen_quad_mesh()));
+    renderer.apply(Upload::UploadTexture(
+        30,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 1,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    for (id, name) in [(1, "Test/LiveInclude"), (2, "Test/Unaffected")] {
+        renderer.apply(Upload::UpdateMaterial(
+            id,
+            owned::Material {
+                shader: name.into(),
+                ..Default::default()
+            },
+        ));
+    }
+    let draw = |r: &mut UnityRenderer, material| {
+        r.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 8,
+                    screen_height: 8,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    flags: 0,
+                    clip_planes: None,
+                },
+                Command::SetTarget {
+                    color: 30,
+                    depth: commands::NO_TEXTURE,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0; 4],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        r.read_texture(30, 0, 0, [0, 0, 8, 8], TextureReadOptions::default())
+            .unwrap()
+    };
+    assert_eq!(draw(&mut renderer, 1), [255, 0, 0, 255].repeat(64));
+    let white = draw(&mut renderer, 2);
+    assert_eq!(white, [255; 4].repeat(64));
+    std::fs::write(dir.join("Unused.h"), "// unused").unwrap();
+    assert!(!renderer.refresh_shader_includes(None));
+    let file = dir.join("Nested.hlslinc");
+    for tint in [Some("0,1,0,1"), None, Some("0,0,1,1")] {
+        match tint {
+            Some(rgb) => std::fs::write(&file, format!("#define TINT float4({rgb})\n")).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        assert!(
+            renderer
+                .refresh_shader_includes(Some(&std::collections::HashSet::from([file.clone()])))
+        );
+        assert_eq!(
+            renderer
+                .shaders
+                .compiled
+                .prepared_counts("Test/Unaffected")
+                .0,
+            1
+        );
+        assert_eq!(draw(&mut renderer, 2), white);
+        let live = draw(&mut renderer, 1);
+        renderer.invalidate_shaders();
+        assert_eq!(
+            live,
+            draw(&mut renderer, 1),
+            "clean frame differs for {tint:?}"
+        );
+        match tint {
+            Some("0,1,0,1") => assert_eq!(live, [0, 255, 0, 255].repeat(64)),
+            None => assert_ne!(live, [0, 255, 0, 255].repeat(64)),
+            _ => assert_eq!(live, [0, 0, 255, 255].repeat(64)),
+        }
+        assert_eq!(draw(&mut renderer, 2), white);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

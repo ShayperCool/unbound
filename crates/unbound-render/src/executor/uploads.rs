@@ -3264,6 +3264,27 @@ impl UnityRenderer {
         }
     }
 
+    #[cfg(feature = "runtime-shader-compile")]
+    pub(crate) fn refresh_shader_includes(
+        &mut self,
+        dirty: Option<&std::collections::HashSet<std::path::PathBuf>>,
+    ) -> bool {
+        let Some(settings) = self.shaders.compiled.worker_settings() else {
+            return false;
+        };
+        let files = settings.includes.changed_consumers(dirty);
+        if files.is_empty() {
+            return false;
+        }
+        self.flush_deferred();
+        self.shaders.compiled.invalidate_consumers(&files);
+        self.shaders
+            .kernels
+            .retain(|key, _| !files.contains(std::path::Path::new(&key.file)));
+        self.reset_shader_bindings();
+        true
+    }
+
     /// Rescans shader roots, clears compiled graphics/compute shader and program bind-group caches,
     /// and re-resolves all live GPU materials so newly imported or modified shaders take effect
     /// immediately without restarting the process.
@@ -3271,8 +3292,12 @@ impl UnityRenderer {
         self.flush_deferred();
         self.shaders.resolver.reload_shaders();
         self.shaders.compiled.invalidate_shaders();
-        self.shaders.error_program = None;
         self.shaders.kernels.clear();
+        self.reset_shader_bindings();
+    }
+
+    fn reset_shader_bindings(&mut self) {
+        self.shaders.error_program = None;
         self.shaders.program_texture_groups.clear();
         self.shaders.program_buffer_groups.clear();
         self.shaders.fast_buffer_bgs.clear();
