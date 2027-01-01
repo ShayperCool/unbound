@@ -502,18 +502,15 @@ def aggregate_bench_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def build_tier2_benchmark(use_direct_cargo: bool, root: Path = ROOT) -> Path:
+def build_tier2_benchmark(use_direct_cargo: bool, target_dir: Path, root: Path = ROOT) -> Path:
     build_cmd = _cargo_cmd(
         ["build", "--release", "--locked", "-p", "unbound-render", "--example", "perf_bench"],
         use_direct_cargo,
     )
     print(f"[tier2] building perf_bench (--release): {' '.join(build_cmd)}", file=sys.stderr)
-    if root == ROOT:
-        target_dir = _resolve_build_target_dir(use_direct_cargo)
-        build_env = None
-    else:
+    build_env = None
+    if root != ROOT:
         # CI builds the other revision in its own target, even under a global target override.
-        target_dir = root / "target"
         build_env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
         build_env.pop("CARGO_BUILD_BUILD_DIR", None)
     build_proc = subprocess.run(build_cmd, cwd=root, env=build_env, check=False)
@@ -1161,6 +1158,14 @@ def main(argv: list[str] | None = None) -> int:
     if runs < 1:
         raise ValueError("--runs must be >= 1")
 
+    head_target = (ROOT / _resolve_build_target_dir(use_direct_cargo)).resolve()
+    if args.compare_checkout:
+        base = args.compare_checkout.resolve()
+        base_target = (base / "target").resolve()
+        # A shared target lets the second build replace the first executable.
+        if head_target == base_target:
+            raise ValueError("Base and current checkouts require separate Cargo targets")
+
     version = args.record_baseline or detect_workspace_version()
     hardware = build_hardware_passport(
         mode=args.mode,
@@ -1174,15 +1179,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Finish both builds before sampling. The same harness, hardware and run count
     # apply to both revisions. Only the current revision needs Tier 1 gates.
-    head_bin = build_tier2_benchmark(use_direct_cargo)
+    head_bin = build_tier2_benchmark(use_direct_cargo, head_target)
     baseline_doc = None
     if args.compare_checkout:
-        base = args.compare_checkout.resolve()
         base_sha = detect_git_sha(base) if (base / ".git").exists() else "unknown"
         if base_sha == "unknown" or base_sha == hardware["git_sha"] or hardware["git_sha"] == "unknown":
             print("[FAIL] A distinct Git checkout is required for the Tier 2 baseline.", file=sys.stderr)
         else:
-            base_bin = build_tier2_benchmark(use_direct_cargo, root=base)
+            base_bin = build_tier2_benchmark(use_direct_cargo, base_target, root=base)
             print(f"[tier2] measuring base {base_sha}", file=sys.stderr)
             base_hw = {**hardware, "git_sha": base_sha, "version": detect_workspace_version(base)}
             baseline_doc = build_report_document(

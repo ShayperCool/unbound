@@ -572,6 +572,27 @@ class MainBaselineGateTests(unittest.TestCase):
             self.assertIn("missing_baseline", md)
             self.assertNotIn(tmp, md + json.dumps(doc))
 
+    def test_shared_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / ".git").mkdir()
+            target = base / "target"
+            target.mkdir()
+            alias = base / "alias"
+            alias.symlink_to(target, target_is_directory=True)
+            for path in (target, alias):
+                with (
+                    self.subTest(path=path),
+                    mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(path)}),
+                    mock.patch.object(perf, "run_tier1_gates", return_value={}) as tier1,
+                    mock.patch.object(perf, "build_tier2_benchmark") as build,
+                    mock.patch.object(perf, "run_tier2_benchmarks", return_value=_sample_metrics()),
+                ):
+                    with self.assertRaisesRegex(ValueError, "separate Cargo targets"):
+                        perf.main(["--mode", "ci", "--compare-checkout", tmp])
+                    tier1.assert_not_called()
+                    build.assert_not_called()
+
     def test_ci_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
