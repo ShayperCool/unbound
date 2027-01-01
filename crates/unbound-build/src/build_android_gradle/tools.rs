@@ -145,19 +145,28 @@ fn build_gradle_command(gradle_path: &Path, java_home: Option<&Path>) -> Command
     }
 }
 
-/// Detects the best Android Gradle Plugin version (prefers an already-cached AGP 8.x version).
+// AndroidX Browser 1.9.0 requires AGP >= 8.9.1. AGP 8.10 also supports compileSdk 36
+// on Gradle >= 8.11.1 and JDK 17 (developer.android.com/build/releases/agp-8-10-0-release-notes).
+const MIN_AGP_VERSION: &str = "8.10.0";
+
+/// Prefer an explicit override, then the newest compatible stable AGP 8.x in the cache.
 pub fn detect_agp_version() -> String {
-    if let Ok(v) = std::env::var("UNBOUND_AGP_VERSION")
-        && !v.trim().is_empty()
-    {
-        return v.trim().to_string();
+    select_agp_version(
+        std::env::var("UNBOUND_AGP_VERSION").ok().as_deref(),
+        default_gradle_modules_cache_dir().as_deref(),
+    )
+}
+
+fn select_agp_version(version_override: Option<&str>, cache: Option<&Path>) -> String {
+    if let Some(v) = version_override.map(str::trim).filter(|v| !v.is_empty()) {
+        return v.to_owned();
     }
-    if let Some(cached) =
-        find_highest_cached_gradle_module("com.android.tools.build", "gradle", "8.")
-    {
-        return cached;
-    }
-    "8.7.2".to_string()
+    find_highest_cached_gradle_module(cache, "com.android.tools.build", "gradle", |v| {
+        v.starts_with("8.")
+            && v.split('.').all(|part| part.parse::<u32>().is_ok())
+            && compare_version_strings(v, MIN_AGP_VERSION).is_ge()
+    })
+    .unwrap_or_else(|| MIN_AGP_VERSION.to_owned())
 }
 
 /// Detects the best Kotlin Gradle plugin version when Kotlin sources are present.
@@ -167,29 +176,31 @@ pub fn detect_kotlin_plugin_version() -> String {
     {
         return v.trim().to_string();
     }
-    if let Some(cached) =
-        find_highest_cached_gradle_module("org.jetbrains.kotlin", "kotlin-gradle-plugin", "")
-    {
+    if let Some(cached) = find_highest_cached_gradle_module(
+        default_gradle_modules_cache_dir().as_deref(),
+        "org.jetbrains.kotlin",
+        "kotlin-gradle-plugin",
+        |_| true,
+    ) {
         return cached;
     }
     "2.0.21".to_string()
 }
 
-fn find_highest_cached_gradle_module(group: &str, artifact: &str, prefix: &str) -> Option<String> {
-    let home = home_dir()?;
-    let dir = home
-        .join(".gradle/caches/modules-2/files-2.1")
-        .join(group)
-        .join(artifact);
-    let mut versions: Vec<String> = fs::read_dir(&dir)
+fn find_highest_cached_gradle_module(
+    cache: Option<&Path>,
+    group: &str,
+    artifact: &str,
+    accept: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let dir = cache?.join(group).join(artifact);
+    fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|v| prefix.is_empty() || v.starts_with(prefix))
-        .collect();
-    versions.sort_by(|a, b| compare_version_strings(a, b));
-    versions.pop()
+        .filter(|v| accept(v))
+        .max_by(|a, b| compare_version_strings(a, b))
 }
 
 /// Resolves a real `JAVA_HOME` suitable for Gradle (important on macOS where `/usr/bin/java` is a stub).

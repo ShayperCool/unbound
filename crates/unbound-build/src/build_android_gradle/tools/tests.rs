@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn agp_version_has_a_floor_without_a_cache() {
+    assert_eq!(select_agp_version(None, None), "8.10.0");
+}
+
+#[test]
+fn agp_version_ignores_stale_cache_and_prefers_newer_cached_versions() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-agp-{}",
+        crate::incremental::unique_tmp_suffix()
+    ));
+    let versions = dir.join("com.android.tools.build/gradle");
+    let detect = || select_agp_version(None, Some(&dir));
+    fs::create_dir_all(versions.join("8.7.2")).unwrap();
+    assert_eq!(detect(), "8.10.0");
+    fs::create_dir(versions.join("8.10.0-rc01")).unwrap();
+    assert_eq!(detect(), "8.10.0");
+    fs::create_dir(versions.join("8.10.0")).unwrap();
+    assert_eq!(detect(), "8.10.0");
+    fs::create_dir(versions.join("8.10.1")).unwrap();
+    fs::create_dir(versions.join("9.0.0")).unwrap();
+    assert_eq!(detect(), "8.10.1");
+    assert_eq!(select_agp_version(Some("8.7.2"), Some(&dir)), "8.7.2");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gradle_launcher_jar_discovery_and_command_construction() {
     let dir = std::env::temp_dir().join(format!(
         "unbound_gradle_launcher_test_{}",
