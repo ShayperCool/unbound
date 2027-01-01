@@ -338,6 +338,38 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void VariationFollowsPairOrderAfterSwapRemoval()
+        {
+            var scene = LocalScene();
+            var physics = scene.GetPhysicsScene2D();
+            var wind = Make("Wind", Vector2.zero, scene);
+            var source = Volume(wind, 0f, 16f);
+            var area = wind.AddComponent<AreaEffector2D>();
+            area.forceVariation = 5f;
+            var random = area.m_Random;
+            for (int i = -1; i <= 1; i++) Box("Target", Vector2.right * (i * 3f), scene).gravityScale = 0f;
+            Step(physics, 1);
+            var pairs = Unbound.Runtime.Physics2DWorld.ContactPairsOf(source);
+            CheckOrder(3);
+            Target(0).enabled = false;
+            Step(physics, 1);
+            CheckOrder(2);
+
+            // Follow the existing dense list without prescribing a solver order.
+            Collider2D Target(int i) => ReferenceEquals(pairs[i].A, source) ? pairs[i].B : pairs[i].A;
+            void CheckOrder(int count)
+            {
+                Assert.Equal(count, pairs.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    var body = Target(i).attachedRigidbody;
+                    Assert.Equal(area.forceMagnitude + 5f * random.NextValue(), body.totalForce.x);
+                    body.totalForce = Vector2.zero;
+                }
+            }
+        }
+
+        [Fact]
         public void BuoyancyCountsEachShapeOnceInTheSteppedScene()
         {
             var a = LocalScene();
